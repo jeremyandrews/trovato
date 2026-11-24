@@ -870,6 +870,33 @@ pub const LINKS: &[Link] = &[
             "Images that lack a text alternative, and how this administration is checked.",
         )
     },
+    Link {
+        synonyms: &[
+            "email",
+            "outbox",
+            "bounces",
+            "complaints",
+            "suppressions",
+            "undelivered",
+        ],
+        ..page(
+            Reports,
+            "Mail log",
+            "/admin/reports/mail",
+            Permission("administer site"),
+            "Every message the site queued, whether it was sent, bounced or stopped, and the addresses it no longer mails.",
+        )
+    },
+    Link {
+        synonyms: &["email", "my blog mail", "bounces", "undelivered"],
+        ..page(
+            Reports,
+            "Blog mail",
+            "/admin/mail",
+            Permission("view own blog mail"),
+            "The mail this blog sent, and whether each message arrived.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what
