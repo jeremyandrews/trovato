@@ -213,7 +213,7 @@ the kernel does not have.
 bucket. It refuses anything whose `signature.signature` is not
 `HMAC-SHA256(MAIL_WEBHOOK_SIGNING_KEY, timestamp + token)` (compared in constant
 time), whose timestamp is more than 5 minutes old, or whose token was seen in
-the last 10 minutes (Redis `SET NX EX`, against replay). With no key configured
+the last 15 minutes (Redis `SET NX EX`, against replay). With no key configured
 the route answers 404. It records:
 
 - a `failed` event with `severity: permanent` → a hard bounce;
@@ -385,10 +385,13 @@ is lost: the address is still mailed, bounces again and is recorded then. The ke
 service: no mail configured means no webhook.
 
 **Recording** (`services/mail_log.rs::record_feedback`, one transaction). A permanent failure is a hard
-bounce unless Mailgun's reason says otherwise: `suppress-complaint` is
-recorded as a complaint, and `suppress-unsubscribe`, `old` (Mailgun gave up
-retrying) and `espblock` (the receiving provider blocked the sender) are
-ignored, since none says the address does not exist. Retry is the one
+bounce unless Mailgun's reason says it did not deliver for a reason of its
+own: `suppress-unsubscribe`, `old` (Mailgun gave up retrying), `espblock`
+(the receiving provider blocked the sender) and `suppress-complaint`. Those
+mark the message `failed` with "not delivered: <reason>", so nothing the
+provider dropped reads `sent`, and suppress nothing as a bounce, since none
+says the address does not exist; `suppress-complaint` also records a
+complaint. Retry is the one
 transition from finished back to queued, so the retention purge now repeats
 its age condition on the row it locks, not only in its id subquery: a row
 requeued while the purge waited is no longer cleared or deleted. (`mail_queue_test::retention_skips_a_row_requeued_while_it_waited`
@@ -436,10 +439,11 @@ theme's indigo `--primary`, used for links and the active sidebar item, is
 4.46:1 on white, so the admin layout uses the next darker step (`#4f46e5`,
 6.3:1); and a link inside a paragraph is underlined.
 
-**Tests.** `tests/mail_admin_test.rs` (12): a hard bounce fails the message and
+**Tests.** `tests/mail_admin_test.rs` (13): a hard bounce fails the message and
 suppresses later mail, including account mail, whatever the case of the reported address; a complaint stops bulk mail
 only and a later hard bounce upgrades it; forged, tampered, stale and
-replayed requests change nothing; a recording that fails answers 503 and the
+replayed requests change nothing; a message the provider dropped fails with its
+reason and suppresses only on a complaint; a recording that fails answers 503 and the
 retry of the same request is then recorded; temporary failures and other events are
 ignored and a bounce naming another recipient's message leaves it alone; no
 key means 404; every network page and action refuses the anonymous, a member

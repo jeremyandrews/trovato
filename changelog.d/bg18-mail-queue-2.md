@@ -2,7 +2,8 @@ Bounces and complaints now reach Trovato, and administrators can see what mail
 was sent. `POST /mail/webhook/mailgun` takes Mailgun's signed webhook events
 (set `MAIL_WEBHOOK_SIGNING_KEY`; without it the route answers 404): a
 permanent failure fails the message it names and stops all further mail to the
-address on every blog, and a spam complaint stops bulk mail to it. Each
+address on every blog, a message Mailgun dropped for a reason of its own is
+marked failed with that reason, and a spam complaint stops bulk mail to it. Each
 request's signature, timestamp and token are checked, so a forged or replayed
 request changes nothing; it has its own rate limit bucket, `mail_webhook`.
 

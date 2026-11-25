@@ -295,10 +295,17 @@ pub async fn unsuppress(pool: &PgPool, address: &str) -> Result<bool> {
 /// What a provider reported about a message it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feedback {
-    /// The address does not exist or refuses mail for good: stop all mail.
+    /// The address does not exist or refuses mail for good: the message
+    /// failed, and all mail to the address stops.
     HardBounce,
-    /// The recipient reported the message as spam: stop bulk mail.
+    /// The recipient reported the message as spam: bulk mail stops.
     Complaint,
+    /// The provider did not deliver the message for a reason of its own (it
+    /// gave up retrying, the receiver blocked it, or the provider's own list
+    /// holds the address): the message failed, and the address is not
+    /// suppressed for that. With `complained`, the provider's list holds the
+    /// address for an earlier complaint, which is recorded as one.
+    Dropped { complained: bool },
 }
 
 /// The outbox id in one of our `Message-ID`s (`outbox-{id}@domain`, angle
@@ -316,13 +323,15 @@ pub fn outbox_id_from_message_id(message_id: &str) -> Option<i64> {
         .filter(|n| *n > 0)
 }
 
-/// Record a bounce or complaint for `address`, and on the outbox row `outbox_id`
-/// names when it was sent to that address.
+/// Record what a provider reported for `address`, and on the outbox row
+/// `outbox_id` names when it was sent to that address.
 ///
-/// The suppression entry is network wide. A hard bounce replaces an existing
-/// complaint (it stops more mail); anything else already there is kept. A
-/// hard bounce marks the row `failed` with the provider's reason; a complaint
-/// only stamps `complained_at`. Repeating an event changes nothing more.
+/// A hard bounce and a dropped message mark the row `failed` with the
+/// provider's reason, so nothing the provider failed to deliver reads `sent`;
+/// a complaint only stamps `complained_at`. The suppression entry is network
+/// wide: a hard bounce replaces an existing complaint (it stops more mail);
+/// anything else already there is kept. Repeating an event changes nothing
+/// more.
 pub async fn record_feedback(
     pool: &PgPool,
     feedback: Feedback,
@@ -338,9 +347,15 @@ pub async fn record_feedback(
     // install sharing the sending domain names someone else's row.
     let outbox_id = match outbox_id {
         Some(id) => match feedback {
-            Feedback::HardBounce => {
+            Feedback::HardBounce | Feedback::Dropped { .. } => {
+                let (bounced, error) = if feedback == Feedback::HardBounce {
+                    (true, format!("hard bounce: {detail}"))
+                } else {
+                    (false, format!("not delivered: {detail}"))
+                };
                 sqlx::query_scalar::<_, i64>(
-                    "UPDATE mail_outbox SET bounced_at = now(), \
+                    "UPDATE mail_outbox SET \
+                         bounced_at = CASE WHEN $4 THEN now() END, \
                          status = 'failed', finished_at = COALESCE(finished_at, now()), \
                          last_error = $3 \
                      WHERE id = $1 AND lower(recipient) = $2 AND status IN ('sent', 'failed') \
@@ -349,7 +364,8 @@ pub async fn record_feedback(
                 )
                 .bind(id)
                 .bind(&address)
-                .bind(format!("hard bounce: {detail}"))
+                .bind(error)
+                .bind(bounced)
                 .fetch_optional(&mut *tx)
                 .await?
             }
@@ -368,22 +384,25 @@ pub async fn record_feedback(
     };
 
     let reason = match feedback {
-        Feedback::HardBounce => "hard_bounce",
-        Feedback::Complaint => "complaint",
+        Feedback::HardBounce => Some("hard_bounce"),
+        Feedback::Complaint | Feedback::Dropped { complained: true } => Some("complaint"),
+        Feedback::Dropped { complained: false } => None,
     };
-    sqlx::query(
-        "INSERT INTO mail_suppression (address, reason, outbox_id, detail) \
-         VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (address) DO UPDATE SET reason = EXCLUDED.reason, \
-             outbox_id = EXCLUDED.outbox_id, detail = EXCLUDED.detail, created_at = now() \
-         WHERE mail_suppression.reason = 'complaint' AND EXCLUDED.reason = 'hard_bounce'",
-    )
-    .bind(&address)
-    .bind(reason)
-    .bind(outbox_id)
-    .bind(Some(detail).filter(|d| !d.is_empty()))
-    .execute(&mut *tx)
-    .await?;
+    if let Some(reason) = reason {
+        sqlx::query(
+            "INSERT INTO mail_suppression (address, reason, outbox_id, detail) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (address) DO UPDATE SET reason = EXCLUDED.reason, \
+                 outbox_id = EXCLUDED.outbox_id, detail = EXCLUDED.detail, created_at = now() \
+             WHERE mail_suppression.reason = 'complaint' AND EXCLUDED.reason = 'hard_bounce'",
+        )
+        .bind(&address)
+        .bind(reason)
+        .bind(outbox_id)
+        .bind(Some(detail).filter(|d| !d.is_empty()))
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }

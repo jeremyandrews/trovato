@@ -965,8 +965,13 @@ fn a_blog_owner_sees_their_own_blog_only() {
         // A member of the other blog, with the permission, but not of this one.
         let (outsider_id, outsider) =
             user_holding(app, "bg18outsider", &["view own blog mail"]).await;
-        let (_, member) = user_holding(app, "bg18plainmember", &[]).await;
-        for (user, blog) in [(owner_id, DEFAULT_TENANT_ID), (outsider_id, other)] {
+        let (member_id, member) = user_holding(app, "bg18plainmember", &[]).await;
+        for (user, blog) in [
+            (owner_id, DEFAULT_TENANT_ID),
+            (outsider_id, other),
+            // A member of this blog without the permission.
+            (member_id, DEFAULT_TENANT_ID),
+        ] {
             sqlx::query(
                 "INSERT INTO user_tenant (user_id, tenant_id, is_active) VALUES ($1, $2, TRUE)",
             )
@@ -1009,7 +1014,11 @@ fn a_blog_owner_sees_their_own_blog_only() {
         let (status, _) = get(app, &list, &outsider).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "not a member of the blog");
         let (status, _) = get(app, &list, &member).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "no permission");
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "an active member without the permission"
+        );
 
         sqlx::query("UPDATE user_tenant SET is_active = FALSE WHERE user_id = $1")
             .bind(owner_id)
@@ -1084,5 +1093,57 @@ fn a_failed_recording_lets_the_retry_through() {
                 .await
                 .unwrap();
         assert!(complained);
+    });
+}
+
+/// A message the provider did not deliver for a reason of its own fails with
+/// that reason, so it never reads `sent`; the address is suppressed only when
+/// the reason is an earlier complaint.
+#[test]
+fn a_message_the_provider_dropped_is_failed_not_sent() {
+    run_test(async {
+        let app = app();
+        let dropped = |to: &str, id: i64, reason: &str| {
+            mailgun_event(serde_json::json!({
+                "event": "failed",
+                "severity": "permanent",
+                "reason": reason,
+                "recipient": to,
+                "delivery-status": {"code": 605, "description": "Not delivering to previously bounced address"},
+                "message": {"headers": {"message-id": format!("outbox-{id}@bg18-admin.example.test")}},
+            }))
+        };
+
+        let gave_up = address("gaveup");
+        clean_up(&app.db, &gave_up);
+        let id = sent_to(app, &gave_up).await;
+        assert_eq!(
+            post_webhook(app, &dropped(&gave_up, id, "old")).await,
+            StatusCode::OK
+        );
+        let (status, _, error) = row(&app.db, id).await;
+        assert_eq!(status, "failed");
+        assert_eq!(
+            error.as_deref(),
+            Some("not delivered: old: 605 Not delivering to previously bounced address")
+        );
+        assert_eq!(suppression(&app.db, &gave_up).await, None);
+        // Mail to the address still goes out.
+        let next = queue(app, NewMail::account("test", &gave_up, "Again", "Hello")).await;
+        app.deliver_mail_to(&[&gave_up]).await;
+        assert_eq!(row(&app.db, next).await.0, "sent");
+
+        let complained = address("listed");
+        clean_up(&app.db, &complained);
+        let id = sent_to(app, &complained).await;
+        assert_eq!(
+            post_webhook(app, &dropped(&complained, id, "suppress-complaint")).await,
+            StatusCode::OK
+        );
+        assert_eq!(row(&app.db, id).await.0, "failed");
+        assert_eq!(
+            suppression(&app.db, &complained).await.as_deref(),
+            Some("complaint")
+        );
     });
 }

@@ -123,16 +123,20 @@ fn timestamp_fresh(timestamp: &str, now: i64) -> bool {
 }
 
 /// What an event asks the kernel to record, if anything.
-/// Mailgun also reports a permanent failure for an address it suppressed
-/// itself (`suppress-complaint` is an earlier complaint; `suppress-unsubscribe`
-/// an unsubscribe from Mailgun's own list, not a dead address), for a message
-/// it gave up retrying (`old`), and for a block by the receiving provider
-/// (`espblock`). None of the last three says the address does not exist.
+///
+/// Mailgun also reports a permanent failure when it did not deliver for a
+/// reason of its own: an address on its own list (`suppress-complaint`, an
+/// earlier complaint; `suppress-unsubscribe`), a message it gave up retrying
+/// (`old`), a block by the receiving provider (`espblock`). The message failed
+/// all the same, so it is recorded as dropped; none of these says the address
+/// does not exist, so none suppresses it as a bounce.
 fn feedback_of(event: &EventData) -> Option<Feedback> {
     match event.event.as_str() {
         "failed" if event.severity == "permanent" => match event.reason.as_str() {
-            "suppress-complaint" => Some(Feedback::Complaint),
-            "suppress-unsubscribe" | "old" | "espblock" => None,
+            "suppress-complaint" => Some(Feedback::Dropped { complained: true }),
+            "suppress-unsubscribe" | "old" | "espblock" => {
+                Some(Feedback::Dropped { complained: false })
+            }
             _ => Some(Feedback::HardBounce),
         },
         "complained" => Some(Feedback::Complaint),
@@ -204,6 +208,14 @@ async fn mailgun(State(state): State<AppState>, body: Bytes) -> Response {
     let detail = match feedback {
         Feedback::HardBounce => bounce_detail(event),
         Feedback::Complaint => "reported as spam".to_string(),
+        // Mailgun's reason says why it did not deliver; keep it in front.
+        Feedback::Dropped { .. } => match bounce_detail(event) {
+            detail if detail == event.reason => detail,
+            detail => {
+                let reason: String = event.reason.chars().filter(|c| !c.is_control()).collect();
+                format!("{reason}: {detail}")
+            }
+        },
     };
     match mail_log::record_feedback(state.db(), feedback, address, outbox_id, &detail).await {
         Ok(()) => {
@@ -341,10 +353,14 @@ mod tests {
         );
         assert_eq!(
             feedback_of(&permanent("suppress-complaint")),
-            Some(Feedback::Complaint)
+            Some(Feedback::Dropped { complained: true })
         );
         for reason in ["suppress-unsubscribe", "old", "espblock"] {
-            assert_eq!(feedback_of(&permanent(reason)), None, "{reason}");
+            assert_eq!(
+                feedback_of(&permanent(reason)),
+                Some(Feedback::Dropped { complained: false }),
+                "{reason}"
+            );
         }
     }
 

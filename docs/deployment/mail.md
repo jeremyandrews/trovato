@@ -150,14 +150,16 @@ The webhook has its own rate limit bucket, `mail_webhook`, 600 requests a
 minute per client IP (`TROVATO_RATE_LIMIT_MAIL_WEBHOOK` changes it), so a
 burst of bounces after a large send is not refused as form spam.
 
-A permanent failure (except Mailgun's reasons `suppress-unsubscribe`, `old`
-and `espblock`, which are ignored, and `suppress-complaint`, which counts as a
-complaint) fails the message it names, by its `Message-ID`
+A permanent failure fails the message it names, by its `Message-ID`
 (`outbox-<id>@<sending domain>`) and only when it was sent to the reported
-address, with "hard bounce: <code> <reason>". A complaint stamps the message
-and leaves it sent. Both put the address on the suppression list; a hard
-bounce replaces an earlier complaint, and nothing replaces a hard bounce or an
-address added by hand.
+address, with "hard bounce: <code> <reason>", and suppresses the address.
+When Mailgun's reason says it did not deliver for a reason of its own
+(`suppress-unsubscribe`, `suppress-complaint`, `old` when it gave up
+retrying, `espblock`), the message fails with "not delivered: <reason>" and
+the address is not suppressed as a bounce (`suppress-complaint` records a
+complaint). A complaint stamps the message, leaves it sent and suppresses
+bulk mail. A hard bounce replaces an earlier complaint on the list;
+nothing replaces a hard bounce or an address added by hand.
 
 ## The mail log pages
 
