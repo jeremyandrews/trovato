@@ -93,6 +93,8 @@ pub fn ensure_reserved_paths_unclaimed(menus: &[MenuDefinition]) -> anyhow::Resu
 struct SitemapRow {
     id: uuid::Uuid,
     changed: i64,
+    #[sqlx(rename = "type")]
+    item_type: String,
 }
 
 /// Row type for URL alias lookup.
@@ -259,6 +261,11 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
                 .into_response();
         }
     };
+    // A type with no standalone page is not an address to list (B306).
+    let items: Vec<SitemapRow> = items
+        .into_iter()
+        .filter(|row| state.content_types().has_page(&row.item_type))
+        .collect();
 
     // Bulk-load URL aliases for item sources so we can emit friendly URLs.
     // The blog's own aliases only (hosted tenancy part 5): another blog's
