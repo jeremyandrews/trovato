@@ -936,6 +936,17 @@ pub const LINKS: &[Link] = &[
             "The mail this blog sent: whether each message was sent, bounced or stopped.",
         )
     },
+    Link {
+        also: &["/admin/reports/page-not-found/settings"],
+        synonyms: &["404", "not found", "broken links", "missing pages"],
+        ..page(
+            Reports,
+            "Page not found",
+            "/admin/reports/page-not-found",
+            AnyPermission(&["access site reports", "administer site"]),
+            "Addresses visitors requested that the site could not find, most frequent first.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what
