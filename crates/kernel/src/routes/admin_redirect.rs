@@ -338,20 +338,36 @@ async fn load_redirect(state: &AppState, id: uuid::Uuid) -> Result<RedirectModel
 /// Add redirect form.
 ///
 /// GET /admin/config/redirects/add
-async fn add_redirect_form(State(state): State<AppState>, session: Session) -> Response {
+///
+/// `source` and `language` prefill the form, from the 404 report's "Create
+/// redirect" link: the source is canonicalized the way a save would store it,
+/// and the language is checked against the site's known languages. Either one
+/// invalid or absent leaves the form exactly as blank as it always was.
+async fn add_redirect_form(
+    State(state): State<AppState>,
+    session: Session,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     let user = match require_permission(&state, &session, ADMINISTER).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    render_redirect_form(
-        &state,
-        &session,
-        &user,
-        None,
-        &RedirectValues::default(),
-        &[],
-    )
-    .await
+    let mut values = RedirectValues::default();
+    if let Some(source) = params
+        .get("source")
+        .and_then(|s| crate::services::redirect::canonicalize_source(s).ok())
+    {
+        values.source = source;
+    }
+    if let Some(language) = params.get("language").filter(|lang| {
+        state
+            .known_languages()
+            .iter()
+            .any(|known| known.as_str() == lang.as_str())
+    }) {
+        values.language = language.clone();
+    }
+    render_redirect_form(&state, &session, &user, None, &values, &[]).await
 }
 
 /// Add redirect submit.
