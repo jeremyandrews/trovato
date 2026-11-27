@@ -1336,6 +1336,33 @@
         margin-block-end: var(--space-5);
     }
 
+    /* A filter form the form templates draw (routes::admin_list::forms):
+       its fields, its button and the Clear link sit in one row. */
+    .filter-form[data-form-service] {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        gap: var(--space-3);
+    }
+
+    .filter-form[data-form-service] > .form-item {
+        display: grid;
+        gap: var(--space-1);
+        margin-block-end: 0;
+        min-inline-size: 0;
+        max-inline-size: 100%;
+    }
+
+    .filter-form[data-form-service] label {
+        font-weight: 650;
+        font-size: var(--step--1);
+    }
+
+    .filter-form[data-form-service] select,
+    .filter-form[data-form-service] input {
+        min-inline-size: 10rem;
+    }
+
     .filter-row {
         display: flex;
         flex-wrap: wrap;

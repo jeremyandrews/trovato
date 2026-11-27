@@ -1978,6 +1978,27 @@ impl AdminText {
         crate::i18n::ui_html(self.locale.as_deref(), &self.lang, source, args)
     }
 
+    /// `message` translated, as plain text (a form's button label, which
+    /// the form template escapes).
+    pub fn message(&self, message: &crate::i18n::UiMessage) -> String {
+        message.text(self.locale.as_deref(), &self.lang)
+    }
+
+    /// `source` translated, placeholders filled from `args`, as plain text
+    /// for a form built in Rust (the form template escapes it).
+    pub fn text(&self, source: &str, args: &[(&str, &str)]) -> String {
+        let args: Vec<(String, String)> = args
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        crate::i18n::translate(
+            self.locale.as_deref(),
+            &self.lang,
+            &crate::i18n::Message::new(source),
+            &args,
+        )
+    }
+
     /// Run a render (a form's) with `t` translating into this language.
     pub fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
         crate::i18n::scope(&self.lang, f)

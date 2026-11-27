@@ -1,21 +1,27 @@
-//! Admin routes for URL alias management.
+//! Admin routes for URL alias management. Every form here goes through
+//! `FormService` (`admin_form`): the add and edit form, the list's filter and
+//! sort, and each row's Delete button.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tower_sessions::Session;
 
-use crate::form::csrf::generate_csrf_token;
-use crate::models::{CreateUrlAlias, UpdateUrlAlias, UrlAlias};
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
+use crate::models::{CreateUrlAlias, UpdateUrlAlias, UrlAlias, User};
 use crate::state::AppState;
 
-use super::admin_list::{ListQuery, PER_PAGE};
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_list::{self, ListQuery, PER_PAGE};
 use super::helpers::{
-    CsrfOnlyForm, render_admin_template, render_not_found, render_server_error, require_csrf,
-    require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
 };
+
+/// The add and edit form.
+const ALIAS_FORM_ID: &str = "url_alias_form";
 
 /// The alias listing's sortable columns: key and SQL.
 const ALIAS_SORTS: &[(&str, &str)] = &[
@@ -26,16 +32,161 @@ const ALIAS_SORTS: &[(&str, &str)] = &[
 ];
 
 // =============================================================================
-// Form data
+// Forms
 // =============================================================================
 
-#[derive(Debug, Deserialize)]
-struct UrlAliasFormData {
-    #[serde(rename = "_token")]
-    token: String,
-    source: String,
-    alias: String,
-    language: Option<String>,
+/// The add and edit form, holding `values` (source, alias, language).
+fn alias_form(action: &str, editing: bool, values: [&str; 3]) -> crate::form::Form {
+    let language = if values[2].is_empty() { "en" } else { values[2] };
+    let plain = |e: FormElement| {
+        e.attribute("spellcheck", "false")
+            .attribute("autocapitalize", "none")
+            .attribute("size", "30")
+    };
+    crate::form::Form::new(ALIAS_FORM_ID)
+        .action(action)
+        .element(
+            "source",
+            plain(FormElement::textfield())
+                .title("Source path")
+                .description("The internal path (e.g., /item/uuid)")
+                .default_value(values[0].to_string())
+                .required()
+                .weight(0),
+        )
+        .element(
+            "alias",
+            plain(FormElement::textfield())
+                .title("Alias path")
+                .description("The human-readable URL (e.g., /about-us)")
+                .default_value(values[1].to_string())
+                .required()
+                .weight(1),
+        )
+        .element(
+            "language",
+            plain(FormElement::textfield())
+                .title("Language")
+                .description("Language code for this alias (e.g., en, es, fr)")
+                .default_value(language.to_string())
+                .attribute("size", "10")
+                .weight(2),
+        )
+        .element(
+            "op",
+            FormElement::submit(if editing { "Save changes" } else { "Create alias" }).weight(10),
+        )
+}
+
+/// Draw the add or edit page with `values` and `errors`.
+async fn render_alias_form(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    id: Option<uuid::Uuid>,
+    values: [&str; 3],
+    errors: &[ValidationError],
+) -> Response {
+    let action = match id {
+        Some(id) => format!("/admin/structure/aliases/{id}/edit"),
+        None => "/admin/structure/aliases/add".to_string(),
+    };
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        alias_form(&action, id.is_some(), values),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("form", &form);
+    context.insert("editing", &id.is_some());
+    context.insert("alias", values[1]);
+    context.insert("path", &action);
+    render_admin_template(
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
+        "admin/alias-form.html",
+        context,
+    )
+    .await
+}
+
+/// The submitted source, alias and language, with the problems the built-in
+/// checks find (a required field left empty).
+fn read_alias(posted: &PostedForm) -> ([String; 3], Vec<ValidationError>) {
+    let get = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+    let values = [get("source"), get("alias"), get("language")];
+    let mut errors = Vec::new();
+    if values[0].is_empty() {
+        errors.push(ValidationError::field("source", "Source path is required."));
+    }
+    if values[1].is_empty() {
+        errors.push(ValidationError::field("alias", "Alias path is required."));
+    }
+    (values, errors)
+}
+
+/// Check and save a submission of the add (`id` none) or edit form.
+async fn save_alias(
+    state: AppState,
+    session: Session,
+    posted: PostedForm,
+    id: Option<uuid::Uuid>,
+) -> Response {
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let (values, errors) = read_alias(&posted);
+    match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let shown = [values[0].as_str(), values[1].as_str(), values[2].as_str()];
+            return render_alias_form(&state, &session, &user, id, shown, &errors).await;
+        }
+        Err(Err(response)) => return response,
+    }
+    let [source, alias, language] = values;
+    let language = (!language.is_empty()).then_some(language);
+    match id {
+        None => {
+            let input = CreateUrlAlias {
+                source,
+                alias,
+                language,
+                stage_id: Some(crate::models::stage::LIVE_STAGE_ID),
+            };
+            match state.aliases().create(input).await {
+                Ok(_) => Redirect::to("/admin/structure/aliases").into_response(),
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to create url alias");
+                    render_server_error("Failed to create URL alias. The alias may already exist.")
+                }
+            }
+        }
+        Some(alias_id) => {
+            let input = UpdateUrlAlias {
+                source: Some(source),
+                alias: Some(alias),
+                language,
+                stage_id: None,
+            };
+            match state.aliases().update(alias_id, input).await {
+                Ok(Some(_)) => Redirect::to("/admin/structure/aliases").into_response(),
+                Ok(None) => render_not_found(),
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to update url alias");
+                    render_server_error("Failed to update URL alias.")
+                }
+            }
+        }
+    }
 }
 
 /// Alias display struct for templates.
@@ -60,9 +211,10 @@ async fn list_aliases(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let query = ListQuery::from_params(&params);
     let sort = query.sort(ALIAS_SORTS, ("created", true));
@@ -98,50 +250,57 @@ async fn list_aliases(
         })
         .collect();
 
-    let csrf_token = generate_csrf_token(&session).await;
-
-    let mut context = tera::Context::new();
-    context.insert(
-        "list",
-        &query.view(total, aliases_display.len(), Some(&sort)),
-    );
-    context.insert("aliases", &aliases_display);
-    context.insert("csrf_token", &csrf_token);
-    context.insert("path", "/admin/structure/aliases");
-
-    render_admin_template(
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let rows = aliases_display
+        .iter()
+        .map(|a| {
+            RowForm::delete(
+                format!("/admin/structure/aliases/{}/delete", a.id),
+                text.text("Delete {name}", &[("name", &a.alias)]),
+                text.text("Are you sure you want to delete this alias?", &[]),
+            )
+        })
+        .collect();
+    let row_forms = match admin_form::row_forms(&state, &session, &user, rows).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    let view = query.view(total, aliases_display.len(), Some(&sort));
+    let list_forms = match admin_list::forms(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/aliases.html",
-        context,
+        &session,
+        &user,
+        &view,
+        "/admin/structure/aliases",
+        &text.text("Filter URL aliases", &[]),
+        vec![admin_list::text_filter("Alias or source contains", &view.q)],
     )
     .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
+    context.insert("aliases", &aliases_display);
+    context.insert("row_forms", &row_forms);
+    context.insert("path", "/admin/structure/aliases");
+
+    render_admin_template(&state, &viewer, "admin/aliases.html", context).await
 }
 
 /// Add URL alias form.
 ///
 /// GET /admin/structure/aliases/add
 async fn add_alias_form(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    let csrf_token = generate_csrf_token(&session).await;
-
-    let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
-    context.insert("action", "/admin/structure/aliases/add");
-    context.insert("editing", &false);
-    context.insert("values", &serde_json::json!({}));
-    context.insert("path", "/admin/structure/aliases/add");
-
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/alias-form.html",
-        context,
-    )
-    .await
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_alias_form(&state, &session, &user, None, ["", "", ""], &[]).await
 }
 
 /// Add URL alias submit.
@@ -150,31 +309,9 @@ async fn add_alias_form(State(state): State<AppState>, session: Session) -> Resp
 async fn add_alias_submit(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<UrlAliasFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    let input = CreateUrlAlias {
-        source: form.source,
-        alias: form.alias,
-        language: form.language,
-        stage_id: Some(crate::models::stage::LIVE_STAGE_ID),
-    };
-
-    match state.aliases().create(input).await {
-        Ok(_) => Redirect::to("/admin/structure/aliases").into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create url alias");
-            render_server_error("Failed to create URL alias. The alias may already exist.")
-        }
-    }
+    save_alias(state, session, PostedForm(pairs), None).await
 }
 
 /// Edit URL alias form.
@@ -185,9 +322,10 @@ async fn edit_alias_form(
     session: Session,
     Path(alias_id): Path<uuid::Uuid>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let alias = match UrlAlias::find_by_id(state.db(), alias_id).await {
         Ok(Some(alias)) => alias,
@@ -197,31 +335,13 @@ async fn edit_alias_form(
             return render_server_error("Failed to load URL alias.");
         }
     };
-
-    let csrf_token = generate_csrf_token(&session).await;
-
-    let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
-    context.insert(
-        "action",
-        &format!("/admin/structure/aliases/{alias_id}/edit"),
-    );
-    context.insert("editing", &true);
-    context.insert(
-        "values",
-        &serde_json::json!({
-            "source": alias.source,
-            "alias": alias.alias,
-            "language": alias.language,
-        }),
-    );
-    context.insert("path", &format!("/admin/structure/aliases/{alias_id}/edit"));
-
-    render_admin_template(
+    render_alias_form(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/alias-form.html",
-        context,
+        &session,
+        &user,
+        Some(alias_id),
+        [&alias.source, &alias.alias, &alias.language],
+        &[],
     )
     .await
 }
@@ -233,32 +353,9 @@ async fn edit_alias_submit(
     State(state): State<AppState>,
     session: Session,
     Path(alias_id): Path<uuid::Uuid>,
-    Form(form): Form<UrlAliasFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    let input = UpdateUrlAlias {
-        source: Some(form.source),
-        alias: Some(form.alias),
-        language: form.language,
-        stage_id: None,
-    };
-
-    match state.aliases().update(alias_id, input).await {
-        Ok(Some(_)) => Redirect::to("/admin/structure/aliases").into_response(),
-        Ok(None) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to update url alias");
-            render_server_error("Failed to update URL alias.")
-        }
-    }
+    save_alias(state, session, PostedForm(pairs), Some(alias_id)).await
 }
 
 /// Delete URL alias.
@@ -268,14 +365,17 @@ async fn delete_alias(
     State(state): State<AppState>,
     session: Session,
     Path(alias_id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     match state.aliases().delete(alias_id).await {

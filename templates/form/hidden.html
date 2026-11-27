@@ -1,1 +1,7 @@
+{#- A field the form sends unseen. One repeated on a page (a row button's, a
+    confirmed `ids[]`) names itself with its `name` attribute and takes no id. -#}
+{%- if element.attributes and element.attributes.name -%}
+<input type="hidden" name="{{ element.attributes.name }}" value="{{ element.default_value | default(value='') }}">
+{%- else -%}
 <input type="hidden" id="{{ name }}" name="{{ name }}" value="{{ element.default_value | default(value='') }}">
+{%- endif -%}

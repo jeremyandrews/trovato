@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use crate::form::{Form, FormElement};
 use serde::Serialize;
 
 /// Rows per page on a paged admin listing.
@@ -209,6 +210,103 @@ pub struct ListView {
     pub query: String,
     /// The parameters a sort button keeps: everything but the sort and page.
     pub keep_for_sort: Vec<(String, String)>,
+}
+
+/// A listing's two GET forms, built by `FormService` and drawn by the form
+/// templates: `filter` (its fields, the Filter button, the sort kept, a
+/// Clear link once filtered) and `sort` (the hidden form the column sort
+/// buttons submit, keeping the filters). A template prints both as they are.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ListForms {
+    /// The filter form; empty when the listing has no filter.
+    pub filter: String,
+    /// The form the sort buttons submit.
+    pub sort: String,
+}
+
+/// The text filter every listing offers first: a search field named `q`.
+pub fn text_filter(label: &str, value: &str) -> (String, FormElement) {
+    (
+        "q".to_string(),
+        FormElement::input("search")
+            .title(label)
+            .default_value(serde_json::Value::String(value.to_string()))
+            .attribute("size", "20"),
+    )
+}
+
+/// Build the filter and sort forms of the listing at `action`. `filters` are
+/// the filter's fields in order (a [`text_filter`] first, then selects);
+/// none leaves the listing with only the sort form. `label` names the filter
+/// form ("Filter content"), translated.
+pub async fn forms(
+    state: &crate::state::AppState,
+    session: &tower_sessions::Session,
+    user: &crate::models::User,
+    view: &ListView,
+    action: &str,
+    label: &str,
+    filters: Vec<(String, FormElement)>,
+) -> Result<ListForms, axum::response::Response> {
+    use super::admin_form;
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let mut forms = ListForms::default();
+    if !filters.is_empty() {
+        let mut form = Form::new("admin_list_filter")
+            .action(action)
+            .attribute("id", "list-filter")
+            .attribute("class", "filter-form")
+            .attribute("role", "search")
+            .attribute("aria-label", label);
+        let mut weight = 0;
+        for (name, element) in filters {
+            form = form.element(name, element.weight(weight));
+            weight += 1;
+        }
+        if !view.sort_param.is_empty() {
+            form = form.element(
+                "sort",
+                FormElement::hidden()
+                    .default_value(serde_json::Value::String(view.sort_param.clone()))
+                    .attribute("name", "sort")
+                    .weight(weight),
+            );
+        }
+        form = form.element(
+            "filter",
+            FormElement::submit("Filter")
+                .attribute("class", "button button--secondary")
+                .weight(weight + 1),
+        );
+        if view.filtered {
+            form = form.element(
+                "clear",
+                FormElement::markup(format!(
+                    r#"<a class="filter-clear" href="{}">{}</a>"#,
+                    crate::i18n::data_html(action),
+                    text.html("Clear filter", &[]),
+                ))
+                .weight(weight + 2),
+            );
+        }
+        forms.filter = admin_form::render_get(state, session, user, form).await?;
+    }
+    let mut sort = Form::new("admin_list_sort")
+        .action(action)
+        .attribute("id", "list-sort")
+        .attribute("hidden", "hidden");
+    for (weight, (name, value)) in view.keep_for_sort.iter().enumerate() {
+        sort = sort.element(
+            format!("keep{weight}"),
+            FormElement::hidden()
+                .default_value(serde_json::Value::String(value.clone()))
+                .attribute("name", name.as_str())
+                .weight(weight as i32),
+        );
+    }
+    forms.sort = admin_form::render_get(state, session, user, sort).await?;
+    Ok(forms)
 }
 
 /// Sort `rows` in memory by the key `sort` names; `keys` gives each allowed

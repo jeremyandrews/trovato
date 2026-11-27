@@ -1390,6 +1390,7 @@ impl ThemeEngine {
         let admin = Self::is_admin_path(&form.action);
         let mut context = tera::Context::new();
         context.insert("form", &Self::marked_form(form));
+        context.insert("built", &form.built);
         context.insert("errors", errors);
         context.insert("libraries", &crate::form::assets::libraries_for(form));
 

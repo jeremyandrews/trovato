@@ -31,11 +31,12 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
-use crate::form::csrf::generate_csrf_token;
 use crate::i18n::UiMessage;
 use crate::state::AppState;
 
-use super::helpers::{get_user_context, render_admin_template, require_login};
+use super::helpers::{
+    get_user_context, render_admin_template, render_error, require_login,
+};
 
 /// The query marker a form adds to its action to ask first.
 pub const CONFIRM_MARKER: &str = "confirm";
@@ -71,6 +72,10 @@ struct Pending {
     label: Words,
     /// Where Cancel goes: the page the form was on.
     cancel: String,
+    /// The build id of the form that asked, whose saved state names the form
+    /// the confirmation stands in for.
+    #[serde(default)]
+    build_id: String,
 }
 
 /// The layer: ask first when the form's action carries the marker.
@@ -157,6 +162,10 @@ fn same_site_path(referer: &str) -> Option<String> {
     (path.starts_with('/') && !path.starts_with("//")).then_some(path)
 }
 
+/// The fields the confirmation does not send on: the asking form's own token
+/// and build id (the page's form has its own) and the question.
+const SKIPPED: &[&str] = &["_token", "_form_build_id", "_confirm", "_confirm_label"];
+
 /// What to ask, or `None` when this submission does not need asking.
 fn pending_for(
     path: &str,
@@ -184,10 +193,11 @@ fn pending_for(
         // are words of this site's own form, shown as they came.
         return Some(Pending {
             action: path.to_string(),
-            fields: kept(&["_token", "_confirm", "_confirm_label"]),
+            fields: kept(SKIPPED),
             question,
             label,
             cancel,
+            build_id: field(fields, "_form_build_id").unwrap_or_default().to_string(),
         });
     }
     // Conditional: a bulk form asks only for its destructive action.
@@ -201,7 +211,8 @@ fn pending_for(
     }
     Some(Pending {
         action: path.to_string(),
-        fields: kept(&["_token", "_confirm", "_confirm_label"]),
+        fields: kept(SKIPPED),
+        build_id: field(fields, "_form_build_id").unwrap_or_default().to_string(),
         question: Words::Message(
             UiMessage::new("Delete {count} selected item? This cannot be undone.").plural(
                 "Delete {count} selected items? This cannot be undone.",
@@ -217,20 +228,46 @@ fn pending_for(
 
 /// `GET /admin/confirm`: the waiting action, with the button that does it.
 async fn confirm_page(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_login(&state, &session).await {
-        return redirect;
-    }
+    let account = match require_login(&state, &session).await {
+        Ok(account) => account,
+        Err(redirect) => return redirect,
+    };
     let pending: Option<Pending> = session.get(PENDING_KEY).await.ok().flatten();
     let Some(pending) = pending else {
         // Nothing is waiting (already done, or the session ended).
         return Redirect::to("/admin").into_response();
     };
+    // The form that asked, as the kernel built it for this person: the
+    // confirmation stands in for it and for nothing else.
+    let Some(asked) = state.forms().recall(&pending.build_id, account.id).await else {
+        return render_error("The form has expired. Reload the page and try again.");
+    };
     let user = get_user_context(&session, &state).await;
-    let csrf_token = generate_csrf_token(&session).await;
+    let label = match &pending.label {
+        Words::Text(s) => s.clone(),
+        Words::Message(m) => {
+            let text = super::admin_nav::AdminText::for_page(&state, &user, CONFIRM_PATH).await;
+            text.message(m)
+        }
+    };
+    let form = match super::admin_form::confirm_form(
+        &state,
+        &session,
+        &account,
+        &pending.action,
+        &pending.fields,
+        &label,
+        &asked.form_id,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
     let mut context = tera::Context::new();
     context.insert("path", CONFIRM_PATH);
     context.insert("pending", &pending);
-    context.insert("csrf_token", &csrf_token);
+    context.insert("form", &form);
     render_admin_template(&state, &user, "admin/confirm.html", context).await
 }
 

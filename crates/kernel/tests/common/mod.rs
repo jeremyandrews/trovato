@@ -1507,6 +1507,38 @@ pub fn form_build_id(html: &str, form_id: &str) -> String {
     input_value_in(form, "_form_build_id").expect("the form carries a build id")
 }
 
+/// Every `<input>` of the `<form>` whose id is `form_id` on `html`, its name
+/// and value urlencoded, as a browser posts the form unchanged: its token,
+/// its build id, its hidden fields and its text fields' values. A row's
+/// Delete button (`row-action-N`) and the confirmation page's form
+/// (`admin_confirm`) post exactly this.
+///
+/// # Panics
+///
+/// Panics when the page has no such form.
+pub fn served_fields(html: &str, form_id: &str) -> String {
+    let form = form_in(html, form_id).unwrap_or_else(|| panic!("no form {form_id} on the page"));
+    let mut pairs = Vec::new();
+    let mut rest = form;
+    while let Some(at) = rest.find("<input") {
+        let Some(len) = rest[at..].find('>') else {
+            break;
+        };
+        let tag = &rest[at..=at + len];
+        if let Some(n) = tag.find(r#"name=""#) {
+            let name = &tag[n + 6..n + 6 + tag[n + 6..].find('"').unwrap_or(0)];
+            let value = input_value_in(tag, name).unwrap_or_default();
+            pairs.push(format!(
+                "{}={}",
+                urlencoding::encode(name),
+                urlencoding::encode(&value)
+            ));
+        }
+        rest = &rest[at + len..];
+    }
+    pairs.join("&")
+}
+
 /// `_token=…&_form_build_id=…` for the form `form_id` on `html`, urlencoded,
 /// to start a submission body with.
 ///

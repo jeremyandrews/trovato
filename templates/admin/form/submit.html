@@ -7,6 +7,11 @@
 {%- set attrs = b::attrs(element=element) -%}
 {%- if errors is defined %}{% set errs = errors %}{% else %}{% set errs = [] %}{% endif -%}
 {%- if element.default_value is defined %}{% set dv = element.default_value %}{% else %}{% set dv = "" %}{% endif -%}
+{%- if element.attributes and element.attributes.class %}
+{#- A button with its own look (a row's Delete link button) stands alone. -#}
+<button type="submit" name="{{ name }}" class="{{ element.attributes.class }}"{% if element.disabled %} disabled{% endif %}{{ attrs | safe }}>{{ t(s=element.value | default(value="Submit")) }}</button> {# SAFE: attrs is admin/macros/builder.html output, every value escaped #}
+{%- else %}
 <div class="form-actions">
     <button type="submit" id="{{ name }}" name="{{ name }}" class="form-submit button button--primary"{% if element.disabled %} disabled{% endif %}{{ attrs | safe }}>{{ t(s=element.value | default(value="Submit")) }}</button> {# SAFE: attrs is admin/macros/builder.html output, every value escaped #}
 </div>
+{%- endif %}

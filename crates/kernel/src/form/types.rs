@@ -58,6 +58,12 @@ pub struct Form {
     /// one in its `X-CSRF-Token` header. Empty when the form has no AJAX.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ajax_token: String,
+
+    /// Whether `FormService::build` built this form. Set by the build and
+    /// never serialized, so a plugin cannot claim it; the renderer marks a
+    /// built form (`data-form-service`) and a test walks every page for it.
+    #[serde(skip)]
+    pub built: bool,
 }
 
 impl Form {
@@ -76,6 +82,7 @@ impl Form {
             dirty: false,
             libraries: Vec::new(),
             ajax_token: String::new(),
+            built: false,
         }
     }
 

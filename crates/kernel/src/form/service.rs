@@ -52,7 +52,12 @@ impl FormService {
         state: &RequestState,
         mut form_state: FormState,
     ) -> Result<Form> {
-        form.token = generate_csrf_token(session).await;
+        // A GET form (a filter, a search) sends its values in the address:
+        // it carries no token and keeps no state, but plugins still alter it.
+        let get = form.method.eq_ignore_ascii_case("get");
+        if !get {
+            form.token = generate_csrf_token(session).await;
+        }
         let (form_id, build_id, token) = (
             form.form_id.clone(),
             form.form_build_id.clone(),
@@ -87,6 +92,11 @@ impl FormService {
             }
         }
 
+        if get {
+            form.method = "get".to_string();
+            form.built = true;
+            return Ok(form);
+        }
         if form.uses_ajax() {
             form.ajax_token = generate_csrf_token(session).await;
         }
@@ -115,6 +125,7 @@ impl FormService {
             warn!(error = %e, "failed to save form state");
         }
 
+        form.built = true;
         Ok(form)
     }
 
