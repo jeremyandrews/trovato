@@ -392,13 +392,13 @@ fn file_line(id: Uuid, owner: Uuid, path: &str, created: i64) -> serde_json::Val
     })
 }
 
-/// Deleting a `file` record unregisters the `file_managed` row, but unlike
-/// the admin delete button, never touches the bytes on disk: import never
-/// writes, moves or removes a byte it did not place there itself, and the
-/// bytes are not transactional, so removing them inside the import's
-/// transaction could not be rolled back if a later line failed.
+/// Deleting a `file` record unregisters the `file_managed` row and removes
+/// the bytes behind it, once the import's transaction has committed: a row
+/// kept with no bytes still denies access as a managed file would, but bytes
+/// left behind with no row are unmanaged and served to anyone, so the bytes
+/// are never the ones left outliving the row.
 #[test]
-fn a_deleted_file_unregisters_the_row_but_leaves_the_bytes_on_disk() {
+fn a_deleted_file_unregisters_the_row_and_removes_the_bytes() {
     run_test(async {
         let app = shared_app().await;
         let owner = author(app, "b310_file").await;
@@ -421,16 +421,90 @@ fn a_deleted_file_unregisters_the_row_but_leaves_the_bytes_on_disk() {
         );
 
         let root = app.state.files().local_dir().unwrap();
-        let bytes = tokio::fs::read(root.join(&path))
-            .await
-            .expect("the bytes are still on disk");
-        assert_eq!(bytes, FILE_BODY);
+        assert!(
+            tokio::fs::metadata(root.join(&path)).await.is_err(),
+            "the bytes are gone too, once the row that gated access to them is"
+        );
 
         let again = run(app, &[delete_line("file", id)], false)
             .await
             .expect("rerun");
         assert_eq!(again.of("file").unchanged, 1);
         assert_eq!(again.changes(), 0);
+    });
+}
+
+/// `--dry-run` deletes nothing: not the row, and not the bytes behind it
+/// either, because the bytes are only removed once the transaction that
+/// unregistered the row has actually committed.
+#[test]
+fn a_dry_run_file_delete_leaves_the_row_and_the_bytes() {
+    run_test(async {
+        let app = shared_app().await;
+        let owner = author(app, "b310_file").await;
+        let id = Uuid::now_v7();
+        let path = scratch_path("dry.txt");
+        place_file(app, &path, FILE_BODY).await;
+        forget_rows(app, "file_managed", vec![id]);
+
+        run(app, &[file_line(id, owner, &path, Y2014)], false)
+            .await
+            .expect("set up");
+
+        let report = run(app, &[delete_line("file", id)], true)
+            .await
+            .expect("dry run");
+        assert_eq!(report.of("file").deleted, 1, "{report:?}");
+        assert!(row_exists(app, "file_managed", id).await, "the row stayed");
+
+        let root = app.state.files().local_dir().unwrap();
+        let bytes = tokio::fs::read(root.join(&path))
+            .await
+            .expect("the bytes stayed too");
+        assert_eq!(bytes, FILE_BODY);
+    });
+}
+
+/// A `file` record on a later line of the same import, registering new bytes
+/// at the exact path a `delete` just freed, keeps those bytes: the delete's
+/// post-commit storage cleanup checks for a new claim on the same path
+/// before removing anything, so it never deletes bytes a later line in the
+/// same file just put to use.
+#[test]
+fn a_reclaimed_path_keeps_its_bytes_after_the_delete_that_freed_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let owner = author(app, "b310_file").await;
+        let old_id = Uuid::now_v7();
+        let new_id = Uuid::now_v7();
+        let path = scratch_path("reused.txt");
+        place_file(app, &path, FILE_BODY).await;
+        forget_rows(app, "file_managed", vec![old_id, new_id]);
+
+        run(app, &[file_line(old_id, owner, &path, Y2014)], false)
+            .await
+            .expect("set up");
+
+        let report = run(
+            app,
+            &[
+                delete_line("file", old_id),
+                file_line(new_id, owner, &path, Y2015),
+            ],
+            false,
+        )
+        .await
+        .expect("delete and re-register the same path");
+        assert_eq!(report.of("file").deleted, 1);
+        assert_eq!(report.of("file").created, 1);
+        assert!(!row_exists(app, "file_managed", old_id).await);
+        assert!(row_exists(app, "file_managed", new_id).await);
+
+        let root = app.state.files().local_dir().unwrap();
+        let bytes = tokio::fs::read(root.join(&path))
+            .await
+            .expect("the bytes the new row points at are still there");
+        assert_eq!(bytes, FILE_BODY);
     });
 }
 

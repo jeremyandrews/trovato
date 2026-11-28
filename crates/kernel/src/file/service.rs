@@ -888,12 +888,14 @@ impl FileService {
     ///
     /// `trovato import`'s `delete` record uses this, not [`Self::delete`]:
     /// storage deletion is not transactional (there is no rolling it back),
-    /// so running it inside the import's transaction could leave bytes gone
-    /// after a later line fails and the whole import rolls back. It is also
-    /// the same asymmetry the `file` record's own create keeps: import never
-    /// writes, moves or removes a byte of a file it did not place on disk
-    /// itself (`docs/design/import.md`, "file"). `file_reference` rows for
-    /// any item that referenced it cascade, as they do for [`Self::delete`].
+    /// so running it inside the import's transaction could remove bytes a
+    /// later line's failure then has no way to put back. The caller queues
+    /// the bytes for removal once the whole import's transaction has
+    /// committed instead (`import::Run::file_bytes_to_remove`), so a rolled
+    /// back import never removes a byte, and a committed one still ends up
+    /// with no bytes kept behind a row that no longer exists to gate access
+    /// to them. `file_reference` rows for any item that referenced it
+    /// cascade, as they do for [`Self::delete`].
     pub async fn delete_row_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,

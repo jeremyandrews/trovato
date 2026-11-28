@@ -24,6 +24,7 @@ use std::io::BufRead;
 
 use anyhow::{Context, Result};
 use sqlx::{Postgres, Transaction};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
@@ -140,6 +141,11 @@ pub(crate) struct Run<'a> {
     /// found already gone. A later create or change naming one of these
     /// fails, for the same reason.
     deleted: HashSet<(&'static str, Uuid)>,
+    /// Storage URIs a `delete` record unregistered the `file_managed` row
+    /// for, removed from storage once the transaction has committed (never
+    /// before: storage deletion cannot be rolled back, and a `file_managed`
+    /// row restored by a rollback must still have its bytes behind it).
+    pub(crate) file_bytes_to_remove: Vec<String>,
 }
 
 /// What became of one record.
@@ -179,6 +185,7 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         role_grants: Vec::new(),
         touched: HashSet::new(),
         deleted: HashSet::new(),
+        file_bytes_to_remove: Vec::new(),
     };
     let mut report = ImportReport {
         dry_run,
@@ -265,6 +272,26 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         .await
         .context("failed to commit the import")?;
 
+    // The `file_managed` rows are gone now, committed; remove the bytes
+    // behind them, unless some other row has since claimed the same storage
+    // path (a later `file` record in this same file, registering new bytes
+    // at a path a `delete` just freed). A storage error here is logged, not
+    // turned into a failure: the row is already gone, and there is nothing
+    // left to roll back to.
+    for uri in std::mem::take(&mut run.file_bytes_to_remove) {
+        let claimed: Option<i32> = sqlx::query_scalar("SELECT 1 FROM file_managed WHERE uri = $1")
+            .bind(&uri)
+            .fetch_optional(state.db())
+            .await
+            .unwrap_or(None);
+        if claimed.is_some() {
+            continue;
+        }
+        if let Err(e) = state.files().storage().delete(&uri).await {
+            warn!(uri = %uri, error = %format!("{e:#}"), "import: failed to delete a file's bytes after its delete record committed");
+        }
+    }
+
     for (user_id, role_id, name) in grants {
         crate::services::role::record_membership(
             state.audit_trail(),
@@ -283,7 +310,8 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             (
                 *t,
                 serde_json::json!({
-                    "created": c.created, "updated": c.updated, "unchanged": c.unchanged
+                    "created": c.created, "updated": c.updated, "unchanged": c.unchanged,
+                    "deleted": c.deleted
                 }),
             )
         })

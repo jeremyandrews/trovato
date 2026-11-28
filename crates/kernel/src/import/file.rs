@@ -173,21 +173,27 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 }
 
 /// Import one `delete` record naming a file: unregister its `file_managed`
-/// row, through [`FileService::delete_row_in`], not [`FileService::delete`],
-/// which also removes the bytes from storage: that is not transactional, and
-/// import never touches bytes it did not place on disk itself. An id that is
+/// row, through [`FileService::delete_row_in`]. A row kept with no bytes
+/// behind it still denies access as a managed file would; a path with bytes
+/// and no row is unmanaged and served to anyone
+/// (`ItemService::file_access`'s `Unmanaged` case), so the bytes are queued
+/// on [`Run::file_bytes_to_remove`] for [`super::import`] to remove once the
+/// transaction has committed, the same ordering [`FileService::delete`]
+/// keeps and for the same reason: never leave bytes exposed with no row
+/// while anything might still roll back and put the row back. An id that is
 /// not a stored file is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_file(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let stored: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM file_managed WHERE id = $1 FOR UPDATE")
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to look up the file")?;
-    if stored.is_none() {
+    let Some(uri) = stored else {
         return Ok(Outcome::Unchanged);
-    }
+    };
     FileService::delete_row_in(&mut run.tx, id).await?;
+    run.file_bytes_to_remove.push(uri);
     Ok(Outcome::Deleted)
 }
