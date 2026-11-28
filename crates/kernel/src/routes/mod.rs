@@ -71,6 +71,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod owned_vocabulary;
 pub mod password_reset;
+pub mod people;
 pub mod plugin_admin;
 pub mod plugin_api;
 pub mod recovery;

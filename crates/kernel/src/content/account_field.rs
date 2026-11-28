@@ -203,11 +203,10 @@ mod tests {
 
     #[test]
     fn an_unreadable_settings_shape_is_read_as_no_fields() {
-        assert_eq!(parse_fields(None), Vec::new());
-        assert_eq!(parse_fields(Some(&serde_json::json!({}))), Vec::new());
-        assert_eq!(
-            parse_fields(Some(&serde_json::json!({"fields": "not an array"}))),
-            Vec::new()
+        assert!(parse_fields(None).is_empty());
+        assert!(parse_fields(Some(&serde_json::json!({}))).is_empty());
+        assert!(
+            parse_fields(Some(&serde_json::json!({"fields": "not an array"}))).is_empty()
         );
     }
 

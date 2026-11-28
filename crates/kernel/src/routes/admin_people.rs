@@ -216,7 +216,7 @@ impl AddFieldFormData {
 
 fn add_field_form(bundle: &Bundle, values: &AddFieldFormData, category_options: Vec<(String, String)>) -> crate::form::Form {
     crate::form::Form::new(bundle.add_form_id())
-        .action(&bundle.fields_path())
+        .action(bundle.fields_path())
         .element(
             "label",
             FormElement::textfield()
@@ -417,7 +417,7 @@ fn field_edit_form(
     cancel: String,
 ) -> crate::form::Form {
     let mut form = crate::form::Form::new(bundle.edit_form_id())
-        .action(&format!("{}/{field_name}/edit", bundle.fields_path()))
+        .action(format!("{}/{field_name}/edit", bundle.fields_path()))
         .element(
             "label",
             FormElement::textfield().title("Label").default_value(values.label.clone()).required().weight(0),
@@ -675,7 +675,7 @@ async fn delete_field_dispatch(
 
     if method == axum::http::Method::GET {
         let form = crate::form::Form::new(bundle.delete_form_id())
-            .action(&format!("{}/{field_name}/delete", bundle.fields_path()))
+            .action(format!("{}/{field_name}/delete", bundle.fields_path()))
             .element("op", FormElement::submit("Delete").weight(0));
         let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
             Ok(html) => html,
@@ -820,7 +820,7 @@ async fn render_profile_type_list(state: &AppState, session: &Session, user: &cr
     let mut delete_forms = serde_json::Map::new();
     for t in types.iter() {
         let delete_form = crate::form::Form::new("profile_type_delete_form")
-            .action(&format!("/admin/config/people/profile-types/{}/delete", t.type_name))
+            .action(format!("/admin/config/people/profile-types/{}/delete", t.type_name))
             .element("op", FormElement::submit("Delete").weight(0));
         match admin_form::render(state, session, user, delete_form, &[]).await {
             Ok(html) => {

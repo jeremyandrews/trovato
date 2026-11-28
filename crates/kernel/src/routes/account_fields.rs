@@ -270,10 +270,10 @@ async fn render_profile_type(
     let Some(t) = applicable_type(type_name, &viewer) else {
         return render_not_found();
     };
-    if t.required {
-        if let Err(e) = UserProfile::create_if_absent(state.db(), user.id, type_name).await {
-            tracing::warn!(error = %e, type_name, "failed to attach a required profile type");
-        }
+    if t.required
+        && let Err(e) = UserProfile::create_if_absent(state.db(), user.id, type_name).await
+    {
+        tracing::warn!(error = %e, type_name, "failed to attach a required profile type");
     }
     let existing = UserProfile::find(state.db(), user.id, type_name)
         .await
@@ -310,7 +310,7 @@ async fn render_profile_type(
     context.insert("profile_label", &t.label);
     if !t.required && existing.is_some() {
         let delete_form = crate::form::Form::new(delete_form_id(type_name))
-            .action(&format!("/user/profile/type/{type_name}/delete"))
+            .action(format!("/user/profile/type/{type_name}/delete"))
             .element(
                 "op",
                 FormElement::submit("Remove this profile").weight(0),

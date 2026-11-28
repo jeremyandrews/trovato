@@ -31,6 +31,7 @@ pub mod owned_vocabulary;
 pub mod page_builder;
 pub mod page_builder_components;
 pub mod page_meta;
+pub mod people_directory;
 pub mod preview;
 pub mod profile_access;
 pub mod profile_type;

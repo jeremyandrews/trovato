@@ -1,0 +1,70 @@
+{% extends "page.html" %}
+
+{% block title %}People{% endblock %}
+
+{% block content %}
+<div style="max-width: 800px; margin: 40px auto; padding: 2rem;">
+    <h1>People</h1>
+
+    {% if fields %}
+    <form method="get" action="/people" class="people-directory__filters">
+        {% for field in fields %}
+        <label>
+            {{ field.label }}
+            <input type="text" name="{{ field.name }}" value="{{ field.value }}">
+        </label>
+        {% endfor %}
+        <label>
+            Sort by
+            <select name="sort">
+                <option value="">Name</option>
+                {% for field in fields %}
+                <option value="{{ field.name }}" {% if sort == field.name %}selected{% endif %}>{{ field.label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            <select name="order">
+                <option value="asc" {% if not descending %}selected{% endif %}>Ascending</option>
+                <option value="desc" {% if descending %}selected{% endif %}>Descending</option>
+            </select>
+        </label>
+        <button type="submit">Filter</button>
+    </form>
+    {% endif %}
+
+    <p>{{ total }} {% if total == 1 %}person{% else %}people{% endif %}</p>
+
+    <table class="table">
+        <thead>
+            <tr>
+                <th scope="col">Name</th>
+                {% for field in fields %}
+                <th scope="col">{{ field.label }}</th>
+                {% endfor %}
+            </tr>
+        </thead>
+        <tbody>
+            {% for account in accounts %}
+            <tr>
+                <td><a href="{{ account.url }}">{{ account.name }}</a></td>
+                {% for value in account.fields %}
+                <td>{{ value }}</td>
+                {% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% if not accounts %}
+    <p>No one matches.</p>
+    {% endif %}
+
+    {% if total_pages > 1 %}
+    <nav class="pager" aria-label="People directory pages">
+        {% for p in range(start=1, end=total_pages + 1) %}
+        <a href="/people?page={{ p }}{% if sort %}&sort={{ sort }}{% endif %}{% if descending %}&order=desc{% endif %}" {% if p == page %}aria-current="page"{% endif %}>{{ p }}</a>
+        {% endfor %}
+    </nav>
+    {% endif %}
+</div>
+{% endblock %}
