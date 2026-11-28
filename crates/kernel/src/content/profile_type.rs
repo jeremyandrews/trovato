@@ -2,9 +2,10 @@
 //! carry one of each, every type its own tab on the profile edit page.
 //!
 //! Stored in `profile_type`, one row per type, cached process-wide the same
-//! way `content::account_field` caches the account field bundle (a plain
+//! way `content::account_field` caches the account field bundle: a plain
 //! `RwLock`, reloaded on write and bumped through `CacheKind::ProfileFields`
-//! for other servers) — writes are an admin action, not a per-request path.
+//! for other servers, since writes are an admin action, not a per-request
+//! path.
 //!
 //! A type's field *values* for one account live in `user_profile`, one row
 //! per `(user_id, profile_type)`; see `models::user_profile`.
@@ -79,8 +80,7 @@ pub fn get(type_name: &str) -> Option<ProfileType> {
 }
 
 /// Every profile type shown on the registration form for an account that
-/// will hold `role_names`: `shown_at_registration` is a separate setting
-/// from `required` — a required type an admin does not want asked about at
+/// from `required`: a required type an admin does not want asked about at
 /// signup is still auto-attached (empty) by [`required_for_roles`], just not
 /// offered here.
 pub fn shown_at_registration(role_names: &[String]) -> Vec<ProfileType> {

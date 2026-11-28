@@ -5,7 +5,7 @@
 //! `GATHER_DENIED_TABLES` refuses `users` outright for any admin-authored ad
 //! hoc query, because an operator choosing which columns a query returns
 //! must never be able to choose a secret one (`pass`, a token). That rule is
-//! not loosened here: this is not an ad hoc query a site builder writes —
+//! not loosened here: this is not an ad hoc query a site builder writes;
 //! the column set is exactly the account fields the registry already
 //! allows an administrator to define (`content::account_field`), read the
 //! same safe way Gather reads an item field
@@ -75,7 +75,7 @@ pub struct DirectoryAccount {
     pub id: Uuid,
     pub name: String,
     /// One value per [`directory_fields`] entry, in the same order, empty
-    /// for a field this account has no value for — so a listing's columns
+    /// for a field this account has no value for, so a listing's columns
     /// line up across every row.
     pub fields: Vec<String>,
 }

@@ -4,7 +4,7 @@
 //! sets a baseline the kernel enforces itself; a plugin's `tap_field_access`
 //! answer, dispatched through the existing
 //! [`crate::content::ItemService::field_access_decisions`] (reused
-//! unmodified — it is keyed by a plain `item_type: &str` with no check that
+//! unmodified: it is keyed by a plain `item_type: &str` with no check that
 //! the name is a real content type, so `"account"` and `"profile:<type>"`
 //! are legitimate callers), can only narrow that baseline further: the two
 //! are combined by AND, deny-wins, the same rule
@@ -15,7 +15,7 @@
 //! Only the "view" operation reads `visibility`: who may *edit* a field is
 //! decided by which route can be reached at all (an account's own owner, or
 //! an administrator) plus whatever a plugin's `tap_field_access` answers for
-//! `"edit"` — there is no separate owner/members/private distinction for
+//! `"edit"`: there is no separate owner/members/private distinction for
 //! writing a field, only for showing it.
 
 use std::collections::HashMap;

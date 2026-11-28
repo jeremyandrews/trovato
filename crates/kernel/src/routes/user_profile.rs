@@ -169,7 +169,7 @@ async fn render_account(
 /// Account fields and profile-type fields `target` carries, as `viewer` may
 /// see them (B292): `(account_fields, profiles)`, each a JSON array ready
 /// for the template. Visibility (`content::profile_access`) is enforced
-/// here, the one place the profile page reads a field's value — a field
+/// here, the one place the profile page reads a field's value: a field
 /// `viewer` may not see is absent from the returned JSON, not merely hidden
 /// by the template.
 async fn profile_fields_context(
@@ -219,7 +219,7 @@ async fn profile_fields_context(
 }
 
 /// The fields of `defs` that `viewer` may see on the account owned by
-/// `owner_id`, with `values`, each `{name, label, value}` — a `File` field's
+/// `owner_id`, with `values`, each `{name, label, value}`: a `File` field's
 /// value is `{"url": ...}`, served by the matching route under
 /// `file_base_url`; a field with nothing stored is left out.
 async fn display_fields(
@@ -272,7 +272,7 @@ async fn display_fields(
 /// streamed as its original bytes: the one place a profile's own file
 /// serving lives, deliberately apart from the item-centric `/files/` route
 /// (`routes::file`, `routes::image_style`) and the ownership model it
-/// enforces (`ItemService::file_access`) — accounts are not items, and a
+/// enforces (`ItemService::file_access`): accounts are not items, and a
 /// public or members-only avatar must be visible to someone who is neither
 /// the uploader nor viewing through an item. On-the-fly image style
 /// derivatives (B292 scope note) are not generated here; the original is

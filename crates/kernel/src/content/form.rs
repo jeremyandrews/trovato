@@ -285,8 +285,8 @@ impl FormBuilder {
     /// modes do not hide, keyed by name, in field order.
     ///
     /// Extracted out of [`Self::build`] so a form with no title, status
-    /// checkbox or revision log — the account and profile-type forms (B292)
-    /// — can render its fields exactly as an item form does, through the one
+    /// checkbox or revision log (the account and profile-type forms, B292)
+    /// can render its fields exactly as an item form does, through the one
     /// [`Self::widget`] match and the one `visible_when` wrapper, without
     /// an `Item` to read a title or stage from.
     pub(crate) fn field_set_elements(

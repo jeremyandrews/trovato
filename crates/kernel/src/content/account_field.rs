@@ -13,7 +13,7 @@
 //! The values an account's fields hold are stored in the existing
 //! `users.data` column, under a `fields` key (`User::account_field_values`,
 //! `User::set_account_fields`), beside the ad hoc keys already stored there
-//! (`pending_email`, `pending_approval`) — no new column, so no rewrite of
+//! (`pending_email`, `pending_approval`): no new column, so no rewrite of
 //! an existing site's `users` table.
 
 use std::sync::{Arc, LazyLock, RwLock};
@@ -26,8 +26,8 @@ use trovato_sdk::types::FieldDefinition;
 use super::field_bundle::{self, AddFieldError};
 
 /// The `item_type` string this bundle's `tap_field_access` dispatches and
-/// field-access cache entries are keyed under — see
-/// `content::profile_access`.
+/// field-access cache entries are keyed under (see
+/// `content::profile_access`).
 pub const ITEM_TYPE_KEY: &str = "account";
 
 /// The config entity id of the one `account_field_settings` row: it is a

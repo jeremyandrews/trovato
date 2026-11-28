@@ -10,8 +10,8 @@
 -- same way `item_type.settings` is (see `content::account_field`). The
 -- values an account's fields hold live in the existing `users.data` column,
 -- under a `fields` key, beside `pending_email` and the other ad hoc keys
--- already stored there — no new column on `users`, so no rewrite of that
--- table and no migration an existing account notices.
+-- already stored there, so no new column on `users` and no rewrite of that
+-- table, no migration an existing account notices.
 CREATE TABLE account_field_settings (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     settings JSONB NOT NULL DEFAULT '{}'::jsonb,

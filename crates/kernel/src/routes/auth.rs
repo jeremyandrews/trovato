@@ -784,7 +784,7 @@ async fn register_form(State(state): State<AppState>, session: Session) -> Respo
 }
 
 /// The roles a freshly registered account holds: `authenticated user`, the
-/// one every signed-in account carries implicitly — nothing on the
+/// one every signed-in account carries implicitly. Nothing on the
 /// registration form grants any other role, so this is the whole set a
 /// profile type's `roles` can be checked against at signup.
 fn registration_role_names() -> Vec<String> {
@@ -886,7 +886,7 @@ async fn validate_registration_fields(
 
 /// Save a validated registration's account and profile-type field values,
 /// and auto-attach every profile type `required` for `user_id`'s roles that
-/// was not already saved because it is not shown at registration — empty,
+/// was not already saved because it is not shown at registration, empty,
 /// to be filled in from its tab later.
 async fn save_registration_fields(state: &AppState, user_id: uuid::Uuid, fields: RegistrationFields) {
     if let Some(account) = fields.account

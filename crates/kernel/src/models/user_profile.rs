@@ -2,7 +2,7 @@
 //! the type definition (`content::profile_type::ProfileType` holds that).
 //!
 //! One row per `(user_id, profile_type)`, enforced by the table's unique
-//! constraint — an account carries at most one profile of each type.
+//! constraint: an account carries at most one profile of each type.
 //! Deleted with the account (`ON DELETE CASCADE`) and with its type.
 
 use anyhow::{Context, Result};

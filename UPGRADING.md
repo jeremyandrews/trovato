@@ -97,6 +97,54 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Fields on accounts and profile types (B292)
+
+**Who is affected:** nobody, by default. A site that wants member profiles
+(bio, avatar, job role, newsletter choices, any field type items have) now
+configures them instead of a plugin inventing its own table.
+
+**What changed.** Two new, empty-by-default config entities,
+`account_field_settings` (a singleton: the fields every account carries) and
+`profile_type` (zero or more named field bundles an account may carry one of,
+each its own tab on the profile edit page), both reusing the item field
+system verbatim: the same `FieldType`/`FieldDefinition`, cardinality,
+widgets and validation, configured at `/admin/config/people/fields` and
+`/admin/config/people/profile-types`. Two new tables,
+`account_field_settings` and `profile_type` (the definitions), and
+`user_profile` (one row per account per profile type it carries, the
+values); account field values live in the existing `users.data` column,
+under a new `fields` key, so no existing account's row changes shape.
+
+A field's `settings.visibility` (public, members only, or private to the
+account's owner and administrators) is enforced on the profile page
+(`/user/{id}`), the per-field file route (`/user/{id}/field/{name}/file`,
+an avatar's image, say) and the people directory (`/people`) through the
+existing `tap_field_access` seam: a plugin's answer can narrow a field's
+configured visibility further, never widen it.
+
+Registration (`/user/register`) renders account fields and the fields of any
+profile type marked "shown at registration" that applies to a new account's
+role, and refuses a submission missing one marked required, the same way an
+item form refuses a required field. A profile type marked "required"
+(independently of whether it is shown at registration) is auto-attached,
+empty, to every account whose role qualifies; one that is not required is
+added or removed from its own tab at `/user/profile/type/{type}`.
+
+`trovato import` accepts a `user` record's `fields` (account fields) and
+`profiles` (a map of profile type name to its field values); an unknown
+profile type name refuses the whole record. "Download my data" includes
+both. Deleting an account removes its profile rows (`ON DELETE CASCADE`);
+its account field values go with the row, since they live in `users.data`.
+
+**What you will notice.** Nothing, until an administrator adds a field or a
+profile type. `BL-101` (G-USER-PROFILE-NOT-EXTENSIBLE) is fixed.
+
+**Scope note.** An avatar (a `File`-type field) is served at its own
+dedicated route rather than through image styles' on-the-fly derivatives:
+the existing derivative pipeline is wired to the item-centric file
+ownership model, and extending it was out of scope for this change. The
+original file is always served; resizing it is left to a later change.
+
 ### `full_html` renders more markup than before
 
 **Who is affected:** a site with stored `full_html` content, in particular

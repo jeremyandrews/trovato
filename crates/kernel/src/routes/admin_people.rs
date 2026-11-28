@@ -147,7 +147,7 @@ impl Bundle {
 }
 
 /// The field types the add-field form offers: value and English label.
-/// `file` is new here relative to content type fields' own list — an item
+/// `file` is new here relative to content type fields' own list: an item
 /// field admin screen does not offer it because an item takes a file through
 /// its own upload widget's separate route; an account or profile field does
 /// not have one, so `file` (an avatar, say) is offered here directly.

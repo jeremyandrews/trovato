@@ -6,7 +6,7 @@
 //! required one. Both go through the same forms pipeline every other form
 //! does (`FormService`, `tap_form_alter`/`tap_form_validate`/`tap_form_submit`),
 //! built from the field bundle through `content::form::FormBuilder` exactly
-//! as an item form is — there is no second way to turn a `FieldDefinition`
+//! as an item form is: there is no second way to turn a `FieldDefinition`
 //! into a widget.
 //!
 //! Visibility (`content::profile_access`) governs who else sees a field, not
@@ -35,7 +35,7 @@ use crate::tap::UserContext;
 use super::helpers::{render_not_found, render_server_error, require_login, user_context_for};
 
 /// A synthetic content type wrapping a field bundle, so `FormBuilder` and
-/// `build_item_fields` — both written against `ContentTypeDefinition` — work
+/// `build_item_fields` (both written against `ContentTypeDefinition`) work
 /// for account and profile-type fields unchanged.
 pub(crate) fn synthetic_content_type(
     item_type: &str,
@@ -88,7 +88,7 @@ pub(crate) fn weighted_field_elements(
 
 /// The form both the account fields screen and a profile type's tab build:
 /// the field widgets, through the one place `FieldType` becomes one, plus a
-/// submit button. No title, no status, no revision log — this is not an item.
+/// submit button. No title, no status, no revision log: this is not an item.
 fn build_fields_form(
     form_id: &str,
     action: &str,
@@ -423,7 +423,7 @@ async fn submit_profile_form(
     }
 }
 
-/// POST /user/profile/type/{type}/delete — remove an optional profile the
+/// POST /user/profile/type/{type}/delete: remove an optional profile the
 /// account carries. A required type cannot be removed this way.
 async fn delete_profile(
     State(state): State<AppState>,

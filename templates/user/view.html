@@ -6,7 +6,7 @@
   `blocked`), `own` (whether the viewer is this account), `edit_url` (the edit
   form for its owner or a user administrator, else none), `view_url`,
   `account_fields` and `profiles` (B292: each already filtered to what this
-  viewer may see — see `routes::user_profile::profile_fields_context`).
+  viewer may see; see `routes::user_profile::profile_fields_context`).
 #}
 
 {% block title %}{{ account.name }}{% endblock %}
