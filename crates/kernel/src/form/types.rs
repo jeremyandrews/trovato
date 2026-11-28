@@ -425,7 +425,7 @@ impl FormElement {
     }
 
     /// Show the option labels as they are: they are site data, not English
-    /// words for the templates to translate (see [`Self::data_options`]).
+    /// words for the templates to translate (the `data_options` field).
     pub fn data_options(mut self) -> Self {
         self.data_options = true;
         self
