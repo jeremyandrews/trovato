@@ -4,6 +4,7 @@
 //! registration and sign in, and test a value against them. Every route takes
 //! `administer access rules`; every form goes through `FormService`.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -29,7 +30,6 @@ const BASE: &str = "/admin/people/rules";
 const RULE_FORM_ID: &str = "access_rule_form";
 const CHECK_FORM_ID: &str = "access_rule_check_form";
 const DELETE_FORM_ID: &str = "access_rule_delete_form";
-const FLASH_KEY: &str = "access_rules_flash";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -234,14 +234,12 @@ async fn render_list(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
     let viewer = super::helpers::user_context_for(state, user).await;
 
     let mut context = tera::Context::new();
     context.insert("rules", &rows);
     context.insert("check_form", &form_html);
     context.insert("check", &check);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
     render_admin_template(state, &viewer, "admin/access-rules.html", context).await
 }
@@ -459,16 +457,16 @@ async fn save(state: AppState, session: Session, posted: PostedForm, id: Option<
                 pattern = %pattern,
                 "access rule saved"
             );
-            let _ = session
-                .insert(
-                    FLASH_KEY,
-                    format!(
-                        "The {} rule for {} {pattern} was saved.",
-                        status.as_str(),
-                        rule_type.as_str()
-                    ),
-                )
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Status,
+                format!(
+                    "The {} rule for {} {pattern} was saved.",
+                    status.as_str(),
+                    rule_type.as_str()
+                ),
+            )
+            .await;
             Redirect::to(BASE).into_response()
         }
         Ok(None) => render_not_found(),
@@ -541,9 +539,12 @@ async fn delete_submit(
         Ok(true) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(log_type = "config", user_id = %user.id, rule_id = %id, "access rule deleted");
-            let _ = session
-                .insert(FLASH_KEY, "The access rule was deleted.")
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Status,
+                "The access rule was deleted.",
+            )
+            .await;
             Redirect::to(BASE).into_response()
         }
         Ok(false) => render_not_found(),

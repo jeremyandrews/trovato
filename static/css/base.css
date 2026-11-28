@@ -58,7 +58,8 @@ a:hover {
     border: 1px solid #fecaca;
 }
 
-.message--success {
+.message--success,
+.message--status {
     background: #f0fdf4;
     color: var(--success);
     border: 1px solid #bbf7d0;

@@ -112,6 +112,7 @@ addition keeps working unchanged. Additions since the last release tag:
 | v0.105.0 | `ApiResponse::form` and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
 | v0.105.0 | `ApiRequest::form_values` and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
 | v0.105.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
+| v0.105.0 | `ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
 
 These ship in the version `[workspace.package]` already names (0.106.0), which
 is ahead of the newest tag, so no version was raised for them.

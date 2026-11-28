@@ -532,6 +532,17 @@ pub async fn inject_site_context_for(
     }
     // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
+
+    // The status messages waiting for this session (`routes::flash`), shown
+    // once, in the page's language. An admin page rendered through here (a
+    // plugin's) translates them again in the admin language with `t_message`.
+    super::flash::take_into(
+        session,
+        context,
+        state.locale().map(|l| &**l),
+        &active_language,
+    )
+    .await;
 }
 
 /// Render an admin template with common context: `enabled_plugins`, and
@@ -555,6 +566,8 @@ pub async fn render_admin_template(
         .unwrap_or_default()
         .to_string();
     let shell = super::admin_nav::insert_context(state, viewer, &path, &mut context).await;
+    // The status messages waiting for this request's session (`routes::flash`).
+    super::flash::take_for_request(&mut context, state.locale().map(|l| &**l), &shell.lang).await;
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();

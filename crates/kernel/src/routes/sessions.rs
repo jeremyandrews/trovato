@@ -9,6 +9,7 @@
 //! takes ("log this laptop out") stays meaningful across a `cycle_id` that
 //! changed the underlying session id.
 
+use super::flash;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -311,8 +312,6 @@ async fn admin_sessions_page(
     context.insert("user", &subject);
     context.insert("sessions", &listed);
     context.insert("is_admin_view", &true);
-    let flash: Option<String> = session.remove(ADMIN_SESSIONS_FLASH).await.ok().flatten();
-    context.insert("flash", &flash);
     context.insert("path", &path);
 
     // In the admin shell, like every other admin page; it used to render the
@@ -321,9 +320,6 @@ async fn admin_sessions_page(
     crate::routes::helpers::render_admin_template(&state, &viewer, "admin/sessions.html", context)
         .await
 }
-
-/// Session key for the admin sessions page's message.
-const ADMIN_SESSIONS_FLASH: &str = "admin_sessions_flash";
 
 /// `POST /admin/users/{user_id}/sessions/{device_id}/revoke` — admin remote
 /// logout of any account's session.
@@ -413,12 +409,7 @@ async fn admin_revoke_session(
                 .await;
             if let (Some(posted), Some(form_state)) = (&posted, &form_state) {
                 crate::routes::admin_form::submitted(&state, &admin, form_state, posted).await;
-                if let Err(e) = session
-                    .insert(ADMIN_SESSIONS_FLASH, "The device was signed out.")
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to set the sessions message");
-                }
+                flash::set(&session, flash::Level::Status, "The device was signed out.").await;
                 return axum::response::Redirect::to(&back).into_response();
             }
             Json(serde_json::json!({ "success": true })).into_response()

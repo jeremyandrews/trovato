@@ -53,6 +53,7 @@ pub mod comment;
 pub mod cron;
 pub mod feed;
 pub mod file;
+pub mod flash;
 pub mod front;
 pub mod gather;
 pub mod gather_admin;

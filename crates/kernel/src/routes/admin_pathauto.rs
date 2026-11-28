@@ -4,6 +4,7 @@
 //! pattern system. Patterns are stored as a JSON object in `site_config`
 //! under the key `pathauto_patterns`.
 
+use super::flash;
 use std::collections::HashMap;
 
 use axum::extract::State;
@@ -25,9 +26,6 @@ use super::helpers::{
     is_valid_machine_name, render_admin_template, render_error, render_server_error,
     require_permission,
 };
-
-/// Session key for flash messages on the pathauto settings page.
-const FLASH_KEY: &str = "pathauto_flash";
 
 /// The settings page, where every form here returns.
 const BASE: &str = "/admin/config/pathauto";
@@ -158,16 +156,12 @@ async fn render_page(
             Err(response) => return response,
         };
     }
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
 
     let mut context = tera::Context::new();
     context.insert("content_types", &content_types);
     context.insert("regenerate_form", &regenerate_html);
     context.insert("form", &form_html);
     context.insert("path", BASE);
-    if let Some(msg) = flash {
-        context.insert("flash", &msg);
-    }
 
     render_admin_template(state, &viewer, "admin/pathauto.html", context).await
 }
@@ -311,7 +305,7 @@ async fn save_pathauto_config(
     }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session.insert(FLASH_KEY, "Pathauto patterns saved.").await;
+    flash::set(&session, flash::Level::Status, "Pathauto patterns saved.").await;
     Redirect::to(BASE).into_response()
 }
 
@@ -410,7 +404,7 @@ async fn regenerate_aliases(
         1 => format!("1 alias created or updated for '{item_type}'."),
         n => format!("{n} aliases created or updated for '{item_type}'."),
     };
-    let _ = session.insert(FLASH_KEY, msg).await;
+    flash::set(&session, flash::Level::Status, msg).await;
     Redirect::to(BASE).into_response()
 }
 

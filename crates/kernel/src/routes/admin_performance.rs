@@ -11,6 +11,7 @@
 //! Both take `clear caches` or `administer site`; the POST goes through the
 //! forms pipeline, so it needs the page's single use token.
 
+use super::flash;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -31,9 +32,6 @@ pub const PATH: &str = "/admin/config/performance";
 
 /// Either opens the page and runs the clear.
 pub const PERMISSIONS: &[&str] = &["clear caches", "administer site"];
-
-/// Session key for the message after a clear.
-const FLASH_KEY: &str = "performance_flash";
 
 /// What the page says after a clear that worked.
 pub const CLEARED: &str = "Caches cleared.";
@@ -78,13 +76,11 @@ async fn performance_page(State(state): State<AppState>, session: Session) -> Re
         }
     };
 
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
     let kinds: Vec<&str> = CacheKind::ALL.iter().map(|k| k.as_str()).collect();
 
     let mut context = tera::Context::new();
     context.insert("clear_form", &form_html);
     context.insert("kinds", &kinds);
-    context.insert("flash", &flash);
     context.insert("path", PATH);
     render_admin_template(&state, &viewer, "admin/config/performance.html", context).await
 }
@@ -146,6 +142,6 @@ async fn clear_caches(
                 .to_string()
         }
     };
-    let _ = session.insert(FLASH_KEY, message).await;
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to(PATH).into_response()
 }

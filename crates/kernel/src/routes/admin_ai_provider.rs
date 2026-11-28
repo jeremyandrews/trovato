@@ -4,6 +4,7 @@
 //! the default providers form, the delete confirmation, and the one form the
 //! list's Test buttons belong to.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::{get, post};
@@ -25,9 +26,6 @@ use super::helpers::{
     render_admin_template, render_error, render_not_found, render_server_error, require_permission,
     require_permission_json, user_context_for,
 };
-
-/// Session key for flash messages on the AI providers list page.
-const FLASH_KEY: &str = "ai_provider_flash";
 
 /// The list, where every form here returns.
 const BASE: &str = "/admin/system/ai-providers";
@@ -450,14 +448,6 @@ async fn list_providers(State(state): State<AppState>, session: Session) -> Resp
         (test, defaults)
     };
 
-    // Read and clear flash message
-    let flash: Option<String> = session.get(FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<String>(FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear AI provider flash message");
-    }
-
     let provider_views: Vec<serde_json::Value> = providers.iter().map(provider_view).collect();
 
     let mut context = tera::Context::new();
@@ -465,7 +455,6 @@ async fn list_providers(State(state): State<AppState>, session: Session) -> Resp
     context.insert("test_form", &test_form);
     context.insert("test_form_id", TEST_FORM_ID);
     context.insert("defaults_form", &defaults_form);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
 
     render_admin_template(&state, &viewer, "admin/ai-providers.html", context).await
@@ -565,9 +554,12 @@ async fn save_defaults(
     match state.ai_providers().save_defaults(defaults).await {
         Ok(()) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            let _ = session
-                .insert(FLASH_KEY, "Default providers have been updated.")
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Status,
+                "Default providers have been updated.",
+            )
+            .await;
             tracing::info!("AI provider defaults updated");
             Redirect::to(BASE).into_response()
         }
@@ -766,7 +758,7 @@ async fn save_provider(
                     format!("Provider \"{label}\" has been created.")
                 }
             };
-            let _ = session.insert(FLASH_KEY, &msg).await;
+            flash::set(&session, flash::Level::Status, msg).await;
             Redirect::to(BASE).into_response()
         }
         Err(e) => {
@@ -845,9 +837,7 @@ async fn delete_provider(
     match state.ai_providers().delete_provider(&provider_id).await {
         Ok(true) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            let _ = session
-                .insert(FLASH_KEY, "Provider has been deleted.")
-                .await;
+            flash::set(&session, flash::Level::Status, "Provider has been deleted.").await;
             tracing::info!(id = %provider_id, "AI provider deleted");
             Redirect::to(BASE).into_response()
         }
