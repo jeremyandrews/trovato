@@ -4,6 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     {% if csrf_token is defined %}<meta name="csrf-token" content="{{ csrf_token }}">{% endif %}
+    {#- Trovato.fetch and the page helpers every script uses: in the head, not
+        deferred, so a script anywhere on the page can call them. -#}
+    <script src="/static/js/trovato.js?v={{ asset_version() }}"></script>
     {% if hreflang_links is defined %}{% for alt in hreflang_links %}
     <link rel="alternate" hreflang="{{ alt.lang }}" href="{{ alt.href }}">
     {% endfor %}{% endif %}
@@ -96,7 +99,6 @@
     <div aria-live="polite" id="trovato-announcements" class="visually-hidden"></div>
 
     {% block scripts %}{% endblock %}
-    <script src="/static/js/trovato.js"></script>
     <script src="/static/js/site-nav.js"></script>
 </body>
 </html>

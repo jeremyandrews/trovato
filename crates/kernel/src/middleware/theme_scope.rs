@@ -15,16 +15,20 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 /// Run the rest of the request inside its theme scope, with its session where
-/// the status messages are taken from.
+/// the status messages are taken from (`routes::flash`), answering a request
+/// that spent a header CSRF token with the next one (`form::csrf`).
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let session = request
         .extensions()
         .get::<tower_sessions::Session>()
         .cloned();
-    crate::routes::flash::scope_request(
-        session,
-        crate::theme::scope_request(&path, next.run(request)),
+    crate::form::csrf::scope_request(
+        session.clone(),
+        crate::routes::flash::scope_request(
+            session,
+            crate::theme::scope_request(&path, next.run(request)),
+        ),
     )
     .await
 }

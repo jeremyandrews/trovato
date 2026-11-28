@@ -655,23 +655,6 @@ pub struct MessageInput {
     pub message: String,
 }
 
-/// The response header a fresh CSRF token travels back in.
-pub const CSRF_TOKEN_HEADER: &str = "x-csrf-token";
-
-/// Hand back a fresh CSRF token with a response to a post that spent one.
-///
-/// Tokens are single use. The conversation page renders one, and the page's
-/// script posts more than once without reloading — a message, then Apply on the
-/// proposal it produced — so every response to a post whose token was accepted
-/// carries the next one, whatever its status: the old one is spent either way.
-async fn with_fresh_token(session: &Session, mut response: Response) -> Response {
-    let token = crate::form::csrf::generate_csrf_token(session).await;
-    if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
-        response.headers_mut().insert(CSRF_TOKEN_HEADER, value);
-    }
-    response
-}
-
 async fn post_message(
     State(state): State<AppState>,
     session: Session,
@@ -685,8 +668,10 @@ async fn post_message(
     {
         return AppError::forbidden("Invalid or missing CSRF token").into_response();
     }
-    let response = run_message(state, &session, conversation_id, input).await;
-    with_fresh_token(&session, response).await
+    // The token is single use: the response carries the next one, whatever
+    // its status (`form::csrf::scope_request`), so the page can post again
+    // (a message, then Apply on the proposal it produced).
+    run_message(state, &session, conversation_id, input).await
 }
 
 /// Everything [`post_message`] does once the CSRF token has been accepted.
@@ -1025,7 +1010,7 @@ async fn resolve_proposal(
     if let Some(submission) = submission {
         submission.done(&state, response.status()).await;
     }
-    with_fresh_token(&session, response).await
+    response
 }
 
 /// Everything [`resolve_proposal`] does once the CSRF token has been accepted.
@@ -1202,7 +1187,7 @@ async fn reset_conversation(
     if let Some(submission) = submission {
         submission.done(&state, response.status()).await;
     }
-    with_fresh_token(&session, response).await
+    response
 }
 
 /// Everything [`reset_conversation`] does once the CSRF token has been accepted.

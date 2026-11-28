@@ -285,3 +285,25 @@ fn the_admin_and_base_stylesheets_are_served() {
         assert!(!html.contains("<style>"), "inline CSS on the dashboard");
     });
 }
+
+/// **B85b.** Every admin page gives its scripts a CSRF token in the
+/// `csrf-token` meta tag, as every signed-in front end page does:
+/// `Trovato.fetch` reads it there, never from a form's own `_token`.
+#[test]
+fn every_admin_page_carries_a_csrf_meta_tag() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b85b_meta");
+        let cookies = app
+            .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        for uri in ["/admin", "/admin/content", "/admin/config/redirects"] {
+            let (status, html) = get(app, &cookies, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                html.contains("<meta name=\"csrf-token\" content=\""),
+                "{uri} has no csrf-token meta tag"
+            );
+        }
+    });
+}
