@@ -275,6 +275,45 @@ async fn visit(app: &TestApp, ip: &str) -> Visit {
     Visit { user_id }
 }
 
+/// Remove every row a storing test's visit wrote that could carry the
+/// address: the two audit tables, keyed by `user_id`, and the lockout
+/// warning in `system_log`, keyed by the account name.
+///
+/// `full` and `truncated` store the address (or its network) on purpose, and
+/// nothing here ever deletes it the way the `none` test does not need to
+/// (there, nothing was stored). Left behind, the row survives into CI's
+/// second pass against the same database: `fresh_ip`'s third octet is one of
+/// only 250 values, so a later call anywhere in this file, in either pass,
+/// has a real chance of landing on the same one, and whichever test finds
+/// the other's leftover address fails for a reason that has nothing to do
+/// with it. Called after a storing test's own assertions, so cleaning up
+/// first never hides what it just checked.
+async fn cleanup_ip_audit_rows(db: &PgPool, user_id: Uuid) {
+    let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM security_audit_log WHERE user_id = $1")
+        .bind(user_id)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM audit_log WHERE user_id = $1")
+        .bind(user_id)
+        .execute(db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM system_log \
+         WHERE message LIKE 'sign-in locked for one address%' AND context::text LIKE $1",
+    )
+    .bind(format!("%{name}%"))
+    .execute(db)
+    .await
+    .unwrap();
+}
+
 /// The `ip_address` of each security audit row about `user_id`, waiting for the
 /// session registration row (written after the response).
 async fn audit_ips(db: &PgPool, user_id: Uuid) -> Vec<(String, Option<String>)> {
@@ -386,6 +425,7 @@ fn truncated_stores_the_network_and_never_the_address() {
             masked_hits.contains(&"security_audit_log.ip_address".to_string()),
             "{masked_hits:?}"
         );
+        cleanup_ip_audit_rows(&app.db, visit.user_id).await;
     });
 }
 
@@ -406,6 +446,7 @@ fn full_stores_the_address() {
             "{rows:?}"
         );
         assert_eq!(lockout_log_ip(&app.db, visit.user_id).await, ip);
+        cleanup_ip_audit_rows(&app.db, visit.user_id).await;
     });
 }
 
