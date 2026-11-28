@@ -4,7 +4,9 @@
   An account page (`routes::user_profile`): `/user`, `/user/{id}` and
   `/users/{name}`. Context: `account` (`id`, `name`, `member_for`, `created`,
   `blocked`), `own` (whether the viewer is this account), `edit_url` (the edit
-  form for its owner or a user administrator, else none), `view_url`.
+  form for its owner or a user administrator, else none), `view_url`,
+  `account_fields` and `profiles` (B292: each already filtered to what this
+  viewer may see — see `routes::user_profile::profile_fields_context`).
 #}
 
 {% block title %}{{ account.name }}{% endblock %}
@@ -33,5 +35,37 @@
             <dd><time datetime="{{ account.created | date(format="%Y-%m-%dT%H:%M:%SZ") }}">{{ account.member_for }}</time></dd>
         </dl>
     </section>
+
+    {% if account_fields %}
+    <section class="user-profile__fields">
+        <h2>About</h2>
+        <dl>
+        {% for field in account_fields %}
+            <dt>{{ field.label }}</dt>
+            {% if field.value.url %}
+            <dd><img src="{{ field.value.url }}" alt="{{ field.label }}" class="user-profile__field-image"></dd>
+            {% else %}
+            <dd>{{ field.value }}</dd>
+            {% endif %}
+        {% endfor %}
+        </dl>
+    </section>
+    {% endif %}
+
+    {% for profile in profiles %}
+    <section class="user-profile__fields user-profile__fields--{{ profile.type_name }}">
+        <h2>{{ profile.label }}</h2>
+        <dl>
+        {% for field in profile.fields %}
+            <dt>{{ field.label }}</dt>
+            {% if field.value.url %}
+            <dd><img src="{{ field.value.url }}" alt="{{ field.label }}" class="user-profile__field-image"></dd>
+            {% else %}
+            <dd>{{ field.value }}</dd>
+            {% endif %}
+        {% endfor %}
+        </dl>
+    </section>
+    {% endfor %}
 </article>
 {% endblock %}
