@@ -198,9 +198,26 @@ impl FormService {
         values: serde_json::Map<String, Value>,
         state: &RequestState,
     ) -> Vec<ValidationError> {
+        self.dispatch_validate(&form_state.form_id, &values, form_state.item_id, state)
+            .await
+    }
+
+    /// Dispatch `tap_form_validate` with `{form_id, values, item_id}` and
+    /// collect every plugin's errors. `item_id` is the item an edit form
+    /// edits (`None` on an add form), so a plugin validating a field it owns
+    /// can read the item's stored state (B326); symmetric with
+    /// `tap_form_submit`, which has carried it since B71.
+    async fn dispatch_validate(
+        &self,
+        form_id: &str,
+        values: &serde_json::Map<String, Value>,
+        item_id: Option<uuid::Uuid>,
+        state: &RequestState,
+    ) -> Vec<ValidationError> {
         let validate_input = serde_json::json!({
-            "form_id": form_state.form_id,
+            "form_id": form_id,
             "values": values,
+            "item_id": item_id,
         });
         let input = serde_json::to_string(&validate_input).unwrap_or_default();
         let mut errors = Vec::new();
@@ -222,6 +239,29 @@ impl FormService {
             }
         }
         errors
+    }
+
+    /// `tap_form_validate` for a submission that is not a form: the JSON item
+    /// API (B326).
+    ///
+    /// A JSON body keeps its own contract (no CSRF form, no `form_build_id`,
+    /// `fields` sent as is, see `routes::item::submitted_fields`), so it
+    /// never calls [`Self::process`]. But a plugin that owns an undeclared
+    /// `fields` key (scheduled publishing's `field_publish_on` /
+    /// `field_unpublish_on`, for one) still needs to refuse a bad value on
+    /// this path, or the HTML form would be the only guard. This dispatches
+    /// the same `tap_form_validate` the form path uses, with a synthetic
+    /// `form_id` (`json_item_{item_type}`) a plugin can recognize alongside
+    /// its real form ids, so one function validates both paths.
+    pub async fn validate_fields(
+        &self,
+        item_type: &str,
+        fields: &serde_json::Map<String, Value>,
+        item_id: Option<uuid::Uuid>,
+        state: &RequestState,
+    ) -> Vec<ValidationError> {
+        self.dispatch_validate(&format!("json_item_{item_type}"), fields, item_id, state)
+            .await
     }
 
     /// Tell plugins a submission was saved: `tap_form_submit`, once.
