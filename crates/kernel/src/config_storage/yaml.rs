@@ -80,6 +80,10 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     entity_types::TEXT_FORMAT,
     entity_types::ROLE,
     entity_types::ITEM_TYPE,
+    // Account fields and profile types (B292): structural, like item types,
+    // and a profile type's `roles` names roles the set above already created.
+    entity_types::ACCOUNT_FIELD_SETTINGS,
+    entity_types::PROFILE_TYPE,
     entity_types::CATEGORY,
     entity_types::TAG,
     entity_types::SEARCH_FIELD_CONFIG,
@@ -357,6 +361,8 @@ fn serialize_entity(entity: &ConfigEntity, warnings: &mut Vec<String>) -> Option
         ConfigEntity::Tile(t) => serde_yml::to_string(t),
         ConfigEntity::MenuLink(m) => serde_yml::to_string(m),
         ConfigEntity::TextFormat(f) => serde_yml::to_string(f),
+        ConfigEntity::AccountFieldSettings(s) => serde_yml::to_string(s),
+        ConfigEntity::ProfileType(t) => serde_yml::to_string(t),
         // The bytes are written beside it by `export_config`; `data` is never
         // serialized.
         ConfigEntity::File(f) => serde_yml::to_string(f),
@@ -2260,6 +2266,24 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 anyhow::bail!("invalid text format {}: {message}", format.format);
             }
             Ok(ParsedFile::plain(ConfigEntity::TextFormat(format)))
+        }
+        entity_types::ACCOUNT_FIELD_SETTINGS => {
+            let settings: crate::content::account_field::AccountFieldSettings =
+                serde_yml::from_str(content).context("invalid account_field_settings YAML")?;
+            Ok(ParsedFile::plain(ConfigEntity::AccountFieldSettings(
+                settings,
+            )))
+        }
+        entity_types::PROFILE_TYPE => {
+            let profile_type: crate::content::profile_type::ProfileType =
+                serde_yml::from_str(content).context("invalid profile_type YAML")?;
+            if !crate::routes::helpers::is_valid_machine_name(&profile_type.type_name) {
+                anyhow::bail!(
+                    "profile type machine name '{}' is invalid",
+                    profile_type.type_name
+                );
+            }
+            Ok(ParsedFile::plain(ConfigEntity::ProfileType(profile_type)))
         }
         entity_types::FILE => {
             let file: super::ConfigFile =

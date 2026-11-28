@@ -164,7 +164,8 @@ fn row_to_type(row: Row) -> ProfileType {
     }
 }
 
-async fn list(pool: &PgPool) -> Result<Vec<ProfileType>> {
+/// Every stored profile type row, for the registry and for config export.
+pub(crate) async fn list(pool: &PgPool) -> Result<Vec<ProfileType>> {
     let rows: Vec<Row> =
         sqlx::query_as("SELECT type_name, label, description, settings FROM profile_type ORDER BY label")
             .fetch_all(pool)
@@ -173,7 +174,7 @@ async fn list(pool: &PgPool) -> Result<Vec<ProfileType>> {
     Ok(rows.into_iter().map(row_to_type).collect())
 }
 
-async fn load_one(pool: &PgPool, type_name: &str) -> Result<Option<ProfileType>> {
+pub(crate) async fn load_one(pool: &PgPool, type_name: &str) -> Result<Option<ProfileType>> {
     let row: Option<Row> = sqlx::query_as(
         "SELECT type_name, label, description, settings FROM profile_type WHERE type_name = $1",
     )
@@ -292,6 +293,30 @@ pub async fn update(
     t.required = required;
     t.roles = roles;
     persist(pool, &t).await?;
+    changed(pool).await;
+    Ok(())
+}
+
+/// Create or wholly overwrite a profile type (config import/export): every
+/// field this row carries, `to_settings(t)`'s shape, written as given. The
+/// admin screens go through [`create`] and [`update`] instead, which leave
+/// the field list to [`add_field`]/[`update_field`]/[`delete_field`].
+pub async fn upsert_full(pool: &PgPool, t: &ProfileType) -> Result<()> {
+    let settings = to_settings(t)?;
+    sqlx::query(
+        "INSERT INTO profile_type (type_name, label, description, settings) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (type_name) DO UPDATE SET \
+             label = EXCLUDED.label, description = EXCLUDED.description, \
+             settings = EXCLUDED.settings, changed = NOW()",
+    )
+    .bind(&t.type_name)
+    .bind(&t.label)
+    .bind(&t.description)
+    .bind(settings)
+    .execute(pool)
+    .await
+    .context("failed to save profile type")?;
     changed(pool).await;
     Ok(())
 }

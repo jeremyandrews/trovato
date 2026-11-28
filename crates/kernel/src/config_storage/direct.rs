@@ -1534,6 +1534,12 @@ impl ConfigStorage for DirectConfigStorage {
             entity_types::TEXT_FORMAT => Ok(crate::content::text_format::find(&self.pool, id)
                 .await?
                 .map(ConfigEntity::TextFormat)),
+            entity_types::ACCOUNT_FIELD_SETTINGS => Ok(Some(ConfigEntity::AccountFieldSettings(
+                crate::content::account_field::load_settings(&self.pool).await?,
+            ))),
+            entity_types::PROFILE_TYPE => Ok(crate::content::profile_type::load_one(&self.pool, id)
+                .await?
+                .map(ConfigEntity::ProfileType)),
             entity_types::MENU_LINK => self.load_menu_link(id).await,
             entity_types::FILE => self.load_file(id).await,
             entity_types::PLUGIN_STATUS => Ok(plugin_config::load_status(&self.pool, id)
@@ -1580,6 +1586,10 @@ impl ConfigStorage for DirectConfigStorage {
                 }
                 saved
             }
+            ConfigEntity::AccountFieldSettings(s) => {
+                crate::content::account_field::save_settings(&self.pool, s).await
+            }
+            ConfigEntity::ProfileType(t) => crate::content::profile_type::upsert_full(&self.pool, t).await,
             ConfigEntity::File(f) => self.save_file(f).await,
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
@@ -1619,6 +1629,10 @@ impl ConfigStorage for DirectConfigStorage {
                 }
                 deleted
             }
+            // A singleton: there is nothing to delete, only to save with an
+            // empty field list.
+            entity_types::ACCOUNT_FIELD_SETTINGS => Ok(false),
+            entity_types::PROFILE_TYPE => crate::content::profile_type::delete(&self.pool, id).await,
             entity_types::MENU_LINK => self.delete_menu_link(id).await,
             entity_types::FILE => self.delete_file(id).await,
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
@@ -1653,6 +1667,14 @@ impl ConfigStorage for DirectConfigStorage {
                 .await?
                 .into_iter()
                 .map(ConfigEntity::TextFormat)
+                .collect()),
+            entity_types::ACCOUNT_FIELD_SETTINGS => Ok(vec![ConfigEntity::AccountFieldSettings(
+                crate::content::account_field::load_settings(&self.pool).await?,
+            )]),
+            entity_types::PROFILE_TYPE => Ok(crate::content::profile_type::list(&self.pool)
+                .await?
+                .into_iter()
+                .map(ConfigEntity::ProfileType)
                 .collect()),
             entity_types::MENU_LINK => self.list_menu_links(filter).await,
             entity_types::FILE => self.list_files(filter).await,

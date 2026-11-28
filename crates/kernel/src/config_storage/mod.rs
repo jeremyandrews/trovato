@@ -284,6 +284,14 @@ pub enum ConfigEntity {
     #[serde(rename = "text_format")]
     TextFormat(crate::content::text_format::TextFormat),
 
+    /// Account fields: the one `account_field_settings` row (B292).
+    #[serde(rename = "account_field_settings")]
+    AccountFieldSettings(crate::content::account_field::AccountFieldSettings),
+
+    /// A profile type (B292).
+    #[serde(rename = "profile_type")]
+    ProfileType(crate::content::profile_type::ProfileType),
+
     /// A managed file and its bytes.
     #[serde(rename = "file")]
     File(ConfigFile),
@@ -316,6 +324,8 @@ impl ConfigEntity {
             Self::Tile(_) => "tile",
             Self::MenuLink(_) => "menu_link",
             Self::TextFormat(_) => "text_format",
+            Self::AccountFieldSettings(_) => "account_field_settings",
+            Self::ProfileType(_) => "profile_type",
             Self::File(_) => "file",
             Self::PluginStatus(_) => "plugin_status",
             Self::PluginRow(r) => &r.table,
@@ -342,6 +352,8 @@ impl ConfigEntity {
             Self::Tile(t) => t.id.to_string(),
             Self::MenuLink(m) => m.id.to_string(),
             Self::TextFormat(f) => f.format.clone(),
+            Self::AccountFieldSettings(_) => crate::content::account_field::CONFIG_ID.to_string(),
+            Self::ProfileType(t) => t.type_name.clone(),
             Self::File(f) => f.id.to_string(),
             Self::PluginStatus(p) => p.name.clone(),
             Self::PluginRow(r) => r.id.clone(),
@@ -635,6 +647,12 @@ pub mod entity_types {
 
     /// Whether each installed plugin is enabled.
     pub const PLUGIN_STATUS: &str = "plugin_status";
+
+    /// Account fields: the one `account_field_settings` row (B292).
+    pub const ACCOUNT_FIELD_SETTINGS: &str = "account_field_settings";
+
+    /// Profile type definitions (B292).
+    pub const PROFILE_TYPE: &str = "profile_type";
 }
 
 /// Helper to parse a tag ID from a string (UUID format).

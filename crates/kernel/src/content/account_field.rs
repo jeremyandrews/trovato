@@ -19,6 +19,7 @@
 use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use trovato_sdk::types::FieldDefinition;
 
@@ -28,6 +29,30 @@ use super::field_bundle::{self, AddFieldError};
 /// field-access cache entries are keyed under — see
 /// `content::profile_access`.
 pub const ITEM_TYPE_KEY: &str = "account";
+
+/// The config entity id of the one `account_field_settings` row: it is a
+/// singleton, so there is no machine name to carry one.
+pub const CONFIG_ID: &str = "account";
+
+/// Account fields, as a config entity (`config_storage::ConfigEntity`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountFieldSettings {
+    pub fields: Vec<FieldDefinition>,
+}
+
+/// The account fields, as a config entity.
+pub async fn load_settings(pool: &PgPool) -> Result<AccountFieldSettings> {
+    Ok(AccountFieldSettings {
+        fields: load(pool).await?,
+    })
+}
+
+/// Save the account fields from a config entity.
+pub async fn save_settings(pool: &PgPool, settings: &AccountFieldSettings) -> Result<()> {
+    persist(pool, &settings.fields).await?;
+    changed(pool).await;
+    Ok(())
+}
 
 static REGISTRY: LazyLock<RwLock<Arc<Vec<FieldDefinition>>>> =
     LazyLock::new(|| RwLock::new(Arc::new(Vec::new())));

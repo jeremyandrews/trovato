@@ -727,6 +727,26 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &["account fields", "user fields", "bio", "avatar"],
+        ..page(
+            Configuration,
+            "Account fields",
+            "/admin/config/people/fields",
+            Permission("administer site"),
+            "Fields every account carries: bio, avatar, job role and the rest.",
+        )
+    },
+    Link {
+        synonyms: &["profile types", "member profile", "author profile"],
+        ..page(
+            Configuration,
+            "Profile types",
+            "/admin/config/people/profile-types",
+            Permission("administer site"),
+            "The extra profile tabs an account may carry, one bundle of fields each.",
+        )
+    },
+    Link {
         also: &["/admin/stage"],
         synonyms: &["workflow", "editorial", "drafts", "live", "publishing"],
         ..page(
