@@ -60,17 +60,6 @@ async fn post_form(app: &TestApp, path: &str, cookies: &str, body: String, ip: &
     answer(app.request_with_cookies(request, cookies).await).await
 }
 
-/// The CSRF token hidden field on a page rendered with `form::hidden_fields`.
-fn hidden(page: &str, name: &str) -> String {
-    let marker = format!(r#"name="{name}" value=""#);
-    let start = page
-        .find(&marker)
-        .unwrap_or_else(|| panic!("no {name}: {page}"))
-        + marker.len();
-    let end = page[start..].find('"').unwrap();
-    page[start..start + end].to_string()
-}
-
 fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -149,10 +138,10 @@ async fn admin(app: &TestApp, prefix: &str) -> (Uuid, String) {
 async fn create_via_admin_form(app: &TestApp, admin_cookies: &str, name: &str) -> StatusCode {
     let form = get(app, "/admin/people/add", admin_cookies).await;
     assert_eq!(form.status, StatusCode::OK, "{}", form.body);
-    let token = hidden(&form.body, "_token");
     delete_user_named_on_exit(app, name);
     let body = format!(
-        "_token={token}&_form_build_id=x&name={}&mail=&password={}&status=1",
+        "{}&name={}&mail=&password={}&status=1",
+        common::form_fields(&form.body, "user_form"),
         enc(name),
         enc(PASSWORD)
     );
@@ -251,10 +240,10 @@ fn admin_form_treats_a_whitespace_only_mail_as_no_address() {
 
         let form = get(app, "/admin/people/add", &admin_cookies).await;
         assert_eq!(form.status, StatusCode::OK, "{}", form.body);
-        let token = hidden(&form.body, "_token");
         delete_user_named_on_exit(app, &name);
         let body = format!(
-            "_token={token}&_form_build_id=x&name={}&mail={}&password={}&status=1",
+            "{}&name={}&mail={}&password={}&status=1",
+            common::form_fields(&form.body, "user_form"),
             enc(&name),
             enc("   "),
             enc(PASSWORD)
@@ -445,9 +434,9 @@ fn admin_edit_form_clears_then_sets_the_mail() {
         let edit_path = format!("/admin/people/{user_id}/edit");
         let form = get(app, &edit_path, &admin_cookies).await;
         assert_eq!(form.status, StatusCode::OK, "{}", form.body);
-        let token = hidden(&form.body, "_token");
         let body = format!(
-            "_token={token}&_form_build_id=x&name={}&mail=&status=1",
+            "{}&name={}&mail=&status=1",
+            common::form_fields(&form.body, "user_form"),
             enc(&name)
         );
         let a = post_form(
@@ -471,10 +460,10 @@ fn admin_edit_form_clears_then_sets_the_mail() {
 
         // Set it again.
         let form = get(app, &edit_path, &admin_cookies).await;
-        let token = hidden(&form.body, "_token");
         let new_mail = format!("{name}-new@example.com");
         let body = format!(
-            "_token={token}&_form_build_id=x&name={}&mail={}&status=1",
+            "{}&name={}&mail={}&status=1",
+            common::form_fields(&form.body, "user_form"),
             enc(&name),
             enc(&new_mail)
         );
