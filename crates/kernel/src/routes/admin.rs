@@ -783,17 +783,13 @@ async fn ajax_callback(
         return refusal.into_response();
     }
 
-    let mut response = if let Some(user) = field_admin {
+    // The next token goes back in `X-CSRF-Token` from the shared check
+    // (`form::csrf::scope_request`).
+    if let Some(user) = field_admin {
         super::admin_content_type::handle_ajax_add_field(&state, &user, &request, &admin_lang).await
     } else {
         super::item_form::ajax(&state, &session, &request).await
-    };
-
-    let next = crate::form::csrf::generate_csrf_token(&session).await;
-    if let Ok(value) = axum::http::HeaderValue::from_str(&next) {
-        response.headers_mut().insert("X-CSRF-Token", value);
     }
-    response
 }
 
 // =============================================================================

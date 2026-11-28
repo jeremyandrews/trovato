@@ -177,6 +177,11 @@ pub async fn scope_request<F: std::future::Future>(session: Option<Session>, f: 
     REQUEST_SESSION.scope(session, f).await
 }
 
+/// The session of the request being handled, outside a request none.
+pub(crate) fn request_session() -> Option<Session> {
+    REQUEST_SESSION.try_with(Clone::clone).ok().flatten()
+}
+
 /// [`take_into`] for the session of the request being handled; nothing
 /// outside a request.
 pub(crate) async fn take_for_request(
@@ -184,8 +189,7 @@ pub(crate) async fn take_for_request(
     locale: Option<&LocaleService>,
     lang: &str,
 ) {
-    let session = REQUEST_SESSION.try_with(Clone::clone).ok().flatten();
-    if let Some(session) = session {
+    if let Some(session) = request_session() {
         take_into(&session, context, locale, lang).await;
     } else if !context.contains_key("messages") {
         context.insert("messages", &Vec::<serde_json::Value>::new());

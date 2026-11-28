@@ -20,15 +20,6 @@
   var LANGUAGES = ['English', 'Spanish', 'French', 'German', 'Italian', 'Portuguese', 'Japanese', 'Chinese', 'Arabic', 'Korean'];
   var TONES = ['formal', 'casual', 'technical', 'friendly', 'professional', 'academic'];
 
-  /** Get the CSRF token from the page meta tag or form. */
-  function getCsrfToken() {
-    var meta = document.querySelector('meta[name="csrf-token"]');
-    if (meta) return meta.getAttribute('content');
-    var input = document.querySelector('input[name="_token"]');
-    if (input) return input.value;
-    return '';
-  }
-
   /** Create the popover element for a given field. */
   function createPopover(fieldName) {
     var popover = document.createElement('div');
@@ -146,22 +137,7 @@
     if (extra.language) body.language = extra.language;
     if (extra.tone) body.tone = extra.tone;
 
-    fetch('/api/v1/ai/assist', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-CSRF-Token': getCsrfToken()
-      },
-      body: JSON.stringify(body)
-    })
-      .then(function (resp) {
-        if (!resp.ok) {
-          return resp.json().then(function (err) {
-            throw new Error(err.message || 'Request failed');
-          });
-        }
-        return resp.json();
-      })
+    Trovato.fetchJson('/api/v1/ai/assist', { method: 'POST', json: body })
       .then(function (data) {
         showPreview(popover, fieldName, data.result, field.value);
       })

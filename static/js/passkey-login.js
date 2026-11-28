@@ -15,9 +15,8 @@
   var usernameInput = document.getElementById("username");
   wrapper.style.display = "block";
 
-  function show(text) {
-    messageEl.textContent = text;
-    messageEl.style.display = "block";
+  function show(text, level) {
+    Trovato.showMessage(text, level || "status", messageEl);
   }
 
   function b64urlToBuffer(value) {
@@ -37,18 +36,13 @@
   }
 
   function post(url, body) {
-    return fetch(url, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {})
-    });
+    return Trovato.fetchJson(url, { method: "POST", json: body || {} });
   }
 
   button.addEventListener("click", function () {
     var username = (usernameInput.value || "").trim();
     if (!username) {
-      show("Enter your username first.");
+      show("Enter your username first.", "error");
       usernameInput.focus();
       return;
     }
@@ -57,10 +51,6 @@
     show("Follow your device's prompt…");
 
     post("/user/webauthn/login/start", { username: username })
-      .then(function (response) {
-        if (!response.ok) { throw new Error("Could not start passkey sign-in."); }
-        return response.json();
-      })
       .then(function (options) {
         var pk = options.publicKey;
         pk.challenge = b64urlToBuffer(pk.challenge);
@@ -89,15 +79,9 @@
           }
         });
       })
-      .then(function (response) {
-        return response.json().then(function (body) {
-          if (!response.ok) { throw new Error(body.message || "Sign-in failed."); }
-          return body;
-        });
-      })
       .then(function () { window.location.href = "/"; })
       .catch(function (err) {
-        show(err.message || "Sign-in failed.");
+        show(err.message || "Sign-in failed.", "error");
         button.disabled = false;
       });
   });

@@ -1169,9 +1169,10 @@ async fn save_recovery_config(state: &AppState, email: bool, codes: bool) -> Res
 /// The CSRF gate on the four steps of the flow.
 ///
 /// `GET /user/recover` mints a token and the page posts each step with it in
-/// `X-CSRF-Token`. Tokens are single use, so every answer past the gate, a
-/// refusal included, carries the next one in the same header, and the page
-/// takes it for its next step (the pattern `/admin/ajax` uses).
+/// `X-CSRF-Token`. Tokens are single use: every answer past the gate, a
+/// refusal included, carries the next one in the same header (the shared
+/// check does it, `form::csrf::scope_request`), and the page takes it for its
+/// next step.
 async fn recovery_csrf(
     session: Session,
     request: axum::extract::Request,
@@ -1180,12 +1181,7 @@ async fn recovery_csrf(
     if let Err(refusal) = require_csrf_header(&session, request.headers()).await {
         return refusal.into_response();
     }
-    let mut response = next.run(request).await;
-    let token = crate::form::csrf::generate_csrf_token(&session).await;
-    if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
-        response.headers_mut().insert("X-CSRF-Token", value);
-    }
-    response
+    next.run(request).await
 }
 
 /// The recovery router.

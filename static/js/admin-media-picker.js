@@ -33,13 +33,6 @@
     var query = '';
     var chosen = null;
 
-    function csrf() {
-        var meta = document.querySelector('meta[name="csrf-token"]');
-        if (meta) return meta.content;
-        var input = document.querySelector('input[name="_token"]');
-        return input ? input.value : '';
-    }
-
     function el(tag, attrs, text) {
         var node = document.createElement(tag);
         Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
@@ -146,8 +139,7 @@
         params.set('per_page', '24');
         if (type) params.set('type', type);
         if (query) params.set('q', query);
-        fetch('/api/v1/media/browse?' + params.toString(), { credentials: 'same-origin' })
-            .then(function (r) { return r.json(); })
+        Trovato.fetchJson('/api/v1/media/browse?' + params.toString())
             .then(function (data) {
                 var items = (data && data.data) || [];
                 items.forEach(function (item) {
@@ -175,27 +167,31 @@
             });
     }
 
+    // One file at a time: each upload spends the page's single-use CSRF token
+    // and Trovato.fetch takes the next from its answer, so they cannot run at
+    // once.
     function upload(files) {
         if (!files || !files.length) return;
-        var headers = {};
-        var token = csrf();
-        if (token) headers['X-CSRF-Token'] = token;
-        Array.prototype.forEach.call(files, function (f) {
+        var queue = Array.prototype.slice.call(files);
+        var failed = null;
+        function next() {
+            var f = queue.shift();
+            if (!f) {
+                page = 1;
+                load(true);
+                status(failed ? failed : tr('Uploaded. Choose it from the list.'));
+                return;
+            }
             var body = new FormData();
             body.append('file', f);
-            fetch('/file/upload', { method: 'POST', headers: headers, body: body, credentials: 'same-origin' })
-                .then(function (r) { return r.json(); })
+            Trovato.fetchJson('/file/upload', { method: 'POST', body: body })
                 .then(function (data) {
-                    if (data && data.success) {
-                        page = 1;
-                        load(true);
-                        status(tr('Uploaded. Choose it from the list.'));
-                    } else {
-                        status(tr('Upload failed. Please try again.'));
-                    }
+                    if (!(data && data.success)) failed = tr('Upload failed. Please try again.');
                 })
-                .catch(function () { status(tr('Upload failed. Please try again.')); });
-        });
+                .catch(function (err) { failed = err.message; })
+                .then(next);
+        }
+        next();
     }
 
     var previous = window.MediaPicker || {};

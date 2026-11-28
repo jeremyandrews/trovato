@@ -18,14 +18,6 @@
   var currentType = '';
   var currentSearch = '';
 
-  function getCSRF() {
-    var meta = document.querySelector('meta[name="csrf-token"]');
-    if (meta) return meta.content;
-    var input = document.querySelector('input[name="_token"]');
-    if (input) return input.value;
-    return '';
-  }
-
   function createModal() {
     if (modal) return;
 
@@ -177,8 +169,7 @@
     if (currentType) params.set('type', currentType);
     if (currentSearch) params.set('q', currentSearch);
 
-    fetch('/api/v1/media/browse?' + params.toString())
-      .then(function(r) { return r.json(); })
+    Trovato.fetchJson('/api/v1/media/browse?' + params.toString())
       .then(function(data) {
         if (replace) grid.innerHTML = '';
 
@@ -234,47 +225,55 @@
       });
   }
 
+  // One file at a time: each upload spends the page's single-use CSRF token
+  // and Trovato.fetch takes the next from its answer.
   function uploadFiles(files) {
     if (!files || files.length === 0) return;
-    var csrf = getCSRF();
+    var queue = Array.from(files);
+    var uploaded = false;
 
-    Array.from(files).forEach(function(file) {
+    function showBrowse() {
+      modal.querySelectorAll('.media-picker-tab').forEach(function(t) {
+        t.classList.remove('media-picker-tab--active');
+      });
+      modal.querySelector('[data-tab="browse"]').classList.add('media-picker-tab--active');
+      document.getElementById('media-picker-grid').style.display = '';
+      document.getElementById('media-picker-upload').style.display = 'none';
+      modal.querySelector('.media-picker-toolbar').style.display = '';
+      currentPage = 1;
+      loadMedia(true);
+    }
+
+    function failed(message) {
+      var dropzone = modal.querySelector('.media-picker-dropzone p');
+      if (dropzone) {
+        dropzone.textContent = message || 'Upload failed. Please try again.';
+        setTimeout(function() {
+          dropzone.textContent = 'Drag files here or click to upload';
+        }, 3000);
+      }
+    }
+
+    function next() {
+      var file = queue.shift();
+      if (!file) {
+        if (uploaded) showBrowse();
+        return;
+      }
       var formData = new FormData();
       formData.append('file', file);
-
-      var headers = {};
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-
-      fetch('/file/upload', {
-        method: 'POST',
-        headers: headers,
-        body: formData,
-      })
-      .then(function(r) { return r.json(); })
-      .then(function(data) {
-        if (data.success && data.file) {
-          // Switch to browse tab and reload
-          modal.querySelectorAll('.media-picker-tab').forEach(function(t) {
-            t.classList.remove('media-picker-tab--active');
-          });
-          modal.querySelector('[data-tab="browse"]').classList.add('media-picker-tab--active');
-          document.getElementById('media-picker-grid').style.display = '';
-          document.getElementById('media-picker-upload').style.display = 'none';
-          modal.querySelector('.media-picker-toolbar').style.display = '';
-          currentPage = 1;
-          loadMedia(true);
-        }
-      })
-      .catch(function() {
-        var dropzone = modal.querySelector('.media-picker-dropzone p');
-        if (dropzone) {
-          dropzone.textContent = 'Upload failed. Please try again.';
-          setTimeout(function() {
-            dropzone.textContent = 'Drag files here or click to upload';
-          }, 3000);
-        }
-      });
-    });
+      Trovato.fetchJson('/file/upload', { method: 'POST', body: formData })
+        .then(function(data) {
+          if (data && data.success && data.file) {
+            uploaded = true;
+          } else {
+            failed(data && data.message);
+          }
+        })
+        .catch(function(err) { failed(err.message); })
+        .then(next);
+    }
+    next();
   }
 
   function close() {
