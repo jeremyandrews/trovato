@@ -2,6 +2,7 @@
 //!
 //! The configuration form goes through `FormService` (B83c).
 
+use super::flash;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -20,9 +21,6 @@ use super::helpers::{
     parse_optional_temperature, render_admin_template, render_server_error, require_permission,
     user_context_for,
 };
-
-/// Session key for flash messages.
-const FLASH_KEY: &str = "ai_chat_flash";
 
 /// The page, where the form posts and the save returns.
 const PATH: &str = "/admin/system/ai-chat";
@@ -297,14 +295,10 @@ async fn render_page(
             Ok(html) => html,
             Err(response) => return response,
         };
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
 
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
     context.insert("path", PATH);
-    if let Some(flash) = flash {
-        context.insert("flash", &flash);
-    }
 
     render_admin_template(state, &viewer, "admin/ai-chat.html", context).await
 }
@@ -370,7 +364,7 @@ async fn save_chat_config(
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 
-    let _ = session.insert(FLASH_KEY, "Chat configuration saved.").await;
+    flash::set(&session, flash::Level::Status, "Chat configuration saved.").await;
     Redirect::to(PATH).into_response()
 }
 

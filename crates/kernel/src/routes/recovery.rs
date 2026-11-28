@@ -33,6 +33,7 @@
 //! blocked one, and is rate-limited per-IP before it looks anything up. What the
 //! method chooser reveals, it reveals only *after* the kernel's own gate.
 
+use super::flash;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -1053,15 +1054,10 @@ async fn admin_recovery_page(State(state): State<AppState>, session: Session) ->
         "csrf_token",
         &crate::form::csrf::generate_csrf_token(&session).await,
     );
-    let flash: Option<String> = session.remove(RECOVERY_FLASH).await.ok().flatten();
-    context.insert("flash", &flash);
     context.insert("path", "/admin/recovery");
     crate::routes::helpers::render_admin_template(&state, &viewer, "admin/recovery.html", context)
         .await
 }
-
-/// Session key for the saved message.
-const RECOVERY_FLASH: &str = "admin_recovery_flash";
 
 /// `POST /admin/recovery` — save the recovery configuration: an ordinary
 /// form post from the page (JavaScript off or on), answered with a redirect
@@ -1149,12 +1145,12 @@ async fn admin_recovery_save_form(state: &AppState, session: &Session, body: &[u
         return render_server_error("Could not save the recovery settings.");
     }
     super::admin_form::submitted(state, &user, &form_state, &posted).await;
-    if let Err(e) = session
-        .insert(RECOVERY_FLASH, "The recovery settings were saved.")
-        .await
-    {
-        warn!(error = %e, "failed to set the recovery settings message");
-    }
+    flash::set(
+        session,
+        flash::Level::Status,
+        "The recovery settings were saved.",
+    )
+    .await;
     axum::response::Redirect::to("/admin/recovery").into_response()
 }
 

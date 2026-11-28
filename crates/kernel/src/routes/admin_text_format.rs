@@ -9,6 +9,7 @@
 //! the same grant the permission grid shows. A non-superuser may grant or
 //! revoke it only when they hold it themselves, as on the grid.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -35,7 +36,6 @@ pub const PERMISSION: &str = "administer text formats";
 const BASE: &str = "/admin/config/formats";
 const FORMAT_FORM_ID: &str = "text_format_form";
 const DELETE_FORM_ID: &str = "text_format_delete_form";
-const FLASH_KEY: &str = "text_formats_flash";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -141,11 +141,9 @@ async fn list_formats(State(state): State<AppState>, session: Session) -> Respon
             everyone,
         });
     }
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let mut context = tera::Context::new();
     context.insert("formats", &rows);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
     render_admin_template(&state, &viewer, "admin/text-formats.html", context).await
 }
@@ -646,12 +644,12 @@ async fn save(
         format = %format.format,
         "text format saved"
     );
-    let _ = session
-        .insert(
-            FLASH_KEY,
-            format!("The {} text format was saved.", format.name),
-        )
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The {} text format was saved.", format.name),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -737,12 +735,12 @@ async fn delete_submit(
             text_format::changed(state.db()).await;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(log_type = "config", user_id = %user.id, format = %stored.format, "text format deleted");
-            let _ = session
-                .insert(
-                    FLASH_KEY,
-                    format!("The {} text format was deleted.", stored.name),
-                )
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Status,
+                format!("The {} text format was deleted.", stored.name),
+            )
+            .await;
             Redirect::to(BASE).into_response()
         }
         Err(e) => {

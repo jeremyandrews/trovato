@@ -11,6 +11,7 @@
 //! `administer site`, as `/cron/status` does, and also opens to
 //! `access site reports`, as Drupal's recent log messages do.
 
+use super::flash;
 use crate::redis_conn::BoundedRedis;
 use std::collections::HashMap;
 
@@ -39,9 +40,6 @@ const PERMISSION: &str = "administer site";
 
 /// The site log's own permission, Drupal's: it opens the log and nothing else.
 pub const LOG_PERMISSION: &str = "access site reports";
-
-/// Session key for the cron report's message after Run now.
-const CRON_FLASH_KEY: &str = "cron_report_flash";
 
 /// Either runs cron by hand. `administer site` is what ran it before B161.
 const CRON_PERMISSIONS: &[&str] = &["run cron", PERMISSION];
@@ -189,8 +187,6 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
         None
     };
 
-    let flash: Option<serde_json::Value> = session.remove(CRON_FLASH_KEY).await.ok().flatten();
-
     let mut context = tera::Context::new();
     context.insert("last_run", &last_run);
     context.insert("run_now_form", &form_html);
@@ -202,7 +198,6 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
     );
     context.insert("scheduler_form", &scheduler_form_html);
     context.insert("may_configure_scheduler", &may_configure_scheduler);
-    context.insert("flash", &flash);
     context.insert("path", "/admin/reports/cron");
     render_admin_template(&state, &viewer, "admin/reports/cron.html", context).await
 }
@@ -263,7 +258,7 @@ async fn run_cron_now(
         CronResult::Skipped => "Cron is already running on another server.".to_string(),
         CronResult::Failed(error) => format!("Cron failed: {error}"),
     };
-    let _ = session.insert(CRON_FLASH_KEY, message).await;
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
 }
 
@@ -316,8 +311,7 @@ async fn save_scheduler_settings(
         Err(ProcessError::Invalid(errors)) => {
             match errors.into_iter().find(|e| e.field.is_some()) {
                 Some(error) => {
-                    let flash = serde_json::json!({ "kind": "error", "message": error.message });
-                    let _ = session.insert(CRON_FLASH_KEY, flash).await;
+                    flash::set(&session, flash::Level::Error, error.message).await;
                     return Redirect::to("/admin/reports/cron").into_response();
                 }
                 None => {
@@ -348,7 +342,7 @@ async fn save_scheduler_settings(
     } else {
         format!("Built-in cron scheduler set to run every {interval_secs} seconds.")
     };
-    let _ = session.insert(CRON_FLASH_KEY, message).await;
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
 }
 

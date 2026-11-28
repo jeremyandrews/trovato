@@ -12,6 +12,7 @@
 //! named per scope (`scope_enabled[name]`) and labelled with each scope's own
 //! name.
 
+use super::flash;
 use std::collections::HashMap;
 
 use axum::extract::State;
@@ -35,9 +36,6 @@ use super::helpers::{
     parse_optional_temperature, render_admin_template, render_server_error, require_permission,
     user_context_for,
 };
-
-/// Session key for the flash message.
-const FLASH_KEY: &str = "ai_assistant_flash";
 
 /// The path, in one place, since the form posts back to it and the redirect
 /// returns to it.
@@ -435,14 +433,10 @@ async fn render_page(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
 
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
     context.insert("path", PATH);
-    if let Some(flash) = flash {
-        context.insert("flash", &flash);
-    }
 
     render_admin_template(state, &viewer, "admin/ai-assistant.html", context).await
 }
@@ -593,7 +587,7 @@ async fn save_assistant_config(
     } else {
         "Assistant configuration saved."
     };
-    let _ = session.insert(FLASH_KEY, message).await;
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to(PATH).into_response()
 }
 

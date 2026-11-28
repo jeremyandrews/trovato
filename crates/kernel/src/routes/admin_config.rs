@@ -6,6 +6,7 @@
 //! only (`SMTP_*`); the page shows what the kernel is using, read only.
 //! Every form on the page is built and checked through `FormService`.
 
+use super::flash;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -22,9 +23,6 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{render_admin_template, render_server_error, require_permission};
-
-/// Session key for flash messages on the site config page.
-const FLASH_KEY: &str = "site_config_flash";
 
 /// Default items per page when not configured.
 const DEFAULT_ITEMS_PER_PAGE: &str = "10";
@@ -474,19 +472,9 @@ async fn render_site(
             Err(response) => return response,
         };
 
-    // Read and clear flash message
-    // A plain sentence, or an i18n::UiMessage for a failure.
-    let flash: Option<serde_json::Value> = session.get(FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<serde_json::Value>(FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear site config flash message");
-    }
-
     let mut context = tera::Context::new();
     context.insert("site_form", &site_html);
     context.insert("test_email_form", &test_email_html);
-    context.insert("flash", &flash);
     context.insert("path", PATH);
     if let Err(resp) = insert_maintenance_form(state, session, user, &mut context).await {
         return resp;
@@ -721,9 +709,12 @@ async fn site_config_submit(
     state.items().view_counter().clear();
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session
-        .insert(FLASH_KEY, "Settings saved successfully.")
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "Settings saved successfully.",
+    )
+    .await;
     tracing::info!("Site settings updated");
     Redirect::to(PATH).into_response()
 }
@@ -763,15 +754,12 @@ async fn test_email(
 
     let site_mail = SiteConfig::site_mail(state.db()).await.unwrap_or_default();
     if site_mail.is_empty() {
-        let _ = session
-            .insert(
-                FLASH_KEY,
-                crate::i18n::UiMessage::new(
-                    "Cannot send test email: site email is not configured.",
-                )
-                .error(),
-            )
-            .await;
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("Cannot send test email: site email is not configured."),
+        )
+        .await;
         return Redirect::to(PATH).into_response();
     }
 
@@ -785,39 +773,37 @@ async fn test_email(
         );
         match email_service.queue_now(message).await {
             Ok(_) => {
-                let _ = session
-                    .insert(
-                        FLASH_KEY,
-                        &format!(
-                            "Test email queued to {site_mail}. Whether it was sent, and any \
+                flash::set(
+                    &session,
+                    flash::Level::Status,
+                    format!(
+                        "Test email queued to {site_mail}. Whether it was sent, and any \
                              error from the mail server, shows in the mail log."
-                        ),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
             }
             Err(e) => {
                 tracing::error!(error = %e, "test email could not be queued");
-                let _ = session
-                    .insert(
-                        FLASH_KEY,
-                        crate::i18n::UiMessage::new("Failed to queue the test email: {error}")
-                            .arg("error", e.to_string())
-                            .error(),
-                    )
-                    .await;
+                flash::set(
+                    &session,
+                    flash::Level::Error,
+                    crate::i18n::UiMessage::new("Failed to queue the test email: {error}")
+                        .arg("error", e.to_string()),
+                )
+                .await;
             }
         }
     } else {
-        let _ = session
-            .insert(
-                FLASH_KEY,
-                crate::i18n::UiMessage::new(
-                    "Email service is not configured. Set the SMTP_HOST environment \
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new(
+                "Email service is not configured. Set the SMTP_HOST environment \
                      variable and restart the server.",
-                )
-                .error(),
-            )
-            .await;
+            ),
+        )
+        .await;
     }
 
     Redirect::to(PATH).into_response()
@@ -992,6 +978,6 @@ async fn maintenance_submit(
     } else {
         "Maintenance mode is off."
     };
-    let _ = session.insert(FLASH_KEY, notice).await;
+    flash::set(&session, flash::Level::Status, notice).await;
     Redirect::to("/admin/config/site#maintenance").into_response()
 }

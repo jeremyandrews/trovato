@@ -13,6 +13,7 @@
 //!   default; the groups opened by hand are remembered.
 //! - `GET /admin/search?q=`: the registry pages matching the query.
 
+use super::flash;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -35,9 +36,6 @@ use super::helpers::{
 
 /// What every page here asks for: admission to the admin.
 const ADMISSION: &str = "access administration pages";
-
-/// Session key for the saved message.
-const FLASH_KEY: &str = "admin_preferences_flash";
 
 /// The admin preferences form.
 const PREFERENCES_FORM_ID: &str = "admin_preferences_form";
@@ -137,7 +135,6 @@ async fn render_preferences(
     errors: &[ValidationError],
 ) -> Response {
     let viewer = admin_user_context(state, user).await;
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
 
     let mut languages: Vec<(String, String)> = crate::models::Language::list_all(state.db())
         .await
@@ -178,7 +175,6 @@ async fn render_preferences(
     context.insert("form", &form_html);
     context.insert("form_id", PREFERENCES_FORM_ID);
     context.insert("default_language", &state.default_language());
-    context.insert("flash", &flash);
     context.insert("path", admin_nav::PREFERENCES);
     render_admin_template(state, &viewer, "admin/preferences.html", context).await
 }
@@ -326,12 +322,12 @@ async fn preferences_save(
         return super::helpers::render_server_error("Your preferences could not be saved.");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    if let Err(e) = session
-        .insert(FLASH_KEY, "Your preferences were saved.")
-        .await
-    {
-        tracing::warn!(error = %e, "failed to set the preferences message");
-    }
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "Your preferences were saved.",
+    )
+    .await;
     Redirect::to(admin_nav::PREFERENCES).into_response()
 }
 

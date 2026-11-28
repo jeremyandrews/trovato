@@ -73,8 +73,8 @@
             {% if messages %}
             <div class="messages">
                 {% for message in messages %}
-                <div class="message message--{{ message.type | default(value='info') }}" role="status">
-                    {{ message.text }}
+                <div class="message message--{{ message.type | default(value='info') }}" role="{% if message.type == 'error' %}alert{% else %}status{% endif %}">
+                    {% if message.html is defined %}{{ message.html | safe }}{# SAFE: routes::flash — UiMessage::html escapes the text and allows only a same-site link #}{% else %}{{ message.text }}{% endif %}
                 </div>
                 {% endfor %}
             </div>
