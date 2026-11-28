@@ -191,6 +191,12 @@ fn clear_all_caches_clears_every_kind_and_says_so() {
             html.contains("Caches cleared."),
             "the message after a clear"
         );
+        // Shown once (B85b, `routes::flash`): the next page has no message.
+        let (_, html) = get(app, &cookies, "/admin/config/performance").await;
+        assert!(
+            !html.contains("Caches cleared."),
+            "the message is shown on one page only"
+        );
     });
 }
 

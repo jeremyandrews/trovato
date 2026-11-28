@@ -91,6 +91,12 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         // `/tpa/form`, which does not ask: the two together are what proves
         // theming is opt-in rather than the new default.
         MenuRoute::api("GET", "/tpa/themed", "show_themed").title("A themed page"),
+        // Status messages for the visitor (`ApiResponse::messages`, B85b):
+        // a JSON answer whose messages show on the next page, and a themed
+        // page that shows its own at once. Public, like the forms above.
+        MenuRoute::api("POST", "/tpa/message", "send_message").title("Send a message"),
+        MenuRoute::api("GET", "/tpa/themed-message", "show_themed_message")
+            .title("A themed page with a message"),
         // Filters posted text through a text format with the `text-format`
         // host call (B71), as the caller. Public: the kernel decides which
         // formats the caller may use, and an anonymous caller gets plain text.
@@ -132,6 +138,8 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "submit_pipeline_form" => submit_pipeline_form(&request),
         "show_tree" => show_tree(),
         "show_themed" => show_themed(),
+        "send_message" => send_message(),
+        "show_themed_message" => show_themed_message(),
         "filter_text" => filter_text(&request),
         "show_admin_dashboard" => show_admin_dashboard(),
         "upload_attachment" => upload_attachment(&request),
@@ -234,6 +242,20 @@ fn show_themed() -> ApiResponse {
         "A Themed Plugin Page",
         "<p id=\"plugin-content\">content from the plugin</p>",
     )
+}
+
+/// A JSON answer carrying two status messages, shown on the visitor's next
+/// page. The second has a brace in it, which is text, not a placeholder.
+fn send_message() -> ApiResponse {
+    ApiResponse::with_status(200, "{\"ok\":true}")
+        .with_message(StatusMessage::status("The plugin did its work."))
+        .with_message(StatusMessage::warning("Check the <b>{name}</b> list."))
+}
+
+/// A themed page whose message shows on the page itself.
+fn show_themed_message() -> ApiResponse {
+    ApiResponse::themed("A Page With A Message", "<p>content</p>")
+        .with_message(StatusMessage::error("The plugin could not finish."))
 }
 
 /// This plugin's one admin screen: themed, so it renders inside
@@ -423,10 +445,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_declares_thirteen_api_routes_with_callbacks() {
+    fn the_menu_declares_fifteen_api_routes_with_callbacks() {
         let menus = __inner_tap_menu();
         let api: Vec<&MenuRoute> = menus.iter().filter(|m| m.handler_type == "api").collect();
-        assert_eq!(api.len(), 13);
+        assert_eq!(api.len(), 15);
         assert!(api.iter().all(|m| !m.callback.is_empty()));
         assert_eq!(
             api.iter()

@@ -4,6 +4,7 @@
 //! checked through `FormService`: each button is named for what it does and
 //! carries its plugin's name.
 
+use super::flash;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -18,8 +19,6 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{render_admin_template, require_admin};
-
-const FLASH_KEY: &str = "plugin_admin_flash";
 
 /// The one form the listing's enable and disable buttons submit.
 const TOGGLE_FORM_ID: &str = "plugin_toggle_form";
@@ -158,20 +157,12 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
         String::new()
     };
 
-    // Read and clear flash message
-    // A plain sentence, or an i18n::UiMessage for a failure.
-    let flash: Option<serde_json::Value> = session.get(FLASH_KEY).await.ok().flatten();
-    if flash.is_some() {
-        let _ = session.remove::<serde_json::Value>(FLASH_KEY).await;
-    }
-
     let mut context = tera::Context::new();
     let raw_sql_count = rows.iter().filter(|row| row.raw_sql).count();
     context.insert("plugins", &rows);
     context.insert("raw_sql_count", &raw_sql_count);
     context.insert("toggle_form", &toggle_form);
     context.insert("toggle_form_id", TOGGLE_FORM_ID);
-    context.insert("flash", &flash);
     context.insert("restart_notice", RESTART_NOTICE);
     context.insert("path", "/admin/plugins");
 
@@ -264,7 +255,7 @@ async fn toggle_plugin(
                     .arg("plugin", plugin_name.clone())
                     .arg("dependency", dep.clone())
                     .error();
-                    let _ = session.insert(FLASH_KEY, &msg).await;
+                    flash::set(&session, flash::Level::Status, msg).await;
                     return Redirect::to("/admin/plugins").into_response();
                 }
             }
@@ -282,27 +273,27 @@ async fn toggle_plugin(
                 plugin = %plugin_name,
                 "plugin {action_word}"
             );
-            // Flash messages are rendered in Tera templates that autoescape
-            // .html files, so we must NOT pre-escape here.
+            // Status messages are escaped when they are shown, so this is
+            // not escaped here.
             let msg = format!("Plugin '{plugin_name}' {action_word}. {RESTART_NOTICE}");
-            let _ = session.insert(FLASH_KEY, &msg).await;
+            flash::set(&session, flash::Level::Status, msg).await;
         }
         Ok(false) => {
-            let _ = session
-                .insert(
-                    FLASH_KEY,
-                    crate::i18n::UiMessage::new("Plugin not found.").error(),
-                )
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Error,
+                crate::i18n::UiMessage::new("Plugin not found."),
+            )
+            .await;
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to toggle plugin status");
-            let _ = session
-                .insert(
-                    FLASH_KEY,
-                    crate::i18n::UiMessage::new("Failed to update plugin status.").error(),
-                )
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Error,
+                crate::i18n::UiMessage::new("Failed to update plugin status."),
+            )
+            .await;
         }
     }
 
