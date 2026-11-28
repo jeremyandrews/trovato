@@ -190,7 +190,7 @@ impl FormService {
     /// `tap_form_validate` for `values` of the form `form_state` saved: every
     /// plugin's errors, in dispatch order. [`Self::process`] runs it on a
     /// posted form; a submission that arrives another way (an AJAX trigger
-    /// that saves) runs it itself, with [`values_of_rendered`] applied, so
+    /// that saves) runs it itself, with `values_of_rendered` applied, so
     /// plugins check it as they would the post.
     pub async fn validate_values(
         &self,
