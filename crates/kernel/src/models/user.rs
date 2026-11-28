@@ -676,8 +676,8 @@ impl User {
     /// column is read and written in the same `UPDATE`, so a concurrent
     /// write to another key of `data` is not lost between a read here and a
     /// write.
-    pub async fn set_account_fields(
-        pool: &PgPool,
+    pub async fn set_account_fields<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         id: Uuid,
         fields: &serde_json::Value,
     ) -> Result<Option<Self>> {
@@ -690,7 +690,7 @@ impl User {
         )
         .bind(id)
         .bind(patch)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .context("failed to save account field values")
     }

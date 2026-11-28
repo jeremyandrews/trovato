@@ -158,6 +158,15 @@ pub(crate) struct UserRecord {
     pub password_hash: Option<String>,
     #[serde(default)]
     pub roles: Vec<String>,
+    /// Account field values (B292): `users.data.fields`. Left out, the
+    /// account's account fields are not touched.
+    #[serde(default)]
+    pub fields: Option<serde_json::Value>,
+    /// Profile-type field values (B292), keyed by profile type machine name.
+    /// A type named here that does not exist is refused; one not named is
+    /// not touched.
+    #[serde(default)]
+    pub profiles: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
 /// A tile.

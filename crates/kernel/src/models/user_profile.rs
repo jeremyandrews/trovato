@@ -23,13 +23,17 @@ pub struct UserProfile {
 
 impl UserProfile {
     /// `user_id`'s profile of `profile_type`, if they have one.
-    pub async fn find(pool: &PgPool, user_id: Uuid, profile_type: &str) -> Result<Option<Self>> {
+    pub async fn find<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        user_id: Uuid,
+        profile_type: &str,
+    ) -> Result<Option<Self>> {
         sqlx::query_as::<_, Self>(
             "SELECT * FROM user_profile WHERE user_id = $1 AND profile_type = $2",
         )
         .bind(user_id)
         .bind(profile_type)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .context("failed to load a user profile")
     }
@@ -67,8 +71,8 @@ impl UserProfile {
 
     /// Create or overwrite `user_id`'s profile of `profile_type` with
     /// `fields`.
-    pub async fn upsert(
-        pool: &PgPool,
+    pub async fn upsert<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
         user_id: Uuid,
         profile_type: &str,
         fields: &serde_json::Value,
@@ -84,7 +88,7 @@ impl UserProfile {
         .bind(user_id)
         .bind(profile_type)
         .bind(fields)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await
         .context("failed to save a user profile")
     }

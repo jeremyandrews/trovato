@@ -23,9 +23,41 @@ use uuid::Uuid;
 
 use super::record::UserRecord;
 use super::{Outcome, Run, require_id};
+use crate::models::UserProfile;
 use crate::services::user::{
     AccountFields, account_change_events, account_created_event, password_event,
 };
+
+/// Validate posted account or profile-type field values against
+/// `fields_defs`, the same checks the forms and item import apply: shape
+/// (`check_json_fields`) then cardinality and category membership
+/// (`validate_field_values`).
+async fn check_account_fields(
+    tx: &mut sqlx::PgConnection,
+    formats: &[String],
+    fields_defs: &[trovato_sdk::types::FieldDefinition],
+    sent: &serde_json::Value,
+    previous: Option<&serde_json::Value>,
+) -> Result<()> {
+    let Some(obj) = sent.as_object() else {
+        anyhow::bail!("fields must be a JSON object");
+    };
+    let refused = crate::content::field_value::check_json_fields(
+        fields_defs,
+        obj,
+        previous.and_then(serde_json::Value::as_object),
+        formats,
+    );
+    if !refused.is_empty() {
+        anyhow::bail!("{}", refused.join(" "));
+    }
+    crate::content::field_values::validate_field_values(tx, fields_defs, sent, previous)
+        .await
+        .map_err(|e| match e.downcast::<crate::content::InvalidFieldValues>() {
+            Ok(invalid) => anyhow::anyhow!("{invalid}"),
+            Err(e) => e,
+        })
+}
 
 /// The column limit of `users.name` and `users.mail`.
 const MAX_LENGTH: usize = 255;
@@ -133,6 +165,27 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         }
     }
 
+    // Account fields (B292): validated against the site's account field
+    // bundle, the same checks the account fields edit form applies.
+    if let Some(fields) = &r.fields {
+        let defs = crate::content::account_field::all();
+        check_account_fields(&mut run.tx, &run.formats, &defs, fields, None)
+            .await
+            .context("invalid account field values")?;
+    }
+
+    // Profile-type field values (B292): each named type must exist, and its
+    // values are checked against its own fields.
+    let profiles = r.profiles.clone().unwrap_or_default();
+    for (type_name, fields) in &profiles {
+        let Some(t) = crate::content::profile_type::get(type_name) else {
+            anyhow::bail!("profile type '{type_name}' does not exist");
+        };
+        check_account_fields(&mut run.tx, &run.formats, &t.fields, fields, None)
+            .await
+            .with_context(|| format!("invalid '{type_name}' profile field values"))?;
+    }
+
     // Without a hash in the file, a stored password stays: one set with
     // `reset-password` after the first run is not wiped by the next.
     let pass = match (&r.password_hash, &stored) {
@@ -156,7 +209,11 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
                 .context("failed to read the user's roles")?;
         roles.into_iter().filter(|r| !held.contains(r)).collect()
     };
-    if stored.as_ref() == Some(&wanted) && missing_roles.is_empty() {
+    if stored.as_ref() == Some(&wanted)
+        && missing_roles.is_empty()
+        && r.fields.is_none()
+        && profiles.is_empty()
+    {
         return Ok(Outcome::Unchanged);
     }
 
@@ -232,6 +289,18 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
             run.role_grants.push((r.id, role));
         }
     }
+
+    if let Some(fields) = &r.fields {
+        crate::models::User::set_account_fields(&mut *run.tx, r.id, fields)
+            .await
+            .context("failed to save account field values")?;
+    }
+    for (type_name, fields) in &profiles {
+        UserProfile::upsert(&mut *run.tx, r.id, type_name, fields)
+            .await
+            .with_context(|| format!("failed to save the '{type_name}' profile"))?;
+    }
+
     Ok(if stored.is_some() {
         Outcome::Updated
     } else {

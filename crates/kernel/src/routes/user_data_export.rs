@@ -10,8 +10,9 @@
 //!
 //! # What is in it, and what is deliberately not
 //!
-//! In: the profile fields, the roles held, every authored item with its fields and
-//! timestamps, every comment, and the metadata of active sessions.
+//! In: the account's fields and every profile type it carries (B292), the
+//! roles held, every authored item with its fields and timestamps, every
+//! comment, and the metadata of active sessions.
 //!
 //! Not in: **anything the person merely looked at.** Trovato keeps no reading
 //! history to export, and the page says so rather than leaving the absence to be
@@ -58,6 +59,8 @@ struct DataExport {
     items: Vec<ItemExport>,
     /// Every comment this account wrote.
     comments: Vec<CommentExport>,
+    /// Every profile type this account carries (B292).
+    profiles: Vec<ProfileExport>,
     /// Active sessions, metadata only.
     sessions: Vec<SessionExport>,
     /// What is not here, stated in the file as well as on the page.
@@ -79,6 +82,17 @@ struct AccountInfo {
     last_login: Option<i64>,
     status: i16,
     is_admin: bool,
+    /// Account field values (B292): `users.data.fields`, as they are
+    /// stored.
+    fields: serde_json::Value,
+}
+
+/// One profile type's values (B292).
+#[derive(Debug, Serialize)]
+struct ProfileExport {
+    profile_type: String,
+    label: String,
+    fields: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,6 +225,23 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         })
         .collect();
 
+    // Profile types this account carries (B292), each with its own field
+    // values; a type later deleted leaves its rows but the export skips what
+    // the registry no longer knows the label of.
+    let profiles: Vec<ProfileExport> = crate::models::UserProfile::list_for_user(pool, user.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let label = crate::content::profile_type::get(&p.profile_type)?.label;
+            Some(ProfileExport {
+                profile_type: p.profile_type,
+                label,
+                fields: p.fields,
+            })
+        })
+        .collect();
+
     let export = DataExport {
         export_format: "trovato-data-export-1",
         site: SiteInfo {
@@ -227,10 +258,12 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
             last_login: user.login.map(|t| t.timestamp()),
             status: user.status,
             is_admin: user.is_admin,
+            fields: user.account_field_values(),
         },
         roles,
         items,
         comments,
+        profiles,
         sessions,
         not_included: vec![
             "Content you only viewed: this site keeps no reading history.",
