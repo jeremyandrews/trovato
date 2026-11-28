@@ -375,9 +375,8 @@ fn user_form(
             "mail",
             FormElement::input("email")
                 .title("Email")
-                .description("A valid email address for this user.")
+                .description("Without an address this account cannot reset its password by email.")
                 .default_value(values.mail.clone())
-                .required()
                 .attribute("autocomplete", "email")
                 .attribute("spellcheck", "false")
                 .weight(1),
@@ -507,10 +506,12 @@ async fn add_user_form(State(state): State<AppState>, session: Session) -> Respo
 /// empty when it may be created.
 ///
 /// The one set of rules for an account an administrator creates, on this form
-/// and with `trovato user create`. A name and an email address are required,
-/// and neither may belong to another account (compared case-insensitively). A
-/// `password` of `None` is an account created with no password at all
-/// (`--no-password`); `Some` is checked by [`validate_password`].
+/// and with `trovato user create`. A name is required; an email address is
+/// not (an account with none logs in by name, and anything that would mail it
+/// simply does not), but when one is given it may not belong to another
+/// account (compared case-insensitively). A `password` of `None` is an
+/// account created with no password at all (`--no-password`); `Some` is
+/// checked by [`validate_password`].
 pub(crate) async fn new_account_problems(
     state: &AppState,
     name: &str,
@@ -521,10 +522,6 @@ pub(crate) async fn new_account_problems(
 
     if name.trim().is_empty() {
         errors.push(ValidationError::field("name", "Username is required."));
-    }
-
-    if mail.trim().is_empty() {
-        errors.push(ValidationError::field("mail", "Email is required."));
     }
 
     if let Some(password) = password
@@ -570,7 +567,7 @@ pub(crate) async fn access_rule_warning(
     let blocked = crate::services::access_rule::blocked_types(
         state.db(),
         Some(name.trim()),
-        Some(mail.trim()),
+        Some(mail.trim()).filter(|m| !m.is_empty()),
         None,
     )
     .await;
@@ -632,7 +629,11 @@ async fn add_user_submit(
     let input = CreateUser {
         name: values.name.clone(),
         password: password.clone(),
-        mail: values.mail.clone(),
+        // Trimmed: a whitespace-only address is "no address" exactly as an
+        // empty one is, everywhere else that reads `mail` (`User::mail_address`,
+        // `User::find_by_mail`), and the stored value must agree or it would
+        // collide on the unique index no other blank account does.
+        mail: values.mail.trim().to_string(),
         // Only a superuser may create another superuser. The route gate is
         // `administer users`, which is a grantable permission; the superuser
         // flag is what that permission is granted *by*, so letting it be set
@@ -714,6 +715,10 @@ async fn send_welcome_mail(state: AppState, user: User) {
         }
         return;
     };
+    let Some(address) = user.mail_address() else {
+        // Nothing on file to notify: the account was created with no address.
+        return;
+    };
     let site_name = crate::models::SiteConfig::site_name(state.db())
         .await
         .unwrap_or_default();
@@ -740,15 +745,11 @@ async fn send_welcome_mail(state: AppState, user: User) {
         }
     };
     // The link is made when the mail is sent, as the password reset's is.
-    let message = crate::services::email::NewMail::account(
-        "admin_created_account",
-        &user.mail,
-        &subject,
-        &text,
-    )
-    .html(html)
-    .secret(crate::services::email::MailSecret::PasswordReset { user_id: user.id })
-    .dedupe(format!("admin-created-account:{}", user.id));
+    let message =
+        crate::services::email::NewMail::account("admin_created_account", address, &subject, &text)
+            .html(html)
+            .secret(crate::services::email::MailSecret::PasswordReset { user_id: user.id })
+            .dedupe(format!("admin-created-account:{}", user.id));
     match email_service.queue_now(message).await {
         Ok(_) => tracing::info!(user_id = %user.id, "welcome mail queued"),
         Err(e) => {
@@ -823,10 +824,6 @@ async fn edit_user_submit(
     if let Some(existing_user) = &existing_user {
         if values.name.trim().is_empty() {
             errors.push(ValidationError::field("name", "Username is required."));
-        }
-
-        if values.mail.trim().is_empty() {
-            errors.push(ValidationError::field("mail", "Email is required."));
         }
 
         // Check if new username is taken by someone else
@@ -931,7 +928,8 @@ async fn edit_user_submit(
     // Update the user
     let input = UpdateUser {
         name: Some(values.name.clone()),
-        mail: Some(values.mail.clone()),
+        // Trimmed: see the create path's own comment on this.
+        mail: Some(values.mail.trim().to_string()),
         is_admin: Some(is_admin_after),
         status: Some(status_after),
         timezone: None,
