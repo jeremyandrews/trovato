@@ -297,7 +297,7 @@ fn every_admin_page_carries_a_csrf_meta_tag() {
         let cookies = app
             .create_and_login_admin(&name, "Password123!", &format!("{name}@test.local"))
             .await;
-        for uri in ["/admin", "/admin/content", "/admin/config/redirects"] {
+        for uri in ["/admin", "/admin/content", "/admin/people"] {
             let (status, html) = get(app, &cookies, uri).await;
             assert_eq!(status, StatusCode::OK, "{uri}");
             assert!(
