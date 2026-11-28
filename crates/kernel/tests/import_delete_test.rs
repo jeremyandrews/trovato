@@ -50,6 +50,19 @@ fn item_line(id: Uuid, author: Uuid, title: &str, changed: i64) -> serde_json::V
     })
 }
 
+fn revision_line(
+    id: Uuid,
+    item: Uuid,
+    author: Uuid,
+    title: &str,
+    created: i64,
+) -> serde_json::Value {
+    json!({
+        "type": "revision", "id": id, "item_id": item, "author_id": author,
+        "title": title, "created": created
+    })
+}
+
 fn comment_line(id: Uuid, item: Uuid, author: Uuid, body: &str, created: i64) -> serde_json::Value {
     json!({
         "type": "comment", "id": id, "item_id": item, "author_id": author,
@@ -566,6 +579,78 @@ fn a_referenced_user_refuses_the_delete_and_writes_nothing() {
         assert!(
             !row_exists(app, "users", other_user).await,
             "the whole import rolled back, including the earlier good line"
+        );
+    });
+}
+
+/// A user named by nothing but a past revision, or by nothing but a file it
+/// owns, is refused too: the reference check covers every table a stored
+/// account might still sit in, not only the ones a current item or a comment
+/// touches.
+#[test]
+fn a_user_referenced_only_by_a_past_revision_or_only_by_a_file_is_also_refused() {
+    run_test(async {
+        let app = shared_app().await;
+
+        // Referenced only through item_revision.author_id: the item's own
+        // current author is someone else entirely.
+        let revision_author = Uuid::now_v7();
+        forget_rows(app, "users", vec![revision_author]);
+        let other_writer = author(app, "b310_other_writer").await;
+        let item = Uuid::now_v7();
+        forget_items(app, vec![item]);
+        let past_revision = Uuid::now_v7();
+        let setup = vec![
+            user_line(revision_author, &common::username("b310_rev_author"), Y2014),
+            item_line(item, other_writer, "B310 current revision", Y2015),
+            revision_line(
+                past_revision,
+                item,
+                revision_author,
+                "B310 past revision",
+                Y2014,
+            ),
+        ];
+        run(app, &setup, false).await.expect("set up");
+
+        let error = run(app, &[delete_line("user", revision_author)], false)
+            .await
+            .expect_err("refused: a past revision still names this author");
+        error
+            .downcast_ref::<ImportFailed>()
+            .expect("an ImportFailed");
+        assert!(
+            row_exists(app, "users", revision_author).await,
+            "nothing was written"
+        );
+
+        // Referenced only through file_managed.owner_id.
+        let file_owner = Uuid::now_v7();
+        forget_rows(app, "users", vec![file_owner]);
+        let file_id = Uuid::now_v7();
+        forget_rows(app, "file_managed", vec![file_id]);
+        let path = scratch_path("b310-owned.txt");
+        place_file(app, &path, FILE_BODY).await;
+        run(
+            app,
+            &[
+                user_line(file_owner, &common::username("b310_file_owner"), Y2014),
+                file_line(file_id, file_owner, &path, Y2014),
+            ],
+            false,
+        )
+        .await
+        .expect("set up the file owner");
+
+        let error = run(app, &[delete_line("user", file_owner)], false)
+            .await
+            .expect_err("refused: a file it owns still names this author");
+        error
+            .downcast_ref::<ImportFailed>()
+            .expect("an ImportFailed");
+        assert!(
+            row_exists(app, "users", file_owner).await,
+            "nothing was written"
         );
     });
 }
