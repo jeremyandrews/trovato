@@ -243,42 +243,27 @@
         editor.save().then(function (outputData) {
             var blocks = editorJsToTrovato(outputData);
 
-            var xhr = new XMLHttpRequest();
-            xhr.open('POST', PREVIEW_ENDPOINT, true);
-            xhr.setRequestHeader('Content-Type', 'application/json');
-
-            xhr.addEventListener('load', function () {
-                if (xhr.status === 200) {
-                    try {
-                        var response = JSON.parse(xhr.responseText);
-                        // Server-side rendering uses ammonia sanitization, but
-                        // use a sandboxed iframe for defense-in-depth.
-                        var html = response.html || '<p>No content.</p>';
-                        var iframe = document.createElement('iframe');
-                        iframe.sandbox = 'allow-same-origin';
-                        iframe.style.width = '100%';
-                        iframe.style.border = 'none';
-                        previewContainer.innerHTML = '';
-                        previewContainer.appendChild(iframe);
-                        var doc = iframe.contentDocument || iframe.contentWindow.document;
-                        doc.open();
-                        doc.write('<!DOCTYPE html><html><body>' + html + '</body></html>');
-                        doc.close();
-                        // Auto-resize iframe to content height
-                        iframe.style.height = doc.body.scrollHeight + 'px';
-                    } catch (e) {
-                        previewContainer.textContent = 'Preview error.';
-                    }
-                } else {
-                    previewContainer.textContent = 'Preview failed.';
-                }
-            });
-
-            xhr.addEventListener('error', function () {
-                previewContainer.innerHTML = '<p>Network error.</p>';
-            });
-
-            xhr.send(JSON.stringify({ blocks: blocks }));
+            Trovato.fetchJson(PREVIEW_ENDPOINT, { method: 'POST', json: { blocks: blocks } })
+                .then(function (response) {
+                    // Server-side rendering uses ammonia sanitization, but
+                    // use a sandboxed iframe for defense-in-depth.
+                    var html = (response && response.html) || '<p>No content.</p>';
+                    var iframe = document.createElement('iframe');
+                    iframe.sandbox = 'allow-same-origin';
+                    iframe.style.width = '100%';
+                    iframe.style.border = 'none';
+                    previewContainer.innerHTML = '';
+                    previewContainer.appendChild(iframe);
+                    var doc = iframe.contentDocument || iframe.contentWindow.document;
+                    doc.open();
+                    doc.write('<!DOCTYPE html><html><body>' + html + '</body></html>');
+                    doc.close();
+                    // Auto-resize iframe to content height
+                    iframe.style.height = doc.body.scrollHeight + 'px';
+                })
+                .catch(function (err) {
+                    previewContainer.textContent = 'Preview failed: ' + err.message;
+                });
         });
     }
 

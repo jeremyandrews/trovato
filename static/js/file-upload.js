@@ -23,10 +23,6 @@
         var statusSpan = widget.querySelector('.file-upload-widget__status');
         var removeBtn = widget.querySelector('.file-upload-widget__remove');
 
-        // Get CSRF token from the form
-        var form = widget.closest('form');
-        var csrfToken = form ? form.querySelector('input[name="_token"]') : null;
-
         fileInput.addEventListener('change', function(e) {
             if (e.target.files.length === 0) return;
             uploadFile(e.target.files[0]);
@@ -56,39 +52,19 @@
             var formData = new FormData();
             formData.append('file', file);
 
-            var xhr = new XMLHttpRequest();
-            xhr.open('POST', '/file/upload');
-            if (csrfToken) {
-                xhr.setRequestHeader('X-CSRF-Token', csrfToken.value);
-            }
-
-            xhr.addEventListener('load', function() {
-                if (xhr.status === 200) {
-                    try {
-                        var response = JSON.parse(xhr.responseText);
-                        if (response.success && response.file) {
-                            onUploadSuccess(response.file);
-                        } else {
-                            onUploadError(response.message || 'Upload failed');
-                        }
-                    } catch (e) {
-                        onUploadError('Invalid server response');
+            // The page's token, not the form's: spending the form's `_token`
+            // would leave the form unable to save.
+            Trovato.fetchJson('/file/upload', { method: 'POST', body: formData })
+                .then(function(response) {
+                    if (response && response.success && response.file) {
+                        onUploadSuccess(response.file);
+                    } else {
+                        onUploadError((response && response.message) || 'Upload failed');
                     }
-                } else {
-                    try {
-                        var response = JSON.parse(xhr.responseText);
-                        onUploadError(response.message || 'Upload failed (' + xhr.status + ')');
-                    } catch (e) {
-                        onUploadError('Upload failed (' + xhr.status + ')');
-                    }
-                }
-            });
-
-            xhr.addEventListener('error', function() {
-                onUploadError('Upload failed. Check your connection.');
-            });
-
-            xhr.send(formData);
+                })
+                .catch(function(err) {
+                    onUploadError(err.message);
+                });
         }
 
         function onUploadSuccess(file) {

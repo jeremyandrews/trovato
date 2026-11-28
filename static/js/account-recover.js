@@ -1,7 +1,7 @@
 /*
  * The account recovery page (templates/user/recover.html): posts each step of
- * the flow as JSON with the page's CSRF token in X-CSRF-Token, and takes the
- * next token from each answer, since tokens are single use.
+ * the flow as JSON through Trovato.fetch, which sends the page's CSRF token
+ * and takes the next one from each answer, since tokens are single use.
  *
  * A file rather than an inline script: the site's Content-Security-Policy
  * allows no inline script, so the inline copy this replaces never ran.
@@ -9,15 +9,10 @@
 (function () {
   "use strict";
 
-  var meta = document.querySelector('meta[name="csrf-token"]');
-  var CSRF = meta ? meta.getAttribute("content") : "";
   var messageEl = document.getElementById("recover-message");
 
   function show(text, ok) {
-    messageEl.textContent = text;
-    messageEl.style.display = "block";
-    messageEl.style.background = ok ? "#efe" : "#fee";
-    messageEl.style.border = "1px solid " + (ok ? "#0a0" : "#c00");
+    Trovato.showMessage(text, ok ? "status" : "error", messageEl);
   }
 
   function step(id) {
@@ -27,20 +22,7 @@
   }
 
   function post(url, body) {
-    return fetch(url, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
-      body: JSON.stringify(body || {})
-    }).then(function (response) {
-      /* Tokens are single use; each answer carries the next one. */
-      var fresh = response.headers.get("X-CSRF-Token");
-      if (fresh) { CSRF = fresh; }
-      return response.json().then(function (parsed) {
-        if (!response.ok) { throw new Error(parsed.message || "That did not work."); }
-        return parsed;
-      });
-    });
+    return Trovato.fetchJson(url, { method: "POST", json: body || {} });
   }
 
   /* The first step is the form `user_recover`; its submission is taken here

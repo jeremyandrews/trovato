@@ -165,6 +165,60 @@ pub async fn clear_csrf_tokens(session: &Session) -> Result<()> {
     Ok(())
 }
 
+// ─── The next token, after a header token is spent (B85b) ───────────────
+
+/// The response header the next CSRF token travels back in.
+pub const CSRF_TOKEN_HEADER: &str = "x-csrf-token";
+
+tokio::task_local! {
+    /// Whether the request being handled has spent a token sent in the
+    /// `X-CSRF-Token` header. Set by [`note_header_token_spent`], read by
+    /// [`scope_request`].
+    static HEADER_TOKEN_SPENT: std::cell::Cell<bool>;
+}
+
+/// Say that this request spent the token in its `X-CSRF-Token` header.
+/// `routes::helpers::require_csrf_header` calls it when the token verifies.
+pub fn note_header_token_spent() {
+    let _ = HEADER_TOKEN_SPENT.try_with(|spent| spent.set(true));
+}
+
+/// Run `next`, a request, and when it spent a header token, answer with the
+/// next one in the `X-CSRF-Token` header (unless the response already
+/// carries one).
+///
+/// Tokens are single use. A page's script that posts more than once without
+/// reloading (a second chat message, a passkey's `/finish` after its
+/// `/start`) needs a fresh token for each post, and only the server can mint
+/// one. The assistant and the recovery steps used to do this each for
+/// itself; every request that passes the header check gets it now, whatever
+/// its status, since the spent token is gone either way. `Trovato.fetch`
+/// takes it into the page.
+pub async fn scope_request<F>(
+    session: Option<tower_sessions::Session>,
+    next: F,
+) -> axum::response::Response
+where
+    F: std::future::Future<Output = axum::response::Response>,
+{
+    HEADER_TOKEN_SPENT
+        .scope(std::cell::Cell::new(false), async move {
+            let mut response = next.await;
+            let spent = HEADER_TOKEN_SPENT.with(std::cell::Cell::get);
+            if spent
+                && !response.headers().contains_key(CSRF_TOKEN_HEADER)
+                && let Some(session) = session
+            {
+                let token = generate_csrf_token(&session).await;
+                if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
+                    response.headers_mut().insert(CSRF_TOKEN_HEADER, value);
+                }
+            }
+            response
+        })
+        .await
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
