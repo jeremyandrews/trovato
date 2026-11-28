@@ -660,6 +660,41 @@ impl User {
         Ok(count)
     }
 
+    /// This account's stored account field values (B292): `data.fields`, or
+    /// an empty object when there are none yet.
+    pub fn account_field_values(&self) -> serde_json::Value {
+        self.data
+            .get("fields")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
+    }
+
+    /// Replace this account's stored account field values, keeping every
+    /// other key `users.data` holds (`pending_email`, `pending_approval`, …).
+    ///
+    /// One statement: `data`'s `fields` key is merged in, the rest of the
+    /// column is read and written in the same `UPDATE`, so a concurrent
+    /// write to another key of `data` is not lost between a read here and a
+    /// write.
+    pub async fn set_account_fields(
+        pool: &PgPool,
+        id: Uuid,
+        fields: &serde_json::Value,
+    ) -> Result<Option<Self>> {
+        let patch = serde_json::json!({ "fields": fields });
+        sqlx::query_as::<_, User>(
+            "UPDATE users SET data = \
+             (CASE WHEN jsonb_typeof(data) = 'object' THEN data ELSE '{}'::jsonb END) \
+             || $2::jsonb \
+             WHERE id = $1 RETURNING *",
+        )
+        .bind(id)
+        .bind(patch)
+        .fetch_optional(pool)
+        .await
+        .context("failed to save account field values")
+    }
+
     /// This account's e-mail address, or `None` when it has none.
     ///
     /// An empty (or whitespace-only) stored value is the one representation of

@@ -15,6 +15,18 @@
     <h2 style="margin-top: 2rem;">Profile</h2>
     {{ profile_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
 
+    {% if has_account_fields or profile_type_tabs %}
+    <h2 style="margin-top: 2.5rem;">More about you</h2>
+    <ul>
+        {% if has_account_fields %}
+        <li><a href="/user/profile/fields">Account fields</a></li>
+        {% endif %}
+        {% for tab in profile_type_tabs %}
+        <li><a href="{{ tab.url }}">{{ tab.label }}</a></li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+
     <h2 style="margin-top: 2.5rem;">My data</h2>
     <p>Download everything this site holds that is yours: your profile, your roles,
     every item you wrote with its fields and dates, every comment, and the devices

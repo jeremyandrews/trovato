@@ -1,0 +1,18 @@
+{% extends "page.html" %}
+
+{% block title %}{% if profile_label %}{{ profile_label }}{% else %}Account fields{% endif %}{% endblock %}
+
+{% block content %}
+<div style="max-width: 500px; margin: 60px auto; padding: 2rem;">
+    <h1 style="margin-bottom: 1.5rem;">{% if profile_label %}{{ profile_label }}{% else %}Account fields{% endif %}</h1>
+    <p><a href="/user/profile">&larr; Back to my account</a></p>
+
+    {{ fields_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+
+    {% if delete_form %}
+    <div style="margin-top: 1.5rem;">
+        {{ delete_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

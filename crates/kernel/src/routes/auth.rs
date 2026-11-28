@@ -21,6 +21,7 @@ use crate::routes::helpers::{
 };
 use crate::services::email::{MailSecret, NewMail};
 use crate::state::AppState;
+use crate::tap::UserContext;
 
 /// Check if an anyhow error wraps a sqlx unique constraint violation.
 fn is_unique_violation(err: &anyhow::Error) -> bool {
@@ -782,9 +783,152 @@ async fn register_form(State(state): State<AppState>, session: Session) -> Respo
     render_register_form(&state, &session, &[], None, None).await
 }
 
+/// The roles a freshly registered account holds: `authenticated user`, the
+/// one every signed-in account carries implicitly — nothing on the
+/// registration form grants any other role, so this is the whole set a
+/// profile type's `roles` can be checked against at signup.
+fn registration_role_names() -> Vec<String> {
+    vec![crate::models::role::well_known::AUTHENTICATED_ROLE_NAME.to_string()]
+}
+
+/// Account fields, and the fields of every profile type shown at
+/// registration, each a synthetic content type
+/// (`routes::account_fields::synthetic_content_type`) in the order their
+/// fields are appended to the registration form.
+fn registration_bundles() -> Vec<trovato_sdk::types::ContentTypeDefinition> {
+    let mut bundles = Vec::new();
+    let account_fields = crate::content::account_field::all();
+    if !account_fields.is_empty() {
+        bundles.push(super::account_fields::synthetic_content_type(
+            crate::content::account_field::ITEM_TYPE_KEY,
+            "Account",
+            (*account_fields).clone(),
+        ));
+    }
+    for t in crate::content::profile_type::shown_at_registration(&registration_role_names()) {
+        bundles.push(super::account_fields::synthetic_content_type(
+            &t.item_type_key(),
+            &t.label,
+            t.fields.clone(),
+        ));
+    }
+    bundles
+}
+
+/// Account field values, and profile-type field values, a validated
+/// registration submission is ready to save once the account exists
+/// (`save_registration_fields`).
+#[derive(Default)]
+struct RegistrationFields {
+    account: Option<serde_json::Map<String, serde_json::Value>>,
+    profiles: Vec<(String, serde_json::Map<String, serde_json::Value>)>,
+}
+
+/// Validate the posted values of every [`registration_bundles`] bundle
+/// against its field definitions, through the same
+/// `content::submission::build_item_fields` an item form's submission
+/// builder uses. Every bundle's errors are collected before returning, so a
+/// problem with an account field and a problem with a profile type's field
+/// both show on the same pass.
+async fn validate_registration_fields(
+    state: &AppState,
+    viewer: &UserContext,
+    posted: &crate::content::submission::PostedForm,
+) -> Result<RegistrationFields, Vec<crate::form::ValidationError>> {
+    let formats = crate::content::submission::permitted_text_formats(viewer);
+    let mut errors = Vec::new();
+    let mut fields = RegistrationFields::default();
+
+    for content_type in registration_bundles() {
+        let modes = super::account_fields::field_modes(
+            state,
+            viewer,
+            &content_type.machine_name,
+            &content_type,
+            true,
+        )
+        .await;
+        let rendered: Vec<String> = content_type
+            .fields
+            .iter()
+            .filter(|f| {
+                modes.get(&f.field_name).copied().unwrap_or_default()
+                    != crate::content::FieldMode::Hidden
+            })
+            .map(|f| f.field_name.clone())
+            .collect();
+        match crate::content::submission::build_item_fields(
+            None,
+            &content_type,
+            &rendered,
+            posted,
+            &formats,
+        ) {
+            Ok(values) => {
+                if content_type.machine_name == crate::content::account_field::ITEM_TYPE_KEY {
+                    fields.account = Some(values);
+                } else if let Some(type_name) =
+                    content_type.machine_name.strip_prefix("profile:")
+                {
+                    fields.profiles.push((type_name.to_string(), values));
+                }
+            }
+            Err(e) => errors.extend(e),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(fields)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Save a validated registration's account and profile-type field values,
+/// and auto-attach every profile type `required` for `user_id`'s roles that
+/// was not already saved because it is not shown at registration — empty,
+/// to be filled in from its tab later.
+async fn save_registration_fields(state: &AppState, user_id: uuid::Uuid, fields: RegistrationFields) {
+    if let Some(account) = fields.account
+        && let Err(e) =
+            crate::models::User::set_account_fields(state.db(), user_id, &serde_json::Value::Object(account))
+                .await
+    {
+        tracing::warn!(error = %e, %user_id, "failed to save account field values at registration");
+    }
+    for (type_name, values) in &fields.profiles {
+        if let Err(e) = crate::models::UserProfile::upsert(
+            state.db(),
+            user_id,
+            type_name,
+            &serde_json::Value::Object(values.clone()),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, %user_id, type_name, "failed to save a profile at registration");
+        }
+    }
+    let saved: std::collections::HashSet<&str> =
+        fields.profiles.iter().map(|(t, _)| t.as_str()).collect();
+    for t in crate::content::profile_type::required_for_roles(&registration_role_names()) {
+        if saved.contains(t.type_name.as_str()) {
+            continue;
+        }
+        if let Err(e) =
+            crate::models::UserProfile::create_if_absent(state.db(), user_id, &t.type_name).await
+        {
+            tracing::warn!(error = %e, %user_id, type_name = %t.type_name, "failed to attach a required profile type at registration");
+        }
+    }
+}
+
 /// The registration form, `user_register`, showing `values` (username,
 /// mail) when it is shown again.
-fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form {
+async fn build_register_form(
+    state: &AppState,
+    viewer: &UserContext,
+    values: Option<&serde_json::Value>,
+) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let text = |key: &str| {
         values
@@ -793,7 +937,7 @@ fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form 
             .unwrap_or_default()
             .to_string()
     };
-    Form::new("user_register")
+    let mut form = Form::new("user_register")
         .action("/user/register")
         .element(
             "username",
@@ -831,8 +975,37 @@ fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form 
                 .attribute("minlength", "12")
                 .attribute("autocomplete", "new-password")
                 .weight(3),
+        );
+
+    // Account fields and the fields of a profile type shown at registration
+    // (B292), each weighted clear of the built-in fields above and of the
+    // submit button below, through the one widget match every form uses.
+    let mut weight = 10;
+    for content_type in registration_bundles() {
+        let modes = super::account_fields::field_modes(
+            state,
+            viewer,
+            &content_type.machine_name,
+            &content_type,
+            true,
         )
-        .element("op", FormElement::submit("Create new account").weight(100))
+        .await;
+        let field_count = content_type.fields.len();
+        let builder = crate::content::FormBuilder::new(content_type)
+            .with_field_modes(modes)
+            .with_permitted_formats(crate::content::submission::permitted_text_formats(viewer));
+        for (name, element) in
+            super::account_fields::weighted_field_elements(&builder, None, weight)
+        {
+            form = form.element(name, element);
+        }
+        weight += 10 + i32::try_from(field_count).unwrap_or(10);
+    }
+
+    form.element(
+        "op",
+        FormElement::submit("Create new account").weight(10_000),
+    )
 }
 
 /// Render the registration page: the form with its errors and the values
@@ -853,7 +1026,7 @@ async fn render_register_form(
             state,
             session,
             &viewer,
-            build_register_form(values),
+            build_register_form(state, &viewer, values).await,
             errors,
         )
         .await
@@ -949,21 +1122,33 @@ async fn register_form_submit(
         messages.push("Passwords do not match.".to_string());
     }
 
+    // Account fields, and the fields of any profile type shown at
+    // registration (B292): validated here so every error shows on one pass,
+    // saved after the account exists (`save_registration_fields`).
+    let registration_fields = validate_registration_fields(&state, &viewer, &posted).await;
+
     let mut errors = match &form_state {
         Ok(_) => Vec::new(),
         Err(errors) => errors.clone(),
     };
     errors.extend(messages.into_iter().map(crate::form::ValidationError::form));
+    if let Err(field_errors) = &registration_fields {
+        errors.extend(field_errors.clone());
+    }
     let form_state = match form_state {
         Ok(form_state) if errors.is_empty() => form_state,
         _ => {
             return render_register_form(&state, &session, &errors, None, Some(&values)).await;
         }
     };
+    // `errors.is_empty()` above guarantees this, since a non-empty
+    // `field_errors` was merged into `errors`.
+    let registration_fields = registration_fields.unwrap_or_default();
 
     // Create inactive user
     match do_register(&state, &username, &mail, &password, mode.needs_approval()).await {
         Ok(result) => {
+            save_registration_fields(&state, result.user_id, registration_fields).await;
             state
                 .forms()
                 .submitted(
@@ -1063,6 +1248,8 @@ fn name_taken_message(name: &str) -> String {
 
 /// Result of a successful registration.
 struct RegistrationResult {
+    /// The new account.
+    user_id: uuid::Uuid,
     /// Whether a verification email was queued (mail is configured).
     email_sent: bool,
     /// Whether the account waits for an administrator (approval mode).
@@ -1134,6 +1321,7 @@ async fn do_register(
             mark_if_pending_approval(state, user.id, needs_approval, &user_ctx).await?;
         info!(user_id = %user.id, "user registered (pending verification)");
         return Ok(RegistrationResult {
+            user_id: user.id,
             email_sent: false,
             pending_approval,
         });
@@ -1232,6 +1420,7 @@ async fn do_register(
         mark_if_pending_approval(state, user.id, needs_approval, &user_ctx).await?;
     info!(user_id = %user.id, "user registered (pending verification); verification email queued");
     Ok(RegistrationResult {
+        user_id: user.id,
         email_sent: true,
         pending_approval,
     })
@@ -1787,6 +1976,22 @@ pub(crate) async fn render_profile(
     if let Some(success) = page.success {
         context.insert("success", success);
     }
+    context.insert(
+        "has_account_fields",
+        &!crate::content::account_field::all().is_empty(),
+    );
+    let profile_tabs: Vec<serde_json::Value> = crate::content::profile_type::all()
+        .iter()
+        .filter(|t| t.applies_to_roles(user_ctx.roles()))
+        .map(|t| {
+            serde_json::json!({
+                "type_name": t.type_name,
+                "label": t.label,
+                "url": format!("/user/profile/type/{}", t.type_name),
+            })
+        })
+        .collect();
+    context.insert("profile_type_tabs", &profile_tabs);
     // The plugins this member opted out of mailing them, each with a
     // Resubscribe button. Nothing is shown when there are none.
     match crate::models::user_mail_preference::opted_out_plugins(state.db(), user.id).await {
@@ -2279,6 +2484,7 @@ async fn password_change(
 pub fn router() -> Router<AppState> {
     Router::new()
         .merge(super::user_profile::router())
+        .merge(super::account_fields::router())
         .route("/user/login", get(login_form).post(login_form_submit))
         .route("/user/login/json", post(login))
         .route("/user/logout", get(logout_redirect).post(logout))

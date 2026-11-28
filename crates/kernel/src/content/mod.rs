@@ -12,12 +12,14 @@
 /// the JSON API and the MCP tools refuse a longer one alike.
 pub const MAX_TITLE_LENGTH: usize = 1000;
 
+pub mod account_field;
 pub mod accessibility_scan;
 pub mod block_render;
 pub mod block_types;
 pub mod body_field;
 pub mod comment_settings;
 pub mod compound;
+pub mod field_bundle;
 pub mod field_value;
 pub mod field_values;
 pub(crate) mod file_refs;
@@ -30,6 +32,8 @@ pub mod page_builder;
 pub mod page_builder_components;
 pub mod page_meta;
 pub mod preview;
+pub mod profile_access;
+pub mod profile_type;
 mod record_type;
 pub mod reentry;
 pub mod revision_compare;

@@ -242,30 +242,8 @@ impl FormBuilder {
 
         // A field this viewer may not see is not rendered, value included.
         let stored = item.and_then(|i| i.fields.as_object());
-        for (index, field) in self.content_type.fields.iter().enumerate() {
-            let mode = self.mode_of(&field.field_name);
-            if mode == FieldMode::Hidden {
-                continue;
-            }
-            let value = item.and_then(|i| i.fields.get(&field.field_name));
-            let weight = i32::try_from(index).unwrap_or(i32::MAX - 1000);
-            let elements = self.field_elements(field, value, mode, weight);
-            form = match field.visible_when_condition() {
-                None => form.elements(elements),
-                Some(when) => {
-                    let shown = crate::content::submission::is_visible(
-                        field,
-                        &self.content_type,
-                        stored,
-                        &[],
-                        None,
-                    );
-                    form.element(
-                        format!("{}--when", field.field_name),
-                        visible_when_wrapper(&when, shown, weight, elements),
-                    )
-                }
-            };
+        for (name, element) in self.field_set_elements(stored) {
+            form = form.element(name, element);
         }
 
         // The published checkbox and the marker that says it was rendered:
@@ -301,6 +279,47 @@ impl FormBuilder {
         }
 
         form.element("op", FormElement::submit("Save").weight(SUBMIT_WEIGHT))
+    }
+
+    /// The elements for every field of this definition the current field
+    /// modes do not hide, keyed by name, in field order.
+    ///
+    /// Extracted out of [`Self::build`] so a form with no title, status
+    /// checkbox or revision log — the account and profile-type forms (B292)
+    /// — can render its fields exactly as an item form does, through the one
+    /// [`Self::widget`] match and the one `visible_when` wrapper, without
+    /// an `Item` to read a title or stage from.
+    pub(crate) fn field_set_elements(
+        &self,
+        stored: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Vec<(String, FormElement)> {
+        let mut out = Vec::new();
+        for (index, field) in self.content_type.fields.iter().enumerate() {
+            let mode = self.mode_of(&field.field_name);
+            if mode == FieldMode::Hidden {
+                continue;
+            }
+            let value = stored.and_then(|m| m.get(&field.field_name));
+            let weight = i32::try_from(index).unwrap_or(i32::MAX - 1000);
+            let elements = self.field_elements(field, value, mode, weight);
+            match field.visible_when_condition() {
+                None => out.extend(elements),
+                Some(when) => {
+                    let shown = crate::content::submission::is_visible(
+                        field,
+                        &self.content_type,
+                        stored,
+                        &[],
+                        None,
+                    );
+                    out.push((
+                        format!("{}--when", field.field_name),
+                        visible_when_wrapper(&when, shown, weight, elements),
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// The element(s) one field renders as, under its own name.

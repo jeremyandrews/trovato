@@ -68,11 +68,14 @@ pub enum CacheKind {
     /// The site's languages and the default language prefix
     /// (`AppState::languages`).
     Languages,
+    /// Account fields and profile types (`content::account_field`,
+    /// `content::profile_type`).
+    ProfileFields,
 }
 
 impl CacheKind {
     /// Every kind, for a writer that may have touched any of them.
-    pub const ALL: [CacheKind; 14] = [
+    pub const ALL: [CacheKind; 15] = [
         CacheKind::Permissions,
         CacheKind::Users,
         CacheKind::Items,
@@ -87,6 +90,7 @@ impl CacheKind {
         CacheKind::Themes,
         CacheKind::SiteConfig,
         CacheKind::Languages,
+        CacheKind::ProfileFields,
     ];
 
     /// The field name in the Redis hash.
@@ -106,6 +110,7 @@ impl CacheKind {
             CacheKind::Themes => "themes",
             CacheKind::SiteConfig => "site_config",
             CacheKind::Languages => "languages",
+            CacheKind::ProfileFields => "profile_fields",
         }
     }
 
@@ -131,6 +136,7 @@ impl CacheKind {
             "text_format" => CacheKind::TextFormats,
             "site_config" => CacheKind::SiteConfig,
             "language" => CacheKind::Languages,
+            "account_field_settings" | "profile_type" => CacheKind::ProfileFields,
             _ => return None,
         })
     }
