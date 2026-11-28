@@ -94,7 +94,7 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
             if let Some(t) = text
                 && !t.is_empty()
             {
-                parts.push(strip_html(t));
+                parts.push(crate::content::strip_html(t));
             }
         }
     }
@@ -104,21 +104,6 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Strip all HTML tags from a string, keeping only text content. Uses
-/// `ammonia` with an empty allowed-tag set so unclosed tags, comments, and
-/// self-closing tags are handled correctly.
-///
-/// `pub(crate)` so [`crate::content::page_meta`] derives its meta description
-/// from the same text extraction the embedding text uses. Note that the output
-/// is HTML-escaped, as it comes back through a serializer: a caller putting it
-/// somewhere that escapes again has to decode first.
-pub(crate) fn strip_html(s: &str) -> String {
-    ammonia::Builder::default()
-        .tags(std::collections::HashSet::new())
-        .clean(s)
-        .to_string()
 }
 
 /// Maximum entries in the item cache.
