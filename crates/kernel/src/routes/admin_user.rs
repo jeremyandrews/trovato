@@ -59,7 +59,9 @@ impl UserValues {
     fn posted(posted: &PostedForm) -> Self {
         Self {
             name: posted.get("name").unwrap_or_default().to_string(),
-            mail: posted.get("mail").unwrap_or_default().to_string(),
+            // Trimmed here, so the duplicate check and the save see the
+            // same address.
+            mail: posted.get("mail").unwrap_or_default().trim().to_string(),
             is_admin: posted.contains("is_admin"),
             status: posted.contains("status"),
             notify: posted.contains("notify"),
@@ -518,6 +520,8 @@ pub(crate) async fn new_account_problems(
     mail: &str,
     password: Option<&str>,
 ) -> Vec<ValidationError> {
+    // The address is saved trimmed, so it is checked trimmed.
+    let mail = mail.trim();
     let mut errors = Vec::new();
 
     if name.trim().is_empty() {
@@ -542,7 +546,7 @@ pub(crate) async fn new_account_problems(
     }
 
     // Check if email already exists
-    if !mail.trim().is_empty()
+    if !mail.is_empty()
         && let Ok(Some(_)) = state.users().find_by_mail(mail).await
     {
         errors.push(ValidationError::field(
@@ -698,6 +702,11 @@ async fn add_user_submit(
 /// Queued, the link made when it is sent. Without a mail transport the link
 /// is only logged at debug level, as the password reset's is.
 async fn send_welcome_mail(state: AppState, user: User) {
+    let Some(address) = user.mail_address() else {
+        // Nothing on file to notify: the account was created with no address,
+        // so no sign in link is made for it either.
+        return;
+    };
     let Some(email_service) = state.email() else {
         // No mail transport: make the link and log it, as the password reset
         // does, so a site without SMTP can still hand it over.
@@ -713,10 +722,6 @@ async fn send_welcome_mail(state: AppState, user: User) {
                 "welcome mail: failed to create the sign in link"
             ),
         }
-        return;
-    };
-    let Some(address) = user.mail_address() else {
-        // Nothing on file to notify: the account was created with no address.
         return;
     };
     let site_name = crate::models::SiteConfig::site_name(state.db())

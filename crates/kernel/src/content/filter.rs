@@ -279,9 +279,12 @@ impl TextFilter for ConfiguredHtmlFilter {
 
 /// CSS properties kept in a `style` attribute on `full_html` content: enough
 /// to reproduce legacy presentational markup (text color and weight, table
-/// and cell layout, spacing) without anything that can reach outside the
-/// element's box or load or execute remote content (no `position`,
-/// `behavior`, `-moz-binding` or `background-image`). Passed to ammonia's
+/// and cell layout, spacing) without positioning or anything that can load
+/// or execute remote content (no `position`, `behavior`, `-moz-binding` or
+/// `background-image`). Box layout is allowed, so a negative `margin`, a
+/// `float` or a large `width` can still move an element over its
+/// neighbours: this list is for markup an author trusted with `full_html`
+/// wrote, not for confining it. Passed to ammonia's
 /// `filter_style_properties`, which filters by property name only; value
 /// safety is handled separately, see [`strip_dangerous_style_values`].
 const TRUSTED_STYLE_PROPERTIES: &[&str] = &[
@@ -331,13 +334,22 @@ const DANGEROUS_STYLE_VALUE_PATTERNS: &[&str] = &["url(", "expression(", "javasc
 /// `expression(...)`, a `javascript:` scheme, a backslash escape or a `/*`
 /// comment, so a declaration containing one is dropped outright rather than
 /// repaired.
+///
+/// Each kept declaration's property name is lowercased. CSS property names
+/// are case-insensitive, but ammonia's `filter_style_properties`, which runs
+/// on this function's output, matches them exactly, so `COLOR: red` from an
+/// older editor would otherwise lose its color.
 fn strip_dangerous_style_values(value: &str) -> String {
     value
         .split(';')
         .map(str::trim)
         .filter(|decl| !decl.is_empty())
+        .map(|decl| match decl.split_once(':') {
+            Some((property, rest)) => format!("{}:{rest}", property.to_ascii_lowercase()),
+            None => decl.to_string(),
+        })
         .filter(|decl| {
-            let value_part = decl.split_once(':').map_or(*decl, |(_, v)| v);
+            let value_part = decl.split_once(':').map_or(decl.as_str(), |(_, v)| v);
             let normalized: String = value_part
                 .chars()
                 .filter(|c| !c.is_whitespace())
@@ -1032,6 +1044,18 @@ mod tests {
         assert!(table.contains("nowrap"));
         assert!(table.contains("color:red"));
         assert!(table.contains("text-align:center"));
+    }
+
+    // CSS property names are case-insensitive: an uppercase one is kept
+    #[test]
+    fn trusted_html_keeps_a_property_written_in_capitals() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(r#"<p style="COLOR: red; Text-Align: center">Text</p>"#);
+        assert!(output.contains("color:red"), "{output}");
+        assert!(output.contains("text-align:center"), "{output}");
+        let output = filter.process(r#"<p style="POSITION: fixed; Width: URL(x)">Text</p>"#);
+        assert!(!output.contains("position"), "{output}");
+        assert!(!output.contains("url"), "{output}");
     }
 
     // B308: an empty style attribute is harmless and does not panic
