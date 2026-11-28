@@ -568,6 +568,17 @@ pub async fn render_admin_template(
     let shell = super::admin_nav::insert_context(state, viewer, &path, &mut context).await;
     // The status messages waiting for this request's session (`routes::flash`).
     super::flash::take_for_request(&mut context, state.locale().map(|l| &**l), &shell.lang).await;
+    // Every admin page gives its scripts a CSRF token (the `csrf-token` meta
+    // tag `Trovato.fetch` reads), as every signed-in front end page does. A
+    // script never takes a form's own token: spending it would leave the form
+    // unable to submit.
+    if viewer.authenticated
+        && !context.contains_key("csrf_token")
+        && let Some(session) = super::flash::request_session()
+    {
+        let token = crate::form::csrf::generate_csrf_token(&session).await;
+        context.insert("csrf_token", &token);
+    }
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();
@@ -636,6 +647,8 @@ pub async fn require_csrf_header(
             "Invalid or missing CSRF token. Include X-CSRF-Token header.",
         ))
     } else {
+        // Spent: the response carries the next one (`form::csrf::scope_request`).
+        crate::form::csrf::note_header_token_spent();
         Ok(())
     }
 }

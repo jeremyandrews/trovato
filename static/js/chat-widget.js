@@ -5,7 +5,9 @@
  * from data attributes:
  *   data-machine-name: widget identifier for DOM element IDs
  *
- * CSRF token is read from a meta tag or hidden form input.
+ * Requests go through Trovato.fetch, which sends the page's CSRF token and
+ * takes the next one from each answer, so every message, not only the first,
+ * is accepted.
  */
 (function () {
   'use strict';
@@ -19,15 +21,7 @@
     var messages = document.getElementById('chat-messages-' + wid);
     if (!form || !input || !messages) return;
 
-    var csrfToken = '';
-    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
-    if (csrfMeta) csrfToken = csrfMeta.content;
-    if (!csrfToken) {
-      var csrfInput = document.querySelector('input[name="_token"]');
-      if (csrfInput) csrfToken = csrfInput.value;
-    }
-
-    if (!csrfToken) {
+    if (!Trovato.csrfToken()) {
       var notice = document.createElement('p');
       notice.className = 'chat-login-notice';
       notice.textContent = 'Please log in to use the chat.';
@@ -74,23 +68,10 @@
       var assistantText = '';
 
       try {
-        var response = await fetch('/api/v1/chat', {
+        var response = await Trovato.fetch('/api/v1/chat', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRF-Token': csrfToken
-          },
-          body: JSON.stringify({ message: text })
+          json: { message: text }
         });
-
-        if (!response.ok) {
-          var err = await response.json().catch(function () {
-            return { message: 'Request failed' };
-          });
-          assistantDiv.textContent = 'Error: ' + (err.message || 'Unknown error');
-          assistantDiv.classList.add('chat-message--error');
-          return;
-        }
 
         var reader = response.body.getReader();
         var decoder = new TextDecoder();
@@ -122,7 +103,7 @@
           }
         }
       } catch (fetchErr) {
-        assistantDiv.textContent = 'Connection error. Please try again.';
+        assistantDiv.textContent = 'Error: ' + fetchErr.message;
         assistantDiv.classList.add('chat-message--error');
       }
     });

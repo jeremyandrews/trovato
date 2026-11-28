@@ -56,11 +56,9 @@
         var slug = group.getAttribute('data-group');
         try {
             var send = function () {
-                return fetch('/admin/preferences/nav', {
+                return Trovato.fetch('/admin/preferences/nav', {
                     method: 'POST',
-                    credentials: 'same-origin',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ group: slug, open: open })
+                    json: { group: slug, open: open }
                 }).catch(function () {});
             };
             saving[slug] = (saving[slug] || Promise.resolve()).then(send, send);
