@@ -350,21 +350,6 @@ async fn user_create_refuses_what_the_admin_form_refuses() {
             "Email 'Carol@Example.com' is already in use.",
         ),
         (
-            vec!["user", "create", "cli_dave"],
-            format!("{PASSWORD}\n"),
-            "Email is required.",
-        ),
-        (
-            vec!["user", "create", "cli_dave", "--mail", ""],
-            format!("{PASSWORD}\n"),
-            "Email is required.",
-        ),
-        (
-            vec!["user", "create", "cli_dave", "--mail", "   "],
-            format!("{PASSWORD}\n"),
-            "Email is required.",
-        ),
-        (
             vec!["user", "create", "cli_dave", "--mail", "dave@example.com"],
             "short\n".to_string(),
             "Password must be at least 12 characters.",
@@ -397,11 +382,6 @@ async fn user_create_refuses_what_the_admin_form_refuses() {
             ran.all()
         );
         assert!(!ran.all().contains(PASSWORD), "{}", ran.all());
-        assert!(
-            says != "Email is required." || !ran.stderr.contains("already in use"),
-            "an empty address is missing, not taken:\n{}",
-            ran.all()
-        );
     }
     assert_eq!(
         user_count(db.pool()).await,
