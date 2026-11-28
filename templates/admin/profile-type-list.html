@@ -1,0 +1,50 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{% block page_title %}{{ t(s="Profile types") }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Zero or more named field bundles an account may carry one of, each its own tab on the profile edit page.") }}</p>{% endblock page_intro %}
+{% block page_actions %}
+{{ list::add_link(url="#add-type-form", label=t(s="Add profile type")) }}
+{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    <div class="table-scroll" role="region" aria-labelledby="types-caption" tabindex="0">
+        <table class="table">
+            <caption id="types-caption">{{ t(s="Profile types") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Label") }}</th>
+                    <th scope="col">{{ t(s="Machine name") }}</th>
+                    <th scope="col">{{ t(s="Shown at registration") }}</th>
+                    <th scope="col">{{ t(s="Required") }}</th>
+                    <th scope="col">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for t_row in types %}
+                <tr data-type="{{ t_row.type_name }}">
+                    <th scope="row">{{ t_row.label }}</th>
+                    <td><code>{{ t_row.type_name }}</code></td>
+                    <td>{% if t_row.shown_at_registration %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                    <td>{% if t_row.required %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                    <td class="operations">
+                        <a href="/admin/config/people/profile-types/{{ t_row.type_name }}/fields">{{ t(s="Manage fields") }}</a>
+                        <a href="/admin/config/people/profile-types/{{ t_row.type_name }}/edit">{{ t(s="Edit") }}</a>
+                        {{ delete_forms[t_row.type_name] | safe }} {# SAFE: kernel form renderer output #}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if not types %}
+    <p>{{ t(s="No profile types defined yet.") }}</p>
+    {% endif %}
+</div>
+
+<section class="admin-card" id="add-type-form" aria-labelledby="add-type-heading">
+    <h2 id="add-type-heading">{{ t(s="Add a profile type") }}</h2>
+    {{ add_form | safe }} {# SAFE: kernel form renderer output #}
+</section>
+{% endblock content %}

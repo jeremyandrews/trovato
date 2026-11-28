@@ -1,0 +1,54 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{% block page_title %}{{ t(s="Manage fields: {bundle}", bundle=bundle_label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Fields reuse the item field system: the same field types, cardinality, widgets and validation. A field's machine name and type are fixed once it is added.") }}</p>{% endblock page_intro %}
+{% block page_actions %}
+{{ list::add_link(url="#add-field-form", label=t(s="Add field")) }}
+{% if profile_type %}
+<a href="/admin/config/people/profile-types/{{ profile_type }}/edit" class="button button--secondary">{{ t(s="Edit profile type") }}</a>
+{% endif %}
+{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card" id="fields-wrapper">
+    <div class="table-scroll" role="region" aria-labelledby="fields-caption" tabindex="0">
+        <table class="table">
+            <caption id="fields-caption">{{ t(s="Fields of {bundle}", bundle=bundle_label) }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Label") }}</th>
+                    <th scope="col">{{ t(s="Machine name") }}</th>
+                    <th scope="col">{{ t(s="Field type") }}</th>
+                    <th scope="col">{{ t(s="Required") }}</th>
+                    <th scope="col">{{ t(s="Visibility") }}</th>
+                    <th scope="col">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for field in fields %}
+                <tr data-field="{{ field.field_name }}">
+                    <th scope="row">{{ field.label }}</th>
+                    <td><code>{{ field.field_name }}</code></td>
+                    <td>{{ t(s=field.field_type | field_type_label) }}</td>
+                    <td>{% if field.required %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
+                    <td>{{ field.settings.visibility | default(value="public") }}</td>
+                    <td class="operations">
+                        <a href="{{ path }}/{{ field.field_name }}/edit">{{ t(s="Edit {name}", name=field.label) }}</a>
+                        <a class="link-button link-button--danger" href="{{ path }}/{{ field.field_name }}/delete">{{ t(s="Delete {name}", name=field.label) }}</a>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if not fields %}
+    <p id="no-fields-message">{{ t(s="No fields defined yet.") }}</p>
+    {% endif %}
+</div>
+
+<section class="admin-card" id="add-field-form" aria-labelledby="add-field-heading">
+    <h2 id="add-field-heading">{{ t(s="Add a new field") }}</h2>
+    {{ add_field_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</section>
+{% endblock content %}

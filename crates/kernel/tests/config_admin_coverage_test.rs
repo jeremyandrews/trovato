@@ -91,6 +91,14 @@ const COVERAGE: &[(&str, Coverage)] = &[
     ("tile", Screen("/admin/structure/tiles", None)),
     ("menu_link", Screen("/admin/structure/menus", None)),
     ("text_format", Screen("/admin/config/formats", None)),
+    (
+        "account_field_settings",
+        Screen("/admin/config/people/fields", None),
+    ),
+    (
+        "profile_type",
+        Screen("/admin/config/people/profile-types", None),
+    ),
 ];
 
 async fn admin_cookies(app: &TestApp) -> String {

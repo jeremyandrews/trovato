@@ -825,6 +825,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::auth::router())
         .merge(routes::user_delete::router())
         .merge(routes::admin::router())
+        .merge(routes::admin_people::router())
         .merge(routes::password_reset::router())
         .merge(routes::webauthn::router())
         .merge(routes::sessions::router())

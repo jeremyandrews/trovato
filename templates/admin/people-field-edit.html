@@ -1,0 +1,11 @@
+{% extends "page--admin.html" %}
+
+{% block page_title %}{{ t(s="Edit field: {name}", name=field.label) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Change how this field is labelled, whether it must be filled in, how many values it holds and who can see it.") }}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="{{ fields_path }}" class="button button--secondary">{{ t(s="Back to fields") }}</a>{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}
