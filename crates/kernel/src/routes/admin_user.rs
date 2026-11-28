@@ -502,22 +502,30 @@ async fn add_user_form(State(state): State<AppState>, session: Session) -> Respo
     render_user_form(&state, &session, &user, None, &UserValues::default(), &[]).await
 }
 
-/// `source` with `args` filled in, in `lang`: a message built in Rust that
-/// carries a value is translated before the value goes in, since the form
-/// templates look a message up by its words and a filled in one matches
-/// nothing in a catalog.
-fn words(state: &AppState, lang: &str, source: &str, args: &[(&str, &str)]) -> String {
+/// `source` with `args` filled in, in `admin`'s admin language (the site's
+/// default without one, for `trovato user create`): a message built in Rust
+/// that carries a value is translated before the value goes in, since the
+/// form templates look a message up by its words and a filled in one matches
+/// nothing in a catalog. The language is looked up only when such a message
+/// is needed.
+async fn words(
+    state: &AppState,
+    admin: Option<&crate::models::User>,
+    source: &str,
+    args: &[(&str, &str)],
+) -> String {
+    let lang = match admin {
+        Some(user) => {
+            let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
+            super::admin_nav::admin_language(state, &prefs)
+        }
+        None => state.default_language(),
+    };
     args.iter()
         .fold(crate::i18n::UiMessage::new(source), |m, (k, v)| {
             m.arg(k, *v)
         })
-        .text(state.locale().map(|l| &**l), lang)
-}
-
-/// `user`'s admin language, for [`words`].
-async fn admin_lang(state: &AppState, user: &crate::models::User) -> String {
-    let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
-    super::admin_nav::admin_language(state, &prefs)
+        .text(state.locale().map(|l| &**l), &lang)
 }
 
 /// Everything wrong with a new account, in the words the "Add user" form uses:
@@ -530,10 +538,10 @@ async fn admin_lang(state: &AppState, user: &crate::models::User) -> String {
 /// account (compared case-insensitively). A `password` of `None` is an
 /// account created with no password at all (`--no-password`); `Some` is
 /// checked by [`validate_password`]. Messages that name a value are in
-/// `lang`.
+/// `admin`'s admin language.
 pub(crate) async fn new_account_problems(
     state: &AppState,
-    lang: &str,
+    admin: Option<&crate::models::User>,
     name: &str,
     mail: &str,
     password: Option<&str>,
@@ -559,10 +567,11 @@ pub(crate) async fn new_account_problems(
             "name",
             words(
                 state,
-                lang,
+                admin,
                 "Username '{name}' is already taken.",
                 &[("name", name)],
-            ),
+            )
+            .await,
         ));
     }
 
@@ -574,10 +583,11 @@ pub(crate) async fn new_account_problems(
             "mail",
             words(
                 state,
-                lang,
+                admin,
                 "Email '{mail}' is already in use.",
                 &[("mail", mail)],
-            ),
+            )
+            .await,
         ));
     }
 
@@ -636,10 +646,9 @@ async fn add_user_submit(
     let values = UserValues::posted(&posted);
     let submitted_roles = posted_map(&posted);
     let password = posted.get("password").unwrap_or_default().to_string();
-    let lang = admin_lang(&state, &current_user).await;
     let errors = new_account_problems(
         &state,
-        &lang,
+        Some(&current_user),
         &values.name,
         &values.mail,
         Some(password.as_str()),
@@ -857,7 +866,6 @@ async fn edit_user_submit(
     let existing_user = state.users().find_by_id(user_id).await.ok().flatten();
 
     // Validate
-    let lang = admin_lang(&state, &current_user).await;
     let mut errors = Vec::new();
     if let Some(existing_user) = &existing_user {
         if values.name.trim().is_empty() {
@@ -872,10 +880,11 @@ async fn edit_user_submit(
                 "name",
                 words(
                     &state,
-                    &lang,
+                    Some(&current_user),
                     "Username '{name}' is already taken.",
                     &[("name", &values.name)],
-                ),
+                )
+                .await,
             ));
         }
 
@@ -887,10 +896,11 @@ async fn edit_user_submit(
                 "mail",
                 words(
                     &state,
-                    &lang,
+                    Some(&current_user),
                     "Email '{mail}' is already in use.",
                     &[("mail", &values.mail)],
-                ),
+                )
+                .await,
             ));
         }
 
@@ -1736,7 +1746,6 @@ async fn add_role_submit(
     let name = posted.get("name").unwrap_or_default().to_string();
 
     // Validate
-    let lang = admin_lang(&state, &user).await;
     let mut errors = Vec::new();
 
     if name.trim().is_empty() {
@@ -1749,10 +1758,11 @@ async fn add_role_submit(
             "name",
             words(
                 &state,
-                &lang,
+                Some(&user),
                 "A role named '{name}' already exists.",
                 &[("name", &name)],
-            ),
+            )
+            .await,
         ));
     }
 
@@ -1816,7 +1826,6 @@ async fn edit_role_submit(
     let existing_role = state.roles().find_by_id(role_id).await.ok().flatten();
 
     // Validate
-    let lang = admin_lang(&state, &user).await;
     let mut errors = Vec::new();
     if let Some(existing_role) = &existing_role {
         if name.trim().is_empty() {
@@ -1831,10 +1840,11 @@ async fn edit_role_submit(
                 "name",
                 words(
                     &state,
-                    &lang,
+                    Some(&user),
                     "A role named '{name}' already exists.",
                     &[("name", &name)],
-                ),
+                )
+                .await,
             ));
         }
     }
