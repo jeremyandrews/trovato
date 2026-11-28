@@ -1527,6 +1527,35 @@ than showing the JSON, as it does for `tap_item_view` output.
 `ApiRequest::form_value` were added after 0.105.0 (B83b). Each is optional,
 so a plugin built before them is unchanged.
 
+### Showing a Status Message
+
+A `tap_api` answer can carry status messages for the visitor: "Subscribed.",
+"Nothing was sent: the list is closed." The kernel shows them once, in the
+theme's `messages` block, where its own "Saved." messages go, on the next page
+it renders for that visitor. A themed answer is that page; an unthemed one (a
+JSON endpoint a script calls, a page you serve raw) leaves them for the page the
+visitor opens next.
+
+```rust
+use trovato_sdk::types::StatusMessage;
+
+fn subscribe(_request: &ApiRequest) -> ApiResponse {
+    // ... act ...
+    ApiResponse::themed("Newsletter", "<p>Thank you.</p>")
+        .with_message(StatusMessage::status("You are subscribed."))
+}
+```
+
+`StatusMessage::status`, `::warning` and `::error` pick how it is shown (an
+error interrupts a screen reader; the others do not). The text is plain text:
+the kernel escapes it, and a `{name}` in it is shown as written, not filled in.
+In the response JSON the field is `messages`, a list of `{"level", "text"}`;
+an unknown or missing level is `status`.
+
+`ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and
+`MessageLevel` were added after 0.105.0 (B85b). The field is optional, so a
+plugin built before it is unchanged.
+
 ### Escaping HTML
 
 Anything a visitor or an editor typed goes through `render::escape_html`

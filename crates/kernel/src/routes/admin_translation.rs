@@ -3,6 +3,7 @@
 //! Provides a side-by-side translation UI for translating content items
 //! into different languages.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -21,9 +22,6 @@ use super::admin_form;
 use super::helpers::{
     render_admin_template, render_error, render_not_found, render_server_error, require_permission,
 };
-
-/// Session key for flash messages on the translation screens.
-const TRANSLATION_FLASH_KEY: &str = "translation_admin_flash";
 
 /// The form that writes one language's translation of an item.
 const TRANSLATION_FORM_ID: &str = "content_translation_form";
@@ -191,20 +189,12 @@ async fn translation_list(
         }
     };
 
-    let flash: Option<String> = session.get(TRANSLATION_FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<String>(TRANSLATION_FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear flash message");
-    }
-
     let mut context = tera::Context::new();
     context.insert("item", &item);
     context.insert("languages", languages);
     context.insert("default_language", default_lang);
     context.insert("translations", &translations);
     context.insert("item_id", &id.to_string());
-    context.insert("flash", &flash);
     // `page--admin.html` reads `path` to mark the active admin menu entry.
     context.insert("path", &format!("/admin/content/{id}/translate"));
 
@@ -327,13 +317,6 @@ async fn render_translation_edit(
         None
     };
 
-    let flash: Option<String> = session.get(TRANSLATION_FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<String>(TRANSLATION_FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear flash message");
-    }
-
     let mut context = tera::Context::new();
     context.insert("item", &item);
     context.insert("language", lang);
@@ -342,7 +325,6 @@ async fn render_translation_edit(
     context.insert("item_id", &id.to_string());
     context.insert("form", &form_html);
     context.insert("delete_form", &delete_form_html);
-    context.insert("flash", &flash);
     // `page--admin.html` reads `path` to mark the active admin menu entry.
     context.insert("path", &path);
 
@@ -483,9 +465,7 @@ async fn translation_save(
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %id, language = %lang, "translation saved");
             let msg = format!("The {lang} translation has been saved.");
-            if let Err(e) = session.insert(TRANSLATION_FLASH_KEY, &msg).await {
-                tracing::warn!(error = %e, "failed to set flash message");
-            }
+            flash::set(&session, flash::Level::Status, msg).await;
             Redirect::to(&format!("/admin/content/{id}/translate/{lang}")).into_response()
         }
         Err(e) if e.downcast_ref::<TranslationRefused>().is_some() => render_not_found(),
@@ -550,9 +530,7 @@ async fn translation_delete(
                 format!("There was no {lang} translation to remove.")
             };
             tracing::info!(item_id = %id, language = %lang, removed, "translation delete");
-            if let Err(e) = session.insert(TRANSLATION_FLASH_KEY, &msg).await {
-                tracing::warn!(error = %e, "failed to set flash message");
-            }
+            flash::set(&session, flash::Level::Status, msg).await;
             Redirect::to(&format!("/admin/content/{id}/translate")).into_response()
         }
         Err(e) if e.downcast_ref::<TranslationRefused>().is_some() => render_not_found(),

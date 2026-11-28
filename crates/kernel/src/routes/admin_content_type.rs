@@ -5,6 +5,7 @@
 //! add-field form on the field list, the field edit form, the field delete
 //! confirmation, and the search settings page's forms.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -1871,7 +1872,6 @@ async fn render_search_config(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(SEARCH_SWITCHES_FLASH).await.ok().flatten();
 
     // Get current search configs
     let search_configs = match state.search().list_field_configs(type_name).await {
@@ -1945,14 +1945,10 @@ async fn render_search_config(
     context.insert("switches_form", &switches_form);
     context.insert("weight_form", &weight_form);
     context.insert("reindex_form", &reindex_form);
-    context.insert("flash", &flash);
     context.insert("path", &path);
 
     render_admin_template(state, &viewer, "admin/search-config.html", context).await
 }
-
-/// Where the save confirmation waits for the redirect.
-const SEARCH_SWITCHES_FLASH: &str = "search_switches_flash";
 
 /// Save a content type's two search switches.
 ///
@@ -2032,12 +2028,12 @@ async fn save_search_switches(
         comments = wanted.comments,
         "search switches changed"
     );
-    let _ = session
-        .insert(
-            SEARCH_SWITCHES_FLASH,
-            "The search settings were saved. The search index is rebuilt at the next cron run.",
-        )
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "The search settings were saved. The search index is rebuilt at the next cron run.",
+    )
+    .await;
     Redirect::to(&format!("/admin/structure/types/{type_name}/search")).into_response()
 }
 

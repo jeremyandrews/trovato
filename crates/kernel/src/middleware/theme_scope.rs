@@ -5,13 +5,26 @@
 //! is for is set here, once per request, from the request path, so every
 //! template a handler or an outer layer renders (the page, its forms, an
 //! error page) comes from the same theme.
+//!
+//! The request's session is scoped here too (B85b), so a render that is not
+//! handed the session (`render_admin_template`) can still take the status
+//! messages waiting for it (`routes::flash`).
 
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 
-/// Run the rest of the request inside its theme scope.
+/// Run the rest of the request inside its theme scope, with its session where
+/// the status messages are taken from.
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
-    crate::theme::scope_request(&path, next.run(request)).await
+    let session = request
+        .extensions()
+        .get::<tower_sessions::Session>()
+        .cloned();
+    crate::routes::flash::scope_request(
+        session,
+        crate::theme::scope_request(&path, next.run(request)),
+    )
+    .await
 }

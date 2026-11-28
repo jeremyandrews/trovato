@@ -1,5 +1,6 @@
 //! Admin routes for content item management.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -26,9 +27,6 @@ pub const ACCESS_CONTENT_OVERVIEW: &str = "access content overview";
 /// What lets a viewer see and edit every item: the content list shows such a
 /// viewer every row, and anyone else only the rows they may open.
 pub const EDIT_ANY_CONTENT: &str = "edit any content";
-
-/// Session key for flash messages on the content list page.
-const CONTENT_FLASH_KEY: &str = "content_admin_flash";
 
 /// The content list's bulk form: the action select, the target stage and
 /// Apply. The row checkboxes join it through their `form` attribute.
@@ -206,14 +204,6 @@ async fn list_content(
         }
     };
 
-    // Read and clear flash message
-    let flash: Option<serde_json::Value> = session.get(CONTENT_FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<String>(CONTENT_FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear flash message");
-    }
-
     let mut context = tera::Context::new();
     context.insert("items", &items);
     context.insert("operations", &operations);
@@ -259,7 +249,6 @@ async fn list_content(
     };
     context.insert("bulk_form", &bulk_form_html);
     context.insert("bulk_form_id", BULK_FORM_ID);
-    context.insert("flash", &flash);
     let list = query.view(total, items.len(), Some(&sort));
     // The filter's selects: the type (its labels are data) and the status.
     let type_options: Vec<(String, String)> = content_types
@@ -794,9 +783,7 @@ async fn add_content_submit(
                 .arg("type", content_type.label.clone())
                 .arg("title", item.title.clone())
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
-            if let Err(e) = session.insert(CONTENT_FLASH_KEY, &msg).await {
-                tracing::warn!(error = %e, "failed to set flash message");
-            }
+            flash::set(&session, flash::Level::Status, msg).await;
 
             Redirect::to("/admin/content").into_response()
         }
@@ -1096,9 +1083,7 @@ async fn edit_content_submit(
                     .arg("type", content_type.label.clone())
                     .arg("title", updated_item.title.clone())
                     .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
-                if let Err(e) = session.insert(CONTENT_FLASH_KEY, &msg).await {
-                    tracing::warn!(error = %e, "failed to set flash message");
-                }
+                flash::set(&session, flash::Level::Status, msg).await;
             }
 
             Redirect::to("/admin/content").into_response()
@@ -1253,12 +1238,7 @@ async fn delete_content(
         Ok(true) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %item_id, "content deleted");
-            if let Err(e) = session
-                .insert(CONTENT_FLASH_KEY, "Content has been deleted.")
-                .await
-            {
-                tracing::warn!(error = %e, "failed to set flash message");
-            }
+            flash::set(&session, flash::Level::Status, "Content has been deleted.").await;
             Redirect::to("/admin/content").into_response()
         }
         Ok(false) => render_not_found(),
@@ -1421,17 +1401,13 @@ async fn bulk_content_action(
         "publish" | "unpublish" | "delete" | "move_to_stage"
     ) && !PROMOTION_ACTIONS.contains(&form.action.as_str())
     {
-        if let Err(e) = session
-            .insert(
-                CONTENT_FLASH_KEY,
-                crate::i18n::UiMessage::new("Unknown action: {action}")
-                    .arg("action", form.action.chars().take(64).collect::<String>())
-                    .error(),
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "failed to set flash message");
-        }
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("Unknown action: {action}")
+                .arg("action", form.action.chars().take(64).collect::<String>()),
+        )
+        .await;
         return Redirect::to("/admin/content").into_response();
     }
 
@@ -1439,32 +1415,23 @@ async fn bulk_content_action(
     // value is echoed escaped and cut short: it is whatever the client sent.
     if let Some(value) = invalid_id {
         let shown: String = value.chars().take(64).collect();
-        if let Err(e) = session
-            .insert(
-                CONTENT_FLASH_KEY,
-                crate::i18n::UiMessage::new(
-                    "Nothing was changed: \"{value}\" is not a valid item id.",
-                )
-                .arg("value", shown)
-                .error(),
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "failed to set flash message");
-        }
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("Nothing was changed: \"{value}\" is not a valid item id.")
+                .arg("value", shown),
+        )
+        .await;
         return Redirect::to("/admin/content").into_response();
     }
 
     if form.ids.is_empty() {
-        if let Err(e) = session
-            .insert(
-                CONTENT_FLASH_KEY,
-                crate::i18n::UiMessage::new("No items selected.").error(),
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "failed to set flash message");
-        }
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("No items selected."),
+        )
+        .await;
         return Redirect::to("/admin/content").into_response();
     }
 
@@ -1479,15 +1446,12 @@ async fn bulk_content_action(
         {
             Some(stage) => Some(stage),
             None => {
-                if let Err(e) = session
-                    .insert(
-                        CONTENT_FLASH_KEY,
-                        crate::i18n::UiMessage::new("Nothing was moved: choose a stage.").error(),
-                    )
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to set flash message");
-                }
+                flash::set(
+                    &session,
+                    flash::Level::Error,
+                    crate::i18n::UiMessage::new("Nothing was moved: choose a stage."),
+                )
+                .await;
                 return Redirect::to("/admin/content").into_response();
             }
         }
@@ -1627,9 +1591,7 @@ async fn bulk_content_action(
     } else {
         crate::i18n::UiMessage::new(one).plural(many, i64::from(success_count))
     };
-    if let Err(e) = session.insert(CONTENT_FLASH_KEY, msg).await {
-        tracing::warn!(error = %e, "failed to set flash message");
-    }
+    flash::set(&session, flash::Level::Status, msg).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 
     Redirect::to("/admin/content").into_response()
