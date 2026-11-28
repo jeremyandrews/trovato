@@ -173,15 +173,21 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 }
 
 /// Import one `delete` record naming a file: unregister its `file_managed`
-/// row, through [`FileService::delete_row_in`]. A row kept with no bytes
-/// behind it still denies access as a managed file would; a path with bytes
-/// and no row is unmanaged and served to anyone
-/// (`ItemService::file_access`'s `Unmanaged` case), so the bytes are queued
-/// on [`Run::file_bytes_to_remove`] for [`super::import`] to remove once the
-/// transaction has committed, the same ordering [`FileService::delete`]
-/// keeps and for the same reason: never leave bytes exposed with no row
-/// while anything might still roll back and put the row back. An id that is
-/// not a stored file is unchanged, so a rerun is idempotent.
+/// row, through [`FileService::delete_row_in`]. A path with bytes and no row
+/// is unmanaged and served to anyone (`ItemService::file_access`'s
+/// `Unmanaged` case), so the bytes must go too, for the same reason
+/// [`FileService::delete`] removes them; unlike that path, the row goes
+/// first here (inside the transaction, so `--dry-run` and a later line's
+/// failure both leave it untouched) and the bytes are removed afterward,
+/// queued on [`Run::file_bytes_to_remove`] for [`super::import`] to remove
+/// once the transaction has committed. The gap between the commit and that
+/// removal is the one window in which the path is unmanaged and servable; it
+/// is as short as this function can make it (the removal is the first thing
+/// `import` does once the transaction returns), and a crash inside that
+/// window leaves the bytes on disk with nothing retrying their removal, the
+/// same bound every storage write here already accepts (`FileStorage::delete`
+/// has no transaction of its own either). An id that is not a stored file is
+/// unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_file(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     let stored: Option<String> =

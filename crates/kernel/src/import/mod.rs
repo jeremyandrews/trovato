@@ -275,20 +275,32 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
     // The `file_managed` rows are gone now, committed; remove the bytes
     // behind them, unless some other row has since claimed the same storage
     // path (a later `file` record in this same file, registering new bytes
-    // at a path a `delete` just freed). A storage error here is logged, not
-    // turned into a failure: the row is already gone, and there is nothing
-    // left to roll back to.
+    // at a path a `delete` just freed). Neither a failed check nor a failed
+    // storage delete is turned into a failure of the import: the row is
+    // already gone, and there is nothing left to roll back to. But a check
+    // that could not be answered skips the delete rather than risking it:
+    // unknown is treated as claimed, the direction that cannot expose bytes.
     for uri in std::mem::take(&mut run.file_bytes_to_remove) {
-        let claimed: Option<i32> = sqlx::query_scalar("SELECT 1 FROM file_managed WHERE uri = $1")
-            .bind(&uri)
-            .fetch_optional(state.db())
-            .await
-            .unwrap_or(None);
-        if claimed.is_some() {
-            continue;
-        }
-        if let Err(e) = state.files().storage().delete(&uri).await {
-            warn!(uri = %uri, error = %format!("{e:#}"), "import: failed to delete a file's bytes after its delete record committed");
+        let claimed: Result<Option<i32>, _> =
+            sqlx::query_scalar("SELECT 1 FROM file_managed WHERE uri = $1")
+                .bind(&uri)
+                .fetch_optional(state.db())
+                .await;
+        match claimed {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                if let Err(e) = state.files().storage().delete(&uri).await {
+                    warn!(
+                        uri = %uri, error = %format!("{e:#}"),
+                        "import: failed to delete a file's bytes after its delete record committed"
+                    );
+                }
+            }
+            Err(e) => warn!(
+                uri = %uri, error = %format!("{e:#}"),
+                "import: could not check whether another file claimed this path; its bytes \
+                 were left in place rather than risk deleting a path now in use"
+            ),
         }
     }
 

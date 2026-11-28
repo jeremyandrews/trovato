@@ -250,18 +250,24 @@ transaction, never a bare `DELETE` that skips the kernel's own cleanup:
 - **`file`**: unregisters the `file_managed` row inside the transaction, as
   every other kind does, then removes the bytes behind it once the
   transaction has committed, never before: deleting storage is not
-  transactional, so doing it inside the import's own transaction could leave
-  bytes gone that a later line's failure then has no way to put back. The
-  order matters for the same reason it matters to the admin delete button
-  (`FileService::delete`, which deletes storage before the row): a row kept
-  with no bytes behind it still denies access as a managed file would, but a
-  path with bytes and no row is unmanaged and served to anyone
-  (`ItemService::file_access`'s `Unmanaged` case). So a rolled back import
-  removes no bytes, and a committed one still never ends up with bytes
-  outliving the row that gated access to them. If a later `file` record in
-  the same file registers new bytes at the exact path a `delete` just freed,
-  the post-commit cleanup checks for that new claim first and leaves the
-  bytes alone.
+  transactional, so doing it earlier could remove bytes a later line's
+  failure then has no way to put back, and it would also make `--dry-run`
+  remove real bytes, which it must never do. The bytes matter because a row
+  kept with no bytes behind it still denies access as a managed file would,
+  but a path with bytes and no row is unmanaged and served to anyone
+  (`ItemService::file_access`'s `Unmanaged` case; `FileService::delete`
+  removes storage before the row for the same reason, though in the other
+  order, since it has no surrounding transaction or dry run to keep safe
+  first). So a rolled back import removes no bytes, and a committed one is
+  left exposed for one short window: between the commit and the storage
+  removal the command runs right after it, during which the path is
+  unmanaged. A crash inside that window leaves the bytes on disk with
+  nothing retrying their removal; no storage write in this command is
+  crash-safe beyond that either. If a later `file` record in the same file
+  registers new bytes at the exact path a `delete` just freed, the
+  post-commit cleanup checks for that new claim first and leaves the bytes
+  alone; a check it cannot answer is treated as a claim, not as permission to
+  delete.
 - **`user`**: refused while anything stored still authors or owns it (an
   item, a revision, a comment or a file). Every other way of deleting an
   account (`UserService::delete`, the admin delete button) hands such rows to
