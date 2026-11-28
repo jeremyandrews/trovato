@@ -1427,7 +1427,9 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         } => {
             let account = NewAccount {
                 username,
-                mail: mail.unwrap_or_default(),
+                // Trimmed: a whitespace-only address is "no address", as the
+                // admin form's storage path treats it.
+                mail: mail.unwrap_or_default().trim().to_string(),
                 roles,
                 blocked,
             };

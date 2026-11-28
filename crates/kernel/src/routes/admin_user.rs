@@ -352,7 +352,7 @@ pub(crate) async fn access_rule_warning(
     let blocked = crate::services::access_rule::blocked_types(
         state.db(),
         Some(name.trim()),
-        Some(mail.trim()),
+        Some(mail.trim()).filter(|m| !m.is_empty()),
         None,
     )
     .await;
@@ -433,7 +433,11 @@ async fn add_user_submit(
     let input = CreateUser {
         name: form.name.clone(),
         password: password.to_string(),
-        mail: form.mail.clone(),
+        // Trimmed: a whitespace-only address is "no address" exactly as an
+        // empty one is, everywhere else that reads `mail` (`User::mail_address`,
+        // `User::find_by_mail`), and the stored value must agree or it would
+        // collide on the unique index no other blank account does.
+        mail: form.mail.trim().to_string(),
         // Only a superuser may create another superuser. The route gate is
         // `administer users`, which is a grantable permission; the superuser
         // flag is what that permission is granted *by*, so letting it be set
@@ -768,7 +772,8 @@ async fn edit_user_submit(
     // Update the user
     let input = UpdateUser {
         name: Some(form.name.clone()),
-        mail: Some(form.mail.clone()),
+        // Trimmed: see the create path's own comment on this.
+        mail: Some(form.mail.trim().to_string()),
         is_admin: Some(is_admin_after),
         status: Some(status_after),
         timezone: None,

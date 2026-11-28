@@ -237,6 +237,60 @@ fn two_accounts_with_no_mail_coexist() {
     });
 }
 
+/// A whitespace-only address is stored as empty, not as the whitespace: the
+/// admin form trims it before writing, so it is "no address" by the same
+/// representation an empty submission is, and a second blank account does not
+/// collide with it on the unique index.
+#[test]
+fn admin_form_treats_a_whitespace_only_mail_as_no_address() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, admin_cookies) = admin(app, "b309-admin-ws").await;
+        let name = common::username("b309-ws-mail");
+        let second = common::username("b309-ws-mail-2");
+
+        let form = get(app, "/admin/people/add", &admin_cookies).await;
+        assert_eq!(form.status, StatusCode::OK, "{}", form.body);
+        let token = hidden(&form.body, "_token");
+        delete_user_named_on_exit(app, &name);
+        let body = format!(
+            "_token={token}&_form_build_id=x&name={}&mail={}&password={}&status=1",
+            enc(&name),
+            enc("   "),
+            enc(PASSWORD)
+        );
+        let a = post_form(
+            app,
+            "/admin/people/add",
+            &admin_cookies,
+            body,
+            &test_ip_for("b309-ws-create"),
+        )
+        .await;
+        assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
+
+        let user = app
+            .state
+            .users()
+            .find_by_name(&name)
+            .await
+            .unwrap()
+            .expect("the account exists");
+        assert_eq!(user.mail, "", "whitespace is trimmed down to no address");
+
+        // A second blank-mail account is still not a duplicate of this one.
+        create_via_admin_form(app, &admin_cookies, &second).await;
+        let second_user = app
+            .state
+            .users()
+            .find_by_name(&second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second_user.mail, "");
+    });
+}
+
 /// **Red on `main`: `find_by_mail` never returns an account for an empty or
 /// whitespace argument, even when one exists with that stored value.**
 ///
