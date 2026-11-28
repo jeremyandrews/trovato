@@ -8,8 +8,15 @@ use tower_sessions::Session;
 /// Session key for storing CSRF tokens.
 const CSRF_SESSION_KEY: &str = "csrf_tokens";
 
-/// Maximum number of tokens to store per session.
-const MAX_TOKENS: usize = 10;
+/// Maximum number of tokens to store per session, the oldest dropped first.
+///
+/// Every form the pipeline builds mints its own single-use token, so one page
+/// view spends several: a signed-in page's meta tag and Log out form, plus
+/// each form on it (an assistant conversation spends six). The budget must
+/// let a form left open in one tab outlive a reasonable amount of browsing in
+/// another; at 10, opening three conversations or a handful of ordinary pages
+/// were enough to refuse it.
+const MAX_TOKENS: usize = 32;
 
 /// Token validity period in seconds (1 hour).
 const TOKEN_VALIDITY_SECS: i64 = 3600;

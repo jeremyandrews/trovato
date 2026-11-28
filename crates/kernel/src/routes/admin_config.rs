@@ -743,11 +743,7 @@ async fn test_email(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return super::helpers::render_error(
-                "The form has expired. Reload the page and try again.",
-            );
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
     admin_form::submitted(&state, &user, &form_state, &posted).await;
@@ -907,38 +903,20 @@ async fn maintenance_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let viewer = super::helpers::user_context_for(&state, &user).await;
-    match state
-        .forms()
-        .process(
-            posted.get("_form_build_id").unwrap_or_default(),
-            &posted,
-            &session,
-            &super::item_form::tap_state(&state, &viewer),
-            |form_state| {
-                if form_state.form_id == MAINTENANCE_FORM_ID {
-                    Ok(())
-                } else {
-                    Err(vec![crate::form::ValidationError::form(
-                        crate::form::FORM_EXPIRED,
-                    )])
-                }
-            },
-        )
-        .await
+    let form_state = match super::admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        MAINTENANCE_FORM_ID,
+        Vec::new(),
+    )
+    .await
     {
-        Ok(_) => {}
-        Err(crate::form::ProcessError::Csrf) => {
-            return super::helpers::render_error(
-                "Invalid or expired form token. Please try again.",
-            );
-        }
-        Err(crate::form::ProcessError::Invalid(_)) => {
-            return super::helpers::render_error(
-                "The form has expired. Reload the page and try again.",
-            );
-        }
-    }
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
 
     let on = posted.contains("maintenance_mode");
     let message = posted
@@ -973,6 +951,7 @@ async fn maintenance_submit(
         maintenance_mode = on,
         "maintenance mode changed"
     );
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
     let notice = if on {
         "Maintenance mode is on."
     } else {

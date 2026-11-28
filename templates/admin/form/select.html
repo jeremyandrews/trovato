@@ -12,5 +12,7 @@
 {%- if element.prefix %}{{ element.prefix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
 {%- if element.multiple %}{% set field_name = name ~ "[]" %}{% if dv is iterable %}{% set vals = dv %}{% else %}{% set vals = [] %}{% endif %}{% else %}{% set field_name = name %}{% set vals = [] %}{% endif -%}
 {%- if element.required or element.multiple %}{% set empty = "" %}{% elif element.placeholder %}{% set empty = t(s=element.placeholder) %}{% else %}{% set empty = t(s="- Select -") %}{% endif -%}
-{{ f::select(name=field_name, id=name, label=label, options=element.options, value=dv, values=vals, multiple=element.multiple | default(value=false), empty=empty, translate_options=true, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs) }}
+{#- Option labels are English words from Rust to translate, unless the element says they are site data (`data_options`). -#}
+{%- if element.data_options is defined and element.data_options %}{% set translate = false %}{% else %}{% set translate = true %}{% endif -%}
+{{ f::select(name=field_name, id=name, label=label, options=element.options, value=dv, values=vals, multiple=element.multiple | default(value=false), empty=empty, translate_options=translate, hint=hint, required=element.required, disabled=element.disabled, errors=errs, attrs=attrs) }}
 {%- if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}

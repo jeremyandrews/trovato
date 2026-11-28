@@ -408,18 +408,22 @@ pub async fn inject_site_context_for(
     }
 
     // For a signed-in viewer: a CSRF token for the page's scripts (the
-    // `csrf-token` meta tag), and the form the header's Log out button posts,
-    // built by `FormService` like every other (`site_logout_form`). The form is
-    // hidden at the foot of the page and the button, in the header, joins it
-    // through its `form` attribute, so it keeps the header link's look.
+    // `csrf-token` meta tag), and the form the header's Log out button posts
+    // (`site_logout_form`), with a token of its own, since a script may spend
+    // the meta tag's, and no saved state (`admin_form::render_logout`). The
+    // form is hidden at the foot of the page and the button, in the header,
+    // joins it through its `form` attribute, so it keeps the header link's
+    // look.
     if viewer.authenticated {
         let csrf_token = crate::form::csrf::generate_csrf_token(session).await;
         context.insert("csrf_token", &csrf_token);
         let logout = crate::form::Form::new("site_logout_form")
             .action("/user/logout")
             .attribute("hidden", "hidden");
-        if let Ok(html) = super::admin_form::render_as(state, session, viewer, logout, &[]).await {
-            context.insert("logout_form", &html);
+        let logout_token = crate::form::csrf::generate_csrf_token(session).await;
+        match super::admin_form::render_logout(state, logout, logout_token) {
+            Ok(html) => context.insert("logout_form", &html),
+            Err(e) => tracing::error!(error = %e, "failed to render the log out form"),
         }
     }
 

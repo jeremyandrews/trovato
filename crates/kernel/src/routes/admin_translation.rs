@@ -511,9 +511,7 @@ async fn translation_delete(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 

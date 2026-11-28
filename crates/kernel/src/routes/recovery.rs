@@ -1127,11 +1127,7 @@ async fn admin_recovery_save_form(state: &AppState, session: &Session, body: &[u
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return crate::routes::helpers::render_error(
-                "The form has expired. Reload the page and try again.",
-            );
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(refusal)) => return refusal,
     };
     if save_recovery_config(

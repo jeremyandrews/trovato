@@ -414,6 +414,45 @@ fn form_builder_words_are_translated_on_admin_forms_and_caught_where_not() {
     }
 }
 
+/// A select whose labels are the site's data (category, tag, stage or field
+/// names) prints them as data, not through the translation function, which
+/// would show a catalog's word in place of a label that happens to match an
+/// English source string. Other selects still translate their labels.
+#[test]
+fn data_option_labels_are_printed_as_data_not_translated() {
+    markers_on();
+    use trovato_kernel::form::{Form, FormElement};
+    let engine = trovato_kernel::theme::ThemeEngine::new(
+        &[common::project_root().join("templates")],
+        None,
+        std::sync::Arc::new(trovato_kernel::metrics::Metrics::new()),
+    )
+    .unwrap();
+    let form = Form::new("data_options")
+        .action("/admin/data-options")
+        .element(
+            "category",
+            FormElement::select(vec![("c1".into(), "Page".into())])
+                .data_options()
+                .title("Category"),
+        )
+        .element(
+            "status",
+            FormElement::select(vec![("1".into(), "Published".into())]).title("Status"),
+        );
+    let html = i18n::scope("en", || engine.render_form(&form).unwrap());
+    let (t_open, t_close) = (i18n::MARK_T_OPEN, i18n::MARK_T_CLOSE);
+    assert!(
+        !html.contains(&format!("{t_open}Page{t_close}")),
+        "a data label is not translated: {html}"
+    );
+    assert!(
+        html.contains(&format!("{t_open}Published{t_close}")),
+        "a Rust label still is: {html}"
+    );
+    assert_eq!(untranslated(&html), Vec::<String>::new(), "{html}");
+}
+
 /// The form for a moderated type says its current state through the
 /// translation function too, not as English written in Rust.
 #[test]

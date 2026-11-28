@@ -864,6 +864,15 @@ async fn installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin() {
         page.contains(r#"id="password_confirm""#) && page.contains(r#"aria-invalid="true""#),
         "the confirmation field is marked invalid: {page}"
     );
+    assert!(
+        page.contains(r#"value="installer_csrf""#)
+            && page.contains(r#"value="installer_csrf@example.com""#),
+        "the name and address come back as typed: {page}"
+    );
+    assert!(
+        !page.contains("not-the-same-password"),
+        "a password is never shown again"
+    );
     assert!(account(db.pool(), "installer_csrf").await.is_none());
 
     // The browser that creates the administrator.
@@ -885,15 +894,25 @@ async fn installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin() {
         page.contains("name=\"admin_name\""),
         "another session is asked for the administrator"
     );
-    let status = server
-        .submit(
+    let (status, page) = server
+        .submit_page(
             "/install/site",
             &stranger,
             &token,
-            &[("site_name", "Hijacked"), ("admin_name", "installer_csrf")],
+            &[
+                ("site_name", "Hijacked"),
+                ("site_slogan", "Kept slogan"),
+                ("admin_name", "installer_csrf"),
+            ],
         )
         .await;
     assert_eq!(status, 200, "the form is shown again with its error");
+    assert!(
+        page.contains(r#"value="Hijacked""#)
+            && page.contains(r#"value="Kept slogan""#)
+            && page.contains(r#"value="installer_csrf""#),
+        "the site fields come back as typed: {page}"
+    );
     assert!(
         !trovato_kernel::models::SiteConfig::is_installed(db.pool())
             .await

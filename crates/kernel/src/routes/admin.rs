@@ -22,7 +22,7 @@ use crate::error::AppError;
 use super::admin_form;
 use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
-    admin_user_context, render_admin_template, render_error, render_not_found, render_server_error,
+    admin_user_context, render_admin_template, render_not_found, render_server_error,
     require_permission,
 };
 
@@ -135,7 +135,8 @@ async fn get_current_stage(
 const LOGOUT_FORM_ID: &str = "dashboard_logout_form";
 
 /// The dashboard's "Log out" button: a form posting to `/user/logout`, which
-/// checks its token as it checks the site's own log out form's. The button is
+/// checks its token as it checks the site's own log out form's
+/// (`admin_form::render_logout`). The button is
 /// markup, so it keeps its link style and its words are the viewer's admin
 /// language.
 async fn logout_form(state: &AppState, viewer: &crate::tap::UserContext) -> crate::form::Form {
@@ -183,17 +184,16 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
         .cloned()
         .collect();
 
-    let logout_form = match admin_form::render(
+    let logout_form = match admin_form::render_logout(
         &state,
-        &session,
-        &user,
         logout_form(&state, &viewer).await,
-        &[],
-    )
-    .await
-    {
+        crate::form::csrf::generate_csrf_token(&session).await,
+    ) {
         Ok(html) => html,
-        Err(response) => return response,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the log out form");
+            return render_server_error("The form could not be displayed.");
+        }
     };
 
     let mut context = tera::Context::new();
@@ -545,9 +545,7 @@ async fn delete_file(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -770,11 +768,13 @@ async fn ajax_callback(
     // Who is asking comes before whether the request is forged, so nobody
     // gets the 401 the refusal rule promises rather than a CSRF 403.
     let mut admin_lang = state.default_language().to_string();
+    let mut field_admin = None;
     if request.trigger == "add_field" {
         match super::helpers::require_permission_json(&state, &session, "administer site").await {
             Ok(user) => {
                 let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
                 admin_lang = super::admin_nav::admin_language(&state, &prefs);
+                field_admin = Some(user);
             }
             Err(refusal) => return refusal.into_response(),
         }
@@ -783,8 +783,8 @@ async fn ajax_callback(
         return refusal.into_response();
     }
 
-    let mut response = if request.trigger == "add_field" {
-        super::admin_content_type::handle_ajax_add_field(&state, &request, &admin_lang).await
+    let mut response = if let Some(user) = field_admin {
+        super::admin_content_type::handle_ajax_add_field(&state, &user, &request, &admin_lang).await
     } else {
         super::item_form::ajax(&state, &session, &request).await
     };
@@ -1391,9 +1391,7 @@ async fn set_comment_status(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -1661,9 +1659,7 @@ async fn delete_comment_admin(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 

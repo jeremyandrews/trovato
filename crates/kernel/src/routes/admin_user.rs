@@ -502,6 +502,24 @@ async fn add_user_form(State(state): State<AppState>, session: Session) -> Respo
     render_user_form(&state, &session, &user, None, &UserValues::default(), &[]).await
 }
 
+/// `source` with `args` filled in, in `lang`: a message built in Rust that
+/// carries a value is translated before the value goes in, since the form
+/// templates look a message up by its words and a filled in one matches
+/// nothing in a catalog.
+fn words(state: &AppState, lang: &str, source: &str, args: &[(&str, &str)]) -> String {
+    args.iter()
+        .fold(crate::i18n::UiMessage::new(source), |m, (k, v)| {
+            m.arg(k, *v)
+        })
+        .text(state.locale().map(|l| &**l), lang)
+}
+
+/// `user`'s admin language, for [`words`].
+async fn admin_lang(state: &AppState, user: &crate::models::User) -> String {
+    let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
+    super::admin_nav::admin_language(state, &prefs)
+}
+
 /// Everything wrong with a new account, in the words the "Add user" form uses:
 /// empty when it may be created.
 ///
@@ -511,9 +529,11 @@ async fn add_user_form(State(state): State<AppState>, session: Session) -> Respo
 /// simply does not), but when one is given it may not belong to another
 /// account (compared case-insensitively). A `password` of `None` is an
 /// account created with no password at all (`--no-password`); `Some` is
-/// checked by [`validate_password`].
+/// checked by [`validate_password`]. Messages that name a value are in
+/// `lang`.
 pub(crate) async fn new_account_problems(
     state: &AppState,
+    lang: &str,
     name: &str,
     mail: &str,
     password: Option<&str>,
@@ -537,7 +557,12 @@ pub(crate) async fn new_account_problems(
     {
         errors.push(ValidationError::field(
             "name",
-            format!("Username '{name}' is already taken."),
+            words(
+                state,
+                lang,
+                "Username '{name}' is already taken.",
+                &[("name", name)],
+            ),
         ));
     }
 
@@ -547,7 +572,12 @@ pub(crate) async fn new_account_problems(
     {
         errors.push(ValidationError::field(
             "mail",
-            format!("Email '{mail}' is already in use."),
+            words(
+                state,
+                lang,
+                "Email '{mail}' is already in use.",
+                &[("mail", mail)],
+            ),
         ));
     }
 
@@ -606,8 +636,15 @@ async fn add_user_submit(
     let values = UserValues::posted(&posted);
     let submitted_roles = posted_map(&posted);
     let password = posted.get("password").unwrap_or_default().to_string();
-    let errors =
-        new_account_problems(&state, &values.name, &values.mail, Some(password.as_str())).await;
+    let lang = admin_lang(&state, &current_user).await;
+    let errors = new_account_problems(
+        &state,
+        &lang,
+        &values.name,
+        &values.mail,
+        Some(password.as_str()),
+    )
+    .await;
     let form_state = match admin_form::check(
         &state,
         &session,
@@ -820,6 +857,7 @@ async fn edit_user_submit(
     let existing_user = state.users().find_by_id(user_id).await.ok().flatten();
 
     // Validate
+    let lang = admin_lang(&state, &current_user).await;
     let mut errors = Vec::new();
     if let Some(existing_user) = &existing_user {
         if values.name.trim().is_empty() {
@@ -832,7 +870,12 @@ async fn edit_user_submit(
         {
             errors.push(ValidationError::field(
                 "name",
-                format!("Username '{}' is already taken.", values.name),
+                words(
+                    &state,
+                    &lang,
+                    "Username '{name}' is already taken.",
+                    &[("name", &values.name)],
+                ),
             ));
         }
 
@@ -842,7 +885,12 @@ async fn edit_user_submit(
         {
             errors.push(ValidationError::field(
                 "mail",
-                format!("Email '{}' is already in use.", values.mail),
+                words(
+                    &state,
+                    &lang,
+                    "Email '{mail}' is already in use.",
+                    &[("mail", &values.mail)],
+                ),
             ));
         }
 
@@ -1179,9 +1227,7 @@ async fn delete_user(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -1690,6 +1736,7 @@ async fn add_role_submit(
     let name = posted.get("name").unwrap_or_default().to_string();
 
     // Validate
+    let lang = admin_lang(&state, &user).await;
     let mut errors = Vec::new();
 
     if name.trim().is_empty() {
@@ -1700,7 +1747,12 @@ async fn add_role_submit(
     if let Ok(Some(_)) = state.roles().find_by_name(&name).await {
         errors.push(ValidationError::field(
             "name",
-            format!("A role named '{name}' already exists."),
+            words(
+                &state,
+                &lang,
+                "A role named '{name}' already exists.",
+                &[("name", &name)],
+            ),
         ));
     }
 
@@ -1764,6 +1816,7 @@ async fn edit_role_submit(
     let existing_role = state.roles().find_by_id(role_id).await.ok().flatten();
 
     // Validate
+    let lang = admin_lang(&state, &user).await;
     let mut errors = Vec::new();
     if let Some(existing_role) = &existing_role {
         if name.trim().is_empty() {
@@ -1776,7 +1829,12 @@ async fn edit_role_submit(
         {
             errors.push(ValidationError::field(
                 "name",
-                format!("A role named '{name}' already exists."),
+                words(
+                    &state,
+                    &lang,
+                    "A role named '{name}' already exists.",
+                    &[("name", &name)],
+                ),
             ));
         }
     }
@@ -1937,9 +1995,7 @@ async fn delete_role(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -2181,10 +2237,18 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
 
     // The grid itself stays in the page's table: its checkboxes and the
     // hidden permission names join this form through their `form`
-    // attribute, so the form holds only the button.
-    let form = crate::form::Form::new(PERMISSIONS_FORM_ID)
+    // attribute, so the form holds only the button, and declares the grid's
+    // inputs so a plugin's validate and submit taps see what was posted.
+    let grid = grid_permissions(&state);
+    let mut form = crate::form::Form::new(PERMISSIONS_FORM_ID)
         .action("/admin/people/permissions")
         .element("op", FormElement::submit("Save permissions").weight(10));
+    for i in 0..grid.len() {
+        form = form.associated_input(format!("permname_{i}"));
+        for role in &roles {
+            form = form.associated_input(format!("perm_{i}_{}", role.id));
+        }
+    }
     let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -2193,7 +2257,7 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
     let mut context = tera::Context::new();
     context.insert("roles", &roles);
     context.insert("role_permissions", &role_permissions);
-    context.insert("available_permissions", &grid_permissions(&state));
+    context.insert("available_permissions", &grid);
     context.insert("form", &form_html);
     context.insert("form_id", PERMISSIONS_FORM_ID);
     context.insert("path", "/admin/people/permissions");
@@ -2232,9 +2296,7 @@ async fn save_permissions(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
     let submitted = posted_map(&posted);

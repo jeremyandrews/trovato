@@ -67,11 +67,14 @@ fn bulk_form(actions: &[(&str, &str)], stages: &[(String, &str)]) -> crate::form
                     .map(|(value, label)| (value.clone(), (*label).to_string()))
                     .collect(),
             )
+            .data_options()
             .title("Target stage")
             .weight(1),
         );
     }
-    form.element(
+    // The row checkboxes sit in the listing's table and join the form through
+    // their `form` attribute.
+    form.associated_input("ids").element(
         "op",
         FormElement::submit("Apply")
             .attribute("class", "button--secondary button--small")
@@ -271,6 +274,7 @@ async fn list_content(
             (
                 "type",
                 FormElement::select(type_options)
+                    .data_options()
                     .title("Type")
                     .placeholder("- Any -")
                     .default_value(type_filter.unwrap_or("")),
@@ -1229,9 +1233,7 @@ async fn delete_content(
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
     match state.items().delete(item_id, &user_ctx).await {
@@ -1389,9 +1391,7 @@ async fn bulk_content_action(
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, BULK_FORM_ID, Vec::new()).await {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
 
