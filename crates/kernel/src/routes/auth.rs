@@ -1117,6 +1117,7 @@ async fn do_register(
         password: password.to_string(),
         mail: mail.trim().to_string(),
         is_admin: false,
+        display_name: String::new(),
     };
 
     // Create user with status=0 (inactive, pending email verification)
@@ -1621,6 +1622,7 @@ async fn clear_pending_email(state: &AppState, user: &User) {
 struct ProfileFormRequest {
     name: String,
     mail: String,
+    display_name: String,
     timezone: String,
     current_password: String,
 }
@@ -1632,6 +1634,7 @@ impl ProfileFormRequest {
         Self {
             name: get("name"),
             mail: get("mail"),
+            display_name: get("display_name"),
             timezone: get("timezone"),
             current_password: get("current_password"),
         }
@@ -1679,12 +1682,24 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
         )
         .element("mail", mail)
         .element(
+            "display_name",
+            FormElement::textfield()
+                .title("Display name")
+                .description(
+                    "Shown to readers in place of your username (item bylines, comments, \
+                     feeds). Leave blank to show your username.",
+                )
+                .default_value(text("display_name"))
+                .attribute("maxlength", "255")
+                .weight(2),
+        )
+        .element(
             "timezone",
             FormElement::textfield()
                 .title("Timezone")
                 .placeholder("e.g., America/New_York")
                 .default_value(text("timezone"))
-                .weight(2),
+                .weight(3),
         )
         .element(
             "current_password",
@@ -1692,7 +1707,7 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
                 .title("Current password")
                 .placeholder("Required to change username or email")
                 .description("Required when changing your username or email address.")
-                .weight(3),
+                .weight(4),
         )
         .element("op", FormElement::submit("Save profile").weight(100))
 }
@@ -1766,6 +1781,7 @@ pub(crate) async fn render_profile(
     let stored = serde_json::json!({
         "name": user.name,
         "mail": user.mail,
+        "display_name": user.display_name,
         "timezone": user.timezone,
     });
     let user_ctx = super::helpers::user_context_for(state, user).await;
@@ -1884,6 +1900,7 @@ async fn profile_update(
 
     let name = form.name.trim();
     let mail = form.mail.trim();
+    let display_name = form.display_name.trim();
     let timezone = form.timezone.trim();
     let email_changing = !mail.eq_ignore_ascii_case(&user.mail);
     let name_changing = !name.eq_ignore_ascii_case(&user.name);
@@ -1892,10 +1909,15 @@ async fn profile_update(
     let form_values = serde_json::json!({
         "name": name,
         "mail": mail,
+        "display_name": display_name,
         "timezone": timezone,
     });
 
     if let Err(msg) = validate_username(name) {
+        errors.push(msg.to_string());
+    }
+
+    if let Err(msg) = super::helpers::validate_display_name(display_name) {
         errors.push(msg.to_string());
     }
 
@@ -1986,6 +2008,11 @@ async fn profile_update(
         },
         timezone: if timezone != user.timezone.as_deref().unwrap_or("") {
             Some(timezone.to_string())
+        } else {
+            None
+        },
+        display_name: if display_name != user.display_name {
+            Some(display_name.to_string())
         } else {
             None
         },

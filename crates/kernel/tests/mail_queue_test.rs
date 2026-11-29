@@ -348,6 +348,7 @@ fn a_registration_queues_its_verification_with_the_account() {
             password: "Bg18-Password-123".to_string(),
             mail: email.to_string(),
             is_admin: false,
+            display_name: String::new(),
         };
         let users_named = |name: String| {
             let pool = app.db.clone();

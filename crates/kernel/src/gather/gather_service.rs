@@ -1546,34 +1546,19 @@ impl GatherService {
             return;
         }
 
-        let sources: Vec<String> = rows
-            .iter()
-            .filter_map(row_id)
-            .map(|id| format!("/item/{id}"))
-            .collect();
-        if sources.is_empty() {
+        let ids: Vec<String> = rows.iter().filter_map(row_id).collect();
+        if ids.is_empty() {
             return;
         }
 
         let language = context.language.as_deref().unwrap_or("en");
-        let aliases = UrlAlias::canonical_aliases_for_stages(
-            &self.pool,
-            &sources,
-            stage_ids,
-            language,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to resolve gather row URLs, falling back to /item/{{id}}");
-            HashMap::new()
-        });
+        let urls = UrlAlias::canonical_urls_for_ids(&self.pool, &ids, stage_ids, language).await;
 
         for row in rows.iter_mut() {
             let Some(id) = row_id(row) else { continue };
-            let source = format!("/item/{id}");
-            let url = aliases.get(&source).cloned().unwrap_or(source);
+            let Some(url) = urls.get(&id) else { continue };
             if let Some(object) = row.as_object_mut() {
-                object.insert("url".to_string(), serde_json::Value::String(url));
+                object.insert("url".to_string(), serde_json::Value::String(url.clone()));
             }
         }
     }

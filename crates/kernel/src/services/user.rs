@@ -351,7 +351,10 @@ impl UserService {
         unique.dedup();
 
         let found: HashMap<Uuid, String> = match self.find_many(&unique).await {
-            Ok(users) => users.into_iter().map(|(id, u)| (id, u.name)).collect(),
+            Ok(users) => users
+                .into_iter()
+                .map(|(id, u)| (id, u.shown_name().to_string()))
+                .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load author names");
                 HashMap::new()
@@ -1080,6 +1083,7 @@ mod tests {
             name: name.to_string(),
             pass: String::new(),
             mail: format!("{name}@test.com"),
+            display_name: String::new(),
             status: 1,
             is_admin: false,
             created: chrono::Utc::now(),
