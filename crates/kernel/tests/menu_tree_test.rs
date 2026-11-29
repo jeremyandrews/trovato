@@ -642,9 +642,14 @@ fn a_plugin_page_route_is_a_breadcrumb_for_a_viewer_who_may_open_it() {
         let (_, plain) = member(app, &[]).await;
         let html = get(app, &path, &plain).await;
         assert!(html.contains(&title), "{html}");
+        let nav = html
+            .find("<nav class=\"breadcrumb\"")
+            .map(|at| &html[at..])
+            .and_then(|nav| nav.find("</nav>").map(|end| &nav[..end]))
+            .unwrap_or_else(|| panic!("the page has a breadcrumb:\n{html}"));
         assert!(
-            !html.contains(crumb),
-            "no crumb links a page the viewer may not open:\n{html}"
+            !nav.contains("Test menu extra"),
+            "no crumb names a page the viewer may not open:\n{nav}"
         );
     });
 }

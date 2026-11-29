@@ -1193,8 +1193,11 @@ pub async fn breadcrumb_trail(
 
     let mut titles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if !parents.is_empty() {
-        let default_language = state.default_language();
-        let translate_to = (language != default_language).then_some(language);
+        // A translated title lives in the content translation plugin's table,
+        // which exists only where that plugin is on.
+        let translate_to = (language != state.default_language()
+            && state.is_plugin_enabled("trovato_content_translation"))
+        .then_some(language);
         let pages = crate::models::UrlAlias::pages_at_aliases(
             state.db(),
             &parents,

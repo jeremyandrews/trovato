@@ -20,6 +20,7 @@ use crate::content::{
 use crate::error::AppError;
 use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
+use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, UpdateItem, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
@@ -822,9 +823,14 @@ async fn view_item(
     // The breadcrumb trail, walked from the item's canonical address (so an
     // item reached at `/item/{uuid}` still gets the trail its alias gives it);
     // none on the front page.
-    let stage_ids =
-        super::helpers::read_stages(&state, &user, super::helpers::session_stage(&session).await)
-            .await;
+    // The aliases looked up are those of the item's own stage and Live: the
+    // viewer has already been allowed to read this item, so its stage too,
+    // and the route spends no query deciding stages again.
+    let stage_ids = if item.stage_id == LIVE_STAGE_ID {
+        vec![LIVE_STAGE_ID]
+    } else {
+        vec![item.stage_id, LIVE_STAGE_ID]
+    };
     let breadcrumbs = super::helpers::breadcrumb_trail(
         &state,
         &user,

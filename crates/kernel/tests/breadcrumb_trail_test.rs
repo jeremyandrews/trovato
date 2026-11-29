@@ -395,6 +395,7 @@ fn an_unpublished_parent_is_not_a_crumb_for_an_anonymous_visitor() {
 fn crumbs_carry_the_language_prefix() {
     run_test(async {
         let app = shared_app().await;
+        common::ensure_translation_table(app);
         let m = marker();
         let learn = format!("/{m}learn");
         gather_page(app, &m, "Learn", &learn).await;
@@ -526,6 +527,7 @@ fn an_aliased_item_at_its_source_path_has_its_alias_trail() {
 fn an_item_parent_under_a_language_prefix_uses_its_translated_title() {
     run_test(async {
         let app = shared_app().await;
+        common::ensure_translation_table(app);
         let m = marker();
         let guide = format!("/{m}guida");
         let parent = item(app, &format!("Guide {m}"), true).await;
