@@ -4,9 +4,9 @@
 #
 #   deploy/aws/scripts/deploy.sh <site> <image@sha256:digest>
 #
-# Needs kubectl and a kubeconfig for the cluster, nothing else: no AWS CLI,
-# no console, no provider API (decision 8). Works with the break-glass
-# kubeconfig too.
+# Calls kubectl only, no AWS CLI and no provider API (decision 8); the
+# kubeconfig platform.sh writes needs an Identity Center session, the
+# break-glass one (part 3) does not.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need kubectl awk
@@ -35,11 +35,23 @@ fi
 wait_job "$site" "$job" 900 || die "the migration failed: the running release is untouched (kubectl -n $site logs job/$job)"
 
 echo "== rolling out"
-kubectl -n "$site" set image deployment/trovato "trovato=$image"
-kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" --overwrite
-kubectl -n "$site" rollout status deployment/trovato --timeout=15m
-
 # Keep the committed manifest in step, so a later apply of the directory
 # does not put the old image back.
 sed -i.bak -E "s#^( +image: ).*#\1$image#" "$dir/50-deployment.yaml" && rm -f "$dir/50-deployment.yaml.bak"
+if kubectl -n "$site" get deployment trovato >/dev/null 2>&1; then
+    # The image this replaces, for rollback.sh: a restart (a new SMTP key, a
+    # new secret) makes a revision with the same image, so "the previous
+    # revision" is not the previous release.
+    previous="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    if [[ "$previous" != "$image" ]]; then
+        kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$previous" --overwrite >/dev/null
+    fi
+    kubectl -n "$site" set image deployment/trovato "trovato=$image"
+else
+    # The first release of a site (add-site.sh): the servers start only now,
+    # on a migrated schema.
+    kubectl apply -f "$dir/50-deployment.yaml"
+fi
+kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" --overwrite
+kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 echo "deployed $image to $site; commit $dir/50-deployment.yaml"

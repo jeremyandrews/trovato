@@ -79,3 +79,6 @@ deploy/aws/**/*.tfstate.*
 deploy/aws/**/*.tfplan
 deploy/aws/bootstrap/backend.tf
 deploy/aws/state.tfvars
+
+# Scratch's rendered manifests (deploy/aws/README.md, Scratch)
+deploy/aws/sites/scratch/

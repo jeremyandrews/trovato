@@ -52,10 +52,14 @@ resource "aws_iam_user_policy" "smtp" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid      = "SendFromTheNat"
-        Effect   = "Allow"
-        Action   = "ses:SendRawEmail"
-        Resource = [for d in aws_sesv2_email_identity.domain : d.arn]
+        Sid    = "SendFromTheNat"
+        Effect = "Allow"
+        Action = "ses:SendRawEmail"
+        # A send is authorized against the identity and against the
+        # configuration set it goes through (each identity's default, above):
+        # both are resource types of ses:SendRawEmail
+        # (https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonses.html).
+        Resource = concat([for d in aws_sesv2_email_identity.domain : d.arn], [aws_sesv2_configuration_set.this.arn])
         Condition = {
           IpAddress = { "aws:SourceIp" = ["${var.nat_public_ip}/32"] }
         }

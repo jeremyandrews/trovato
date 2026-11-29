@@ -174,10 +174,12 @@ Center, Settings ("AWS access portal URL").
 
 Each SNS subscription (`page_emails`, `morning_emails`) sends a confirmation
 email; open each (for Pushover it arrives as a notification) and confirm.
-There is one pair of topics per account and region watched (management:
-us-east-1, Milan, Frankfurt; then the same for the log archive in step 6 and
-production in step 7), so expect a dozen; confirm every one, or that one
-stays silent.
+There is one pair of topics per account and region watched: management in
+us-east-1, Milan and Frankfurt now; the log archive in us-east-1 and Milan
+(step 6); production in us-east-1, Milan and Frankfurt (step 7). Eight pairs,
+so with two admins, each with one page and one morning address, expect 32
+confirmations in all, 12 of them now; confirm every one, or that one stays
+silent.
 
 ### Step 5. Admin sessions, the state grant, and no more bootstrap user
 
@@ -221,8 +223,15 @@ aws configure --profile trovato-bootstrap set aws_access_key_id ""
 aws configure --profile trovato-bootstrap set aws_secret_access_key ""
 ```
 
-Member accounts have no root password and no root key: centralized root
-access (`envs/management`) removed them. A root task in a member account
+Member accounts have no root password and no root key: `envs/management`
+turns on centralized root access before it creates them, and accounts made
+after that have no root credentials at all
+(https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user.html#id_root-user-access-management).
+Check once: `aws iam list-organizations-features` lists
+`RootCredentialsManagement` and `RootSessions`, and IAM, Root access
+management shows no root user credentials for any member account. An
+account that has them (one invited in, or made by hand
+before the feature): there, "Delete root user credentials". A root task in a member account
 (say, deleting a bucket policy that locks everyone out) is done from the
 management account: IAM, Root access management, "Take privileged action".
 
@@ -447,7 +456,10 @@ deleting anything.
 
 ## 4. Deploying and rolling back
 
-Both need a kubeconfig and nothing else: no AWS CLI, no console (decision 8).
+The scripts call only kubectl (decision 8). The kubeconfig `platform.sh` wrote
+runs `aws eks get-token`, so for now they need a live Identity Center
+session (`aws sso login --profile trovato-prod`); the break-glass kubeconfig,
+which needs no AWS at all, is part 3.
 
 ```sh
 deploy/aws/scripts/deploy.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
@@ -458,9 +470,15 @@ git add deploy/aws/sites/trovato-rs/50-deployment.yaml && git commit -m "trovato
 running release is untouched. Then it rolls the servers one at a time.
 
 ```sh
-deploy/aws/scripts/rollback.sh trovato-rs                       # the previous release
+deploy/aws/scripts/rollback.sh trovato-rs                       # the release before this one
 deploy/aws/scripts/rollback.sh trovato-rs 1111...@sha256:...    # a named release
 ```
+
+`deploy.sh` records the image it replaces on the Deployment
+(`trovato.io/previous-image`), and `rollback.sh` with no image goes back to
+it: not `kubectl rollout undo`, because a restart (a new SMTP key, a changed
+secret) makes a revision with the same image. A rollback records the image it
+left, so running it twice goes forward again.
 
 The schema is never rolled back: every migration keeps the previous release
 working (expand, then contract; `docs/deployment/upgrades.md`).
@@ -468,7 +486,7 @@ working (expand, then contract; `docs/deployment/upgrades.md`).
 ## 5. Sleeping and waking the platform
 
 The platform has two sizes (decision 14). `launch` is full size; `sleep`
-costs about half (about $255 a month against $490) for a time when the
+costs about half (about $265 a month against $500) for a time when the
 sites are quiet. The switch keeps all data and rebuilds nothing.
 
 | | launch | sleep |
@@ -477,7 +495,7 @@ sites are quiet. The switch keeps all data and rebuilds nothing.
 | Valkey | two `cache.t4g.small`, automatic failover | one `cache.t4g.micro` |
 | Servers per site | 3 to 6 | 1 to 2 |
 | GuardDuty | detector and every protection | detector only |
-| GitHub audit streaming | on | off (step 3 below) |
+| GitHub audit streaming | on | paused by hand (To sleep, below) |
 | Backups, audit trail, TLS, alerts | on | on |
 
 The status page and the availability pages (database down, writes
@@ -601,18 +619,34 @@ not a rebuild. Production keeps running throughout.
 1. In the company's organization: run `envs/management` there (its own
    copy, with its own state bucket from `bootstrap/`), so that its guardrail
    policy, Identity Center users and organization trail exist first.
-2. In ours, as the management admin: detach the guardrail policy from the
-   account's OU (`StayInTheOrganization` forbids leaving), then
-   `aws organizations remove-account-from-organization --account-id PROD_ACCOUNT_ID`.
-   The account needs its own payment method for the moment between
-   organizations: Billing, Payment preferences, in that account.
-3. From the company's organization, invite it
+2. Before the move, in each account to move: copy its state out of our
+   state bucket (`aws s3 cp --recursive s3://trovato-tofu-state-MGMT_ID/eu-south-1-prod/ ./state-backup/`,
+   while you can still read it): our state key admits only sessions from
+   our organization (`aws:PrincipalOrgID`), so after the move the account
+   cannot read its state there.
+3. The account needs a root user of its own to stand alone, and centralized
+   root access removed it. In ours, as the management admin: IAM, Root
+   access management, the account, "Take privileged action", "Allow
+   password recovery"; then set the root password through "Forgot
+   password" on the account's email, with a hardware key, and give the
+   account a payment method (Billing, Payment preferences, signed in as
+   that root).
+4. Remove it: `aws organizations remove-account-from-organization --account-id PROD_ACCOUNT_ID`.
+   No policy needs detaching first: the guardrails bind the member
+   accounts, not the management account that removes them. From this moment
+   our Identity Center no longer reaches the account; until the company's
+   does, the way in is that root user. Production keeps running: nothing in
+   the account changes.
+5. From the company's organization, invite it
    (`aws organizations invite-account-to-organization --target Id=PROD_ACCOUNT_ID,Type=ACCOUNT`),
-   and accept the invitation in the account.
-4. Do the same for the log archive. Its Object Locked logs stay in it and
+   accept the invitation as the account's root, then assign the company's
+   Identity Center users to it and delete the root password again
+   (centralized root access, in the company's organization).
+6. Do the same for the log archive. Its Object Locked logs stay in it and
    move with it.
-5. Change `account_id`s and the state bucket in `state.tfvars` to the new
-   ones, `tofu init -migrate-state` in each environment, and apply.
+7. Change `account_id`s and the state bucket in `state.tfvars` to the new
+   ones, put the copied state into the company's bucket, `tofu init
+   -migrate-state` in each environment, and apply.
 
 https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_accounts_remove.html
 
@@ -630,8 +664,13 @@ aws iam list-access-keys --user-name trovato-ses-smtp --query 'AccessKeyMetadata
 ```
 
 Normally one key is listed. Two means a rotation stopped partway, and the
-script finishes it when `trovato/shared/mail` holds the newer of the two;
-if it holds neither, the script stops and says so. Then:
+script tells the two cases apart by creation date. If `trovato/shared/mail`
+holds the newer key, it finishes the rotation (sync, restart, delete the
+older). If it holds the older, the newer was made by a run that stopped
+before storing it: its secret is lost and nothing uses it, so the script
+deletes it and rotates again. If the secret holds neither, the script stops
+and says so. It never deletes the key the secret holds
+(`scripts/ci-scripts-test.sh` runs each case against stand-ins). Then:
 
 ```sh
 deploy/aws/scripts/rotate-smtp-key.sh
@@ -758,18 +797,24 @@ deploy/aws/scripts/add-site.sh scratch 111122223333.dkr.ecr.eu-south-1.amazonaws
 ```
 
 It starts at the sleep profile (`envs/scratch/profile.auto.tfvars`), about
-$255 a month while it exists. Destroy it when done: first the load
-balancers Kubernetes made (tofu does not know them, and they hold the VPC),
-then everything else:
+$265 a month while it exists. Destroy it when done. If it was woken, put it
+to sleep first: at launch GuardDuty Runtime Monitoring adds a VPC endpoint
+of its own that tofu does not know and that would hold the VPC; turning it
+off removes it and its security group (tagged `GuardDutyManaged=true`,
+https://docs.aws.amazon.com/guardduty/latest/ug/runtime-monitoring-agent-resource-clean-up.html;
+the `aws ec2 describe-vpc-endpoints` line below must print nothing). Then delete the site's namespace, which takes its Ingress (and so
+the load balancer Kubernetes made, which tofu does not know either), its
+pods and its volume claim, and then everything else:
 
 ```sh
 export AWS_PROFILE=trovato-scratch TROVATO_ENV=scratch
-kubectl --context trovato-scratch delete ingress --all --all-namespaces
-kubectl --context trovato-scratch delete pvc --all --all-namespaces
+deploy/aws/scripts/set-profile.sh sleep    # only if it was woken
+aws ec2 describe-vpc-endpoints --filters Name=tag:GuardDutyManaged,Values=true --query 'VpcEndpoints[].VpcEndpointId' --output text
+kubectl --context trovato-scratch delete namespace scratch --wait
 tofu -chdir=deploy/aws/envs/scratch destroy -var-file=../../state.tfvars
 ```
 
-`deploy/aws/sites/scratch/` is not committed.
+`deploy/aws/sites/scratch/` is not committed (`.gitignore`).
 
 ## 13. Break glass
 

@@ -24,6 +24,13 @@ kubectl() {
     command kubectl --context "$KUBE_CONTEXT" "$@"
 }
 
+# Files holding a secret live in one directory only this user can read,
+# removed when the script exits for any reason (an error, Ctrl-C, a kill).
+PRIVATE_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/trovato.XXXXXX")"
+trap 'rm -rf "$PRIVATE_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 die() {
     echo "error: $*" >&2
     exit 1
@@ -84,18 +91,18 @@ wait_job() {
 rds_ca_configmap() {
     local ns="$1" region pem
     region="$(install_json | jq -r .region)"
-    pem="$(mktemp "${TMPDIR:-/tmp}/rds-ca.XXXXXX")"
+    pem="$PRIVATE_DIR/rds-ca.pem"
     curl -fsS "https://truststore.pki.rds.amazonaws.com/$region/$region-bundle.pem" -o "$pem"
     grep -q "BEGIN CERTIFICATE" "$pem" || die "the RDS CA bundle for $region did not download"
     kubectl -n "$ns" create configmap rds-ca --from-file=ca.pem="$pem" --dry-run=client -o yaml | kubectl apply -f -
     rm -f "$pem"
 }
 
-# Write a JSON value to a Secrets Manager secret through a file only this
-# user can read, so it never appears in a process list or shell history.
+# Write a JSON value to a Secrets Manager secret through a file in
+# PRIVATE_DIR, so it never appears in a process list or shell history.
 put_secret() {
     local name="$1" value="$2" file
-    file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/secret.XXXXXX")"
+    file="$PRIVATE_DIR/secret"
     printf '%s' "$value" >"$file"
     # Removed whether or not the call succeeds.
     if ! aws secretsmanager put-secret-value --secret-id "$name" --secret-string "file://$file" >/dev/null; then

@@ -224,7 +224,9 @@ resource "aws_cloudtrail" "organization" {
   }
 
   # S3 data events for every Trovato bucket (files, replicas, drill): who
-  # read, wrote or deleted which file, from where.
+  # read, wrote or deleted which file, from where. Not the log buckets
+  # themselves: each delivery would be recorded and delivered again, without
+  # end (https://docs.aws.amazon.com/awscloudtrail/latest/userguide/logging-data-events-with-cloudtrail.html).
   advanced_event_selector {
     name = "Trovato bucket data events"
     field_selector {
@@ -236,8 +238,9 @@ resource "aws_cloudtrail" "organization" {
       equals = ["AWS::S3::Object"]
     }
     field_selector {
-      field       = "resources.ARN"
-      starts_with = [for p in var.data_event_bucket_prefixes : "arn:${local.partition}:s3:::${p}"]
+      field           = "resources.ARN"
+      starts_with     = [for p in var.data_event_bucket_prefixes : "arn:${local.partition}:s3:::${p}"]
+      not_starts_with = [for b in local.buckets : "arn:${local.partition}:s3:::${b}/"]
     }
   }
 

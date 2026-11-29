@@ -77,6 +77,8 @@ resource "aws_organizations_account" "log_archive" {
   email             = var.account_emails.log_archive
   parent_id         = aws_organizations_organizational_unit.security.id
   close_on_deletion = false
+  # Created after centralized root access, so it never has root credentials.
+  depends_on = [aws_iam_organizations_features.root]
   lifecycle {
     prevent_destroy = true
   }
@@ -87,6 +89,8 @@ resource "aws_organizations_account" "prod_eu" {
   email             = var.account_emails.prod_eu
   parent_id         = aws_organizations_organizational_unit.workloads.id
   close_on_deletion = false
+  # Created after centralized root access, so it never has root credentials.
+  depends_on = [aws_iam_organizations_features.root]
   lifecycle {
     prevent_destroy = true
   }
@@ -98,6 +102,8 @@ resource "aws_organizations_account" "scratch" {
   email             = var.account_emails.scratch
   parent_id         = aws_organizations_organizational_unit.sandbox.id
   close_on_deletion = true
+  # Created after centralized root access, so it never has root credentials.
+  depends_on = [aws_iam_organizations_features.root]
 }
 
 # Milan is an opt-in region: on in every member account that uses it (the
@@ -186,6 +192,67 @@ data "aws_iam_policy_document" "guardrails" {
       test     = "ArnNotLike"
       variable = "aws:PrincipalArn"
       values   = ["arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole"]
+    }
+  }
+  # The one exemption above is the role the management account reaches the
+  # member accounts through, so that role itself is kept as it is: nobody in
+  # a member account may change whom it trusts, its policies or its tags, or
+  # delete it. Otherwise an admin of production could make it trust
+  # production and then use the exemption. Any change to it pages
+  # (modules/alerts, access-role-changed).
+  statement {
+    sid    = "KeepTheAccessRole"
+    effect = "Deny"
+    actions = [
+      "iam:UpdateAssumeRolePolicy",
+      "iam:DeleteRole",
+      "iam:AttachRolePolicy",
+      "iam:DetachRolePolicy",
+      "iam:PutRolePolicy",
+      "iam:DeleteRolePolicy",
+      "iam:PutRolePermissionsBoundary",
+      "iam:DeleteRolePermissionsBoundary",
+      "iam:UpdateRole",
+      "iam:TagRole",
+      "iam:UntagRole",
+    ]
+    resources = ["arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole"]
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values   = ["arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole"]
+    }
+  }
+  # The alert rules and topics (modules/alerts, all named trovato-*) are
+  # changed only by an operator: the admins' Identity Center role or the
+  # management account's access role (a tofu apply). A stolen workload role
+  # cannot switch off what would report it.
+  statement {
+    sid    = "KeepTheAlarms"
+    effect = "Deny"
+    actions = [
+      "events:DisableRule",
+      "events:DeleteRule",
+      "events:PutRule",
+      "events:PutTargets",
+      "events:RemoveTargets",
+      "sns:DeleteTopic",
+      "sns:SetTopicAttributes",
+      "sns:AddPermission",
+      "sns:RemovePermission",
+      "sns:Unsubscribe",
+    ]
+    resources = [
+      "arn:${local.partition}:events:*:*:rule/trovato-*",
+      "arn:${local.partition}:sns:*:*:trovato-*",
+    ]
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values = [
+        "arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole",
+        "arn:${local.partition}:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${aws_ssoadmin_permission_set.admin.name}_*",
+      ]
     }
   }
 }
@@ -318,6 +385,10 @@ resource "aws_ssoadmin_account_assignment" "admin" {
   principal_type     = "USER"
   target_id          = each.value.account
   target_type        = "AWS_ACCOUNT"
+  # Identity Center lives in Milan, an opt-in region: it must be on in an
+  # account before access to it can be given
+  # (https://docs.aws.amazon.com/singlesignon/latest/userguide/regions.html).
+  depends_on = [aws_account_region.milan]
 }
 
 resource "aws_ssoadmin_account_assignment" "auditor" {
@@ -328,6 +399,7 @@ resource "aws_ssoadmin_account_assignment" "auditor" {
   principal_type     = "USER"
   target_id          = aws_organizations_account.log_archive.id
   target_type        = "AWS_ACCOUNT"
+  depends_on         = [aws_account_region.milan]
 }
 
 # ---- Billing: an email before the month's bill surprises anyone ----

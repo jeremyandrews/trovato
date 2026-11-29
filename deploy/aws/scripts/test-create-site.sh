@@ -34,6 +34,12 @@ expect() {
     got="$("$@" 2>&1)" || got="ERROR"
     if [[ "$got" == *"$want"* ]]; then echo "ok   $label"; else echo "FAIL $label: wanted '$want', got '$got'"; FAILS=$((FAILS + 1)); fi
 }
+succeeds() {
+    local label="$1"
+    shift
+    local out
+    if out="$("$@" 2>&1)"; then echo "ok   $label"; else echo "FAIL $label: $out"; FAILS=$((FAILS + 1)); fi
+}
 refused() {
     local label="$1"
     shift
@@ -49,18 +55,25 @@ echo "ok   the script runs twice for one site"
 site site_b site_b_owner site_b_app_a
 
 expect "the app acts as the owner" "site_a_owner" as site_a_app_a site_a -c "SELECT current_user"
-as site_a_app_a site_a -c "CREATE TABLE item (id int PRIMARY KEY, v text)"
+succeeds "the app creates a table" as site_a_app_a site_a -c "CREATE TABLE item (id int PRIMARY KEY, v text)"
 expect "the owner owns what the app creates" "site_a_owner" as site_a_app_a site_a -c "SELECT tableowner FROM pg_tables WHERE tablename = 'item'"
-as site_a_owner site_a -c "CREATE TABLE made_by_migrate (id int)"
+succeeds "the owner creates a table, as migrate does" as site_a_owner site_a -c "CREATE TABLE made_by_migrate (id int)"
 expect "the app writes rows" "1" as site_a_app_a site_a -c "INSERT INTO made_by_migrate VALUES (1); SELECT count(*) FROM made_by_migrate"
-# What field_index.rs does while serving.
-expect "the app indexes a migrated table" "" as site_a_app_a site_a -c "CREATE INDEX made_by_migrate_id ON made_by_migrate (id)"
-expect "the app replaces a function" "" as site_a_app_a site_a -c "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"
-expect "the app adds statistics" "" as site_a_app_a site_a -c "CREATE STATISTICS s ON id, v FROM item"
+# What gather/field_sql.rs and field_index.rs run while serving (CONCURRENTLY
+# cannot run in a transaction, so one statement per psql call).
+succeeds "the app indexes a migrated table concurrently" as site_a_app_a site_a -c "CREATE INDEX CONCURRENTLY made_by_migrate_id ON made_by_migrate (id) WHERE id > 0"
+succeeds "the app replaces a trigger function" as site_a_app_a site_a -c "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger LANGUAGE plpgsql AS \$\$BEGIN RETURN NEW; END\$\$"
+succeeds "the app adds statistics" as site_a_app_a site_a -c "CREATE STATISTICS IF NOT EXISTS s ON id, v FROM item"
+succeeds "the app analyzes a migrated table" as site_a_app_a site_a -c "ANALYZE made_by_migrate"
+expect "the index the app built is there and valid" "t" as site_a_app_a site_a -c "SELECT indisvalid FROM pg_index WHERE indexrelid = 'made_by_migrate_id'::regclass"
 
 # Rotation: the _b login takes over everything _a made.
 site site_a site_a_owner site_a_app_b
-expect "_b alters what _a created" "" as site_a_app_b site_a -c "ALTER TABLE item ADD COLUMN w text; DROP INDEX made_by_migrate_id; CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'"
+succeeds "_b alters a table _a created" as site_a_app_b site_a -c "ALTER TABLE item ADD COLUMN w text"
+succeeds "_b drops an index _a created" as site_a_app_b site_a -c "DROP INDEX CONCURRENTLY IF EXISTS made_by_migrate_id"
+succeeds "_b replaces a function _a created" as site_a_app_b site_a -c "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger LANGUAGE plpgsql AS \$\$BEGIN RETURN NULL; END\$\$"
+succeeds "_b drops statistics _a created" as site_a_app_b site_a -c "DROP STATISTICS IF EXISTS s"
+expect "the index _b dropped is gone" "0" as site_a_app_b site_a -c "SELECT count(*) FROM pg_indexes WHERE indexname = 'made_by_migrate_id'"
 
 refused "a site's app cannot connect to another site's database" as site_b_app_a site_a -c "SELECT 1"
 refused "a site's owner cannot connect to another site's database" as site_b_owner site_a -c "SELECT 1"

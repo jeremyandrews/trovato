@@ -563,9 +563,12 @@ store.
 
 - **Deploy and rollback are `kubectl` only.** `deploy/aws/scripts/deploy.sh
   <image digest>` runs the migrate Job and then sets the Deployment's image;
-  `rollback.sh` redeploys the previous image (`kubectl rollout undo`, or a
-  named digest), as BG10's upgrade procedure does. Neither calls the AWS CLI,
-  the console or any provider API: they need a kubeconfig and nothing else.
+  `rollback.sh` redeploys the previous image (the one `deploy.sh` recorded in
+  the `trovato.io/previous-image` annotation, not `kubectl rollout undo`,
+  which a restart would defeat; or a named digest), as BG10's upgrade
+  procedure does. Neither calls the AWS CLI, the console or any provider API.
+  The kubeconfig `platform.sh` writes does (`aws eks get-token`), so until
+  part 3's break-glass kubeconfig exists they need an Identity Center session.
 - **Break glass.** Each of **two named admins** (Jeremy and a second person
   Jeremy names, README step 2) holds:
   1. an IAM Identity Center user with a hardware security key, for the normal
@@ -712,7 +715,10 @@ store.
    any principal other than the CI apply role and Identity Center's own
    provisioning (their changes are expected, and are morning items), a
    change to CloudTrail, the log bucket or a backup vault, a high severity
-   GuardDuty finding.
+   GuardDuty finding. As built in part 2 (`modules/alerts`): also any
+   change to the alerting itself (an EventBridge rule, an alert topic,
+   GuardDuty's detector or filters, the flow logs) by anyone but an
+   operator, and any change to `OrganizationAccountAccessRole` by anyone.
 
 **Look in the morning** (email and the Grafana list, never a push): a pod
 restarted or evicted, a node replaced, an RDS or Valkey failover that
@@ -931,7 +937,14 @@ by the management account (consolidated billing).
   re-tag or re-policy them, admins included. Only a session arriving from
   the management account (`OrganizationAccountAccessRole`) may. Object Lock
   and Vault Lock keep the objects, but a deleted key would make them
-  unreadable.
+  unreadable. That role is itself kept as it is (`KeepTheAccessRole`):
+  nobody in a member account may change whom it trusts, its policies or its
+  tags, or delete it, or an admin of production could make it trust
+  production and borrow the exemption; any change to it pages, whoever
+  makes it. The alert rules and topics are kept the same way
+  (`KeepTheAlarms`): only the admins' role and the access role may change or
+  remove them, and every change to a rule, a topic, GuardDuty or the flow
+  logs is watched (decision 11).
 - The state bucket lives in the management account. Each member account's
   admins may use only their own environment's objects in it (`bootstrap`,
   `member_state`), so a scratch session cannot touch production's state.
@@ -1020,7 +1033,7 @@ in the price list (doubled from the next size down) or a usage guess.
 | EFS (Pagefind index) | 1 | 1 | 10 (est.) | 1 |
 | S3 files + Frankfurt replica + requests | 5 | 5 | 120 | 5 |
 | AWS Backup snapshots + Frankfurt copies | 10 | 10 | 105 | 10 |
-| Secrets Manager (5 per site, 2 shared, the RDS master: $0.40 each) and KMS (about 9 keys, $1 each) | 12 | 12 | 14 | 12 |
+| Secrets Manager (5 per site, 2 shared, the RDS master: $0.40 each) and KMS (19 keys at $1: production 12, of them 3 for its alert topics; management 4; log archive 3) | 22 | 22 | 24 | 15 |
 | CloudTrail data events, GuardDuty, CloudWatch | 17 (est.) | 9 (est.: GuardDuty detector only) | 80 (est.) | 15 (est.) |
 | Log archive bucket (Object Lock) | 1 | 1 | 5 | shared |
 | ECR | 1 | 1 | 1 | 1 |
@@ -1029,13 +1042,14 @@ in the price list (doubled from the next size down) or a usage guess.
 | GitHub Enterprise Cloud (2 users) | 42 | 0 (streaming off, plan cancelled) | 42 | shared |
 | Pushover | about 10 once (2 admins) | | | shared |
 | Upptime status page | 0 | 0 | 0 | shared |
-| **Total a month** | **about 490** | **about 255** | **about 1,870** | **about 445** |
+| **Total a month** | **about 500** | **about 265** | **about 1,880** | **about 450** |
 
 Sleep prices are from the same Milan offer files (RDS `db.t4g.small`
 single-AZ PostgreSQL $0.036 an hour, gp3 single-AZ $0.133 per GB-month,
 ElastiCache Valkey `cache.t4g.micro` $0.0144 an hour). Asleep, the fixed
 costs dominate: the control plane, the NAT gateway and the load balancer are
-$140 of the $255, and the same in both profiles. Halving them would mean
+$140 of the $265, and the same in both profiles. The $265 assumes the GitHub
+Enterprise plan is cancelled while asleep; kept, it is about $307. Halving them would mean
 another design (no NAT gateway, a cheaper front door), not a profile.
 
 Cloudflare (BG9, BG17) is outside this table. At the growth size the database
@@ -1080,10 +1094,43 @@ argument is worth rechecking then.
 - (Part 2) The audit trail and the backup copies cannot be made unreadable
   from production: their KMS keys are tagged `TrovatoProtected`, and the
   guardrail policy refuses deleting, disabling, re-tagging or re-policying
-  them from inside a member account (decision 16). Each account watched
+  them from inside a member account, and changing the access role that is
+  the one exemption (decision 16). Each account watched
   pages on its own changes (decision 11, rule 5): the management account
   in us-east-1, Milan and the trail's region, the log archive and
   production in their regions and us-east-1.
+- (Part 2) Accepted limits, each named by review round 2:
+  - The shared EFS file system has no file system policy, and every access
+    point uses user 10001. A pod outside the site namespaces (External
+    Secrets, metrics-server, the dba Job) has no egress policy and could
+    mount the file system root over NFS and rewrite any site's Pagefind
+    index. The site pods cannot (their egress policy). A file system policy
+    requiring an access point with IAM mount authorization does not
+    separate sites either, because the CSI node driver mounts with its own
+    role for all of them; per-site file systems would, at $0.30 a month
+    each plus mount targets. The index is rebuilt from the database, so the
+    loss is a wrong search result until the next rebuild.
+  - Secrets isolation between sites rests on Kubernetes RBAC: the External
+    Secrets controller may assume every `trovato-secrets-*` role, the dba
+    one included, so any SecretStore anyone creates may name any of them.
+    Only the admins can create SecretStores. An admission policy pinning
+    each namespace's store to its own role is part 3.
+  - `create-site.sql` sends the two roles' passwords as plain `PASSWORD`
+    literals. If that statement failed, Postgres would log it, and the
+    `postgresql` log goes to CloudWatch in the same account. Computing a
+    SCRAM verifier in the Job needs a client-side tool the Postgres image
+    lacks; the statements fail only on a broken database, and the
+    passwords are rotated by re-running add-site with `_b`.
+  - The GitHub OIDC trust names the repository by name and the
+    `production` environment. It is as strong as that environment's
+    protection rules and the tag ruleset (README, Adding a site, which sets
+    both); a repository deleted and recreated under the same name would
+    match. Pushing an image never deploys it (`deploy.sh` takes a digest
+    an operator names).
+  - The Cloudflare IPv6 rules on the load balancer apply to nothing while
+    the VPC and load balancer are IPv4 only; they are kept so that turning
+    on dual stack needs no security group change. All five EKS control
+    plane log types stay on (trivy AVD-AWS-0038 asks for all five).
 - (Part 2) One critical trivy finding is accepted: the EKS API endpoint is
   public, limited to the admins' networks (decision 13). The README's "Making
   the API private" turns it off if Jeremy prefers a VPN.
@@ -1175,13 +1222,15 @@ the pull request.
   - `serve_refuses_to_start_with_no_credentials`: no credential source at all
     (the instance metadata endpoint pointed at a closed port); the server exits
     nonzero, naming the bucket and "no credentials".
-  - `serve_refuses_to_start_when_pod_identity_does_not_answer`:
-    `AWS_CONTAINER_CREDENTIALS_FULL_URI` names an agent that does not answer;
-    the same.
+  - `serve_refuses_to_start_when_pod_identity_cannot_be_reached`:
+    `AWS_CONTAINER_CREDENTIALS_FULL_URI` names an agent on a closed port;
+    the same, and the refusal names that agent.
 - `crates/kernel/tests/tls_connections_test.rs`: Postgres completes a
   verified TLS handshake; Postgres refuses a server whose certificate its root
   does not sign; the `redis` client and the session store each speak TLS to a
-  `rediss://` URL (local TLS servers, `crates/kernel/tests/fixtures/tls/`).
+  `rediss://` URL, and each aborts the handshake with a server whose
+  certificate no trusted authority signed (local TLS servers,
+  `crates/kernel/tests/fixtures/tls/`).
 - `scripts/ci-scripts-test.sh`, 21 new cases (14, then 7 from review): the static key check (fails on
   an access key ID, a session key ID, `aws-access-key-id` or
   `aws-secret-access-key` given to an action, `AWS_SECRET_ACCESS_KEY` from a
@@ -1192,6 +1241,16 @@ the pull request.
   `--platform`, a stage used before it is defined, an empty or short digest;
   passes the repository's Dockerfile, digests with an
   `ARG` registry, and stage names). `main`'s Dockerfile fails the pin check.
+- `scripts/ci-scripts-test.sh`, review round 2: `rotate-smtp-key.sh` against
+  stand-in `aws` and `kubectl` (one key rotated; a failed store deletes no
+  key; the rerun after it deletes the never-stored key and rotates again;
+  the rerun after a stored key finishes and never deletes it; neither key
+  in the secret stops; 19 checks, of which the first version of the script
+  fails 3: it deleted the new key and kept the old), and `deploy.sh` with
+  `rollback.sh` against a stand-in `kubectl` (the first release applies the
+  Deployment only after migrating; the replaced image is recorded; a
+  rollback after a restart goes to the release before, not the same image;
+  a tag is refused; 15 checks, of which the first version fails 6).
 - The Infrastructure job (`scripts/ci-infra-check.sh`): every tofu root
   validates, tflint and trivy report nothing, a site rendered from a fixture
   of the install's outputs passes kubeconform, and shellcheck passes.
@@ -1204,9 +1263,13 @@ the pull request.
   (part 1).
 - `deploy/aws/scripts/test-create-site.sh` (in the Infrastructure job):
   `create-site.sql` against PostgreSQL 16 as a non-superuser master: reruns,
-  the app acts as the owner and runs the DDL Trovato runs while serving,
-  rotation to `_b`, no role reaches another site (decision 3). The first
-  version of the SQL fails it.
+  the app acts as the owner and runs the DDL Trovato runs while serving
+  (`CREATE INDEX CONCURRENTLY`, a plpgsql trigger function, statistics,
+  `ANALYZE`), the `_b` login alters, drops and replaces what `_a` made, no
+  role reaches another site (decision 3). Every check fails when it should:
+  the first version of the SQL fails it, and so does one without the app's
+  membership in the owner (11 checks). Review round 2 found four checks
+  that could not fail; they now can.
 - `file::storage` unit tests of `redact_s3_text`: an S3 error body keeps its
   code and message and loses the rest, a body that is not S3's is withheld,
   tokens and signatures are cut from URLs and headers in any case and after
@@ -1215,7 +1278,7 @@ the pull request.
 - `zz_file_store_cli_test.rs` also: a Pod Identity agent that accepts and
   never answers (the 5 second limit refuses the start, where the store
   check's limit would start anyway), and one that echoes the projected token
-  in its error (not printed).
+  in its error (asked, its 400 reported, the token not printed).
 - Checked by hand, not in CI: the 0.105.0 image running read-only as user 10001; the recovery after a
   Postgres outage (decision 14); the SES SMTP password derivation against an
   independent implementation.

@@ -23,7 +23,7 @@ smtp_user="$(jq -r .smtp_user_name <<<"$json")"
 set_token() {
     local strategy="$1" file
     # The token goes through a file, never the command line.
-    file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/auth.XXXXXX")"
+    file="$PRIVATE_DIR/auth.yaml"
     printf 'ReplicationGroupId: "%s"\nAuthToken: "%s"\nAuthTokenUpdateStrategy: %s\nApplyImmediately: true\n' \
         "$group" "$token" "$strategy" >"$file"
     if ! aws elasticache modify-replication-group --cli-input-yaml "file://$file" >/dev/null; then

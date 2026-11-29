@@ -3,9 +3,11 @@
 # directory's own state is moved into the bucket (README, step 2).
 #
 # The bucket is versioned (a bad apply's state can be brought back), KMS
-# encrypted, never public, TLS only, and the key also encrypts the state
-# inside each file (OpenTofu state encryption), so a copied state file reads
-# as nothing without kms:Decrypt on this key.
+# encrypted, never public, TLS only, and the key also encrypts every
+# environment's state inside the file (OpenTofu state encryption), so a copied
+# state file reads as nothing without kms:Decrypt on this key. This
+# directory's own state is not encrypted inside: it holds the bucket and the
+# key and no secret.
 
 terraform {
   required_version = ">= 1.10"

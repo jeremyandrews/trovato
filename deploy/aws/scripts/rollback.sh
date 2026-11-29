@@ -3,7 +3,7 @@
 # every migration keeps the previous release working (expand, then
 # contract). Never roll the schema back.
 #
-#   deploy/aws/scripts/rollback.sh <site>                       # the previous revision
+#   deploy/aws/scripts/rollback.sh <site>                       # the release before this one
 #   deploy/aws/scripts/rollback.sh <site> <image@sha256:digest> # a named image
 #
 # kubectl and a kubeconfig only (decision 8).
@@ -17,11 +17,18 @@ image="${2:-}"
 check_site "$site"
 
 if [[ -z "$image" ]]; then
-    kubectl -n "$site" rollout undo deployment/trovato
-else
-    [[ "$image" == *@sha256:* ]] || die "name the image by digest"
-    kubectl -n "$site" set image deployment/trovato "trovato=$image"
+    # The release before the running one, as deploy.sh recorded it (not
+    # `rollout undo`: a restart since the deploy made a revision with the
+    # same image).
+    image="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.metadata.annotations.trovato\.io/previous-image}')"
+    [[ -n "$image" ]] || die "$site has no previous image recorded; name one: $0 $site <image@sha256:digest>"
 fi
+[[ "$image" == *@sha256:* ]] || die "name the image by digest"
+running="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+[[ "$running" != "$image" ]] || die "$site already runs $image"
+kubectl -n "$site" annotate deployment/trovato "trovato.io/previous-image=$running" --overwrite >/dev/null
+kubectl -n "$site" set image deployment/trovato "trovato=$image"
+kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="rollback to $image" --overwrite >/dev/null
 kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 now="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 sed -i.bak -E "s#^( +image: ).*#\1$now#" "$SITES_DIR/$site/50-deployment.yaml" && rm -f "$SITES_DIR/$site/50-deployment.yaml.bak"

@@ -273,6 +273,156 @@ expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/am
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
 
+# ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
+# Run against stand-ins for aws and kubectl that keep the SMTP user's keys
+# (oldest first) and the mail secret in files, and log what was deleted.
+
+mkdir -p "$WORK/rot/bin"
+cat > "$WORK/rot/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+s="$ROT_STATE"
+arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+case "$1 $2" in
+  "iam list-access-keys") cat "$s/keys" ;;
+  "iam create-access-key")
+    printf ' NEWKEY' >> "$s/keys"
+    echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
+  "iam delete-access-key")
+    id=$(arg --access-key-id "$@"); echo "deleted $id" >> "$s/log"
+    read -r -a k < "$s/keys" || true; out=""; for x in "${k[@]}"; do [ "$x" = "$id" ] || out="$out $x"; done
+    printf '%s' "$out" > "$s/keys" ;;
+  "secretsmanager get-secret-value") cat "$s/secret" ;;
+  "secretsmanager put-secret-value")
+    if [ -e "$s/put-fails" ]; then exit 1; fi
+    f=$(arg --secret-string "$@"); cat "${f#file://}" > "$s/secret" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+cat > "$WORK/rot/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# kubectl --context <c> -n <ns> <verb> ...
+case "$5" in
+  get) jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n' | openssl base64 -A ;;
+  annotate | rollout) ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/rot/bin/aws" "$WORK/rot/bin/kubectl"
+
+# rotate <keys oldest first> <key in the secret>: one run; the state is left
+# in $WORK/rot/state (keys, secret, log).
+rotate() {
+  rm -rf "$WORK/rot/state" && mkdir "$WORK/rot/state"
+  printf '%s' "$1" > "$WORK/rot/state/keys"
+  printf '{"smtp_username":"%s","smtp_password":"p"}' "$2" > "$WORK/rot/state/secret"
+  : > "$WORK/rot/state/log"
+  [ -z "${3:-}" ] || touch "$WORK/rot/state/put-fails"
+  PATH="$WORK/rot/bin:$PATH" ROT_STATE="$WORK/rot/state" TMPDIR="$WORK" \
+    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/rotate-smtp-key.sh"
+}
+rot_state() { # rot_state <name>: keys, the key in the secret, what was deleted
+  { printf 'keys:%s\n' "$(cat "$WORK/rot/state/keys")"
+    printf 'secret: %s\n' "$(jq -r .smtp_username "$WORK/rot/state/secret")"
+    sed 's/^/log: /' "$WORK/rot/state/log"; } > "$WORK/rot/$1"
+}
+
+expect "rotate: one key is replaced by a new one" 0 rotate "OLDKEY" "OLDKEY"
+rot_state one
+has "rotate: the secret holds the new key" "$WORK/rot/one" "secret: NEWKEY"
+has "rotate: only the new key is left" "$WORK/rot/one" "keys: NEWKEY"
+has "rotate: the old key is deleted" "$WORK/rot/one" "log: deleted OLDKEY"
+
+expect "rotate: a run that could not store the new key fails" 1 rotate "OLDKEY" "OLDKEY" put-fails
+rot_state failed
+has "rotate: after a failed store the secret keeps the old key" "$WORK/rot/failed" "secret: OLDKEY"
+expect "rotate: a failed store deletes no key" 1 grep -q deleted "$WORK/rot/failed"
+
+# The rerun after that failure: two keys, the secret on the older.
+expect "rotate: a rerun after a failed store finishes" 0 rotate "OLDKEY STRAYKEY" "OLDKEY"
+rot_state stray
+has "rotate: the rerun stores a fresh key" "$WORK/rot/stray" "secret: NEWKEY"
+has "rotate: the rerun leaves only the fresh key" "$WORK/rot/stray" "keys: NEWKEY"
+has "rotate: the rerun deletes the key that was never stored" "$WORK/rot/stray" "log: deleted STRAYKEY"
+has "rotate: the rerun deletes the old key" "$WORK/rot/stray" "log: deleted OLDKEY"
+
+# The rerun after a stop between storing and deleting: the secret on the newer.
+expect "rotate: a rerun after storing finishes" 0 rotate "OLDKEY STOREDKEY" "STOREDKEY"
+rot_state stored
+has "rotate: the stored key stays in the secret" "$WORK/rot/stored" "secret: STOREDKEY"
+has "rotate: only the stored key is left" "$WORK/rot/stored" "keys: STOREDKEY"
+expect "rotate: the stored key is never deleted" 1 grep -q "deleted STOREDKEY" "$WORK/rot/stored"
+
+expect "rotate: two keys, neither in the secret, fails" 1 rotate "AKEY BKEY" "CKEY"
+rot_state neither
+expect "rotate: and deletes nothing" 1 grep -q deleted "$WORK/rot/neither"
+expect "rotate: one key that is not in the secret fails" 1 rotate "AKEY" "CKEY"
+
+# ── deploy/aws/scripts/deploy.sh and rollback.sh (BG16b) ────────────────────
+# A stand-in kubectl keeps one site's Deployment (its image and the
+# previous-image annotation) in files; migrate Jobs always complete.
+
+mkdir -p "$WORK/dep/bin"
+cat > "$WORK/dep/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+s="$DEP_STATE"
+shift 2 # --context <c>
+[ "$1" != -n ] || shift 2
+case "$1 $2" in
+  "get job")
+    [ -e "$s/job" ] || exit 1
+    case "$*" in *'?(@.type=="Failed")'*) ;; *jsonpath*) echo "Complete " ;; esac ;;
+  "apply -f")
+    if [ "$3" = - ]; then cat > /dev/null; touch "$s/job"
+    else sed -nE 's/^ +image: //p' "$3" > "$s/image"; echo "applied $3" >> "$s/log"; fi ;;
+  "get deployment")
+    [ -e "$s/image" ] || exit 1
+    case "$*" in
+      *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *jsonpath*) cat "$s/image" ;;
+    esac ;;
+  "set image") echo "${4#trovato=}" > "$s/image" ;;
+  "annotate deployment/trovato")
+    case "$3" in trovato.io/previous-image=*) echo "${3#*=}" > "$s/previous" ;; esac ;;
+  "rollout status" | "rollout restart") ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/dep/bin/kubectl"
+mkdir -p "$WORK/dep/sites/blog" "$WORK/dep/state"
+printf 'kind: Job\nimage: ${IMAGE}\n' > "$WORK/dep/sites/blog/migrate-job.yaml.template"
+printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/blog/50-deployment.yaml"
+V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+dep() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/$1" "${@:2}"; }
+dep_state() { # dep_state <name>: the image, the recorded previous image, the log
+  { printf 'image: %s\n' "$(cat "$WORK/dep/state/image" 2>/dev/null || true)"
+    printf 'previous: %s\n' "$(cat "$WORK/dep/state/previous" 2>/dev/null || true)"
+    sed 's/^/log: /' "$WORK/dep/state/log" 2>/dev/null || true; } > "$WORK/dep/$1"
+}
+
+expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh blog
+expect "deploy: the first release of a site" 0 dep deploy.sh blog "$V1"
+dep_state first
+has "deploy: the first release applies the Deployment after migrating" "$WORK/dep/first" "log: applied $WORK/dep/sites/blog/50-deployment.yaml"
+has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
+has "deploy: the manifest names the image" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh blog
+expect "deploy: a second release" 0 dep deploy.sh blog "$V2"
+dep_state second
+has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
+has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
+# A restart in between (a new SMTP key) changes no image: rollback still
+# goes back to the release before.
+expect "deploy: rollback after a restart" 0 dep rollback.sh blog
+dep_state back
+has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V1"
+has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V2"
+has "deploy: rollback updates the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
+expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

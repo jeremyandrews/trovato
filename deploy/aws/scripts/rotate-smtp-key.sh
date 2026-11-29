@@ -11,40 +11,59 @@
 # openssl and xxd.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need tofu aws kubectl jq openssl xxd
+need aws kubectl jq openssl xxd
+[[ -n "${INSTALL_JSON:-}" ]] || need tofu
 
 json="$(install_json)"
 region="$(jq -r .region <<<"$json")"
 mail_secret="$(jq -r .shared_secret_names.mail <<<"$json")"
 user="$(jq -r .smtp_user_name <<<"$json")"
 
-keys="$(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)"
+# The user's keys, oldest first.
+keys="$(aws iam list-access-keys --user-name "$user" --query 'sort_by(AccessKeyMetadata, &CreateDate)[].AccessKeyId' --output text)"
 read -r -a held <<<"$keys"
 current="$(aws secretsmanager get-secret-value --secret-id "$mail_secret" --query SecretString --output text | jq -r .smtp_username)"
+
+# A second key, stored in the mail secret; old is the key it replaces.
+new_key() {
+    echo "creating a second key for $user"
+    local key secret
+    key="$(aws iam create-access-key --user-name "$user" --output json)"
+    id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"
+    secret="$(jq -r .AccessKey.SecretAccessKey <<<"$key")"
+    unset key
+    export U="$id"
+    P="$(smtp_password "$secret" "$region")"
+    export P
+    unset secret
+    put_secret "$mail_secret" "$(jq -nc '{smtp_username: env.U, smtp_password: env.P}')"
+    unset U P
+}
 
 case "${#held[@]}" in
     1)
         [[ "${held[0]}" == "$current" ]] || die "$user's one key is not the one in $mail_secret; fix by hand (README, Rotating the SMTP key)"
         old="${held[0]}"
-        echo "creating a second key for $user"
-        key="$(aws iam create-access-key --user-name "$user" --output json)"
-        id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"
-        secret="$(jq -r .AccessKey.SecretAccessKey <<<"$key")"
-        unset key
-        export U="$id"
-        P="$(smtp_password "$secret" "$region")"
-        export P
-        unset secret
-        put_secret "$mail_secret" "$(jq -nc '{smtp_username: env.U, smtp_password: env.P}')"
-        unset U P
+        new_key
         ;;
     2)
-        # A run that stopped after writing the new key: the secret holds one
-        # of the two, the newer. Finish it: sync, restart, delete the other.
-        [[ " ${held[*]} " == *" $current "* ]] || die "$user has two keys and neither is in $mail_secret; fix by hand"
-        id="$current"
-        if [[ "${held[0]}" == "$current" ]]; then old="${held[1]}"; else old="${held[0]}"; fi
-        echo "resuming: $mail_secret already holds the new key"
+        if [[ "${held[1]}" == "$current" ]]; then
+            # A run that stopped after storing the new key: finish it (sync,
+            # restart, delete the older key).
+            id="$current"
+            old="${held[0]}"
+            echo "resuming: $mail_secret already holds the newer key"
+        elif [[ "${held[0]}" == "$current" ]]; then
+            # A run that stopped after creating the new key but before
+            # storing it: that key's secret is gone and nothing uses it.
+            # Delete it, then rotate again.
+            echo "deleting ${held[1]}, made by a run that stopped before storing it"
+            aws iam delete-access-key --user-name "$user" --access-key-id "${held[1]}"
+            old="$current"
+            new_key
+        else
+            die "$user has two keys and neither is in $mail_secret; fix by hand"
+        fi
         ;;
     *) die "$user has no access key; run init-secrets.sh" ;;
 esac
@@ -62,6 +81,7 @@ for site in $(jq -r '.sites | keys[]' <<<"$json"); do
     kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 done
 
+[[ "$old" != "$id" ]] || die "refusing to delete $id: it is the key in $mail_secret"
 echo "deleting the old key"
 aws iam delete-access-key --user-name "$user" --access-key-id "$old"
 echo "rotated; send a test mail (an admin's password reset) to check"

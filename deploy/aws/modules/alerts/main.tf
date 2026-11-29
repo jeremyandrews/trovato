@@ -11,8 +11,10 @@
 # anyone but an operator (the admins' Identity Center role, the bootstrap
 # role, Identity Center's own provisioning) to IAM, cluster access, Identity
 # Center, the organization's policies, CloudTrail, a backup vault, a KMS key
-# or a bucket's policy or public access; stopping or deleting a trail, by
-# anyone; GuardDuty findings of high severity. An operator's changes of the
+# or a bucket's policy or public access, or to the alerts themselves (a rule,
+# a topic, GuardDuty, the flow logs); stopping or deleting a trail, or
+# changing the management account's access role, by anyone; GuardDuty
+# findings of high severity. An operator's changes of the
 # same kinds are morning items: a tofu apply makes them and must not wake its
 # own operator.
 #
@@ -77,6 +79,17 @@ locals {
       sources     = ["cloudtrail.amazonaws.com", "backup.amazonaws.com", "kms.amazonaws.com", "s3.amazonaws.com"]
       events      = local.tamper_events
     }
+    alerting = {
+      scope       = "any"
+      description = "An alert rule, an alert topic, GuardDuty or the flow logs changed"
+      sources     = ["events.amazonaws.com", "sns.amazonaws.com", "guardduty.amazonaws.com", "ec2.amazonaws.com"]
+      events = [
+        "DisableRule", "DeleteRule", "PutRule", "PutTargets", "RemoveTargets",
+        "DeleteTopic", "SetTopicAttributes", "AddPermission", "RemovePermission", "Unsubscribe",
+        "UpdateDetector", "DeleteDetector", "CreateFilter", "UpdateFilter", "DeleteMembers",
+        "DisassociateFromAdministratorAccount", "DeleteFlowLogs",
+      ]
+    }
   }
 
   # all_events: read-only calls too. A rule in the default state sees only
@@ -99,6 +112,19 @@ locals {
         pattern = jsonencode({
           detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
           detail      = { userIdentity = { userName = [var.smtp_user_name] } }
+        })
+      }
+      access-role-changed = {
+        scope       = "global"
+        all_events  = false
+        description = "The role the management account reaches this account through changed (by anyone)"
+        pattern = jsonencode({
+          source      = ["aws.iam"]
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail = {
+            eventName         = local.access_role_events
+            requestParameters = { roleName = ["OrganizationAccountAccessRole"] }
+          }
         })
       }
       trail-stopped = {
@@ -176,11 +202,16 @@ locals {
     "UpdateOpenIDConnectProviderThumbprint", "CreateSAMLProvider", "UpdateSAMLProvider",
     "DeactivateMFADevice", "DeleteVirtualMFADevice",
   ]
+  access_role_events = [
+    "UpdateAssumeRolePolicy", "DeleteRole", "AttachRolePolicy", "DetachRolePolicy", "PutRolePolicy",
+    "DeleteRolePolicy", "PutRolePermissionsBoundary", "DeleteRolePermissionsBoundary", "UpdateRole",
+    "TagRole", "UntagRole",
+  ]
   tamper_events = [
     "StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors", "PutInsightSelectors",
-    "DeleteBackupVault", "DeleteBackupVaultLockConfiguration", "DeleteRecoveryPoint",
+    "DeleteBackupVault", "DeleteBackupVaultLockConfiguration", "PutBackupVaultLockConfiguration", "DeleteRecoveryPoint",
     "PutBackupVaultAccessPolicy", "DeleteBackupVaultAccessPolicy", "DeleteBackupPlan", "UpdateBackupPlan",
-    "ScheduleKeyDeletion", "DisableKey", "PutKeyPolicy", "UntagResource",
+    "ScheduleKeyDeletion", "DisableKey", "PutKeyPolicy", "TagResource", "UntagResource",
     "DeleteBucketPolicy", "PutBucketPolicy", "DeleteBucketPublicAccessBlock", "PutBucketPublicAccessBlock",
     "PutBucketAcl", "PutObjectAcl", "PutBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication",
     "PutBucketVersioning",

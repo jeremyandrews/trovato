@@ -75,12 +75,26 @@ DB_HOST="$(jq -r .database_address <<<"$json")"
 DB_NAME="$db"
 RUN="$(date +%Y%m%d%H%M%S)"
 export SITE SECRET_PREFIX DB_HOST DB_NAME RUN
+# The master password as it is now: RDS rotates it every 7 days and the
+# secret otherwise refreshes hourly.
+synced="$(kubectl -n trovato-dba get externalsecret rds-master -o jsonpath='{.status.refreshTime}')"
+kubectl -n trovato-dba annotate externalsecret rds-master "force-sync=$(date +%s)" --overwrite >/dev/null
+for _ in $(seq 24); do
+    [[ "$(kubectl -n trovato-dba get externalsecret rds-master -o jsonpath='{.status.refreshTime}')" != "$synced" ]] && break
+    sleep 5
+done
 render "$AWS_DIR/kubernetes/dba/create-site-job.yaml" | kubectl apply -f -
 wait_job trovato-dba "create-site-$site-$RUN" 600 || die "the database step failed (kubectl -n trovato-dba logs job/create-site-$site-$RUN)"
 
-# 6. Everything else, then the first release through deploy.sh.
+# 6. Everything but the Deployment, then the release through deploy.sh: the
+# migrations run before any server starts (deploy.sh applies the Deployment
+# the first time).
 kubectl -n "$site" wait --for=condition=Ready externalsecret/trovato externalsecret/trovato-migrate --timeout=5m
-kubectl apply -f "$dir/"
+manifests=()
+for f in "$dir"/*.yaml; do
+    [[ "$(basename "$f")" == 50-deployment.yaml ]] || manifests+=(-f "$f")
+done
+kubectl apply "${manifests[@]}"
 "$AWS_DIR/scripts/deploy.sh" "$site" "$image"
 
 alb="$(kubectl -n "$site" get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"

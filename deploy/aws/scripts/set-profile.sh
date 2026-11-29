@@ -39,6 +39,9 @@ printf 'profile = "%s"\n' "$target" >"$ENV_DIR/profile.auto.tfvars"
 # The middle step is the sleep class with Multi-AZ on. It is done already
 # when going to sleep and the class is the sleep class, or when waking and
 # the standby is there.
+# A change still running (a run stopped during the conversion) shows the old
+# values: wait for it first.
+db_wait
 read -r class multi_az <<<"$(db_state)"
 if [[ "$target" == "sleep" && "$class" == "$sleep_class" ]] || [[ "$target" == "launch" && "$multi_az" == "True" ]]; then
     echo "$(stamp) step 1 of 2 already done ($class, Multi-AZ $multi_az)"
