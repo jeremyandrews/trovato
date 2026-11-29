@@ -783,6 +783,17 @@ struct EntryMeta {
     author: Option<String>,
 }
 
+/// One row of [`load_entry_meta`]'s query: an item's id, `changed`, and its
+/// author's display name and login name, loaded separately so only the
+/// login name is ever checked for looking like an email address.
+#[derive(sqlx::FromRow)]
+struct EntryMetaRow {
+    id: Uuid,
+    changed: i64,
+    display_name: Option<String>,
+    name: Option<String>,
+}
+
 /// Load `changed` and the author's name for every entry, in one query.
 ///
 /// Only ids the viewer's own execution of the query returned are asked about,
@@ -791,9 +802,9 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     if ids.is_empty() {
         return HashMap::new();
     }
-    let rows: Result<Vec<(Uuid, i64, Option<String>, Option<String>)>, _> = sqlx::query_as(
-        "SELECT i.id, i.changed, NULLIF(btrim(u.display_name), ''), u.name FROM item i \
-         LEFT JOIN users u ON u.id = i.author_id \
+    let rows: Result<Vec<EntryMetaRow>, _> = sqlx::query_as(
+        "SELECT i.id, i.changed, NULLIF(btrim(u.display_name), '') AS display_name, u.name \
+         FROM item i LEFT JOIN users u ON u.id = i.author_id \
          WHERE i.id = ANY($1)",
     )
     .bind(ids)
@@ -802,12 +813,12 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     match rows {
         Ok(rows) => rows
             .into_iter()
-            .map(|(id, changed, display_name, name)| {
+            .map(|row| {
                 (
-                    id,
+                    row.id,
                     EntryMeta {
-                        changed,
-                        author: author_name(display_name.as_deref(), name.as_deref()),
+                        changed: row.changed,
+                        author: author_name(row.display_name.as_deref(), row.name.as_deref()),
                     },
                 )
             })
