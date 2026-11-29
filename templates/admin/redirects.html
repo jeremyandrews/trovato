@@ -1,6 +1,5 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
-{% import "admin/macros/pager.html" as pager %}
 
 {% block page_actions %}{{ list::add_link(url="/admin/config/redirects/add", label=t(s="Add redirect")) }}{% endblock page_actions %}
 
@@ -36,7 +35,7 @@
         </tbody>
     </table>
 </div>
-{{ pager::pager(current_page=page, total_pages=total_pages, base_url="/admin/config/redirects") }}
+{{ list::pager(list=list, action="/admin/config/redirects", label=t(s="Pages of redirects")) }}
 {% else %}
 {{ list::empty(message=t(s="No redirects yet."), add_url="/admin/config/redirects/add", add_label=t(s="Add a redirect")) }}
 {% endif %}
