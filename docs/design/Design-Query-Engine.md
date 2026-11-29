@@ -329,8 +329,10 @@ whichever list names it.
 
 An admin entity table is read only by a viewer holding the permission its own
 admin screen takes. That permission is checked when the gather runs, so it
-applies to a gather's page, its includes and its tiles alike, and a declared
-`access.permission` is required as well, never instead of it:
+applies to a gather's page, its includes and its tiles alike, and
+`authorize_gather` asks for it before then, so a page or API request without
+it is refused rather than failed. A declared `access.permission` is required
+as well, never instead of it:
 
 | `base_table` | Permission | Has stages |
 |---|---|---|

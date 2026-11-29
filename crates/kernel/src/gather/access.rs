@@ -151,14 +151,18 @@ impl std::error::Error for GatherDenied {}
 /// permission, and an anonymous visitor holds whatever the anonymous role
 /// grants. It is a gate in front of the query, not a row filter: item access
 /// still decides which rows of an allowed gather the viewer sees.
+///
+/// A gather over an admin entity table also needs that table's own
+/// permission, whatever it declares, so a viewer refused when the gather runs
+/// is refused here first, with a 403 rather than a failed page.
 pub fn authorize_gather(viewer: &UserContext, query: &GatherQuery) -> Result<(), GatherDenied> {
-    let Some(permission) = query.required_permission() else {
-        return Ok(());
-    };
-    if viewer.can(permission) {
-        return Ok(());
+    let entity = super::types::gather_entity_table(&query.definition).map(|e| e.permission);
+    for permission in query.required_permission().into_iter().chain(entity) {
+        if !viewer.can(permission) {
+            return Err(denied(viewer, permission));
+        }
     }
-    Err(denied(viewer, permission))
+    Ok(())
 }
 
 /// The refusal for `viewer`, who lacks `permission`: [`GatherDenied::Anonymous`]

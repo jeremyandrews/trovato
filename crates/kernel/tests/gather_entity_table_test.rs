@@ -18,7 +18,8 @@ use axum::body::to_bytes;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, ensure_plugin_tables, run_test, shared_app, user_holding};
 use trovato_kernel::gather::{
-    DisplayFormat, GatherAccess, GatherDenied, QueryContext, QueryDefinition, QueryDisplay,
+    DisplayFormat, GatherAccess, GatherDenied, GatherQuery, QueryContext, QueryDefinition,
+    QueryDisplay,
 };
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -159,6 +160,50 @@ fn comment_admin_list_is_refused_without_administer_comments() {
 
         let (status, html) = get(app, "/gather/comment_admin_list", &cookies).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{html}");
+    });
+}
+
+/// A stored gather over `comment` that declares a weaker permission is
+/// refused at its page and its JSON endpoint, with 403, to a viewer holding
+/// only the declared one: the gate in front of the query asks for the table's
+/// permission too, so the run never starts and fails.
+#[test]
+fn a_declared_weaker_permission_is_refused_at_the_page_and_the_api() {
+    run_test(async {
+        let app = shared_app().await;
+        let query_id = format!("b331_weaker_{}", Uuid::now_v7().simple());
+        let query: GatherQuery = serde_json::from_value(serde_json::json!({
+            "query_id": query_id,
+            "label": "Comments, declared weaker",
+            "description": null,
+            "definition": {
+                "base_table": "comment",
+                "access": {"permission": "access content"}
+            },
+            "display": {"format": "table", "items_per_page": 10},
+            "plugin": "core"
+        }))
+        .expect("definition parses");
+        app.state
+            .gather()
+            .register_query(query)
+            .await
+            .expect("register");
+        let (_, cookies) = user_holding(app, "b331weaker", &["access content"]).await;
+
+        for uri in [
+            format!("/gather/{query_id}"),
+            format!("/api/query/{query_id}/execute"),
+        ] {
+            let (status, body) = get(app, &uri, &cookies).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        }
+
+        sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+            .bind(&query_id)
+            .execute(&app.db)
+            .await
+            .expect("clean up");
     });
 }
 
