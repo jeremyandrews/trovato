@@ -764,6 +764,8 @@ mod tests {
 
     fn test_tera() -> tera::Tera {
         let mut tera = tera::Tera::default();
+        // `t`, on every real engine: the components' own words use it.
+        tera.register_function("t", crate::i18n::TranslateFunction::new(None));
         // The markdown filter with min_heading support, rendering through the
         // kernel's one Markdown renderer as the real filter in engine.rs does.
         tera.register_filter(
