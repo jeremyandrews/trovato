@@ -1,0 +1,28 @@
+# Lines in user facing Markdown that may name SQL that writes, or psql,
+# checked by scripts/docs-no-sql-check.sh (B341). One per line:
+#
+#   <path> | <text the line contains> | <why it stays>
+#
+# Every entry must still match a line, so a fixed doc takes its entry with it.
+# The audit behind these: docs/design/no-sql-in-docs.md ("Reviewed, left alone").
+
+INSTALL.md | psql --version | Checks the PostgreSQL client is installed before Trovato exists; reads nothing
+INSTALL.md | psql -c "CREATE USER trovato | One time PostgreSQL setup before Trovato exists, so there is no Trovato path to do it
+INSTALL.md | psql -c "CREATE DATABASE trovato | One time PostgreSQL setup before Trovato exists, so there is no Trovato path to do it
+UPGRADING.md | ALTER TABLE item ADD COLUMN summary TEXT; | Example of the kernel's own expand then contract migration contract, not an instruction to run
+UPGRADING.md | UPDATE item SET summary = teaser | Same migration contract example
+UPGRADING.md | ALTER TABLE item DROP COLUMN teaser; | Same migration contract example
+UPGRADING.md | (`DELETE FROM file_reference` for the pairs it added) | Describes what reversing one of the kernel's own migrations does
+docs/alignment/intentional-divergences.md | add fields without ALTER TABLE | Prose about the storage design; names SQL to say Trovato avoids it
+docs/docker-development.md | psql $DATABASE_URL | A contributor's local development shell, not a site builder or operator task
+docs/plugin-development.md | INSERT INTO gather_query (query_id, label | A plugin author's install migration (plugin.toml [migrations]), run by the migration runner, not by hand
+docs/plugin-development.md | UPDATE gather_query | Same plugin migration example, its follow up change
+docs/plugin-development.md | "UPDATE my_table SET counter = counter + 1 | host::execute_raw in compiled plugin code (Raw SQL section), the plugin API, not a hand edit
+docs/plugin-development.md | "UPDATE item SET fields = jsonb_set | Same host::execute_raw plugin API example
+docs/plugin-development.md | host::execute_raw("UPDATE my_plugin_field_embargo | Same host::execute_raw plugin API example
+docs/security/REVIEW-BRIEF.md | executes as `DROP TABLE t` in | Security review describing an attack on the SQL guard
+docs/testing-ci.md | `CREATE TABLE IF NOT EXISTS` is not safe | Contributor note on the test harness's own schema setup
+docs/tutorial/OUTLINE.md | `trovato cache clear` after `psql` | The tutorial's internal plan, read by its maintainers, not followed by a site builder
+docs/tutorial/OUTLINE.md | Every `psql` command named a database | Same internal plan, describing the tutorial's past
+docs/tutorial/part-08-production-ready.md | `psql` bumps no counter | Warns against hand SQL; does not instruct it
+docs/tutorial/part-10-best-practices.md | changed with `psql` bumps nothing | Warns against hand SQL; does not instruct it
