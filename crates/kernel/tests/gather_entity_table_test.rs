@@ -14,8 +14,8 @@ mod common;
 use std::collections::HashMap;
 
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
 use axum::body::to_bytes;
+use axum::http::{Request, StatusCode};
 use common::{TestApp, ensure_plugin_tables, run_test, shared_app, user_holding};
 use trovato_kernel::gather::{
     DisplayFormat, GatherAccess, GatherDenied, QueryContext, QueryDefinition, QueryDisplay,
@@ -115,7 +115,10 @@ async fn get(app: &TestApp, uri: &str, cookies: &str) -> (StatusCode, String) {
     let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
         .await
         .expect("read body");
-    (status, String::from_utf8_lossy(&bytes).replace("&#x2F;", "/"))
+    (
+        status,
+        String::from_utf8_lossy(&bytes).replace("&#x2F;", "/"),
+    )
 }
 
 /// The comment moderation listing the comments plugin ships, at its own page,
@@ -132,7 +135,10 @@ fn comment_admin_list_shows_the_moderation_queue_to_a_comment_administrator() {
 
         let (status, html) = get(app, "/gather/comment_admin_list", &cookies).await;
         assert_eq!(status, StatusCode::OK, "{html}");
-        assert!(html.contains(&body), "the pending comment is listed: {html}");
+        assert!(
+            html.contains(&body),
+            "the pending comment is listed: {html}"
+        );
     });
 }
 

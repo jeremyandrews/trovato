@@ -318,6 +318,47 @@ gather. A lightweight-record gather that declares no permission requires
 the rows of a gather the viewer may run. The plugin author's view is in
 [Gathers that require a permission](../plugin-development.md#gathers-that-require-a-permission).
 
+### What a Gather May Read
+
+A site gather's `base_table` is `item`, a registered lightweight record type
+(named by `record_type`), or one of the admin entity tables in
+`GATHER_ENTITY_TABLES` (`gather/types.rs`). Anything else is refused before a
+query runs, and a table on `GATHER_DENIED_TABLES` (accounts, credentials,
+tokens, permissions, secrets and the logs that record them) is refused
+whichever list names it.
+
+An admin entity table is read only by a viewer holding the permission its own
+admin screen takes. That permission is checked when the gather runs, so it
+applies to a gather's page, its includes and its tiles alike, and a declared
+`access.permission` is required as well, never instead of it:
+
+| `base_table` | Permission | Has stages |
+|---|---|---|
+| `comment` | `administer comments` | no |
+| `url_alias` | `administer site` | yes |
+| `category` | `administer categories` | no |
+| `redirect` | `administer redirects` | no |
+| `audit_log` | `view audit log` | no |
+
+An entity row has no item access of its own (a pending comment is not an
+unpublished item), so the permission is the whole grant: the rows are read
+like a plugin's own table, with no item access pass and no row `url` or
+`author`. A definition over a table with no stages must set
+`"stage_aware": false`; it is refused by name otherwise. The comment
+moderation queue, for example:
+
+```json
+{
+  "base_table": "comment",
+  "stage_aware": false,
+  "filters": [
+    {"field": "status", "operator": "equals", "value": null,
+     "exposed": true, "exposed_label": "Status"}
+  ],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
+```
+
 ### Plugin Queries
 
 A plugin runs a definition through the `query` host interface

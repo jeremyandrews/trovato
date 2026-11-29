@@ -1452,17 +1452,16 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total =
-            if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
-                let count_sql = builder.build_count();
-                let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .context("failed to execute count query")?;
-                Some(total.max(0) as u64)
-            } else {
-                None
-            };
+        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+            let count_sql = builder.build_count();
+            let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .fetch_one(&mut *tx)
+                .await
+                .context("failed to execute count query")?;
+            Some(total.max(0) as u64)
+        } else {
+            None
+        };
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
