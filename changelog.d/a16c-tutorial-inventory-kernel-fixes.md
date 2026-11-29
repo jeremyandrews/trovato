@@ -1,4 +1,4 @@
-Five things a person could not do in a browser now work. Each one stopped a
+Six things a person could not do in a browser now work. Each one stopped a
 step of the Ritrovo tutorial, where they were found.
 
 An item under an editorial workflow could not be saved from its edit form
