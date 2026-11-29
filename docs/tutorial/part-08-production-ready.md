@@ -146,10 +146,10 @@ The day the site goes to HTTPS, set `SITE_URL` to its `https://` address and
 remove the `COOKIE_SECURE` line. Step 6 shows that setup.
 
 Chrome and Firefox keep a `Secure` cookie on `http://localhost`, so sign-in
-with the default works there; Safari does not, as Part 1 says. On any other
-plain HTTP address, sign-in with the default fails with `Invalid or expired
-form token. Please try again.` (a 400), because the browser never sends the
-cookie back.
+with the default works there; Safari does not, as Part 1 says. On a plain
+HTTP address other than localhost, such as one on your local network, sign-in
+with the default fails with `Invalid or expired form token. Please try again.`
+(a 400), because the browser never sends the cookie back.
 
 ### Rate limits
 
@@ -231,8 +231,8 @@ own.
 The admin pages have a button for the same thing. Go to **Configuration >
 Performance** (`/admin/config/performance`) and click **Clear all caches**. The
 page lists what it clears and says `Done: Caches cleared.` The click waits for
-every server too, so the site log records it as a `very slow request`; that
-entry is expected.
+every server too, so the site log records it as an error,
+`very slow request (>5x threshold)`; that entry is expected.
 
 ![The Performance page after Clear all caches, with the kinds it cleared](images/part-08/performance-cleared.png)
 
@@ -562,7 +562,8 @@ Plugin trovato_webhooks: 3 applied, 0 pending, 0 unknown
 Pending: 0
 ```
 
-Your numbers differ. Before you move to a new image, ask the new image what
+On `nightly-cad74d6` with Ritrovo's plugins, the test site showed exactly
+these numbers. Before you move to a new image, ask the new image what
 it would apply, against your database, without changing anything. Replace
 `NEWSHA` with the new image's tag:
 

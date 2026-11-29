@@ -266,8 +266,8 @@ Note: if the server is running, restart it for CLI changes to take effect.
 ```
 
 A plugin you enable from the command line starts working on the server's next
-start. Run the dry run again, then the real import. The dry run now ends with
-`Would import 115 config entities` and the same list as below:
+start. Run the dry run again, then the real import. The dry run now prints
+`Would import 115 config entities` and the same twelve counts as below:
 
 ```bash
 docker exec ritrovo-kernel ./trovato config import /ritrovo/demo/config --dry-run
@@ -420,6 +420,8 @@ upcoming, that was 20 and 6. It writes the move to the kernel's container log:
 ```bash
 docker logs ritrovo-kernel 2>&1 | grep 'demo seed'
 ```
+
+The line starts with a time and `INFO`, and its message reads:
 
 ```text
 demo seed: published 20, curated 6, of 26 upcoming

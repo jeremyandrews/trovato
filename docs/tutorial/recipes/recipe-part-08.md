@@ -1,7 +1,7 @@
 # Recipe: Part 8: Production ready
 
 > **Synced with:** `docs/tutorial/part-08-production-ready.md`
-> **Sync hash:** b40d33ac
+> **Sync hash:** 2979eebc
 > **Last verified:** 2026-11-29
 >
 > Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
@@ -102,7 +102,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 
 `[UI]` Go to **Configuration > Performance** (`/admin/config/performance`) and click **Clear all caches**.
 
-**Verify:** The page lists what it cleared and says `Done: Caches cleared.` The site log records the click as a `very slow request`; that entry is expected.
+**Verify:** The page lists what it cleared and says `Done: Caches cleared.` The site log records the click as an error, `very slow request (>5x threshold)`; that entry is expected.
 
 ---
 
@@ -323,7 +323,7 @@ Your counts differ.
 docker exec ritrovo-kernel ./trovato migrate --status
 ```
 
-**Verify:** Your numbers differ:
+**Verify:** On `nightly-cad74d6` with Ritrovo's plugins, the test site showed:
 
 ```text
 Kernel: 101 applied, 0 pending, 0 unknown (applied by a newer release)

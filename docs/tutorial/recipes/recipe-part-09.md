@@ -1,7 +1,7 @@
 # Recipe: Part 9: Search and AI
 
 > **Synced with:** `docs/tutorial/part-09-ai-and-search.md`
-> **Sync hash:** 530072fa
+> **Sync hash:** 84ae7d01
 > **Last verified:** 2026-11-29
 >
 > Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
@@ -165,7 +165,7 @@ echo 'RITROVO_OPENAI_API_KEY=sk-...' >> ../ritrovo.env
 
 `[UI]` Open <http://localhost:3000/conferences/similar?q=rust+conferences+in+europe>, then, as `admin`, <http://localhost:3000/admin/embed/status>.
 
-**Verify:** With no provider: `No similar conferences found.` The status page answers a line of JSON, such as `{"failed":4,"indexed":0,"pending":2}`: embedded, waiting and failed.
+**Verify:** With no provider: `No similar conferences found.` The status page answers a line of JSON, such as `{"failed":4,"indexed":0,"pending":2}`. `indexed` counts the items embedded, `pending` those waiting, and `failed` those that failed.
 
 ---
 

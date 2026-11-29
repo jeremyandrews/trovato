@@ -92,7 +92,7 @@ it.
 | Items (content entities with type, title, status, author, created, changed) | user/admin | `crates/kernel/src/content/item_service.rs` | yes: demo/config/seed-content/item.*.yml | P1.3 |
 | Content types: admin create and edit, plus types plugins declare through tap_item_info | admin/developer | `crates/kernel/src/routes/admin_content_type.rs` | yes: demo/config/item_type.conference.yml | P1.2 |
 | Field types (Text, TextLong, Integer, Float, Boolean, Date, Email, File, RecordReference, Compound, Blocks, CategoryReference) | admin/developer | `crates/plugin-sdk/src/types.rs` | yes: Text/TextLong/Date/Boolean/File/Blocks/RecordReference in item_type.*.yml | P1.2 (kinds); P3.3 (RecordReference); P3.6 (File); P5.3 (Blocks) |
-| Field add, edit and delete on a type, with duplicate names refused | admin | `crates/kernel/src/routes/admin_content_type.rs` | no | P1.2 (add); edit, delete and the duplicate-name check not taught: Part 1 adds each field once and never meets a clash |
+| Field add, edit and delete on a type, with duplicate names refused | admin | `crates/kernel/src/routes/admin_content_type.rs` | no | P1.2 (add, and edit for Start Date and End Date); delete and the duplicate-name check not taught: Part 1 removes no field and never meets a clash |
 | Fixes: a content type save keeps its fields, and plugin types merge on boot | admin/developer | `crates/kernel/src/content/type_registry.rs` | yes: types declared in config (item_type.*.yml) | not taught: internal (no user or developer action) |
 | CategoryReference field (tag picker, `referenced_tags` in templates) | admin/developer | `crates/kernel/src/routes/category.rs` | no: item_type.conference.yml:9-11 comment says the kernel has no such field kind (stale) | not taught: Ritrovo declares no category field (`field_topics` is left undeclared on purpose, item_type.conference.yml), so no form has a Topics field (P3.4) |
 | RecordReference field, autocomplete, and `reverse_references` | user/developer | `static/js/record-ref.js` | yes: item_type.speaker.yml:5-12 (reverse_references.conference) | P3.3 |
@@ -310,7 +310,7 @@ it.
 | Admin JavaScript strings translated | admin | `static/js/ai-admin.js` | no | not taught: internal (no user or developer action) |
 | Interface strings from .po (trovato_locale) | admin | `plugins/trovato_locale/trovato_locale.info.toml` | yes: demo/config/locale/it.po | P7.6 |
 | Config entity translation overlay | admin | `plugins/trovato_config_translation/trovato_config_translation.info.toml` | no | not taught: Ritrovo translates no config entities |
-| Front-end language scope (`t`, forms, flash messages, the error page and dates in the request's language; default-language fallback) | user/developer | `crates/kernel/src/i18n.rs` | yes: demo/config/locale/it.po; Accept-Language on /conferences | P7.2 (`<html lang>`); P7.6 (the error page's heading); forms, flash messages and dates not taught: Ritrovo's pages draw none of them through `t` or `format_date` |
+| Front-end language scope (`t`, forms, flash messages, the error page and dates in the request's language; default-language fallback) | user/developer | `crates/kernel/src/i18n.rs` | yes: demo/config/locale/it.po; Accept-Language on /conferences | P7.2 (`<html lang>`); P7.6 (the error page's heading); forms, flash messages and dates not taught: no step reads a form, a message or a date on an Italian page |
 | Translate screen: an empty box is a field not translated | admin | `crates/kernel/src/routes/admin_translation.rs` | yes: tutorial page--admin--content--translations.html | P7.4 |
 | Taken-name and duplicate-role messages in the admin language | admin | `crates/kernel/src/routes/admin_user.rs` | no | not taught: admin interface languages, no story step |
 
@@ -454,7 +454,7 @@ it.
 | Multi-server clusters (shared PG, Redis, volume; session reconnect) | operator | `docs/deployment/multi-server.md` | no | P8.6 |
 | Multi-tenancy (tenant model, `TENANT_RESOLUTION_METHOD`) | operator | `crates/kernel/src/middleware/tenant.rs` | no | not taught: one site per database in the story |
 | Docker images (multi-arch, built plugins only), Kubernetes manifests | operator | `Dockerfile` | yes: docker-compose.demo.yml | P1.1; P8.6 |
-| `PLUGINS_DIR` search path, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | yes: scripts/assemble-overlay.sh | P2.3 (`PLUGINS_DIR`); `DISABLED_PLUGINS` not taught: the reader turns plugins on and off with `trovato plugin` |
+| `PLUGINS_DIR` search path, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | yes: scripts/assemble-overlay.sh | P2.3 (`PLUGINS_DIR`); `DISABLED_PLUGINS` not taught: the reader turns plugins on with `trovato plugin enable` and never needs to keep one off |
 | Production hosting design doc | operator | `docs/design/production-hosting.md` | no | not taught: a design note; Part 8 is the operator's guide |
 | Sitemap.xml (absolute, hreflang) and robots.txt | user/operator | `crates/kernel/src/routes/sitemap.rs` | no | P8.1 |
 | MCP server (tools list_items, get_item, create_item, update_item, delete_item, list_content_types, list_categories, list_tags, run_gather, search) | developer | `crates/mcp-server/src/server.rs` | no (docker-compose.mcp.yml exists, not checked) | P9.5 |

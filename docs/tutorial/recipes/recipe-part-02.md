@@ -1,7 +1,7 @@
 # Recipe: Part 2: Ritrovo arrives
 
 > **Synced with:** `docs/tutorial/part-02-ritrovo-importer.md`
-> **Sync hash:** e11a4f50
+> **Sync hash:** bdb01c93
 > **Last verified:** 2026-11-29
 >
 > Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
@@ -151,7 +151,7 @@ docker exec ritrovo-kernel ./trovato config import /ritrovo/demo/config --dry-ru
 docker exec ritrovo-kernel ./trovato config import /ritrovo/demo/config
 ```
 
-**Verify:** The dry run ends with `Would import 115 config entities` and the same list. The import prints:
+**Verify:** The dry run prints `Would import 115 config entities` and the same twelve counts. The import prints:
 
 ```text
 Imported 115 config entities (/ritrovo/demo/config)
@@ -272,7 +272,7 @@ incoming|5645
 docker logs ritrovo-kernel 2>&1 | grep 'demo seed'
 ```
 
-**Verify:** `ritrovo_access` moved the soonest upcoming conferences to Live and the next ones to Curated, about three to one, up to 60 and 20. In the test run the line was `demo seed: published 20, curated 6, of 26 upcoming`.
+**Verify:** `ritrovo_access` moved the soonest upcoming conferences to Live and the next ones to Curated, about three to one, up to 60 and 20. In the test run the line's message was `demo seed: published 20, curated 6, of 26 upcoming`.
 
 ### 7.3 The public listing
 

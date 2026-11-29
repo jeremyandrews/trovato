@@ -441,6 +441,6 @@ Part 3's templates link images at `/file/{id}/download`, which no route answers 
 registration rate limit and the form pipeline both refuse it); Part 4 also
 documents a `SESSION_TTL` setting that does not exist; Part 6 describes an AJAX
 subscribe toggle that does not exist; Part 7 imports Italian aliases with the
-`/it` prefix, which no request can match; Part 8 documents S3 storage (removed
+`/it` prefix, which no request can match; Part 8 documents S3 storage (absent
 at 3a3572d; cad74d6 has it again as `FILE_STORAGE=s3`, which the new Part 8
 uses) and four batch operations that nothing runs. Of the 101 images, 60 were referenced by no part.

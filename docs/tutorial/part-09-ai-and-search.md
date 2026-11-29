@@ -103,8 +103,8 @@ importer's cron writes the names of a conference's topics under that key, and
 since it is not a declared field, the table does not show it. Every other text
 field is searched at D, the default, and that includes **Editor Notes** and
 **Source ID**. So a visitor's search can find a Live conference by words in its
-editor notes, though the result does not show them; write nothing there you
-would not publish. Dates, booleans, files and the speakers reference are not
+editor notes, and the browser layer can quote them in its excerpt. Write
+nothing there you would not publish. Dates, booleans, files and the speakers reference are not
 text and are not searched.
 
 To weight a field that has none, choose it under **Weight a field**, pick B, C
@@ -176,9 +176,9 @@ Until you have a key, turn both providers off:
 
 Both now show **Disabled**. The kernel never picks a disabled provider, so
 every AI feature answers "not available" without a request leaving the site.
-The kernel drops the embedding jobs already queued at their next try. Each
-refusal is still logged, as a warning `Service unavailable`. The items
-stay waiting, and only the backfill in Step 4 queues them again.
+The site log still records each such answer, as a warning `Service
+unavailable`. The kernel drops the embedding jobs already queued at their next
+try, and logs nothing for them. The items stay waiting, and only the backfill in Step 4 queues them again.
 
 While the providers are off:
 
@@ -338,8 +338,9 @@ Ritrovo's `ritrovo_cfp` plugin adds an assistant for editors. It is configured
 at **Extend > AI assistant** (`/admin/system/ai-assistant`), which lists the
 **Conference assistant**: it can look up conferences and calls for papers, and
 propose a corrected CFP end date for the conference it is opened on. It needs
-`use ai`, `use ai assistant` and `edit any content`; Ritrovo's editor and
-publisher roles hold all three. Its limits are there too: 40 messages and 20,000
+`use ai`, `use ai assistant` and `edit any content`. Ritrovo's editors and
+publishers hold all three: their own role grants the last two, and the
+authenticated user role grants `use ai`. Its limits are there too: 40 messages and 20,000
 tokens per conversation, 30 messages per person an hour.
 
 Open <http://localhost:3000/conferences/eurorust-2027> as `admin` and click
@@ -364,7 +365,8 @@ the Postgres image you started in Part 1.
 With no provider the page answers `No similar conferences found.` It needs an
 embedding for every conference, made by the embedding provider. As `admin`,
 <http://localhost:3000/admin/embed/status> answers a line of JSON, such as
-`{"failed":4,"indexed":0,"pending":2}`: embedded, waiting and failed.
+`{"failed":4,"indexed":0,"pending":2}`. `indexed` counts the items embedded,
+`pending` those waiting, and `failed` those that failed.
 Conferences the importer wrote never passed through a save, so they have no
 embedding job. With an OpenAI key, queue them with the kernel's backfill, as
 Ritrovo's `docs/AI.md` shows under "Similar conferences"; cron then embeds up to
