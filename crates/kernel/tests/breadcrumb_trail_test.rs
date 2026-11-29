@@ -156,6 +156,62 @@ async fn alias(app: &TestApp, source: &str, path: &str) {
     .expect("create alias");
 }
 
+/// GET `uri` with `cookies` (empty for an anonymous visitor): the status and
+/// the body, unescaped as [`get`] does.
+async fn get_status(app: &TestApp, uri: &str, cookies: &str) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
+        .await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    (
+        status,
+        String::from_utf8_lossy(&bytes).replace("&#x2F;", "/"),
+    )
+}
+
+/// A published item titled `title` on `stage`, with no alias of its own.
+/// Removed by the stage's cleanup.
+async fn item_on(app: &TestApp, title: &str, stage: Uuid) -> Uuid {
+    app.ensure_conference_type().await;
+    let id = app
+        .state
+        .items()
+        .create(
+            CreateItem {
+                item_type: "conference".to_string(),
+                title: title.to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({})),
+                stage_id: Some(stage),
+                language: Some("en".to_string()),
+                log: Some("b336 breadcrumb test".to_string()),
+            },
+            &admin(),
+        )
+        .await
+        .expect("create staged item")
+        .id;
+    sqlx::query("DELETE FROM url_alias WHERE source = $1")
+        .bind(format!("/item/{id}"))
+        .execute(&app.db)
+        .await
+        .expect("clear generated aliases");
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+            .bind(format!("/item/{id}"))
+            .execute(&pool)
+            .await;
+    });
+    id
+}
+
 async fn get(app: &TestApp, uri: &str) -> String {
     let response = app
         .request(Request::get(uri).body(Body::empty()).unwrap())
@@ -266,6 +322,14 @@ fn an_item_under_a_gather_page_links_that_page() {
             "{html}"
         );
         assert_linked_but_last(&html, &trail);
+
+        // The middle crumb's link opens the Learn page.
+        let learn_page = get(app, &learn).await;
+        assert_eq!(
+            crumbs(&learn_page),
+            vec![crumb("Home", Some("/"), false), crumb("Learn", None, true)],
+            "{learn_page}"
+        );
     });
 }
 
@@ -434,9 +498,10 @@ fn a_crumb_title_is_escaped() {
     });
 }
 
-/// A gather's `canonical_url` is a parent page even with no alias to it.
+/// A gather's `canonical_url` with no alias to it is no page (the address
+/// answers 404), so it is no crumb either.
 #[test]
-fn a_gather_canonical_url_is_a_parent_without_an_alias() {
+fn a_gather_canonical_url_without_an_alias_is_no_crumb() {
     run_test(async {
         let app = shared_app().await;
         let m = marker();
@@ -452,13 +517,157 @@ fn a_gather_canonical_url_is_a_parent_without_an_alias() {
         let id = item(app, &format!("Page {m}"), true).await;
         alias(app, &format!("/item/{id}"), &format!("{docs}/page")).await;
 
+        let (status, _) = get_status(app, &docs, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "nothing serves {docs}");
         let html = get(app, &format!("{docs}/page")).await;
         assert_eq!(
             crumbs(&html),
             vec![
                 crumb("Home", Some("/"), false),
-                crumb("Docs", Some(&docs), false),
                 crumb(&format!("Page {m}"), None, true),
+            ],
+            "{html}"
+        );
+    });
+}
+
+/// Where one parent address has an alias in two languages and none in the
+/// request's own, the crumb names the page that address serves: the English
+/// one, as request routing prefers, not merely the newest.
+#[test]
+fn a_parent_alias_in_several_languages_names_the_page_its_link_opens() {
+    run_test(async {
+        let app = shared_app().await;
+        let m = marker();
+        let hub = format!("/{m}hub");
+        let english = item(app, &format!("Hub English {m}"), true).await;
+        alias(app, &format!("/item/{english}"), &hub).await;
+        let hebrew = item(app, &format!("Hub Hebrew {m}"), true).await;
+        UrlAlias::create(
+            &app.db,
+            CreateUrlAlias {
+                source: format!("/item/{hebrew}"),
+                alias: hub.clone(),
+                language: Some("he".to_string()),
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        )
+        .await
+        .expect("create the Hebrew alias");
+        // The Hebrew row is the newer one.
+        sqlx::query("UPDATE url_alias SET created = created + 60 WHERE source = $1")
+            .bind(format!("/item/{hebrew}"))
+            .execute(&app.db)
+            .await
+            .expect("age the rows apart");
+        let leaf = item(app, &format!("Leaf {m}"), true).await;
+        alias(app, &format!("/item/{leaf}"), &format!("{hub}/leaf")).await;
+
+        let served = get(app, &format!("/it{hub}")).await;
+        assert!(served.contains(&format!("Hub English {m}")), "{served}");
+        let html = get(app, &format!("/it{hub}/leaf")).await;
+        assert_eq!(
+            crumbs(&html)[1],
+            crumb(
+                &format!("Hub English {m}"),
+                Some(&format!("/it{hub}")),
+                false
+            ),
+            "{html}"
+        );
+    });
+}
+
+/// An item served at two aliases walks the one it was asked at, not only its
+/// canonical one.
+#[test]
+fn an_item_at_a_secondary_alias_walks_that_alias() {
+    run_test(async {
+        let app = shared_app().await;
+        let m = marker();
+        let guides = format!("/{m}guides");
+        let courses = format!("/{m}courses");
+        gather_page(app, &format!("{m}g"), "Guides", &guides).await;
+        gather_page(app, &format!("{m}c"), "Courses", &courses).await;
+        let id = item(app, &format!("Start {m}"), true).await;
+        alias(app, &format!("/item/{id}"), &format!("{guides}/start")).await;
+        alias(app, &format!("/item/{id}"), &format!("{courses}/start")).await;
+        sqlx::query("UPDATE url_alias SET created = created + 60 WHERE alias = $1")
+            .bind(format!("{courses}/start"))
+            .execute(&app.db)
+            .await
+            .expect("make the courses alias canonical");
+
+        let html = get(app, &format!("{guides}/start")).await;
+        assert_eq!(
+            crumbs(&html)[1],
+            crumb("Guides", Some(&guides), false),
+            "{html}"
+        );
+        let html = get(app, &format!("{courses}/start")).await;
+        assert_eq!(
+            crumbs(&html)[1],
+            crumb("Courses", Some(&courses), false),
+            "{html}"
+        );
+    });
+}
+
+/// A parent that lives on a staged (internal) stage is a crumb for an
+/// administrator, who may open it, and for nobody who may not.
+#[test]
+fn a_staged_parent_is_a_crumb_for_an_administrator_only() {
+    run_test(async {
+        let app = shared_app().await;
+        let m = marker();
+        let stage = common::create_test_stage(app, "b336crumb").await;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE stage_id = $1")
+                .bind(stage)
+                .execute(&pool)
+                .await;
+            let _ = trovato_kernel::models::stage::Stage::delete(&pool, stage).await;
+        });
+        let section = format!("/{m}section");
+        let parent = item_on(app, &format!("Section {m}"), stage).await;
+        alias(app, &format!("/item/{parent}"), &section).await;
+        let child = item(app, &format!("Article {m}"), true).await;
+        alias(
+            app,
+            &format!("/item/{child}"),
+            &format!("{section}/article"),
+        )
+        .await;
+        let path = format!("{section}/article");
+
+        let admin_cookies = app
+            .create_and_login_admin(
+                &format!("{m}admin"),
+                "test-password-123",
+                &format!("{m}admin@example.com"),
+            )
+            .await;
+        let (status, html) = get_status(app, &path, &admin_cookies).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(
+            crumbs(&html)[1],
+            crumb(&format!("Section {m}"), Some(&section), false),
+            "{html}"
+        );
+        let (status, _) = get_status(app, &section, &admin_cookies).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the administrator can open the crumb"
+        );
+
+        let html = get(app, &path).await;
+        assert_eq!(
+            crumbs(&html),
+            vec![
+                crumb("Home", Some("/"), false),
+                crumb(&format!("Article {m}"), None, true),
             ],
             "{html}"
         );
@@ -528,6 +737,8 @@ fn an_item_parent_under_a_language_prefix_uses_its_translated_title() {
     run_test(async {
         let app = shared_app().await;
         common::ensure_translation_table(app);
+        app.ensure_plugin_enabled("trovato_content_translation")
+            .await;
         let m = marker();
         let guide = format!("/{m}guida");
         let parent = item(app, &format!("Guide {m}"), true).await;

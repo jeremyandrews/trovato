@@ -608,11 +608,13 @@ impl GatherService {
         })
     }
 
-    /// The registered gather whose own page is exactly `path`: its
-    /// `/gather/{query_id}`, its `canonical_url`, or one of its
-    /// `display.routes` that takes no parameters. Unlike
-    /// [`Self::query_for_path`], a route with parameters or a feed never
-    /// matches, so another gather's parameterised route cannot hide it.
+    /// The registered gather the kernel serves at exactly `path`: its
+    /// `/gather/{query_id}`, or one of its `display.routes` that takes no
+    /// parameters. Not its `canonical_url`: that address is served only
+    /// through a URL alias to `/gather/{query_id}`, which the caller resolves
+    /// first, and without one it answers 404. Unlike [`Self::query_for_path`],
+    /// a route with parameters or a feed never matches, so another gather's
+    /// parameterised route cannot hide it.
     pub fn page_query_at(&self, path: &str) -> Option<GatherQuery> {
         if let Some(query_id) = path.strip_prefix("/gather/")
             && let Some(query) = self.get_query(query_id)
@@ -620,12 +622,11 @@ impl GatherService {
             return Some(query);
         }
         self.queries.iter().map(|(_k, v)| v).find(|query| {
-            query.display.canonical_url.as_deref() == Some(path)
-                || query
-                    .display
-                    .routes
-                    .iter()
-                    .any(|route| route.params.is_empty() && route.path == path)
+            query
+                .display
+                .routes
+                .iter()
+                .any(|route| route.params.is_empty() && route.path == path)
         })
     }
 

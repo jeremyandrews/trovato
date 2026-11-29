@@ -767,18 +767,8 @@ pub async fn execute_and_render(
     // (its language prefix stripped, percent-decoded as aliases are stored);
     // none on the front page.
     let own_path = match requested_path {
-        Some(requested) => {
-            crate::middleware::path_alias::strip_language_prefix(
-                requested,
-                &state.known_languages(),
-            )
-            .0
-        }
+        Some(requested) => super::helpers::page_path(state, requested),
         None => base_path.to_string(),
-    };
-    let own_path = match urlencoding::decode(&own_path) {
-        Ok(decoded) => decoded.into_owned(),
-        Err(_) => own_path.clone(),
     };
     let anonymous = crate::tap::UserContext::anonymous();
     let breadcrumbs = super::helpers::breadcrumb_trail(

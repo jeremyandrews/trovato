@@ -14,9 +14,12 @@ that page is. `/learn/part-1` under a gather page `/learn` is
 `/blog/2026/post`) is left out, and so is any page the visitor may not open:
 an unpublished item's alias for an anonymous visitor, a gather or plugin route
 behind a permission they lack. An item parent is titled in the page's language
-when it has a translation. An item that lives only on a non-Live stage is not
-a parent crumb even in a stage preview, since deciding its visibility would
-cost a query per parent. Every crumb keeps its `{path, title}` shape, with
+when it has a translation. An item that lives only on a non-Live stage is a
+parent crumb in a stage preview only for an administrator, since deciding
+anyone else's view of it would cost a query per parent. The address walked is
+the one the page was asked at (an item reached at `/item/{uuid}` walks its
+alias), and where an alias exists on several stages or in several languages
+the parent named is the one that address serves. Every crumb keeps its `{path, title}` shape, with
 the language prefix in the path, and the last one adds `current: true`;
 `page.html` links every crumb that has a path, marks the last
 `aria-current="page"`, and never writes an empty `href`. The front page has no

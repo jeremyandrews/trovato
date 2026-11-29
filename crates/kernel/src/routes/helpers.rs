@@ -1161,9 +1161,10 @@ pub async fn read_stages(
 ///
 /// `path` is the page's own address without its language prefix (`/learn/part-1`,
 /// not `/it/learn/part-1`). Each parent (`/learn`) is resolved to a page: an
-/// item alias (a Live item), a gather page (its `canonical_url`, a route with
-/// no parameters, or `/gather/{id}`, directly or through an alias), or a
-/// plugin's page route with a title. A parent that is none of these, or that
+/// item alias (a Live item, or any item for an administrator), a gather page
+/// (`/gather/{id}` through an alias, as a gather's `canonical_url` is served,
+/// or one of its routes with no parameters), or a plugin's page route with a
+/// title. A parent that is none of these, or that
 /// the viewer may not open (an unpublished item for an anonymous visitor, a
 /// gather or route behind a permission they lack), is left out rather than
 /// shown. Every crumb is `{path, title}`, its path carrying the request's
@@ -1217,12 +1218,13 @@ pub async fn breadcrumb_trail(
         for parent in &parents {
             let found = match aliased.remove(parent) {
                 Some(page) => match page.item {
-                    // Only a Live item: deciding a staged one's visibility
-                    // costs a stage lookup per parent, more than the one
-                    // query a trail may spend, so a staged parent is left
-                    // out (it fails closed). A Live item is decided as its
-                    // own page would be.
-                    Some(item) if item.stage_id == LIVE_STAGE_ID => state
+                    // A Live item is decided as its own page would be, and so
+                    // is any item for an administrator: neither decision
+                    // reads the database. For anyone else a staged item's
+                    // visibility costs a stage lookup per parent, more than
+                    // the one query a trail may spend, so it is left out (it
+                    // fails closed).
+                    Some(item) if item.stage_id == LIVE_STAGE_ID || viewer.is_admin() => state
                         .items()
                         .check_access(&item, "view", viewer)
                         .await
@@ -1257,6 +1259,19 @@ pub async fn breadcrumb_trail(
         "current": true,
     }));
     trail
+}
+
+/// The address a request asked for, as an alias is stored: without its
+/// query string and language prefix, and percent-decoded. What
+/// [`breadcrumb_trail`] walks.
+pub fn page_path(state: &AppState, requested: &str) -> String {
+    let path = requested.split(['?', '#']).next().unwrap_or(requested);
+    let (path, _) =
+        crate::middleware::path_alias::strip_language_prefix(path, &state.known_languages());
+    match urlencoding::decode(&path) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => path.clone(),
+    }
 }
 
 /// Every proper prefix of `path` that ends at a segment: `/a/b/c` gives

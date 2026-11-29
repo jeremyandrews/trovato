@@ -447,7 +447,11 @@ impl UrlAlias {
     /// parent segment of a page's address at once
     /// ([`crate::routes::helpers::breadcrumb_trail`]).
     ///
-    /// Rows are chosen as [`Self::sources_for_aliases`] chooses them. An item
+    /// Where one alias has several rows, the one chosen is the one a request
+    /// for that address is served from (`middleware::path_alias`): the
+    /// earliest stage in `stage_ids` (the active stage before Live), then
+    /// `language`, then `en`, then any, newest first. A crumb then names and
+    /// checks the very page its link opens. An item
     /// comes with empty `fields` (the caller asks only whether the viewer may
     /// open it and what it is called) and, when `translate_to` names a
     /// language, with its non-empty title in that language if it has one.
@@ -488,7 +492,9 @@ impl UrlAlias {
                 SELECT DISTINCT ON (alias) alias, source
                 FROM url_alias
                 WHERE alias = ANY($1) AND stage_id = ANY($2)
-                ORDER BY alias, (language = $3) DESC, created DESC, id DESC
+                ORDER BY alias, array_position($2, stage_id),
+                         CASE WHEN language = $3 THEN 0 WHEN language = 'en' THEN 1 ELSE 2 END,
+                         created DESC, id DESC
             ) a
             LEFT JOIN item i
                    ON i.id = CASE WHEN a.source ~ '^/item/[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$'

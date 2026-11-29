@@ -820,21 +820,31 @@ async fn view_item(
     super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
         .await;
 
-    // The breadcrumb trail, walked from the item's canonical address (so an
-    // item reached at `/item/{uuid}` still gets the trail its alias gives it);
-    // none on the front page.
-    // The aliases looked up are those of the item's own stage and Live: the
-    // viewer has already been allowed to read this item, so its stage too,
-    // and the route spends no query deciding stages again.
-    let stage_ids = if item.stage_id == LIVE_STAGE_ID {
-        vec![LIVE_STAGE_ID]
-    } else {
-        vec![item.stage_id, LIVE_STAGE_ID]
+    // The breadcrumb trail, walked from the address the item was asked at, or
+    // from its canonical address when that was `/item/{uuid}` (so the item
+    // still gets the trail its alias gives it); none on the front page.
+    //
+    // Parents are looked up on the stages the request itself is served from
+    // (`middleware::path_alias`): the session's stage for a holder of `use
+    // stages`, then Live. A stage that does not exist has no aliases, so it
+    // needs no query to rule out.
+    let trail_path = requested
+        .as_ref()
+        .map(|Extension(crate::middleware::RequestedPath(path))| {
+            super::helpers::page_path(&state, path)
+        })
+        .filter(|path| !path.starts_with("/item/"))
+        .unwrap_or_else(|| canonical_path.clone());
+    let stage_ids = match super::helpers::session_stage(&session).await {
+        Some(stage) if stage != LIVE_STAGE_ID && user.can(crate::content::USE_STAGES) => {
+            vec![stage, LIVE_STAGE_ID]
+        }
+        _ => vec![LIVE_STAGE_ID],
     };
     let breadcrumbs = super::helpers::breadcrumb_trail(
         &state,
         &user,
-        &canonical_path,
+        &trail_path,
         &item.title,
         &stage_ids,
         &active_language,
