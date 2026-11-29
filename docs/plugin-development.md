@@ -244,7 +244,15 @@ should see, declares the permission a viewer needs in its definition:
 "access": { "permission": "view network devices" }
 ```
 
-Seeded from a migration, next to the definition it guards:
+Seeded from a migration, next to the definition it guards. This is the
+plugin's own install code, written once by the plugin author and run by the
+kernel's migration runner when the plugin installs (above); it is not an
+instruction for a site builder to run by hand. The kernel has no YAML seeding
+path for a plugin install today, so a migration is the only way a plugin ships
+a stored gather. A site builder who wants to define one themselves, with no
+plugin involved, instead uses the admin gather builder or a
+`gather_query.<id>.yml` file with `trovato config import`, which validates the
+definition the same way the builder does.
 
 ```sql
 INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed)

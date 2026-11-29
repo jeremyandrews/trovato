@@ -16,24 +16,27 @@ Start the kernel and run the installer as the tutorial describes in [Part 1, Ste
 
 To make this the dedicated front page:
 - Note the item URL (e.g., `/item/01234567-...`)
-- Set it under **Admin > Configuration > Site settings > Default front page**, or set the `site_front_page` config key directly by inserting a row into the `site_config` table:
-  ```sql
-  INSERT INTO site_config (key, value)
-  VALUES ('site_front_page', '"/item/YOUR-ITEM-UUID"')
-  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
-  ```
+- Set it under **Configuration > Site settings** (`/admin/config/site`), in the **Front page** section, as **Default front page**.
 
-The front page is not limited to an item. Any path this site serves can be the front page: a gather route such as `/conferences`, a plugin route, an aliased path:
+For a scripted setup, the same setting is a file named `variable.site_front_page.yml`
+in the directory `trovato config import <dir>` reads (every file in that
+directory, not one at a time):
 
-```sql
-INSERT INTO site_config (key, value)
-VALUES ('site_front_page', '"/conferences"')
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+```yaml
+key: site_front_page
+value: /item/01234567-...
+```
+
+The front page is not limited to an item. Any path this site serves can be the front page: a gather route such as `/conferences`, a plugin route, an aliased path. The settings form and the same file take the same value either way:
+
+```yaml
+key: site_front_page
+value: /conferences
 ```
 
 `/` then answers with exactly what that path renders, with the address bar unchanged and no redirect: the request is served as the configured path, through the same routes and the same access checks, so a paged listing pages through `/?page=2` and its filters work as query strings on `/`. A visitor who may not see the target gets what they would get at the target: a 403 "Access denied" page, with a sign-in form when the browser is signed out (a JSON caller gets a 401). The page carries `<link rel="canonical">` to `/`, and the target path still works at its own address. The path must be local (absolute, with no scheme and no host), so a front page can never point off-site, and the settings form refuses a path the site answers 404 for. If the target later disappears (a deleted item, a removed gather), `/` shows the default listing below and logs one warning.
 
-The front page path is cached in memory. Saving it in the settings form takes effect at once on every server; a value written straight into `site_config` with SQL, as above, takes effect within a minute.
+The front page path is cached in memory. Saving it in the settings form, or importing it with `trovato config import`, takes effect at once on every server.
 
 If no front page is configured, the home page (`/`) automatically shows all promoted published content.
 

@@ -68,24 +68,11 @@ The call for papers closes after the conference ends. A CFP cannot close after t
 
 ## Step 2: Where it lands
 
-### 2.1 The stored row
+### 2.1 Where it lands
 
-`[CLI]`
+`[UI]` None: the plugin writes the row itself rather than through the kernel's save path, so it carries no revision and no audit entry, and its description is stored as a plain string rather than through the block editor's structured format (2.2 shows what that means for how it renders).
 
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select i.status, sc.machine_name, i.fields->'field_description'
-   from item i join stage_config sc on sc.tag_id = i.stage_id
-   where i.title = 'Trieste Rust Day 2027'"
-```
-
-**Verify:**
-
-```text
-0|incoming|"First paragraph.\n\nSecond paragraph."
-```
-
-Carol gets "Page not found" at the submission's `/item/{id}`.
+**Verify:** Carol gets "Page not found" at the submission's `/item/{id}`, because Incoming is internal.
 
 ### 2.2 Alice promotes it
 
