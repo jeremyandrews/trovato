@@ -1,6 +1,30 @@
 // Trovato AJAX framework
 window.Trovato = window.Trovato || {};
 
+// The words scripts show, in the page's language: trovatoText('Close') reads
+// the translated table every page renders (templates/script-text.html, a
+// <template data-trovato-text>), and is the English source where the table
+// has no entry. {name} placeholders are filled from args. A script never sets
+// a literal word into the page (interface_text_guard_test).
+(function () {
+    var table = null;
+    window.trovatoText = function (source, args) {
+        if (table === null) {
+            table = {};
+            document.querySelectorAll('template[data-trovato-text]').forEach(function (tpl) {
+                if (!tpl.content) return;
+                tpl.content.querySelectorAll('[data-s]').forEach(function (el) {
+                    table[el.getAttribute('data-s')] = el.textContent;
+                });
+            });
+        }
+        var text = Object.prototype.hasOwnProperty.call(table, source) ? table[source] : String(source);
+        return text.replace(/\{([a-z_]+)\}/g, function (m, name) {
+            return args && Object.prototype.hasOwnProperty.call(args, name) ? String(args[name]) : m;
+        });
+    };
+})();
+
 // Announce a message to screen readers via the live region.
 // Clears after 5 seconds to allow re-announcement of the same message.
 Trovato.announce = function(message) {

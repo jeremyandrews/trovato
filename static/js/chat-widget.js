@@ -12,6 +12,10 @@
 (function () {
   'use strict';
 
+  var tr = function (source, args) {
+    return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
+  };
+
   function initWidget(widget) {
     var wid = widget.getAttribute('data-machine-name');
     if (!wid) return;
@@ -24,7 +28,7 @@
     if (!Trovato.csrfToken()) {
       var notice = document.createElement('p');
       notice.className = 'chat-login-notice';
-      notice.textContent = 'Please log in to use the chat.';
+      notice.textContent = tr('Please log in to use the chat.');
       form.style.display = 'none';
       messages.parentNode.insertBefore(notice, messages);
       return;
@@ -93,7 +97,7 @@
                   assistantDiv.innerHTML = formatChat(assistantText);
                   messages.scrollTop = messages.scrollHeight;
                 } else if (data.type === 'error') {
-                  assistantDiv.textContent = 'Error: ' + data.message;
+                  assistantDiv.textContent = tr('Error: {message}', { message: data.message });
                   assistantDiv.classList.add('chat-message--error');
                 }
               } catch (parseErr) {
@@ -103,7 +107,7 @@
           }
         }
       } catch (fetchErr) {
-        assistantDiv.textContent = 'Error: ' + fetchErr.message;
+        assistantDiv.textContent = tr('Error: {message}', { message: fetchErr.message });
         assistantDiv.classList.add('chat-message--error');
       }
     });

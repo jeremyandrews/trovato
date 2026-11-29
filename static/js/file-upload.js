@@ -7,6 +7,10 @@
 (function() {
     'use strict';
 
+    var tr = function (source, args) {
+        return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
+    };
+
     var MAX_FILE_SIZE = 10 * 1024 * 1024;
 
     function initFileUploadWidgets() {
@@ -41,12 +45,12 @@
 
         function uploadFile(file) {
             if (file.size > MAX_FILE_SIZE) {
-                statusSpan.textContent = 'File too large (max 10 MB)';
+                statusSpan.textContent = tr('File too large (max 10 MB)');
                 statusSpan.className = 'file-upload-widget__status file-upload-widget__status--error';
                 return;
             }
 
-            statusSpan.textContent = 'Uploading...';
+            statusSpan.textContent = tr('Uploading...');
             statusSpan.className = 'file-upload-widget__status';
 
             var formData = new FormData();
@@ -59,7 +63,7 @@
                     if (response && response.success && response.file) {
                         onUploadSuccess(response.file);
                     } else {
-                        onUploadError((response && response.message) || 'Upload failed');
+                        onUploadError((response && response.message) || tr('Upload failed'));
                     }
                 })
                 .catch(function(err) {

@@ -36,6 +36,10 @@ msgstr ""
 msgid "(untitled)"
 msgstr ""
 
+#: templates/script-text.html:41
+msgid "(with expanded terms)"
+msgstr ""
+
 #: crates/kernel/src/routes/admin.rs:340
 #: crates/kernel/src/routes/admin.rs:1113
 #: crates/kernel/src/routes/admin_content.rs:279
@@ -60,6 +64,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/item.rs:1230
 msgid "/about-us"
+msgstr ""
+
+#: templates/script-text.html:42
+msgid "/files/… or https://…"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:283
@@ -227,6 +235,10 @@ msgstr ""
 msgid "A username. Leave empty for yourself."
 msgstr ""
 
+#: templates/script-text.html:43
+msgid "AI Assist"
+msgstr ""
+
 #: templates/admin/ai-assistant.html:3
 msgid "AI Assistant"
 msgstr ""
@@ -243,6 +255,10 @@ msgstr ""
 msgid "AI Model"
 msgstr ""
 
+#: templates/script-text.html:44
+msgid "AI Overview"
+msgstr ""
+
 #: templates/admin/ai-providers.html:4
 msgid "AI Providers"
 msgstr ""
@@ -253,6 +269,10 @@ msgstr ""
 
 #: templates/admin/ai-providers.html:11
 msgid "AI providers"
+msgstr ""
+
+#: templates/script-text.html:45
+msgid "AI request failed"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_search.rs:455
@@ -271,6 +291,10 @@ msgstr ""
 #: templates/user/tokens.html:3
 #: templates/user/tokens.html:7
 msgid "API tokens"
+msgstr ""
+
+#: templates/script-text.html:46
+msgid "Accept"
 msgstr ""
 
 #: templates/admin/access-rules.html:4
@@ -437,6 +461,10 @@ msgstr ""
 msgid "Add model"
 msgstr ""
 
+#: templates/script-text.html:47
+msgid "Add more detail"
+msgstr ""
+
 #: templates/admin/tags.html:58
 msgid "Add one now"
 msgstr ""
@@ -534,6 +562,10 @@ msgstr ""
 msgid "Address prefix of the default language"
 msgstr ""
 
+#: templates/script-text.html:48
+msgid "Adjust Tone"
+msgstr ""
+
 #: templates/admin/users.html:31
 #: templates/page.html:58
 msgid "Admin"
@@ -615,7 +647,7 @@ msgstr ""
 msgid "All translations"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:16
 msgid "All types"
 msgstr ""
 
@@ -637,6 +669,14 @@ msgstr ""
 
 #: templates/user/register.html:20
 msgid "Already have an account?"
+msgstr ""
+
+#: templates/script-text.html:49
+msgid "Also try:"
+msgstr ""
+
+#: templates/script-text.html:50
+msgid "Alt text"
 msgstr ""
 
 #: templates/admin/reports/accessibility.html:74
@@ -665,6 +705,10 @@ msgstr ""
 
 #: templates/admin/reports/cron.html:53
 msgid "An external caller to the cron URL keeps working alongside it: every caller takes the same lock, so two runs never overlap, and a scheduled run waits out one that happened recently."
+msgstr ""
+
+#: templates/script-text.html:51
+msgid "An image needs alt text, or must be marked decorative."
 msgstr ""
 
 #: templates/admin/file-details.html:4
@@ -717,6 +761,10 @@ msgstr ""
 msgid "Approve {name}"
 msgstr ""
 
+#: templates/script-text.html:52
+msgid "Arabic"
+msgstr ""
+
 #: templates/admin/user-cancel.html:9
 msgid "Are you sure you want to cancel the account {name}?"
 msgstr ""
@@ -747,6 +795,14 @@ msgstr ""
 
 #: templates/admin/dashboard.html:44
 msgid "Areas you may use"
+msgstr ""
+
+#: templates/script-text.html:53
+msgid "Ask"
+msgstr ""
+
+#: templates/script-text.html:54
+msgid "Ask a follow-up question..."
 msgstr ""
 
 #: crates/kernel/src/routes/assistant.rs:504
@@ -808,6 +864,10 @@ msgstr ""
 
 #: templates/admin/search-config.html:46
 msgid "B (High)"
+msgstr ""
+
+#: templates/script-text.html:55
+msgid "Back"
 msgstr ""
 
 #: templates/admin/access-rule-form.html:9
@@ -932,11 +992,15 @@ msgstr ""
 msgid "Break the lock and edit"
 msgstr ""
 
+#: templates/script-text.html:56
+msgid "Browse Existing"
+msgstr ""
+
 #: templates/elements/item--page--019ce25f-4f22-7fb2-92ac-2eb2313d6833.html:18
 msgid "Browse developer conferences worldwide — from major summits to niche workshops across 50+ countries."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:13
 msgid "Browse existing"
 msgstr ""
 
@@ -1053,6 +1117,10 @@ msgstr ""
 msgid "Change the throttles"
 msgstr ""
 
+#: templates/script-text.html:57
+msgid "Change the writing tone"
+msgstr ""
+
 #: templates/admin/reports/accessibility.html:76
 msgid "Change them in Your preferences"
 msgstr ""
@@ -1107,6 +1175,10 @@ msgstr ""
 msgid "Checks"
 msgstr ""
 
+#: templates/script-text.html:58
+msgid "Chinese"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_language.rs:248
 msgid "Choose a common language, or Custom language to give the code and name below."
 msgstr ""
@@ -1115,11 +1187,15 @@ msgstr ""
 msgid "Choose a file"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:25
 msgid "Choose files to upload"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:59
+msgid "Choose from media library"
+msgstr ""
+
+#: templates/script-text.html:12
 msgid "Choose media"
 msgstr ""
 
@@ -1148,6 +1224,10 @@ msgstr ""
 msgid "Clear filter"
 msgstr ""
 
+#: templates/script-text.html:60
+msgid "Clear search"
+msgstr ""
+
 #: templates/form/file-upload.html:25
 msgid "Click to browse"
 msgstr ""
@@ -1156,8 +1236,12 @@ msgstr ""
 msgid "Clone {name}"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:11
 msgid "Close"
+msgstr ""
+
+#: templates/script-text.html:61
+msgid "Close settings / deselect"
 msgstr ""
 
 #: templates/user/profile.html:50
@@ -1255,6 +1339,18 @@ msgstr ""
 
 #: templates/admin/revision-preview.html:26
 msgid "Compare with current"
+msgstr ""
+
+#: templates/script-text.html:62
+msgid "Component moved down to position {position}"
+msgstr ""
+
+#: templates/script-text.html:63
+msgid "Component moved up to position {position}"
+msgstr ""
+
+#: templates/script-text.html:64
+msgid "Component removed"
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:464
@@ -1504,6 +1600,10 @@ msgstr ""
 
 #: templates/admin/media-library.html:43
 msgid "Decorative"
+msgstr ""
+
+#: templates/script-text.html:65
+msgid "Decorative (no alt text)"
 msgstr ""
 
 #: templates/admin/languages.html:28
@@ -1781,6 +1881,10 @@ msgstr ""
 msgid "Discover speakers from top tech companies — their expertise, talks, and conference history."
 msgstr ""
 
+#: templates/script-text.html:66
+msgid "Dismiss"
+msgstr ""
+
 #: templates/admin/gather-builder.html:63
 msgid "Display configuration"
 msgstr ""
@@ -1793,7 +1897,7 @@ msgstr ""
 msgid "Display order"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:18
 msgid "Documents"
 msgstr ""
 
@@ -1821,7 +1925,11 @@ msgstr ""
 msgid "Download my data (JSON)"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:67
+msgid "Drag files here or click to upload"
+msgstr ""
+
+#: templates/script-text.html:30
 msgid "Drag to reorder"
 msgstr ""
 
@@ -1988,6 +2096,10 @@ msgstr ""
 msgid "Editable here"
 msgstr ""
 
+#: templates/script-text.html:68
+msgid "Editor.js not loaded. Falling back to JSON editor."
+msgstr ""
+
 #: templates/admin/stages.html:13
 msgid "Editorial stages"
 msgstr ""
@@ -2042,6 +2154,10 @@ msgstr ""
 msgid "Enabled"
 msgstr ""
 
+#: templates/script-text.html:69
+msgid "English"
+msgstr ""
+
 #: templates/user/password_reset_request.html:12
 msgid "Enter the email address of your account and we will mail you a link to set a new password."
 msgstr ""
@@ -2081,6 +2197,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_dashboard.rs:316
 msgid "Error: the last cron run, at {time} UTC, failed."
+msgstr ""
+
+#: templates/script-text.html:70
+msgid "Error: {message}"
 msgstr ""
 
 #: templates/admin/reports/status.html:13
@@ -2147,6 +2267,10 @@ msgstr ""
 msgid "Example output"
 msgstr ""
 
+#: templates/script-text.html:71
+msgid "Expand"
+msgstr ""
+
 #: templates/admin/reports/search.html:34
 msgid "Expansion cache hit rate"
 msgstr ""
@@ -2161,6 +2285,10 @@ msgstr ""
 
 #: templates/admin/reports/timers.html:46
 msgid "Failed"
+msgstr ""
+
+#: templates/script-text.html:72
+msgid "Failed to load media."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:787
@@ -2178,6 +2306,10 @@ msgstr ""
 #: crates/kernel/src/routes/admin_content_type.rs:1736
 #: templates/admin/search-config.html:26
 msgid "Field"
+msgstr ""
+
+#: templates/script-text.html:73
+msgid "Field is empty — nothing to transform."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:1189
@@ -2208,6 +2340,10 @@ msgstr ""
 
 #: templates/form/widget--file.html:12
 msgid "File attached"
+msgstr ""
+
+#: templates/script-text.html:74
+msgid "File too large (max 10 MB)"
 msgstr ""
 
 #: templates/admin/file-details.html:3
@@ -2282,8 +2418,20 @@ msgstr ""
 msgid "Flat"
 msgstr ""
 
+#: templates/script-text.html:75
+msgid "Follow-up limit reached."
+msgstr ""
+
+#: templates/script-text.html:76
+msgid "Follow-up limit reached. Start a new search to ask more questions."
+msgstr ""
+
 #: templates/admin/reports/search.html:79
 msgid "Follow-up sentiment"
+msgstr ""
+
+#: templates/script-text.html:77
+msgid "Follow-up unavailable. Please try again."
 msgstr ""
 
 #: templates/admin/reports/search.html:84
@@ -2325,6 +2473,10 @@ msgstr[1] ""
 msgid "Four-digit year from the item's created date"
 msgstr ""
 
+#: templates/script-text.html:78
+msgid "French"
+msgstr ""
+
 #: templates/admin/revisions.html:27
 msgid "From"
 msgstr ""
@@ -2351,6 +2503,14 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_config.rs:279
 msgid "General"
+msgstr ""
+
+#: templates/script-text.html:79
+msgid "Generating…"
+msgstr ""
+
+#: templates/script-text.html:80
+msgid "German"
 msgstr ""
 
 #: templates/elements/item--page--019ce25f-da06-7ac1-9c69-7ecd4dfeb304.html:8
@@ -2388,6 +2548,10 @@ msgstr ""
 #: crates/kernel/src/routes/admin_menu.rs:703
 #: templates/admin/menu-links.html:50
 msgid "Hidden"
+msgstr ""
+
+#: templates/script-text.html:81
+msgid "Hide preview"
 msgstr ""
 
 #: templates/admin/categories.html:27
@@ -2473,7 +2637,7 @@ msgstr ""
 msgid "Ignored for a common language, which has its own."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:17
 msgid "Images"
 msgstr ""
 
@@ -2488,6 +2652,10 @@ msgstr ""
 
 #: templates/form/file-upload.html:28
 msgid "Images, documents, and media"
+msgstr ""
+
+#: templates/script-text.html:82
+msgid "Improve clarity and flow"
 msgstr ""
 
 #: templates/admin/reports/accessibility.html:39
@@ -2542,7 +2710,7 @@ msgstr ""
 msgid "Indexed"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:21
 msgid "Insert"
 msgstr ""
 
@@ -2570,8 +2738,20 @@ msgstr ""
 msgid "It's reached by IP address, and browsers only allow passkeys on a secure address (HTTPS or a hostname)."
 msgstr ""
 
+#: templates/script-text.html:83
+msgid "Italian"
+msgstr ""
+
+#: templates/script-text.html:84
+msgid "Item id"
+msgstr ""
+
 #: templates/admin/pathauto.html:41
 msgid "Item title, lowercased and hyphenated"
+msgstr ""
+
+#: templates/script-text.html:85
+msgid "Item {n}"
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:445
@@ -2581,6 +2761,10 @@ msgstr ""
 #: crates/kernel/src/routes/admin_config.rs:328
 #: templates/admin/gather-builder.html:67
 msgid "Items per page"
+msgstr ""
+
+#: templates/script-text.html:86
+msgid "Japanese"
 msgstr ""
 
 #: templates/form/file-upload.html:69
@@ -2611,6 +2795,10 @@ msgstr ""
 
 #: templates/elements/item--page--019ce25f-da06-7ac1-9c69-7ecd4dfeb304.html:32
 msgid "Know a conference we are missing? Let us know."
+msgstr ""
+
+#: templates/script-text.html:87
+msgid "Korean"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:228
@@ -2693,6 +2881,7 @@ msgstr ""
 
 #: templates/pb/card-grid.html:21
 #: templates/pb/content-feature.html:12
+#: templates/script-text.html:89
 msgid "Learn more"
 msgstr ""
 
@@ -2755,7 +2944,7 @@ msgid "Live"
 msgstr ""
 
 #: templates/macros/pager.html:90
-#: templates/page--admin.html:191
+#: templates/script-text.html:20
 msgid "Load more"
 msgstr ""
 
@@ -2767,7 +2956,19 @@ msgstr ""
 msgid "Load users"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:90
+msgid "Loading preview..."
+msgstr ""
+
+#: templates/script-text.html:91
+msgid "Loading the page builder…"
+msgstr ""
+
+#: templates/script-text.html:92
+msgid "Loading..."
+msgstr ""
+
+#: templates/script-text.html:22
 msgid "Loading…"
 msgstr ""
 
@@ -2908,6 +3109,14 @@ msgstr ""
 msgid "Mark {name} as spam"
 msgstr ""
 
+#: templates/script-text.html:93
+msgid "Markdown"
+msgstr ""
+
+#: templates/script-text.html:94
+msgid "Markdown · {count}/{max}"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_access_rules.rs:94
 #: templates/admin/access-rules.html:17
 msgid "Mask"
@@ -2933,7 +3142,7 @@ msgstr ""
 msgid "Maximum number of values. Use 1 for a single value, -1 for unlimited."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:34
 msgid "Maximum of {count} section(s) reached"
 msgstr ""
 
@@ -3014,15 +3223,23 @@ msgstr ""
 msgid "Most searched queries in this period"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:95
+msgid "Move component down"
+msgstr ""
+
+#: templates/script-text.html:96
+msgid "Move component up"
+msgstr ""
+
+#: templates/script-text.html:36
 msgid "Move down"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:32
 msgid "Move section down"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:31
 msgid "Move section up"
 msgstr ""
 
@@ -3030,7 +3247,7 @@ msgstr ""
 msgid "Move to stage"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:35
 msgid "Move up"
 msgstr ""
 
@@ -3062,6 +3279,10 @@ msgstr ""
 
 #: templates/user/passkeys.html:81
 msgid "Name this device (optional)"
+msgstr ""
+
+#: templates/script-text.html:97
+msgid "Navigate between components"
 msgstr ""
 
 #: templates/admin/menus.html:61
@@ -3100,6 +3321,7 @@ msgstr ""
 #: templates/admin/menus.html:38
 #: templates/admin/stages.html:35
 #: templates/admin/users.html:49
+#: templates/script-text.html:98
 msgid "No"
 msgstr ""
 
@@ -3188,6 +3410,10 @@ msgstr ""
 msgid "No content yet."
 msgstr ""
 
+#: templates/script-text.html:99
+msgid "No content."
+msgstr ""
+
 #: templates/admin/field-list.html:72
 msgid "No custom fields defined yet."
 msgstr ""
@@ -3240,7 +3466,7 @@ msgstr ""
 msgid "No media files found."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:23
 msgid "No media found."
 msgstr ""
 
@@ -3288,13 +3514,18 @@ msgstr ""
 msgid "No redirects yet."
 msgstr ""
 
+#: templates/script-text.html:100
+msgid "No response available."
+msgstr ""
+
 #: templates/gather/query--list.html:13
 #: templates/gather/query--table.html:28
+#: templates/script-text.html:101
 #: templates/search.html:52
 msgid "No results found."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:39
 msgid "No results. Press Enter to search every page."
 msgstr ""
 
@@ -3494,6 +3725,14 @@ msgstr ""
 msgid "Open Source"
 msgstr ""
 
+#: templates/script-text.html:102
+msgid "Open component settings"
+msgstr ""
+
+#: templates/script-text.html:103
+msgid "Open in a new tab"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_shell.rs:227
 msgid "Open search with /"
 msgstr ""
@@ -3583,6 +3822,10 @@ msgstr ""
 
 #: templates/admin/who-can.html:19
 msgid "Page"
+msgstr ""
+
+#: templates/script-text.html:104
+msgid "Page builder"
 msgstr ""
 
 #: templates/admin/macros/tabs.html:14
@@ -3775,6 +4018,10 @@ msgstr ""
 msgid "Place a page"
 msgstr ""
 
+#: templates/script-text.html:105
+msgid "Please log in to use the chat."
+msgstr ""
+
 #: templates/admin/gather-list.html:27
 #: templates/admin/plugin-list.html:26
 #: templates/admin/record-types.html:15
@@ -3805,6 +4052,10 @@ msgstr ""
 msgid "Plugins"
 msgstr ""
 
+#: templates/script-text.html:106
+msgid "Portuguese"
+msgstr ""
+
 #: crates/kernel/src/routes/comment.rs:243
 msgid "Post Comment"
 msgstr ""
@@ -3823,6 +4074,7 @@ msgstr ""
 #: crates/kernel/src/routes/item_form.rs:84
 #: crates/kernel/src/routes/item_form.rs:174
 #: templates/admin/gather-builder.html:96
+#: templates/script-text.html:107
 msgid "Preview"
 msgstr ""
 
@@ -3832,6 +4084,14 @@ msgstr ""
 
 #: templates/comment-page.html:21
 msgid "Preview comment"
+msgstr ""
+
+#: templates/script-text.html:108
+msgid "Preview failed: {message}"
+msgstr ""
+
+#: templates/script-text.html:109
+msgid "Preview unavailable."
 msgstr ""
 
 #: templates/gather/pager.html:8
@@ -4008,6 +4268,10 @@ msgstr ""
 msgid "Redirects, {count} in all"
 msgstr ""
 
+#: templates/script-text.html:110
+msgid "Reduce to key points"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_pathauto.rs:118
 msgid "Regenerate aliases"
 msgstr ""
@@ -4048,6 +4312,10 @@ msgstr ""
 msgid "Reindex content"
 msgstr ""
 
+#: templates/script-text.html:111
+msgid "Reject"
+msgstr ""
+
 #: templates/assistant/conversation.html:20
 msgid "Related"
 msgstr ""
@@ -4063,6 +4331,7 @@ msgstr ""
 #: templates/admin/ai-provider-form.html:18
 #: templates/admin/ai-provider-models.html:16
 #: templates/form/widget--file.html:13
+#: templates/script-text.html:112
 #: templates/user/passkeys.html:68
 msgid "Remove"
 msgstr ""
@@ -4070,6 +4339,10 @@ msgstr ""
 #: plugins/trovato_book/src/lib.rs:116
 #: plugins/trovato_book/src/lib.rs:119
 msgid "Remove a page"
+msgstr ""
+
+#: templates/script-text.html:113
+msgid "Remove component"
 msgstr ""
 
 #: templates/form/file-upload.html:71
@@ -4085,7 +4358,7 @@ msgstr ""
 msgid "Remove my password"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:33
 msgid "Remove section"
 msgstr ""
 
@@ -4265,6 +4538,10 @@ msgstr ""
 msgid "Revoking tokens needs JavaScript."
 msgstr ""
 
+#: templates/script-text.html:114
+msgid "Rewrite"
+msgstr ""
+
 #: templates/admin/languages.html:31
 msgid "Right to left"
 msgstr ""
@@ -4388,6 +4665,10 @@ msgstr ""
 msgid "Save overrides"
 msgstr ""
 
+#: templates/script-text.html:115
+msgid "Save page"
+msgstr ""
+
 #: templates/admin/pathauto.html:16
 msgid "Save patterns before regenerating."
 msgstr ""
@@ -4445,6 +4726,10 @@ msgstr ""
 msgid "Saved recovery codes"
 msgstr ""
 
+#: templates/script-text.html:116
+msgid "Saved with the form"
+msgstr ""
+
 #: crates/kernel/src/routes/admin_timers.rs:526
 #: crates/kernel/src/routes/admin_timers.rs:744
 msgid "Saved {name}."
@@ -4472,6 +4757,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_shell.rs:464
 #: crates/kernel/src/routes/search.rs:70
+#: templates/script-text.html:117
 #: templates/search.html:3
 #: templates/search.html:7
 msgid "Search"
@@ -4489,6 +4775,10 @@ msgstr ""
 msgid "Search again"
 msgstr ""
 
+#: templates/script-text.html:118
+msgid "Search by title…"
+msgstr ""
+
 #: templates/admin/field-list.html:8
 msgid "Search config"
 msgstr ""
@@ -4497,8 +4787,12 @@ msgstr ""
 msgid "Search configuration: {type}"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:19
 msgid "Search files"
+msgstr ""
+
+#: templates/script-text.html:119
+msgid "Search files..."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_shell.rs:459
@@ -4539,6 +4833,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/search.rs:206
 #: templates/form/widget--record_reference.html:16
+#: templates/script-text.html:120
 msgid "Search..."
 msgstr ""
 
@@ -4556,7 +4851,11 @@ msgstr ""
 msgid "Searches that found nothing"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:121
+msgid "Searching..."
+msgstr ""
+
+#: templates/script-text.html:38
 msgid "Searching…"
 msgstr ""
 
@@ -4576,6 +4875,10 @@ msgstr ""
 msgid "See {document}."
 msgstr ""
 
+#: templates/script-text.html:122
+msgid "Select Media"
+msgstr ""
+
 #: templates/admin/content-add-select.html:8
 msgid "Select a content type to create:"
 msgstr ""
@@ -4588,15 +4891,23 @@ msgstr ""
 msgid "Select all items"
 msgstr ""
 
+#: templates/script-text.html:123
+msgid "Select language:"
+msgstr ""
+
+#: templates/script-text.html:124
+msgid "Select tone:"
+msgstr ""
+
 #: templates/admin/content-list.html:51
 msgid "Select {title}"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:37
 msgid "Selected: {count}"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:29
 msgid "Selected: {name}"
 msgstr ""
 
@@ -4688,8 +4999,20 @@ msgstr ""
 msgid "Setting on {page}"
 msgstr ""
 
+#: templates/script-text.html:125
+msgid "Shorten"
+msgstr ""
+
 #: templates/admin/reports/timers.html:79
 msgid "Shortest repeat interval: {n} seconds"
+msgstr ""
+
+#: templates/script-text.html:126
+msgid "Show keyboard shortcuts"
+msgstr ""
+
+#: templates/script-text.html:127
+msgid "Show more results"
 msgstr ""
 
 #: templates/admin/gather-builder.html:75
@@ -4702,6 +5025,10 @@ msgstr ""
 
 #: templates/admin/record-list.html:30
 msgid "Showing the most recently changed records only."
+msgstr ""
+
+#: templates/script-text.html:128
+msgid "Showing {count}"
 msgstr ""
 
 #: templates/admin/menu-links.html:50
@@ -4760,6 +5087,10 @@ msgstr ""
 
 #: templates/admin/categories.html:41
 msgid "Single parent"
+msgstr ""
+
+#: templates/script-text.html:129
+msgid "Site"
 msgstr ""
 
 #: crates/kernel/src/routes/install.rs:638
@@ -4838,6 +5169,10 @@ msgstr ""
 msgid "Source path"
 msgstr ""
 
+#: templates/script-text.html:130
+msgid "Spanish"
+msgstr ""
+
 #: templates/elements/item--page--019ce25f-4f22-7fb2-92ac-2eb2313d6833.html:31
 msgid "Speaker Profiles"
 msgstr ""
@@ -4852,6 +5187,10 @@ msgstr ""
 
 #: templates/assistant/conversation.html:29
 msgid "Start over to keep going."
+msgstr ""
+
+#: templates/script-text.html:131
+msgid "Start writing or click + to add a block..."
 msgstr ""
 
 #: crates/kernel/src/routes/admin.rs:339
@@ -4910,6 +5249,10 @@ msgstr ""
 
 #: templates/admin/reports/status.html:11
 msgid "Summary"
+msgstr ""
+
+#: templates/script-text.html:132
+msgid "Summary unavailable. Results shown below."
 msgstr ""
 
 #: templates/admin/reports/search.html:10
@@ -5098,7 +5441,7 @@ msgstr ""
 msgid "The machine name of the menu to show, such as main."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:24
 msgid "The media could not be loaded."
 msgstr ""
 
@@ -5113,6 +5456,10 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_translation.rs:110
 msgid "The original is empty."
+msgstr ""
+
+#: templates/script-text.html:133
+msgid "The page builder could not load its components ({error})."
 msgstr ""
 
 #: templates/user/delete.html:40
@@ -5135,7 +5482,7 @@ msgstr ""
 msgid "The rows of this lightweight-record type, declared by the {plugin} plugin. They are read-only here."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:40
 msgid "The search could not be run."
 msgstr ""
 
@@ -5442,6 +5789,14 @@ msgid_plural "Totals, last {count} days"
 msgstr[0] ""
 msgstr[1] ""
 
+#: templates/script-text.html:135
+msgid "Translate"
+msgstr ""
+
+#: templates/script-text.html:136
+msgid "Translate to another language"
+msgstr ""
+
 #: templates/admin/content-translate-list.html:45
 msgid "Translated"
 msgstr ""
@@ -5475,6 +5830,10 @@ msgstr ""
 msgid "Try a different search term."
 msgstr ""
 
+#: templates/script-text.html:137
+msgid "Try different keywords or clear your site filters."
+msgstr ""
+
 #: templates/user/recover.html:18
 msgid "Turn it on and start again, or reset your password by email."
 msgstr ""
@@ -5506,6 +5865,10 @@ msgstr ""
 
 #: templates/admin/file-details.html:33
 msgid "URI"
+msgstr ""
+
+#: templates/script-text.html:138
+msgid "URL"
 msgstr ""
 
 #: crates/kernel/src/routes/item.rs:1229
@@ -5572,6 +5935,10 @@ msgstr ""
 msgid "Unsubscribed"
 msgstr ""
 
+#: templates/script-text.html:139
+msgid "Untitled"
+msgstr ""
+
 #: templates/admin/dashboard.html:14
 msgid "Update available."
 msgstr ""
@@ -5579,6 +5946,10 @@ msgstr ""
 #: templates/admin/content-list.html:42
 #: templates/admin/content-moderated.html:22
 msgid "Updated"
+msgstr ""
+
+#: templates/script-text.html:140
+msgid "Upload New"
 msgstr ""
 
 #: plugins/test_plugin_api/src/lib.rs:110
@@ -5589,11 +5960,15 @@ msgstr ""
 msgid "Upload and echo, no save"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:141
+msgid "Upload failed"
+msgstr ""
+
+#: templates/script-text.html:26
 msgid "Upload failed. Please try again."
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:14
 msgid "Upload new"
 msgstr ""
 
@@ -5607,11 +5982,12 @@ msgstr ""
 msgid "Uploaded files"
 msgstr ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:27
 msgid "Uploaded. Choose it from the list."
 msgstr ""
 
 #: templates/form/file-upload.html:46
+#: templates/script-text.html:142
 msgid "Uploading..."
 msgstr ""
 
@@ -5692,6 +6068,7 @@ msgid "Version"
 msgstr ""
 
 #: templates/pb/you-tube-embed.html:5
+#: templates/script-text.html:143
 msgid "Video"
 msgstr ""
 
@@ -5714,6 +6091,7 @@ msgid "View the revision of {date}"
 msgstr ""
 
 #: templates/pb/you-tube-embed.html:13
+#: templates/script-text.html:144
 msgid "View transcript"
 msgstr ""
 
@@ -5892,6 +6270,7 @@ msgstr ""
 #: templates/admin/menus.html:38
 #: templates/admin/stages.html:35
 #: templates/admin/users.html:49
+#: templates/script-text.html:145
 msgid "Yes"
 msgstr ""
 
@@ -6035,6 +6414,10 @@ msgstr ""
 msgid "a test that finds interface text left untranslated."
 msgstr ""
 
+#: templates/script-text.html:146
+msgid "academic"
+msgstr ""
+
 #: templates/admin/revision-compare.html:20
 msgid "added"
 msgstr ""
@@ -6064,6 +6447,10 @@ msgstr ""
 #: templates/gather/query--blog_listing.html:24
 #: templates/gather/row.html:18
 msgid "by {name}"
+msgstr ""
+
+#: templates/script-text.html:147
+msgid "casual"
 msgstr ""
 
 #: templates/admin/field-list.html:49
@@ -6118,6 +6505,14 @@ msgid "every {count} second"
 msgid_plural "every {count} seconds"
 msgstr[0] ""
 msgstr[1] ""
+
+#: templates/script-text.html:148
+msgid "formal"
+msgstr ""
+
+#: templates/script-text.html:149
+msgid "friendly"
+msgstr ""
 
 #: templates/admin/field-list.html:49
 msgid "gathering statistics"
@@ -6175,6 +6570,10 @@ msgstr[1] ""
 msgid "never"
 msgstr ""
 
+#: templates/script-text.html:150
+msgid "no exact matches found, showing partial matches"
+msgstr ""
+
 #: templates/admin/reports/search.html:35
 msgid "no expansions yet"
 msgstr ""
@@ -6203,6 +6602,10 @@ msgstr ""
 msgid "or drag and drop"
 msgstr ""
 
+#: templates/script-text.html:151
+msgid "professional"
+msgstr ""
+
 #: templates/assistant/conversation.html:65
 msgid "proposed"
 msgstr ""
@@ -6214,6 +6617,10 @@ msgstr ""
 
 #: templates/admin/revision-compare.html:20
 msgid "removed"
+msgstr ""
+
+#: templates/script-text.html:152
+msgid "technical"
 msgstr ""
 
 #: templates/admin/reports/accessibility.html:86
@@ -6294,8 +6701,16 @@ msgid_plural "{count} errors in the last 24 hours"
 msgstr[0] ""
 msgstr[1] ""
 
-#: templates/page--admin.html:191
+#: templates/script-text.html:28
 msgid "{count} files shown."
+msgstr ""
+
+#: templates/script-text.html:153
+msgid "{count} follow-up remaining"
+msgstr ""
+
+#: templates/script-text.html:154
+msgid "{count} follow-ups remaining"
 msgstr ""
 
 #: templates/admin/reports/timers.html:43
@@ -6355,11 +6770,27 @@ msgid_plural "{count} results"
 msgstr[0] ""
 msgstr[1] ""
 
+#: templates/script-text.html:155
+msgid "{count} result for \"{query}\""
+msgstr ""
+
+#: templates/script-text.html:156
+msgid "{count} result for \"{query}\" in {sites}"
+msgstr ""
+
 #: templates/admin/macros/list.html:47
 msgid "{count} result, page {page} of {pages}"
 msgid_plural "{count} results, page {page} of {pages}"
 msgstr[0] ""
 msgstr[1] ""
+
+#: templates/script-text.html:157
+msgid "{count} results for \"{query}\""
+msgstr ""
+
+#: templates/script-text.html:158
+msgid "{count} results for \"{query}\" in {sites}"
+msgstr ""
 
 #: templates/admin/reports/timers.html:43
 msgid "{count} second ago"
@@ -6399,12 +6830,36 @@ msgstr ""
 msgid "{env} (set)"
 msgstr ""
 
+#: templates/script-text.html:159
+msgid "{field}: {message}"
+msgstr ""
+
+#: templates/script-text.html:160
+msgid "{first} or {second}"
+msgstr ""
+
 #: templates/admin/ai-assistant-scopes.html:26
 msgid "{kind}, {risk} risk"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_search.rs:163
 msgid "{label} must be a number."
+msgstr ""
+
+#: templates/script-text.html:161
+msgid "{label}: alt text"
+msgstr ""
+
+#: templates/script-text.html:162
+msgid "{label}: image URL"
+msgstr ""
+
+#: templates/script-text.html:163
+msgid "{label}: item id"
+msgstr ""
+
+#: templates/script-text.html:164
+msgid "{label}: search by title"
 msgstr ""
 
 #: crates/kernel/src/routes/admin_search_index.rs:488
@@ -6545,6 +7000,7 @@ msgid "© {site}. Powered by Trovato."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:328
+#: templates/script-text.html:165
 msgid "— None —"
 msgstr ""
 

@@ -1,0 +1,166 @@
+{#-
+  The words scripts show, translated into the page's language: one table,
+  on every page (base.html and page--admin.html include it). A script asks
+  for a word by its English source with `window.trovatoText('Close')`
+  (static/js/trovato.js), `{name}` placeholders filled from an object, and
+  gets the source back when the word is missing here. To add a word, add a
+  line here with the same source the script uses;
+  interface_text_guard_test fails for a script word missing from this table.
+-#}
+<template id="script-text" data-trovato-text>
+<span data-s="Close">{{ t(s="Close") }}</span>
+<span data-s="Choose media">{{ t(s="Choose media") }}</span>
+<span data-s="Browse existing">{{ t(s="Browse existing") }}</span>
+<span data-s="Upload new">{{ t(s="Upload new") }}</span>
+<span data-s="Type">{{ t(s="Type") }}</span>
+<span data-s="All types">{{ t(s="All types") }}</span>
+<span data-s="Images">{{ t(s="Images") }}</span>
+<span data-s="Documents">{{ t(s="Documents") }}</span>
+<span data-s="Search files">{{ t(s="Search files") }}</span>
+<span data-s="Load more">{{ t(s="Load more") }}</span>
+<span data-s="Insert">{{ t(s="Insert") }}</span>
+<span data-s="Loading…">{{ t(s="Loading…") }}</span>
+<span data-s="No media found.">{{ t(s="No media found.") }}</span>
+<span data-s="The media could not be loaded.">{{ t(s="The media could not be loaded.") }}</span>
+<span data-s="Choose files to upload">{{ t(s="Choose files to upload") }}</span>
+<span data-s="Upload failed. Please try again.">{{ t(s="Upload failed. Please try again.") }}</span>
+<span data-s="Uploaded. Choose it from the list.">{{ t(s="Uploaded. Choose it from the list.") }}</span>
+<span data-s="{count} files shown.">{{ t(s="{count} files shown.") }}</span>
+<span data-s="Selected: {name}">{{ t(s="Selected: {name}") }}</span>
+<span data-s="Drag to reorder">{{ t(s="Drag to reorder") }}</span>
+<span data-s="Move section up">{{ t(s="Move section up") }}</span>
+<span data-s="Move section down">{{ t(s="Move section down") }}</span>
+<span data-s="Remove section">{{ t(s="Remove section") }}</span>
+<span data-s="Maximum of {count} section(s) reached">{{ t(s="Maximum of {count} section(s) reached") }}</span>
+<span data-s="Move up">{{ t(s="Move up") }}</span>
+<span data-s="Move down">{{ t(s="Move down") }}</span>
+<span data-s="Selected: {count}">{{ t(s="Selected: {count}") }}</span>
+<span data-s="Searching…">{{ t(s="Searching…") }}</span>
+<span data-s="No results. Press Enter to search every page.">{{ t(s="No results. Press Enter to search every page.") }}</span>
+<span data-s="The search could not be run.">{{ t(s="The search could not be run.") }}</span>
+<span data-s="(with expanded terms)">{{ t(s="(with expanded terms)") }}</span>
+<span data-s="/files/… or https://…">{{ t(s="/files/… or https://…") }}</span>
+<span data-s="AI Assist">{{ t(s="AI Assist") }}</span>
+<span data-s="AI Overview">{{ t(s="AI Overview") }}</span>
+<span data-s="AI request failed">{{ t(s="AI request failed") }}</span>
+<span data-s="Accept">{{ t(s="Accept") }}</span>
+<span data-s="Add more detail">{{ t(s="Add more detail") }}</span>
+<span data-s="Adjust Tone">{{ t(s="Adjust Tone") }}</span>
+<span data-s="Also try:">{{ t(s="Also try:") }}</span>
+<span data-s="Alt text">{{ t(s="Alt text") }}</span>
+<span data-s="An image needs alt text, or must be marked decorative.">{{ t(s="An image needs alt text, or must be marked decorative.") }}</span>
+<span data-s="Arabic">{{ t(s="Arabic") }}</span>
+<span data-s="Ask">{{ t(s="Ask") }}</span>
+<span data-s="Ask a follow-up question...">{{ t(s="Ask a follow-up question...") }}</span>
+<span data-s="Back">{{ t(s="Back") }}</span>
+<span data-s="Browse Existing">{{ t(s="Browse Existing") }}</span>
+<span data-s="Change the writing tone">{{ t(s="Change the writing tone") }}</span>
+<span data-s="Chinese">{{ t(s="Chinese") }}</span>
+<span data-s="Choose from media library">{{ t(s="Choose from media library") }}</span>
+<span data-s="Clear search">{{ t(s="Clear search") }}</span>
+<span data-s="Close settings / deselect">{{ t(s="Close settings / deselect") }}</span>
+<span data-s="Component moved down to position {position}">{{ t(s="Component moved down to position {position}") }}</span>
+<span data-s="Component moved up to position {position}">{{ t(s="Component moved up to position {position}") }}</span>
+<span data-s="Component removed">{{ t(s="Component removed") }}</span>
+<span data-s="Decorative (no alt text)">{{ t(s="Decorative (no alt text)") }}</span>
+<span data-s="Dismiss">{{ t(s="Dismiss") }}</span>
+<span data-s="Drag files here or click to upload">{{ t(s="Drag files here or click to upload") }}</span>
+<span data-s="Editor.js not loaded. Falling back to JSON editor.">{{ t(s="Editor.js not loaded. Falling back to JSON editor.") }}</span>
+<span data-s="English">{{ t(s="English") }}</span>
+<span data-s="Error: {message}">{{ t(s="Error: {message}") }}</span>
+<span data-s="Expand">{{ t(s="Expand") }}</span>
+<span data-s="Failed to load media.">{{ t(s="Failed to load media.") }}</span>
+<span data-s="Field is empty — nothing to transform.">{{ t(s="Field is empty — nothing to transform.") }}</span>
+<span data-s="File too large (max 10 MB)">{{ t(s="File too large (max 10 MB)") }}</span>
+<span data-s="Follow-up limit reached.">{{ t(s="Follow-up limit reached.") }}</span>
+<span data-s="Follow-up limit reached. Start a new search to ask more questions.">{{ t(s="Follow-up limit reached. Start a new search to ask more questions.") }}</span>
+<span data-s="Follow-up unavailable. Please try again.">{{ t(s="Follow-up unavailable. Please try again.") }}</span>
+<span data-s="French">{{ t(s="French") }}</span>
+<span data-s="Generating…">{{ t(s="Generating…") }}</span>
+<span data-s="German">{{ t(s="German") }}</span>
+<span data-s="Hide preview">{{ t(s="Hide preview") }}</span>
+<span data-s="Improve clarity and flow">{{ t(s="Improve clarity and flow") }}</span>
+<span data-s="Italian">{{ t(s="Italian") }}</span>
+<span data-s="Item id">{{ t(s="Item id") }}</span>
+<span data-s="Item {n}">{{ t(s="Item {n}") }}</span>
+<span data-s="Japanese">{{ t(s="Japanese") }}</span>
+<span data-s="Korean">{{ t(s="Korean") }}</span>
+<span data-s="Label">{{ t(s="Label") }}</span>
+<span data-s="Learn more">{{ t(s="Learn more") }}</span>
+<span data-s="Loading preview...">{{ t(s="Loading preview...") }}</span>
+<span data-s="Loading the page builder…">{{ t(s="Loading the page builder…") }}</span>
+<span data-s="Loading...">{{ t(s="Loading...") }}</span>
+<span data-s="Markdown">{{ t(s="Markdown") }}</span>
+<span data-s="Markdown · {count}/{max}">{{ t(s="Markdown · {count}/{max}") }}</span>
+<span data-s="Move component down">{{ t(s="Move component down") }}</span>
+<span data-s="Move component up">{{ t(s="Move component up") }}</span>
+<span data-s="Navigate between components">{{ t(s="Navigate between components") }}</span>
+<span data-s="No">{{ t(s="No") }}</span>
+<span data-s="No content.">{{ t(s="No content.") }}</span>
+<span data-s="No response available.">{{ t(s="No response available.") }}</span>
+<span data-s="No results found.">{{ t(s="No results found.") }}</span>
+<span data-s="Open component settings">{{ t(s="Open component settings") }}</span>
+<span data-s="Open in a new tab">{{ t(s="Open in a new tab") }}</span>
+<span data-s="Page builder">{{ t(s="Page builder") }}</span>
+<span data-s="Please log in to use the chat.">{{ t(s="Please log in to use the chat.") }}</span>
+<span data-s="Portuguese">{{ t(s="Portuguese") }}</span>
+<span data-s="Preview">{{ t(s="Preview") }}</span>
+<span data-s="Preview failed: {message}">{{ t(s="Preview failed: {message}") }}</span>
+<span data-s="Preview unavailable.">{{ t(s="Preview unavailable.") }}</span>
+<span data-s="Reduce to key points">{{ t(s="Reduce to key points") }}</span>
+<span data-s="Reject">{{ t(s="Reject") }}</span>
+<span data-s="Remove">{{ t(s="Remove") }}</span>
+<span data-s="Remove component">{{ t(s="Remove component") }}</span>
+<span data-s="Rewrite">{{ t(s="Rewrite") }}</span>
+<span data-s="Save page">{{ t(s="Save page") }}</span>
+<span data-s="Saved with the form">{{ t(s="Saved with the form") }}</span>
+<span data-s="Search">{{ t(s="Search") }}</span>
+<span data-s="Search by title…">{{ t(s="Search by title…") }}</span>
+<span data-s="Search files...">{{ t(s="Search files...") }}</span>
+<span data-s="Search...">{{ t(s="Search...") }}</span>
+<span data-s="Searching...">{{ t(s="Searching...") }}</span>
+<span data-s="Select Media">{{ t(s="Select Media") }}</span>
+<span data-s="Select language:">{{ t(s="Select language:") }}</span>
+<span data-s="Select tone:">{{ t(s="Select tone:") }}</span>
+<span data-s="Shorten">{{ t(s="Shorten") }}</span>
+<span data-s="Show keyboard shortcuts">{{ t(s="Show keyboard shortcuts") }}</span>
+<span data-s="Show more results">{{ t(s="Show more results") }}</span>
+<span data-s="Showing {count}">{{ t(s="Showing {count}") }}</span>
+<span data-s="Site">{{ t(s="Site") }}</span>
+<span data-s="Spanish">{{ t(s="Spanish") }}</span>
+<span data-s="Start writing or click + to add a block...">{{ t(s="Start writing or click + to add a block...") }}</span>
+<span data-s="Summary unavailable. Results shown below.">{{ t(s="Summary unavailable. Results shown below.") }}</span>
+<span data-s="The page builder could not load its components ({error}).">{{ t(s="The page builder could not load its components ({error}).") }}</span>
+<span data-s="Title">{{ t(s="Title") }}</span>
+<span data-s="Translate">{{ t(s="Translate") }}</span>
+<span data-s="Translate to another language">{{ t(s="Translate to another language") }}</span>
+<span data-s="Try different keywords or clear your site filters.">{{ t(s="Try different keywords or clear your site filters.") }}</span>
+<span data-s="URL">{{ t(s="URL") }}</span>
+<span data-s="Untitled">{{ t(s="Untitled") }}</span>
+<span data-s="Upload New">{{ t(s="Upload New") }}</span>
+<span data-s="Upload failed">{{ t(s="Upload failed") }}</span>
+<span data-s="Uploading...">{{ t(s="Uploading...") }}</span>
+<span data-s="Video">{{ t(s="Video") }}</span>
+<span data-s="View transcript">{{ t(s="View transcript") }}</span>
+<span data-s="Yes">{{ t(s="Yes") }}</span>
+<span data-s="academic">{{ t(s="academic") }}</span>
+<span data-s="casual">{{ t(s="casual") }}</span>
+<span data-s="formal">{{ t(s="formal") }}</span>
+<span data-s="friendly">{{ t(s="friendly") }}</span>
+<span data-s="no exact matches found, showing partial matches">{{ t(s="no exact matches found, showing partial matches") }}</span>
+<span data-s="professional">{{ t(s="professional") }}</span>
+<span data-s="technical">{{ t(s="technical") }}</span>
+<span data-s="{count} follow-up remaining">{{ t(s="{count} follow-up remaining") }}</span>
+<span data-s="{count} follow-ups remaining">{{ t(s="{count} follow-ups remaining") }}</span>
+<span data-s="{count} result for &quot;{query}&quot;">{{ t(s='{count} result for "{query}"') }}</span>
+<span data-s="{count} result for &quot;{query}&quot; in {sites}">{{ t(s='{count} result for "{query}" in {sites}') }}</span>
+<span data-s="{count} results for &quot;{query}&quot;">{{ t(s='{count} results for "{query}"') }}</span>
+<span data-s="{count} results for &quot;{query}&quot; in {sites}">{{ t(s='{count} results for "{query}" in {sites}') }}</span>
+<span data-s="{field}: {message}">{{ t(s="{field}: {message}") }}</span>
+<span data-s="{first} or {second}">{{ t(s="{first} or {second}") }}</span>
+<span data-s="{label}: alt text">{{ t(s="{label}: alt text") }}</span>
+<span data-s="{label}: image URL">{{ t(s="{label}: image URL") }}</span>
+<span data-s="{label}: item id">{{ t(s="{label}: item id") }}</span>
+<span data-s="{label}: search by title">{{ t(s="{label}: search by title") }}</span>
+<span data-s="— None —">{{ t(s="— None —") }}</span>
+</template>

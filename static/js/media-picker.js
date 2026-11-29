@@ -12,6 +12,10 @@
 (function() {
   'use strict';
 
+  var tr = function (source, args) {
+    return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
+  };
+
   var modal = null;
   var callback = null;
   var currentPage = 1;
@@ -26,34 +30,34 @@
     overlay.innerHTML = [
       '<div class="media-picker-modal">',
       '  <div class="media-picker-header">',
-      '    <h3>Select Media</h3>',
-      '    <button class="media-picker-close" aria-label="Close">&times;</button>',
+      '    <h3>' + escapeHtml(tr('Select Media')) + '</h3>',
+      '    <button class="media-picker-close" aria-label="' + escapeAttr(tr('Close')) + '">&times;</button>',
       '  </div>',
       '  <div class="media-picker-tabs">',
-      '    <button class="media-picker-tab media-picker-tab--active" data-tab="browse">Browse Existing</button>',
-      '    <button class="media-picker-tab" data-tab="upload">Upload New</button>',
+      '    <button class="media-picker-tab media-picker-tab--active" data-tab="browse">' + escapeHtml(tr('Browse Existing')) + '</button>',
+      '    <button class="media-picker-tab" data-tab="upload">' + escapeHtml(tr('Upload New')) + '</button>',
       '  </div>',
       '  <div class="media-picker-toolbar">',
       '    <select class="media-picker-type-filter">',
-      '      <option value="">All types</option>',
-      '      <option value="image">Images</option>',
-      '      <option value="document">Documents</option>',
+      '      <option value="">' + escapeHtml(tr('All types')) + '</option>',
+      '      <option value="image">' + escapeHtml(tr('Images')) + '</option>',
+      '      <option value="document">' + escapeHtml(tr('Documents')) + '</option>',
       '    </select>',
-      '    <input type="text" class="media-picker-search" placeholder="Search files...">',
+      '    <input type="text" class="media-picker-search" placeholder="' + escapeAttr(tr('Search files...')) + '">',
       '  </div>',
       '  <div class="media-picker-content">',
       '    <div class="media-picker-grid" id="media-picker-grid"></div>',
       '    <div class="media-picker-upload-zone" id="media-picker-upload" style="display:none;">',
       '      <div class="media-picker-dropzone">',
-      '        <p>Drag files here or click to upload</p>',
+      '        <p>' + escapeHtml(tr('Drag files here or click to upload')) + '</p>',
       '        <input type="file" class="media-picker-file-input" multiple>',
       '      </div>',
       '    </div>',
       '  </div>',
       '  <div class="media-picker-footer">',
-      '    <button class="media-picker-load-more" style="display:none;">Load more</button>',
+      '    <button class="media-picker-load-more" style="display:none;">' + escapeHtml(tr('Load more')) + '</button>',
       '    <div class="media-picker-selected-info"></div>',
-      '    <button class="media-picker-insert button button--primary" disabled>Insert</button>',
+      '    <button class="media-picker-insert button button--primary" disabled>' + escapeHtml(tr('Insert')) + '</button>',
       '  </div>',
       '</div>'
     ].join('\n');
@@ -160,7 +164,7 @@
     var grid = document.getElementById('media-picker-grid');
     if (replace) {
       grid.innerHTML =
-        '<p style="text-align:center;padding:2rem;color:#999;">Loading...</p>';
+        '<p style="text-align:center;padding:2rem;color:#999;">' + escapeHtml(tr('Loading...')) + '</p>';
     }
 
     var params = new URLSearchParams();
@@ -175,7 +179,7 @@
 
         if (data.data.length === 0 && currentPage === 1) {
           grid.innerHTML =
-            '<p style="text-align:center;padding:2rem;color:#999;">No media found.</p>';
+            '<p style="text-align:center;padding:2rem;color:#999;">' + escapeHtml(tr('No media found.')) + '</p>';
           return;
         }
 
@@ -220,7 +224,7 @@
       .catch(function() {
         if (replace) {
           grid.innerHTML =
-            '<p style="color:red;text-align:center;">Failed to load media.</p>';
+            '<p style="color:red;text-align:center;">' + escapeHtml(tr('Failed to load media.')) + '</p>';
         }
       });
   }
@@ -247,9 +251,9 @@
     function failed(message) {
       var dropzone = modal.querySelector('.media-picker-dropzone p');
       if (dropzone) {
-        dropzone.textContent = message || 'Upload failed. Please try again.';
+        dropzone.textContent = message || tr('Upload failed. Please try again.');
         setTimeout(function() {
-          dropzone.textContent = 'Drag files here or click to upload';
+          dropzone.textContent = tr('Drag files here or click to upload');
         }, 3000);
       }
     }

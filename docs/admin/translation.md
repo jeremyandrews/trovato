@@ -174,12 +174,20 @@ route in `docs/admin/inventory.md`), and fails naming the page and the text
 for any text node, `aria-label`, `title`, `placeholder`, `alt` or button value
 that is untranslated. It reached 74 page types on the test fixtures.
 
-`tests/admin-a11y/scripts/check-template-strings.mjs` is the same check done
-statically on template source, quicker while editing:
+`crates/kernel/tests/interface_text_guard_test.rs` is the same check done
+statically on the source of every template (mail templates excepted) and
+every script, and needs no database, so it is quick while editing:
 
 ```sh
-node tests/admin-a11y/scripts/check-template-strings.mjs templates/admin/*.html
+cargo test -p trovato-kernel --test interface_text_guard_test
 ```
+
+A template fails it with a letter in a text node or a shown attribute outside
+a Tera tag (a brand name such as Trovato is allowed: `ALLOWED_WORDS`). A
+script fails it when it assigns a literal word to `textContent`,
+`innerHTML`, `innerText`, `placeholder` or `title`, sets one as an
+`aria-label`, `title` or `placeholder`, or makes a text node of one; and when
+it asks for a word the translated table below does not hold.
 
 ## Words a form builder writes in Rust
 
@@ -209,23 +217,27 @@ command palette's results (`GET /admin/search/suggest`) are rendered with
 `UiMessage::text` in the viewer's admin language, markers stripped, so the
 script only places them.
 
-An admin script must not build English sentences. The admin shell renders a
-table of the words the scripts use, translated:
+A script must not build English sentences. Every page (the admin shell
+and the front end's `base.html`) renders one table of the words scripts use,
+translated, `templates/script-text.html`:
 
 ```html
-<template id="admin-text"><span data-s="Close">Fermer</span>…</template>
+<template id="script-text" data-trovato-text><span data-s="Close">Chiudi</span>…</template>
 ```
 
-A script asks for a word by its English source, with `{name}` placeholders
-filled from an object:
+A script asks for a word by its English source with `window.trovatoText`
+(`static/js/trovato.js`, loaded in every page's head), with `{name}`
+placeholders filled from an object:
 
 ```js
-var tr = window.trovatoText;             // admin-shell.js
+var tr = window.trovatoText;             // trovato.js
 tr('Close');                             // "Fermer"
 tr('Selected: {name}', { name: file });  // a whole sentence
 ```
 
-A source missing from the table comes back as is, which is what a shared
-script (the compound field editor) shows on the front end, where there is no
-table. To add a word, add a `<span data-s>` to the table in
-`templates/page--admin.html` and use the same source in the script.
+A source missing from the table comes back as is. To add a word, add a line
+to `templates/script-text.html` and use the same source in the script; the
+guard test fails for a script word the table lacks. The page builder editor
+is TypeScript bundled by esbuild (`plugins/trovato_page_builder/editor`): its
+words go through `tr` (`src/i18n.ts`), the same function, and the guard reads
+its sources. The Puck library's own interface words are not reached.
