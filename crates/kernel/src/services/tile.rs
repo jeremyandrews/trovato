@@ -492,9 +492,9 @@ async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
 /// a GET form that needs no `_token` and saves nothing, so it can be dropped
 /// anywhere a page is rendered. `label` and `placeholder` in its config
 /// become the field's title (its visible `<label>`) and placeholder text,
-/// "Search" and "Search…" when either is blank. Its action carries the
-/// viewer's language prefix ([`crate::i18n::request_language_prefix`]), so a
-/// page read at `/it/...` posts to `/it/search`, not `/search`.
+/// "Search" and "Search…" when either is blank. `search_form` itself gives
+/// the action the viewer's language prefix, so a page read at `/it/...`
+/// posts to `/it/search`, not `/search`.
 ///
 /// `None` on the search page itself (`render_login_tile`'s rule for
 /// `/user/login`, here for `/search`): that page already shows the same form,
@@ -518,13 +518,11 @@ async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) ->
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Search…");
-    let action = format!("{}/search", crate::i18n::request_language_prefix());
     let form = crate::routes::search::search_form(
         crate::form::FormElement::input("search")
             .title(label)
             .placeholder(placeholder),
-    )
-    .action(action);
+    );
     let html = crate::routes::admin_form::render_as(
         render.state,
         render.session,
