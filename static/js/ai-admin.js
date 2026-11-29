@@ -88,9 +88,11 @@
             latEl.textContent = '';
             resultDiv.style.display = 'block';
 
+            // URL-encoded, as the route reads a form: FormData would go out
+            // as multipart/form-data, which the route refuses.
             Trovato.fetchJson(button.formAction, {
                 method: 'POST',
-                body: new FormData(form)
+                body: new URLSearchParams(new FormData(form))
             })
             .then(function(data) {
                 msgEl.textContent = (data.success ? '\u2705 ' : '\u274c ') + data.message;

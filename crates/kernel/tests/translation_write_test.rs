@@ -160,6 +160,52 @@ fn the_admin_form_writes_a_translation() {
     });
 }
 
+/// A field left empty on the form is not translated, so the reader keeps the
+/// original. Stored as `""`, it would blank the field in that language: a link,
+/// a city or a date the translator never touched would vanish from the page.
+#[test]
+fn a_field_left_empty_keeps_the_original() {
+    run_test(async {
+        let app = shared_app().await;
+        let (cookies, item, tag) = fixture(app).await;
+        let path = format!("/admin/content/{item}/translate/it");
+
+        let token = form_fields(app, &cookies, &path).await;
+        let status = post(
+            app,
+            &cookies,
+            &path,
+            format!("{token}&title=Tradotto+{tag}&body="),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+
+        let (_, fields) = stored(app, item, "it").await.expect("a row must exist now");
+        assert!(
+            fields.get("body").is_none(),
+            "an empty box stores no translation for the field, got {fields}"
+        );
+
+        let response = app
+            .request(
+                Request::get(format!("/item/{item}"))
+                    .header("accept-language", "it")
+                    .header("x-forwarded-for", test_ip_for("transwrite-empty"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("read body");
+        let html = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(
+            html.contains(&format!("Tradotto {tag}")) && html.contains("the original body"),
+            "an Italian reader gets the translated title over the original body, got: {html}"
+        );
+    });
+}
+
 /// Saving twice replaces, rather than accumulating a second row or merging.
 #[test]
 fn a_second_save_replaces_the_translation() {

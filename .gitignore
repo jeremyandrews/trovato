@@ -67,3 +67,7 @@ tests/admin-a11y/playwright-report/
 # ./static/pagefind): generated, never source.
 /static/pagefind/
 /static/.pagefind_build_*/
+
+# Built by scripts/ci-build-plugins.sh from the public Ritrovo repository for
+# ritrovo_paired_consumer_test.rs; never committed.
+/plugins/ritrovo_importer/
