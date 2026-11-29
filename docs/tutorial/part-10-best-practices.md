@@ -206,15 +206,15 @@ to D. The title is always A; every text field of the type is indexed, at D
 unless you configure it; and a configured field gets its weight
 (`SearchService::configure_field` in `crates/kernel/src/search/mod.rs`,
 `item_search_vector` in
-`crates/kernel/migrations/20261128000001_comment_subject.sql`). A Blocks field
-saved as blocks is in neither search whatever its weight: the server vector and
-the browser index both read only text values (`item_search_vector`;
-`field_plain_text` in `crates/kernel/src/cron/pagefind.rs`), and a list of
-blocks is not one. A value a form saves as a plain string is searched.
-Ritrovo weights the city, the country and `field_topic_names` (the topic names
-its importer writes into each conference) C, and the description B, which on
-this kernel changes nothing (`search_field_config.*.yml`,
-[Part 9](part-09-ai-and-search.md)).
+`crates/kernel/migrations/20261128000001_comment_subject.sql`). A field of
+another type, such as Blocks, is indexed only if you configure it, and then
+only a plain text value counts: a value stored as blocks adds nothing at any
+weight (`item_search_vector`; `searchable_fields` and `field_plain_text` in
+`crates/kernel/src/cron/pagefind.rs`). Ritrovo weights the city, the country
+and `field_topic_names` (the topic names its importer writes into each
+conference) C, and the description B, which reaches a description saved as
+plain text, as Part 5's submission form saves it, and not one stored as blocks
+(`search_field_config.*.yml`, [Part 9](part-09-ai-and-search.md)).
 
 **Grant `search content` to the roles that should search.** `/search` and the
 JSON search both ask for it, and refuse everyone else
