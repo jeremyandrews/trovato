@@ -908,21 +908,30 @@ mod tests {
     }
 
     #[test]
-    fn every_punctuation_character_from_b160_parses_without_panicking() {
-        for query in [
-            "noank & mystic",
-            "<b>x</b>",
-            "\"",
-            "'",
-            "kernel:*",
-            "kernel!",
-            "(kernel)",
-            "kernel's",
-            "!@#$%^&*()",
+    fn every_punctuation_character_from_b160_builds_the_text_as_a_quoted_literal() {
+        // Every one of these is read as the text inside a quoted literal, never
+        // as tsquery syntax, so none of it can make `to_tsquery` fail to parse.
+        for (query, built) in [
+            ("noank & mystic", "'noank':* & 'mystic':*"),
+            ("<b>x</b>", "'<b>x</b>':*"),
+            ("\"", ""),
+            ("'", ""),
+            ("kernel:*", "'kernel:*':*"),
+            ("kernel!", "'kernel!':*"),
+            ("(kernel)", "'(kernel)':*"),
+            ("kernel's", "'kernel''s':*"),
+            ("!@#$%^&*()", ""),
         ] {
-            // Must not panic; the exact string is not the point here.
-            let _ = build_prefix_tsquery(query);
+            assert_eq!(build_prefix_tsquery(query), built, "{query:?}");
         }
+    }
+
+    #[test]
+    fn or_inside_a_quoted_phrase_is_literal_text_not_the_keyword() {
+        assert_eq!(
+            build_prefix_tsquery("\"kernel or panic\""),
+            "'kernel' <-> 'or' <-> 'panic'"
+        );
     }
 
     #[test]
