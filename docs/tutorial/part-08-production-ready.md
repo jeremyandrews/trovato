@@ -11,7 +11,7 @@ sits in its own git repository, you have restored a backup and checked it, and
 | | |
 | :- | :- |
 | You need | Parts 1 to 7 finished, and `openssl` (any recent version) |
-| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 45 minutes |
 
@@ -83,7 +83,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -v "$PWD":/ritrovo:ro \
   -v ritrovo-index:/var/lib/ritrovo/index \
   -v ritrovo-uploads:/var/lib/ritrovo/uploads \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 What changed since Part 2:
@@ -415,7 +415,7 @@ docker run -d --name ritrovo-restore-kernel --network ritrovo -p 3001:3000 \
   -v "$PWD":/ritrovo:ro \
   -v ritrovo-restore-index:/var/lib/ritrovo/index \
   -v ritrovo-restore-uploads:/var/lib/ritrovo/uploads \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 It was ready two seconds after start on the test machine, with every plugin
@@ -529,7 +529,7 @@ that no longer exist.
 
 ### Pin the image
 
-You have run one image the whole tutorial, `nightly-f3daf40`, named by the
+You have run one image the whole tutorial, `nightly-cad74d6`, named by the
 kernel commit it was built from. Keep naming the exact image you run, and move
 to a new one on purpose. Ritrovo does this in `kernel-release.toml`, and its
 script `scripts/sync-kernel-release.sh` is the one way it moves the pin: it

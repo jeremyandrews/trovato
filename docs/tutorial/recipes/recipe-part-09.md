@@ -11,7 +11,7 @@
 ## Prerequisites
 
 - Part 8 finished: `ritrovo-kernel` created with `--env-file ../ritrovo.env`, admin `admin` / `ritrovo-tutorial-pw`.
-- Kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - Optional: an Anthropic API key, an OpenAI API key, or both. Every step works without one; the expected outputs below are the no-key ones unless marked.
 - Step 5 only: a Rust toolchain (`cargo install`), about 3 minutes of build time.
 - Run commands from inside the `ritrovo/` checkout.
@@ -167,7 +167,7 @@ echo 'RITROVO_OPENAI_API_KEY=sk-...' >> ../ritrovo.env
 `[CLI]`
 
 ```bash
-cargo install --git https://github.com/jeremyandrews/trovato.git --rev f3daf40cb86eddff3d74526bab2e2021ad8ccaa5 --locked trovato-mcp
+cargo install --git https://github.com/jeremyandrews/trovato.git --rev cad74d6509e115d9cd0005566843549be1c3a03a --locked trovato-mcp
 ```
 
 **Verify:** `trovato-mcp` is installed (two and a half minutes on the test machine).

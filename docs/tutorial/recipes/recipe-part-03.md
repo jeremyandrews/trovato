@@ -10,7 +10,7 @@
 
 ## Prerequisites
 
-- Part 2 finished: `ritrovo-kernel` running `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` with `TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates`, Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1` mounted at `/ritrovo`, the import done.
+- Part 2 finished: `ritrovo-kernel` running `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` with `TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates`, Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1` mounted at `/ritrovo`, the import done.
 - Two browser windows: a private window (visitor) and a normal window where you sign in as `admin` / `ritrovo-tutorial-pw`.
 - An image file on your machine, a PNG or JPEG under 10 MB (Step 6).
 

@@ -11,7 +11,7 @@ can compare and revert, and an entry in the audit log.
 | | |
 | :- | :- |
 | You need | Part 2 finished (Part 3 is not needed for this part) |
-| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 40 minutes |
 

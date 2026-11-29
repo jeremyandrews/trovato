@@ -10,7 +10,7 @@
 
 ## Prerequisites
 
-- Part 2 finished (Part 3 is not needed): kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`, Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`, the import done.
+- Part 2 finished (Part 3 is not needed): kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`, Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`, the import done.
 - Sign-in is limited to five attempts a minute from one address; a sixth answers "Too many requests" for 60 seconds. Use a separate browser profile for each of `admin`, `editor_alice` and `publisher_bob` (and `viewer_carol`), and one private window signed in as nobody for the visitor.
 
 ---

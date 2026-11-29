@@ -14,12 +14,12 @@ them by hand first is how you learn what they are.
 | | |
 | :- | :- |
 | You need | Docker, a web browser, and (from Part 2) a Rust toolchain |
-| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` (from Part 2) |
 | Time | about 30 minutes |
 
 The kernel image is the nightly build of the kernel's `main` branch at commit
-`f3daf40`. The tutorial runs that image and nothing else, so what you see
+`cad74d6`. The tutorial runs that image and nothing else, so what you see
 matches what the text says. Ritrovo's `kernel-release.toml` names an older
 nightly, `nightly-3a3572d`. This one is newer and fixes several forms the later
 parts use. Ritrovo's plugins are built for kernel API 0.106, and this kernel
@@ -52,7 +52,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e REDIS_URL=redis://ritrovo-redis:6379/0 \
   -e CRON_KEY=tutorial-cron-key \
   -e COOKIE_SECURE=never \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 Each setting is an environment variable:

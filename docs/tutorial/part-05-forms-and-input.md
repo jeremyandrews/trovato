@@ -9,7 +9,7 @@ each conference page counts down the days to its deadline.
 | | |
 | :- | :- |
 | You need | Part 4 finished, with the three accounts and content moderation on for conferences |
-| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 30 minutes |
 

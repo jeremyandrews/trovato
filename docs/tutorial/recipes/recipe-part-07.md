@@ -11,7 +11,7 @@
 ## Prerequisites
 
 - Parts 1 to 6 finished. Signed in as `admin` / `ritrovo-tutorial-pw`.
-- Kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 
 ---
 

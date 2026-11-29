@@ -12,7 +12,7 @@
 
 - Part 1 finished: containers `ritrovo-postgres`, `ritrovo-redis` and `ritrovo-kernel` on network `ritrovo`, admin `admin` / `ritrovo-tutorial-pw`, the `conference` type and three conferences.
 - A Rust toolchain from [rustup](https://rustup.rs).
-- Kernel image `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- Kernel image `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - Run every command after Step 1's `cd ritrovo` from inside `ritrovo/`.
 
 ---
@@ -86,7 +86,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -v "$PWD":/ritrovo:ro \
   -v ritrovo-index:/var/lib/ritrovo/index \
   -v ritrovo-uploads:/var/lib/ritrovo/uploads \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 Wait for `/health`, then list the plugins:

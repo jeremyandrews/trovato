@@ -14,7 +14,7 @@ the site without any change to the kernel.
 | | |
 | :- | :- |
 | You need | Part 1 finished, and a Rust toolchain from [rustup](https://rustup.rs) |
-| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 20 minutes, two of them waiting for the import |
 
@@ -176,7 +176,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -v "$PWD":/ritrovo:ro \
   -v ritrovo-index:/var/lib/ritrovo/index \
   -v ritrovo-uploads:/var/lib/ritrovo/uploads \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 The new settings:

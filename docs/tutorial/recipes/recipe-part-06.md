@@ -11,7 +11,7 @@
 ## Prerequisites
 
 - Parts 1 to 5 finished. `admin` / `ritrovo-tutorial-pw` and `viewer_carol` / `ritrovo-viewer-demo` exist.
-- Kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - A browser that can create a passkey.
 - Keep `admin` signed in in the normal window. Use a private window for the attendee and the others.
 - Registration allows 3 attempts an hour from one address; a failed validation counts as one.

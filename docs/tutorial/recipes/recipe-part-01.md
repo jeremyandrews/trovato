@@ -13,7 +13,7 @@
 - Docker and a web browser.
 - Port 3000 free on the host.
 - No containers named `ritrovo-postgres`, `ritrovo-redis` or `ritrovo-kernel`, and no Docker network named `ritrovo`.
-- Kernel image: `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`. Ritrovo is not needed until Part 2.
+- Kernel image: `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`. Ritrovo is not needed until Part 2.
 
 ---
 
@@ -46,7 +46,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e REDIS_URL=redis://ritrovo-redis:6379/0 \
   -e CRON_KEY=tutorial-cron-key \
   -e COOKIE_SECURE=never \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 ```bash

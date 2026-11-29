@@ -12,7 +12,7 @@
 
 - Parts 1 to 7 finished. Admin `admin` / `ritrovo-tutorial-pw`.
 - `openssl` (any recent version).
-- Kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - Run every command from inside the `ritrovo/` checkout. Files with secrets and backups go in its parent directory.
 - Port 3001 free on the host (Step 4).
 
@@ -57,7 +57,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -v "$PWD":/ritrovo:ro \
   -v ritrovo-index:/var/lib/ritrovo/index \
   -v ritrovo-uploads:/var/lib/ritrovo/uploads \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 Wait a few seconds, then:
@@ -234,7 +234,7 @@ docker run -d --name ritrovo-restore-kernel --network ritrovo -p 3001:3000 \
   -v "$PWD":/ritrovo:ro \
   -v ritrovo-restore-index:/var/lib/ritrovo/index \
   -v ritrovo-restore-uploads:/var/lib/ritrovo/uploads \
-  ghcr.io/jeremyandrews/trovato:nightly-f3daf40
+  ghcr.io/jeremyandrews/trovato:nightly-cad74d6
 ```
 
 ```bash

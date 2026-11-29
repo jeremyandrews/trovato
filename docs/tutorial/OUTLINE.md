@@ -33,8 +33,8 @@ every part:
 | | |
 | :- | :- |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
-| Kernel image | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
-| Kernel source | `jeremyandrews/trovato` at `f3daf40cb86eddff3d74526bab2e2021ad8ccaa5` (0.106.0) |
+| Kernel image | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
+| Kernel source | `jeremyandrews/trovato` at `cad74d6509e115d9cd0005566843549be1c3a03a` (0.106.0) |
 
 The reader runs the published image, never a kernel build. Ritrovo's plugins are
 built by the reader from source and reach the kernel through `PLUGINS_DIR`.
@@ -47,14 +47,14 @@ moving it, the speaker field never searched, the translate screen blanked the
 fields a translator left empty, Preview on a form with a Blocks field saved the
 item, the passkeys and sessions pages did nothing, and a file upload spent the
 form's token so the save after it failed. The first four were fixed on `main` in
-#371, whose merge is `f3daf40`; the last two were already fixed on `main`. Ritrovo's
-plugins are built for kernel API 0.106, which `f3daf40` serves, and they load
-on it unchanged. The tutorial names `nightly-f3daf40` until Ritrovo moves its pin
-past it, and then moves with Ritrovo.
+#371, and the first click on Save on a Blocks form and the Moderated list's
+Edit link in #372, whose merge is `cad74d6`; the last two were already fixed on
+`main`. Ritrovo's plugins are built for kernel API 0.106, which `cad74d6`
+serves, and they load on it unchanged. The image also carries #373, which lets
+a site import Ritrovo's `it.po` (Part 7). The tutorial names `nightly-cad74d6`
+until Ritrovo moves its pin past it, and then moves with Ritrovo.
 
-Features merged to kernel `main` after `f3daf40` are not in the image, so the
-tutorial cannot show them. FEATURE-MAP.md marks each one it lists as "not taught:
-after the pin" where that still holds.
+Every feature on kernel `main` at `cad74d6` is in the image.
 
 ## The arc
 

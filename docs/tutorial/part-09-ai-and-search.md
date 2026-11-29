@@ -12,7 +12,7 @@ says so.
 | | |
 | :- | :- |
 | You need | Part 8 finished. Optional: an Anthropic API key, an OpenAI API key, or both |
-| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 30 minutes, plus 3 minutes to build the MCP server if you want it |
 
@@ -363,7 +363,7 @@ machine and connects to the site's Postgres and Redis directly.
    and a half minutes on the test machine:
 
    ```bash
-   cargo install --git https://github.com/jeremyandrews/trovato.git --rev f3daf40cb86eddff3d74526bab2e2021ad8ccaa5 --locked trovato-mcp
+   cargo install --git https://github.com/jeremyandrews/trovato.git --rev cad74d6509e115d9cd0005566843549be1c3a03a --locked trovato-mcp
    ```
 
 2. **Reach the database and Redis.** Your containers publish neither. Create

@@ -11,7 +11,7 @@
 ## Prerequisites
 
 - Part 4 finished: accounts `editor_alice` / `ritrovo-editor-demo`, `publisher_bob` / `ritrovo-publisher-demo`, `viewer_carol` / `ritrovo-viewer-demo`, and content moderation on for conferences with the Part 4 permissions.
-- Kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - A browser profile per account and a private window for the visitor, as in Part 4.
 
 ---
