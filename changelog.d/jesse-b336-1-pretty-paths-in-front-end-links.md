@@ -14,3 +14,7 @@ caller added before: an aliased page linked from a gather row or a search
 result under `/it/` pointed at the default-language address, and an unaliased
 item's fallback link did too. The search form's own `action` had the same gap
 and now carries the prefix as well.
+
+Two more front-end links had the same defect: the redirect a comment form
+posts back to after a submission, and an item reference in a page-builder
+page. Both now resolve through the same helper too.
