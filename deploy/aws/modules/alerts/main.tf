@@ -75,7 +75,7 @@ locals {
     }
     audit-or-backup = {
       scope       = "regional"
-      description = "CloudTrail, a backup vault, a KMS key, a bucket's policy, a log group or the database's protection changed"
+      description = "CloudTrail, a backup vault, a KMS key, a bucket's policy, a log group or the database's settings changed"
       sources     = ["cloudtrail.amazonaws.com", "backup.amazonaws.com", "kms.amazonaws.com", "s3.amazonaws.com", "logs.amazonaws.com", "rds.amazonaws.com"]
       events      = local.tamper_events
     }
@@ -85,7 +85,7 @@ locals {
       sources     = ["events.amazonaws.com", "sns.amazonaws.com", "guardduty.amazonaws.com", "ec2.amazonaws.com", "kms.amazonaws.com"]
       events = [
         "DisableRule", "DeleteRule", "PutRule", "PutTargets", "RemoveTargets",
-        "DeleteTopic", "SetTopicAttributes", "SetSubscriptionAttributes", "AddPermission", "RemovePermission", "Unsubscribe",
+        "DeleteTopic", "SetTopicAttributes", "SetSubscriptionAttributes", "AddPermission", "RemovePermission", "Unsubscribe", "PutDataProtectionPolicy",
         "DisableKey", "ScheduleKeyDeletion", "PutKeyPolicy", "TagResource", "UntagResource",
         "UpdateDetector", "DeleteDetector", "CreateFilter", "UpdateFilter", "DeleteMembers",
         "CreateIPSet", "UpdateIPSet", "CreateTrustedEntitySet", "UpdateTrustedEntitySet",
@@ -203,6 +203,7 @@ locals {
     "AddUserToGroup", "CreateOpenIDConnectProvider", "AddClientIDToOpenIDConnectProvider",
     "UpdateOpenIDConnectProviderThumbprint", "CreateSAMLProvider", "UpdateSAMLProvider",
     "DeactivateMFADevice", "DeleteVirtualMFADevice",
+    "DetachRolePolicy", "DeleteRolePolicy", "DeleteRole",
   ]
   access_role_events = [
     "UpdateAssumeRolePolicy", "DeleteRole", "AttachRolePolicy", "DetachRolePolicy", "PutRolePolicy",
@@ -212,12 +213,12 @@ locals {
   tamper_events = [
     "StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors", "PutInsightSelectors",
     "DeleteBackupVault", "DeleteBackupVaultLockConfiguration", "PutBackupVaultLockConfiguration", "DeleteRecoveryPoint",
-    "PutBackupVaultAccessPolicy", "DeleteBackupVaultAccessPolicy", "DeleteBackupPlan", "UpdateBackupPlan",
+    "PutBackupVaultAccessPolicy", "DeleteBackupVaultAccessPolicy", "DeleteBackupPlan", "UpdateBackupPlan", "DeleteBackupSelection",
     "ScheduleKeyDeletion", "DisableKey", "PutKeyPolicy", "TagResource", "UntagResource",
     "DeleteBucketPolicy", "PutBucketPolicy", "DeleteBucketPublicAccessBlock", "PutBucketPublicAccessBlock",
     "PutBucketAcl", "PutObjectAcl", "PutBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication",
     "PutBucketVersioning", "PutObjectLockConfiguration", "PutAccountPublicAccessBlock", "DeleteAccountPublicAccessBlock",
-    "DeleteLogGroup", "PutRetentionPolicy", "DeleteDBInstance",
+    "DeleteLogGroup", "PutRetentionPolicy", "DeleteDBInstance", "ModifyDBInstance",
   ]
 }
 

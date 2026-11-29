@@ -1,7 +1,9 @@
 -- One site's database and roles (README, Adding a site). Run by the
--- add-site Job as the RDS master user, with psql variables db, owner,
--- owner_password, app, app_password. Safe to run again: it creates what is
--- missing and sets the passwords and memberships to what they should be.
+-- add-site Job as the RDS master user, with psql variables db, owner and
+-- app, and the passwords in the environment (OWNER_PASSWORD, APP_PASSWORD),
+-- read with \getenv so they are never on a command line. Safe to run
+-- again: it creates what is missing and sets the passwords and memberships
+-- to what they should be. An empty or missing password stops it first.
 --
 -- The owner role owns the database, its schema and everything in it. The
 -- servers log in as an app role (`<site>_app_a`; rotation alternates with
@@ -13,6 +15,21 @@
 -- from `_a` to `_b` changes no ownership. The two logins exist for rotation,
 -- not to fence the servers off from the schema.
 \set ON_ERROR_STOP on
+\getenv owner_password OWNER_PASSWORD
+\getenv app_password APP_PASSWORD
+\if :{?owner_password}
+\else
+  \set owner_password ''
+\endif
+\if :{?app_password}
+\else
+  \set app_password ''
+\endif
+SELECT :'owner_password' <> '' AND :'app_password' <> '' AS passwords_set \gset
+\if :passwords_set
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'OWNER_PASSWORD and APP_PASSWORD must be set'; END $$;
+\endif
 
 SELECT format('CREATE ROLE %I LOGIN', :'owner')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'owner') \gexec

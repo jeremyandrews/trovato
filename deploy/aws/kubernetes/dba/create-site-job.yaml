@@ -64,8 +64,7 @@ spec:
             - -c
             - >-
               psql "host=${DB_HOST} dbname=postgres sslmode=verify-full sslrootcert=/etc/rds-ca/ca.pem"
-              -v db=${DB_NAME} -v owner="$OWNER" -v owner_password="$OWNER_PASSWORD"
-              -v app="$APP" -v app_password="$APP_PASSWORD"
+              -v db=${DB_NAME} -v owner="$OWNER" -v app="$APP"
               -f /sql/create-site.sql
           env:
             - name: PGUSER

@@ -251,6 +251,7 @@ data "aws_iam_policy_document" "guardrails" {
       "sns:AddPermission",
       "sns:RemovePermission",
       "sns:Unsubscribe",
+      "sns:PutDataProtectionPolicy",
     ]
     resources = [
       "arn:${local.partition}:events:*:*:rule/trovato-*",

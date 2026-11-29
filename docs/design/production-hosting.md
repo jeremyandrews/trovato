@@ -178,7 +178,10 @@ tofu would wait for one and fail the apply.
   (one per zone; 1 to 2 asleep, decision 14), a PodDisruptionBudget of
   `maxUnavailable: 1` (part 2: `minAvailable: 1` would block every node drain
   while asleep with one replica, until Auto Mode forced it), topology spread
-  across zones;
+  across zones that refuses to place pods more than one zone apart
+  (`DoNotSchedule`, round 6: with `ScheduleAnyway`, consolidation could pack
+  every server into one zone; during a zone outage a replacement pod for
+  that zone waits, and the other zones serve);
   Auto Mode adds and removes nodes for the pods. `DATABASE_MAX_CONNECTIONS=10`
   per pod (decision 3 sizes the database for the maximum).
 
@@ -464,7 +467,13 @@ store.
   policy or ACL action. `trovato files migrate-to-s3` runs as a one-off Job
   under the same role. `trovato-migrate`: read `db-owner` only. `external-secrets`: read `trovato/*` only. The drill
   role: restore into and delete `drill-*` instances only. No pod has any
-  permission over IAM, KMS key policy, backups or logs.
+  permission over IAM, KMS key policy, backups or logs. Every Pod Identity
+  role trusts this account's cluster only: `aws:RequestTag/eks-cluster-arn`
+  must be the cluster's ARN, the session tag AWS documents for limiting the
+  clusters that may use a role
+  (https://docs.aws.amazon.com/eks/latest/userguide/pod-id-role.html), so an
+  association made on another cluster in the account gets nothing (round 6;
+  proved by the first pod in scratch, README).
 - **The provider can be breached.** No long lived key anywhere but one: pods use Pod
   Identity; CI reaches AWS through GitHub OIDC (`token.actions.githubusercontent.com`)
   assuming a role whose trust policy names this repository and the `main`
@@ -954,7 +963,8 @@ by the management account (consolidated billing).
   production and borrow the exemption; any change to it pages, whoever
   makes it. The alert rules and topics are kept the same way
   (`KeepTheAlarms`): only the admins' role and the access role may change or
-  remove them or their subscriptions. So are the topics' KMS keys (tagged
+  remove them or their subscriptions, or set a data protection policy on a
+  topic (one that denies every message would stop all publishing, round 6). So are the topics' KMS keys (tagged
   `TrovatoAlerts`, `KeepTheAlarmKeys`: a disabled key would silence both
   topics and could not page about itself), GuardDuty's detector, filters and
   trusted lists (a trusted list suppresses every finding about what it
@@ -1178,6 +1188,15 @@ argument is worth rechecking then.
     the VPC and load balancer are IPv4 only; they are kept so that turning
     on dual stack needs no security group change. All five EKS control
     plane log types stay on (trivy AVD-AWS-0038 asks for all five).
+  - `lib.sh` derives the SES SMTP password with `openssl dgst -mac HMAC`,
+    so the secret access key and the signing keys derived from it are on
+    openssl's command line while `init-secrets.sh` or `rotate-smtp-key.sh`
+    runs, visible to other users of the operator's machine. The scripts run
+    on the operator's own laptop, which other users do not share, and
+    the key can only send mail from the NAT address. Deriving it without a
+    command line needs a tool beyond the standard set (a Rust helper, part 3).
+    The database passwords, by contrast, reach `create-site.sql` through
+    the environment (`\getenv`), not psql's command line (round 6).
 - (Part 2) One critical trivy finding is accepted: the EKS API endpoint is
   public, limited to the admins' networks (decision 13). The README's "Making
   the API private" turns it off if Jeremy prefers a VPN.
@@ -1308,15 +1327,19 @@ the pull request.
   stay on the same image; a named release; a rollback whose rollout times
   out, run again, is refused rather than rolling forward; a tag is refused;
   deploying the running release again keeps the release before as the way
-  back; a rollout that does not finish fails; 35 checks, of which round 1's
-  scripts fail 11; always recording the previous image fails 4). Removing the migration from `deploy.sh`
+  back; a rollout that does not finish fails; a cluster it cannot ask fails
+  with nothing applied and the way back kept (round 6: it had read as a first
+  release); 39 checks, of which round 1's scripts fail 15; always recording
+  the previous image fails 4). Removing the migration from `deploy.sh`
   fails 7 of them; ignoring its failure fails 4. `check_site` at its
   boundaries and the reserved names (17); `has_value`, where an AWS error
   ends the script rather than reading as an empty secret, against a stand-in
   that answers only the exact query (4); `init-secrets.sh` against a stand-in
   `aws` that holds the Valkey token state: a first run rotates then sets, a
   rerun after either step finishes without a refused SET, stray SMTP keys
-  are deleted before a new one (18; the script before round 4 fails 6); the
+  are deleted before a new one, and every token sent to the cluster is the
+  stored one (22; the script before round 4 fails 6, sending a fresh random
+  token instead fails 4); the
   SMTP password of a made-up key against a value computed separately with
   Perl's Digest::SHA, and a failing `xxd` is an error (2); the static key check against `aws configure set`
   with a profile, a credentials file written by a step, a `#` earlier on
@@ -1331,7 +1354,8 @@ the pull request.
   `tofu output` fails without them), and the alert topics' key lets EventBridge
   in with no condition (round 5 found that the `aws:SourceAccount` condition
   added in round 3 would have stopped every alert; AWS does not support it
-  there).
+  there), and `sns:PutDataProtectionPolicy` is both refused by the guardrails
+  and watched (round 6).
 - Removed: the unit tests of the deleted `ImageStyleService` disk helpers
   (`cache_path_construction`, `cache_path_traversal_detected`,
   `normalize_path_resolves_parent_components`,
@@ -1348,9 +1372,10 @@ the pull request.
   does: each login's own works, a wrong one is refused, a rerun sets a new
   one), and no role reaches another site, each refusal checked for its
   reason (decision 3), and neither the app (with `SET ROLE NONE`) nor the owner
-  can create a database or role. 28 checks; giving the app CREATEDB and
-  CREATEROLE fails 2. The first version of the SQL fails it;
-  without the app's membership in the owner 19 checks fail (its CONNECT
+  can create a database or role, and a missing password stops the script
+  before any role is made. 30 checks; giving the app CREATEDB and
+  CREATEROLE fails 2, and dropping the password check fails 2. The first version of the SQL fails it;
+  without the app's membership in the owner 21 checks fail (its CONNECT
   comes through the membership); without the
   PASSWORD clauses most fail. Review round 2 found four checks that could
   not fail and round 3 found that passwords were never checked (the image

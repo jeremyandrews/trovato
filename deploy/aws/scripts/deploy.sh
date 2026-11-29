@@ -38,7 +38,9 @@ echo "== rolling out"
 # Keep the committed manifest in step, so a later apply of the directory
 # does not put the old image back.
 sed -i.bak -E "s#^( +image: ).*#\1$image#" "$dir/50-deployment.yaml" && rm -f "$dir/50-deployment.yaml.bak"
-if kubectl -n "$site" get deployment trovato >/dev/null 2>&1; then
+# A cluster it cannot ask stops it: read as "no Deployment", it would apply
+# the manifest over the running one and lose the way back.
+if site_has "$site" deployment; then
     # The image this replaces, for rollback.sh: a restart (a new SMTP key, a
     # new secret) makes a revision with the same image, so "the previous
     # revision" is not the previous release.

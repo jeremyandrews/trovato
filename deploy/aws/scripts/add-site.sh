@@ -7,7 +7,8 @@
 #
 # Safe to run again: secrets with a value are kept, the database step
 # creates only what is missing, manifests are applied, and the release is
-# deployed by deploy.sh. Needs tofu, aws, kubectl, jq, openssl and curl.
+# deployed by deploy.sh (with the image the site already runs, once it has
+# servers). Needs tofu, aws, kubectl, jq, openssl and curl.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu aws kubectl jq openssl curl awk
@@ -16,6 +17,13 @@ site="${1:-}"
 image="${2:-}"
 [[ -n "$site" && -n "$image" ]] || die "usage: $0 <site> <image@sha256:digest>"
 check_site "$site"
+# Run again on a site that has servers, it must name the release they run:
+# another image would go through deploy.sh and roll the site back (or
+# forward) unasked. deploy.sh and rollback.sh change releases.
+if site_has "$site" deployment; then
+    running="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    [[ "$running" == "$image" ]] || die "$site runs $running: name that image to run add-site.sh again, or use deploy.sh to change the release"
+fi
 
 json="$(install_json)"
 s="$(jq -e --arg s "$site" '.sites[$s]' <<<"$json")" || die "no site '$site' in envs/$TROVATO_ENV/terraform.tfvars: add it and apply first"

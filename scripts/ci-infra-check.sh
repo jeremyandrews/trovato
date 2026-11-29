@@ -88,8 +88,16 @@ step "shellcheck deploy/aws/scripts"
 shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh
 # The alert topics' key must let EventBridge in with no condition: AWS does
 # not support aws:Source* conditions there, and one would stop every alert.
-if awk '/Sid += "EventBridge"/ { inside = 1 } inside && /Condition/ { found = 1 } inside && /^      },?$/ { inside = 0 } END { exit !found }' "$AWS"/modules/alerts/main.tf; then
-    echo "modules/alerts: the EventBridge statement of the topic key has a Condition" >&2
+if ! grep -qE 'Sid += "EventBridge"' "$AWS"/modules/alerts/main.tf ||
+    awk '/Sid += "EventBridge"/ { inside = 1 } inside && /Condition/ { found = 1 } inside && /^      },?$/ { inside = 0 } END { exit !found }' "$AWS"/modules/alerts/main.tf; then
+    echo "modules/alerts: the topic key needs an EventBridge statement, with no Condition" >&2
+    exit 1
+fi
+# A data protection policy on an alert topic can refuse every publish, so
+# only an operator may set one (the guardrails) and setting one is watched.
+if ! awk '/sid += "KeepTheAlarms"/ { inside = 1 } inside && /"sns:PutDataProtectionPolicy"/ { found = 1 } inside && /^  }$/ { inside = 0 } END { exit !found }' "$AWS"/envs/management/main.tf ||
+    ! grep -q '"Unsubscribe", "PutDataProtectionPolicy"' "$AWS"/modules/alerts/main.tf; then
+    echo "sns:PutDataProtectionPolicy must be in KeepTheAlarms and in the alerting watch" >&2
     exit 1
 fi
 # Every tofu call on an environment names the state variables: the backend

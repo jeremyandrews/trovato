@@ -448,7 +448,8 @@ case "$1 $2" in
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
     fi ;;
   "get deployment")
-    [ -e "$s/image" ] || exit 1
+    case "$*" in *"-o name"*) [ ! -e "$s/unreachable" ] || { echo "Unable to connect to the server" >&2; exit 1; } ;; esac
+    [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     case "$*" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
       *jsonpath*) cat "$s/image" ;;
@@ -463,6 +464,8 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$WORK/dep/bin/kubectl"
+# No real waits: a Job that never finishes fails in a moment, not 15 minutes.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
 mkdir -p "$WORK/dep/sites/blog" "$WORK/dep/state"
 printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/blog/migrate-job.yaml.template"
 printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/blog/50-deployment.yaml"
@@ -505,9 +508,27 @@ has "deploy: the retry runs its image" "$WORK/dep/retried" "image: $V3"
 expect "deploy: the running release again" 0 dep deploy.sh blog "$V3"
 dep_state same
 has "deploy: keeps the release before as the way back" "$WORK/dep/same" "previous: $V2"
+touch "$WORK/dep/state/unreachable"
+expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh blog "$V2"
+dep_state unreachable
+has "deploy: and leaves the running image" "$WORK/dep/unreachable" "image: $V3"
+has "deploy: and the way back" "$WORK/dep/unreachable" "previous: $V2"
+expect "deploy: and applies nothing" 1 grep -q "applied deployment" "$WORK/dep/unreachable"
+rm "$WORK/dep/state/unreachable"
 touch "$WORK/dep/state/stuck"
 expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh blog "$V3"
 rm "$WORK/dep/state/stuck"
+
+# add-site.sh run again on a site with servers: another image is refused
+# before anything is touched (tofu and aws stand-ins log any call).
+mkdir -p "$WORK/add/bin"
+for c in tofu aws; do printf '#!/usr/bin/env bash\necho "%s $*" >> "$DEP_STATE/log"\nexit 1\n' "$c" > "$WORK/add/bin/$c"; chmod +x "$WORK/add/bin/$c"; done
+add_site() { PATH="$WORK/add/bin:$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/add-site.sh" "$@"; }
+: > "$WORK/dep/state/log"
+expect "add-site: again with another image fails" 1 add_site blog "$V1"
+dep_state add
+has "add-site: and the site keeps its release" "$WORK/dep/add" "image: $V3"
+expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied|set image)" "$WORK/dep/add"
 
 # A restart (a new SMTP key) makes a revision with the same image, so the
 # revision before is the same release: rollback must go to the release
@@ -537,6 +558,10 @@ expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.
 
 # ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
 site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
+scratch_site() { ( export TROVATO_ENV=scratch TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
+expect "site: scratch takes the site scratch" 0 scratch_site scratch
+expect "site: scratch refuses a production name" 1 scratch_site trovato-rs
+expect "site: production refuses the name scratch" 1 site_name scratch
 expect "site: three characters pass" 0 site_name abc
 expect "site: twenty characters pass" 0 site_name abcdefghij0123456789
 expect "site: a hyphen inside passes" 0 site_name trovato-rs
@@ -611,6 +636,7 @@ case "$1 $2" in
   "elasticache modify-replication-group")
     f=$(arg --cli-input-yaml "$@"); strategy=$(sed -nE 's/^AuthTokenUpdateStrategy: //p' "${f#file://}")
     echo "modify $strategy" >> "$s/log"
+    echo "sent $strategy $(sed -nE 's/^AuthToken: "?([^"]*)"?$/\1/p' "${f#file://}")" >> "$s/log"
     case "$strategy $(cat "$s/auth")" in
       "ROTATE "*) echo optional > "$s/auth" ;;
       "SET optional") echo required > "$s/auth" ;;
@@ -642,6 +668,13 @@ init() {
     INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
     "$ROOT/deploy/aws/scripts/init-secrets.sh"
 }
+# sent_is_stored <file> <n>: n tokens went to the cluster, each the stored one.
+sent_is_stored() {
+  local stored sent
+  stored=$(sed -n 's/^token: //p' "$1")
+  sent=$(sed -n 's/^log: sent [A-Z]* //p' "$1")
+  [ -n "$stored" ] && [ "$(printf '%s\n' "$sent" | grep -c .)" -eq "$2" ] && [ -z "$(printf '%s\n' "$sent" | grep -vxF "$stored")" ]
+}
 init_state() { # init_state <name>: the log and the redis secret's fields
   { sed 's/^/log: /' "$WORK/init/state/log"
     jq -r '"required: \(.required)", "token: \(.token)"' "$WORK/init/state/secret-trovato_shared_redis" 2>/dev/null || true; } > "$WORK/init/$1"
@@ -653,6 +686,7 @@ expect "init: the token is made optional, then required" 0 before "$WORK/init/ne
 expect "init: the token is stored before the cluster is touched" 0 before "$WORK/init/new" "log: put trovato/shared/redis" "log: modify ROTATE"
 has "init: the secret records that the token is required" "$WORK/init/new" "required: true"
 has "init: an SMTP key is made" "$WORK/init/new" "log: create key"
+expect "init: the cluster gets the stored token, at ROTATE and at SET" 0 sent_is_stored "$WORK/init/new" 2
 expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" mail
 init_state again
 expect "init: and sends no SET to a token already required" 1 grep -q modify "$WORK/init/again"
@@ -664,9 +698,12 @@ has "init: with SET only" "$WORK/init/rotated" "log: modify SET"
 expect "init: and no second ROTATE" 1 grep -q "modify ROTATE" "$WORK/init/rotated"
 has "init: with the same token" "$WORK/init/rotated" "token: T1"
 has "init: then records it required" "$WORK/init/rotated" "required: true"
+has "init: and SET sends the stored token" "$WORK/init/rotated" "log: sent SET T1"
 expect "init: a run that stopped before ROTATE, token stored" 0 init none "{\"token\":\"T1\",\"required\":false}" ""
 init_state stored
 has "init: rotates in the stored token, not a new one" "$WORK/init/stored" "token: T1"
+has "init: ROTATE sends the stored token" "$WORK/init/stored" "log: sent ROTATE T1"
+has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
 expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
 init_state stray
 expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"

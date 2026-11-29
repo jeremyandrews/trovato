@@ -49,6 +49,15 @@ check_site() {
         default | dba | shared | external-secrets | trovato-dba | kube-* | eks-* | amazon-* | aws-*)
             die "'$1' is a name the platform uses itself (modules/site)" ;;
     esac
+    # deploy/aws/sites/<site> is shared by every environment: a scratch site
+    # with a production site's name would overwrite its committed manifests.
+    # Scratch has the one site, `scratch` (not committed); production never
+    # takes that name.
+    if [[ "$TROVATO_ENV" == scratch && "$1" != scratch ]]; then
+        die "scratch's only site is 'scratch' (deploy/aws/sites/ is shared with production)"
+    elif [[ "$TROVATO_ENV" != scratch && "$1" == scratch ]]; then
+        die "'scratch' is the scratch environment's site"
+    fi
 }
 
 # `tofu output -json install` once per run (reads the state: needs AWS).

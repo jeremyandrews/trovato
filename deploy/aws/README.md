@@ -334,8 +334,8 @@ cluster's nodes can reach it), and `add-site.sh` refuses to start a site.
 Safe to run again: it finishes a run that stopped partway.
 
 Then the first site, with an image already in its ECR repository (CI pushes
-it, section 3: do its steps 3 and 4 first, the CI push role and the
-repository's branch and tag rules, then push a release):
+it, section 3: do its step 3 first, the CI push role and the repository's
+branch and tag rules, then push a release):
 
 ```sh
 deploy/aws/scripts/add-site.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
@@ -346,6 +346,10 @@ them in Cloudflare (CNAME, **DNS only**), wait a few minutes, and run it
 again. At the end it prints the load balancer's name: in Cloudflare, point
 each host name at it (CNAME, **proxied**), with SSL/TLS set to **Full
 (strict)**. Commit `deploy/aws/sites/trovato-rs/`.
+
+Run again later (after a stop half way, or to re-render), name the image the
+site runs: once it has servers, `add-site.sh` refuses any other, which would
+change the release (that is `deploy.sh`'s job, section 4).
 
 ### Step 10. GitHub (when the enterprise exists)
 
@@ -790,10 +794,10 @@ for addon in metrics-server aws-efs-csi-driver; do
 done
 ```
 
-Then the same for `envs/eu-south-1-prod`. The control plane upgrade takes
-about 15 minutes with no downtime; Auto Mode then replaces the nodes, one at
-a time, within the PodDisruptionBudget. (with
-`--cluster-name trovato` and `AWS_PROFILE=trovato-prod`).
+Then the same for `envs/eu-south-1-prod` (with `--cluster-name trovato`
+and `AWS_PROFILE=trovato-prod`). The control plane upgrade takes about 15
+minutes with no downtime; Auto Mode then replaces the nodes, one at a time,
+within the PodDisruptionBudget.
 
 ## 11. Making the API private
 
@@ -827,8 +831,15 @@ deploy/aws/scripts/add-site.sh scratch 111122223333.dkr.ecr.eu-south-1.amazonaws
 
 The image must be in scratch's own repository (its URL is in
 `tofu -chdir=deploy/aws/envs/scratch output -var-file=../../state.tfvars -json install`):
-set up scratch's CI push role as in section 3, steps 3 and 4, with scratch's
+set up scratch's CI push role as in section 3, step 3, with scratch's
 outputs, and push a release to it.
+
+What scratch proves before production first relies on it: the site's pods
+start and read their secrets and files (every Pod Identity role requires the
+cluster's ARN in the session tag `eks-cluster-arn`; a pod refused its role
+here means that condition is wrong, so take it out of
+`modules/eks/main.tf` and record it), and the sleep and wake switches
+(section 5).
 
 It starts at the sleep profile (`envs/scratch/profile.auto.tfvars`), about
 $285 a month while it exists. Destroy it when done. If it was woken, put it

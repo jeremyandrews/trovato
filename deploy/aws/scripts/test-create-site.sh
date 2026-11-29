@@ -26,9 +26,16 @@ as() {
     shift 2
     docker exec -e PGPASSWORD="$user" "$NAME" psql -h 127.0.0.1 -U "$user" -d "$db" -X -q -v ON_ERROR_STOP=1 -At "$@"
 }
+# psql as the master, with the passwords in the environment as the Job has
+# them: owner password, app password; extra args follow.
+master_sql() {
+    local owner_pw="$1" app_pw="$2"
+    shift 2
+    docker exec -e PGPASSWORD=master -e OWNER_PASSWORD="$owner_pw" -e APP_PASSWORD="$app_pw" "$NAME" psql -h 127.0.0.1 -U master -d postgres -X -q -v ON_ERROR_STOP=1 -At "$@"
+}
 # A site as the master: db, owner, app.
 site() {
-    as master postgres -v db="$1" -v owner="$2" -v owner_password="$2" -v app="$3" -v app_password="$3" -f /create-site.sql >/dev/null
+    master_sql "$2" "$3" -v db="$1" -v owner="$2" -v app="$3" -f /create-site.sql >/dev/null
 }
 expect() {
     local label="$1" want="$2"
@@ -91,9 +98,11 @@ expect "_a still logs in with its own" "1" as site_a_app_a site_a -c "SELECT 1"
 refused "a wrong password is refused" "password authentication failed" docker exec -e PGPASSWORD=wrong "$NAME" psql -h 127.0.0.1 -U site_a_app_a -d site_a -X -At -c "SELECT 1"
 # A rerun sets the password it is given (a rotation re-runs it for a login).
 site site_c site_c_owner site_c_app_a
-as master postgres -v db=site_c -v owner=site_c_owner -v owner_password=site_c_owner -v app=site_c_app_a -v app_password=changed -f /create-site.sql >/dev/null
+master_sql site_c_owner changed -v db=site_c -v owner=site_c_owner -v app=site_c_app_a -f /create-site.sql >/dev/null
 expect "a rerun sets the new password" "1" docker exec -e PGPASSWORD=changed "$NAME" psql -h 127.0.0.1 -U site_c_app_a -d site_c -X -At -c "SELECT 1"
 refused "and the old one no longer works" "password authentication failed" as site_c_app_a site_c -c "SELECT 1"
+refused "a missing password stops the script" "OWNER_PASSWORD and APP_PASSWORD must be set" master_sql site_d_owner "" -v db=site_d -v owner=site_d_owner -v app=site_d_app_a -f /create-site.sql
+expect "and it creates no role" "0" as master postgres -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'site_d%'"
 
 refused "a site's app cannot connect to another site's database" "permission denied for database" as site_b_app_a site_a -c "SELECT 1"
 refused "a site's owner cannot connect to another site's database" "permission denied for database" as site_b_owner site_a -c "SELECT 1"

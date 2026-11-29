@@ -206,7 +206,13 @@ locals {
       Effect    = "Allow"
       Principal = { Service = "pods.eks.amazonaws.com" }
       Action    = ["sts:AssumeRole", "sts:TagSession"]
-      Condition = { StringEquals = { "aws:SourceAccount" = var.account_id } }
+      # This cluster only: Pod Identity tags each session with the cluster's
+      # ARN, and AWS documents that tag for limiting the clusters that may use
+      # a role (https://docs.aws.amazon.com/eks/latest/userguide/pod-id-role.html).
+      Condition = { StringEquals = {
+        "aws:SourceAccount"              = var.account_id
+        "aws:RequestTag/eks-cluster-arn" = aws_eks_cluster.this.arn
+      } }
     }]
   })
 }
