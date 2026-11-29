@@ -28,10 +28,16 @@ async fn text(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// A page's CSRF token, carrying the session cookies forward.
-async fn csrf(app: &TestApp, cookies: &str, page: &str) -> (String, String) {
+/// The body of the moderation list's row button posting to `action`, as the
+/// list serves it, with the session cookies carried forward.
+async fn row_button(app: &TestApp, cookies: &str, action: &str) -> (String, String) {
     let response = app
-        .request_with_cookies(Request::get(page).body(Body::empty()).unwrap(), cookies)
+        .request_with_cookies(
+            Request::get("/admin/content/comments")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
         .await;
     let fresh = extract_cookies(&response);
     let cookies = if fresh.is_empty() {
@@ -39,20 +45,15 @@ async fn csrf(app: &TestApp, cookies: &str, page: &str) -> (String, String) {
     } else {
         fresh
     };
-    let html = text(response).await;
-    let token = ["name=\"csrf-token\" content=\"", "name=\"_token\" value=\""]
-        .iter()
-        .find_map(|marker| {
-            html.find(marker).map(|start| {
-                html[start + marker.len()..]
-                    .split('"')
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-        })
-        .expect("a CSRF token on the page");
-    (cookies, token)
+    let html = text(response).await.replace("&#x2F;", "/");
+    let needle = format!(r#"action="{action}""#);
+    let body = (1..)
+        .map(|n| format!("row-action-{n}"))
+        .take_while(|id| common::form_in(&html, id).is_some())
+        .find(|id| common::form_in(&html, id).is_some_and(|f| f.contains(&needle)))
+        .map(|id| common::served_fields(&html, &id))
+        .unwrap_or_else(|| panic!("no row button posting to {action}"));
+    (cookies, body)
 }
 
 async fn setup(app: &TestApp) {
@@ -170,15 +171,13 @@ fn a_held_comment_notifies_once_when_approved_and_never_before() {
             )
             .await;
         for action in ["approve", "unpublish", "approve"] {
-            let (cookies, token) = csrf(&app, &admin_cookies, "/admin/content/comments").await;
+            let path = format!("/admin/content/comments/{comment}/{action}");
+            let (cookies, body) = row_button(&app, &admin_cookies, &path).await;
             let response = app
                 .request_with_cookies(
-                    Request::post(format!("/admin/content/comments/{comment}/{action}"))
+                    Request::post(&path)
                         .header("content-type", "application/x-www-form-urlencoded")
-                        .body(Body::from(format!(
-                            "_token={}",
-                            urlencoding::encode(&token)
-                        )))
+                        .body(Body::from(body))
                         .unwrap(),
                     &cookies,
                 )

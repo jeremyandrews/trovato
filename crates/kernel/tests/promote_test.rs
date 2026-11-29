@@ -137,8 +137,8 @@ async fn flags(app: &TestApp, id: Uuid) -> (i16, i16) {
 async fn bulk(app: &TestApp, cookies: &str, ip: &str, action: &str, id: Uuid) -> StatusCode {
     let (_, page) = get(app, cookies, "/admin/content", ip).await;
     let body = format!(
-        "_token={}&action={action}&ids%5B%5D={id}",
-        urlencoding::encode(&token_in(&page))
+        "{}&action={action}&ids%5B%5D={id}",
+        common::form_fields(&page, "admin_content_bulk")
     );
     post_form(app, cookies, "/admin/content/bulk", body, ip).await
 }

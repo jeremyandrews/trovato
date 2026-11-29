@@ -24,6 +24,8 @@ const TYPE: &str = "b158_revisions";
 /// The two permissions, by name, as a role grants them.
 const VIEW_REVISIONS: &str = "view revisions";
 const DELETE_REVISIONS: &str = "delete revisions";
+/// The form on the page that confirms a revision delete.
+const DELETE_FORM: &str = "item_revision_delete";
 
 async fn body_string(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
@@ -201,12 +203,12 @@ fn the_list_marks_the_current_revision_and_deletes_a_past_one() {
             "the current row offers no Delete"
         );
 
-        let token = token_after(&html, &delete_oldest);
+        let (_, confirm_html) = get(app, &cookies, &delete_oldest).await;
         let status = post_form(
             app,
             &cookies,
             &delete_oldest,
-            format!("_token={}", urlencoding::encode(&token)),
+            common::form_fields(&confirm_html, DELETE_FORM),
         )
         .await;
         assert!(status.is_redirection(), "delete refused: {status}");
@@ -253,7 +255,10 @@ fn view_revisions_opens_the_history_without_edit_access() {
         let (status, html) = get(app, &reader, &format!("/item/{id}/revisions")).await;
         assert_eq!(status, StatusCode::OK, "view revisions reads the history");
         assert!(html.contains("History probe one"));
-        assert!(!html.contains("/revert/"), "no Revert without edit access");
+        assert!(
+            !html.contains("/revert/") && !html.contains("&#x2F;revert&#x2F;"),
+            "no Revert without edit access"
+        );
         assert!(
             !html.contains("/delete\""),
             "no Delete without delete revisions"
@@ -333,12 +338,15 @@ fn deleting_a_revision_needs_delete_revisions_and_delete_access() {
             confirm_html.contains("History probe one"),
             "confirm page names the revision being deleted"
         );
-        let token = token_after(&confirm_html, &path);
+        assert!(
+            confirm_html.contains("data-form-service"),
+            "the confirm page's form is built by the kernel"
+        );
         let status = post_form(
             app,
             &cookies,
             &path,
-            format!("_token={}", urlencoding::encode(&token)),
+            common::form_fields(&confirm_html, DELETE_FORM),
         )
         .await;
         assert!(status.is_redirection(), "delete refused: {status}");

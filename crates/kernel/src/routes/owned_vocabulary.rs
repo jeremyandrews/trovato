@@ -32,9 +32,7 @@ use crate::models::{Category, Tag};
 use crate::state::AppState;
 
 use super::admin_taxonomy::{self, TermForm, TermUrls};
-use super::helpers::{
-    CsrfOnlyForm, render_admin_template, render_forbidden, render_not_found, require_login,
-};
+use super::helpers::{render_admin_template, render_forbidden, render_not_found, require_login};
 
 /// Routes for every owner the loaded plugins declare.
 pub fn router(state: &AppState) -> Router<AppState> {
@@ -296,7 +294,7 @@ async fn delete(
     State(state): State<AppState>,
     session: Session,
     Path(params): Params,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(form): Form<TermForm>,
 ) -> Response {
     let (category, urls) = match admit_vocabulary(&owner, &state, &session, &params).await {
         Ok(found) => found,
@@ -304,7 +302,7 @@ async fn delete(
     };
     let term = params.get("term").map(String::as_str).unwrap_or("");
     match term_of(&state, &category, term).await {
-        Ok(tag) => admin_taxonomy::term_delete(&state, &session, &tag, &form.token, &urls).await,
+        Ok(tag) => admin_taxonomy::term_delete(&state, &session, &tag, form, &urls).await,
         Err(refusal) => refusal,
     }
 }

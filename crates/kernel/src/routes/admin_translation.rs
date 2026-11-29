@@ -7,18 +7,22 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use serde::Deserialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::content::TranslationRefused;
-use crate::form::csrf::generate_csrf_token;
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
+use crate::models::User;
 use crate::state::AppState;
 
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
 use super::helpers::{
-    CsrfOnlyForm, render_admin_template, render_not_found, render_server_error, require_csrf,
-    require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
 };
+
+/// The form that writes one language's translation of an item.
+const TRANSLATION_FORM_ID: &str = "content_translation_form";
 
 /// Session key for flash messages on the translation screens.
 const TRANSLATION_FLASH_KEY: &str = "translation_admin_flash";
@@ -36,23 +40,6 @@ pub fn router() -> Router<AppState> {
             post(translation_delete),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
-}
-
-/// Translation form data.
-///
-/// `fields` is the item's translatable field values, flattened the way
-/// `ContentFormData` flattens a content type's own fields: the names are not
-/// known at compile time because they come from the content type.
-#[derive(Debug, Deserialize)]
-struct TranslationFormData {
-    #[serde(rename = "_token")]
-    token: String,
-    #[serde(rename = "_form_build_id")]
-    #[allow(dead_code)]
-    form_build_id: String,
-    title: String,
-    #[serde(flatten)]
-    fields: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// List available translations for an item.
@@ -132,10 +119,56 @@ async fn translation_edit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
+    translation_page(&state, &session, &user, id, &lang, None, &[]).await
+}
 
+/// The translatable fields of `content_type`: its `Text` and `TextLong`
+/// fields, with whether each is long. A boolean, a date, a file reference or
+/// a record reference is the same value in every language, and offering a
+/// second copy of one per language invites them to drift apart with nothing
+/// to reconcile them.
+fn translatable_fields(
+    content_type: Option<&trovato_sdk::types::ContentTypeDefinition>,
+) -> Vec<(&trovato_sdk::types::FieldDefinition, bool)> {
+    use trovato_sdk::types::FieldType;
+    content_type
+        .map(|ct| {
+            ct.fields
+                .iter()
+                .filter_map(|field| match field.field_type {
+                    FieldType::Text { .. } => Some((field, false)),
+                    FieldType::TextLong => Some((field, true)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The text of `value` for a form field: a string as it is, anything else
+/// empty.
+fn text_of(value: Option<&serde_json::Value>) -> String {
+    value
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The page that edits the `lang` translation of item `id`: the form, filled
+/// from `posted` when it is shown again with `errors`, else from the saved
+/// translation, and the button that removes the translation.
+async fn translation_page(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    id: Uuid,
+    lang: &str,
+    posted: Option<&PostedForm>,
+    errors: &[ValidationError],
+) -> Response {
     // Same bar as the list, and the same field filtering: the side-by-side form
     // puts every field of the original on the page.
-    let user_ctx = super::helpers::admin_user_context(&state, &user).await;
+    let user_ctx = super::helpers::admin_user_context(state, user).await;
     let Some(item) = state
         .items()
         .load_for_view_filtered(id, &user_ctx, "view")
@@ -147,24 +180,105 @@ async fn translation_edit(
     };
 
     // Check language is valid
-    if !state.known_languages().iter().any(|l| l == &lang) {
+    if !state.known_languages().iter().any(|l| l == lang) {
         return render_not_found();
     }
 
     // Load existing translation if any
     let translation = state
         .items()
-        .load_translation(id, &lang)
+        .load_translation(id, lang)
         .await
         .ok()
         .flatten();
 
     // The translatable fields come from the item's content type, so the form
     // renders whatever that type declares rather than a fixed pair of boxes.
+    // A type that has gone away leaves the title, which is always
+    // translatable because it is a column.
     let content_type = state.content_types().get(&item.item_type);
 
-    let csrf_token = generate_csrf_token(&session).await;
-    let form_build_id = uuid::Uuid::new_v4().to_string();
+    // One column: each field is labelled with its name, and its original
+    // text is the field's hint, so a translator hears or reads the source on
+    // the field itself. The hints carry the original, so they are translated
+    // here.
+    let text = super::admin_nav::AdminText::for_page(state, &user_ctx, "/admin/").await;
+    let original_hint = |original: &str| {
+        if original.is_empty() {
+            text.text("The original is empty.", &[])
+        } else {
+            text.text("Original: {text}", &[("text", original)])
+        }
+    };
+    let value_of = |name: &str, saved: String| match posted {
+        Some(posted) => posted.get(name).unwrap_or_default().to_string(),
+        None => saved,
+    };
+    let saved_title = translation
+        .as_ref()
+        .map(|t| t.title.clone())
+        .unwrap_or_default();
+    let mut form = crate::form::Form::new(TRANSLATION_FORM_ID)
+        .action(format!("/admin/content/{id}/translate/{lang}"))
+        .element(
+            "title",
+            FormElement::textfield()
+                .title("Title")
+                .description(original_hint(&item.title))
+                .default_value(value_of("title", saved_title))
+                .required()
+                .weight(0),
+        );
+    for (weight, (field, long)) in translatable_fields(content_type.as_ref())
+        .into_iter()
+        .enumerate()
+    {
+        let saved = text_of(
+            translation
+                .as_ref()
+                .and_then(|t| t.fields.get(&field.field_name)),
+        );
+        let original = text_of(item.fields.get(&field.field_name));
+        let element = if long {
+            FormElement::textarea(6)
+        } else {
+            FormElement::textfield()
+        };
+        form = form.element(
+            field.field_name.clone(),
+            element
+                .title(field.label.clone())
+                .description(original_hint(&original))
+                .default_value(value_of(&field.field_name, saved))
+                .weight(i32::try_from(weight).unwrap_or(i32::MAX - 1) + 1),
+        );
+    }
+    form = form.element(
+        "op",
+        FormElement::submit("Save translation").weight(i32::MAX),
+    );
+    let form = match admin_form::render(state, session, user, form, errors).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    // The button that removes the translation asks first.
+    let remove = if translation.is_some() {
+        let row = RowForm::delete(
+            format!("/admin/content/{id}/translate/{lang}/delete"),
+            text.text("Remove this translation", &[]),
+            text.text(
+                "Remove the {language} translation? This cannot be undone.",
+                &[("language", lang)],
+            ),
+        )
+        .class("button button--danger");
+        match admin_form::row_forms(state, session, user, vec![row]).await {
+            Ok(mut forms) => forms.pop().unwrap_or_default(),
+            Err(response) => return response,
+        }
+    } else {
+        String::new()
+    };
 
     let flash: Option<String> = session.get(TRANSLATION_FLASH_KEY).await.ok().flatten();
     if flash.is_some()
@@ -175,20 +289,19 @@ async fn translation_edit(
 
     let mut context = tera::Context::new();
     context.insert("item", &item);
-    context.insert("language", &lang);
+    context.insert("language", lang);
     context.insert("default_language", &state.default_language());
     context.insert("translation", &translation);
     context.insert("item_id", &id.to_string());
-    context.insert("content_type", &content_type);
-    context.insert("csrf_token", &csrf_token);
-    context.insert("form_build_id", &form_build_id);
+    context.insert("form", &form);
+    context.insert("remove_form", &remove);
     context.insert("flash", &flash);
     // `page--admin.html` reads `path` to mark the active admin menu entry.
     context.insert("path", &format!("/admin/content/{id}/translate/{lang}"));
 
     render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
         "admin/content-translate-edit.html",
         context,
     )
@@ -208,18 +321,12 @@ async fn translation_save(
     State(state): State<AppState>,
     session: Session,
     Path((id, lang)): Path<(Uuid, String)>,
-    Form(form): Form<TranslationFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let user = match require_permission(&state, &session, "translate content").await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-
-    // Same `_token` protection as the rest of the admin, checked after the
-    // permission so an unauthorized caller learns nothing from the difference.
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
 
     let Some(item) = state.items().load(id).await.ok().flatten() else {
         return render_not_found();
@@ -255,17 +362,43 @@ async fn translation_save(
         );
     }
 
-    let title = form.title.trim();
+    // The form as the kernel built it for this user, checked once the
+    // permission and the item's own gates have answered, so each refusal
+    // above is the one the GET gives.
+    let posted = PostedForm(pairs);
+    let title = posted.get("title").unwrap_or_default().trim().to_string();
+    let mut errors = Vec::new();
     if title.is_empty() {
-        return super::helpers::render_error("A translation needs a title.");
+        errors.push(ValidationError::field(
+            "title",
+            "A translation needs a title.",
+        ));
+    }
+    match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        TRANSLATION_FORM_ID,
+        errors,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return translation_page(&state, &session, &user, id, &lang, Some(&posted), &errors)
+                .await;
+        }
+        Err(Err(response)) => return response,
     }
 
     // Same exclusion rule the content form uses: `_`-prefixed keys are form
-    // machinery, and `title` is carried on its own column.
+    // machinery, `op` is the button, and `title` is carried on its own
+    // column. A repeated key keeps its last value.
     let mut fields = serde_json::Map::new();
-    for (key, value) in &form.fields {
-        if !key.starts_with('_') && key != "title" {
-            fields.insert(key.clone(), value.clone());
+    for (key, value) in &posted.0 {
+        if !key.starts_with('_') && key != "title" && key != "op" {
+            fields.insert(key.clone(), serde_json::Value::String(value.clone()));
         }
     }
     let fields = serde_json::Value::Object(fields);
@@ -275,7 +408,7 @@ async fn translation_save(
     // `tap_item_update`, so a translation is an edit wherever it comes from.
     match state
         .items()
-        .translate(id, &lang, title, &fields, &user_ctx)
+        .translate(id, &lang, &title, &fields, &user_ctx)
         .await
     {
         Ok(_) => {
@@ -301,16 +434,12 @@ async fn translation_delete(
     State(state): State<AppState>,
     session: Session,
     Path((id, lang)): Path<(Uuid, String)>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let user = match require_permission(&state, &session, "translate content").await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
 
     // The item is loaded for one reason: to ask the seam about it. Removing a
     // translation is a write to an item, and an item this translator may not
@@ -326,6 +455,15 @@ async fn translation_delete(
         .unwrap_or(false)
     {
         return render_not_found();
+    }
+
+    // The edit page's Remove button, or the confirmation page standing in
+    // for it.
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     match state

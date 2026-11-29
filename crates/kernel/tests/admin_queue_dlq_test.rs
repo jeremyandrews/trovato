@@ -31,6 +31,12 @@ async fn csrf_token(app: &common::TestApp, cookies: &str) -> String {
         let end = html[cs..].find('"').map(|p| cs + p).unwrap_or(cs);
         return html[cs..end].to_string();
     }
+    // The dashboard's built Log out form carries a session token too.
+    let marker = "name=\"_token\" value=\"";
+    if let Some(cs) = html.find(marker).map(|p| p + marker.len()) {
+        let end = html[cs..].find('"').map(|p| cs + p).unwrap_or(cs);
+        return html[cs..end].to_string();
+    }
     String::new()
 }
 

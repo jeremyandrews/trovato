@@ -149,6 +149,21 @@ fn hidden(html: &str, name: &str) -> String {
     html[start..end].to_string()
 }
 
+/// The body of the row button on `html` that posts to `action` (asking
+/// first or not), as the kernel served it.
+fn row_button(html: &str, action: &str) -> String {
+    let page = html.replace("&#x2F;", "/");
+    (1..)
+        .map(|n| format!("row-action-{n}"))
+        .take_while(|id| common::form_in(&page, id).is_some())
+        .find(|id| {
+            common::form_in(&page, id)
+                .is_some_and(|form| form.contains(&format!("action=\"{action}")))
+        })
+        .map(|id| common::served_fields(&page, &id))
+        .unwrap_or_else(|| panic!("no row button posting to {action}"))
+}
+
 /// A CSRF token for this session, from the login page.
 async fn csrf(app: &TestApp, cookies: &str) -> String {
     let (_, html) = get(app, cookies, "/user/login").await;
@@ -592,14 +607,8 @@ fn the_owner_route_admits_managers_and_refuses_everyone_else() {
 
         // The manager deletes the term.
         let (_, html) = get(app, &manager, &list).await;
-        let token = hidden(&html, "_token");
-        let status = post_form(
-            app,
-            &manager,
-            &format!("{list}/terms/{}/delete", tag.id),
-            format!("_token={token}"),
-        )
-        .await;
+        let delete = format!("{list}/terms/{}/delete", tag.id);
+        let status = post_form(app, &manager, &delete, row_button(&html, &delete)).await;
         assert!(status.is_redirection(), "deleted: {status}");
         assert!(
             app.state

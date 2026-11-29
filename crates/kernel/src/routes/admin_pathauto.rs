@@ -2,7 +2,9 @@
 //!
 //! Provides settings and bulk-regeneration endpoints for the pathauto
 //! pattern system. Patterns are stored as a JSON object in `site_config`
-//! under the key `pathauto_patterns`.
+//! under the key `pathauto_patterns`. Every form here goes through
+//! `FormService` (`admin_form`): the patterns form and each type's
+//! Regenerate button.
 
 use std::collections::HashMap;
 
@@ -10,18 +12,24 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use serde::Deserialize;
+use serde::Serialize;
 use tower_sessions::Session;
 
-use crate::form::csrf::generate_csrf_token;
-use crate::models::{Item, SiteConfig};
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
+use crate::models::{Item, SiteConfig, User};
 use crate::services::pathauto::update_alias_item;
 use crate::state::AppState;
 
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_nav::AdminText;
 use super::helpers::{
-    is_valid_machine_name, render_admin_template, render_error, render_server_error, require_csrf,
+    is_valid_machine_name, render_admin_template, render_error, render_server_error,
     require_permission,
 };
+
+/// The patterns form.
+const PATHAUTO_FORM_ID: &str = "pathauto_form";
 
 /// Session key for flash messages on the pathauto settings page.
 const FLASH_KEY: &str = "pathauto_flash";
@@ -43,51 +51,81 @@ const RESERVED_PATTERN_PREFIXES: &[&str] = &[
     "admin/", "api/", "user/", "item/", "static/", "install/", "system/", "health",
 ];
 
-// =============================================================================
-// Form data
-// =============================================================================
-
-/// Regenerate aliases form.
-///
-/// Posted to `POST /admin/config/pathauto/regenerate`.
-#[derive(Debug, Deserialize)]
-struct RegenerateForm {
-    #[serde(rename = "_token")]
-    token: String,
-    item_type: String,
+/// One content type's row in the patterns table.
+#[derive(Debug, Serialize)]
+struct PatternRow {
+    machine_name: String,
+    label: String,
+    /// The saved pattern; empty when the type has none.
+    pattern: String,
+    /// The type's Regenerate button, drawn by the form templates.
+    regenerate: String,
 }
 
 // =============================================================================
 // Handlers
 // =============================================================================
 
-/// Pathauto configuration page.
-///
-/// Renders a form listing all registered content types with a text input
-/// for each type's URL pattern. Patterns are pre-populated from `site_config`.
-///
-/// GET /admin/config/pathauto
-async fn pathauto_config_page(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
+/// The patterns form: one field per content type, `pattern.{machine_name}`,
+/// holding `patterns`.
+fn pathauto_form(
+    types: &[(String, String)],
+    patterns: &HashMap<String, String>,
+    text: &AdminText,
+) -> crate::form::Form {
+    let mut form = crate::form::Form::new(PATHAUTO_FORM_ID).action("/admin/config/pathauto");
+    for (weight, (machine_name, label)) in types.iter().enumerate() {
+        form = form.element(
+            format!("pattern.{machine_name}"),
+            FormElement::textfield()
+                .title(text.text("URL pattern for {type}", &[("type", label)]))
+                .placeholder(text.text(
+                    "e.g. {example}",
+                    &[("example", &format!("{machine_name}s/[title]"))],
+                ))
+                .default_value(patterns.get(machine_name).cloned().unwrap_or_default())
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "none")
+                .weight(weight as i32),
+        );
     }
+    form.element(
+        "op",
+        FormElement::submit("Save configuration").weight(i32::MAX),
+    )
+}
 
-    let content_types = state.content_types().list_all().await;
-
-    // Load existing patterns map from site_config.
-    let patterns_json = match SiteConfig::get(state.db(), "pathauto_patterns").await {
-        Ok(v) => v.unwrap_or(serde_json::json!({})),
+/// The saved patterns, by content type machine name.
+async fn saved_patterns(state: &AppState) -> Result<serde_json::Value, Response> {
+    match SiteConfig::get(state.db(), "pathauto_patterns").await {
+        Ok(v) => Ok(v.unwrap_or(serde_json::json!({}))),
         Err(e) => {
             tracing::error!(error = %e, "failed to load pathauto patterns");
-            return render_server_error("Failed to load pathauto configuration.");
+            Err(render_server_error(
+                "Failed to load pathauto configuration.",
+            ))
         }
-    };
+    }
+}
 
-    // Build a flat map of machine_name -> pattern string for the template.
-    let patterns: HashMap<String, String> = content_types
+/// Draw the settings page. `shown` are the patterns the form holds (the
+/// saved ones, or a submission shown again with `errors`).
+async fn render_page(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    shown: Option<HashMap<String, String>>,
+    errors: &[ValidationError],
+) -> Response {
+    let content_types = state.content_types().list_all().await;
+    let saved = match saved_patterns(state).await {
+        Ok(saved) => saved,
+        Err(response) => return response,
+    };
+    let saved: HashMap<String, String> = content_types
         .iter()
         .map(|ct| {
-            let pat = patterns_json
+            let pat = saved
                 .get(&ct.machine_name)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -95,26 +133,86 @@ async fn pathauto_config_page(State(state): State<AppState>, session: Session) -
             (ct.machine_name.clone(), pat)
         })
         .collect();
+    let shown = shown.unwrap_or_else(|| saved.clone());
 
-    let csrf_token = generate_csrf_token(&session).await;
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    let text = AdminText::for_page(state, &viewer, "/admin/").await;
+    let types: Vec<(String, String)> = content_types
+        .iter()
+        .map(|ct| (ct.machine_name.clone(), ct.label.clone()))
+        .collect();
+
+    let form = if types.is_empty() {
+        String::new()
+    } else {
+        match admin_form::render(
+            state,
+            session,
+            user,
+            pathauto_form(&types, &shown, &text),
+            errors,
+        )
+        .await
+        {
+            Ok(html) => html,
+            Err(response) => return response,
+        }
+    };
+
+    let buttons = types
+        .iter()
+        .map(|(machine_name, label)| RowForm {
+            action: "/admin/config/pathauto/regenerate".to_string(),
+            label: text.text("Regenerate aliases for {type}", &[("type", label)]),
+            question: Some(text.text(
+                "Save pattern changes first. Regenerate aliases for all {type} items using the saved pattern?",
+                &[("type", label)],
+            )),
+            class: "button button--secondary button--small".to_string(),
+            hidden: vec![("item_type".to_string(), machine_name.clone())],
+        })
+        .collect();
+    let buttons = match admin_form::row_forms(state, session, user, buttons).await {
+        Ok(buttons) => buttons,
+        Err(response) => return response,
+    };
+    let rows: Vec<PatternRow> = types
+        .into_iter()
+        .zip(buttons)
+        .map(|((machine_name, label), regenerate)| PatternRow {
+            pattern: saved.get(&machine_name).cloned().unwrap_or_default(),
+            machine_name,
+            label,
+            regenerate,
+        })
+        .collect();
+
     let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
 
     let mut context = tera::Context::new();
-    context.insert("content_types", &content_types);
-    context.insert("patterns", &patterns);
-    context.insert("csrf_token", &csrf_token);
+    context.insert("form", &form);
+    context.insert("rows", &rows);
     context.insert("path", "/admin/config/pathauto");
     if let Some(msg) = flash {
         context.insert("flash", &msg);
     }
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/pathauto.html",
-        context,
-    )
-    .await
+    render_admin_template(state, &viewer, "admin/pathauto.html", context).await
+}
+
+/// Pathauto configuration page.
+///
+/// Renders a form with a text field for each registered content type's URL
+/// pattern, pre-populated from `site_config`, and a table of the saved
+/// patterns with each type's Regenerate button.
+///
+/// GET /admin/config/pathauto
+async fn pathauto_config_page(State(state): State<AppState>, session: Session) -> Response {
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_page(&state, &session, &user, None, &[]).await
 }
 
 /// Save pathauto patterns.
@@ -133,21 +231,41 @@ async fn pathauto_config_page(State(state): State<AppState>, session: Session) -
 async fn save_pathauto_config(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<HashMap<String, String>>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    // Extract and verify CSRF token from the flat form map.
-    let token = form.get("_token").map(String::as_str).unwrap_or("");
-    if let Err(resp) = require_csrf(&session, token).await {
-        return resp;
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        PATHAUTO_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let shown = posted
+                .0
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix("pattern.")
+                        .map(|name| (name.to_string(), v.clone()))
+                })
+                .collect();
+            return render_page(&state, &session, &user, Some(shown), &errors).await;
+        }
+        Err(Err(response)) => return response,
     }
 
     // Collect non-empty patterns from fields prefixed with "pattern.".
     let mut patterns = serde_json::Map::new();
-    for (key, value) in &form {
+    for (key, value) in &posted.0 {
         let Some(type_name) = key.strip_prefix("pattern.") else {
             continue;
         };
@@ -221,31 +339,38 @@ async fn save_pathauto_config(
 async fn regenerate_aliases(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<RegenerateForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_error(
+                errors
+                    .first()
+                    .map_or("The form could not be submitted.", |e| e.message.as_str()),
+            );
+        }
+        Err(Err(response)) => return response,
     }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
+    let item_type = posted.get("item_type").unwrap_or_default().to_string();
 
     // Validate that the requested type is actually registered. This prevents
     // log noise and accidental regeneration calls for non-existent types from
     // crafted requests.
     let content_types = state.content_types().list_all().await;
-    if !content_types
-        .iter()
-        .any(|ct| ct.machine_name == form.item_type)
-    {
+    if !content_types.iter().any(|ct| ct.machine_name == item_type) {
         return render_error("Unknown content type. Select a type from the list.");
     }
 
-    let items = match Item::list_by_type(state.db(), &form.item_type).await {
+    let items = match Item::list_by_type(state.db(), &item_type).await {
         Ok(items) => items,
         Err(e) => {
-            tracing::error!(error = %e, item_type = %form.item_type, "failed to list items for regeneration");
+            tracing::error!(error = %e, item_type = %item_type, "failed to list items for regeneration");
             return render_server_error("Failed to load items for alias regeneration.");
         }
     };
@@ -277,14 +402,14 @@ async fn regenerate_aliases(
     }
 
     tracing::info!(
-        item_type = %form.item_type,
+        item_type = %item_type,
         aliases_updated = count,
         "pathauto regeneration complete"
     );
 
     let msg = match count {
-        1 => format!("1 alias created or updated for '{}'.", form.item_type),
-        n => format!("{n} aliases created or updated for '{}'.", form.item_type),
+        1 => format!("1 alias created or updated for '{item_type}'."),
+        n => format!("{n} aliases created or updated for '{item_type}'."),
     };
     let _ = session.insert(FLASH_KEY, msg).await;
     Redirect::to("/admin/config/pathauto").into_response()

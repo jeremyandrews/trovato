@@ -1,7 +1,9 @@
 //! Admin routes for URL redirect management (B164).
 //!
 //! Registered only while `trovato_redirects` is enabled; see
-//! [`super::gated_plugin_routes`].
+//! [`super::gated_plugin_routes`]. Every form here goes through
+//! `FormService` (`admin_form`): the add and edit form and each row's Delete
+//! button.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -11,19 +13,25 @@ use axum::{Form, Router};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
+use crate::content::submission::PostedForm;
 use crate::error::AppError;
-use crate::form::csrf::generate_csrf_token;
+use crate::form::{FormElement, ValidationError};
+use crate::models::User;
 use crate::pagination::{Page, PageParams};
 use crate::services::redirect::Redirect as RedirectModel;
 use crate::state::AppState;
 
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
 use super::helpers::{
-    CsrfOnlyForm, render_admin_template, render_not_found, render_server_error, require_csrf,
-    require_csrf_header, require_permission, require_permission_json,
+    render_admin_template, render_not_found, render_server_error, require_csrf_header,
+    require_permission, require_permission_json,
 };
 
+/// The add and edit form.
+const REDIRECT_FORM_ID: &str = "redirect_form";
+
 /// The redirect status choices: code and English label, translated by the
-/// select macro.
+/// select template.
 const STATUS_OPTIONS: &[(&str, &str)] = &[
     ("301", "301 Moved Permanently"),
     ("302", "302 Found"),
@@ -39,17 +47,234 @@ const LIST_DEFAULT: i64 = 50;
 const LIST_MAX: i64 = 500;
 
 // =============================================================================
-// Form data
+// Forms
 // =============================================================================
 
-#[derive(Debug, Deserialize)]
-struct RedirectFormData {
-    #[serde(rename = "_token")]
-    token: String,
+/// What the add and edit form holds: source, destination, status code and
+/// language, as typed.
+#[derive(Debug, Clone, Default)]
+struct RedirectValues {
     source: String,
     destination: String,
-    status_code: i16,
-    language: Option<String>,
+    status_code: String,
+    language: String,
+}
+
+impl RedirectValues {
+    /// The values a stored redirect has.
+    fn of(redirect: &RedirectModel) -> Self {
+        Self {
+            source: redirect.source.clone(),
+            destination: redirect.destination.clone(),
+            status_code: redirect.status_code.to_string(),
+            language: redirect.language.clone(),
+        }
+    }
+
+    /// The submitted values, with the problems the built-in checks find (a
+    /// required field left empty, a status that is not one of the choices).
+    fn read(posted: &PostedForm) -> (Self, Vec<ValidationError>) {
+        let get = |name: &str| posted.get(name).unwrap_or_default().trim().to_string();
+        let values = Self {
+            source: get("source"),
+            destination: get("destination"),
+            status_code: get("status_code"),
+            language: get("language"),
+        };
+        let mut errors = Vec::new();
+        if values.source.is_empty() {
+            errors.push(ValidationError::field("source", "Source path is required."));
+        }
+        if values.destination.is_empty() {
+            errors.push(ValidationError::field(
+                "destination",
+                "Destination is required.",
+            ));
+        }
+        if !STATUS_OPTIONS
+            .iter()
+            .any(|(code, _)| *code == values.status_code)
+        {
+            errors.push(ValidationError::field(
+                "status_code",
+                "Choose a redirect type.",
+            ));
+        }
+        (values, errors)
+    }
+}
+
+/// The add and edit form at `action`, holding `values`. Descriptions with an
+/// example in them arrive translated through `text`.
+fn redirect_form(
+    action: &str,
+    editing: bool,
+    values: &RedirectValues,
+    text: &super::admin_nav::AdminText,
+) -> crate::form::Form {
+    let plain = |e: FormElement| {
+        e.attribute("spellcheck", "false")
+            .attribute("autocapitalize", "none")
+    };
+    let status = if values.status_code.is_empty() {
+        "301"
+    } else {
+        values.status_code.as_str()
+    };
+    crate::form::Form::new(REDIRECT_FORM_ID)
+        .action(action)
+        .element(
+            "source",
+            plain(FormElement::textfield())
+                .title("Source path")
+                .description(text.text(
+                    "The old path to redirect from, with an optional query string, for example {example}. A source with a query matches only a request with that query; a source with no query matches any query. Parameter order and percent-encoding are normalized, so the source is shown back as it is stored.",
+                    &[("example", "/article.php?sid=123")],
+                ))
+                .default_value(values.source.clone())
+                .attribute("size", "30")
+                .required()
+                .weight(0),
+        )
+        .element(
+            "destination",
+            plain(FormElement::textfield())
+                .title("Destination")
+                .description(text.text(
+                    "A path on this site, such as {example}, or an http or https address.",
+                    &[("example", "/blog/the-new-page")],
+                ))
+                .default_value(values.destination.clone())
+                .required()
+                .weight(1),
+        )
+        .element(
+            "status_code",
+            FormElement::select(
+                STATUS_OPTIONS
+                    .iter()
+                    .map(|(code, label)| ((*code).to_string(), (*label).to_string()))
+                    .collect(),
+            )
+            .title("Redirect type")
+            .default_value(status.to_string())
+            .required()
+            .weight(2),
+        )
+        .element(
+            "language",
+            plain(FormElement::textfield())
+                .title("Language")
+                .description(text.text(
+                    "A language code, such as {example}. Leave blank to match every language.",
+                    &[("example", "en")],
+                ))
+                .default_value(values.language.clone())
+                .attribute("size", "10")
+                .weight(3),
+        )
+        .element(
+            "op",
+            FormElement::submit(if editing {
+                "Save changes"
+            } else {
+                "Create redirect"
+            })
+            .weight(10),
+        )
+}
+
+/// Draw the add (`id` none) or edit page with `values` and `errors`.
+async fn render_redirect_form(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    id: Option<uuid::Uuid>,
+    values: &RedirectValues,
+    errors: &[ValidationError],
+) -> Response {
+    let action = match id {
+        Some(id) => format!("/admin/config/redirects/{id}/edit"),
+        None => "/admin/config/redirects/add".to_string(),
+    };
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        redirect_form(&action, id.is_some(), values, &text),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("form", &form);
+    context.insert("editing", &id.is_some());
+    context.insert("path", &action);
+    render_admin_template(state, &viewer, "admin/redirect-form.html", context).await
+}
+
+/// Check and save a submission of the add (`id` none) or edit form.
+async fn save_redirect(
+    state: AppState,
+    session: Session,
+    posted: PostedForm,
+    id: Option<uuid::Uuid>,
+) -> Response {
+    let user = match require_permission(&state, &session, "administer redirects").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let (values, errors) = RedirectValues::read(&posted);
+    match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_redirect_form(&state, &session, &user, id, &values, &errors).await;
+        }
+        Err(Err(response)) => return response,
+    }
+    // One of STATUS_OPTIONS, checked above.
+    let status_code: i16 = values.status_code.parse().unwrap_or(301);
+    match id {
+        None => match state
+            .redirects()
+            .create(
+                &values.source,
+                &values.destination,
+                status_code,
+                &values.language,
+            )
+            .await
+        {
+            Ok(_) => Redirect::to("/admin/config/redirects").into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to create redirect");
+                render_server_error(&format!("Failed to create redirect: {e}"))
+            }
+        },
+        Some(redirect_id) => match state
+            .redirects()
+            .update(
+                redirect_id,
+                &values.source,
+                &values.destination,
+                status_code,
+                &values.language,
+            )
+            .await
+        {
+            Ok(Some(_)) => Redirect::to("/admin/config/redirects").into_response(),
+            Ok(None) => render_not_found(),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to update redirect");
+                render_server_error(&format!("Failed to update redirect: {e}"))
+            }
+        },
+    }
 }
 
 /// Redirect display struct for templates.
@@ -75,9 +300,10 @@ async fn list_redirects(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "view redirects").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "view redirects").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let page: i64 = params
         .get("page")
@@ -112,48 +338,55 @@ async fn list_redirects(
         })
         .collect();
 
-    let csrf_token = generate_csrf_token(&session).await;
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let rows = redirects_display
+        .iter()
+        .map(|r| {
+            RowForm::delete(
+                format!("/admin/config/redirects/{}/delete", r.id),
+                text.text(
+                    "Delete the redirect from {source}",
+                    &[("source", &r.source)],
+                ),
+                text.text(
+                    "Delete the redirect from {source}?",
+                    &[("source", &r.source)],
+                ),
+            )
+        })
+        .collect();
+    let row_forms = match admin_form::row_forms(&state, &session, &user, rows).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
     context.insert("redirects", &redirects_display);
+    context.insert("row_forms", &row_forms);
     context.insert("total", &total);
     context.insert("page", &page);
     context.insert("total_pages", &total_pages);
-    context.insert("csrf_token", &csrf_token);
     context.insert("path", "/admin/config/redirects");
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/redirects.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/redirects.html", context).await
 }
 
 /// Add redirect form.
 ///
 /// GET /admin/config/redirects/add
 async fn add_redirect_form(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer redirects").await {
-        return redirect;
-    }
-
-    let csrf_token = generate_csrf_token(&session).await;
-
-    let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
-    context.insert("action", "/admin/config/redirects/add");
-    context.insert("editing", &false);
-    context.insert("status_options", STATUS_OPTIONS);
-    context.insert("values", &serde_json::json!({}));
-    context.insert("path", "/admin/config/redirects/add");
-
-    render_admin_template(
+    let user = match require_permission(&state, &session, "administer redirects").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_redirect_form(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/redirect-form.html",
-        context,
+        &session,
+        &user,
+        None,
+        &RedirectValues::default(),
+        &[],
     )
     .await
 }
@@ -164,28 +397,9 @@ async fn add_redirect_form(State(state): State<AppState>, session: Session) -> R
 async fn add_redirect_submit(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<RedirectFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer redirects").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    let language = form.language.unwrap_or_default();
-    match state
-        .redirects()
-        .create(&form.source, &form.destination, form.status_code, &language)
-        .await
-    {
-        Ok(_) => Redirect::to("/admin/config/redirects").into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create redirect");
-            render_server_error(&format!("Failed to create redirect: {e}"))
-        }
-    }
+    save_redirect(state, session, PostedForm(pairs), None).await
 }
 
 /// Edit redirect form.
@@ -196,9 +410,10 @@ async fn edit_redirect_form(
     session: Session,
     Path(redirect_id): Path<uuid::Uuid>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer redirects").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer redirects").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let redirect = match RedirectModel::find_by_id(state.db(), redirect_id).await {
         Ok(Some(redirect)) => redirect,
@@ -208,36 +423,13 @@ async fn edit_redirect_form(
             return render_server_error("Failed to load redirect.");
         }
     };
-
-    let csrf_token = generate_csrf_token(&session).await;
-
-    let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
-    context.insert(
-        "action",
-        &format!("/admin/config/redirects/{redirect_id}/edit"),
-    );
-    context.insert("editing", &true);
-    context.insert("status_options", STATUS_OPTIONS);
-    context.insert(
-        "values",
-        &serde_json::json!({
-            "source": redirect.source,
-            "destination": redirect.destination,
-            "status_code": redirect.status_code,
-            "language": redirect.language,
-        }),
-    );
-    context.insert(
-        "path",
-        &format!("/admin/config/redirects/{redirect_id}/edit"),
-    );
-
-    render_admin_template(
+    render_redirect_form(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/redirect-form.html",
-        context,
+        &session,
+        &user,
+        Some(redirect_id),
+        &RedirectValues::of(&redirect),
+        &[],
     )
     .await
 }
@@ -249,35 +441,9 @@ async fn edit_redirect_submit(
     State(state): State<AppState>,
     session: Session,
     Path(redirect_id): Path<uuid::Uuid>,
-    Form(form): Form<RedirectFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer redirects").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    let language = form.language.unwrap_or_default();
-    match state
-        .redirects()
-        .update(
-            redirect_id,
-            &form.source,
-            &form.destination,
-            form.status_code,
-            &language,
-        )
-        .await
-    {
-        Ok(Some(_)) => Redirect::to("/admin/config/redirects").into_response(),
-        Ok(None) => render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to update redirect");
-            render_server_error(&format!("Failed to update redirect: {e}"))
-        }
-    }
+    save_redirect(state, session, PostedForm(pairs), Some(redirect_id)).await
 }
 
 /// Delete redirect.
@@ -287,14 +453,17 @@ async fn delete_redirect(
     State(state): State<AppState>,
     session: Session,
     Path(redirect_id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer redirects").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let user = match require_permission(&state, &session, "administer redirects").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     match state.redirects().delete(redirect_id).await {
@@ -325,6 +494,7 @@ pub fn router() -> Router<AppState> {
             post(edit_redirect_submit),
         )
         .route("/admin/config/redirects/{id}/delete", post(delete_redirect))
+        .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }
 
 // =============================================================================

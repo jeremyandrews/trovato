@@ -240,22 +240,11 @@ const PUBLISH: &str = "publish content";
 
 /// Make sure `/admin/content` has at least one row.
 ///
-/// The bulk form, and so the CSRF token these tests scrape, is inside
+/// The bulk form, whose token and build id these tests post, is inside
 /// `{% if items %}`: on a database with no content the screen renders no form
 /// at all and there is nothing to post.
 async fn ensure_some_content(app: &TestApp) {
     app.ensure_conference_items().await;
-}
-
-/// Scrape a `_token` out of a rendered admin page.
-fn token_in(html: &str) -> Option<String> {
-    let at = html.find(r#"name="_token""#)?;
-    let start = html[..at].rfind('<')?;
-    let end = at + html[at..].find('>')?;
-    let tag = &html[start..end];
-    let vat = tag.find(r#"value=""#)? + 7;
-    let vend = tag[vat..].find('"')? + vat;
-    Some(tag[vat..vend].to_string())
 }
 
 async fn body_of(response: axum::response::Response) -> String {
@@ -265,18 +254,29 @@ async fn body_of(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-/// The body the list screen's form sends: the token, the action, then one
-/// `ids[]` pair per checked box.
-fn bulk_body(token: &str, action: &str, ids: &[Uuid]) -> String {
-    let mut body = format!("_token={}&action={action}", urlencoding::encode(token));
+/// The bulk form's `_token` and `_form_build_id` as the list served them,
+/// or a stand-in token when the list offers this user no bulk action (the
+/// permission gate answers before the form is checked).
+fn bulk_fields(page: &str) -> String {
+    if common::form_in(page, "admin_content_bulk").is_some() {
+        common::form_fields(page, "admin_content_bulk")
+    } else {
+        "_token=none".to_string()
+    }
+}
+
+/// The body the list screen's form sends: its token and build id, the
+/// action, then one `ids[]` pair per checked box.
+fn bulk_body(fields: &str, action: &str, ids: &[Uuid]) -> String {
+    let mut body = format!("{fields}&action={action}");
     for id in ids {
         body.push_str(&format!("&ids%5B%5D={id}"));
     }
     body
 }
 
-/// POST a bulk action selecting `ids`, scraping the screen's own CSRF token
-/// first. One `ids[]` pair per id, the way the list screen's checkboxes post.
+/// POST a bulk action selecting `ids`, with the bulk form the list screen
+/// served. One `ids[]` pair per id, the way the list screen's checkboxes post.
 async fn bulk(
     app: &TestApp,
     cookies: &str,
@@ -293,7 +293,7 @@ async fn bulk(
             cookies,
         )
         .await;
-    let token = token_in(&body_of(page).await).expect("the bulk form carries a token");
+    let fields = bulk_fields(&body_of(page).await);
 
     let response = app
         .request_with_cookies(
@@ -303,7 +303,7 @@ async fn bulk(
                     "application/x-www-form-urlencoded",
                 )
                 .header("x-forwarded-for", test_ip_for(bucket))
-                .body(Body::from(bulk_body(&token, action, ids)))
+                .body(Body::from(bulk_body(&fields, action, ids)))
                 .unwrap(),
             cookies,
         )
@@ -573,10 +573,10 @@ fn a_selection_with_an_unreadable_id_writes_nothing() {
                 &cookies,
             )
             .await;
-        let token = token_in(&body_of(page).await).expect("the bulk form carries a token");
+        let fields = common::form_fields(&body_of(page).await, "admin_content_bulk");
         let body = format!(
             "{}&ids%5B%5D=not-a-uuid",
-            bulk_body(&token, "publish", &[real])
+            bulk_body(&fields, "publish", &[real])
         );
         let response = app
             .request_with_cookies(

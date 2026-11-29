@@ -118,7 +118,7 @@
         pagerEnabledCheckbox   = document.getElementById('pager_enabled');
         pagerShowCountCheckbox = document.getElementById('pager_show_count');
         pagerZeroBasedCheckbox = document.getElementById('pager_zero_based');
-        feedSettings           = document.getElementById('feed-settings');
+        feedSettings           = document.querySelector('[data-feed-settings]');
         feedItemsInput         = document.getElementById('feed_items');
         feedFullContentCheckbox = document.getElementById('feed_full_content');
 

@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {#- The tile listing, by region in render order. `list` is the filter and
@@ -11,9 +10,7 @@
 
 {% block content %}
 <div class="admin-card">
-    {{ list::filter_start(action="/admin/structure/tiles", label=t(s="Filter tiles")) }}
-        {{ form::field(name="q", type="search", label=t(s="Label, machine name, type or region contains"), value=list.q, width="20", wrapper="filter-item") }}
-    {{ list::filter_end(list=list, action="/admin/structure/tiles") }}
+    {{ list_forms.filter | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form #}
 </div>
 
 {% if tiles | length == 0 %}
@@ -54,7 +51,7 @@
                 <td>{% if tile.status == 1 %}{{ t(s="Active") }}{% else %}{{ t(s="Disabled") }}{% endif %}</td>
                 <td class="operations">
                     <a href="/admin/structure/tiles/{{ tile.id }}/edit">{{ t(s="Edit {name}", name=tile.label) }}</a>
-                    {{ list::delete_button(action="/admin/structure/tiles/" ~ tile.id ~ "/delete", label=t(s="Delete {name}", name=tile.label), confirm_text=t(s="Delete this tile?"), csrf_token=csrf_token) }}
+                    {{ row_forms[loop.index0] | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form #}
                 </td>
             </tr>
 {% if loop.last %}

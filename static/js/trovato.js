@@ -277,7 +277,7 @@ Trovato.resetAddFieldForm = function() {
     if (form) {
         form.reset();
         // Clear the userEdited flag so auto-generation works again
-        var nameInput = document.getElementById('new_field_name');
+        var nameInput = form.querySelector('input[name="name"]');
         if (nameInput) {
             delete nameInput.dataset.userEdited;
         }

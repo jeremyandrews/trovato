@@ -8,7 +8,7 @@
 //!
 //! Everything below goes through a real request against the real router, with a
 //! real session and a real CSRF token, because that is where the behaviour under
-//! test lives — `require_admin`, `require_csrf`, form decoding and the redirect
+//! test lives — `require_admin`, the form pipeline's checks, form decoding and the redirect
 //! are all route-layer concerns that a unit test on a helper cannot reach. The
 //! tree-shaping and path-validation helpers have their own unit tests beside the
 //! code in `routes/admin_menu.rs`.
@@ -53,15 +53,38 @@ async fn body_text(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-/// Pull the CSRF token out of a rendered form.
-fn csrf_from(html: &str) -> String {
-    let needle = r#"name="_token" value=""#;
-    let start = html
-        .find(needle)
-        .map(|i| i + needle.len())
-        .expect("a form on this page must carry a CSRF token");
-    let end = html[start..].find('"').expect("token must be terminated");
-    html[start..start + end].to_string()
+/// The add or edit form's id: the form a link submission posts back.
+const LINK_FORM: &str = "menu_link_form";
+
+/// The CSRF token and build id of the link form on a rendered page, as a
+/// browser posts them back.
+fn link_form_keys(html: &str) -> (String, String) {
+    let form = common::form_in(html, LINK_FORM).expect("the page carries the link form");
+    let token = common::input_value_in(form, "_token").expect("the form carries a CSRF token");
+    (token, common::form_build_id(html, LINK_FORM))
+}
+
+/// The body of the `n`th row's Delete button on a menu's listing, as the
+/// kernel served it.
+fn row_delete(html: &str, n: usize) -> String {
+    common::served_fields(html, &format!("row-action-{n}"))
+}
+
+/// POST an already encoded form body.
+async fn post_body(
+    app: &TestApp,
+    cookies: &str,
+    path: &str,
+    body: String,
+) -> axum::response::Response {
+    app.request_with_cookies(
+        Request::post(path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap(),
+        cookies,
+    )
+    .await
 }
 
 /// GET a page and return (cookies, body), carrying any refreshed session cookie.
@@ -135,11 +158,12 @@ async fn create_link(
 ) -> Uuid {
     let (cookies, form) =
         get_page(app, cookies, &format!("/admin/structure/menus/{menu}/add")).await;
-    let token = csrf_from(&form);
+    let (token, build) = link_form_keys(&form);
     let parent_field = parent.map(|p| p.to_string()).unwrap_or_default();
     let weight_field = weight.to_string();
     let mut fields = vec![
         ("_token", token.as_str()),
+        ("_form_build_id", build.as_str()),
         ("title", title),
         ("path", path),
         ("parent_id", parent_field.as_str()),
@@ -357,13 +381,14 @@ fn editing_a_link_changes_its_parent_in_both_directions() {
 
         // Top level -> under root.
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let response = post_form(
             app,
             &cookies,
             &edit,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", "Mover"),
                 ("path", &format!("/{menu}/mover")),
                 ("parent_id", &root.to_string()),
@@ -382,13 +407,14 @@ fn editing_a_link_changes_its_parent_in_both_directions() {
 
         // Under root -> back to top level, by submitting an empty parent.
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let response = post_form(
             app,
             &cookies,
             &edit,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", "Mover"),
                 ("path", &format!("/{menu}/mover")),
                 ("parent_id", ""),
@@ -451,13 +477,14 @@ fn changing_a_weight_reorders_siblings_in_the_listing() {
         // Push Alpha below Beta.
         let edit = format!("/admin/structure/menus/{menu}/{first}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let response = post_form(
             app,
             &cookies,
             &edit,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", "Alpha"),
                 ("path", &format!("/{menu}/alpha")),
                 ("parent_id", ""),
@@ -524,13 +551,14 @@ fn a_link_cannot_be_made_its_own_descendant() {
         // Try to make the root a child of its own grandchild.
         let edit = format!("/admin/structure/menus/{menu}/{root}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let response = post_form(
             app,
             &cookies,
             &edit,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", "Root"),
                 ("path", &format!("/{menu}/root")),
                 ("parent_id", &grandchild.to_string()),
@@ -603,8 +631,9 @@ fn the_parent_select_omits_the_links_own_subtree() {
             !html.contains(&child.to_string()),
             "the root's own child must not be offered as its parent"
         );
+        // The select's empty choice is the top level.
         assert!(
-            html.contains("&lt;Top level&gt;"),
+            html.contains(r#"<option value="">"#),
             "the top-level option must be offered"
         );
     });
@@ -631,13 +660,14 @@ fn malformed_input_is_rejected_with_a_reason() {
 
         for (bad_path, title, expected) in cases {
             let (fresh_cookies, form) = get_page(app, &cookies, &add).await;
-            let token = csrf_from(&form);
+            let (token, build) = link_form_keys(&form);
             let response = post_form(
                 app,
                 &fresh_cookies,
                 &add,
                 &[
                     ("_token", &token),
+                    ("_form_build_id", &build),
                     ("title", title),
                     ("path", bad_path),
                     ("parent_id", ""),
@@ -676,13 +706,14 @@ fn a_link_without_a_title_is_rejected() {
         let add = format!("/admin/structure/menus/{menu}/add");
 
         let (cookies, form) = get_page(app, &cookies, &add).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let response = post_form(
             app,
             &cookies,
             &add,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", "   "),
                 ("path", &format!("/{menu}/untitled")),
                 ("parent_id", ""),
@@ -719,13 +750,14 @@ fn a_parent_from_another_menu_is_refused() {
 
         let add = format!("/admin/structure/menus/{here}/add");
         let (cookies, form) = get_page(app, &cookies, &add).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let response = post_form(
             app,
             &cookies,
             &add,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", "Adopted"),
                 ("path", &format!("/{here}/adopted")),
                 ("parent_id", &foreign.to_string()),
@@ -797,13 +829,12 @@ fn deleting_a_link_promotes_its_children_to_its_own_parent() {
             html.contains("promotes those children"),
             "the listing must say what happens to children"
         );
-        let token = csrf_from(&html);
-
-        let response = post_form(
+        // Root, Middle, Leaf: Middle's is the second row's button.
+        let response = post_body(
             app,
             &cookies,
             &format!("/admin/structure/menus/{menu}/{middle}/delete"),
-            &[("_token", &token)],
+            row_delete(&html, 2),
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -842,8 +873,8 @@ fn a_plugin_owned_link_is_listed_read_only_and_refuses_edits() {
         let menu = fresh_menu();
 
         // A core link as well as the plugin-owned one. Two reasons: a listing of
-        // only plugin-owned rows renders no form and so carries no CSRF token to
-        // read, and a mixed menu is the case worth asserting on anyway.
+        // only plugin-owned rows renders no Delete button to post, and a mixed
+        // menu is the case worth asserting on anyway.
         create_link(
             app,
             &cookies,
@@ -900,12 +931,13 @@ fn a_plugin_owned_link_is_listed_read_only_and_refuses_edits() {
             "editing a plugin-owned link must be refused"
         );
 
-        let token = csrf_from(&html);
-        let response = post_form(
+        // The one Delete button is the core link's; a plugin-owned row has none.
+        assert!(common::form_in(&html, "row-action-2").is_none());
+        let response = post_body(
             app,
             &cookies,
             &format!("/admin/structure/menus/{menu}/{id}/delete"),
-            &[("_token", &token)],
+            row_delete(&html, 1),
         )
         .await;
         assert_eq!(
@@ -996,7 +1028,7 @@ fn a_new_link_appears_in_the_rendered_navigation_without_a_restart() {
         // Hiding it takes it back out, again without a restart.
         let edit = format!("/admin/structure/menus/main/{id}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let (token, build) = link_form_keys(&form);
         let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id = $1")
             .bind(id)
             .fetch_one(&app.db)
@@ -1008,6 +1040,7 @@ fn a_new_link_appears_in_the_rendered_navigation_without_a_restart() {
             &edit,
             &[
                 ("_token", &token),
+                ("_form_build_id", &build),
                 ("title", &marker),
                 ("path", &path),
                 ("parent_id", ""),

@@ -14,7 +14,7 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use common::{TestApp, extract_cookies, run_test, shared_app};
+use common::{TestApp, run_test, shared_app};
 use uuid::Uuid;
 
 /// A 1x1 PNG, so uploads pass the magic-byte check.
@@ -36,8 +36,8 @@ async fn upload_image(app: &TestApp, owner: Uuid, filename: &str) -> Uuid {
         .id
 }
 
-/// An admin's session cookies and a CSRF token that goes with them.
-async fn admin_session(app: &TestApp) -> (String, String, Uuid) {
+/// An admin's session cookies and account id.
+async fn admin_session(app: &TestApp) -> (String, Uuid) {
     let name = format!("altadmin_{}", Uuid::now_v7().simple());
     app.create_test_admin(&name, "test-password-123", &format!("{name}@example.com"))
         .await;
@@ -49,26 +49,7 @@ async fn admin_session(app: &TestApp) -> (String, String, Uuid) {
         .await
         .expect("find admin");
 
-    let response = app
-        .request_with_cookies(
-            Request::get("/admin/content/files")
-                .body(Body::empty())
-                .unwrap(),
-            &cookies,
-        )
-        .await;
-    let new_cookies = extract_cookies(&response);
-    let cookies = if new_cookies.is_empty() {
-        cookies
-    } else {
-        new_cookies
-    };
-    let html = text_of(response).await;
-    let marker = "name=\"csrf-token\" content=\"";
-    let start = html.find(marker).expect("csrf meta tag") + marker.len();
-    let token = html[start..].split('"').next().unwrap().to_string();
-
-    (cookies, token, user_id)
+    (cookies, user_id)
 }
 
 async fn text_of(response: axum::response::Response) -> String {
@@ -99,7 +80,7 @@ fn urlencode(value: &str) -> String {
 fn a_new_upload_has_no_alt_text_rather_than_a_filename() {
     run_test(async {
         let app = shared_app().await;
-        let (_, _, owner) = admin_session(app).await;
+        let (_, owner) = admin_session(app).await;
 
         let file_id = upload_image(app, owner, "IMG_4821.png").await;
         let file = app
@@ -122,7 +103,7 @@ fn a_new_upload_has_no_alt_text_rather_than_a_filename() {
 fn alt_text_round_trips_and_decorative_is_distinct_from_unset() {
     run_test(async {
         let app = shared_app().await;
-        let (_, _, owner) = admin_session(app).await;
+        let (_, owner) = admin_session(app).await;
         let file_id = upload_image(app, owner, "photo.png").await;
 
         // Set it.
@@ -187,12 +168,26 @@ fn setting_alt_text_on_a_missing_file_reports_it() {
 fn the_admin_form_saves_alt_text_and_the_preview_uses_it() {
     run_test(async {
         let app = shared_app().await;
-        let (cookies, token, owner) = admin_session(app).await;
+        let (cookies, owner) = admin_session(app).await;
         let filename = format!("beach-{}.png", Uuid::now_v7().simple());
         let file_id = upload_image(app, owner, &filename).await;
 
         let alt = "Waves breaking on a pebble beach at dusk";
-        let body = format!("_token={}&alt_text={}", urlencode(&token), urlencode(alt));
+        // The form as the details page serves it.
+        let page = app
+            .request_with_cookies(
+                Request::get(format!("/admin/content/files/{file_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let page = text_of(page).await;
+        let body = format!(
+            "{}&alt_text={}",
+            common::form_fields(&page, "file_alt_text"),
+            urlencode(alt)
+        );
         let response = app
             .request_with_cookies(
                 Request::post(format!("/admin/content/files/{file_id}/alt-text"))
@@ -242,7 +237,7 @@ fn the_admin_form_saves_alt_text_and_the_preview_uses_it() {
 fn a_file_without_alt_text_renders_an_empty_alt() {
     run_test(async {
         let app = shared_app().await;
-        let (cookies, _, owner) = admin_session(app).await;
+        let (cookies, owner) = admin_session(app).await;
         let filename = format!("unlabelled-{}.png", Uuid::now_v7().simple());
         let file_id = upload_image(app, owner, &filename).await;
 
@@ -277,7 +272,7 @@ fn a_file_without_alt_text_renders_an_empty_alt() {
 fn the_media_library_flags_images_missing_alt_text() {
     run_test(async {
         let app = shared_app().await;
-        let (cookies, _, owner) = admin_session(app).await;
+        let (cookies, owner) = admin_session(app).await;
         let file_id =
             upload_image(app, owner, &format!("lib-{}.png", Uuid::now_v7().simple())).await;
         // The library lists permanent media only.
@@ -327,7 +322,7 @@ fn the_media_library_flags_images_missing_alt_text() {
 fn the_alt_text_endpoint_requires_a_csrf_token() {
     run_test(async {
         let app = shared_app().await;
-        let (cookies, _, owner) = admin_session(app).await;
+        let (cookies, owner) = admin_session(app).await;
         let file_id = upload_image(app, owner, "csrf.png").await;
 
         let response = app

@@ -259,6 +259,37 @@ impl Client {
         self.post_form(on, path, &all).await
     }
 
+    /// Post the form `form_id` as `page` on the same node serves it: its
+    /// token and build id, then `fields`.
+    async fn submit_served(
+        &self,
+        on: On,
+        page: &str,
+        form_id: &str,
+        path: &str,
+        fields: &[(&str, String)],
+    ) -> Resp {
+        let html = self.get(on, page).await.body;
+        let at = html
+            .find(&format!(r#"<form id="{form_id}""#))
+            .unwrap_or_else(|| panic!("no form {form_id} on {page}"));
+        let form = &html[at..at + html[at..].find("</form>").unwrap_or(html.len() - at)];
+        let value = |name: &str| {
+            let needle = format!(r#"name="{name}" value=""#);
+            let start = form
+                .find(&needle)
+                .unwrap_or_else(|| panic!("no {name} in {form_id}"))
+                + needle.len();
+            form[start..start + form[start..].find('"').unwrap_or(0)].to_string()
+        };
+        let mut all = vec![
+            ("_token", value("_token")),
+            ("_form_build_id", value("_form_build_id")),
+        ];
+        all.extend(fields.iter().cloned());
+        self.post_form(on, path, &all).await
+    }
+
     async fn login(&self, on: On, name: &str, password: &str) -> Resp {
         self.send(
             on,
@@ -846,8 +877,10 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     let _ = c.admin.get(On::B, fields_page).await;
     let added = c
         .admin
-        .submit(
+        .submit_served(
             On::A,
+            fields_page,
+            "add-field-form",
             "/admin/structure/types/page/fields/add",
             &[
                 ("label", format!("Cluster {tag}")),
@@ -936,8 +969,10 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     };
     let created = c
         .admin
-        .submit(
+        .submit_served(
             On::A,
+            "/admin/gather/create",
+            "gather-form",
             "/admin/gather/create",
             &gather_fields(format!("Old {tag}"), json!({})),
         )
@@ -963,8 +998,10 @@ async fn s04_content_writes_on_a_are_current_on_b() {
     let target = format!("/cluster-target-{tag}");
     let saved = c
         .admin
-        .submit(
+        .submit_served(
             On::A,
+            &format!("/admin/gather/{query}/edit"),
+            "gather-form",
             &format!("/admin/gather/{query}/save"),
             &gather_fields(new_label.clone(), json!({"canonical_url": target})),
         )

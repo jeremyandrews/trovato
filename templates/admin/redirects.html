@@ -29,7 +29,7 @@
                 <td>{{ redirect.created_display }}</td>
                 <td class="operations">
                     <a href="/admin/config/redirects/{{ redirect.id }}/edit">{{ t(s="Edit the redirect from {source}", source=redirect.source) }}</a>
-                    {{ list::delete_button(action="/admin/config/redirects/" ~ redirect.id ~ "/delete", label=t(s="Delete the redirect from {source}", source=redirect.source), confirm_text=t(s="Delete the redirect from {source}?", source=redirect.source), csrf_token=csrf_token) }}
+                    {{ row_forms[loop.index0] | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form #}
                 </td>
             </tr>
             {% endfor %}

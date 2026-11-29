@@ -7,15 +7,16 @@ use axum::{Extension, Form, Router};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::form::csrf::generate_csrf_token;
+use crate::form::FormElement;
 use crate::models::CreateItem;
 use crate::state::AppState;
 
-use super::admin_list::{ListQuery, PER_PAGE};
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_list::{self, ListQuery, PER_PAGE};
 use super::helpers::{
-    CsrfOnlyForm, admin_user_context, build_local_tasks, render_admin_template, render_error,
-    render_forbidden, render_not_found, render_server_error, require_any_permission, require_csrf,
-    require_login, require_permission, single_form_field,
+    admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
+    render_not_found, render_server_error, require_any_permission, require_login,
+    require_permission, single_form_field,
 };
 
 /// Drupal's permission for the content list, without the right to edit
@@ -28,6 +29,61 @@ pub const EDIT_ANY_CONTENT: &str = "edit any content";
 
 /// Session key for flash messages on the content list page.
 const CONTENT_FLASH_KEY: &str = "content_admin_flash";
+
+/// The content list's bulk form: the action, the target stage and Apply. Each
+/// row's checkbox joins it through its `form` attribute.
+pub const BULK_FORM_ID: &str = "admin_content_bulk";
+
+/// The moderated content list's filter.
+const MODERATED_FILTER_ID: &str = "admin_moderated_filter";
+
+/// `(value, label)` pairs for a select, from borrowed pairs.
+fn options<V: ToString, L: ToString>(pairs: &[(V, L)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(v, l)| (v.to_string(), l.to_string()))
+        .collect()
+}
+
+/// The bulk form: the actions `bulk_options` offers, the stage select when
+/// there are `stage_options`, Apply, and the live selected count.
+fn bulk_form(bulk_options: &[(&str, &str)], stage_options: &[(String, &str)]) -> crate::form::Form {
+    let mut form = crate::form::Form::new(BULK_FORM_ID)
+        .action(format!(
+            "/admin/content/bulk?{}=delete",
+            super::admin_confirm::CONFIRM_MARKER
+        ))
+        .attribute("class", "bulk-actions")
+        .element(
+            "action",
+            FormElement::select(options(bulk_options))
+                .title("Bulk action")
+                .weight(0),
+        );
+    if !stage_options.is_empty() {
+        // The target of "Move selected to stage"; the other actions ignore
+        // it. Each item's move is decided by the editorial workflow.
+        form = form.element(
+            "stage",
+            FormElement::select(options(stage_options))
+                .title("Target stage")
+                .weight(1),
+        );
+    }
+    form.element(
+        "op",
+        FormElement::submit("Apply")
+            .attribute("class", "button button--secondary button--small")
+            .weight(2),
+    )
+    .element(
+        "count",
+        FormElement::markup(
+            r#"<p class="bulk-actions__count" data-selected-count role="status" aria-live="polite"></p>"#,
+        )
+        .weight(3),
+    )
+}
 
 /// List all content.
 ///
@@ -139,8 +195,6 @@ async fn list_content(
         }
     };
 
-    let csrf_token = generate_csrf_token(&session).await;
-
     // Read and clear flash message
     let flash: Option<serde_json::Value> = session.get(CONTENT_FLASH_KEY).await.ok().flatten();
     if flash.is_some()
@@ -149,25 +203,14 @@ async fn list_content(
         tracing::warn!(error = %e, "failed to clear flash message");
     }
 
-    let mut context = tera::Context::new();
-    context.insert("items", &items);
-    context.insert("operations", &operations);
-    context.insert("authors", &authors);
-    context.insert("content_types", &content_types);
-    context.insert("stages", &stages);
-    context.insert("type_filter", &type_filter.unwrap_or(""));
-    // The filter and bulk selects' options, as [value, label] pairs for the
-    // form macros. Type and stage labels are data; the others are English
-    // sources the template translates.
+    // The filter and bulk selects' options, as (value, label) pairs. Type
+    // and stage labels are data; the others are English sources the form
+    // templates translate.
     let type_options: Vec<(&str, &str)> = content_types
         .iter()
         .map(|ct| (ct.machine_name.as_str(), ct.label.as_str()))
         .collect();
-    context.insert("type_options", &type_options);
-    context.insert(
-        "status_options",
-        &[("1", "Published"), ("0", "Unpublished")],
-    );
+    let status_options = [("1", "Published"), ("0", "Unpublished")];
     let mut bulk_options = vec![
         ("publish", "Publish selected"),
         ("unpublish", "Unpublish selected"),
@@ -183,19 +226,102 @@ async fn list_content(
     // Only the actions the viewer may take are offered; the bulk handler asks
     // the same question again.
     bulk_options.retain(|(action, _)| bulk_action_offered(&viewer, action));
-    context.insert("bulk_options", &bulk_options);
     let stage_options: Vec<(String, &str)> = stages
         .iter()
         .map(|s| (s.id.to_string(), s.label.as_str()))
         .collect();
-    context.insert("stage_options", &stage_options);
-    context.insert(
-        "status_filter",
-        &status_filter.map(|s| s.to_string()).unwrap_or_default(),
-    );
-    context.insert("csrf_token", &csrf_token);
+    let status_value = status_filter.map(|s| s.to_string()).unwrap_or_default();
+
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let view = query.view(total, items.len(), Some(&sort));
+    let list_forms = match admin_list::forms(
+        &state,
+        &session,
+        &user,
+        &view,
+        "/admin/content",
+        &text.text("Filter content", &[]),
+        vec![
+            admin_list::text_filter("Title contains", &view.q),
+            (
+                "type".to_string(),
+                FormElement::select(options(&type_options))
+                    .title("Type")
+                    .default_value(type_filter.unwrap_or("").to_string()),
+            ),
+            (
+                "status".to_string(),
+                FormElement::select(options(&status_options))
+                    .title("Status")
+                    .default_value(status_value),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    let bulk = if bulk_options.is_empty() || items.is_empty() {
+        String::new()
+    } else {
+        match admin_form::render(
+            &state,
+            &session,
+            &user,
+            bulk_form(&bulk_options, &stage_options),
+            &[],
+        )
+        .await
+        {
+            Ok(html) => html,
+            Err(response) => return response,
+        }
+    };
+    // Each deletable row's Delete button, by item id; it asks first.
+    let deletable: Vec<&crate::models::Item> = items
+        .iter()
+        .filter(|item| {
+            operations
+                .get(&item.id.to_string())
+                .and_then(|ops| ops.get("delete"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+        .collect();
+    let rows = deletable
+        .iter()
+        .map(|item| {
+            RowForm::delete(
+                format!("/admin/content/{}/delete", item.id),
+                text.text("Delete {title}", &[("title", &item.title)]),
+                text.text(
+                    "Delete {title}? This cannot be undone.",
+                    &[("title", &item.title)],
+                ),
+            )
+        })
+        .collect();
+    let row_forms: std::collections::HashMap<String, String> =
+        match admin_form::row_forms(&state, &session, &user, rows).await {
+            Ok(forms) => deletable
+                .iter()
+                .map(|item| item.id.to_string())
+                .zip(forms)
+                .collect(),
+            Err(response) => return response,
+        };
+
+    let mut context = tera::Context::new();
+    context.insert("items", &items);
+    context.insert("operations", &operations);
+    context.insert("authors", &authors);
+    context.insert("bulk_form", &bulk);
+    context.insert("bulk_form_id", BULK_FORM_ID);
+    context.insert("row_forms", &row_forms);
     context.insert("flash", &flash);
-    context.insert("list", &query.view(total, items.len(), Some(&sort)));
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
     context.insert("path", "/admin/content");
 
     render_admin_template(&state, &viewer, "admin/content-list.html", context).await
@@ -285,13 +411,35 @@ async fn list_moderated(
         })
         .collect();
 
+    // The filter is built for the signed-in account.
+    let account = match require_login(&state, &session).await {
+        Ok(account) => account,
+        Err(refusal) => return refusal,
+    };
+    let filter = crate::form::Form::new(MODERATED_FILTER_ID)
+        .action("/admin/content/moderated")
+        .attribute("class", "filter-form")
+        .element(
+            "state",
+            FormElement::select(options(&[("draft", "Draft"), ("archived", "Archived")]))
+                .title("Moderation state")
+                .default_value(state_filter.unwrap_or("").to_string())
+                .weight(0),
+        )
+        .element(
+            "filter",
+            FormElement::submit("Filter")
+                .attribute("class", "button button--secondary")
+                .weight(1),
+        );
+    let filter = match admin_form::render_get(&state, &session, &account, filter).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+
     let mut context = tera::Context::new();
     context.insert("items", &listed);
-    context.insert("state_filter", &state_filter.unwrap_or(""));
-    context.insert(
-        "state_options",
-        &[("draft", "Draft"), ("archived", "Archived")],
-    );
+    context.insert("filter_form", &filter);
     context.insert("path", "/admin/content/moderated");
     render_admin_template(&state, &viewer, "admin/content-moderated.html", context).await
 }
@@ -1037,7 +1185,7 @@ async fn delete_content(
     State(state): State<AppState>,
     session: Session,
     Path(item_id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     // `delete own content` is enough to come in, as on Drupal; whether this
     // item may go is the item's own access check, asked before the delete so
@@ -1053,8 +1201,12 @@ async fn delete_content(
         Err(redirect) => return redirect,
     };
 
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    // The row's Delete button, or the confirmation page standing in for it.
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     let user_ctx = admin_user_context(&state, &user).await;
@@ -1226,8 +1378,22 @@ async fn bulk_content_action(
             return render_forbidden("You may not promote items or make them sticky.");
         }
     }
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    // The bulk form as the list served it, or the confirmation page standing
+    // in for it when a delete asked first.
+    let posted = PostedForm(
+        url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect(),
+    );
+    match admin_form::check(&state, &session, &user, &posted, BULK_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let message = errors
+                .first()
+                .map_or("The form could not be accepted.", |e| e.message.as_str());
+            return render_error(message);
+        }
+        Err(Err(response)) => return response,
     }
 
     // Validate action before processing

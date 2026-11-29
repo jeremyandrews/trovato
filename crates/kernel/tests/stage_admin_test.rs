@@ -39,14 +39,20 @@ async fn body_text(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-fn csrf_from(html: &str) -> String {
-    let needle = r#"name="_token" value=""#;
-    let start = html
-        .find(needle)
-        .map(|i| i + needle.len())
-        .expect("a form on this page must carry a CSRF token");
-    let end = html[start..].find('"').expect("token must be terminated");
-    html[start..start + end].to_string()
+/// The stage form's `_token` and `_form_build_id` on `html`, as served.
+fn served(html: &str) -> String {
+    common::form_fields(html, "stage_form")
+}
+
+/// Every field of the row button on the listing `html` that posts to
+/// `action`, as served.
+fn row_button(html: &str, action: &str) -> String {
+    (1..)
+        .map(|n| format!("row-action-{n}"))
+        .map_while(|id| common::form_in(html, &id).map(|form| (id, form)))
+        .find(|(_, form)| form.replace("&#x2F;", "/").contains(action))
+        .map(|(id, _)| common::served_fields(html, &id))
+        .unwrap_or_else(|| panic!("no row button posting to {action}: {html}"))
 }
 
 async fn get_page(app: &TestApp, cookies: &str, path: &str) -> (String, String) {
@@ -78,15 +84,22 @@ fn encode(value: &str) -> String {
     out
 }
 
+/// Post `served` (the fields the kernel served with the form) and `fields`
+/// to `path`.
 async fn post_form(
     app: &TestApp,
     cookies: &str,
     path: &str,
+    served: &str,
     fields: &[(&str, &str)],
 ) -> axum::response::Response {
-    let body = fields
-        .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+    let body = std::iter::once(served.to_string())
+        .chain(
+            fields
+                .iter()
+                .map(|(k, v)| format!("{}={}", encode(k), encode(v))),
+        )
+        .filter(|pair| !pair.is_empty())
         .collect::<Vec<_>>()
         .join("&");
     app.request_with_cookies(
@@ -99,17 +112,6 @@ async fn post_form(
     .await
 }
 
-/// A CSRF token for this session, from a page that always has a form.
-///
-/// The listing only carries one when it renders at least one delete button, and on
-/// a database whose only stage is Live it renders none — so reading the token from
-/// the listing made a test depend on what other tests had created.
-async fn session_token(app: &TestApp, cookies: &str) -> (String, String) {
-    let (cookies, form) = get_page(app, cookies, "/admin/structure/stages/add").await;
-    let token = csrf_from(&form);
-    (cookies, token)
-}
-
 /// A machine name unique to one test.
 fn fresh_name() -> String {
     format!("s{}", Uuid::now_v7().simple())
@@ -118,13 +120,13 @@ fn fresh_name() -> String {
 /// Create a stage through the form and return its id.
 async fn create_stage(app: &TestApp, cookies: &str, machine_name: &str, label: &str) -> Uuid {
     let (cookies, form) = get_page(app, cookies, "/admin/structure/stages/add").await;
-    let token = csrf_from(&form);
+    let served = served(&form);
     let response = post_form(
         app,
         &cookies,
         "/admin/structure/stages/add",
+        &served,
         &[
-            ("_token", &token),
             ("machine_name", machine_name),
             ("label", label),
             ("description", ""),
@@ -194,8 +196,8 @@ fn a_write_without_a_valid_csrf_token_is_rejected() {
             app,
             &cookies,
             "/admin/structure/stages/add",
+            "_token=not-a-valid-token",
             &[
-                ("_token", "not-a-valid-token"),
                 ("machine_name", &name),
                 ("label", "Should not exist"),
                 ("description", ""),
@@ -266,13 +268,13 @@ fn editing_a_stage_changes_its_label_visibility_and_weight() {
 
         let edit = format!("/admin/structure/stages/{id}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let served = served(&form);
         let response = post_form(
             app,
             &cookies,
             &edit,
+            &served,
             &[
-                ("_token", &token),
                 ("machine_name", &name),
                 ("label", "After"),
                 ("description", "A described stage"),
@@ -322,13 +324,13 @@ fn an_invalid_or_duplicate_machine_name_is_refused() {
         ] {
             let (fresh_cookies, form) =
                 get_page(app, &cookies, "/admin/structure/stages/add").await;
-            let token = csrf_from(&form);
+            let served = served(&form);
             let response = post_form(
                 app,
                 &fresh_cookies,
                 "/admin/structure/stages/add",
+                &served,
                 &[
-                    ("_token", &token),
                     ("machine_name", machine_name),
                     ("label", "Rejected"),
                     ("description", ""),
@@ -375,13 +377,13 @@ fn making_a_stage_default_clears_the_previous_default() {
 
         let edit = format!("/admin/structure/stages/{id}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let served = served(&form);
         let response = post_form(
             app,
             &cookies,
             &edit,
+            &served,
             &[
-                ("_token", &token),
                 ("machine_name", &name),
                 ("label", "New Default"),
                 ("description", ""),
@@ -445,14 +447,14 @@ fn clearing_the_only_default_is_refused() {
 
         let edit = format!("/admin/structure/stages/{default_id}/edit");
         let (cookies, form) = get_page(app, &cookies, &edit).await;
-        let token = csrf_from(&form);
+        let served = served(&form);
         // Submitting without the is_default checkbox is how a browser clears it.
         let response = post_form(
             app,
             &cookies,
             &edit,
+            &served,
             &[
-                ("_token", &token),
                 ("machine_name", &machine_name),
                 ("label", &label),
                 ("description", ""),
@@ -497,14 +499,14 @@ fn the_live_stage_cannot_be_made_internal() {
             form.contains("This is the Live stage"),
             "the form must say what it is editing"
         );
-        let token = csrf_from(&form);
+        let served = served(&form);
 
         let response = post_form(
             app,
             &cookies,
             &edit,
+            &served,
             &[
-                ("_token", &token),
                 ("machine_name", "live"),
                 ("label", "Live"),
                 ("description", ""),
@@ -541,13 +543,13 @@ fn a_second_public_stage_is_refused() {
         let name = fresh_name();
 
         let (cookies, form) = get_page(app, &cookies, "/admin/structure/stages/add").await;
-        let token = csrf_from(&form);
+        let served = served(&form);
         let response = post_form(
             app,
             &cookies,
             "/admin/structure/stages/add",
+            &served,
             &[
-                ("_token", &token),
                 ("machine_name", &name),
                 ("label", "Second Public"),
                 ("description", ""),
@@ -587,13 +589,30 @@ fn an_unused_stage_is_deleted() {
         let name = fresh_name();
         let id = create_stage(app, &cookies, &name, "Disposable").await;
 
-        let (cookies, token) = session_token(app, &cookies).await;
-
+        // The row's Delete asks first; the confirmation page's form does it.
+        let action = format!("/admin/structure/stages/{id}/delete");
+        let (cookies, list) = get_page(app, &cookies, "/admin/structure/stages").await;
         let response = post_form(
             app,
             &cookies,
-            &format!("/admin/structure/stages/{id}/delete"),
-            &[("_token", &token)],
+            &format!("{action}?confirm"),
+            &row_button(&list, &action),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "/admin/confirm"
+        );
+        let (cookies, page) = get_page(app, &cookies, "/admin/confirm").await;
+        assert!(page.contains("Delete the Disposable stage?"), "{page}");
+        let response = post_form(
+            app,
+            &cookies,
+            &action,
+            &common::served_fields(&page, "admin_confirm"),
+            &[],
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -614,19 +633,24 @@ fn the_live_stage_cannot_be_deleted() {
         let app = shared_app().await;
         let cookies = admin_session(app).await;
         let live: Uuid = LIVE.parse().unwrap();
+        // A deletable stage, so the listing has a row button whose form a
+        // crafted post to Live's delete can carry.
+        let name = fresh_name();
+        let other = create_stage(app, &cookies, &name, "Beside Live").await;
 
         let (cookies, html) = get_page(app, &cookies, "/admin/structure/stages").await;
         assert!(
             !html.contains(&format!("/admin/structure/stages/{live}/delete")),
             "the listing must not offer to delete the Live stage"
         );
-        let (cookies, token) = session_token(app, &cookies).await;
+        let row = row_button(&html, &format!("/admin/structure/stages/{other}/delete"));
 
         let response = post_form(
             app,
             &cookies,
             &format!("/admin/structure/stages/{live}/delete"),
-            &[("_token", &token)],
+            &row,
+            &[],
         )
         .await;
 
@@ -647,6 +671,7 @@ fn the_live_stage_cannot_be_deleted() {
             .await
             .unwrap();
         assert_eq!(still, 1, "Live must still be there");
+        drop_stage(app, other).await;
     });
 }
 
@@ -683,15 +708,14 @@ fn a_stage_holding_content_is_refused_with_a_count() {
             html.contains("1 menu link"),
             "the listing must say what is in the way, got: {html}"
         );
-        let token = csrf_from(&html);
+        let action = format!("/admin/structure/stages/{id}/delete");
+        let row = row_button(&html, &action);
+        assert!(
+            row.contains("still%20used%20by%201%20menu%20link"),
+            "the question names what is in the way: {row}"
+        );
 
-        let response = post_form(
-            app,
-            &cookies,
-            &format!("/admin/structure/stages/{id}/delete"),
-            &[("_token", &token)],
-        )
-        .await;
+        let response = post_form(app, &cookies, &action, &row, &[]).await;
 
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = body_text(response).await;

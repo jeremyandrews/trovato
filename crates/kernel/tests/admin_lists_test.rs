@@ -160,12 +160,6 @@ async fn post(
     (status, location, body(response).await)
 }
 
-fn token(html: &str) -> String {
-    let needle = r#"name="_token" value=""#;
-    let at = html.find(needle).expect("a form token") + needle.len();
-    html[at..at + html[at..].find('"').unwrap()].to_string()
-}
-
 async fn admin(app: &TestApp, prefix: &str) -> String {
     let name = common::username(prefix);
     let prefix = prefix.to_string();
@@ -248,14 +242,15 @@ fn a_delete_asks_on_its_own_page_before_it_deletes() {
         )
         .await;
         assert!(
-            page.contains(&format!(r#"action="/admin/content/{id}/delete?confirm""#)),
+            page.contains(&format!(
+                r#"action="&#x2F;admin&#x2F;content&#x2F;{id}&#x2F;delete?confirm""#
+            )),
             "the row's delete form asks first"
         );
-        let form = format!(
-            "_token={}&_confirm={}&_confirm_label={}",
-            encode(&token(&page)),
-            encode(&format!("Delete {title}? This cannot be undone.")),
-            encode(&format!("Delete {title}")),
+        let form = common::served_fields(&page, "row-action-1");
+        assert!(
+            form.contains(&encode(&format!("Delete {title}? This cannot be undone."))),
+            "the row's button carries its question: {form}"
         );
         let (status, location, _) = post(
             app,
@@ -296,7 +291,7 @@ fn a_delete_asks_on_its_own_page_before_it_deletes() {
             app,
             &cookies,
             &format!("/admin/content/{id}/delete"),
-            format!("_token={}", encode(&token(&confirm))),
+            common::served_fields(&confirm, "admin_confirm"),
         )
         .await;
         assert!(status.is_redirection(), "{status}");
@@ -337,20 +332,24 @@ fn a_bulk_delete_names_how_many_items() {
         let b = item(app, &format!("Bulk B {tag}")).await;
 
         let (_, page) = get(app, &cookies, &format!("/admin/content?q={tag}")).await;
-        assert!(page.contains(r#"action="/admin/content/bulk?confirm=delete""#));
+        assert!(page.contains(r#"action="&#x2F;admin&#x2F;content&#x2F;bulk?confirm=delete""#));
+        assert!(
+            page.contains(r#"form="admin_content_bulk" data-select-row"#),
+            "each row's checkbox joins the bulk form"
+        );
         assert!(page.contains("data-select-all"), "a select all box");
         assert!(
             page.contains("data-selected-count"),
             "a live selected count"
         );
-        let token = token(&page);
+        let fields = common::form_fields(&page, "admin_content_bulk");
         let ids = format!("&ids%5B%5D={a}&ids%5B%5D={b}");
 
         let (status, location, _) = post(
             app,
             &cookies,
             "/admin/content/bulk?confirm=delete",
-            format!("_token={}&action=delete{ids}", encode(&token)),
+            format!("{fields}&action=delete{ids}"),
         )
         .await;
         assert_eq!(
@@ -365,14 +364,31 @@ fn a_bulk_delete_names_how_many_items() {
         assert!(confirm.contains(">Delete 2 items</button>"));
         assert_eq!(confirm.matches(r#"name="ids[]""#).count(), 2);
         assert!(exists(app, a).await && exists(app, b).await);
-        let token = self::token(&confirm);
+
+        // The confirmation page's form stands in for the bulk form.
+        let (status, location, _) = post(
+            app,
+            &cookies,
+            "/admin/content/bulk",
+            common::served_fields(&confirm, "admin_confirm"),
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}");
+        assert_eq!(location, "/admin/content");
+        assert!(
+            !exists(app, a).await && !exists(app, b).await,
+            "confirming deletes"
+        );
 
         // Unpublishing is not destructive: it is done at once.
+        let c = item(app, &format!("Bulk C {tag}")).await;
+        let (_, page) = get(app, &cookies, &format!("/admin/content?q={tag}")).await;
+        let fields = common::form_fields(&page, "admin_content_bulk");
         let (status, location, _) = post(
             app,
             &cookies,
             "/admin/content/bulk?confirm=delete",
-            format!("_token={}&action=unpublish{ids}", encode(&token)),
+            format!("{fields}&action=unpublish&ids%5B%5D={c}"),
         )
         .await;
         assert!(status.is_redirection(), "{status}");

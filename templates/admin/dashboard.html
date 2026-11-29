@@ -80,12 +80,7 @@
         <ul class="dashboard-card__links">
             <li><a href="/admin/preferences">{{ t(s="Your preferences") }}</a></li>
             <li><a href="/health">{{ t(s="Health check: database and Redis status") }}</a></li>
-            <li>
-                <form method="post" action="/user/logout" class="dashboard-inline-form" novalidate>
-                    <input type="hidden" name="_token" value="{{ csrf_token }}">
-                    <button type="submit" class="link-button">{{ t(s="Log out") }}</button>
-                </form>
-            </li>
+            <li>{{ logout_form | safe }}</li> {# SAFE: rendered by the theme engine from a kernel-built Form #}
         </ul>
     </section>
 </div>

@@ -667,13 +667,10 @@ fn e2e_add_field_to_content_type() {
             &fields_html[..fields_html.len().min(1000)]
         );
 
-        let csrf_token = extract_csrf_token(&fields_html).expect("Should find CSRF token");
-        let form_build_id =
-            extract_form_build_id(&fields_html).unwrap_or_else(|| "test_build_id".to_string());
-
-        // Add a field
+        // Add a field, through the add field form as served.
         let form_data = format!(
-            "_token={csrf_token}&_form_build_id={form_build_id}&label=Test+Field&name={field_name}&field_type=text"
+            "{}&label=Test+Field&name={field_name}&field_type=text",
+            common::form_fields(&fields_html, "add-field-form")
         );
 
         // Use request_with_cookies to maintain session
@@ -2088,14 +2085,14 @@ fn e2e_admin_delete_content() {
             .create_and_login_admin("admin_content_5", "password123", "content5@test.com")
             .await;
 
-        // Fetch CSRF token from content list page
-        let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin/content").await;
+        // The row's Delete button, as the content list serves it
+        let row = content_row_button(app, &cookies, item_id).await;
 
         let response = app
             .request_with_cookies(
                 Request::post(format!("/admin/content/{item_id}/delete"))
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(row))
                     .unwrap(),
                 &cookies,
             )
@@ -2287,15 +2284,24 @@ fn e2e_admin_delete_category() {
             .create_and_login_admin("admin_cat_3", "password123", "cat3@test.com")
             .await;
 
-        // Fetch CSRF token from categories list page
-        let (cookies, csrf_token) =
-            fetch_csrf_token(app, &cookies, "/admin/structure/categories").await;
+        // The row's Delete button, as the list filtered to this category
+        // served it.
+        let list = app
+            .request_with_cookies(
+                Request::get(format!("/admin/structure/categories?q={cat_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let list = response_text(list).await;
+        let row = common::served_fields(&list, "row-action-1");
 
         let response = app
             .request_with_cookies(
                 Request::post(format!("/admin/structure/categories/{cat_id}/delete"))
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(row))
                     .unwrap(),
                 &cookies,
             )
@@ -2491,14 +2497,23 @@ fn e2e_admin_delete_tag() {
             .create_and_login_admin("admin_cat_6", "password123", "cat6@test.com")
             .await;
 
-        // Fetch CSRF token (use /admin/people which always has CSRF tokens)
-        let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin/people").await;
+        // The tag's Delete button, as its category's list served it.
+        let list = app
+            .request_with_cookies(
+                Request::get(format!("/admin/structure/categories/{cat_id}/tags"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let list = response_text(list).await;
+        let row = common::served_fields(&list, "row-action-1");
 
         let response = app
             .request_with_cookies(
                 Request::post(format!("/admin/structure/tags/{tag_id}/delete"))
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(row))
                     .unwrap(),
                 &cookies,
             )
@@ -2644,14 +2659,22 @@ fn e2e_admin_delete_file() {
             .create_and_login_admin("admin_files_3", "password123", "files3@test.com")
             .await;
 
-        // Fetch CSRF token from files list page
-        let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin/content/files").await;
+        // The Delete button the file's details page serves.
+        let page = app
+            .request_with_cookies(
+                Request::get(format!("/admin/content/files/{file_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = response_text(page).await;
 
         let response = app
             .request_with_cookies(
                 Request::post(format!("/admin/content/files/{file_id}/delete"))
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(common::served_fields(&html, "file-delete")))
                     .unwrap(),
                 &cookies,
             )
@@ -2818,13 +2841,13 @@ fn e2e_admin_add_search_config() {
         };
         let fields_html = response_text(fields_response).await;
 
-        let csrf_token = extract_csrf_token(&fields_html).expect("CSRF token for field form");
-        let form_build_id = extract_form_build_id(&fields_html).unwrap_or_default();
-
-        // Add a field
+        // Add a field, through the add field form as served (each field's
+        // Delete button is a form of its own before it).
         let add_field_data = format!(
-            "_token={}&_form_build_id={}&label={}&name={}&field_type=text_long",
-            csrf_token, form_build_id, "Search Test Field", field_name
+            "{}&label={}&name={}&field_type=text_long",
+            common::form_fields(&fields_html, "add-field-form"),
+            "Search Test Field",
+            field_name
         );
 
         let add_field_response = app
@@ -2878,16 +2901,9 @@ fn e2e_admin_add_search_config() {
             "Search config page should show the new field"
         );
 
-        let csrf_token = extract_csrf_token(&form_html).unwrap_or_else(|| {
-            panic!(
-                "CSRF token not found. HTML: {}",
-                &form_html[..form_html.len().min(2000)]
-            )
-        });
-        let form_build_id = extract_form_build_id(&form_html).unwrap_or_default();
-
         let form_data = format!(
-            "_token={csrf_token}&_form_build_id={form_build_id}&field_name={field_name}&weight=B"
+            "{}&field_name={field_name}&weight=B",
+            common::form_fields(&form_html, "search_weight_form")
         );
 
         let response = app
@@ -2951,17 +2967,20 @@ fn e2e_admin_remove_search_config() {
             .create_and_login_admin("admin_search_3", "password123", "search3@test.com")
             .await;
 
-        // Fetch CSRF token (use /admin/people which always has CSRF tokens)
-        let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin/people").await;
-
+        // The field's Remove button, as the search settings page serves it.
+        let page = admin_page(
+            app,
+            &cookies,
+            &format!("/admin/structure/types/{type_name}/search"),
+        )
+        .await;
+        let delete = format!("/admin/structure/types/{type_name}/search/{field_name}/delete");
         let response = app
             .request_with_cookies(
-                Request::post(format!(
-                    "/admin/structure/types/{type_name}/search/{field_name}/delete"
-                ))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(csrf_form_body(&csrf_token))
-                .unwrap(),
+                Request::post(&delete)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(row_button_posting_to(&page, &delete)))
+                    .unwrap(),
                 &cookies,
             )
             .await;
@@ -2994,15 +3013,15 @@ fn e2e_admin_reindex_content_type() {
             .create_and_login_admin("admin_search_4", "password123", "search4@test.com")
             .await;
 
-        // Fetch CSRF token (use /admin/people which always has CSRF tokens)
-        let (cookies, csrf_token) = fetch_csrf_token(app, &cookies, "/admin/people").await;
-
-        // Test reindex for 'page' content type (always exists)
+        // Test reindex for 'page' content type (always exists), through its
+        // button as the search settings page serves it.
+        let page = admin_page(app, &cookies, "/admin/structure/types/page/search").await;
+        let reindex = "/admin/structure/types/page/search/reindex";
         let response = app
             .request_with_cookies(
-                Request::post("/admin/structure/types/page/search/reindex")
+                Request::post(reindex)
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(row_button_posting_to(&page, reindex)))
                     .unwrap(),
                 &cookies,
             )
@@ -3648,6 +3667,27 @@ fn extract_csrf_token(html: &str) -> Option<String> {
     None
 }
 
+/// The body of the row button (`row-action-N`) on `html` that posts to
+/// `action`, as a browser sends it.
+fn row_button_posting_to(html: &str, action: &str) -> String {
+    let html = html.replace("&#x2F;", "/");
+    (1..)
+        .map(|n| format!("row-action-{n}"))
+        .take_while(|id| common::form_in(&html, id).is_some())
+        .find(|id| common::form_in(&html, id).is_some_and(|f| f.contains(action)))
+        .map(|id| common::served_fields(&html, &id))
+        .unwrap_or_else(|| panic!("no row button posts to {action}"))
+}
+
+/// GET the admin page `uri`, which must answer 200, as HTML.
+async fn admin_page(app: &TestApp, cookies: &str, uri: &str) -> String {
+    let response = app
+        .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "GET {uri}");
+    response_text(response).await
+}
+
 fn extract_form_build_id(html: &str) -> Option<String> {
     let pattern = r#"name="_form_build_id" value=""#;
     if let Some(start) = html.find(pattern) {
@@ -3685,6 +3725,51 @@ async fn fetch_csrf_token(app: &TestApp, cookies: &str, page: &str) -> (String, 
     (cookies, csrf_token)
 }
 
+/// The body of the moderation list's row button that posts to `action`, as
+/// the list serves it.
+async fn comment_row_button(app: &TestApp, cookies: &str, action: &str) -> String {
+    let response = app
+        .request_with_cookies(
+            Request::get("/admin/content/comments")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let html = response_text(response).await.replace("&#x2F;", "/");
+    let needle = format!(r#"action="{action}""#);
+    (1..)
+        .map(|n| format!("row-action-{n}"))
+        .take_while(|id| common::form_in(&html, id).is_some())
+        .find(|id| common::form_in(&html, id).is_some_and(|f| f.contains(&needle)))
+        .map(|id| common::served_fields(&html, &id))
+        .unwrap_or_else(|| panic!("no row button posting to {action}"))
+}
+
+/// The body of the content list's Delete button for `item_id` on `html`.
+fn content_row_fields(html: &str, item_id: uuid::Uuid) -> String {
+    let html = html.replace("&#x2F;", "/");
+    let needle = format!(r#"action="/admin/content/{item_id}/delete?confirm""#);
+    (1..)
+        .map(|n| format!("row-action-{n}"))
+        .take_while(|id| common::form_in(&html, id).is_some())
+        .find(|id| common::form_in(&html, id).is_some_and(|f| f.contains(&needle)))
+        .map(|id| common::served_fields(&html, &id))
+        .unwrap_or_else(|| panic!("no Delete button for {item_id}"))
+}
+
+/// The body of the content list's Delete button for `item_id`, as the list
+/// serves it.
+async fn content_row_button(app: &TestApp, cookies: &str, item_id: uuid::Uuid) -> String {
+    let response = app
+        .request_with_cookies(
+            Request::get("/admin/content").body(Body::empty()).unwrap(),
+            cookies,
+        )
+        .await;
+    content_row_fields(&response_text(response).await, item_id)
+}
+
 /// Percent-encode a value for use in form-urlencoded bodies.
 fn url_encode(value: &str) -> String {
     let mut result = String::with_capacity(value.len());
@@ -3704,15 +3789,6 @@ fn url_encode(value: &str) -> String {
 /// Build a form-urlencoded POST body with the given CSRF token.
 fn csrf_form_body(csrf_token: &str) -> Body {
     Body::from(format!("_token={}", url_encode(csrf_token)))
-}
-
-/// Build a form-urlencoded POST body with CSRF token and extra fields.
-fn csrf_form_body_with(csrf_token: &str, extra_fields: &str) -> Body {
-    Body::from(format!(
-        "_token={}&{}",
-        url_encode(csrf_token),
-        extra_fields
-    ))
 }
 
 // =============================================================================
@@ -4344,33 +4420,30 @@ fn e2e_admin_comment_moderation() {
         };
         let body = response_text(edit_form_response).await;
         assert!(body.contains("Edit Comment"));
-        let csrf_token = extract_csrf_token(&body).expect("CSRF token");
+        let fields = common::form_fields(&body, "admin_comment_edit");
 
-        // Test: Edit comment submit (includes CSRF token)
+        // Test: Edit comment submit (the form as served)
         let edit_response = app
             .request_with_cookies(
                 Request::post(format!("/admin/content/comments/{comment_id}/edit"))
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body_with(
-                        &csrf_token,
-                        "body=Updated+comment+body&status=1",
-                    ))
+                    .body(Body::from(format!(
+                        "{fields}&body=Updated+comment+body&status=1"
+                    )))
                     .unwrap(),
                 &cookies,
             )
             .await;
         assert!(edit_response.status().is_redirection());
 
-        // Fetch fresh CSRF token for action buttons
-        let (cookies, csrf_token) =
-            fetch_csrf_token(app, &cookies, "/admin/content/comments").await;
-
-        // Test: Unpublish comment
+        // Test: Unpublish comment, with the row button the list serves
+        let unpublish_action = format!("/admin/content/comments/{comment_id}/unpublish");
+        let button = comment_row_button(app, &cookies, &unpublish_action).await;
         let unpublish_response = app
             .request_with_cookies(
-                Request::post(format!("/admin/content/comments/{comment_id}/unpublish"))
+                Request::post(&unpublish_action)
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(button))
                     .unwrap(),
                 &cookies,
             )
@@ -4385,16 +4458,14 @@ fn e2e_admin_comment_moderation() {
             .expect("Comment should exist");
         assert_eq!(comment_status, 0);
 
-        // Fetch fresh CSRF token for approve
-        let (cookies, csrf_token) =
-            fetch_csrf_token(app, &cookies, "/admin/content/comments").await;
-
         // Test: Approve comment
+        let approve_action = format!("/admin/content/comments/{comment_id}/approve");
+        let button = comment_row_button(app, &cookies, &approve_action).await;
         let approve_response = app
             .request_with_cookies(
-                Request::post(format!("/admin/content/comments/{comment_id}/approve"))
+                Request::post(&approve_action)
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(button))
                     .unwrap(),
                 &cookies,
             )
@@ -4409,16 +4480,15 @@ fn e2e_admin_comment_moderation() {
             .expect("Comment should exist");
         assert_eq!(comment_status, 1);
 
-        // Fetch fresh CSRF token for delete
-        let (cookies, csrf_token) =
-            fetch_csrf_token(app, &cookies, "/admin/content/comments").await;
-
-        // Test: Delete comment
+        // Test: Delete comment. Its row button asks first; posted without
+        // the marker it acts at once.
+        let delete_action = format!("/admin/content/comments/{comment_id}/delete");
+        let button = comment_row_button(app, &cookies, &format!("{delete_action}?confirm")).await;
         let delete_response = app
             .request_with_cookies(
-                Request::post(format!("/admin/content/comments/{comment_id}/delete"))
+                Request::post(&delete_action)
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(csrf_form_body(&csrf_token))
+                    .body(Body::from(button))
                     .unwrap(),
                 &cookies,
             )
@@ -6946,15 +7016,14 @@ fn e2e_conference_delete_shows_flash_message() {
         };
         let list_html = response_text(list_resp).await;
 
-        let csrf_token =
-            extract_csrf_token(&list_html).unwrap_or_else(|| panic!("CSRF token not found"));
+        let row = content_row_fields(&list_html, item_id);
 
         // Delete the item
         let delete_resp = app
             .request_with_cookies(
                 Request::post(format!("/admin/content/{item_id}/delete"))
                     .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("_token={csrf_token}")))
+                    .body(Body::from(row))
                     .unwrap(),
                 &cookies,
             )

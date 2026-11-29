@@ -410,10 +410,17 @@ async fn revision_ids(app: &common::TestApp, id: Uuid) -> Vec<Uuid> {
 }
 
 /// Pull the value of the `_token` input out of a rendered page.
-fn form_token(html: &str) -> String {
-    let marker = "name=\"_token\" value=\"";
-    let start = html.find(marker).expect("a form token on the page") + marker.len();
-    html[start..].split('"').next().expect("token").to_string()
+/// The body of the row button on `html` that posts to `action`, as the page
+/// serves it.
+fn row_button(html: &str, action: &str) -> String {
+    let html = html.replace("&#x2F;", "/");
+    let needle = format!(r#"action="{action}""#);
+    (1..)
+        .map(|n| format!("row-action-{n}"))
+        .take_while(|id| common::form_in(&html, id).is_some())
+        .find(|id| common::form_in(&html, id).is_some_and(|f| f.contains(&needle)))
+        .map(|id| common::served_fields(&html, &id))
+        .unwrap_or_else(|| panic!("no row button posting to {action}"))
 }
 
 const EDITOR_PERMS: &[&str] = &["view any content", "edit any content"];
@@ -508,15 +515,15 @@ fn an_editor_reads_who_changed_it_previews_compares_and_reverts() {
             );
         }
 
-        // Revert to the first, with the form token the history page carries.
+        // Revert to the first, with the button the history page carries.
         let (_, html) = get_as(app, &history, &cookies, "revhist-editor").await;
-        let token = form_token(&html);
+        let revert = row_button(&html, &format!("/item/{id}/revert/{first}"));
         let response = app
             .request_with_cookies(
                 Request::post(format!("/item/{id}/revert/{first}"))
                     .header("content-type", "application/x-www-form-urlencoded")
                     .header("x-forwarded-for", common::test_ip_for("revhist-editor"))
-                    .body(Body::from(format!("_token={token}")))
+                    .body(Body::from(revert))
                     .unwrap(),
                 &cookies,
             )

@@ -238,14 +238,9 @@ async fn body_text(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
-fn csrf_from(html: &str) -> String {
-    let needle = r#"name="_token" value=""#;
-    let start = html
-        .find(needle)
-        .map(|i| i + needle.len())
-        .expect("a CSRF token");
-    let end = html[start..].find('"').expect("token terminated");
-    html[start..start + end].to_string()
+/// The tile form's `_token` and `_form_build_id` on `html`, as served.
+fn served_from(html: &str) -> String {
+    common::form_fields(html, "tile_form")
 }
 
 /// Submit the add-tile form for a `custom_html` tile, `audience` as chosen
@@ -265,9 +260,8 @@ async fn submit_tile_form(
         )
         .await;
     assert_eq!(form_page.status(), StatusCode::OK);
-    let token = csrf_from(&body_text(form_page).await);
+    let served = served_from(&body_text(form_page).await);
     let fields = [
-        ("_token", token.as_str()),
         ("machine_name", machine_name),
         ("label", "Audience form tile"),
         ("region", "sidebar"),
@@ -282,6 +276,7 @@ async fn submit_tile_form(
         .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
         .collect::<Vec<_>>()
         .join("&");
+    let body = format!("{served}&{body}");
     app.request_with_cookies(
         Request::post("/admin/structure/tiles/add")
             .header("content-type", "application/x-www-form-urlencoded")
@@ -409,9 +404,8 @@ fn editing_the_audience_preserves_an_existing_paths_rule() {
                 &cookies,
             )
             .await;
-        let token = csrf_from(&body_text(edit_page).await);
+        let served = served_from(&body_text(edit_page).await);
         let fields = [
-            ("_token", token.as_str()),
             ("machine_name", machine.as_str()),
             ("label", "Audience form tile"),
             ("region", "sidebar"),
@@ -426,6 +420,7 @@ fn editing_the_audience_preserves_an_existing_paths_rule() {
             .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
             .collect::<Vec<_>>()
             .join("&");
+        let body = format!("{served}&{body}");
         let response = app
             .request_with_cookies(
                 Request::post(format!("/admin/structure/tiles/{id}/edit"))

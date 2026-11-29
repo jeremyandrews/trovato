@@ -198,7 +198,10 @@ fn the_comment_settings_address_answers_a_get() {
         let (status, html) = get(app, &admin, "/admin/content/comments/settings").await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(r#"id="comment-settings""#));
-        assert!(html.contains(r#"action="/admin/content/comments/settings""#));
+        assert!(
+            html.replace("&#x2F;", "/")
+                .contains(r#"action="/admin/content/comments/settings""#)
+        );
 
         let (status, _) = get(app, "", "/admin/content/comments/settings").await;
         assert!(

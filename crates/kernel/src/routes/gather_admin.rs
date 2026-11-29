@@ -1,24 +1,29 @@
-//! Admin routes for gather query management.
+//! Admin routes for gather query management. Every form here goes through
+//! `FormService` (`admin_form`): the create and edit form (the builder's
+//! controls inside it), the list's filter and sort, and each row's Clone and
+//! Delete buttons.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use serde::Deserialize;
+use serde_json::Value;
 use tower_sessions::Session;
 
-use crate::form::csrf::generate_csrf_token;
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
 use crate::gather::{
     GatherQuery, GatherService, MAX_ITEMS_PER_PAGE, QueryDefinition, QueryDisplay,
 };
 use crate::i18n::UiMessage;
-use crate::routes::admin_form::FieldError;
+use crate::models::User;
 use crate::state::AppState;
 
-use super::admin_list::{ListQuery, page_of, sort_rows};
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_list::{self, ListQuery, page_of, sort_rows};
+use super::admin_nav::AdminText;
 use super::helpers::{
-    CsrfOnlyForm, render_admin_template, render_not_found, render_server_error, require_csrf,
-    require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
 };
 
 // =============================================================================
@@ -158,24 +163,436 @@ fn builder_cannot_show(definition: &QueryDefinition) -> bool {
 }
 
 // =============================================================================
-// Form data
+// Form
 // =============================================================================
 
-/// Form data for creating or editing a gather query.
-#[derive(Debug, Deserialize)]
-struct GatherFormData {
-    #[serde(rename = "_token")]
-    token: String,
-    #[allow(dead_code)]
-    #[serde(rename = "_form_build_id")]
-    form_build_id: String,
-    query_id: String,
-    label: String,
-    description: Option<String>,
-    /// JSON-serialized QueryDefinition
-    definition_json: String,
-    /// JSON-serialized QueryDisplay
-    display_json: String,
+/// The create and edit gather form.
+const GATHER_FORM_ID: &str = "gather_form";
+
+/// What the gather form shows: the submitted values again, or the stored
+/// query's.
+struct GatherValues<'a> {
+    query_id: &'a str,
+    label: &'a str,
+    description: &'a str,
+    /// The definition the builder starts from (its base table).
+    definition: &'a QueryDefinition,
+    /// The definition and display as the builder's hidden fields hold them.
+    definition_json: &'a str,
+    display_json: &'a str,
+    /// Whether the definition has a shape the builder cannot show; saving is
+    /// then off.
+    cannot_show: bool,
+}
+
+/// The admin page words in the language of the signed-in `user`.
+async fn admin_text(state: &AppState, user: &User) -> AdminText {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    AdminText::for_page(state, &viewer, "/admin/").await
+}
+
+/// A heading of the builder, `heading` (English) with the id `id`, opening
+/// one of its parts.
+fn builder_heading(text: &AdminText, id: &str, heading: &str) -> FormElement {
+    FormElement::markup(format!(
+        r#"<h2 class="gather-section" id="{id}">{}</h2>"#,
+        text.html(heading, &[])
+    ))
+}
+
+/// A list of rows the builder's script adds and removes (filters, sorts,
+/// relationships, includes): its heading, an optional note, the container
+/// `{rows}-container` and the button `add-{row}`.
+fn builder_rows(
+    text: &AdminText,
+    rows: &str,
+    row: &str,
+    heading: &str,
+    note: Option<&str>,
+    button: &str,
+) -> FormElement {
+    let note = note
+        .map(|n| format!(r#"<p class="description">{}</p>"#, text.html(n, &[])))
+        .unwrap_or_default();
+    FormElement::markup(format!(
+        r#"<div id="{rows}-section">
+    <h3>{}</h3>{note}
+    <div id="{rows}-container"></div>
+    <button type="button" id="add-{row}" class="button button--secondary">{}</button>
+</div>"#,
+        text.html(heading, &[]),
+        text.html(button, &[]),
+    ))
+}
+
+/// The create (`editing` false) or edit gather form posting to `action`,
+/// showing `values`.
+///
+/// The builder's script (`static/js/gather-builder.js`) finds its controls
+/// by id, starts them from `definition_json` and `display_json`, and writes
+/// them back there before the form is sent; the handlers read only those
+/// two, the id, the label and the description. The rows it adds and removes
+/// live in markup containers.
+fn gather_form(
+    action: &str,
+    editing: bool,
+    values: &GatherValues<'_>,
+    text: &AdminText,
+) -> crate::form::Form {
+    let json = |v: &str| {
+        Value::String(if v.is_empty() {
+            "{}".to_string()
+        } else {
+            v.to_string()
+        })
+    };
+    let mut query_id = FormElement::textfield()
+        .title("Query ID")
+        .description(
+            "Machine name (e.g., \"blog.recent_posts\"). Lowercase letters, numbers, dots, \
+             colons, hyphens and underscores. Cannot be changed after creation.",
+        )
+        .default_value(values.query_id.to_string())
+        .required()
+        .attribute("pattern", "[a-z0-9_.:-]+")
+        .attribute("spellcheck", "false")
+        .attribute("autocapitalize", "none")
+        .attribute("size", "30")
+        .weight(3);
+    if editing {
+        query_id = query_id.attribute("readonly", "readonly");
+    }
+    let mut submit = FormElement::submit(if editing {
+        "Save changes"
+    } else {
+        "Create query"
+    })
+    .weight(100);
+    if values.cannot_show {
+        submit = submit.disabled();
+    }
+    let base_table = if values.definition.base_table.is_empty() {
+        "item"
+    } else {
+        values.definition.base_table.as_str()
+    };
+    // Suggested field names for filters and sorts on content: the item
+    // columns, `promote` and `sticky` among them, so a front page gather can
+    // list promoted items and a listing can put sticky items first. A JSONB
+    // field is still typed as `fields.<name>`.
+    let columns: String = [
+        "title",
+        "type",
+        "status",
+        "promote",
+        "sticky",
+        "created",
+        "changed",
+        "author_id",
+        "language",
+    ]
+    .iter()
+    .map(|c| format!(r#"<option value="{c}">"#))
+    .collect();
+    let checkbox = |title: String, checked: bool, weight: i32| {
+        FormElement::checkbox()
+            .title(title)
+            .default_value(checked)
+            .weight(weight)
+    };
+
+    let mut form = crate::form::Form::new(GATHER_FORM_ID)
+        .action(action)
+        .attribute("id", "gather-form")
+        .element(
+            "definition_json",
+            FormElement::hidden()
+                .default_value(json(values.definition_json))
+                .weight(0),
+        )
+        .element(
+            "display_json",
+            FormElement::hidden()
+                .default_value(json(values.display_json))
+                .weight(1),
+        )
+        .element("query_id", query_id)
+        .element(
+            "label",
+            FormElement::textfield()
+                .title("Label")
+                .default_value(values.label.to_string())
+                .required()
+                .attribute("size", "30")
+                .weight(4),
+        )
+        .element(
+            "description",
+            FormElement::textarea(2)
+                .title("Description")
+                .default_value(values.description.to_string())
+                .weight(5),
+        )
+        // The query definition.
+        .element(
+            "definition_heading",
+            builder_heading(text, "gather-definition-heading", "Query definition").weight(10),
+        )
+        .element(
+            "base_table",
+            FormElement::select(owned(BASE_TABLE_OPTIONS))
+                .title("Base table")
+                .description(text.text(
+                    "The table the query reads: {tables}.",
+                    &[("tables", "item, users, url_alias, role, gather_query")],
+                ))
+                .default_value(base_table.to_string())
+                .required()
+                .weight(11),
+        )
+        .element(
+            "item_columns",
+            FormElement::markup(format!(
+                r#"<datalist id="gather-item-columns">{columns}</datalist>"#
+            ))
+            .weight(12),
+        )
+        .element(
+            "filters",
+            builder_rows(text, "filters", "filter", "Filters", None, "Add filter").weight(13),
+        )
+        .element(
+            "sorts",
+            builder_rows(text, "sorts", "sort", "Sort criteria", None, "Add sort").weight(14),
+        )
+        .element(
+            "relationships",
+            builder_rows(
+                text,
+                "relationships",
+                "relationship",
+                "Relationships (joins)",
+                Some("Maximum 3 relationships allowed."),
+                "Add relationship",
+            )
+            .weight(15),
+        )
+        // How the results are shown.
+        .element(
+            "display_heading",
+            builder_heading(text, "gather-display-heading", "Display configuration").weight(20),
+        )
+        .element(
+            "display_format",
+            FormElement::select(owned(DISPLAY_FORMAT_OPTIONS))
+                .title("Format")
+                .default_value("table")
+                .required()
+                .weight(21),
+        )
+        .element(
+            "items_per_page",
+            FormElement::input("number")
+                .title("Items per page")
+                .description(
+                    "Maximum: 100. Leave blank to use the site's items per page (Site settings).",
+                )
+                .attribute("min", "1")
+                .attribute("max", "100")
+                .weight(22),
+        )
+        .element(
+            "empty_text",
+            FormElement::textfield()
+                .title("Empty text")
+                .description(text.text(
+                    "Shown when the query finds nothing, such as “{example}”.",
+                    &[("example", "No results found.")],
+                ))
+                .weight(23),
+        )
+        .element(
+            "canonical_url",
+            FormElement::textfield()
+                .title("Canonical URL")
+                .description(text.text(
+                    "Optional. When set, pager links and filter form actions use this URL \
+                     instead of {path}, for example {example}.",
+                    &[("path", "/gather/{query_id}"), ("example", "/conferences")],
+                ))
+                .attribute("size", "30")
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "none")
+                .weight(24),
+        )
+        .element(
+            "pager",
+            FormElement::fieldset()
+                .title("Pager")
+                .weight(25)
+                .child(
+                    "pager_enabled",
+                    checkbox("Enable pager".to_string(), true, 0),
+                )
+                .child(
+                    "pager_show_count",
+                    checkbox("Show result count".to_string(), false, 1),
+                )
+                .child(
+                    "pager_zero_based",
+                    checkbox(
+                        text.text(
+                            "Count {parameter} from 0 (Drupal links)",
+                            &[("parameter", "?page=")],
+                        ),
+                        false,
+                        2,
+                    ),
+                ),
+        )
+        .element(
+            // Shown only for a gather that has a feed (display.feed).
+            "feed_settings",
+            FormElement::fieldset()
+                .title("Feed")
+                .description("RSS and Atom alike. Saving keeps the feed's path and title.")
+                .attribute("data-feed-settings", "")
+                .attribute("hidden", "hidden")
+                .weight(26)
+                .child(
+                    "feed_items",
+                    FormElement::input("number")
+                        .title("Number of items in the feed")
+                        .attribute("min", "1")
+                        .attribute("max", "200")
+                        .weight(0),
+                )
+                .child(
+                    "feed_full_content",
+                    checkbox(
+                        "Each entry carries the full text, not only the summary".to_string(),
+                        false,
+                        1,
+                    ),
+                ),
+        )
+        .element(
+            "includes",
+            builder_rows(
+                text,
+                "includes",
+                "include",
+                "Includes (sub-queries)",
+                Some(
+                    "Nest child query results into parent items. Each include runs a batched \
+                     sub-query, matching child rows to parent rows by field.",
+                ),
+                "Add include",
+            )
+            .weight(27),
+        )
+        // A preview of what the query finds.
+        .element(
+            "preview_heading",
+            builder_heading(text, "gather-preview-heading", "Preview").weight(30),
+        )
+        .element(
+            "preview",
+            FormElement::markup(format!(
+                r#"<div id="preview-panel">
+    <button type="button" id="preview-btn" class="button button--secondary">{}</button>
+    <div id="preview-results" class="gather-preview-results" aria-live="polite"></div>
+</div>"#,
+                text.html("Load preview", &[])
+            ))
+            .weight(31),
+        )
+        .element("op", submit);
+    if values.cannot_show {
+        form = form.element(
+            "cannot_show",
+            FormElement::markup(format!(
+                r#"<div class="notice notice--warning" role="status" id="gather-builder-cannot-show">
+    <strong class="notice__label">{}</strong>
+    {}
+</div>"#,
+                text.html("Warning:", &[]),
+                text.html(
+                    "This gather uses filter groups or a summary (group_by, aggregates, having, \
+                     distinct), which this builder cannot show. Saving is off here, because \
+                     saving would lose them. Change it where it is defined: its config file or \
+                     the plugin that installs it.",
+                    &[],
+                ),
+            ))
+            .weight(2),
+        );
+    }
+    form
+}
+
+/// `list` as the owned option pairs a select element takes.
+fn owned(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+        .collect()
+}
+
+/// Draw the create (`editing` none) or edit page of the gather form with
+/// `values` and `errors`.
+async fn render_gather_form(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    editing: Option<&str>,
+    values: &GatherValues<'_>,
+    errors: &[ValidationError],
+) -> Response {
+    let (action, path) = match editing {
+        Some(id) => (
+            format!("/admin/gather/{id}/save"),
+            format!("/admin/gather/{id}/edit"),
+        ),
+        None => (
+            "/admin/gather/create".to_string(),
+            "/admin/gather/create".to_string(),
+        ),
+    };
+    let text = admin_text(state, user).await;
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        gather_form(&action, editing.is_some(), values, &text),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("form", &form);
+    context.insert("editing", &editing.is_some());
+    context.insert("label", values.label);
+    insert_builder_words(&mut context);
+    context.insert("path", &path);
+    super::helpers::inject_site_context(state, session, &mut context, "/admin/gather").await;
+
+    render_admin_template(
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
+        "admin/gather-form.html",
+        context,
+    )
+    .await
+}
+
+/// A problem with the whole form, `message` translated by `text` (its
+/// placeholders filled).
+fn form_error(text: &AdminText, message: &UiMessage) -> ValidationError {
+    ValidationError::form(text.message(message))
 }
 
 // =============================================================================
@@ -199,9 +616,10 @@ async fn list_queries(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     // A small list held in memory: filtered, sorted and paged here.
     let query = ListQuery::from_params(&params);
@@ -227,12 +645,61 @@ async fn list_queries(
     let total = i64::try_from(queries.len()).unwrap_or(i64::MAX);
     let queries = page_of(&queries, &query);
 
-    let csrf_token = generate_csrf_token(&session).await;
+    // Each row's Clone (straight away) and Delete (asks first) buttons.
+    let text = admin_text(&state, &user).await;
+    let mut rows = Vec::with_capacity(queries.len() * 2);
+    for g in &queries {
+        rows.push(RowForm {
+            action: format!("/admin/gather/{}/clone", g.query_id),
+            label: text.text("Clone {name}", &[("name", &g.label)]),
+            question: None,
+            class: "link-button".to_string(),
+            hidden: Vec::new(),
+        });
+        rows.push(RowForm::delete(
+            format!("/admin/gather/{}/delete", g.query_id),
+            text.text("Delete {name}", &[("name", &g.label)]),
+            text.text("Delete the {name} query?", &[("name", &g.label)]),
+        ));
+    }
+    let row_forms = match admin_form::row_forms(&state, &session, &user, rows).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    let (mut clone_forms, mut delete_forms) = (Vec::new(), Vec::new());
+    for (i, html) in row_forms.into_iter().enumerate() {
+        if i % 2 == 0 {
+            clone_forms.push(html);
+        } else {
+            delete_forms.push(html);
+        }
+    }
+
+    let view = query.view(total, queries.len(), Some(&sort));
+    let list_forms = match admin_list::forms(
+        &state,
+        &session,
+        &user,
+        &view,
+        "/admin/gather",
+        &text.text("Filter gather queries", &[]),
+        vec![admin_list::text_filter(
+            "Label, ID, table or plugin contains",
+            &view.q,
+        )],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
-    context.insert("list", &query.view(total, queries.len(), Some(&sort)));
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
     context.insert("queries", &queries);
-    context.insert("csrf_token", &csrf_token);
+    context.insert("clone_forms", &clone_forms);
+    context.insert("delete_forms", &delete_forms);
     context.insert("path", "/admin/gather");
     super::helpers::inject_site_context(&state, &session, &mut context, "/admin/gather").await;
 
@@ -249,47 +716,26 @@ async fn list_queries(
 ///
 /// GET /admin/gather/create
 async fn create_form(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    let csrf_token = generate_csrf_token(&session).await;
-    let form_build_id = uuid::Uuid::new_v4().to_string();
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let default_definition = QueryDefinition::default();
     let default_display = QueryDisplay::default();
     let empty_definition = serde_json::to_string(&default_definition).unwrap_or_default();
     let empty_display = serde_json::to_string(&default_display).unwrap_or_default();
 
-    let mut context = tera::Context::new();
-    context.insert("action", "/admin/gather/create");
-    context.insert("csrf_token", &csrf_token);
-    context.insert("form_build_id", &form_build_id);
-    context.insert("editing", &false);
-    context.insert("base_table_options", BASE_TABLE_OPTIONS);
-    context.insert("display_format_options", DISPLAY_FORMAT_OPTIONS);
-    insert_builder_words(&mut context);
-    context.insert("definition", &default_definition);
-    context.insert("definition_json", &empty_definition);
-    context.insert("display_json", &empty_display);
-    context.insert(
-        "values",
-        &serde_json::json!({
-            "query_id": "",
-            "label": "",
-            "description": "",
-        }),
-    );
-    context.insert("path", "/admin/gather/create");
-    super::helpers::inject_site_context(&state, &session, &mut context, "/admin/gather").await;
-
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/gather-form.html",
-        context,
-    )
-    .await
+    let values = GatherValues {
+        query_id: "",
+        label: "",
+        description: "",
+        definition: &default_definition,
+        definition_json: &empty_definition,
+        display_json: &empty_display,
+        cannot_show: false,
+    };
+    render_gather_form(&state, &session, &user, None, &values, &[]).await
 }
 
 /// Handle create gather query form submission.
@@ -298,61 +744,71 @@ async fn create_form(State(state): State<AppState>, session: Session) -> Respons
 async fn create_submit(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<GatherFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    let text = admin_text(&state, &user).await;
 
     // Validate basic fields
     let mut errors = Vec::new();
 
-    let query_id = form.query_id.trim().to_string();
-    let label = form.label.trim().to_string();
+    let query_id = posted
+        .get("query_id")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let label = posted.get("label").unwrap_or_default().trim().to_string();
+    let description = posted.get("description").map(str::to_string);
+    let definition_json = posted.get("definition_json").unwrap_or_default();
+    let display_json = posted.get("display_json").unwrap_or_default();
 
     if query_id.is_empty() {
-        errors.push(FieldError::on("query_id", "Query ID is required."));
+        errors.push(ValidationError::field("query_id", "Query ID is required."));
     } else if !is_valid_query_id(&query_id) {
-        errors.push(FieldError::on(
+        errors.push(ValidationError::field(
             "query_id",
             "Query ID must start with a letter and contain only lowercase letters, numbers, hyphens, underscores, dots, and colons.",
         ));
     }
 
     if label.is_empty() {
-        errors.push(FieldError::on("label", "Label is required."));
+        errors.push(ValidationError::field("label", "Label is required."));
     }
 
     // Check if query ID already exists
     if state.gather().get_query(&query_id).is_some() {
-        errors.push(FieldError::on(
+        errors.push(ValidationError::field(
             "query_id",
-            UiMessage::new("A gather query with ID '{id}' already exists.").arg("id", &query_id),
+            text.message(
+                &UiMessage::new("A gather query with ID '{id}' already exists.")
+                    .arg("id", &query_id),
+            ),
         ));
     }
 
     // Parse definition JSON
-    let definition: QueryDefinition = match serde_json::from_str(&form.definition_json) {
+    let definition: QueryDefinition = match serde_json::from_str(definition_json) {
         Ok(d) => d,
         Err(e) => {
-            errors.push(FieldError::form(
-                UiMessage::new("Invalid definition JSON: {error}").arg("error", e.to_string()),
+            errors.push(form_error(
+                &text,
+                &UiMessage::new("Invalid definition JSON: {error}").arg("error", e.to_string()),
             ));
             QueryDefinition::default()
         }
     };
 
     // Parse display JSON
-    let display: QueryDisplay = match serde_json::from_str(&form.display_json) {
+    let display: QueryDisplay = match serde_json::from_str(display_json) {
         Ok(d) => d,
         Err(e) => {
-            errors.push(FieldError::form(
-                UiMessage::new("Invalid display JSON: {error}").arg("error", e.to_string()),
+            errors.push(form_error(
+                &text,
+                &UiMessage::new("Invalid display JSON: {error}").arg("error", e.to_string()),
             ));
             QueryDisplay::default()
         }
@@ -360,9 +816,9 @@ async fn create_submit(
 
     // Validate definition
     let definition_errors = GatherService::validate_definition(&definition);
-    errors.extend(definition_errors.into_iter().map(FieldError::form));
+    errors.extend(definition_errors.into_iter().map(ValidationError::form));
     if builder_cannot_show(&definition) {
-        errors.push(FieldError::form(BUILDER_CANNOT_SHOW));
+        errors.push(ValidationError::form(BUILDER_CANNOT_SHOW));
     }
 
     // Cap items_per_page
@@ -374,40 +830,21 @@ async fn create_submit(
         display.items_per_page = Some(MAX_ITEMS_PER_PAGE);
     }
 
-    if !errors.is_empty() {
-        let csrf_token = generate_csrf_token(&session).await;
-        let form_build_id = uuid::Uuid::new_v4().to_string();
-
-        let mut context = tera::Context::new();
-        context.insert("action", "/admin/gather/create");
-        context.insert("csrf_token", &csrf_token);
-        context.insert("form_build_id", &form_build_id);
-        context.insert("editing", &false);
-        context.insert("base_table_options", BASE_TABLE_OPTIONS);
-        context.insert("display_format_options", DISPLAY_FORMAT_OPTIONS);
-        insert_builder_words(&mut context);
-        context.insert("errors", &errors);
-        context.insert("definition", &definition);
-        context.insert("definition_json", &form.definition_json);
-        context.insert("display_json", &form.display_json);
-        context.insert(
-            "values",
-            &serde_json::json!({
-                "query_id": query_id,
-                "label": label,
-                "description": form.description,
-            }),
-        );
-        context.insert("path", "/admin/gather/create");
-        super::helpers::inject_site_context(&state, &session, &mut context, "/admin/gather").await;
-
-        return render_admin_template(
-            &state,
-            &crate::routes::helpers::get_user_context(&session, &state).await,
-            "admin/gather-form.html",
-            context,
-        )
-        .await;
+    match admin_form::check(&state, &session, &user, &posted, GATHER_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let values = GatherValues {
+                query_id: &query_id,
+                label: &label,
+                description: description.as_deref().unwrap_or_default(),
+                definition: &definition,
+                definition_json,
+                display_json,
+                cannot_show: false,
+            };
+            return render_gather_form(&state, &session, &user, None, &values, &errors).await;
+        }
+        Err(Err(response)) => return response,
     }
 
     // Build the query
@@ -415,7 +852,7 @@ async fn create_submit(
     let query = GatherQuery {
         query_id: query_id.clone(),
         label,
-        description: form.description.filter(|s| !s.trim().is_empty()),
+        description: description.filter(|s| !s.trim().is_empty()),
         definition,
         display,
         plugin: "admin".to_string(),
@@ -443,53 +880,28 @@ async fn edit_form(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let Some(query) = state.gather().get_query(&id) else {
         return render_not_found();
     };
 
-    let csrf_token = generate_csrf_token(&session).await;
-    let form_build_id = uuid::Uuid::new_v4().to_string();
-
     let definition_json = serde_json::to_string(&query.definition).unwrap_or_default();
     let display_json = serde_json::to_string(&query.display).unwrap_or_default();
 
-    let mut context = tera::Context::new();
-    context.insert("action", &format!("/admin/gather/{id}/save"));
-    context.insert("csrf_token", &csrf_token);
-    context.insert("form_build_id", &form_build_id);
-    context.insert("editing", &true);
-    context.insert("base_table_options", BASE_TABLE_OPTIONS);
-    context.insert("display_format_options", DISPLAY_FORMAT_OPTIONS);
-    insert_builder_words(&mut context);
-    context.insert(
-        "builder_cannot_show",
-        &builder_cannot_show(&query.definition),
-    );
-    context.insert("definition", &query.definition);
-    context.insert("definition_json", &definition_json);
-    context.insert("display_json", &display_json);
-    context.insert(
-        "values",
-        &serde_json::json!({
-            "query_id": query.query_id,
-            "label": query.label,
-            "description": query.description.unwrap_or_default(),
-        }),
-    );
-    context.insert("path", &format!("/admin/gather/{id}/edit"));
-    super::helpers::inject_site_context(&state, &session, &mut context, "/admin/gather").await;
-
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/gather-form.html",
-        context,
-    )
-    .await
+    let values = GatherValues {
+        query_id: &query.query_id,
+        label: &query.label,
+        description: query.description.as_deref().unwrap_or_default(),
+        definition: &query.definition,
+        definition_json: &definition_json,
+        display_json: &display_json,
+        cannot_show: builder_cannot_show(&query.definition),
+    };
+    render_gather_form(&state, &session, &user, Some(&id), &values, &[]).await
 }
 
 /// Handle edit gather query form submission.
@@ -499,36 +911,39 @@ async fn save_submit(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<String>,
-    Form(form): Form<GatherFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     // Verify the query exists
     let Some(existing) = state.gather().get_query(&id) else {
         return render_not_found();
     };
 
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
+    let posted = PostedForm(pairs);
+    let text = admin_text(&state, &user).await;
+    let description = posted.get("description").map(str::to_string);
+    let definition_json = posted.get("definition_json").unwrap_or_default();
+    let display_json = posted.get("display_json").unwrap_or_default();
 
     // Validate
     let mut errors = Vec::new();
 
-    let label = form.label.trim().to_string();
+    let label = posted.get("label").unwrap_or_default().trim().to_string();
     if label.is_empty() {
-        errors.push(FieldError::on("label", "Label is required."));
+        errors.push(ValidationError::field("label", "Label is required."));
     }
 
     // Parse definition JSON
-    let definition: QueryDefinition = match serde_json::from_str(&form.definition_json) {
+    let definition: QueryDefinition = match serde_json::from_str(definition_json) {
         Ok(d) => d,
         Err(e) => {
-            errors.push(FieldError::form(
-                UiMessage::new("Invalid definition JSON: {error}").arg("error", e.to_string()),
+            errors.push(form_error(
+                &text,
+                &UiMessage::new("Invalid definition JSON: {error}").arg("error", e.to_string()),
             ));
             QueryDefinition::default()
         }
@@ -538,11 +953,12 @@ async fn save_submit(
     // keeps its stored value (B160). The builder edits only some of a
     // display's keys, so saving a gather there dropped its feed, its routes,
     // its header and footer.
-    let display: QueryDisplay = match display_over_stored(&existing.display, &form.display_json) {
+    let display: QueryDisplay = match display_over_stored(&existing.display, display_json) {
         Ok(d) => d,
         Err(e) => {
-            errors.push(FieldError::form(
-                UiMessage::new("Invalid display JSON: {error}").arg("error", e.to_string()),
+            errors.push(form_error(
+                &text,
+                &UiMessage::new("Invalid display JSON: {error}").arg("error", e.to_string()),
             ));
             QueryDisplay::default()
         }
@@ -550,11 +966,12 @@ async fn save_submit(
 
     // Validate definition
     let definition_errors = GatherService::validate_definition(&definition);
-    errors.extend(definition_errors.into_iter().map(FieldError::form));
+    errors.extend(definition_errors.into_iter().map(ValidationError::form));
     // The stored definition counts too: the builder dropped what it could not
     // show before posting, so the submitted one alone would look fine.
-    if builder_cannot_show(&existing.definition) || builder_cannot_show(&definition) {
-        errors.push(FieldError::form(BUILDER_CANNOT_SHOW));
+    let cannot_show = builder_cannot_show(&existing.definition) || builder_cannot_show(&definition);
+    if cannot_show {
+        errors.push(ValidationError::form(BUILDER_CANNOT_SHOW));
     }
 
     // Cap items_per_page
@@ -566,44 +983,21 @@ async fn save_submit(
         display.items_per_page = Some(MAX_ITEMS_PER_PAGE);
     }
 
-    if !errors.is_empty() {
-        let csrf_token = generate_csrf_token(&session).await;
-        let form_build_id = uuid::Uuid::new_v4().to_string();
-
-        let mut context = tera::Context::new();
-        context.insert("action", &format!("/admin/gather/{id}/save"));
-        context.insert("csrf_token", &csrf_token);
-        context.insert("form_build_id", &form_build_id);
-        context.insert("editing", &true);
-        context.insert("base_table_options", BASE_TABLE_OPTIONS);
-        context.insert("display_format_options", DISPLAY_FORMAT_OPTIONS);
-        insert_builder_words(&mut context);
-        context.insert(
-            "builder_cannot_show",
-            &(builder_cannot_show(&existing.definition) || builder_cannot_show(&definition)),
-        );
-        context.insert("errors", &errors);
-        context.insert("definition", &definition);
-        context.insert("definition_json", &form.definition_json);
-        context.insert("display_json", &form.display_json);
-        context.insert(
-            "values",
-            &serde_json::json!({
-                "query_id": id,
-                "label": label,
-                "description": form.description,
-            }),
-        );
-        context.insert("path", &format!("/admin/gather/{id}/edit"));
-        super::helpers::inject_site_context(&state, &session, &mut context, "/admin/gather").await;
-
-        return render_admin_template(
-            &state,
-            &crate::routes::helpers::get_user_context(&session, &state).await,
-            "admin/gather-form.html",
-            context,
-        )
-        .await;
+    match admin_form::check(&state, &session, &user, &posted, GATHER_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let values = GatherValues {
+                query_id: &id,
+                label: &label,
+                description: description.as_deref().unwrap_or_default(),
+                definition: &definition,
+                definition_json,
+                display_json,
+                cannot_show,
+            };
+            return render_gather_form(&state, &session, &user, Some(&id), &values, &errors).await;
+        }
+        Err(Err(response)) => return response,
     }
 
     // Update the query (preserve original created timestamp and plugin)
@@ -611,7 +1005,7 @@ async fn save_submit(
     let query = GatherQuery {
         query_id: id.clone(),
         label,
-        description: form.description.filter(|s| !s.trim().is_empty()),
+        description: description.filter(|s| !s.trim().is_empty()),
         definition,
         display,
         plugin: existing.plugin,
@@ -656,6 +1050,21 @@ fn display_over_stored(
     serde_json::from_value(merged)
 }
 
+/// Check a row button's submission (Clone, Delete): `Some(response)` is a
+/// refusal to send as is.
+async fn refuse_row_post(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    posted: &PostedForm,
+) -> Option<Response> {
+    match admin_form::check(state, session, user, posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => None,
+        Err(Ok(_)) => Some(render_not_found()),
+        Err(Err(response)) => Some(response),
+    }
+}
+
 /// Clone a gather query.
 ///
 /// POST /admin/gather/{id}/clone
@@ -663,15 +1072,15 @@ async fn clone_query(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<String>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    if let Some(refusal) = refuse_row_post(&state, &session, &user, &PostedForm(pairs)).await {
+        return refusal;
     }
 
     if state.gather().get_query(&id).is_none() {
@@ -700,15 +1109,15 @@ async fn delete_query(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<String>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    if let Some(refusal) = refuse_row_post(&state, &session, &user, &PostedForm(pairs)).await {
+        return refusal;
     }
 
     match state.gather().delete_query(&id).await {

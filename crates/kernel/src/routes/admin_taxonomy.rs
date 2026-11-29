@@ -1,57 +1,33 @@
-//! Admin routes for category and tag management.
+//! Admin routes for category and tag management. Every form here goes
+//! through `FormService` (`admin_form`): the category and tag add and edit
+//! forms, the listings' filter and sort, and each row's Delete button.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use serde::Deserialize;
 use tower_sessions::Session;
 
 use std::collections::HashMap;
 
-use crate::form::csrf::generate_csrf_token;
-use crate::i18n::UiMessage;
-use crate::models::{Category, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag};
-use crate::routes::admin_form::FieldError;
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
+use crate::models::{Category, CreateCategory, CreateTag, Tag, UpdateCategory, UpdateTag, User};
 use crate::state::AppState;
 
-use super::admin_list::{ListQuery, page_of, sort_rows};
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_list::{self, ListQuery, page_of, sort_rows};
 use super::helpers::{
-    CsrfOnlyForm, MACHINE_NAME_ERROR, SLUG_FORMAT_ERROR, is_valid_machine_name, is_valid_slug,
+    MACHINE_NAME_ERROR, SLUG_FORMAT_ERROR, is_valid_machine_name, is_valid_slug,
     render_admin_template, render_error, render_forbidden, render_not_found, render_server_error,
-    require_any_permission, require_csrf, require_permission,
+    require_any_permission, require_login, require_permission,
 };
 
-// =============================================================================
-// Form data
-// =============================================================================
+/// The category add and edit form.
+const CATEGORY_FORM_ID: &str = "category_form";
 
-/// Category form data.
-#[derive(Debug, Deserialize)]
-struct CategoryFormData {
-    #[serde(rename = "_token")]
-    token: String,
-    #[serde(rename = "_form_build_id")]
-    form_build_id: String,
-    id: String,
-    label: String,
-    description: Option<String>,
-    hierarchy: Option<String>,
-}
-
-/// Tag form data.
-#[derive(Debug, Deserialize)]
-pub(crate) struct TagFormData {
-    #[serde(rename = "_token")]
-    token: String,
-    #[serde(rename = "_form_build_id")]
-    form_build_id: String,
-    label: String,
-    description: Option<String>,
-    slug: Option<String>,
-    weight: Option<String>,
-    parent_id: Option<String>,
-}
+/// The tag add and edit form, here and under an owner's route.
+const TERM_FORM_ID: &str = "category_term_form";
 
 // =============================================================================
 // Who may reach the terms
@@ -123,6 +99,148 @@ async fn site_urls(state: &AppState, user: &crate::models::User, category_id: &s
 /// The refusal for a category this user does not reach.
 fn not_yours() -> Response {
     render_forbidden("You do not have permission to manage the terms of this category.")
+}
+
+// =============================================================================
+// The category form
+// =============================================================================
+
+/// A category's hierarchy choices: value and English label, translated by
+/// the select template.
+const HIERARCHY_OPTIONS: &[(&str, &str)] = &[
+    ("0", "Flat (no hierarchy)"),
+    ("1", "Single parent"),
+    ("2", "Multiple parents"),
+];
+
+/// What the category form's fields hold.
+#[derive(Debug, Clone, Default)]
+struct CategoryValues {
+    id: String,
+    label: String,
+    description: String,
+    hierarchy: String,
+}
+
+impl CategoryValues {
+    /// The submitted fields.
+    fn posted(posted: &PostedForm) -> Self {
+        let get = |name: &str| posted.get(name).unwrap_or_default().to_string();
+        Self {
+            id: get("id"),
+            label: get("label"),
+            description: get("description"),
+            hierarchy: get("hierarchy"),
+        }
+    }
+}
+
+/// The category add (`editing` false) or edit form, holding `values`.
+fn category_form(action: &str, editing: bool, values: &CategoryValues) -> crate::form::Form {
+    let hierarchy = if values.hierarchy.is_empty() {
+        "0"
+    } else {
+        values.hierarchy.as_str()
+    };
+    let mut id = FormElement::textfield()
+        .title("Machine name")
+        .description(
+            "A unique machine-readable name. Can only contain lowercase letters, numbers, and underscores.",
+        )
+        .default_value(values.id.clone())
+        .required()
+        .attribute("size", "30")
+        .attribute("pattern", "[a-z][a-z0-9_]*")
+        .attribute("spellcheck", "false")
+        .attribute("autocapitalize", "none")
+        .weight(1);
+    if editing {
+        id = id.attribute("readonly", "readonly");
+    }
+    crate::form::Form::new(CATEGORY_FORM_ID)
+        .action(action)
+        .element(
+            "label",
+            FormElement::textfield()
+                .title("Name")
+                .description("The human-readable name of this category.")
+                .default_value(values.label.clone())
+                .required()
+                .attribute("size", "30")
+                .attribute("data-machine-name-source", "id")
+                .weight(0),
+        )
+        .element("id", id)
+        .element(
+            "description",
+            FormElement::textarea(3)
+                .title("Description")
+                .default_value(values.description.clone())
+                .weight(2),
+        )
+        .element(
+            "hierarchy",
+            FormElement::select(
+                HIERARCHY_OPTIONS
+                    .iter()
+                    .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+                    .collect(),
+            )
+            .title("Hierarchy type")
+            .description("Whether tags can have parent tags.")
+            .default_value(hierarchy.to_string())
+            // Always one of the three: no empty choice.
+            .required()
+            .weight(3),
+        )
+        .element(
+            "op",
+            FormElement::submit(if editing {
+                "Save changes"
+            } else {
+                "Create category"
+            })
+            .weight(10),
+        )
+}
+
+/// Draw the category add (`id` none) or edit page with `values` and `errors`.
+async fn render_category_form(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    id: Option<&str>,
+    values: &CategoryValues,
+    errors: &[ValidationError],
+) -> Response {
+    let action = match id {
+        Some(id) => format!("/admin/structure/categories/{id}/edit"),
+        None => "/admin/structure/categories/add".to_string(),
+    };
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        category_form(&action, id.is_some(), values),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("form", &form);
+    context.insert("editing", &id.is_some());
+    context.insert("label", &values.label);
+    context.insert("path", &action);
+    render_admin_template(
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
+        "admin/category-form.html",
+        context,
+    )
+    .await
 }
 
 // =============================================================================
@@ -203,66 +321,81 @@ async fn list_categories(
     let total = i64::try_from(categories.len()).unwrap_or(i64::MAX);
     let categories = page_of(&categories, &query);
 
-    let csrf_token = generate_csrf_token(&session).await;
-
-    let mut context = tera::Context::new();
-    context.insert("list", &query.view(total, categories.len(), Some(&sort)));
-    context.insert("categories", &categories);
-    context.insert("tag_counts", &tag_counts);
     // Adding, editing and deleting a category are offered to whoever
     // administers categories; a holder of a term permission sees the list.
-    context.insert(
-        "administers",
-        &holds_any(&state, &user, &[ADMINISTER]).await,
-    );
-    context.insert("csrf_token", &csrf_token);
-    context.insert("path", "/admin/structure/categories");
-
-    render_admin_template(
+    let administers = holds_any(&state, &user, &[ADMINISTER]).await;
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let rows = if administers {
+        categories
+            .iter()
+            .map(|c| {
+                RowForm::delete(
+                    format!("/admin/structure/categories/{}/delete", c.id),
+                    text.text("Delete {name}", &[("name", &c.label)]),
+                    text.text(
+                        "Are you sure you want to delete this category and all its tags?",
+                        &[],
+                    ),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let row_forms = match admin_form::row_forms(&state, &session, &user, rows).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    let view = query.view(total, categories.len(), Some(&sort));
+    let list_forms = match admin_list::forms(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/categories.html",
-        context,
+        &session,
+        &user,
+        &view,
+        "/admin/structure/categories",
+        &text.text("Filter categories", &[]),
+        vec![admin_list::text_filter(
+            "Name or machine name contains",
+            &view.q,
+        )],
     )
     .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
+    context.insert("categories", &categories);
+    context.insert("tag_counts", &tag_counts);
+    context.insert("administers", &administers);
+    context.insert("row_forms", &row_forms);
+    context.insert("path", "/admin/structure/categories");
+
+    render_admin_template(&state, &viewer, "admin/categories.html", context).await
 }
 
 /// Show add category form.
 ///
 /// GET /admin/structure/categories/add
 async fn add_category_form(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer categories").await {
-        return redirect;
-    }
-
-    let csrf_token = generate_csrf_token(&session).await;
-    let form_build_id = uuid::Uuid::new_v4().to_string();
-
-    let mut context = tera::Context::new();
-    context.insert("action", "/admin/structure/categories/add");
-    context.insert("csrf_token", &csrf_token);
-    context.insert("form_build_id", &form_build_id);
-    context.insert("editing", &false);
-    context.insert("hierarchy_options", HIERARCHY_OPTIONS);
-    context.insert("values", &serde_json::json!({"hierarchy": 0}));
-    context.insert("path", "/admin/structure/categories/add");
-
-    render_admin_template(
+    let user = match require_permission(&state, &session, ADMINISTER).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_category_form(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/category-form.html",
-        context,
+        &session,
+        &user,
+        None,
+        &CategoryValues::default(),
+        &[],
     )
     .await
 }
-
-/// A category's hierarchy choices: value and English label, translated by
-/// the select macro.
-const HIERARCHY_OPTIONS: &[(&str, &str)] = &[
-    ("0", "Flat (no hierarchy)"),
-    ("1", "Single parent"),
-    ("2", "Multiple parents"),
-];
 
 /// Handle add category form submission.
 ///
@@ -270,85 +403,54 @@ const HIERARCHY_OPTIONS: &[(&str, &str)] = &[
 async fn add_category_submit(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<CategoryFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer categories").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, ADMINISTER).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    let values = CategoryValues::posted(&posted);
 
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    // Validate
     let mut errors = Vec::new();
-
-    if form.id.trim().is_empty() {
-        errors.push(FieldError::on("id", "Machine name is required."));
-    } else if !is_valid_machine_name(&form.id) {
-        errors.push(FieldError::on("id", MACHINE_NAME_ERROR));
+    if values.id.trim().is_empty() {
+        errors.push(ValidationError::field("id", "Machine name is required."));
+    } else if !is_valid_machine_name(&values.id) {
+        errors.push(ValidationError::field("id", MACHINE_NAME_ERROR));
     }
-
-    if form.label.trim().is_empty() {
-        errors.push(FieldError::on("label", "Name is required."));
+    if values.label.trim().is_empty() {
+        errors.push(ValidationError::field("label", "Name is required."));
     }
-
-    // Check if category already exists
     if state
         .categories()
-        .category_exists(&form.id)
+        .category_exists(&values.id)
         .await
         .unwrap_or(false)
     {
-        errors.push(FieldError::on(
+        errors.push(ValidationError::field(
             "id",
-            UiMessage::new("A category with ID '{id}' already exists.").arg("id", &form.id),
+            format!("A category with ID '{}' already exists.", values.id),
         ));
     }
-
-    if !errors.is_empty() {
-        let csrf_token = generate_csrf_token(&session).await;
-        let form_build_id = uuid::Uuid::new_v4().to_string();
-
-        let mut context = tera::Context::new();
-        context.insert("action", "/admin/structure/categories/add");
-        context.insert("csrf_token", &csrf_token);
-        context.insert("form_build_id", &form_build_id);
-        context.insert("editing", &false);
-        context.insert("hierarchy_options", HIERARCHY_OPTIONS);
-        context.insert("errors", &errors);
-        context.insert(
-            "values",
-            &serde_json::json!({
-                "id": form.id,
-                "label": form.label,
-                "description": form.description,
-                "hierarchy": form.hierarchy,
-            }),
-        );
-        context.insert("path", "/admin/structure/categories/add");
-
-        return render_admin_template(
-            &state,
-            &crate::routes::helpers::get_user_context(&session, &state).await,
-            "admin/category-form.html",
-            context,
-        )
-        .await;
+    match admin_form::check(&state, &session, &user, &posted, CATEGORY_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_category_form(&state, &session, &user, None, &values, &errors).await;
+        }
+        Err(Err(response)) => return response,
     }
 
     let input = CreateCategory {
-        id: form.id.clone(),
-        label: form.label.clone(),
-        description: form.description.clone(),
-        hierarchy: form.hierarchy.as_ref().and_then(|s| s.parse().ok()),
+        id: values.id.clone(),
+        label: values.label.clone(),
+        description: posted.get("description").map(String::from),
+        hierarchy: values.hierarchy.parse().ok(),
         weight: None,
     };
 
     match state.categories().create_category(input).await {
         Ok(_) => {
-            tracing::info!(id = %form.id, "category created");
+            tracing::info!(id = %values.id, "category created");
             Redirect::to("/admin/structure/categories").into_response()
         }
         Err(e) => {
@@ -366,9 +468,10 @@ async fn edit_category_form(
     session: Session,
     Path(category_id): Path<String>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer categories").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, ADMINISTER).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let Some(category) = state
         .categories()
@@ -380,40 +483,13 @@ async fn edit_category_form(
         return render_not_found();
     };
 
-    let csrf_token = generate_csrf_token(&session).await;
-    let form_build_id = uuid::Uuid::new_v4().to_string();
-
-    let mut context = tera::Context::new();
-    context.insert(
-        "action",
-        &format!("/admin/structure/categories/{category_id}/edit"),
-    );
-    context.insert("csrf_token", &csrf_token);
-    context.insert("form_build_id", &form_build_id);
-    context.insert("editing", &true);
-    context.insert("hierarchy_options", HIERARCHY_OPTIONS);
-    context.insert("category_id", &category_id);
-    context.insert(
-        "values",
-        &serde_json::json!({
-            "id": category.id,
-            "label": category.label,
-            "description": category.description,
-            "hierarchy": category.hierarchy,
-        }),
-    );
-    context.insert(
-        "path",
-        &format!("/admin/structure/categories/{category_id}/edit"),
-    );
-
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/category-form.html",
-        context,
-    )
-    .await
+    let values = CategoryValues {
+        id: category.id.clone(),
+        label: category.label.clone(),
+        description: category.description.clone().unwrap_or_default(),
+        hierarchy: category.hierarchy.to_string(),
+    };
+    render_category_form(&state, &session, &user, Some(&category_id), &values, &[]).await
 }
 
 /// Handle edit category form submission.
@@ -423,66 +499,41 @@ async fn edit_category_submit(
     State(state): State<AppState>,
     session: Session,
     Path(category_id): Path<String>,
-    Form(form): Form<CategoryFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer categories").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, ADMINISTER).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    let mut values = CategoryValues::posted(&posted);
+    // The machine name does not change; the form shows it read only.
+    values.id = category_id.clone();
 
-    // Verify CSRF token
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    // Validate
     let mut errors = Vec::new();
-
-    if form.label.trim().is_empty() {
-        errors.push(FieldError::on("label", "Name is required."));
+    if values.label.trim().is_empty() {
+        errors.push(ValidationError::field("label", "Name is required."));
     }
-
-    if !errors.is_empty() {
-        let csrf_token = generate_csrf_token(&session).await;
-        let form_build_id = uuid::Uuid::new_v4().to_string();
-
-        let mut context = tera::Context::new();
-        context.insert(
-            "action",
-            &format!("/admin/structure/categories/{category_id}/edit"),
-        );
-        context.insert("csrf_token", &csrf_token);
-        context.insert("form_build_id", &form_build_id);
-        context.insert("editing", &true);
-        context.insert("hierarchy_options", HIERARCHY_OPTIONS);
-        context.insert("category_id", &category_id);
-        context.insert("errors", &errors);
-        context.insert(
-            "values",
-            &serde_json::json!({
-                "id": form.id,
-                "label": form.label,
-                "description": form.description,
-                "hierarchy": form.hierarchy,
-            }),
-        );
-        context.insert(
-            "path",
-            &format!("/admin/structure/categories/{category_id}/edit"),
-        );
-
-        return render_admin_template(
-            &state,
-            &crate::routes::helpers::get_user_context(&session, &state).await,
-            "admin/category-form.html",
-            context,
-        )
-        .await;
+    match admin_form::check(&state, &session, &user, &posted, CATEGORY_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_category_form(
+                &state,
+                &session,
+                &user,
+                Some(&category_id),
+                &values,
+                &errors,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
     }
 
     let input = UpdateCategory {
-        label: Some(form.label.clone()),
-        description: form.description.clone(),
-        hierarchy: form.hierarchy.as_ref().and_then(|s| s.parse().ok()),
+        label: Some(values.label.clone()),
+        description: posted.get("description").map(String::from),
+        hierarchy: values.hierarchy.parse().ok(),
         weight: None,
     };
 
@@ -503,21 +554,24 @@ async fn edit_category_submit(
     }
 }
 
-/// Delete a category.
+/// Delete a category: a row's Delete button, confirmed.
 ///
 /// POST /admin/structure/categories/{id}/delete
 async fn delete_category(
     State(state): State<AppState>,
     session: Session,
     Path(category_id): Path<String>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer categories").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let user = match require_permission(&state, &session, ADMINISTER).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     match state.categories().delete_category(&category_id).await {
@@ -597,8 +651,8 @@ impl TermUrls {
     }
 }
 
-/// The posted term form.
-pub(crate) type TermForm = TagFormData;
+/// The posted term form, as its fields came: read as a [`PostedForm`].
+pub(crate) type TermForm = Vec<(String, String)>;
 
 /// GET /admin/structure/categories/{id}/tags
 async fn list_tags(
@@ -663,7 +717,7 @@ async fn add_tag_submit(
     State(state): State<AppState>,
     session: Session,
     Path(category_id): Path<String>,
-    Form(form): Form<TagFormData>,
+    Form(form): Form<TermForm>,
 ) -> Response {
     let user = match require_any_permission(&state, &session, TERM_CREATE).await {
         Ok(user) => user,
@@ -725,7 +779,7 @@ async fn edit_tag_submit(
     State(state): State<AppState>,
     session: Session,
     Path(tag_id): Path<uuid::Uuid>,
-    Form(form): Form<TagFormData>,
+    Form(form): Form<TermForm>,
 ) -> Response {
     let user = match require_any_permission(&state, &session, TERM_EDIT).await {
         Ok(user) => user,
@@ -755,7 +809,7 @@ async fn delete_tag(
     State(state): State<AppState>,
     session: Session,
     Path(tag_id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(form): Form<TermForm>,
 ) -> Response {
     let user = match require_any_permission(&state, &session, TERM_DELETE).await {
         Ok(user) => user,
@@ -777,7 +831,7 @@ async fn delete_tag(
         return not_yours();
     }
     let urls = TermUrls::site(&tag.category_id);
-    term_delete(&state, &session, &tag, &form.token, &urls).await
+    term_delete(&state, &session, &tag, form, &urls).await
 }
 
 // ---- Shared with the owner routes ------------------------------------------
@@ -791,6 +845,10 @@ pub(crate) async fn term_list(
     urls: &TermUrls,
     params: &HashMap<String, String>,
 ) -> Response {
+    let user = match require_login(state, session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
     let query = ListQuery::from_params(params);
     let tags: Vec<Tag> = match state.categories().list_tags(&category.id).await {
         Ok(tags) => tags
@@ -805,23 +863,150 @@ pub(crate) async fn term_list(
     let total = i64::try_from(tags.len()).unwrap_or(i64::MAX);
     let tags = page_of(&tags, &query);
 
-    let csrf_token = generate_csrf_token(session).await;
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let rows = if urls.offer.delete {
+        tags.iter()
+            .map(|t| {
+                RowForm::delete(
+                    format!("{}/{}/delete", urls.term_base, t.id),
+                    text.text("Delete {name}", &[("name", &t.label)]),
+                    text.text("Are you sure you want to delete this tag?", &[]),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let row_forms = match admin_form::row_forms(state, session, &user, rows).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    let view = query.view(total, tags.len(), None);
+    let list_forms = match admin_list::forms(
+        state,
+        session,
+        &user,
+        &view,
+        &urls.list,
+        &text.text("Filter tags", &[]),
+        vec![admin_list::text_filter("Name or slug contains", &view.q)],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
-    context.insert("list", &query.view(total, tags.len(), None));
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
     context.insert("category", category);
     context.insert("tags", &tags);
-    context.insert("csrf_token", &csrf_token);
+    context.insert("row_forms", &row_forms);
     context.insert("urls", urls);
     context.insert("path", &urls.list);
 
-    render_admin_template(
-        state,
-        &crate::routes::helpers::get_user_context(session, state).await,
-        "admin/tags.html",
-        context,
+    render_admin_template(state, &viewer, "admin/tags.html", context).await
+}
+
+/// What the term form's fields hold.
+#[derive(Debug, Clone, Default)]
+struct TermValues {
+    label: String,
+    description: String,
+    slug: String,
+    weight: String,
+    parent_id: String,
+}
+
+impl TermValues {
+    /// The submitted fields.
+    fn posted(posted: &PostedForm) -> Self {
+        let get = |name: &str| posted.get(name).unwrap_or_default().to_string();
+        Self {
+            label: get("label"),
+            description: get("description"),
+            slug: get("slug"),
+            weight: get("weight"),
+            parent_id: get("parent_id"),
+        }
+    }
+}
+
+/// The term add (`editing` false) or edit form, holding `values`. A
+/// category with a hierarchy offers `parents` as the parent choices.
+fn term_form(
+    action: &str,
+    editing: bool,
+    parents: Option<Vec<(String, String)>>,
+    values: &TermValues,
+) -> crate::form::Form {
+    let weight = if values.weight.is_empty() {
+        "0"
+    } else {
+        values.weight.as_str()
+    };
+    let mut form = crate::form::Form::new(TERM_FORM_ID)
+        .action(action)
+        .element(
+            "label",
+            FormElement::textfield()
+                .title("Name")
+                .default_value(values.label.clone())
+                .required()
+                .attribute("size", "30")
+                .weight(0),
+        )
+        .element(
+            "description",
+            FormElement::textarea(3)
+                .title("Description")
+                .default_value(values.description.clone())
+                .weight(1),
+        )
+        .element(
+            "slug",
+            FormElement::textfield()
+                .title("URL slug")
+                .description(
+                    "Lowercase letters, digits, and hyphens (e.g. \"rust\", \"ai-data\"). Used in URL aliases. Leave empty if not needed.",
+                )
+                .default_value(values.slug.clone())
+                .max_length(128)
+                .attribute("size", "20")
+                .attribute("pattern", "[a-z0-9][a-z0-9\\-]*")
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "none")
+                .weight(2),
+        );
+    if let Some(parents) = parents {
+        form = form.element(
+            "parent_id",
+            FormElement::select(parents)
+                .title("Parent tag")
+                .description("Select a parent tag to create a hierarchy.")
+                .default_value(values.parent_id.clone())
+                .weight(3),
+        );
+    }
+    form.element(
+        "weight",
+        FormElement::input("number")
+            .title("Weight")
+            .description("Lower weights appear first in listings.")
+            .default_value(weight.to_string())
+            .weight(4),
     )
-    .await
+    .element(
+        "op",
+        FormElement::submit(if editing {
+            "Save changes"
+        } else {
+            "Create tag"
+        })
+        .weight(10),
+    )
 }
 
 /// Render the term form. `tag_id` is the term being edited, if any;
@@ -830,48 +1015,51 @@ pub(crate) async fn term_list(
 async fn render_term_form(
     state: &AppState,
     session: &Session,
+    user: &User,
     category: &crate::models::Category,
     tag_id: Option<uuid::Uuid>,
-    values: serde_json::Value,
-    errors: &[FieldError],
+    values: &TermValues,
+    errors: &[ValidationError],
     urls: &TermUrls,
 ) -> Response {
-    // The parent selector: every term of the vocabulary but this one.
-    let tags: Vec<_> = state
-        .categories()
-        .list_tags(&category.id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| Some(t.id) != tag_id)
-        .collect();
-
-    let csrf_token = generate_csrf_token(session).await;
-    let form_build_id = uuid::Uuid::new_v4().to_string();
+    // The parent selector: every term of the category but this one.
+    let parents = if category.hierarchy > 0 {
+        Some(
+            state
+                .categories()
+                .list_tags(&category.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| Some(t.id) != tag_id)
+                .map(|t| (t.id.to_string(), t.label))
+                .collect(),
+        )
+    } else {
+        None
+    };
     let action = match tag_id {
         Some(id) => urls.edit(id),
         None => urls.add.clone(),
     };
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        term_form(&action, tag_id.is_some(), parents, values),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
-    context.insert("action", &action);
-    context.insert("csrf_token", &csrf_token);
-    context.insert("form_build_id", &form_build_id);
+    context.insert("form", &form);
     context.insert("editing", &tag_id.is_some());
-    if let Some(id) = tag_id {
-        context.insert("tag_id", &id.to_string());
-    }
+    context.insert("label", &values.label);
     context.insert("category", category);
-    // The parent choices, as [id, name] pairs for the select macro.
-    let parent_options: Vec<(String, String)> = tags
-        .iter()
-        .map(|t| (t.id.to_string(), t.label.clone()))
-        .collect();
-    context.insert("parent_options", &parent_options);
-    if !errors.is_empty() {
-        context.insert("errors", errors);
-    }
-    context.insert("values", &values);
     context.insert("urls", urls);
     context.insert("path", &action);
 
@@ -884,17 +1072,6 @@ async fn render_term_form(
     .await
 }
 
-/// What the posted form held, to show it again.
-fn posted_values(form: &TagFormData) -> serde_json::Value {
-    serde_json::json!({
-        "label": form.label,
-        "description": form.description,
-        "slug": form.slug,
-        "weight": form.weight,
-        "parent_id": form.parent_id,
-    })
-}
-
 /// The empty add-term form for `category`.
 pub(crate) async fn term_add_form(
     state: &AppState,
@@ -902,12 +1079,17 @@ pub(crate) async fn term_add_form(
     category: &crate::models::Category,
     urls: &TermUrls,
 ) -> Response {
+    let user = match require_login(state, session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
     render_term_form(
         state,
         session,
+        &user,
         category,
         None,
-        serde_json::json!({}),
+        &TermValues::default(),
         &[],
         urls,
     )
@@ -922,68 +1104,65 @@ pub(crate) async fn term_add_submit(
     form: TermForm,
     urls: &TermUrls,
 ) -> Response {
-    if let Err(resp) = require_csrf(session, &form.token).await {
-        return resp;
-    }
+    let user = match require_login(state, session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let posted = PostedForm(form);
+    let values = TermValues::posted(&posted);
 
     // Normalize slug: empty string → None, otherwise validate.
-    let slug = form
-        .slug
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let slug = Some(values.slug.clone()).filter(|s| !s.is_empty());
 
     let mut errors = Vec::new();
-    if form.label.trim().is_empty() {
-        errors.push(FieldError::on("label", "Name is required."));
+    if values.label.trim().is_empty() {
+        errors.push(ValidationError::field("label", "Name is required."));
     }
     if let Some(ref s) = slug
         && !is_valid_slug(s)
     {
-        errors.push(FieldError::on("slug", SLUG_FORMAT_ERROR));
+        errors.push(ValidationError::field("slug", SLUG_FORMAT_ERROR));
     }
     // Check for duplicate slug within this category.
     if errors.is_empty()
         && let Some(ref s) = slug
         && let Ok(Some(_)) = crate::models::Tag::find_by_slug(state.db(), &category.id, s).await
     {
-        errors.push(FieldError::on(
+        errors.push(ValidationError::field(
             "slug",
             "A tag with this slug already exists in this category.",
         ));
     }
-    let parent_ids = match parent_of(state, category, form.parent_id.as_deref()).await {
+    let parent_ids = match parent_of(state, category, posted.get("parent_id")).await {
         Ok(parents) => parents,
         Err(e) => {
-            errors.push(FieldError::on("parent_id", e));
+            errors.push(ValidationError::field("parent_id", e));
             None
         }
     };
-    if !errors.is_empty() {
-        return render_term_form(
-            state,
-            session,
-            category,
-            None,
-            posted_values(&form),
-            &errors,
-            urls,
-        )
-        .await;
+    match admin_form::check(state, session, &user, &posted, TERM_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_term_form(
+                state, session, &user, category, None, &values, &errors, urls,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
     }
 
     let input = CreateTag {
         category_id: category.id.clone(),
-        label: form.label.clone(),
-        description: form.description.clone(),
+        label: values.label.clone(),
+        description: posted.get("description").map(String::from),
         slug,
-        weight: form.weight.as_ref().and_then(|s| s.parse().ok()),
+        weight: values.weight.parse().ok(),
         parent_ids,
     };
 
     match state.categories().create_tag(input).await {
         Ok(_) => {
-            tracing::info!(category = %category.id, label = %form.label, "tag created");
+            tracing::info!(category = %category.id, label = %values.label, "tag created");
             Redirect::to(&urls.list).into_response()
         }
         Err(e) => {
@@ -994,7 +1173,7 @@ pub(crate) async fn term_add_submit(
 }
 
 /// The parent a posted `parent_id` names: none for empty, else a term of the
-/// same vocabulary. A term of another vocabulary is refused, so an owner's
+/// same category. A term of another category is refused, so an owner's
 /// manager cannot hang a term off another owner's tree.
 async fn parent_of(
     state: &AppState,
@@ -1021,20 +1200,36 @@ pub(crate) async fn term_edit_form(
     tag: &crate::models::Tag,
     urls: &TermUrls,
 ) -> Response {
+    let user = match require_login(state, session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
     let parents = state
         .categories()
         .get_parents(tag.id)
         .await
         .unwrap_or_default();
-    let current_parent_id = parents.first().map(|p| p.id.to_string());
-    let values = serde_json::json!({
-        "label": tag.label,
-        "description": tag.description,
-        "slug": tag.slug,
-        "weight": tag.weight,
-        "parent_id": current_parent_id,
-    });
-    render_term_form(state, session, category, Some(tag.id), values, &[], urls).await
+    let values = TermValues {
+        label: tag.label.clone(),
+        description: tag.description.clone().unwrap_or_default(),
+        slug: tag.slug.clone().unwrap_or_default(),
+        weight: tag.weight.to_string(),
+        parent_id: parents
+            .first()
+            .map(|p| p.id.to_string())
+            .unwrap_or_default(),
+    };
+    render_term_form(
+        state,
+        session,
+        &user,
+        category,
+        Some(tag.id),
+        &values,
+        &[],
+        urls,
+    )
+    .await
 }
 
 /// Save `tag`.
@@ -1046,21 +1241,24 @@ pub(crate) async fn term_edit_submit(
     form: TermForm,
     urls: &TermUrls,
 ) -> Response {
-    if let Err(resp) = require_csrf(session, &form.token).await {
-        return resp;
-    }
+    let user = match require_login(state, session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let posted = PostedForm(form);
+    let values = TermValues::posted(&posted);
     let tag_id = tag.id;
 
     // For update: empty string signals "clear the slug" to Tag::update,
     // None means "keep current value". Non-empty values are validated.
-    let slug_value = form.slug.as_deref().unwrap_or("");
+    let slug_value = values.slug.as_str();
 
     let mut errors = Vec::new();
-    if form.label.trim().is_empty() {
-        errors.push(FieldError::on("label", "Name is required."));
+    if values.label.trim().is_empty() {
+        errors.push(ValidationError::field("label", "Name is required."));
     }
     if !slug_value.is_empty() && !is_valid_slug(slug_value) {
-        errors.push(FieldError::on("slug", SLUG_FORMAT_ERROR));
+        errors.push(ValidationError::field("slug", SLUG_FORMAT_ERROR));
     }
     // Check for duplicate slug within the same category (excluding this tag).
     if errors.is_empty()
@@ -1069,16 +1267,16 @@ pub(crate) async fn term_edit_submit(
             crate::models::Tag::find_by_slug(state.db(), &tag.category_id, slug_value).await
         && existing.id != tag_id
     {
-        errors.push(FieldError::on(
+        errors.push(ValidationError::field(
             "slug",
             "A tag with this slug already exists in this category.",
         ));
     }
     let parent_ids = if category.hierarchy > 0 {
-        match parent_of(state, category, form.parent_id.as_deref()).await {
+        match parent_of(state, category, posted.get("parent_id")).await {
             Ok(parents) => parents.unwrap_or_default(),
             Err(e) => {
-                errors.push(FieldError::on("parent_id", e));
+                errors.push(ValidationError::field("parent_id", e));
                 Vec::new()
             }
         }
@@ -1086,30 +1284,35 @@ pub(crate) async fn term_edit_submit(
         Vec::new()
     };
     if parent_ids.contains(&tag_id) {
-        errors.push(FieldError::on(
+        errors.push(ValidationError::field(
             "parent_id",
             "A tag cannot be its own parent.",
         ));
     }
-    if !errors.is_empty() {
-        return render_term_form(
-            state,
-            session,
-            category,
-            Some(tag_id),
-            posted_values(&form),
-            &errors,
-            urls,
-        )
-        .await;
+    match admin_form::check(state, session, &user, &posted, TERM_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_term_form(
+                state,
+                session,
+                &user,
+                category,
+                Some(tag_id),
+                &values,
+                &errors,
+                urls,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
     }
 
     // Update tag — None keeps current slug, Some("") clears it, Some(value) sets it.
     let input = UpdateTag {
-        label: Some(form.label.clone()),
-        description: form.description.clone(),
-        slug: form.slug.clone(),
-        weight: form.weight.as_ref().and_then(|s| s.parse().ok()),
+        label: Some(values.label.clone()),
+        description: posted.get("description").map(String::from),
+        slug: posted.get("slug").map(String::from),
+        weight: values.weight.parse().ok(),
     };
 
     if let Err(e) = state.categories().update_tag(tag_id, input).await {
@@ -1128,16 +1331,23 @@ pub(crate) async fn term_edit_submit(
     Redirect::to(&urls.list).into_response()
 }
 
-/// Delete `tag`.
+/// Delete `tag`: a row's Delete button on the term list, confirmed.
 pub(crate) async fn term_delete(
     state: &AppState,
     session: &Session,
     tag: &crate::models::Tag,
-    token: &str,
+    form: TermForm,
     urls: &TermUrls,
 ) -> Response {
-    if let Err(resp) = require_csrf(session, token).await {
-        return resp;
+    let user = match require_login(state, session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let posted = PostedForm(form);
+    match admin_form::check(state, session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
     match state.categories().delete_tag(tag.id).await {
         Ok(true) => {

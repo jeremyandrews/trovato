@@ -334,8 +334,10 @@ async fn move_with_the_bulk_action(
     target: Uuid,
 ) -> StatusCode {
     let (_, html) = get(app, "/admin/content", cookies).await;
-    let token = input_value(&html, "_token").unwrap_or_default();
-    let mut body = format!("_token={}&action=move_to_stage&stage={target}", enc(&token));
+    let mut body = format!(
+        "{}&action=move_to_stage&stage={target}",
+        common::form_fields(&html, "admin_content_bulk")
+    );
     for id in ids {
         body.push_str(&format!("&ids%5B%5D={id}"));
     }

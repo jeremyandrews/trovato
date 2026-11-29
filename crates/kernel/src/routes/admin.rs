@@ -16,15 +16,30 @@ use crate::models::{Comment, CommentStatus, SiteConfig, UpdateComment};
 use crate::routes::auth::SESSION_ACTIVE_STAGE;
 use crate::state::AppState;
 
-use crate::form::csrf::generate_csrf_token;
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
+use crate::models::User;
 
 use crate::error::AppError;
 
-use super::admin_list::{ListQuery, PER_PAGE};
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_list::{self, ListQuery, PER_PAGE};
 use super::helpers::{
-    CsrfOnlyForm, admin_user_context, render_admin_template, render_not_found, render_server_error,
-    require_csrf, require_permission,
+    admin_user_context, render_admin_template, render_not_found, render_server_error,
+    require_permission,
 };
+
+/// The dashboard's Log out button.
+const LOGOUT_FORM_ID: &str = "user_logout";
+
+/// A file's alternative text form, on its details page.
+const ALT_TEXT_FORM_ID: &str = "file_alt_text";
+
+/// The admin edit form for one comment.
+const COMMENT_EDIT_FORM_ID: &str = "admin_comment_edit";
+
+/// The moderation screen's default status setting.
+const COMMENT_SETTINGS_FORM_ID: &str = "comment_settings";
 
 /// Stage switch request.
 #[derive(Debug, Deserialize)]
@@ -162,7 +177,25 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
         .cloned()
         .collect();
 
-    let csrf_token = generate_csrf_token(&session).await;
+    // The Log out button. `POST /user/logout` checks its token. Its address
+    // is outside `/admin`, so the form is drawn by the site's form templates,
+    // whose button prints its text untranslated and adds its own classes: the
+    // button is markup here, its text translated for the viewer.
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let logout = crate::form::Form::new(LOGOUT_FORM_ID)
+        .action("/user/logout")
+        .attribute("class", "dashboard-inline-form")
+        .element(
+            "op",
+            FormElement::markup(format!(
+                r#"<button type="submit" class="link-button">{}</button>"#,
+                text.html("Log out", &[])
+            )),
+        );
+    let logout_form = match admin_form::render(&state, &session, &user, logout, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
     context.insert("content_types", &creatable);
@@ -197,7 +230,7 @@ async fn dashboard(State(state): State<AppState>, session: Session) -> Response 
     );
     context.insert("path", "/admin");
     context.insert("user", &user);
-    context.insert("csrf_token", &csrf_token);
+    context.insert("logout_form", &logout_form);
 
     // The update banner, read from what the last cron check stored. Only here,
     // and only for a viewer holding `administer site`: a visitor has no use for
@@ -246,9 +279,10 @@ async fn list_files(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "access files").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "access files").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let status_filter = params.get("status").and_then(|s| match s.as_str() {
         "0" => Some(FileStatus::Temporary),
@@ -288,24 +322,61 @@ async fn list_files(
         }
     }
 
-    let csrf_token = generate_csrf_token(&session).await;
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let rows = files
+        .iter()
+        .map(|file| {
+            RowForm::delete(
+                format!("/admin/content/files/{}/delete", file.id),
+                text.text("Delete {name}", &[("name", &file.filename)]),
+                text.text("Are you sure you want to delete this file?", &[]),
+            )
+        })
+        .collect();
+    let row_forms = match admin_form::row_forms(&state, &session, &user, rows).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    let view = query.view(total, files.len(), Some(&sort));
+    let status_value = status_filter
+        .map(|s| (s as i16).to_string())
+        .unwrap_or_default();
+    let list_forms = match admin_list::forms(
+        &state,
+        &session,
+        &user,
+        &view,
+        "/admin/content/files",
+        &text.text("Filter files", &[]),
+        vec![
+            admin_list::text_filter("File name contains", &view.q),
+            (
+                "status".to_string(),
+                FormElement::select(vec![
+                    ("0".to_string(), "Temporary".to_string()),
+                    ("1".to_string(), "Permanent".to_string()),
+                ])
+                .title("Status")
+                .default_value(status_value),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
     context.insert("files", &files);
-    context.insert("list", &query.view(total, files.len(), Some(&sort)));
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
+    context.insert("row_forms", &row_forms);
     context.insert("owners", &owners);
-    context.insert("status_filter", &status_filter.map(|s| s as i16));
-    context.insert("status_options", &[("0", "Temporary"), ("1", "Permanent")]);
-    context.insert("csrf_token", &csrf_token);
     context.insert("path", "/admin/content/files");
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/files.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/files.html", context).await
 }
 
 /// Show file details.
@@ -316,32 +387,128 @@ async fn file_details(
     session: Session,
     Path(file_id): Path<uuid::Uuid>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "access files").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "access files").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let Some(file) = state.files().get(file_id).await.ok().flatten() else {
         return render_not_found();
     };
+    let alt_text = file.alt_text.clone();
+    render_file_details(&state, &session, &user, file, alt_text.as_deref(), &[]).await
+}
+
+/// The alternative text form for the file `file_id`, holding `alt_text`.
+/// `recorded` is whether the file has alternative text recorded at all: with
+/// none, the description says so first. `text` gives the translated words of
+/// that composed description.
+fn alt_text_form(
+    file_id: uuid::Uuid,
+    alt_text: &str,
+    recorded: bool,
+    text: &super::admin_nav::AdminText,
+) -> crate::form::Form {
+    const HELP: &str = "What the image shows, for readers who cannot see it. Leave empty only if the image is decorative and carries no information.";
+    // Composed from two translated sentences; the form template's own
+    // lookup of the whole finds nothing and prints it as it is.
+    let description = if recorded {
+        HELP.to_string()
+    } else {
+        format!("{} {}", text.text("Not set.", &[]), text.text(HELP, &[]))
+    };
+    crate::form::Form::new(ALT_TEXT_FORM_ID)
+        .action(format!("/admin/content/files/{file_id}/alt-text"))
+        .attribute("class", "alt-text-form")
+        .element(
+            "alt_text",
+            FormElement::textfield()
+                .title("Alternative text")
+                .description(description)
+                .default_value(alt_text.to_string())
+                .max_length(1024)
+                .weight(0),
+        )
+        .element("op", FormElement::submit("Save").weight(10))
+}
+
+/// Draw a file's details page: its alternative text form holding `alt_text`
+/// and showing `errors`, and its Delete button, which asks first.
+async fn render_file_details(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    file: crate::file::service::FileInfo,
+    alt_text: Option<&str>,
+    errors: &[ValidationError],
+) -> Response {
+    let file_id = file.id;
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    let alt_form = match admin_form::render(
+        state,
+        session,
+        user,
+        alt_text_form(
+            file_id,
+            alt_text.unwrap_or_default(),
+            file.alt_text.is_some(),
+            &text,
+        ),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    // The Delete button is a row action's form: the confirmation page's form
+    // stands in for it, and the handler checks it as it checks the listing's.
+    let delete = crate::form::Form::new(ROW_FORM_ID)
+        .action(format!(
+            "/admin/content/files/{file_id}/delete?{}",
+            super::admin_confirm::CONFIRM_MARKER
+        ))
+        .attribute("id", "file-delete")
+        .attribute("class", "inline-form")
+        .element(
+            "_confirm",
+            FormElement::hidden()
+                .default_value(text.text(
+                    "Delete the file {name}? This cannot be undone.",
+                    &[("name", &file.filename)],
+                ))
+                .weight(0),
+        )
+        .element(
+            "_confirm_label",
+            FormElement::hidden()
+                .default_value(text.text("Delete {name}", &[("name", &file.filename)]))
+                .weight(1),
+        )
+        .element(
+            "op",
+            FormElement::submit("Delete file")
+                .attribute("class", "button button--danger")
+                .weight(10),
+        );
+    let delete_form = match admin_form::render(state, session, user, delete, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
 
     let owner = state.users().find_by_id(file.owner_id).await.ok().flatten();
     let public_url = state.files().storage().public_url(&file.uri);
-    let csrf_token = generate_csrf_token(&session).await;
 
     let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
+    context.insert("alt_form", &alt_form);
+    context.insert("delete_form", &delete_form);
     context.insert("file", &file);
     context.insert("owner", &owner);
     context.insert("public_url", &public_url);
     context.insert("path", &format!("/admin/content/files/{file_id}"));
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/file-details.html",
-        context,
-    )
-    .await
+    render_admin_template(state, &viewer, "admin/file-details.html", context).await
 }
 
 /// Delete a file.
@@ -351,14 +518,17 @@ async fn delete_file(
     State(state): State<AppState>,
     session: Session,
     Path(file_id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer files").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let user = match require_permission(&state, &session, "administer files").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     match state.files().delete(file_id).await {
@@ -378,20 +548,6 @@ async fn delete_file(
 // Media Library
 // =============================================================================
 
-/// Form data for editing a file's alternative text.
-#[derive(Debug, Deserialize)]
-struct AltTextForm {
-    #[serde(rename = "_token")]
-    token: String,
-    /// The alt text. Empty means "explicitly decorative", which is a real answer
-    /// rather than an absent one.
-    alt_text: String,
-    /// Where to return to, so the media library and the file details page can
-    /// share one endpoint without one of them throwing the user to the other.
-    #[serde(default)]
-    redirect_to: Option<String>,
-}
-
 /// Set a file's alternative text.
 ///
 /// POST /admin/content/files/{id}/alt-text
@@ -399,26 +555,46 @@ async fn set_file_alt_text(
     State(state): State<AppState>,
     session: Session,
     Path(file_id): Path<uuid::Uuid>,
-    Form(form): Form<AltTextForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer files").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    match state
-        .files()
-        .set_alt_text(file_id, Some(&form.alt_text))
-        .await
+    let user = match require_permission(&state, &session, "administer files").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    // The alt text. Empty means "explicitly decorative", which is a real
+    // answer rather than an absent one.
+    let alt_text = posted.get("alt_text").unwrap_or_default().to_string();
+    match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        ALT_TEXT_FORM_ID,
+        Vec::new(),
+    )
+    .await
     {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let Some(file) = state.files().get(file_id).await.ok().flatten() else {
+                return render_not_found();
+            };
+            return render_file_details(&state, &session, &user, file, Some(&alt_text), &errors)
+                .await;
+        }
+        Err(Err(response)) => return response,
+    }
+
+    match state.files().set_alt_text(file_id, Some(&alt_text)).await {
         Ok(true) => {
-            // Only a same-site path is honoured, so the return target cannot be
-            // turned into an open redirect by a crafted form post.
-            let target = form
-                .redirect_to
+            // Where to return to, so the media library and the file details
+            // page can share one endpoint. Only a same-site path is honoured,
+            // so the return target cannot be turned into an open redirect by
+            // a crafted form post.
+            let target = posted
+                .get("redirect_to")
+                .map(str::to_string)
                 .filter(|path| path.starts_with('/') && !path.starts_with("//"))
                 .unwrap_or_else(|| format!("/admin/content/files/{file_id}"));
             Redirect::to(&target).into_response()
@@ -439,9 +615,10 @@ async fn media_library(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "access files").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "access files").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let type_filter = params.get("type").map(String::as_str);
     // "All files" is the type select's default, not a filter: left in the
@@ -497,31 +674,47 @@ async fn media_library(
         .map(|f| (f.id.to_string(), storage.public_url(&f.uri)))
         .collect();
 
-    let csrf_token = generate_csrf_token(&session).await;
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let view = query.view(total, files.len(), None);
+    // The type select's empty choice is every file.
+    let type_value = type_filter
+        .filter(|t| matches!(*t, "image" | "document"))
+        .unwrap_or_default();
+    let list_forms = match admin_list::forms(
+        &state,
+        &session,
+        &user,
+        &view,
+        "/admin/media",
+        &text.text("Filter media", &[]),
+        vec![
+            admin_list::text_filter("File name contains", &view.q),
+            (
+                "type".to_string(),
+                FormElement::select(vec![
+                    ("image".to_string(), "Images".to_string()),
+                    ("document".to_string(), "Documents".to_string()),
+                ])
+                .title("Type")
+                .default_value(type_value),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
     context.insert("files", &files);
     context.insert("file_urls", &file_urls);
-    context.insert("list", &query.view(total, files.len(), None));
-    context.insert("type_filter", &type_filter.unwrap_or("all"));
-    context.insert(
-        "type_options",
-        &[
-            ("all", "All files"),
-            ("image", "Images"),
-            ("document", "Documents"),
-        ],
-    );
-    context.insert("csrf_token", &csrf_token);
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
     context.insert("path", "/admin/media");
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/media-library.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/media-library.html", context).await
 }
 
 // =============================================================================
@@ -576,28 +769,6 @@ async fn ajax_callback(
 // Comment Moderation
 // =============================================================================
 
-/// Form data for editing a comment.
-#[derive(Debug, Deserialize)]
-struct EditCommentForm {
-    #[serde(rename = "_token")]
-    token: String,
-    body: String,
-    status: i16,
-    /// Optional plain text subject. The form always carries the field's full,
-    /// current value, so empty clears it rather than meaning "unchanged".
-    #[serde(default)]
-    subject: String,
-}
-
-/// Form data for the moderation default setting.
-#[derive(Debug, Deserialize)]
-struct CommentSettingsForm {
-    #[serde(rename = "_token")]
-    token: String,
-    /// `published` or `pending`.
-    default_status: String,
-}
-
 /// A comment as the moderation list renders it.
 ///
 /// The list used to decide the label in the template with
@@ -612,40 +783,62 @@ struct CommentRow<'a> {
     status_label: &'static str,
     /// CSS class suffix for the status badge.
     status_class: &'static str,
-    /// Whether the approve action applies.
-    can_approve: bool,
-    /// Whether the unpublish action applies.
-    can_unpublish: bool,
-    /// Whether the mark-as-spam action applies.
-    can_mark_spam: bool,
+    /// What the row's actions name the comment by ([`comment_name`]).
+    name: String,
+    /// The status buttons that apply (approve, unpublish, mark as spam), as
+    /// built forms, in that order.
+    status_forms: Vec<String>,
+    /// The row's Delete button, a built form.
+    delete_form: String,
 }
 
-impl<'a> CommentRow<'a> {
-    fn new(comment: &'a Comment) -> Self {
-        // An unrecognised stored value is shown as unpublished, matching how the
-        // read paths treat it: not visible.
-        let status = CommentStatus::from_i16(comment.status).unwrap_or(CommentStatus::Unpublished);
-        Self {
-            comment,
-            status_label: status.label(),
-            status_class: status.css_suffix(),
-            can_approve: !status.is_visible(),
-            can_unpublish: status.is_visible(),
-            can_mark_spam: status != CommentStatus::Spam,
+/// The status changes the moderation list offers for a comment in `status`:
+/// the action path's last segment and the button's label source, in order.
+fn comment_status_actions(status: CommentStatus) -> Vec<(&'static str, &'static str)> {
+    let mut actions = Vec::new();
+    if !status.is_visible() {
+        actions.push(("approve", "Approve {name}"));
+    }
+    if status.is_visible() {
+        actions.push(("unpublish", "Unpublish {name}"));
+    }
+    if status != CommentStatus::Spam {
+        actions.push(("spam", "Mark {name} as spam"));
+    }
+    actions
+}
+
+/// What each row action names a comment by: its subject, else the start of
+/// its body as plain text (30 characters, then an ellipsis).
+fn comment_name(comment: &Comment) -> String {
+    if let Some(subject) = comment.subject.as_deref().filter(|s| !s.is_empty()) {
+        return subject.to_string();
+    }
+    let mut plain = String::with_capacity(comment.body.len());
+    let mut in_tag = false;
+    for c in comment.body.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => plain.push(c),
+            _ => {}
         }
+    }
+    let plain = plain.trim();
+    if plain.chars().count() > 30 {
+        let mut short: String = plain.chars().take(30).collect();
+        short.push('…');
+        short
+    } else {
+        plain.to_string()
     }
 }
 
-/// The status options both comment screens render, as `{value, label}` pairs.
-fn comment_status_options() -> Vec<serde_json::Value> {
+/// The status options both comment screens offer, as value and label source.
+fn comment_status_options() -> Vec<(String, String)> {
     COMMENT_STATUS_FILTERS
         .iter()
-        .map(|s| {
-            serde_json::json!({
-                "value": s.as_i16().to_string(),
-                "label": s.label(),
-            })
-        })
+        .map(|s| (s.as_i16().to_string(), s.label().to_string()))
         .collect()
 }
 
@@ -665,6 +858,28 @@ const COMMENT_SORTS: &[(&str, &str)] = &[
     ("posted", "c.created"),
 ];
 
+/// The default status form, holding `value` (`published` or `pending`).
+fn comment_settings_form(value: &str) -> crate::form::Form {
+    crate::form::Form::new(COMMENT_SETTINGS_FORM_ID)
+        .action("/admin/content/comments/settings")
+        // The anchor links to the form use.
+        .attribute("id", "comment-settings")
+        .attribute("class", "settings-form")
+        .element(
+            "default_status",
+            FormElement::select(vec![
+                ("published".to_string(), "Publish immediately".to_string()),
+                ("pending".to_string(), "Hold for review".to_string()),
+            ])
+            .title("New comments")
+            .description("Whether a comment posted from now on is shown at once or waits in this list for approval. Comments already posted keep their status.")
+            .default_value(value.to_string())
+            .required()
+            .weight(0),
+        )
+        .element("op", FormElement::submit("Save").weight(10))
+}
+
 /// List comments for moderation, a page at a time, filtered by status and by
 /// subject, body or author.
 ///
@@ -674,12 +889,24 @@ async fn list_comments(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer comments").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer comments").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_comments_page(&state, &session, &user, &params, None).await
+}
 
+/// Draw the moderation screen for the query `params`. `settings` is a
+/// submission of the settings form to show again: its value and problems.
+async fn render_comments_page(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    params: &std::collections::HashMap<String, String>,
+    settings: Option<(&str, &[ValidationError])>,
+) -> Response {
     let status_filter = params.get("status").and_then(|s| s.parse::<i16>().ok());
-    let query = ListQuery::from_params(&params);
+    let query = ListQuery::from_params(params);
     let sort = query.sort(COMMENT_SORTS, ("posted", true));
     let like = query.like();
 
@@ -722,64 +949,180 @@ async fn list_comments(
         }
     }
 
-    let csrf_token = generate_csrf_token(&session).await;
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
 
-    let rows: Vec<CommentRow<'_>> = comments.iter().map(CommentRow::new).collect();
+    // Every row's buttons, built in one go: each row's status buttons, then
+    // its Delete. An unrecognised stored status is shown as unpublished,
+    // matching how the read paths treat it: not visible.
+    let statuses: Vec<CommentStatus> = comments
+        .iter()
+        .map(|c| CommentStatus::from_i16(c.status).unwrap_or(CommentStatus::Unpublished))
+        .collect();
+    let mut buttons = Vec::new();
+    for (comment, status) in comments.iter().zip(&statuses) {
+        let name = comment_name(comment);
+        for (action, label) in comment_status_actions(*status) {
+            buttons.push(
+                RowForm {
+                    action: format!("/admin/content/comments/{}/{action}", comment.id),
+                    label: text.text(label, &[("name", &name)]),
+                    question: None,
+                    class: String::new(),
+                    hidden: Vec::new(),
+                }
+                .class("link-button"),
+            );
+        }
+        buttons.push(RowForm::delete(
+            format!("/admin/content/comments/{}/delete", comment.id),
+            text.text("Delete {name}", &[("name", &name)]),
+            text.text("Are you sure you want to delete this comment?", &[]),
+        ));
+    }
+    let mut built = match admin_form::row_forms(state, session, user, buttons).await {
+        Ok(forms) => forms.into_iter(),
+        Err(response) => return response,
+    };
+    let rows: Vec<CommentRow<'_>> = comments
+        .iter()
+        .zip(&statuses)
+        .map(|(comment, status)| {
+            let status_forms = comment_status_actions(*status)
+                .iter()
+                .filter_map(|_| built.next())
+                .collect();
+            CommentRow {
+                comment,
+                status_label: status.label(),
+                status_class: status.css_suffix(),
+                name: comment_name(comment),
+                status_forms,
+                delete_form: built.next().unwrap_or_default(),
+            }
+        })
+        .collect();
 
-    // The status filter options, and the current default for new comments, so
-    // the screen that moderates comments is also where the queue is turned on.
-    let filters = comment_status_options();
-    let default_status = CommentStatus::default_for_new_comments(state.db()).await;
+    let view = query.view(total, rows.len(), Some(&sort));
+    let list_forms = match admin_list::forms(
+        state,
+        session,
+        user,
+        &view,
+        "/admin/content/comments",
+        &text.text("Filter comments", &[]),
+        vec![
+            admin_list::text_filter("Comment or author contains", &view.q),
+            // Options come from CommentStatus, so the filter cannot drift
+            // from the statuses the model actually stores.
+            (
+                "status".to_string(),
+                FormElement::select(comment_status_options())
+                    .title("Status")
+                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    // The current default for new comments, so the screen that moderates
+    // comments is also where the queue is turned on.
+    let (default_status, settings_errors) = match settings {
+        Some((value, errors)) => (value.to_string(), errors),
+        None => {
+            let pending = CommentStatus::default_for_new_comments(state.db())
+                .await
+                .awaits_review();
+            let value = if pending { "pending" } else { "published" };
+            (value.to_string(), &[][..])
+        }
+    };
+    let settings_form = match admin_form::render(
+        state,
+        session,
+        user,
+        comment_settings_form(&default_status),
+        settings_errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
 
     let mut context = tera::Context::new();
     context.insert("comments", &rows);
-    context.insert("status_options", &filters);
-    context.insert("default_status_pending", &default_status.awaits_review());
-    context.insert(
-        "default_status_options",
-        &[
-            ("published", "Publish immediately"),
-            ("pending", "Hold for review"),
-        ],
-    );
     context.insert("authors", &authors);
     context.insert("items", &items);
-    context.insert("list", &query.view(total, rows.len(), Some(&sort)));
-    context.insert(
-        "status_filter",
-        &status_filter.map(|s| s.to_string()).unwrap_or_default(),
-    );
-    context.insert("csrf_token", &csrf_token);
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
+    context.insert("settings_form", &settings_form);
     context.insert("path", "/admin/content/comments");
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/comments.html",
-        context,
-    )
-    .await
+    render_admin_template(state, &viewer, "admin/comments.html", context).await
 }
 
-/// Edit a comment form.
-///
-/// GET /admin/content/comments/{id}/edit
-async fn edit_comment_form(
-    State(state): State<AppState>,
-    session: Session,
-    Path(id): Path<uuid::Uuid>,
-) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer comments").await {
-        return redirect;
-    }
+/// The admin edit form for the comment `id`, holding `subject`, `body` and
+/// `status`.
+fn comment_edit_form(id: uuid::Uuid, subject: &str, body: &str, status: &str) -> crate::form::Form {
+    crate::form::Form::new(COMMENT_EDIT_FORM_ID)
+        .action(format!("/admin/content/comments/{id}/edit"))
+        .element(
+            "subject",
+            FormElement::textfield()
+                .title("Subject")
+                .default_value(subject.to_string())
+                .max_length(crate::models::comment::SUBJECT_MAX_CHARS)
+                .weight(0),
+        )
+        .element(
+            "body",
+            FormElement::textarea(6)
+                .title("Comment Body")
+                .default_value(body.to_string())
+                .required()
+                .weight(1),
+        )
+        // Options come from CommentStatus, so this form offers every status
+        // the model stores and labels each one the way the moderation list
+        // does.
+        .element(
+            "status",
+            FormElement::select(comment_status_options())
+                .title("Status")
+                .default_value(status.to_string())
+                .required()
+                .weight(2),
+        )
+        .element("op", FormElement::submit("Save").weight(10))
+}
 
-    let comment = match state.comments().load(id).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return render_not_found(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to load comment");
-            return render_server_error("Failed to load comment");
-        }
+/// Draw the edit page for `comment` with its form holding `subject`, `body`
+/// and `status`, and showing `errors`.
+async fn render_comment_edit(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    comment: &Comment,
+    values: [&str; 3],
+    errors: &[ValidationError],
+) -> Response {
+    let [subject, body, status] = values;
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        comment_edit_form(comment.id, subject, body, status),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
     };
 
     let author_name = state
@@ -798,21 +1141,59 @@ async fn edit_comment_form(
         .flatten()
         .map(|i| i.title);
 
-    let csrf_token = generate_csrf_token(&session).await;
-
     let mut context = tera::Context::new();
-    context.insert("comment", &comment);
-    context.insert("status_options", &comment_status_options());
+    context.insert("comment", comment);
+    context.insert("form", &form);
     context.insert("author_name", &author_name);
     context.insert("item_title", &item_title);
-    context.insert("csrf_token", &csrf_token);
     context.insert("path", "/admin/content/comments");
 
     render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
         "admin/comment-form.html",
         context,
+    )
+    .await
+}
+
+/// Load the comment `id`, or the page to answer with.
+async fn load_comment(state: &AppState, id: uuid::Uuid) -> Result<Comment, Response> {
+    match state.comments().load(id).await {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Err(render_not_found()),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load comment");
+            Err(render_server_error("Failed to load comment"))
+        }
+    }
+}
+
+/// Edit a comment form.
+///
+/// GET /admin/content/comments/{id}/edit
+async fn edit_comment_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<uuid::Uuid>,
+) -> Response {
+    let user = match require_permission(&state, &session, "administer comments").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let comment = match load_comment(&state, id).await {
+        Ok(c) => c,
+        Err(response) => return response,
+    };
+    let subject = comment.subject.clone().unwrap_or_default();
+    let status = comment.status.to_string();
+    render_comment_edit(
+        &state,
+        &session,
+        &user,
+        &comment,
+        [&subject, &comment.body, &status],
+        &[],
     )
     .await
 }
@@ -824,35 +1205,79 @@ async fn edit_comment_submit(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<uuid::Uuid>,
-    Form(form): Form<EditCommentForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let user = match require_permission(&state, &session, "administer comments").await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    let posted = PostedForm(pairs);
+    let body = posted.get("body").unwrap_or_default().to_string();
+    // The form always carries the field's full, current value, so an empty
+    // subject clears it rather than meaning "unchanged".
+    let subject_field = posted.get("subject").unwrap_or_default().to_string();
+    let status_field = posted.get("status").unwrap_or_default().to_string();
 
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let mut errors = Vec::new();
+    if body.trim().is_empty() {
+        errors.push(ValidationError::field("body", "Comment Body is required."));
     }
-
-    // A status the model does not recognise is a malformed submission, not a new
-    // state to store.
-    if CommentStatus::from_i16(form.status).is_none() {
-        return render_server_error("Unknown comment status");
+    // A status the model does not recognise is a malformed submission, not a
+    // new state to store.
+    let status = status_field
+        .parse::<i16>()
+        .ok()
+        .filter(|s| CommentStatus::from_i16(*s).is_some());
+    if status.is_none() {
+        errors.push(ValidationError::field("status", "Unknown comment status"));
     }
-
-    let Ok(subject) = crate::routes::comment::validate_subject(Some(&form.subject)) else {
-        return render_server_error(&format!(
-            "Subject cannot exceed {} characters",
-            crate::models::comment::SUBJECT_MAX_CHARS
+    let subject = crate::routes::comment::validate_subject(Some(&subject_field));
+    if subject.is_err() {
+        errors.push(ValidationError::field(
+            "subject",
+            format!(
+                "Subject cannot exceed {} characters.",
+                crate::models::comment::SUBJECT_MAX_CHARS
+            ),
         ));
+    }
+    match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        COMMENT_EDIT_FORM_ID,
+        errors,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            let comment = match load_comment(&state, id).await {
+                Ok(c) => c,
+                Err(response) => return response,
+            };
+            return render_comment_edit(
+                &state,
+                &session,
+                &user,
+                &comment,
+                [&subject_field, &body, &status_field],
+                &errors,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
+    }
+    let (Some(status), Ok(subject)) = (status, subject) else {
+        return render_server_error("Failed to update comment");
     };
 
     let user_ctx = admin_user_context(&state, &user).await;
     let input = UpdateComment {
-        body: Some(form.body),
+        body: Some(body),
         body_format: None,
-        status: Some(form.status),
+        status: Some(status),
         subject: Some(subject),
     };
 
@@ -920,12 +1345,13 @@ async fn update_comment_notifying(
     }
 }
 
-/// Set a comment's publication status (shared by approve/unpublish).
+/// Set a comment's publication status (shared by approve/unpublish), from a
+/// row button of the moderation list.
 async fn set_comment_status(
     state: &AppState,
     session: &Session,
     id: uuid::Uuid,
-    token: &str,
+    pairs: Vec<(String, String)>,
     status: i16,
     action: &str,
 ) -> Response {
@@ -933,9 +1359,11 @@ async fn set_comment_status(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-
-    if let Err(resp) = require_csrf(session, token).await {
-        return resp;
+    let posted = PostedForm(pairs);
+    match admin_form::check(state, session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     let user_ctx = admin_user_context(state, &user).await;
@@ -963,13 +1391,13 @@ async fn approve_comment(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     set_comment_status(
         &state,
         &session,
         id,
-        &form.token,
+        pairs,
         CommentStatus::Published.as_i16(),
         "approve",
     )
@@ -983,13 +1411,13 @@ async fn unpublish_comment(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     set_comment_status(
         &state,
         &session,
         id,
-        &form.token,
+        pairs,
         CommentStatus::Unpublished.as_i16(),
         "unpublish",
     )
@@ -1006,25 +1434,19 @@ async fn mark_comment_spam(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     set_comment_status(
         &state,
         &session,
         id,
-        &form.token,
+        pairs,
         CommentStatus::Spam.as_i16(),
         "mark as spam",
     )
     .await
 }
 
-/// Set whether new comments are published immediately or held for review.
-///
-/// The setting lives on the moderation screen because that is where its
-/// consequences are: turning the queue on fills the list below it.
-///
-/// POST /admin/content/comments/settings
 /// The comment settings form.
 ///
 /// GET /admin/content/comments/settings
@@ -1041,27 +1463,66 @@ async fn comment_settings_page(State(state): State<AppState>, session: Session) 
     .await
 }
 
+/// Set whether new comments are published immediately or held for review.
+///
+/// The setting lives on the moderation screen because that is where its
+/// consequences are: turning the queue on fills the list below it.
+///
+/// POST /admin/content/comments/settings
 async fn save_comment_settings(
     State(state): State<AppState>,
     session: Session,
-    Form(form): Form<CommentSettingsForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer comments").await {
-        return redirect;
-    }
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
+    let user = match require_permission(&state, &session, "administer comments").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    let submitted = posted.get("default_status").unwrap_or_default().to_string();
 
     // Only the two statuses a new comment can meaningfully take.
-    let value = match form.default_status.as_str() {
-        "published" => "published",
-        "pending" => "pending",
+    let value = match submitted.as_str() {
+        "published" => Some("published"),
+        "pending" => Some("pending"),
         other => {
             tracing::warn!(value = %other, "rejected unknown comment default status");
-            return render_server_error("Unknown comment status");
+            None
         }
+    };
+    let errors = if value.is_none() {
+        vec![ValidationError::field(
+            "default_status",
+            "Unknown comment status",
+        )]
+    } else {
+        Vec::new()
+    };
+    match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        COMMENT_SETTINGS_FORM_ID,
+        errors,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_comments_page(
+                &state,
+                &session,
+                &user,
+                &std::collections::HashMap::new(),
+                Some((&submitted, &errors)),
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
+    }
+    let Some(value) = value else {
+        return render_server_error("Unknown comment status");
     };
 
     match SiteConfig::set(
@@ -1086,15 +1547,17 @@ async fn delete_comment_admin(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let user = match require_permission(&state, &session, "administer comments").await {
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     let user_ctx = admin_user_context(&state, &user).await;

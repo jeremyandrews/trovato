@@ -19,16 +19,6 @@ use uuid::Uuid;
 
 const REFUSAL: &str = "which this builder cannot show";
 
-fn token_in(html: &str) -> Option<String> {
-    let at = html.find(r#"name="_token""#)?;
-    let start = html[..at].rfind('<')?;
-    let end = at + html[at..].find('>')?;
-    let tag = &html[start..end];
-    let vat = tag.find(r#"value=""#)? + 7;
-    let vend = tag[vat..].find('"')? + vat;
-    Some(tag[vat..vend].to_string())
-}
-
 async fn body_of(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
@@ -59,11 +49,10 @@ async fn post_form(
     query_id: &str,
     definition: &Value,
 ) -> String {
-    let token =
-        token_in(&get(app, cookies, bucket, form_page).await).expect("the form has a token");
+    // The token and build id of the gather form as the kernel served it.
+    let served = common::form_fields(&get(app, cookies, bucket, form_page).await, "gather-form");
     let body = format!(
-        "_token={}&_form_build_id=x&query_id={query_id}&label=B80%20shapes&description=&definition_json={}&display_json={}",
-        urlencoding::encode(&token),
+        "{served}&query_id={query_id}&label=B80%20shapes&description=&definition_json={}&display_json={}",
         urlencoding::encode(&definition.to_string()),
         urlencoding::encode("{}"),
     );
@@ -182,7 +171,7 @@ fn saving_over_a_stored_grouped_gather_is_refused_and_keeps_it() {
             "the edit form says it cannot show the group"
         );
         assert!(
-            edit.contains("type=\"submit\" class=\"button button--primary\" disabled"),
+            edit.contains(r#"class="form-submit button button--primary" disabled"#),
             "and turns saving off"
         );
         assert!(page.contains(REFUSAL), "the save says why");

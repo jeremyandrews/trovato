@@ -58,17 +58,27 @@ async fn post_form(app: &TestApp, path: &str, cookies: &str, body: String) -> An
     answer(app.request_with_cookies(request, cookies).await).await
 }
 
-/// A CSRF token for this session, read from a page that carries one.
-async fn token(app: &TestApp, page: &str, cookies: &str) -> String {
+/// The fields of the form `form_id` on `page`, as a browser posts it; with
+/// `first_field` true, only its `_token` and `_form_build_id`.
+async fn served(
+    app: &TestApp,
+    page: &str,
+    cookies: &str,
+    form_id: &str,
+    first_field: bool,
+) -> String {
     let a = get(app, page, cookies).await;
-    let marker = r#"name="_token" value=""#;
-    let start = a
-        .body
-        .find(marker)
-        .unwrap_or_else(|| panic!("no token on {page}: {} {}", a.status, a.body))
-        + marker.len();
-    let end = a.body[start..].find('"').unwrap();
-    a.body[start..start + end].to_string()
+    assert!(
+        common::form_in(&a.body, form_id).is_some(),
+        "no form {form_id} on {page}: {} {}",
+        a.status,
+        a.body
+    );
+    if first_field {
+        common::form_fields(&a.body, form_id)
+    } else {
+        common::served_fields(&a.body, form_id)
+    }
 }
 
 async fn member(app: &TestApp, prefix: &str, permissions: &[&str]) -> (Uuid, String) {
@@ -251,37 +261,33 @@ fn an_author_deletes_their_own_content_and_nobody_elses() {
         let mine = item(app, author, 1, "b156 mine").await;
         let theirs = item(app, other, 1, "b156 theirs").await;
 
-        let t = token(app, "/admin/content", &cookies).await;
+        // A row's Delete button, as the list served it, posted at another's
+        // item: the form is genuine, the item is not theirs.
+        let row = served(app, "/admin/content", &cookies, "row-action-1", false).await;
         post_form(
             app,
             &format!("/admin/content/{theirs}/delete"),
             &cookies,
-            format!("_token={t}"),
+            row,
         )
         .await;
         assert!(
             exists(app, theirs).await,
             "another's item is not theirs to delete"
         );
-        let t = token(app, "/admin/content", &cookies).await;
-        let a = post_form(
-            app,
-            &format!("/admin/content/{mine}/delete"),
-            &cookies,
-            format!("_token={t}"),
-        )
-        .await;
+        let row = served(app, "/admin/content", &cookies, "row-action-1", false).await;
+        let a = post_form(app, &format!("/admin/content/{mine}/delete"), &cookies, row).await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
         assert!(!exists(app, mine).await, "their own item is deleted");
 
         // In bulk: their own goes, another's stays.
         let mine = item(app, author, 1, "b156 mine again").await;
-        let t = token(app, "/admin/content", &cookies).await;
+        let fields = served(app, "/admin/content", &cookies, "admin_content_bulk", true).await;
         let a = post_form(
             app,
             "/admin/content/bulk",
             &cookies,
-            format!("_token={t}&action=delete&ids%5B%5D={mine}&ids%5B%5D={theirs}"),
+            format!("{fields}&action=delete&ids%5B%5D={mine}&ids%5B%5D={theirs}"),
         )
         .await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
@@ -319,14 +325,8 @@ fn term_permissions_open_the_term_forms_without_administer_categories() {
 
         let (_, creator) = member(app, "b156-tagger", &["create category terms"]).await;
         let add = format!("/admin/structure/categories/{id}/tags/add");
-        let t = token(app, &add, &creator).await;
-        let a = post_form(
-            app,
-            &add,
-            &creator,
-            format!("_token={t}&_form_build_id=x&label=B156+term"),
-        )
-        .await;
+        let fields = served(app, &add, &creator, "category_term_form", true).await;
+        let a = post_form(app, &add, &creator, format!("{fields}&label=B156+term")).await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
         let tags = categories.list_tags(&id).await.unwrap();
         assert_eq!(tags.len(), 1, "the term is created");
@@ -339,34 +339,33 @@ fn term_permissions_open_the_term_forms_without_administer_categories() {
             StatusCode::FORBIDDEN
         );
         let (_, editor) = member(app, "b156-tag-editor", &["edit category terms"]).await;
-        let t = token(app, &edit, &editor).await;
-        let a = post_form(
-            app,
-            &edit,
-            &editor,
-            format!("_token={t}&_form_build_id=x&label=B156+renamed"),
-        )
-        .await;
+        let fields = served(app, &edit, &editor, "category_term_form", true).await;
+        let a = post_form(app, &edit, &editor, format!("{fields}&label=B156+renamed")).await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
         assert_eq!(
             categories.get_tag(tag).await.unwrap().unwrap().label,
             "B156 renamed"
         );
+        // The edit form's own fields do not delete, and an editor is not
+        // offered a Delete button to post.
         let delete = format!("/admin/structure/tags/{tag}/delete");
-        post_form(app, &delete, &editor, format!("_token={t}")).await;
+        let fields = served(app, &edit, &editor, "category_term_form", true).await;
+        post_form(app, &delete, &editor, fields).await;
         assert!(
             categories.get_tag(tag).await.unwrap().is_some(),
             "not deleted"
         );
 
         let (_, deleter) = member(app, "b156-tag-deleter", &["delete category terms"]).await;
-        let t = token(
+        let row = served(
             app,
             &format!("/admin/structure/categories/{id}/tags"),
             &deleter,
+            "row-action-1",
+            false,
         )
         .await;
-        let a = post_form(app, &delete, &deleter, format!("_token={t}")).await;
+        let a = post_form(app, &delete, &deleter, row).await;
         assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
         assert!(categories.get_tag(tag).await.unwrap().is_none(), "deleted");
 

@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {#- The category listing. `list` is its filter, sort and page
@@ -11,11 +10,9 @@
 
 {% block content %}
 <div class="admin-card">
-    {{ list::filter_start(action="/admin/structure/categories", label=t(s="Filter categories")) }}
-        {{ form::field(name="q", type="search", label=t(s="Name or machine name contains"), value=list.q, width="20", wrapper="filter-item") }}
-    {{ list::filter_end(list=list, action="/admin/structure/categories") }}
+    {{ list_forms.filter | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form #}
 </div>
-{{ list::sort_form(list=list, action="/admin/structure/categories") }}
+{{ list_forms.sort | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form #}
 
 {% if categories %}
 <div class="admin-card">
@@ -50,7 +47,7 @@
                     <a href="/admin/structure/categories/{{ cat.id }}/tags">{{ t(s="List tags in {name}", name=cat.label) }}</a>
                     {% if administers %}
                     <a href="/admin/structure/categories/{{ cat.id }}/edit">{{ t(s="Edit {name}", name=cat.label) }}</a>
-                    {{ list::delete_button(action="/admin/structure/categories/" ~ cat.id ~ "/delete", label=t(s="Delete {name}", name=cat.label), confirm_text=t(s="Are you sure you want to delete this category and all its tags?"), csrf_token=csrf_token) }}
+                    {{ row_forms[loop.index0] | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form #}
                     {% endif %}
                 </td>
             </tr>

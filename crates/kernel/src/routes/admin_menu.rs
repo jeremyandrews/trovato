@@ -23,26 +23,32 @@
 //! plumbing: `inject_site_context` queries `menu_link` for every render rather
 //! than reading a registry built at startup. The startup-built registry holds
 //! the plugin-registered half, which this screen does not touch.
+//!
+//! Every form here goes through `FormService` (`admin_form`): the add and
+//! edit form, the listings' filter and sort, and each row's Delete button.
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::form::csrf::generate_csrf_token;
+use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::models::{CreateMenuLink, MenuLink, UpdateMenuLink};
-use crate::routes::admin_form::FieldError;
+use crate::models::{CreateMenuLink, MenuLink, UpdateMenuLink, User};
 use crate::state::AppState;
 
-use super::admin_list::{ListQuery, page_of, sort_rows};
+use super::admin_form::{self, ROW_FORM_ID, RowForm};
+use super::admin_list::{self, ListQuery, page_of, sort_rows};
 use super::helpers::{
-    CsrfOnlyForm, render_admin_template, render_not_found, render_server_error, require_csrf,
-    require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
 };
+
+/// The add and edit form.
+const MENU_LINK_FORM_ID: &str = "menu_link_form";
 
 /// The menu listing's sortable columns. The list is sorted in memory, so the
 /// second value is only the key's name.
@@ -73,20 +79,112 @@ const MAX_TREE_DEPTH: usize = 16;
 // Form data
 // =============================================================================
 
-/// The add/edit form's fields.
+/// The add/edit form's fields, as posted or as stored.
 ///
 /// `hidden` is an HTML checkbox, which submits nothing at all when unchecked, so
-/// it is an `Option` and absence means false.
-#[derive(Debug, Deserialize)]
-struct MenuLinkFormData {
-    #[serde(rename = "_token")]
-    token: String,
+/// absence means false.
+#[derive(Debug, Clone, Default)]
+struct MenuLinkValues {
     title: String,
     path: String,
     /// The parent link's UUID, or empty for a top-level link.
-    parent_id: Option<String>,
-    weight: Option<i32>,
-    hidden: Option<String>,
+    parent_id: String,
+    /// The weight as typed; empty or not a whole number keeps the default.
+    weight: String,
+    hidden: bool,
+}
+
+impl MenuLinkValues {
+    /// The submitted fields.
+    fn posted(posted: &PostedForm) -> Self {
+        let get = |name: &str| posted.get(name).unwrap_or_default().to_string();
+        Self {
+            title: get("title"),
+            path: get("path"),
+            parent_id: get("parent_id"),
+            weight: get("weight"),
+            hidden: posted.contains("hidden"),
+        }
+    }
+
+    /// The typed weight, when it is a whole number.
+    fn weight(&self) -> Option<i32> {
+        self.weight.trim().parse().ok()
+    }
+}
+
+/// The add (`editing` false) or edit form, holding `values`, offering
+/// `parents` as [id, label] pairs.
+fn link_form(
+    action: &str,
+    editing: bool,
+    parents: Vec<(String, String)>,
+    values: &MenuLinkValues,
+) -> crate::form::Form {
+    let weight = if values.weight.is_empty() {
+        "0"
+    } else {
+        values.weight.as_str()
+    };
+    crate::form::Form::new(MENU_LINK_FORM_ID)
+        .action(action)
+        .element(
+            "title",
+            FormElement::textfield()
+                .title("Title")
+                .description("The text the link shows.")
+                .default_value(values.title.clone())
+                .required()
+                .attribute("size", "30")
+                .weight(0),
+        )
+        .element(
+            "path",
+            FormElement::textfield()
+                .title("Path")
+                .description(
+                    "A local absolute path, beginning with /. External URLs are not accepted. A path that does not resolve is saved and returns 404 when followed, so check it.",
+                )
+                .default_value(values.path.clone())
+                .required()
+                .attribute("size", "30")
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "none")
+                .weight(1),
+        )
+        .element(
+            "parent_id",
+            FormElement::select(parents)
+                .title("Parent link")
+                .description(
+                    "The link this one nests under. A link cannot be placed below itself, so its own descendants are not offered.",
+                )
+                .default_value(values.parent_id.clone())
+                .weight(2),
+        )
+        .element(
+            "weight",
+            FormElement::input("number")
+                .title("Weight")
+                .description("Lower sorts first among siblings. Ties break on title.")
+                .default_value(weight.to_string())
+                .attribute("step", "1")
+                .weight(3),
+        )
+        .element(
+            "hidden",
+            FormElement::checkbox()
+                .title("Hidden")
+                .description(
+                    "A hidden link stays in the menu and is not rendered. Its children are still rendered.",
+                )
+                .default_value(values.hidden)
+                .weight(4),
+        )
+        .element(
+            "op",
+            FormElement::submit(if editing { "Save changes" } else { "Create link" }).weight(10),
+        )
 }
 
 // =============================================================================
@@ -421,9 +519,10 @@ async fn list_menus(
     session: Session,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let rows: Vec<(String, i64, i64)> = match sqlx::query_as(
         "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
@@ -478,19 +577,32 @@ async fn list_menus(
     let total = i64::try_from(menus.len()).unwrap_or(i64::MAX);
     let menus = page_of(&menus, &query);
 
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    let view = query.view(total, menus.len(), Some(&sort));
+    let list_forms = match admin_list::forms(
+        &state,
+        &session,
+        &user,
+        &view,
+        "/admin/structure/menus",
+        &text.text("Filter menus", &[]),
+        vec![admin_list::text_filter("Menu name contains", &view.q)],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
     let mut context = tera::Context::new();
-    context.insert("list", &query.view(total, menus.len(), Some(&sort)));
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
     context.insert("menus", &menus);
     context.insert("plugin_entries", &plugin_entries(&state));
     context.insert("path", "/admin/structure/menus");
 
-    render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/menus.html",
-        context,
-    )
-    .await
+    render_admin_template(&state, &viewer, "admin/menus.html", context).await
 }
 
 /// List one menu's links as an indented tree.
@@ -502,9 +614,10 @@ async fn show_menu(
     Path(menu_name): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let links = match menu_links(&state, &menu_name).await {
         Ok(links) => links,
@@ -513,8 +626,6 @@ async fn show_menu(
             return render_server_error("Failed to load menu links.");
         }
     };
-
-    let csrf_token = generate_csrf_token(&session).await;
 
     // The links keep their tree order (depth first, by weight): filtered,
     // never sorted.
@@ -526,30 +637,84 @@ async fn show_menu(
     let total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
     let rows = page_of(&rows, &query);
 
-    let mut context = tera::Context::new();
-    context.insert("list", &query.view(total, rows.len(), None));
-    context.insert("menu_name", &menu_name);
-    context.insert("rows", &rows);
-    context.insert("csrf_token", &csrf_token);
-    context.insert("path", &format!("/admin/structure/menus/{menu_name}"));
-
-    render_admin_template(
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/").await;
+    // A Delete button for each link this form owns.
+    let mut buttons = Vec::new();
+    for row in rows.iter().filter(|r| r.editable) {
+        let question = if row.children > 0 {
+            text.message(
+                &crate::i18n::UiMessage::new(
+                    "Delete this link? Its {count} child link will be promoted to its parent.",
+                )
+                .plural(
+                    "Delete this link? Its {count} child links will be promoted to its parent.",
+                    i64::try_from(row.children).unwrap_or(i64::MAX),
+                )
+                .arg("count", row.children.to_string()),
+            )
+        } else {
+            text.text("Delete this link?", &[])
+        };
+        buttons.push(RowForm::delete(
+            format!("/admin/structure/menus/{menu_name}/{}/delete", row.id),
+            text.text("Delete {name}", &[("name", &row.title)]),
+            question,
+        ));
+    }
+    let buttons = match admin_form::row_forms(&state, &session, &user, buttons).await {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    // One entry per row, in order: a link not editable here has none.
+    let mut built = buttons.into_iter();
+    let row_forms: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            if r.editable {
+                built.next().unwrap_or_default()
+            } else {
+                String::new()
+            }
+        })
+        .collect();
+    let action = format!("/admin/structure/menus/{menu_name}");
+    let view = query.view(total, rows.len(), None);
+    let list_forms = match admin_list::forms(
         &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/menu-links.html",
-        context,
+        &session,
+        &user,
+        &view,
+        &action,
+        &text.text("Filter links", &[]),
+        vec![admin_list::text_filter("Title or path contains", &view.q)],
     )
     .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("list", &view);
+    context.insert("list_forms", &list_forms);
+    context.insert("menu_name", &menu_name);
+    context.insert("rows", &rows);
+    context.insert("row_forms", &row_forms);
+    context.insert("path", &action);
+
+    render_admin_template(&state, &viewer, "admin/menu-links.html", context).await
 }
 
 /// Render the add/edit form.
 async fn render_form(
     state: &AppState,
     session: &Session,
+    user: &User,
     menu_name: &str,
     link_id: Option<Uuid>,
-    values: serde_json::Value,
-    errors: Vec<FieldError>,
+    values: &MenuLinkValues,
+    errors: &[ValidationError],
 ) -> Response {
     let links = match menu_links(state, menu_name).await {
         Ok(links) => links,
@@ -563,22 +728,27 @@ async fn render_form(
         Some(id) => format!("/admin/structure/menus/{menu_name}/{id}/edit"),
         None => format!("/admin/structure/menus/{menu_name}/add"),
     };
-
-    let csrf_token = generate_csrf_token(session).await;
-
-    let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
-    context.insert("menu_name", &menu_name);
-    context.insert("action", &action);
-    context.insert("editing", &link_id.is_some());
-    context.insert("values", &values);
-    // [id, label] pairs for the select macro.
     let parents: Vec<(String, String)> = parent_options(&links, link_id)
         .into_iter()
         .map(|p| (p.id.to_string(), p.label))
         .collect();
-    context.insert("parents", &parents);
-    context.insert("errors", &errors);
+    let form = match admin_form::render(
+        state,
+        session,
+        user,
+        link_form(&action, link_id.is_some(), parents, values),
+        errors,
+    )
+    .await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("form", &form);
+    context.insert("menu_name", &menu_name);
+    context.insert("editing", &link_id.is_some());
     context.insert("path", &action);
 
     render_admin_template(
@@ -598,54 +768,46 @@ async fn add_link_form(
     session: Session,
     Path(menu_name): Path<String>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-    // Every field the template reads is present, empty rather than absent: Tera
-    // errors on an undefined variable in a bare `{% if %}`, so a partial context
-    // is a 500 on the add form and nothing else.
-    let values = serde_json::json!({
-        "title": "",
-        "path": "",
-        "parent_id": "",
-        "weight": 0,
-        "hidden": false,
-    });
-    render_form(&state, &session, &menu_name, None, values, Vec::new()).await
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    render_form(
+        &state,
+        &session,
+        &user,
+        &menu_name,
+        None,
+        &MenuLinkValues::default(),
+        &[],
+    )
+    .await
 }
 
-/// Add-link submit.
-///
-/// POST /admin/structure/menus/{menu}/add
-async fn add_link_submit(
-    State(state): State<AppState>,
-    session: Session,
-    Path(menu_name): Path<String>,
-    Form(form): Form<MenuLinkFormData>,
-) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
+/// The problems with a submitted link's title, path and parent, the parent
+/// checked against the menu `menu_name`: the trimmed title, the checked
+/// path and the parent, with the errors found.
+async fn check_link(
+    state: &AppState,
+    menu_name: &str,
+    values: &MenuLinkValues,
+) -> (String, String, Option<Uuid>, Vec<ValidationError>) {
     let mut errors = Vec::new();
-    let title = form.title.trim().to_string();
+    let title = values.title.trim().to_string();
     if title.is_empty() {
-        errors.push(FieldError::on("title", "Title is required."));
+        errors.push(ValidationError::field("title", "Title is required."));
     }
-    let path = match validate_path(&form.path) {
+    let path = match validate_path(&values.path) {
         Ok(path) => path,
         Err(e) => {
-            errors.push(FieldError::on("path", e));
+            errors.push(ValidationError::field("path", e));
             String::new()
         }
     };
-    let parent_id = match parse_parent(form.parent_id.as_deref()) {
+    let parent_id = match parse_parent(Some(&values.parent_id)) {
         Ok(parent) => parent,
         Err(e) => {
-            errors.push(FieldError::on("parent_id", e));
+            errors.push(ValidationError::field("parent_id", e));
             None
         }
     };
@@ -655,27 +817,45 @@ async fn add_link_submit(
     if let Some(parent) = parent_id {
         match MenuLink::find_by_id(state.db(), parent).await {
             Ok(Some(row)) if row.menu_name == menu_name => {}
-            Ok(_) => errors.push(FieldError::on(
+            Ok(_) => errors.push(ValidationError::field(
                 "parent_id",
                 "Parent must be a link in this menu.",
             )),
             Err(e) => {
                 tracing::error!(error = %e, "failed to verify menu link parent");
-                errors.push(FieldError::form("Failed to verify the parent link."));
+                errors.push(ValidationError::form("Failed to verify the parent link."));
             }
         }
     }
+    (title, path, parent_id, errors)
+}
 
-    let values = serde_json::json!({
-        "title": title,
-        "path": form.path,
-        "parent_id": parent_id.map(|p| p.to_string()).unwrap_or_default(),
-        "weight": form.weight.unwrap_or(0),
-        "hidden": form.hidden.is_some(),
-    });
+/// Add-link submit.
+///
+/// POST /admin/structure/menus/{menu}/add
+async fn add_link_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(menu_name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    let mut values = MenuLinkValues::posted(&posted);
+    let (title, path, parent_id, errors) = check_link(&state, &menu_name, &values).await;
+    values.title = title.clone();
+    values.parent_id = parent_id.map(|p| p.to_string()).unwrap_or_default();
+    let weight = values.weight().unwrap_or(0);
 
-    if !errors.is_empty() {
-        return render_form(&state, &session, &menu_name, None, values, errors).await;
+    match admin_form::check(&state, &session, &user, &posted, MENU_LINK_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_form(&state, &session, &user, &menu_name, None, &values, &errors).await;
+        }
+        Err(Err(response)) => return response,
     }
 
     let input = CreateMenuLink {
@@ -683,8 +863,8 @@ async fn add_link_submit(
         path,
         title,
         parent_id,
-        weight: Some(form.weight.unwrap_or(0)),
-        hidden: Some(form.hidden.is_some()),
+        weight: Some(weight),
+        hidden: Some(values.hidden),
         plugin: Some(CORE_PLUGIN.to_string()),
         stage_id: Some(LIVE_STAGE_ID),
     };
@@ -699,10 +879,11 @@ async fn add_link_submit(
             render_form(
                 &state,
                 &session,
+                &user,
                 &menu_name,
                 None,
-                values,
-                vec![FieldError::on(
+                &values,
+                &[ValidationError::field(
                     "path",
                     "Failed to create the link. A link with this path may already exist in this \
                      menu.",
@@ -721,9 +902,10 @@ async fn edit_link_form(
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
 
     let link = match MenuLink::find_by_id(state.db(), link_id).await {
         Ok(Some(link)) => link,
@@ -737,21 +919,22 @@ async fn edit_link_form(
         return plugin_owned_response(&link.plugin);
     }
 
-    let values = serde_json::json!({
-        "title": link.title,
-        "path": link.path,
-        "parent_id": link.parent_id.map(|p| p.to_string()).unwrap_or_default(),
-        "weight": link.weight,
-        "hidden": link.hidden,
-    });
+    let values = MenuLinkValues {
+        title: link.title,
+        path: link.path,
+        parent_id: link.parent_id.map(|p| p.to_string()).unwrap_or_default(),
+        weight: link.weight.to_string(),
+        hidden: link.hidden,
+    };
 
     render_form(
         &state,
         &session,
+        &user,
         &menu_name,
         Some(link_id),
-        values,
-        Vec::new(),
+        &values,
+        &[],
     )
     .await
 }
@@ -763,14 +946,13 @@ async fn edit_link_submit(
     State(state): State<AppState>,
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
-    Form(form): Form<MenuLinkFormData>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
 
     let existing = match MenuLink::find_by_id(state.db(), link_id).await {
         Ok(Some(link)) => link,
@@ -784,62 +966,41 @@ async fn edit_link_submit(
         return plugin_owned_response(&existing.plugin);
     }
 
-    let mut errors = Vec::new();
-    let title = form.title.trim().to_string();
-    if title.is_empty() {
-        errors.push(FieldError::on("title", "Title is required."));
-    }
-    let path = match validate_path(&form.path) {
-        Ok(path) => path,
-        Err(e) => {
-            errors.push(FieldError::on("path", e));
-            String::new()
-        }
-    };
-    let parent_id = match parse_parent(form.parent_id.as_deref()) {
-        Ok(parent) => parent,
-        Err(e) => {
-            errors.push(FieldError::on("parent_id", e));
-            None
-        }
-    };
-
+    let mut values = MenuLinkValues::posted(&posted);
+    let (title, path, parent_id, mut errors) = check_link(&state, &menu_name, &values).await;
     if let Some(parent) = parent_id {
-        match MenuLink::find_by_id(state.db(), parent).await {
-            Ok(Some(row)) if row.menu_name == menu_name => {}
-            Ok(_) => errors.push(FieldError::on(
-                "parent_id",
-                "Parent must be a link in this menu.",
-            )),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to verify menu link parent");
-                errors.push(FieldError::form("Failed to verify the parent link."));
-            }
-        }
-
         match would_cycle(&state, link_id, parent).await {
-            Ok(true) => errors.push(FieldError::on(
+            Ok(true) => errors.push(ValidationError::field(
                 "parent_id",
                 "A link cannot be its own ancestor. Choose a parent that is not below this link.",
             )),
             Ok(false) => {}
             Err(e) => {
                 tracing::error!(error = %e, "failed to check the menu link parent chain");
-                errors.push(FieldError::form("Failed to check the parent chain."));
+                errors.push(ValidationError::form("Failed to check the parent chain."));
             }
         }
     }
+    let weight = values.weight().unwrap_or(existing.weight);
+    values.title = title.clone();
+    values.parent_id = parent_id.map(|p| p.to_string()).unwrap_or_default();
+    values.weight = weight.to_string();
 
-    let values = serde_json::json!({
-        "title": title,
-        "path": form.path,
-        "parent_id": parent_id.map(|p| p.to_string()).unwrap_or_default(),
-        "weight": form.weight.unwrap_or(existing.weight),
-        "hidden": form.hidden.is_some(),
-    });
-
-    if !errors.is_empty() {
-        return render_form(&state, &session, &menu_name, Some(link_id), values, errors).await;
+    match admin_form::check(&state, &session, &user, &posted, MENU_LINK_FORM_ID, errors).await {
+        Ok(()) => {}
+        Err(Ok(errors)) => {
+            return render_form(
+                &state,
+                &session,
+                &user,
+                &menu_name,
+                Some(link_id),
+                &values,
+                &errors,
+            )
+            .await;
+        }
+        Err(Err(response)) => return response,
     }
 
     let input = UpdateMenuLink {
@@ -849,8 +1010,8 @@ async fn edit_link_submit(
         // The outer Some means "change it"; the inner value may be None, which
         // is how a link is moved back to the top level.
         parent_id: Some(parent_id),
-        weight: Some(form.weight.unwrap_or(existing.weight)),
-        hidden: Some(form.hidden.is_some()),
+        weight: Some(weight),
+        hidden: Some(values.hidden),
         plugin: None,
         stage_id: None,
     };
@@ -866,10 +1027,11 @@ async fn edit_link_submit(
             render_form(
                 &state,
                 &session,
+                &user,
                 &menu_name,
                 Some(link_id),
-                values,
-                vec![FieldError::on(
+                &values,
+                &[ValidationError::field(
                     "path",
                     "Failed to save the link. A link with this path may already exist in this \
                      menu.",
@@ -880,20 +1042,25 @@ async fn edit_link_submit(
     }
 }
 
-/// Delete a link, promoting its children to its own parent.
+/// Delete a link, promoting its children to its own parent: a row's Delete
+/// button, confirmed.
 ///
 /// POST /admin/structure/menus/{menu}/{id}/delete
 async fn delete_link(
     State(state): State<AppState>,
     session: Session,
     Path((menu_name, link_id)): Path<(String, Uuid)>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    if let Err(redirect) = require_permission(&state, &session, "administer site").await {
-        return redirect;
-    }
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
+    let user = match require_permission(&state, &session, "administer site").await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let posted = PostedForm(pairs);
+    match admin_form::check(&state, &session, &user, &posted, ROW_FORM_ID, Vec::new()).await {
+        Ok(()) => {}
+        Err(Ok(_)) => return render_not_found(),
+        Err(Err(response)) => return response,
     }
 
     let link = match MenuLink::find_by_id(state.db(), link_id).await {

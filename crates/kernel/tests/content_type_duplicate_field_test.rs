@@ -136,9 +136,12 @@ async fn open_fields_page(
         fresh
     };
     let html = body_string(response).await;
-    let csrf = input_value(&html, "_token").expect("the add field form must carry a CSRF token");
+    // The add field form's own: each field's Delete button is a form of its
+    // own, with a token and build id of its own, before it on the page.
+    let form = common::form_in(&html, "add-field-form").expect("the add field form");
+    let csrf = input_value(form, "_token").expect("the add field form must carry a CSRF token");
     let build_id =
-        input_value(&html, "_form_build_id").expect("the add field form must carry a build id");
+        input_value(form, "_form_build_id").expect("the add field form must carry a build id");
     (cookies, csrf, build_id)
 }
 

@@ -215,6 +215,20 @@ async fn csrf_token(app: &TestApp, cookies: &str) -> String {
     html[start..].split('"').next().unwrap().to_string()
 }
 
+/// The redirect add form's `_token` and `_form_build_id`, as served, to
+/// start a submission with.
+async fn add_form_fields(app: &TestApp, cookies: &str) -> String {
+    let response = app
+        .request_with_cookies(
+            Request::get("/admin/config/redirects/add")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    common::form_fields(&body_text(response).await, "redirect_form")
+}
+
 /// The admin form's add submission reaches the service and leaves an audit
 /// row, the same as any other write service.
 #[test]
@@ -232,9 +246,9 @@ fn an_admin_form_write_is_audited() {
         )
         .await;
         let source = unique("b266-form");
-        let token = csrf_token(app, &cookies).await;
+        let fields = add_form_fields(app, &cookies).await;
         let body = format!(
-            "_token={token}&source={}&destination=%2Fb266-form-dest&status_code=301&language=",
+            "{fields}&source={}&destination=%2Fb266-form-dest&status_code=301&language=",
             source.replace('/', "%2F")
         );
 
