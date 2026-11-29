@@ -223,6 +223,12 @@ pub struct BreadcrumbItem {
 
 ### Breadcrumb Generation
 
+> **As built (B336):** the kernel does not build breadcrumbs from the menu.
+> `routes::helpers::breadcrumb_trail` builds them from the page's address,
+> one crumb per parent path that is a page the viewer may open; see the
+> Breadcrumbs section of `Design-Render-Theme.md`. The sketch below is the
+> original design.
+
 The `MenuRegistry` supports breadcrumb generation by walking up the parent chain. A breadcrumb walks from the root of the menu hierarchy to the current page:
 
 ```rust
