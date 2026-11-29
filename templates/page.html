@@ -10,7 +10,7 @@
 <div class="site-header">
     <div class="container">
         <div class="site-branding">
-            <a href="/" class="site-branding__name">{{ site_name | default(value="Trovato") }}</a>
+            <a href="{{ language_prefix | default(value="") }}/" class="site-branding__name">{{ site_name | default(value="Trovato") }}</a>
             {% if site_slogan %}
             <span class="site-branding__slogan">{{ site_slogan }}</span>
             {% endif %}
@@ -18,10 +18,10 @@
         {# Below 768px the nav folds behind this button; static/js/site-nav.js
            reveals the button and toggles the nav. With JavaScript off the
            button stays hidden and the nav stays open. #}
-        <button type="button" class="site-nav__toggle" aria-expanded="false" aria-controls="site-nav" hidden>Menu</button>
+        <button type="button" class="site-nav__toggle" aria-expanded="false" aria-controls="site-nav" hidden>{{ t(s="Menu") }}</button>
         {# Labelled because the page has four navs — site, two breadcrumbs, footer —
            and a screen reader lists them by label. #}
-        <nav class="site-nav" id="site-nav" aria-label="Main">
+        <nav class="site-nav" id="site-nav" aria-label="{{ t(s='Main', ctx='navigation') }}">
             {# main_menu_owned: the site has a main menu of its own, even when
                this viewer may follow none of its links. The plugin menu below is
                what a site without one gets, not a fallback for an empty one.
@@ -54,17 +54,17 @@
                registered under /user and the site's own `user` menu. #}
             <ul class="site-nav__account">
             {% if user_authenticated %}
-            {% if user_name is defined %}<li class="site-nav__item"><span class="site-nav__link">Logged in as {{ user_name }}</span></li>{% endif %}
-            {% if user_can_access_admin %}<li class="site-nav__item"><a href="/admin" class="site-nav__link">Admin</a></li>{% endif %}
-            <li class="site-nav__item"><a href="/user/profile" class="site-nav__link">Profile</a></li>
+            {% if user_name is defined %}<li class="site-nav__item"><span class="site-nav__link">{{ t(s="Logged in as {name}", name=user_name) }}</span></li>{% endif %}
+            {% if user_can_access_admin %}<li class="site-nav__item"><a href="/admin" class="site-nav__link">{{ t(s="Admin") }}</a></li>{% endif %}
+            <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/profile" class="site-nav__link">{{ t(s="Profile") }}</a></li>
             {% else %}
-            <li class="site-nav__item"><a href="/user/login" class="site-nav__link">Login</a></li>
+            <li class="site-nav__item"><a href="{{ language_prefix | default(value="") }}/user/login" class="site-nav__link">{{ t(s="Login") }}</a></li>
             {% endif %}
             {{ menu::items(links=account_entries, prefix="site-nav") }}
             {{ menu::items(links=user_tree, prefix="site-nav") }}
             {% if user_authenticated %}
             <li class="site-nav__item">
-            <button type="submit" form="site_logout_form" class="site-nav__link site-nav__logout">Logout</button>
+            <button type="submit" form="site_logout_form" class="site-nav__link site-nav__logout">{{ t(s="Logout") }}</button>
             </li>
             {% endif %}
             </ul>
@@ -93,7 +93,7 @@
 <div class="page-layout">
     <div class="page-layout__main">
         {% if breadcrumbs is defined and breadcrumbs %}
-        <nav class="breadcrumb" aria-label="Breadcrumb">
+        <nav class="breadcrumb" aria-label="{{ t(s='Breadcrumb') }}">
             {% for crumb in breadcrumbs %}
             {% if not loop.last %}
             <a href="{{ crumb.path }}">{{ crumb.title }}</a>
@@ -115,7 +115,7 @@
 </div>
 {% else %}
 {% if breadcrumbs is defined and breadcrumbs %}
-<nav class="breadcrumb" aria-label="Breadcrumb">
+<nav class="breadcrumb" aria-label="{{ t(s='Breadcrumb') }}">
     {% for crumb in breadcrumbs %}
     {% if not loop.last %}
     <a href="{{ crumb.path }}">{{ crumb.title }}</a>
@@ -135,7 +135,7 @@
 {# ═══ Footer Slot ═══ #}
 <div class="site-footer">
     {% if footer_menu is defined and footer_menu %}
-    <nav class="footer-nav" aria-label="Footer">
+    <nav class="footer-nav" aria-label="{{ t(s='Footer') }}">
         {% for link in footer_menu %}
         {% if not link.hidden %}
         <a href="{{ link.path }}">{{ link.title }}</a>
@@ -146,7 +146,7 @@
     {% if footer_tiles is defined and footer_tiles %}
     {{ footer_tiles | safe }} {# SAFE: kernel tile render pipeline output #}
     {% endif %}
-    &copy; {{ site_name | default(value="Trovato") }}. Powered by Trovato.
+    {{ t(s="© {site}. Powered by Trovato.", site=site_name | default(value="Trovato")) }}
 </div>
 {#- The header's Logout button posts this form (its `form` attribute), which
     FormService built: last on the page, so a page's own form comes first. #}

@@ -112,6 +112,32 @@ read the new strings on the next request. `config export` writes the rows
 as YAML with the rest of the site's configuration (`locale_string.*.yml`),
 so they travel with it.
 
+Start from the template of every interface string in the tree,
+`translations/trovato.pot`: copy it to `it.po`, fill in the `msgstr`s (any
+gettext editor reads it), and import that. Regenerate the template after
+changing strings:
+
+```sh
+scripts/extract-pot.pl > translations/trovato.pot
+```
+
+It reads every `t(s="…")` in the templates (with its `plural` and `ctx`) and
+the strings Rust hands to translation (`UiMessage::new`, a form builder's
+`.title`, `.description`, `.placeholder` and `FormElement::submit`,
+`i18n::text`, `i18n::html`). A `t(s=variable)` is found where the variable's
+English is written, in Rust.
+
+## Words built in Rust on the front end
+
+A handler that writes interface words outside a template uses
+`i18n::text(source, args)` (a page title it hands `render_page`) or
+`i18n::html(source, args)` (escaped, for HTML it builds: a form's markup
+element, a Cancel link after a button), both in the request's language. A
+local link in such HTML starts with `i18n::request_language_prefix()`; a
+template writes `{{ language_prefix }}` (`/it` on an Italian page, nothing in
+the default language) before a local path, so the account links and the
+like keep the visitor in their language.
+
 Plural forms are stored under the singular
 and plural joined by the ASCII unit separator, U+001F
 (`i18n::plural_source_key`), and its translation is the language's forms joined
@@ -164,13 +190,17 @@ admin form (an `/admin` action) the admin form templates
 like any template word and can be added to a `.po` file by their English
 source.
 
+The front end's form templates (`templates/form/*.html`) do the same since
+B86b, so a front-end form (login, registration, a comment, the search box)
+translates its builder words too. A widget's or a multi-value container's
+title is the content type's field label, the site's data, and is printed as
+it is.
+
 Marker mode sees them too. While it is on, the theme engine prefixes each
 such word with a third marker, `i18n::MARK_BUILT`. `t` drops that marker
 before it looks the word up, so a word printed without `t` keeps it, and the
-untranslated-string test reports it. That is also how
-`admin_i18n_test::form_builder_words_are_translated_on_admin_forms_and_caught_where_not`
-proves the check can see them: the front end's form templates print the same
-words untranslated, and the test finds every one.
+untranslated-string test reports it
+(`admin_i18n_test::form_builder_words_are_translated_on_admin_forms_and_caught_where_not`).
 
 ## Words scripts show
 

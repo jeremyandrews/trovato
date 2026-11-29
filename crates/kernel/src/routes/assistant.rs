@@ -170,10 +170,12 @@ async fn page_error(
     crate::routes::helpers::inject_site_context(state, session, &mut context, "/ai/assistant")
         .await;
     let body = format!("<p class=\"assistant-error\">{}</p>", html_escape(message));
-    match state
-        .theme()
-        .render_page("/ai/assistant", "Assistant", &body, &mut context)
-    {
+    match state.theme().render_page(
+        "/ai/assistant",
+        &crate::i18n::text("Assistant", &[]),
+        &body,
+        &mut context,
+    ) {
         Ok(html) => (status, axum::response::Html(html)).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to render the assistant page");

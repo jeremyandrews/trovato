@@ -8,7 +8,7 @@
 {% block content %}
 <div class="comment-page comment-page--{{ mode }}">
     <h1>{{ page_title }}</h1>
-    <p class="comment-page__item">On <a href="{{ item_path }}">{{ item_title }}</a></p>
+    <p class="comment-page__item"><a href="{{ item_path }}">{{ t(s="On {title}", title=item_title) }}</a></p>
 
     {% if comment %}{% set shown = comment %}{% set shown_class = "" %}
     {% include "elements/comment-single.html" %}
@@ -18,7 +18,7 @@
        only by the form's own button below. #}
     {% if preview %}{% set shown = preview %}{% set shown_class = "comment--preview" %}
     <section class="comment-preview" aria-labelledby="comment-preview-heading">
-        <h2 id="comment-preview-heading">Preview comment</h2>
+        <h2 id="comment-preview-heading">{{ t(s="Preview comment") }}</h2>
         {% include "elements/comment-single.html" %}
     </section>
     {% endif %}

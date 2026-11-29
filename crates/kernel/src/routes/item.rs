@@ -1087,11 +1087,13 @@ pub(crate) async fn render_item_fields(
                     None => value.to_string(),
                 };
                 let filtered = FilterPipeline::for_format("plain_text").process(&text);
+                // The label and the value are the site's data, marked as such
+                // in marker mode as a template's print would be.
                 children_html.push_str(&format!(
                     "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
                     html_escape(name),
-                    html_escape(&label),
-                    filtered
+                    crate::i18n::data_html(&label),
+                    crate::i18n::data_markup(filtered)
                 ));
             }
         }

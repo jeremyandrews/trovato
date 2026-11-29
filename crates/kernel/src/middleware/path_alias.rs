@@ -284,7 +284,7 @@ pub async fn path_alias_fallback(
 
     // Store the resolved language in extensions so downstream handlers see it,
     // and as the language the request's interface text renders in.
-    crate::i18n::set_request_language(&language);
+    crate::i18n::set_request_language(&language, &state.languages().prefix(&language));
     request
         .extensions_mut()
         .insert(ResolvedLanguage(language.clone()));

@@ -156,10 +156,11 @@ pub fn render_scope_language() -> Option<String> {
 }
 
 tokio::task_local! {
-    /// The request's active language, once language negotiation has chosen
-    /// it. A cell, because the layer that scopes the request
-    /// (`middleware::scope_theme`) runs before the one that negotiates.
-    static REQUEST_LANG: RefCell<Option<String>>;
+    /// The request's active language and the prefix its links carry, once
+    /// language negotiation has chosen them. A cell, because the layer that
+    /// scopes the request (`middleware::scope_theme`) runs before the one
+    /// that negotiates.
+    static REQUEST_LANG: RefCell<Option<(String, String)>>;
 }
 
 /// Run `f`, one request, with a place for its active language, which
@@ -168,16 +169,32 @@ pub async fn scope_request<F: std::future::Future>(f: F) -> F::Output {
     REQUEST_LANG.scope(RefCell::new(None), f).await
 }
 
-/// Record the active language of the request in progress: every render it
-/// makes after this translates into `lang`. Outside [`scope_request`] it does
-/// nothing.
-pub fn set_request_language(lang: &str) {
-    let _ = REQUEST_LANG.try_with(|l| *l.borrow_mut() = Some(lang.to_string()));
+/// Record the active language of the request in progress and the prefix a
+/// local link in it carries (`/it`, or `""`, `LanguageSet::prefix`): every
+/// render it makes after this translates into `lang`. Outside
+/// [`scope_request`] it does nothing.
+pub fn set_request_language(lang: &str, prefix: &str) {
+    let _ =
+        REQUEST_LANG.try_with(|l| *l.borrow_mut() = Some((lang.to_string(), prefix.to_string())));
 }
 
 /// The active language of the request in progress, once negotiated.
 pub fn request_language() -> Option<String> {
-    REQUEST_LANG.try_with(|l| l.borrow().clone()).ok().flatten()
+    REQUEST_LANG
+        .try_with(|l| l.borrow().as_ref().map(|(lang, _)| lang.clone()))
+        .ok()
+        .flatten()
+}
+
+/// The prefix a local link written for the request in progress carries:
+/// `/it` on an Italian page, `""` in the default language or outside a
+/// request. For HTML built in Rust; a template has `language_prefix`.
+pub fn request_language_prefix() -> String {
+    REQUEST_LANG
+        .try_with(|l| l.borrow().as_ref().map(|(_, prefix)| prefix.clone()))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// What a `t` call asks for.
@@ -931,7 +948,7 @@ mod tests {
             .unwrap();
         rt.block_on(scope_request(async {
             assert_eq!(current_language(), None, "not negotiated yet");
-            set_request_language("it");
+            set_request_language("it", "/it");
             assert_eq!(current_language().as_deref(), Some("it"));
             assert_eq!(render_scope_language(), None);
             scope("de", || {
@@ -941,7 +958,7 @@ mod tests {
             assert_eq!(current_language().as_deref(), Some("it"));
         }));
         assert_eq!(request_language(), None, "outside a request");
-        set_request_language("fr");
+        set_request_language("fr", "/fr");
         assert_eq!(
             request_language(),
             None,
@@ -1174,4 +1191,44 @@ pub fn ui_html(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     tera::escape_html(&translate(locale, lang, &Message::new(source), &args))
+}
+
+/// The site's locale service, for the Rust that builds interface text with
+/// no handle on the application state (a form builder): set once by
+/// `AppState::new`, `None` when `trovato_locale` is off.
+static LOCALE: parking_lot::RwLock<Option<Arc<LocaleService>>> = parking_lot::RwLock::new(None);
+
+/// Record the site's locale service for [`text`] and [`html`].
+pub fn set_locale(locale: Option<Arc<LocaleService>>) {
+    *LOCALE.write() = locale;
+}
+
+/// Interface text built in Rust (a page title, a heading, a form's words),
+/// translated into the language of the render in progress
+/// ([`current_language`]) and not escaped: a template escapes it. Outside a
+/// request it is the source. Marked as translated in marker mode.
+pub fn text(source: &str, args: &[(&str, &str)]) -> String {
+    let args: Vec<(String, String)> = args
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let lang = current_language().unwrap_or_else(|| "en".to_string());
+    let locale = LOCALE.read().clone();
+    translate(locale.as_deref(), &lang, &Message::new(source), &args)
+}
+
+/// [`text`], escaped, for HTML built in Rust (a form's markup element, a
+/// link after a button).
+pub fn html(source: &str, args: &[(&str, &str)]) -> String {
+    tera::escape_html(&text(source, args))
+}
+
+/// Markup built from the site's data (a field's filtered value), wrapped as
+/// data in marker mode when it is plain text, as a template's print would be.
+pub fn data_markup(markup: String) -> String {
+    if markers_enabled() && !markup.contains('<') && !markup.is_empty() {
+        format!("{MARK_DATA_OPEN}{markup}{MARK_DATA_CLOSE}")
+    } else {
+        markup
+    }
 }
