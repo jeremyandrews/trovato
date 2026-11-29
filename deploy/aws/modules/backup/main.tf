@@ -9,12 +9,14 @@ data "aws_partition" "current" {}
 resource "aws_kms_key" "vault" {
   description         = "${var.name}: backup vault"
   enable_key_rotation = true
+  tags                = { TrovatoProtected = var.scratch ? "false" : "true" }
 }
 
 resource "aws_kms_key" "vault_copy" {
   provider            = aws.copy
   description         = "${var.name}: backup vault copy"
   enable_key_rotation = true
+  tags                = { TrovatoProtected = var.scratch ? "false" : "true" }
 }
 
 resource "aws_backup_vault" "this" {

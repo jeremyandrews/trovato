@@ -11,6 +11,18 @@ TROVATO_ENV="${TROVATO_ENV:-eu-south-1-prod}"
 ENV_DIR="$AWS_DIR/envs/$TROVATO_ENV"
 SITES_DIR="${SITES_DIR:-$AWS_DIR/sites}"
 STATE_VARS="$AWS_DIR/state.tfvars"
+# The kubectl context of this environment's cluster (platform.sh names it
+# after the cluster): every kubectl call below goes to it, never to whatever
+# context happens to be current, so working in scratch cannot touch
+# production. Set KUBE_CONTEXT to use another name (a break-glass kubeconfig).
+if [[ "$TROVATO_ENV" == "scratch" ]]; then
+    KUBE_CONTEXT="${KUBE_CONTEXT:-trovato-scratch}"
+else
+    KUBE_CONTEXT="${KUBE_CONTEXT:-trovato}"
+fi
+kubectl() {
+    command kubectl --context "$KUBE_CONTEXT" "$@"
+}
 
 die() {
     echo "error: $*" >&2
@@ -85,7 +97,11 @@ put_secret() {
     local name="$1" value="$2" file
     file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/secret.XXXXXX")"
     printf '%s' "$value" >"$file"
-    aws secretsmanager put-secret-value --secret-id "$name" --secret-string "file://$file" >/dev/null
+    # Removed whether or not the call succeeds.
+    if ! aws secretsmanager put-secret-value --secret-id "$name" --secret-string "file://$file" >/dev/null; then
+        rm -f "$file"
+        die "could not write $name"
+    fi
     rm -f "$file"
 }
 

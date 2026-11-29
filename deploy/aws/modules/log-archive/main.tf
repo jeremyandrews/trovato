@@ -25,6 +25,7 @@ locals {
 resource "aws_kms_key" "logs" {
   description         = "${var.name}: organization audit logs"
   enable_key_rotation = true
+  tags                = { TrovatoProtected = "true" }
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [

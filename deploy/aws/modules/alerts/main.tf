@@ -1,124 +1,189 @@
 # Security alerts from the audit trail (decision 7 and decision 11, rule 5).
 # Two topics: `page` (Pushover emergency priority, through its email gateway;
 # repeats until acknowledged) and `morning` (plain email). EventBridge sees
-# CloudTrail's events in the region they happen in: IAM, STS and console
-# sign-in in us-east-1, so this module is applied there with `global = true`,
-# and in the home region with `global = false` for GuardDuty and the rest.
+# CloudTrail's events in the region they happen in: IAM, STS, Organizations
+# and console sign-in in us-east-1, so this module is applied there with
+# `global = true`, and with `global = false` in every other region where
+# something of ours lives (the home region, the copy region, the trail's).
 #
-# What pages: root use, any IAM change by anyone but the admins' Identity
-# Center role and the bootstrap role (theirs are morning items: a tofu apply
-# changes IAM and must not wake its own operator), any use at all of the SES
-# SMTP user's key against an AWS API (it is for SMTP only), tampering with
-# CloudTrail, a backup vault, a KMS key or a bucket's public access, and
-# GuardDuty findings of high severity.
+# What pages: root use; any use at all of the SES SMTP user's key against an
+# AWS API (it is for SMTP only), read-only calls included; any change by
+# anyone but an operator (the admins' Identity Center role, the bootstrap
+# role, Identity Center's own provisioning) to IAM, cluster access, Identity
+# Center, the organization's policies, CloudTrail, a backup vault, a KMS key
+# or a bucket's policy or public access; stopping or deleting a trail, by
+# anyone; GuardDuty findings of high severity. An operator's changes of the
+# same kinds are morning items: a tofu apply makes them and must not wake its
+# own operator.
+#
+# Not seen: a call made in a region where no instance runs. The SMTP key can
+# send only from the NAT gateway's address and is denied everything else, so
+# such a call is a refused probe; its use from inside the network is seen.
 
 data "aws_partition" "current" {}
 data "aws_region" "current" {}
 
 locals {
   partition       = data.aws_partition.current.partition
-  scopes          = concat(var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
+  scopes          = concat(["any"], var.global ? ["global"] : ["regional"], var.guardduty ? ["guardduty"] : [])
   not_an_operator = [{ "anything-but" = { wildcard = var.operator_role_patterns } }]
   an_operator     = [for p in var.operator_role_patterns : { wildcard = p }]
 
-  # scope: global (us-east-1 only), regional (every other instance), or
-  # guardduty (where GuardDuty findings are routed).
-  all_page_rules = {
-    root-activity = {
+  # Changes watched by service, each paged when made by anyone but an
+  # operator and a morning item when an operator makes it. scope: global
+  # (us-east-1 only), regional (every other instance) or any.
+  watched = {
+    iam = {
       scope       = "global"
-      description = "The root user signed in or called an API"
-      pattern = jsonencode({
-        detail-type = ["AWS Console Sign In via CloudTrail", "AWS API Call via CloudTrail"]
-        detail      = { userIdentity = { type = ["Root"] } }
-      })
+      description = "IAM changed"
+      sources     = ["iam.amazonaws.com"]
+      events      = local.iam_change_events
     }
-    iam-change-by-other = {
+    organization = {
       scope       = "global"
-      description = "IAM changed by a principal that is not an operator"
-      pattern = jsonencode({
-        source      = ["aws.iam"]
-        detail-type = ["AWS API Call via CloudTrail"]
-        detail      = { eventName = local.iam_change_events, userIdentity = { arn = local.not_an_operator } }
-      })
+      description = "The organization or its policies changed"
+      sources     = ["organizations.amazonaws.com"]
+      events = [
+        "DetachPolicy", "UpdatePolicy", "DeletePolicy", "AttachPolicy", "CreatePolicy",
+        "DisablePolicyType", "MoveAccount", "RemoveAccountFromOrganization", "LeaveOrganization",
+        "DisableAWSServiceAccess", "DeregisterDelegatedAdministrator", "RegisterDelegatedAdministrator",
+      ]
     }
-    smtp-key-used-on-an-api-global = {
-      scope       = "global"
-      description = "The SES SMTP user's key was used against an AWS API"
-      pattern = jsonencode({
-        detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
-        detail      = { userIdentity = { userName = [var.smtp_user_name] } }
-      })
-    }
-    smtp-key-used-on-an-api = {
+    identity-center = {
       scope       = "regional"
-      description = "The SES SMTP user's key was used against an AWS API"
-      pattern = jsonencode({
-        detail-type = ["AWS API Call via CloudTrail"]
-        detail      = { userIdentity = { userName = [var.smtp_user_name] } }
-      })
+      description = "Identity Center users, permission sets or assignments changed"
+      sources     = ["sso.amazonaws.com", "identitystore.amazonaws.com"]
+      events = [
+        "CreateAccountAssignment", "CreatePermissionSet", "UpdatePermissionSet",
+        "AttachManagedPolicyToPermissionSet", "PutInlinePolicyToPermissionSet",
+        "AttachCustomerManagedPolicyReferenceToPermissionSet", "PutPermissionsBoundaryToPermissionSet",
+        "CreateUser", "UpdateUser", "CreateGroup", "CreateGroupMembership",
+        "CreateTrustedTokenIssuer", "CreateApplication", "PutApplicationAssignmentConfiguration",
+      ]
     }
-    audit-or-backup-tampering = {
+    cluster-access = {
       scope       = "regional"
-      description = "CloudTrail, a backup vault, a KMS key or public access changed by a principal that is not an operator"
-      pattern = jsonencode({
-        detail-type = ["AWS API Call via CloudTrail"]
-        detail = {
-          eventSource  = ["cloudtrail.amazonaws.com", "backup.amazonaws.com", "kms.amazonaws.com", "s3.amazonaws.com"]
-          eventName    = local.tamper_events
-          userIdentity = { arn = local.not_an_operator }
-        }
-      })
+      description = "Who may reach the cluster or a secret changed"
+      sources     = ["eks.amazonaws.com", "secretsmanager.amazonaws.com"]
+      events = [
+        "CreateAccessEntry", "UpdateAccessEntry", "AssociateAccessPolicy",
+        "CreatePodIdentityAssociation", "UpdatePodIdentityAssociation", "UpdateClusterConfig",
+        "PutResourcePolicy",
+      ]
     }
-    guardduty-high = {
-      scope       = "guardduty"
-      description = "GuardDuty finding of high or critical severity"
-      pattern = jsonencode({
-        source      = ["aws.guardduty"]
-        detail-type = ["GuardDuty Finding"]
-        detail      = { severity = [{ numeric = [">=", 7] }] }
-      })
+    audit-or-backup = {
+      scope       = "regional"
+      description = "CloudTrail, a backup vault, a KMS key or a bucket's policy changed"
+      sources     = ["cloudtrail.amazonaws.com", "backup.amazonaws.com", "kms.amazonaws.com", "s3.amazonaws.com"]
+      events      = local.tamper_events
     }
   }
 
-  all_morning_rules = {
-    iam-change-by-operator = {
-      scope       = "global"
-      description = "IAM changed by an operator (expected during an apply)"
-      pattern = jsonencode({
-        source      = ["aws.iam"]
-        detail-type = ["AWS API Call via CloudTrail"]
-        detail      = { eventName = local.iam_change_events, userIdentity = { arn = local.an_operator } }
-      })
-    }
-    guardduty-medium = {
-      scope       = "guardduty"
-      description = "GuardDuty finding of medium severity"
-      pattern = jsonencode({
-        source      = ["aws.guardduty"]
-        detail-type = ["GuardDuty Finding"]
-        detail      = { severity = [{ numeric = [">=", 4, "<", 7] }] }
-      })
-    }
-  }
+  # all_events: read-only calls too. A rule in the default state sees only
+  # calls that change something.
+  all_page_rules = merge(
+    {
+      root-activity = {
+        scope       = "any"
+        all_events  = true
+        description = "The root user signed in or called an API"
+        pattern = jsonencode({
+          detail-type = ["AWS Console Sign In via CloudTrail", "AWS API Call via CloudTrail"]
+          detail      = { userIdentity = { type = ["Root"] } }
+        })
+      }
+      smtp-key-used-on-an-api = {
+        scope       = "any"
+        all_events  = true
+        description = "The SES SMTP user's key was used against an AWS API"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail", "AWS Console Sign In via CloudTrail"]
+          detail      = { userIdentity = { userName = [var.smtp_user_name] } }
+        })
+      }
+      trail-stopped = {
+        scope       = "regional"
+        all_events  = false
+        description = "A trail was stopped or deleted (by anyone)"
+        pattern = jsonencode({
+          source      = ["aws.cloudtrail"]
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail      = { eventName = ["StopLogging", "DeleteTrail"] }
+        })
+      }
+      guardduty-high = {
+        scope       = "guardduty"
+        all_events  = false
+        description = "GuardDuty finding of high or critical severity"
+        pattern = jsonencode({
+          source      = ["aws.guardduty"]
+          detail-type = ["GuardDuty Finding"]
+          detail      = { severity = [{ numeric = [">=", 7] }] }
+        })
+      }
+    },
+    {
+      for k, w in local.watched : "${k}-by-other" => {
+        scope       = w.scope
+        all_events  = false
+        description = "${w.description} by a principal that is not an operator"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.not_an_operator } }
+        })
+      }
+    },
+  )
+
+  all_morning_rules = merge(
+    {
+      guardduty-medium = {
+        scope       = "guardduty"
+        all_events  = false
+        description = "GuardDuty finding of medium severity"
+        pattern = jsonencode({
+          source      = ["aws.guardduty"]
+          detail-type = ["GuardDuty Finding"]
+          detail      = { severity = [{ numeric = [">=", 4, "<", 7] }] }
+        })
+      }
+    },
+    {
+      for k, w in local.watched : "${k}-by-operator" => {
+        scope       = w.scope
+        all_events  = false
+        description = "${w.description} by an operator (expected during an apply)"
+        pattern = jsonencode({
+          detail-type = ["AWS API Call via CloudTrail"]
+          detail      = { eventSource = w.sources, eventName = w.events, userIdentity = { arn = local.an_operator } }
+        })
+      }
+    },
+  )
 
   page_rules    = { for k, r in local.all_page_rules : k => r if contains(local.scopes, r.scope) }
   morning_rules = { for k, r in local.all_morning_rules : k => r if contains(local.scopes, r.scope) }
 
   iam_change_events = [
-    "CreateUser", "CreateAccessKey", "CreateLoginProfile", "UpdateLoginProfile",
-    "AttachUserPolicy", "AttachRolePolicy", "AttachGroupPolicy",
+    "CreateUser", "CreateAccessKey", "UpdateAccessKey", "CreateLoginProfile", "UpdateLoginProfile",
+    "CreateServiceSpecificCredential", "UploadSSHPublicKey", "UploadSigningCertificate",
+    "CreateRole", "AttachUserPolicy", "AttachRolePolicy", "AttachGroupPolicy",
     "PutUserPolicy", "PutRolePolicy", "PutGroupPolicy",
+    "PutRolePermissionsBoundary", "DeleteRolePermissionsBoundary",
+    "PutUserPermissionsBoundary", "DeleteUserPermissionsBoundary",
     "CreatePolicyVersion", "SetDefaultPolicyVersion", "UpdateAssumeRolePolicy",
-    "AddUserToGroup", "CreateOpenIDConnectProvider", "CreateSAMLProvider",
+    "AddUserToGroup", "CreateOpenIDConnectProvider", "AddClientIDToOpenIDConnectProvider",
+    "UpdateOpenIDConnectProviderThumbprint", "CreateSAMLProvider", "UpdateSAMLProvider",
     "DeactivateMFADevice", "DeleteVirtualMFADevice",
   ]
   tamper_events = [
-    "StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors",
+    "StopLogging", "DeleteTrail", "UpdateTrail", "PutEventSelectors", "PutInsightSelectors",
     "DeleteBackupVault", "DeleteBackupVaultLockConfiguration", "DeleteRecoveryPoint",
-    "PutBackupVaultAccessPolicy", "DeleteBackupPlan", "UpdateBackupPlan",
-    "ScheduleKeyDeletion", "DisableKey", "PutKeyPolicy",
+    "PutBackupVaultAccessPolicy", "DeleteBackupVaultAccessPolicy", "DeleteBackupPlan", "UpdateBackupPlan",
+    "ScheduleKeyDeletion", "DisableKey", "PutKeyPolicy", "UntagResource",
     "DeleteBucketPolicy", "PutBucketPolicy", "DeleteBucketPublicAccessBlock", "PutBucketPublicAccessBlock",
-    "PutBucketAcl", "PutObjectAcl",
+    "PutBucketAcl", "PutObjectAcl", "PutBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication",
+    "PutBucketVersioning",
   ]
 }
 
@@ -186,6 +251,7 @@ resource "aws_cloudwatch_event_rule" "page" {
   name          = "${var.name}-page-${each.key}"
   description   = each.value.description
   event_pattern = each.value.pattern
+  state         = each.value.all_events ? "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS" : "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "page" {
@@ -199,6 +265,7 @@ resource "aws_cloudwatch_event_rule" "morning" {
   name          = "${var.name}-morning-${each.key}"
   description   = each.value.description
   event_pattern = each.value.pattern
+  state         = each.value.all_events ? "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS" : "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "morning" {

@@ -15,6 +15,26 @@ provider "aws" {
   }
 }
 
+# IAM, Organizations, STS and console sign-in events reach EventBridge in
+# us-east-1 only.
+provider "aws" {
+  alias  = "global"
+  region = "us-east-1"
+  default_tags {
+    tags = { Project = "trovato", Environment = "management", ManagedBy = "opentofu" }
+  }
+}
+
+# Where the organization trail is (envs/log-archive): its own changes are
+# seen only here.
+provider "aws" {
+  alias  = "trail"
+  region = var.trail_region
+  default_tags {
+    tags = { Project = "trovato", Environment = "management", ManagedBy = "opentofu" }
+  }
+}
+
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 
@@ -43,6 +63,14 @@ resource "aws_organizations_organizational_unit" "workloads" {
   parent_id = aws_organizations_organization.this.roots[0].id
 }
 
+# Scratch: torn down whole by tofu destroy, so only the rule that keeps it in
+# the organization applies (the guardrails would refuse deleting its
+# GuardDuty detector and its keys).
+resource "aws_organizations_organizational_unit" "sandbox" {
+  name      = "Sandbox"
+  parent_id = aws_organizations_organization.this.roots[0].id
+}
+
 # Account emails: plus addresses on one mailbox work (README, step 3).
 resource "aws_organizations_account" "log_archive" {
   name              = "trovato-log-archive"
@@ -68,8 +96,24 @@ resource "aws_organizations_account" "scratch" {
   count             = var.account_emails.scratch == "" ? 0 : 1
   name              = "trovato-scratch"
   email             = var.account_emails.scratch
-  parent_id         = aws_organizations_organizational_unit.workloads.id
+  parent_id         = aws_organizations_organizational_unit.sandbox.id
   close_on_deletion = true
+}
+
+# Milan is an opt-in region: on in every member account that uses it (the
+# management account turns it on in the console, README step 1).
+locals {
+  milan_accounts = merge(
+    { log_archive = aws_organizations_account.log_archive.id, prod_eu = aws_organizations_account.prod_eu.id },
+    var.account_emails.scratch == "" ? {} : { scratch = aws_organizations_account.scratch[0].id },
+  )
+}
+
+resource "aws_account_region" "milan" {
+  for_each    = local.milan_accounts
+  account_id  = each.value
+  region_name = "eu-south-1"
+  enabled     = true
 }
 
 # Member accounts have no root password or access key at all: root tasks
@@ -113,6 +157,57 @@ data "aws_iam_policy_document" "guardrails" {
     actions   = ["backup:DeleteBackupVaultLockConfiguration"]
     resources = ["*"]
   }
+  # Object Lock and Vault Lock keep the logs and the backup copies, but not
+  # the KMS keys they are encrypted with: a deleted key makes them unreadable
+  # for good. The keys tagged TrovatoProtected (the logs key, the backup
+  # vaults' keys, the file replicas' key) cannot be deleted, disabled,
+  # re-tagged or given a new policy from inside a member account, by
+  # anyone, its admins included. Only a session that came from the management
+  # account (OrganizationAccountAccessRole) can, which a breach of production
+  # does not give (README, Changing a protected key). Grants are not denied:
+  # AWS Backup's copy jobs make them.
+  statement {
+    sid    = "KeepTheKeysOfTheCopies"
+    effect = "Deny"
+    actions = [
+      "kms:ScheduleKeyDeletion",
+      "kms:DisableKey",
+      "kms:PutKeyPolicy",
+      "kms:TagResource",
+      "kms:UntagResource",
+    ]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/TrovatoProtected"
+      values   = ["true"]
+    }
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values   = ["arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole"]
+    }
+  }
+}
+
+# Scratch's only rule (the Sandbox OU).
+data "aws_iam_policy_document" "sandbox" {
+  statement {
+    sid       = "StayInTheOrganization"
+    effect    = "Deny"
+    actions   = ["organizations:LeaveOrganization"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_organizations_policy" "sandbox" {
+  name    = "trovato-sandbox"
+  content = data.aws_iam_policy_document.sandbox.json
+}
+
+resource "aws_organizations_policy_attachment" "sandbox" {
+  policy_id = aws_organizations_policy.sandbox.id
+  target_id = aws_organizations_organizational_unit.sandbox.id
 }
 
 resource "aws_organizations_policy" "guardrails" {
@@ -181,6 +276,25 @@ resource "aws_ssoadmin_managed_policy_attachment" "auditor" {
   managed_policy_arn = "arn:${local.partition}:iam::aws:policy/ReadOnlyAccess"
 }
 
+# ReadOnlyAccess has no kms:Decrypt, and every log object is encrypted with
+# the log archive's key: reading the logs needs it, through S3 only.
+resource "aws_ssoadmin_permission_set_inline_policy" "auditor" {
+  instance_arn       = local.sso_instance_arn
+  permission_set_arn = aws_ssoadmin_permission_set.auditor.arn
+  inline_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid      = "ReadTheLogs"
+      Effect   = "Allow"
+      Action   = "kms:Decrypt"
+      Resource = "arn:${local.partition}:kms:${var.trail_region}:${aws_organizations_account.log_archive.id}:key/*"
+      Condition = {
+        StringEquals = { "kms:ViaService" = "s3.${var.trail_region}.amazonaws.com" }
+      }
+    }]
+  })
+}
+
 locals {
   # The admins are admins here too: envs/management and envs/log-archive are
   # applied from a session in this account (README, step 5), so that after
@@ -240,15 +354,54 @@ resource "aws_budgets_budget" "monthly" {
   }
 }
 
-# Root sign-in to this account pages like any other (decision 7).
-module "alerts_global" {
-  source     = "../../modules/alerts"
-  name       = "trovato-management"
-  account_id = data.aws_caller_identity.current.account_id
-  global     = true
-  operator_role_patterns = [
-    "arn:${local.partition}:sts::${data.aws_caller_identity.current.account_id}:assumed-role/AWSReservedSSO_*/*",
+# ---- Alerts for this account (decision 7) ----
+# Root use, IAM, the organization's policies, Identity Center and the
+# organization trail: in us-east-1 (IAM, Organizations, sign-in), the home
+# region (Identity Center) and the trail's region. Guardrail policies do not
+# apply to the management account, so these are its only watch.
+
+locals {
+  management_operators = [
+    "arn:${local.partition}:sts::${data.aws_caller_identity.current.account_id}:assumed-role/AWSReservedSSO_${aws_ssoadmin_permission_set.admin.name}_*/*",
+    # Identity Center provisioning its own roles in every account.
+    "arn:${local.partition}:sts::${data.aws_caller_identity.current.account_id}:assumed-role/AWSServiceRoleForSSO/*",
+    # The bootstrap user, until README step 5 deletes it.
+    "arn:${local.partition}:iam::${data.aws_caller_identity.current.account_id}:user/trovato-bootstrap",
   ]
-  page_emails    = var.page_emails
-  morning_emails = var.morning_emails
+}
+
+module "alerts_global" {
+  source = "../../modules/alerts"
+  providers = {
+    aws = aws.global
+  }
+  name                   = "trovato-management"
+  account_id             = data.aws_caller_identity.current.account_id
+  global                 = true
+  operator_role_patterns = local.management_operators
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
+}
+
+module "alerts_home" {
+  source                 = "../../modules/alerts"
+  name                   = "trovato-management"
+  account_id             = data.aws_caller_identity.current.account_id
+  global                 = false
+  operator_role_patterns = local.management_operators
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
+}
+
+module "alerts_trail" {
+  source = "../../modules/alerts"
+  providers = {
+    aws = aws.trail
+  }
+  name                   = "trovato-management"
+  account_id             = data.aws_caller_identity.current.account_id
+  global                 = false
+  operator_role_patterns = local.management_operators
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
 }

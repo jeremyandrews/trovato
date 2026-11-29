@@ -8,7 +8,11 @@
 # Writes envs/<env>/profile.auto.tfvars (commit it: every later apply keeps
 # the profile), applies in two steps so the database fails over once and is
 # never rebooted as a single instance, then sets every site's replica range.
-# No data is touched. Needs tofu, aws, kubectl and jq.
+# Each apply shows its plan and asks before it changes anything: read it,
+# since it also carries any other change waiting in the code. A run that
+# stops partway is finished by running it again; a step already done is
+# skipped, so a rerun never costs a second failover. No data is touched.
+# Needs tofu, aws, kubectl and jq.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu aws kubectl jq
@@ -18,21 +22,34 @@ target="${1:-}"
 [[ -f "$STATE_VARS" ]] || die "$STATE_VARS is missing (README, step 2)"
 
 stamp() { date -u +%H:%M:%SZ; }
+json="$(install_json)"
+id="$(jq -r '.database_address | split(".")[0]' <<<"$json")"
+sleep_class="$(jq -r .profiles.sleep.db_instance_class <<<"$json")"
+db_state() {
+    aws rds describe-db-instances --db-instance-identifier "$id" \
+        --query 'DBInstances[0].[DBInstanceClass,MultiAZ]' --output text
+}
 db_wait() {
-    local id
-    id="$(tofu -chdir="$ENV_DIR" output -json install | jq -r '.database_address | split(".")[0]')"
     echo "$(stamp) waiting for $id to be available"
     aws rds wait db-instance-available --db-instance-identifier "$id"
 }
 
 printf 'profile = "%s"\n' "$target" >"$ENV_DIR/profile.auto.tfvars"
 
-echo "$(stamp) step 1 of 2: the $target profile, database in its middle size (sleep class, Multi-AZ)"
-tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS" -var db_transition=true -auto-approve
-db_wait
+# The middle step is the sleep class with Multi-AZ on. It is done already
+# when going to sleep and the class is the sleep class, or when waking and
+# the standby is there.
+read -r class multi_az <<<"$(db_state)"
+if [[ "$target" == "sleep" && "$class" == "$sleep_class" ]] || [[ "$target" == "launch" && "$multi_az" == "True" ]]; then
+    echo "$(stamp) step 1 of 2 already done ($class, Multi-AZ $multi_az)"
+else
+    echo "$(stamp) step 1 of 2: the $target profile, database in its middle size (sleep class, Multi-AZ)"
+    tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS" -var db_transition=true
+    db_wait
+fi
 
 echo "$(stamp) step 2 of 2: the $target profile"
-tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS" -auto-approve
+tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS"
 db_wait
 
 json="$(tofu -chdir="$ENV_DIR" output -json install)"

@@ -23,6 +23,14 @@ cert="$(jq -r .certificate_arn <<<"$s")"
 region="$(jq -r .region <<<"$json")"
 db="${site//-/_}"
 
+# 0. The shared secrets first: a site must never start against a Valkey that
+# takes connections without its token.
+for shared in redis mail; do
+    has_value "$(jq -r --arg k "$shared" '.shared_secret_names[$k]' <<<"$json")" || die "the shared $shared secret is empty: run deploy/aws/scripts/init-secrets.sh first"
+done
+auth="$(aws elasticache describe-replication-groups --replication-group-id "$(jq -r .cache_replication_group_id <<<"$json")" --query 'ReplicationGroups[0].AuthTokenEnabled' --output text)"
+[[ "$auth" == "True" ]] || die "Valkey has no AUTH token yet: run deploy/aws/scripts/init-secrets.sh first"
+
 # 1. The certificate must be issued before the load balancer can use it.
 status="$(aws acm describe-certificate --certificate-arn "$cert" --region "$region" --query Certificate.Status --output text)"
 if [[ "$status" != "ISSUED" ]]; then

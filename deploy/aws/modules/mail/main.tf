@@ -40,6 +40,9 @@ resource "aws_sesv2_configuration_set" "this" {
 resource "aws_iam_user" "smtp" {
   name = var.smtp_user_name
   path = "/trovato/"
+  # Its access key is made outside tofu (init-secrets.sh); scratch's destroy
+  # deletes it with the user.
+  force_destroy = var.scratch
 }
 
 resource "aws_iam_user_policy" "smtp" {

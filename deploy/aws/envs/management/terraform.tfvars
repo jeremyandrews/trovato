@@ -20,7 +20,7 @@ admins = {
   }
 }
 
-monthly_budget_usd = 600
+monthly_budget_usd = 800
 billing_emails     = ["you@example.com"]
 page_emails        = []
 morning_emails     = []

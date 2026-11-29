@@ -102,3 +102,8 @@ output "trusted_proxies" {
   description = "TRUSTED_PROXIES for the sites: the load balancer's subnets and Cloudflare. Not the whole VPC: a pod is not a proxy."
   value       = join(",", concat([module.network.public_cidr], var.cloudflare_ipv4, var.cloudflare_ipv6))
 }
+
+output "profiles" {
+  description = "The two sizes (profiles.tf), for set-profile.sh to see which steps are done."
+  value       = local.profiles
+}

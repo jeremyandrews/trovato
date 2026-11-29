@@ -8,7 +8,6 @@ metadata:
   name: trovato
   namespace: ${SITE}
   annotations:
-    alb.ingress.kubernetes.io/group.name: trovato
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
     alb.ingress.kubernetes.io/certificate-arn: ${CERT_ARN}

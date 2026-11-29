@@ -6,7 +6,8 @@
 #
 #   deploy/aws/scripts/rotate-smtp-key.sh
 #
-# Neither the key nor the password is printed. Needs tofu, aws, kubectl, jq,
+# Neither the key nor the password is printed. A run that stops partway is
+# finished by running it again. Needs tofu, aws, kubectl, jq,
 # openssl and xxd.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -18,20 +19,35 @@ mail_secret="$(jq -r .shared_secret_names.mail <<<"$json")"
 user="$(jq -r .smtp_user_name <<<"$json")"
 
 keys="$(aws iam list-access-keys --user-name "$user" --query 'AccessKeyMetadata[].AccessKeyId' --output text)"
-read -r -a old <<<"$keys"
-[[ "${#old[@]}" -eq 1 ]] || die "$user has ${#old[@]} keys (${keys:-none}); expected one. Delete the one not in $mail_secret first."
+read -r -a held <<<"$keys"
+current="$(aws secretsmanager get-secret-value --secret-id "$mail_secret" --query SecretString --output text | jq -r .smtp_username)"
 
-echo "creating a second key for $user"
-key="$(aws iam create-access-key --user-name "$user" --output json)"
-id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"
-secret="$(jq -r .AccessKey.SecretAccessKey <<<"$key")"
-unset key
-export U="$id"
-P="$(smtp_password "$secret" "$region")"
-export P
-unset secret
-put_secret "$mail_secret" "$(jq -nc '{smtp_username: env.U, smtp_password: env.P}')"
-unset U P
+case "${#held[@]}" in
+    1)
+        [[ "${held[0]}" == "$current" ]] || die "$user's one key is not the one in $mail_secret; fix by hand (README, Rotating the SMTP key)"
+        old="${held[0]}"
+        echo "creating a second key for $user"
+        key="$(aws iam create-access-key --user-name "$user" --output json)"
+        id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"
+        secret="$(jq -r .AccessKey.SecretAccessKey <<<"$key")"
+        unset key
+        export U="$id"
+        P="$(smtp_password "$secret" "$region")"
+        export P
+        unset secret
+        put_secret "$mail_secret" "$(jq -nc '{smtp_username: env.U, smtp_password: env.P}')"
+        unset U P
+        ;;
+    2)
+        # A run that stopped after writing the new key: the secret holds one
+        # of the two, the newer. Finish it: sync, restart, delete the other.
+        [[ " ${held[*]} " == *" $current "* ]] || die "$user has two keys and neither is in $mail_secret; fix by hand"
+        id="$current"
+        if [[ "${held[0]}" == "$current" ]]; then old="${held[1]}"; else old="${held[0]}"; fi
+        echo "resuming: $mail_secret already holds the new key"
+        ;;
+    *) die "$user has no access key; run init-secrets.sh" ;;
+esac
 
 for site in $(jq -r '.sites | keys[]' <<<"$json"); do
     echo "$site: syncing the secret and restarting"
@@ -47,5 +63,5 @@ for site in $(jq -r '.sites | keys[]' <<<"$json"); do
 done
 
 echo "deleting the old key"
-aws iam delete-access-key --user-name "$user" --access-key-id "${old[0]}"
+aws iam delete-access-key --user-name "$user" --access-key-id "$old"
 echo "rotated; send a test mail (an admin's password reset) to check"

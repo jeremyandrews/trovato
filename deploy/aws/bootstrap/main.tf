@@ -102,17 +102,17 @@ resource "aws_s3_bucket_policy" "state" {
 
 # ---- Who may use the state ----
 # This account's own principals through IAM (the key policy delegates to it),
-# and, once the organization exists, the admins' Identity Center role in any
-# member account: envs/eu-south-1-prod and envs/scratch are applied from a
-# session in their own account, whose state is kept here.
+# and, once the accounts exist, each member account's admins (their Identity
+# Center role) for that account's own environment only: envs/eu-south-1-prod
+# and envs/scratch are applied from a session in their own account. A scratch
+# session cannot read or write production's state.
 
 data "aws_partition" "current" {}
 
 locals {
   partition = data.aws_partition.current.partition
-  admin_role_pattern = [
-    "arn:${local.partition}:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${var.admin_permission_set}_*",
-  ]
+  # account id => its state, e.g. { "222233334444" = "eu-south-1-prod" }
+  member_state = var.organization_id == "" ? {} : var.member_state
 }
 
 data "aws_iam_policy_document" "state_key" {
@@ -125,25 +125,27 @@ data "aws_iam_policy_document" "state_key" {
       identifiers = ["arn:${local.partition}:iam::${data.aws_caller_identity.current.account_id}:root"]
     }
   }
+  # The key encrypts every environment's state, so it cannot be split by
+  # prefix; S3 keeps each account to its own objects (below).
   dynamic "statement" {
-    for_each = var.organization_id == "" ? [] : [var.organization_id]
+    for_each = local.member_state
     content {
-      sid       = "OrganizationAdmins"
+      sid       = "Admins${statement.key}"
       actions   = ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
       resources = ["*"]
       principals {
         type        = "AWS"
-        identifiers = ["*"]
+        identifiers = ["arn:${local.partition}:iam::${statement.key}:root"]
       }
       condition {
         test     = "StringEquals"
         variable = "aws:PrincipalOrgID"
-        values   = [statement.value]
+        values   = [var.organization_id]
       }
       condition {
         test     = "ArnLike"
         variable = "aws:PrincipalArn"
-        values   = local.admin_role_pattern
+        values   = ["arn:${local.partition}:iam::${statement.key}:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${var.admin_permission_set}_*"]
       }
     }
   }
@@ -166,24 +168,41 @@ data "aws_iam_policy_document" "state_bucket" {
     }
   }
   dynamic "statement" {
-    for_each = var.organization_id == "" ? [] : [var.organization_id]
+    for_each = local.member_state
     content {
-      sid       = "OrganizationAdmins"
-      actions   = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-      resources = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"]
+      sid       = "Objects${statement.key}"
+      actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      resources = ["${aws_s3_bucket.state.arn}/${statement.value}/*"]
       principals {
         type        = "AWS"
-        identifiers = ["*"]
-      }
-      condition {
-        test     = "StringEquals"
-        variable = "aws:PrincipalOrgID"
-        values   = [statement.value]
+        identifiers = ["arn:${local.partition}:iam::${statement.key}:root"]
       }
       condition {
         test     = "ArnLike"
         variable = "aws:PrincipalArn"
-        values   = local.admin_role_pattern
+        values   = ["arn:${local.partition}:iam::${statement.key}:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${var.admin_permission_set}_*"]
+      }
+    }
+  }
+  dynamic "statement" {
+    for_each = local.member_state
+    content {
+      sid       = "List${statement.key}"
+      actions   = ["s3:ListBucket"]
+      resources = [aws_s3_bucket.state.arn]
+      principals {
+        type        = "AWS"
+        identifiers = ["arn:${local.partition}:iam::${statement.key}:root"]
+      }
+      condition {
+        test     = "ArnLike"
+        variable = "aws:PrincipalArn"
+        values   = ["arn:${local.partition}:iam::${statement.key}:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${var.admin_permission_set}_*"]
+      }
+      condition {
+        test     = "StringLike"
+        variable = "s3:prefix"
+        values   = ["${statement.value}/*"]
       }
     }
   }

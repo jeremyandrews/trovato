@@ -22,6 +22,8 @@ locals {
   operator_session_patterns = [
     "arn:${local.partition}:sts::${local.account_id}:assumed-role/AWSReservedSSO_${var.admin_permission_set}_*/*",
     "arn:${local.partition}:sts::${local.account_id}:assumed-role/OrganizationAccountAccessRole/*",
+    # Identity Center provisioning the admins' role.
+    "arn:${local.partition}:sts::${local.account_id}:assumed-role/AWSServiceRoleForSSO/*",
   ]
 }
 
@@ -139,6 +141,7 @@ module "mail" {
   sending_domains = distinct([for s in values(var.sites) : s.mail_domain])
   nat_public_ip   = module.network.nat_public_ip
   smtp_user_name  = "${var.name}-ses-smtp"
+  scratch         = var.scratch
 }
 
 module "github_oidc" {
@@ -191,6 +194,22 @@ module "alerts_global" {
   name                   = var.name
   account_id             = local.account_id
   global                 = true
+  operator_role_patterns = local.operator_session_patterns
+  smtp_user_name         = module.mail.smtp_user_name
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
+}
+
+# The copy region holds the locked backup copies, the file replicas and
+# their keys: their changes are watched there.
+module "alerts_copy" {
+  source = "../alerts"
+  providers = {
+    aws = aws.copy
+  }
+  name                   = var.name
+  account_id             = local.account_id
+  global                 = false
   operator_role_patterns = local.operator_session_patterns
   smtp_user_name         = module.mail.smtp_user_name
   page_emails            = var.page_emails

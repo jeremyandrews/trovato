@@ -27,9 +27,9 @@ variable "admins" {
 }
 
 variable "monthly_budget_usd" {
-  description = "An email at 80% forecast and at 100%: about 490 at launch, 255 asleep."
+  description = "An email at 80% forecast and at 100%: about 490 at launch, 255 asleep, and scratch while it exists (about 255)."
   type        = number
-  default     = 600
+  default     = 800
 }
 
 variable "billing_emails" {
@@ -44,4 +44,10 @@ variable "page_emails" {
 variable "morning_emails" {
   type    = list(string)
   default = []
+}
+
+variable "trail_region" {
+  description = "Where envs/log-archive makes the organization trail (its region variable)."
+  type        = string
+  default     = "eu-central-1"
 }

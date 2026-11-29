@@ -24,3 +24,15 @@ variable "github_enterprise" {
   type        = string
   default     = ""
 }
+
+variable "page_emails" {
+  description = "As in envs/management."
+  type        = list(string)
+  default     = []
+}
+
+variable "morning_emails" {
+  description = "As in envs/management."
+  type        = list(string)
+  default     = []
+}

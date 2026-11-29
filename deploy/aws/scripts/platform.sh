@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Once per cluster, after the environment's first apply (README, step 8):
-# kubectl access, the node class and pool, the load balancer class, network
+# kubectl access, the node class and pool, the two add-ons, the load balancer class, network
 # policy, External Secrets, and the database administration namespace.
 #
 #   deploy/aws/scripts/platform.sh
@@ -22,13 +22,23 @@ export DBA_READER_ROLE
 DB_MASTER_SECRET_ARN="$(jq -r .database_master_secret_arn <<<"$json")"
 export DB_MASTER_SECRET_ARN
 
-aws eks update-kubeconfig --name "$CLUSTER" --region "$AWS_REGION" --alias "$CLUSTER"
+aws eks update-kubeconfig --name "$CLUSTER" --region "$AWS_REGION" --alias "$KUBE_CONTEXT"
 
 platform="$AWS_DIR/kubernetes/platform"
 render "$platform/nodeclass.yaml" | kubectl apply -f -
 kubectl apply -f "$platform/nodepool.yaml" -f "$platform/ingressclass.yaml"
 
-helm upgrade --install external-secrets external-secrets \
+# The add-ons whose pods need a node (modules/eks): made here, after the node
+# pool, and waited for. Pod Identity for the EFS driver is made by tofu.
+for addon in metrics-server aws-efs-csi-driver; do
+    if ! aws eks describe-addon --cluster-name "$CLUSTER" --addon-name "$addon" --region "$AWS_REGION" >/dev/null 2>&1; then
+        aws eks create-addon --cluster-name "$CLUSTER" --addon-name "$addon" --region "$AWS_REGION" >/dev/null
+    fi
+    echo "waiting for the $addon add-on"
+    aws eks wait addon-active --cluster-name "$CLUSTER" --addon-name "$addon" --region "$AWS_REGION"
+done
+
+helm --kube-context "$KUBE_CONTEXT" upgrade --install external-secrets external-secrets \
     --repo https://charts.external-secrets.io --version 2.15.0 \
     --namespace external-secrets --create-namespace \
     --values "$platform/external-secrets-values.yaml" --wait

@@ -57,6 +57,7 @@ resource "aws_kms_key" "files_copy" {
   provider            = aws.copy
   description         = "${var.name}: site file replicas"
   enable_key_rotation = true
+  tags                = { TrovatoProtected = var.scratch ? "false" : "true" }
 }
 
 resource "aws_kms_alias" "files_copy" {

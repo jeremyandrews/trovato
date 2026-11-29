@@ -24,6 +24,11 @@ export IMAGE="$image" RELEASE="${digest:0:12}"
 job="migrate-$RELEASE"
 
 echo "== migrating with $image"
+# A Job that failed before is deleted, so a retry of the same release runs
+# the migrations again instead of reporting the old failure.
+if kubectl -n "$site" get job "$job" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null | grep -q True; then
+    kubectl -n "$site" delete job "$job" --wait=true
+fi
 if ! kubectl -n "$site" get job "$job" >/dev/null 2>&1; then
     render "$dir/migrate-job.yaml.template" | kubectl apply -f -
 fi

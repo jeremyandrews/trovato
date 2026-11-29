@@ -5,7 +5,7 @@
 # envs/management output prod_account_id (README, step 5).
 account_id = "000000000000"
 
-# The networks the admins run kubectl from (README, step 6). Never 0.0.0.0/0.
+# The networks the admins run kubectl from (README, step 7), each /16 or narrower.
 admin_cidrs = ["192.0.2.10/32"]
 
 # The first site is the project website (ruling 3); the blog network is

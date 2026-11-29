@@ -174,12 +174,12 @@ resource "aws_eks_access_policy_association" "admin" {
   depends_on = [aws_eks_access_entry.admin]
 }
 
-# The HorizontalPodAutoscaler needs resource metrics; Auto Mode does not run
-# metrics-server itself. An EKS community add-on, so AWS keeps it current.
-resource "aws_eks_addon" "metrics_server" {
-  cluster_name = aws_eks_cluster.this.name
-  addon_name   = "metrics-server"
-}
+# Two EKS add-ons are needed and are installed by deploy/aws/scripts/platform.sh,
+# not here: metrics-server (for the HorizontalPodAutoscaler; Auto Mode does not
+# run it) and the EFS CSI driver (the Pagefind index, decision 5). Their pods
+# need a node, and no node exists until platform.sh applies the node pool; an
+# add-on made here would wait for one and fail the apply. Their role and Pod
+# Identity association are made here.
 
 # EFS for the Pagefind index (decision 5).
 resource "aws_iam_role" "efs_csi" {
@@ -192,13 +192,11 @@ resource "aws_iam_role_policy_attachment" "efs_csi" {
   policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AmazonEFSCSIDriverPolicy"
 }
 
-resource "aws_eks_addon" "efs_csi" {
-  cluster_name = aws_eks_cluster.this.name
-  addon_name   = "aws-efs-csi-driver"
-  pod_identity_association {
-    role_arn        = aws_iam_role.efs_csi.arn
-    service_account = "efs-csi-controller-sa"
-  }
+resource "aws_eks_pod_identity_association" "efs_csi" {
+  cluster_name    = aws_eks_cluster.this.name
+  namespace       = "kube-system"
+  service_account = "efs-csi-controller-sa"
+  role_arn        = aws_iam_role.efs_csi.arn
 }
 
 locals {

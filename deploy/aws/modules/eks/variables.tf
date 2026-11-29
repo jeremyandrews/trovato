@@ -23,8 +23,8 @@ variable "public_access_cidrs" {
   description = "Networks allowed to reach the Kubernetes API: the admins' addresses, never 0.0.0.0/0."
   type        = list(string)
   validation {
-    condition     = length(var.public_access_cidrs) > 0 && !contains(var.public_access_cidrs, "0.0.0.0/0")
-    error_message = "Name the admins' networks; the API is never open to the internet."
+    condition     = length(var.public_access_cidrs) > 0 && alltrue([for c in var.public_access_cidrs : try(cidrhost(c, 0) != "" && tonumber(split("/", c)[1]) >= 16, false)])
+    error_message = "Name the admins' networks, each /16 or narrower; the API is never open to the internet."
   }
 }
 
