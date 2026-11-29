@@ -313,6 +313,7 @@ pub async fn save_settings_recorded(
         &mut *tx,
         TIMER_SETTINGS_KEY,
         serde_json::to_value(settings)?,
+        crate::models::tenant::DEFAULT_TENANT_ID,
     )
     .await?;
     audit.record_in(&mut tx, event).await?;

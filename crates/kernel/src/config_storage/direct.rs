@@ -507,11 +507,19 @@ impl DirectConfigStorage {
 
     // ---- Variable helpers ----
 
+    // Config export/import is a network-wide administrative operation
+    // (there is no per-blog config sync in this design — see
+    // `docs/design/hosted-tenancy.md` "Per-blog settings"), so every query
+    // here is explicitly pinned to the default tenant. Explicit, not relying
+    // on "no other tenant happens to use this key": once `site_config`'s
+    // primary key is `(tenant_id, key)`, a bare `WHERE key = $1` would match
+    // every tenant's row for that key, not just the network's.
     async fn load_variable(&self, key: &str) -> Result<Option<ConfigEntity>> {
         let value = sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT value FROM site_config WHERE key = $1",
+            "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
         )
         .bind(key)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .fetch_optional(&self.pool)
         .await
         .context("failed to fetch variable")?;
@@ -525,11 +533,12 @@ impl DirectConfigStorage {
     async fn save_variable(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO site_config (key, value, updated)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT (key) DO UPDATE SET value = $2, updated = NOW()
+            INSERT INTO site_config (tenant_id, key, value, updated)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (tenant_id, key) DO UPDATE SET value = $3, updated = NOW()
             "#,
         )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
         .bind(key)
         .bind(value)
         .execute(&self.pool)
@@ -542,8 +551,9 @@ impl DirectConfigStorage {
     }
 
     async fn delete_variable(&self, key: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM site_config WHERE key = $1")
+        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
+            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
             .execute(&self.pool)
             .await
             .context("failed to delete variable")?;
@@ -820,11 +830,13 @@ impl DirectConfigStorage {
     }
 
     async fn list_variables(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows =
-            sqlx::query_as::<_, VariableRow>("SELECT key, value FROM site_config ORDER BY key")
-                .fetch_all(&self.pool)
-                .await
-                .context("failed to list variables")?;
+        let rows = sqlx::query_as::<_, VariableRow>(
+            "SELECT key, value FROM site_config WHERE tenant_id = $1 ORDER BY key",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list variables")?;
 
         let mut entities: Vec<ConfigEntity> = rows
             .into_iter()

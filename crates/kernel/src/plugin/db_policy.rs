@@ -188,6 +188,7 @@ const PROTECTED_TABLES: &[&str] = &[
     "scheduled_timer",
     "security_audit_log",
     "site_config",
+    "tenant_domain",
     "user_roles",
     "user_mail_preference",
     "user_tenant",

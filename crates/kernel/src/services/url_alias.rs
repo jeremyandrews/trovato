@@ -53,9 +53,15 @@ impl UrlAliasService {
     }
 
     /// Create an alias. Both paths are stored with their leading slash.
+    ///
+    /// `alias` — the path a visitor types — may not be a kernel path
+    /// (`/user/login` and the like): see `services::reserved_path`.
     pub async fn create(&self, mut input: CreateUrlAlias) -> Result<UrlAlias> {
         input.source = normalize_path(&input.source);
         input.alias = normalize_path(&input.alias);
+        if crate::services::reserved_path::is_reserved_path(&input.alias) {
+            anyhow::bail!("{} is a kernel path and cannot be aliased", input.alias);
+        }
         let alias = UrlAlias::create(&self.pool, input).await?;
         self.audit("create", &alias).await;
         Ok(alias)
@@ -65,6 +71,11 @@ impl UrlAliasService {
     pub async fn update(&self, id: Uuid, mut input: UpdateUrlAlias) -> Result<Option<UrlAlias>> {
         input.source = input.source.as_deref().map(normalize_path);
         input.alias = input.alias.as_deref().map(normalize_path);
+        if let Some(alias) = &input.alias
+            && crate::services::reserved_path::is_reserved_path(alias)
+        {
+            anyhow::bail!("{alias} is a kernel path and cannot be aliased");
+        }
         let alias = UrlAlias::update(&self.pool, id, input).await?;
         if let Some(alias) = &alias {
             self.audit("update", alias).await;

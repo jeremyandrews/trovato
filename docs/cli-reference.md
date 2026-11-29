@@ -122,6 +122,25 @@ the others, then exits 1, saying the account exists and printing the
 `trovato user role-add` command for each role it is missing. Running
 `user create` again would only be refused, since the name is now taken.
 
+## `trovato blog create`
+
+```
+trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <host>]
+```
+
+Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
+under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
+set), an optional custom domain, and a membership for `--owner` (an existing
+username). Serves at once, with no restart — see
+[`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
+meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
+needs this command.
+
+`machine_name` must be a lowercase slug (letters, digits, `-`, `_`). A custom
+domain is refused if it is `BASE_DOMAIN`, a subdomain of it, `NETWORK_HOST`,
+or a reserved name. There is no admin screen for this yet; the CLI is the
+only way to create a blog today.
+
 ## `trovato cache clear`
 
 ```
