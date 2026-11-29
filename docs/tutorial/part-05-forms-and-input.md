@@ -15,9 +15,9 @@ each conference page counts down the days to its deadline.
 
 ## Step 1: The submission form
 
-Sign in as `viewer_carol`. The account links at the top right, beside **Your
-profile** and **Account**, now include **Submit a Conference**, to
-`/conferences/submit`. The `ritrovo_forms` plugin serves this page. It
+Sign in as `viewer_carol`. The account links sit on a second header row, under
+the brand. The row starts with **Submit a Conference**, before **Your profile**
+and **Account**. It links to `/conferences/submit`. The `ritrovo_forms` plugin serves this page. It
 registers the route in its `tap_menu` and answers it in its `tap_api`, and it
 asks for the permission `create content`:
 
@@ -77,7 +77,9 @@ The call for papers closes after the conference ends. A CFP cannot close after t
 
 Change the closing date to `2027-03-01` and click **Review** again. Step 3
 shows what you entered, with the description escaped as plain text, and a note
-on what the form cannot take: a logo, and topics. An editor adds both later.
+on what the form cannot take: a logo, and topics. No form on this site sets
+topics (Part 3, Step 4). An editor can add the logo from the edit form, but only
+after typing the description again (Step 2).
 
 ![Step 3: the review table](images/part-05/submit-review.png)
 

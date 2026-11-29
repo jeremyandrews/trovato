@@ -158,10 +158,12 @@ down the page:
   today's date: "CFP Open" with the days left, then "CFP Closing" in the last 14
   days, "CFP Urgent" in the last 7, and "CFP Closes Today!".
 - **The topic pills** come from the topic terms.
-- **The logo**, the summary, the description, venue photos, the links
-  "Website ↗" and "Submit a Talk ↗", the CFP deadline and a schedule PDF follow,
-  each drawn only when the conference has it. A "Similar conferences" link is
-  always there.
+- **The logo**, the description, venue photos, the links "Website ↗" and
+  "Submit a Talk ↗", the CFP deadline and a schedule PDF follow, each drawn only
+  when the conference has it. A "Similar conferences" link is always there.
+  Your Part 1 summaries do not show: the template prints a summary only when it
+  is a plain string, and the kernel's form stores it with its text format (Part
+  5, Step 3).
 - **Speakers** close the page.
 
 The logo shows how a file reaches a page. A File field stores only a file's id.

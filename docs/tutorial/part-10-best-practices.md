@@ -207,11 +207,12 @@ unless you configure it; and a configured field gets its weight
 (`SearchService::configure_field` in `crates/kernel/src/search/mod.rs`,
 `item_search_vector` in
 `crates/kernel/migrations/20261128000001_comment_subject.sql`). A Blocks field
-is not in the server search whatever its weight: the vector reads only text
-values, and a Blocks field is a list. Only the browser layer finds its words.
+is in neither search whatever its weight: the server vector and the browser
+index both read only text values (`item_search_vector`; `field_plain_text` in
+`crates/kernel/src/cron/pagefind.rs`), and a Blocks field is a list of blocks.
 Ritrovo weights the city, the country and `field_topic_names` (the topic names
 its importer writes into each conference) C, and the description B, which on
-this kernel changes nothing in server search (`search_field_config.*.yml`,
+this kernel changes nothing (`search_field_config.*.yml`,
 [Part 9](part-09-ai-and-search.md)).
 
 **Grant `search content` to the roles that should search.** `/search` and the

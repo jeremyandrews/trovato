@@ -144,8 +144,9 @@ So the rule is: the day the site is served over HTTPS, set `SITE_URL` to its
 `https://` address and remove the `COOKIE_SECURE` line. Step 6 shows that
 setup.
 
-Do not judge the default on `localhost`. Browsers treat `http://localhost` as
-a secure context, so sign-in with a `Secure` cookie still works there. In a test
+Do not judge the default on `localhost`. Chrome and Firefox treat
+`http://localhost` as a secure context, so sign-in with a `Secure` cookie works
+there; Safari does not, as Part 1 says. In a test
 with the default and a plain HTTP address on the local network, sign-in failed
 with `Invalid or expired form token. Please try again.` (a 400), because the
 browser never sent the cookie back. That is what a visitor would get on a real

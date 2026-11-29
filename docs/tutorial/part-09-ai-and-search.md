@@ -88,8 +88,8 @@ title is always A. Ritrovo sets **Description** (a Blocks field) to B and
 **City** and **Country** to C, in its `search_field_config.*.yml` files. The
 screen shows B for the description, but the server search reads only plain text
 values, and a Blocks field is a list of blocks, so its words are not in the
-server search at all. Only the browser layer finds a word that appears only in
-a description. One more file weights `field_topic_names` at C: the importer's
+search at all. The browser layer reads text values the same way, so neither
+layer finds a word that appears only in a description. One more file weights `field_topic_names` at C: the importer's
 cron writes the names of a conference's topics under that key, and since it is
 not a declared field, the table does not show it. Every other text field is
 searched at D, the default, and that includes **Editor Notes** and **Source ID**. Dates,
@@ -407,9 +407,33 @@ The server takes four variables and the token file:
 | `TEMPLATES_DIR` | `~/.ritrovo-mcp/kernel-templates:<your checkout>/docs/tutorial/templates` |
 | `PLUGINS_DIR` | `~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins` |
 
-and `--token-file ~/.ritrovo-mcp/token`. These are the paths Ritrovo's
-`docs/AI.md` uses, so its Claude Desktop configuration (under "The MCP server",
-step 5) works once you write every path out in full. Its other commands are for
+and `--token-file ~/.ritrovo-mcp/token`. Check that it starts, from inside your
+`ritrovo/` checkout. The server talks to its client on standard input; this
+gives it an empty one, so it stops at once:
+
+```bash
+DATABASE_URL=postgres://trovato:trovato@127.0.0.1:55433/ritrovo \
+  REDIS_URL=redis://127.0.0.1:56380/0 \
+  TEMPLATES_DIR=~/.ritrovo-mcp/kernel-templates:$PWD/docs/tutorial/templates \
+  PLUGINS_DIR=~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins \
+  trovato-mcp --token-file ~/.ritrovo-mcp/token < /dev/null
+```
+
+Among its log lines is this one, for the account that made the token
+(`editor_alice` on the test site):
+
+```text
+INFO trovato_mcp: Authenticated MCP user user_id=... username=editor_alice is_admin=false permissions=20
+```
+
+That line means the token works and the server loaded the site's plugins and
+templates. It ends with `Error: failed to start MCP server` and `connection
+closed: initialize request`, which only means no client connected. If it ends
+with `invalid or expired API token` instead, the token file is wrong.
+
+Then add it to your MCP client. These are the paths Ritrovo's `docs/AI.md`
+uses, so its Claude Desktop configuration (under "The MCP server", step 5)
+works once you write every path out in full. Its other commands are for
 Ritrovo's compose demo, not your containers.
 
 The server offers ten tools: `create_item`, `delete_item`, `get_item`,
