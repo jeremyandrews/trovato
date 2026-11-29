@@ -1,0 +1,30 @@
+{
+  "label": "TP6-warm",
+  "requests": 2000,
+  "concurrency": 8,
+  "cold": false,
+  "pages": {
+    "admin": {
+      "path": "/admin/content",
+      "median_ms": 87.647637,
+      "p99_ms": 102.685453,
+      "runs": [
+        {
+          "median_ms": 87.647637,
+          "p99_ms": 100.993055,
+          "errors": 0
+        },
+        {
+          "median_ms": 87.13897399999999,
+          "p99_ms": 106.440852,
+          "errors": 0
+        },
+        {
+          "median_ms": 89.691951,
+          "p99_ms": 102.685453,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}
