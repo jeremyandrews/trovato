@@ -186,8 +186,10 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 /// `import` does once the transaction returns), and a crash inside that
 /// window leaves the bytes on disk with nothing retrying their removal, the
 /// same bound every storage write here already accepts (`FileStorage::delete`
-/// has no transaction of its own either). An id that is not a stored file is
-/// unchanged, so a rerun is idempotent.
+/// has no transaction of its own either); when that happens, `import` adds it
+/// to the report's `file_cleanup_warnings` rather than leaving it only in the
+/// server log. An id that is not a stored file is unchanged, so a rerun is
+/// idempotent.
 pub(crate) async fn delete_file(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     let stored: Option<String> =
