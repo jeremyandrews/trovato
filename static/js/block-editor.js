@@ -308,6 +308,13 @@
         var forms = document.querySelectorAll('form');
         forms.forEach(function (form) {
             form.addEventListener('submit', function (e) {
+                // The second pass, after the editors have written their
+                // hidden inputs: let it through.
+                if (form._blockEditorSaved) {
+                    form._blockEditorSaved = false;
+                    return;
+                }
+
                 var containers = form.querySelectorAll('[data-block-editor]');
                 var editors = [];
                 containers.forEach(function (container) {
@@ -325,21 +332,30 @@
                 });
 
                 if (editors.length > 0) {
-                    // Prevent default submission, await all saves, then re-submit
+                    // Hold the submission until every editor has saved, then
+                    // submit again with the button that was pressed. A form
+                    // has several (Save, Preview, Delete), and form.submit()
+                    // would send none of them, so the server would take every
+                    // Preview for a Save.
+                    var submitter = e.submitter || null;
+                    var resubmit = function () {
+                        form._blockEditorSaved = true;
+                        if (typeof form.requestSubmit === 'function') {
+                            form.requestSubmit(submitter);
+                        } else {
+                            form.submit();
+                        }
+                    };
                     e.preventDefault();
                     Promise.all(editors.map(function (entry) {
                         return entry.editor.save().then(function (outputData) {
                             var blocks = editorJsToTrovato(outputData);
                             entry.input.value = JSON.stringify(blocks);
                         });
-                    })).then(function () {
-                        // Submit without re-triggering this handler
-                        form.removeEventListener('submit', arguments.callee);
-                        form.submit();
-                    }).catch(function (err) {
+                    })).then(resubmit).catch(function (err) {
                         console.error('Block editor save failed on submit:', err);
                         // Submit anyway with last known data
-                        form.submit();
+                        resubmit();
                     });
                 }
             });

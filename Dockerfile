@@ -100,7 +100,6 @@ RUN for wasm in /tmp/wasm/*.wasm; do \
 
 COPY templates/ templates/
 COPY static/ static/
-COPY docs/tutorial/config/ docs/tutorial/config/
 
 EXPOSE 3000
 

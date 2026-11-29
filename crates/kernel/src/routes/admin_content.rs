@@ -1037,7 +1037,13 @@ async fn edit_content_submit(
         promote: publishing.promote,
         sticky: publishing.sticky,
         fields: Some(serde_json::Value::Object(fields_json)),
-        log: Some("Updated via admin UI".to_string()),
+        // The editor's "Revision log message", when they wrote one: it is what
+        // the revision list shows beside this revision.
+        log: posted
+            .get("log")
+            .map(|log| log.trim().to_string())
+            .filter(|log| !log.is_empty())
+            .or_else(|| Some("Updated via admin UI".to_string())),
     };
 
     // Another editor's lock refuses the save, on the form.

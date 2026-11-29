@@ -444,10 +444,13 @@ async fn translation_save(
 
     // Same exclusion rule the content form uses: `_`-prefixed keys are form
     // machinery, `title` is carried on its own column, and the submit button
-    // is no field.
+    // is no field. A box left empty is a field not translated: the overlay
+    // then leaves the original in place, where an empty string would blank it
+    // in this language (a link or a city the translator never touched).
     let mut fields = serde_json::Map::new();
     for (key, value) in &posted.0 {
-        if !key.starts_with('_') && key != "title" && key != SUBMIT_NAME {
+        if !key.starts_with('_') && key != "title" && key != SUBMIT_NAME && !value.trim().is_empty()
+        {
             fields.insert(key.clone(), serde_json::Value::String(value.clone()));
         }
     }
