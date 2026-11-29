@@ -11,7 +11,7 @@
 //   BASE=http://localhost:3000 node screenshot.mjs shots shots.json part-04
 //
 // The optional last argument keeps only the shots whose output path contains
-// it. Usage for one-off captures:
+// it. A shot's "out" is relative to the shot list's folder. Usage for one-off captures:
 //
 //   node screenshot.mjs login <user> <password>     sign in, save the session
 //   node screenshot.mjs page <url> <output> [w] [h] the viewport only
@@ -20,17 +20,20 @@
 //
 // Settings come from the environment: BASE (default http://localhost:3000) and
 // STATE_DIR (default the system temporary directory), where each signed-in
-// session is saved as trovato-pw-<user>.json.
+// session is saved as trovato-pw-<user>.json. A saved session that still
+// reaches /user/profile is reused, so a run signs in only when it must (sign-in
+// is rate limited).
 //
 // Every capture fails, rather than saving the wrong picture, when a sign-in does
-// not succeed, a page answers with an error status, a clip selector matches
+// not succeed, a page answers with an error status (other than the one a shot
+// names in "status"), a clip selector matches
 // nothing, or a shot's "expect" selector is missing or matches fewer elements
 // than "min".
 
 import { chromium } from 'playwright';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const BASE = (process.env.BASE || 'http://localhost:3000').replace(/\/$/, '');
 const STATE_DIR = process.env.STATE_DIR || tmpdir();
@@ -71,18 +74,45 @@ async function open(browser, user, width) {
   });
 }
 
-async function visit(page, url) {
+// A saved session is good when /user/profile does not bounce to /user/login.
+async function sessionValid(browser, user) {
+  if (!existsSync(statePath(user))) return false;
+  const context = await open(browser, user);
+  try {
+    const page = await context.newPage();
+    await page.goto(BASE + '/user/profile', { waitUntil: 'networkidle' });
+    return !new URL(page.url()).pathname.startsWith('/user/login');
+  } finally {
+    await context.close();
+  }
+}
+
+// A shot's "status" names the one error status it expects (e.g. 503 for the
+// maintenance page); any other error status still fails the capture.
+async function visit(page, url, status) {
   const response = await page.goto(BASE + url, { waitUntil: 'networkidle', timeout: 30000 });
-  if (!response || response.status() >= 400) {
+  if (status && response && response.status() === status) {
+    // expected
+  } else if (!response || response.status() >= 400) {
     throw new Error(`${url} answered ${response ? response.status() : 'nothing'}`);
   }
   await page.waitForTimeout(500);
 }
 
 // Steps a shot can run before the capture, in order.
-async function runSteps(page, steps) {
+// "others" collects the extra contexts an openAs step opens, so the caller can
+// close them after the capture.
+async function runSteps(page, steps, browser, others = []) {
   for (const step of steps || []) {
     if (step.goto) await visit(page, step.goto);
+    // Open a page as another account and keep it open until the shot is taken,
+    // e.g. {"openAs": "editor_alice", "url": "/item/<id>/edit"} so that the
+    // shot's own account sees Alice's content lock.
+    else if (step.openAs) {
+      const other = await open(browser, step.openAs);
+      others.push(other);
+      await visit(await other.newPage(), step.url);
+    }
     else if (step.fill) await page.fill(step.fill, step.value);
     else if (step.select) await page.selectOption(step.select, { label: step.label });
     else if (step.check) await page.check(step.check);
@@ -94,6 +124,10 @@ async function runSteps(page, steps) {
       }
     } else if (step.waitFor) await page.waitForSelector(step.waitFor, { timeout: 30000 });
     else if (step.wait) await page.waitForTimeout(step.wait);
+    // Run a script in the page, e.g. "document.querySelector('form').noValidate = true"
+    // to send a form past the browser's own required-field check.
+    else if (step.eval) await page.evaluate(step.eval);
+    else if (step.hover) await page.hover(step.hover);
     else throw new Error(`unknown step ${JSON.stringify(step)}`);
   }
   await page.waitForTimeout(300);
@@ -120,21 +154,28 @@ async function capture(page, shot) {
 async function shots(browser, listFile, only) {
   const list = JSON.parse(readFileSync(listFile, 'utf8'));
   const wanted = list.shots.filter((s) => !only || s.out.includes(only));
-  const users = new Set(wanted.map((s) => s.as).filter(Boolean));
+  const users = new Set(
+    wanted.flatMap((s) => [s.as, ...(s.steps || []).map((step) => step.openAs)]).filter(Boolean),
+  );
   for (const user of users) {
     const pass = list.accounts[user];
     if (!pass) throw new Error(`no password for ${user} in ${listFile}`);
-    await signIn(browser, user, pass);
+    if (await sessionValid(browser, user)) console.log(`Reusing the saved session of ${user}`);
+    else await signIn(browser, user, pass);
   }
-  for (const shot of wanted) {
+  for (const listed of wanted) {
+    // "out" is relative to the shot list's folder, wherever the run starts.
+    const shot = { ...listed, out: resolve(dirname(listFile), listed.out) };
     const context = await open(browser, shot.as, shot.width);
     const page = await context.newPage();
+    const others = [];
     try {
-      await visit(page, shot.url);
-      await runSteps(page, shot.steps);
+      await visit(page, shot.url, shot.status);
+      await runSteps(page, shot.steps, browser, others);
       await capture(page, shot);
     } finally {
       await context.close();
+      for (const other of others) await other.close();
     }
   }
 }

@@ -121,7 +121,7 @@ stores a count per day and not who searched, strips email addresses and long
 numbers, and holds the last 90 days.
 Searches in the browser layer are counted too.
 
-![The search report, with "rust" at the top](images/part-09/search-report.png)
+![The search report: top queries, and the queries that found nothing](images/part-09/search-report.png)
 
 **Configuration > Search settings** (`/admin/config/search`) tunes ranking:
 recency, boosts per type and priority pages. Its **AI stages** (query expansion,

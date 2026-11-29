@@ -1,7 +1,7 @@
 # Recipe: Part 4: The editorial engine
 
 > **Synced with:** `docs/tutorial/part-04-editorial-engine.md`
-> **Sync hash:** 6d81f3a2
+> **Sync hash:** fde20ce3
 > **Last verified:** 2026-11-29
 >
 > Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.

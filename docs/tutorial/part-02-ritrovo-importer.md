@@ -355,7 +355,7 @@ run lists every task it ran, including `tap_cron:ritrovo_importer` and
 > Set by the CRON_INTERVAL_SECS environment variable, which overrides the site
 > setting. Change or unset it and restart to change this.
 
-![The cron report: the last run's tasks and the built-in scheduler](images/part-02/cron-report.png)
+![The cron report's last run: every task it ran, the importer's among them](images/part-02/cron-report.png)
 
 Open **Extend > Plugins** (`/admin/plugins`). All six Ritrovo plugins carry a
 **raw SQL** badge, as do five of the kernel's own: `trovato_ai`, `trovato_book`,

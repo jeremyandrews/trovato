@@ -69,7 +69,7 @@ The roles came from Ritrovo's configuration in Part 2, one file per role in
 `demo/config/`. **People > Roles** (`/admin/people/roles`) lists them with a
 count of permissions and members: `editor` 13, `publisher` 17, `viewer` 2.
 
-![The roles page: each role's permission and member counts](images/part-04/roles.png)
+![The roles page as it ends up once Step 4 and later parts add permissions: each role's permission and member counts](images/part-04/roles.png)
 
 The editor role holds `edit any content` but not
 `publish content`. The publisher role adds the permissions that make something
@@ -228,7 +228,7 @@ RubyConf**. Near the foot of the form, **Move to stage** offers what Bob may do
 from Curated: **Stay on Curated**, **Incoming** or **Live**. Choose **Live** and
 click **Save**.
 
-![Bob's edit form: Move to stage, with Live among the choices](images/part-04/edit-move-bob.png)
+![Bob's edit form for a Curated conference: Move to stage, with Live among the choices](images/part-04/edit-move-bob.png)
 
 ```text
 Done: Conference Garden City RubyConf has been updated.
@@ -287,7 +287,7 @@ public. On this site, an editor's save goes straight to visitors.
 
 Open the conference's **Revisions** tab (`/item/{id}/revisions`):
 
-![The revision history: Alice's save on top, the Part 1 save at the bottom](images/part-04/revisions.png)
+![The revision history as it ends up after this part: every save of it, newest first, the Part 1 save at the bottom](images/part-04/revisions.png)
 
 Each row is one save, newest first, with its date, author, title and log
 message. Alice's reads "City: add the state". If you did Part 3, its two saves

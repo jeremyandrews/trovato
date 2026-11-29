@@ -1,0 +1,1115 @@
+{
+  "accounts": {
+    "admin": "ritrovo-tutorial-pw",
+    "editor_alice": "ritrovo-editor-demo",
+    "publisher_bob": "ritrovo-publisher-demo",
+    "viewer_carol": "ritrovo-viewer-demo",
+    "attendee_dan": "dan-attendee-pw-2026"
+  },
+  "shots": [
+    {
+      "out": "part-01/installer-welcome.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "url": "/",
+      "full": true,
+      "expect": "text=Database migrations applied"
+    },
+    {
+      "out": "part-01/field-management.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "as": "admin",
+      "url": "/admin/structure/types/conference/fields",
+      "full": true,
+      "expect": "text=field_summary"
+    },
+    {
+      "out": "part-01/content-add-form.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "as": "admin",
+      "url": "/admin/content/add/conference",
+      "full": true,
+      "expect": "text=CFP End Date",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        }
+      ]
+    },
+    {
+      "out": "part-01/gather-form.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "as": "admin",
+      "url": "/admin/gather/create",
+      "steps": [
+        {
+          "click": "#add-filter"
+        },
+        {
+          "click": "#add-filter"
+        },
+        {
+          "click": "#add-filter"
+        },
+        {
+          "fill": "input[aria-label=\"Filter field name\"] >> nth=0",
+          "value": "type"
+        },
+        {
+          "select": "select[aria-label=\"Filter operator\"] >> nth=0",
+          "label": "Equals"
+        },
+        {
+          "fill": "input[aria-label=\"Filter value\"] >> nth=0",
+          "value": "conference"
+        },
+        {
+          "fill": "input[aria-label=\"Filter field name\"] >> nth=1",
+          "value": "status"
+        },
+        {
+          "select": "select[aria-label=\"Filter operator\"] >> nth=1",
+          "label": "Equals"
+        },
+        {
+          "fill": "input[aria-label=\"Filter value\"] >> nth=1",
+          "value": "1"
+        },
+        {
+          "fill": "input[aria-label=\"Filter field name\"] >> nth=2",
+          "value": "fields.field_start_date"
+        },
+        {
+          "select": "select[aria-label=\"Filter operator\"] >> nth=2",
+          "label": "Greater than"
+        },
+        {
+          "fill": "input[aria-label=\"Filter value\"] >> nth=2",
+          "value": "current_date"
+        },
+        {
+          "click": "#add-sort"
+        },
+        {
+          "fill": "input[aria-label=\"Sort field name\"]",
+          "value": "fields.field_start_date"
+        },
+        {
+          "select": "select[aria-label=\"Sort direction\"]",
+          "label": "Ascending"
+        },
+        {
+          "fill": "#query_id",
+          "value": "upcoming_conferences"
+        },
+        {
+          "fill": "#label",
+          "value": "Upcoming Conferences"
+        },
+        {
+          "fill": "#description",
+          "value": "Published conferences, soonest first"
+        },
+        {
+          "select": "#display_format",
+          "label": "List of items"
+        },
+        {
+          "fill": "#items_per_page",
+          "value": "25"
+        },
+        {
+          "fill": "#empty_text",
+          "value": "No conferences found."
+        },
+        {
+          "fill": "#canonical_url",
+          "value": "/conferences"
+        },
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        }
+      ],
+      "full": true,
+      "expect": "text=Sort criteria"
+    },
+    {
+      "out": "part-01/conferences-listing.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "as": "admin",
+      "url": "/conferences",
+      "full": true,
+      "expect": "main a:has-text(\"2027\")",
+      "min": 3
+    },
+    {
+      "out": "part-01/pathauto.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "as": "admin",
+      "url": "/admin/config/pathauto",
+      "steps": [
+        {
+          "click": "button:text-is(\"Regenerate aliases for Conference\")",
+          "navigates": true
+        },
+        {
+          "click": "button:text-is(\"Regenerate aliases\")",
+          "navigates": true
+        }
+      ],
+      "full": true,
+      "expect": "text=3 aliases created or updated"
+    },
+    {
+      "out": "part-01/conferences-final.png",
+      "note": "Part 1 shots need a fresh kernel taken through Part 1 (BASE pointed at it), not the finished site. installer-welcome before the installer runs; conferences-listing after the alias and before the Pathauto pattern; the rest at the end of Part 1.",
+      "as": "admin",
+      "url": "/conferences",
+      "full": true,
+      "expect": "main a[href=\"/conferences/rustconf-2027\"]"
+    },
+    {
+      "out": "part-02/cron-report.png",
+      "as": "admin",
+      "url": "/admin/reports/cron",
+      "expect": "text=tap_cron:ritrovo_importer",
+      "clip": "section.admin-card:has(#cron-last-run)",
+      "note": "Only the Last run panel: the finished site has dropped CRON_INTERVAL_SECS (Part 8), so its Built-in scheduler panel no longer reads as Part 2 says."
+    },
+    {
+      "out": "part-02/plugin-list.png",
+      "as": "admin",
+      "url": "/admin/plugins",
+      "full": true,
+      "expect": "text=ritrovo_importer"
+    },
+    {
+      "out": "part-02/importer-status.png",
+      "as": "admin",
+      "url": "/admin/config/importer",
+      "full": true,
+      "expect": "text=Jobs waiting in the import queue"
+    },
+    {
+      "out": "part-02/admin-content.png",
+      "as": "admin",
+      "url": "/admin/content?type=conference",
+      "full": true,
+      "expect": "tbody tr",
+      "min": 20
+    },
+    {
+      "out": "part-02/conferences.png",
+      "url": "/conferences",
+      "full": true,
+      "expect": "text=View details",
+      "min": 5
+    },
+    {
+      "out": "part-03/front-page.png",
+      "url": "/",
+      "full": true,
+      "expect": "#tile-topic_cloud"
+    },
+    {
+      "out": "part-03/conference-page.png",
+      "url": "/item/031e0e55-59d2-4f4c-a2e2-81c50bce5b62",
+      "full": true,
+      "expect": "text=Ada Okonkwo"
+    },
+    {
+      "out": "part-03/speaker-page.png",
+      "url": "/speakers/ada-okonkwo",
+      "full": true,
+      "expect": "a:text-is(\"RustConf 2027\")"
+    },
+    {
+      "out": "part-03/conferences-germany.png",
+      "url": "/conferences?fields.field_topics=&fields.field_country=Germany&fields.field_online=&fields.field_language=&op=",
+      "full": true,
+      "expect": "text=View details",
+      "min": 2
+    },
+    {
+      "out": "part-03/topic-infrastructure.png",
+      "url": "/topics/infrastructure",
+      "full": true,
+      "expect": "text=View details",
+      "min": 2
+    },
+    {
+      "out": "part-03/city-munich.png",
+      "url": "/location/Germany/Munich",
+      "full": true,
+      "expect": "text=View details",
+      "min": 1
+    },
+    {
+      "out": "part-03/tiles-admin.png",
+      "as": "admin",
+      "url": "/admin/structure/tiles",
+      "full": true,
+      "expect": "tbody tr",
+      "min": 9
+    },
+    {
+      "out": "part-03/tile-speakers.png",
+      "url": "/",
+      "clip": "#tile-sidebar_speakers",
+      "expect": "#tile-sidebar_speakers li",
+      "min": 3
+    },
+    {
+      "out": "part-03/menu-main.png",
+      "as": "admin",
+      "url": "/admin/structure/menus/main",
+      "full": true,
+      "expect": "text=Similar"
+    },
+    {
+      "out": "part-03/file-detail.png",
+      "as": "admin",
+      "url": "/admin/content/files/01a225b0-9a0d-771c-97e5-736514238ef5",
+      "full": true,
+      "expect": "text=Public URL"
+    },
+    {
+      "out": "part-03/site-settings.png",
+      "as": "admin",
+      "url": "/admin/config/site",
+      "clip": "fieldset:has(legend:text-is(\"Front page\"))",
+      "expect": "text=Default front page"
+    },
+    {
+      "out": "part-03/front-page-final.png",
+      "url": "/",
+      "full": true,
+      "expect": "#tile-sidebar_speakers li",
+      "min": 3
+    },
+    {
+      "out": "part-04/people-add.png",
+      "as": "admin",
+      "url": "/admin/people/add",
+      "full": true,
+      "expect": "text=Create user",
+      "steps": [
+        {
+          "fill": "#name",
+          "value": "editor_alice"
+        },
+        {
+          "fill": "#mail",
+          "value": "editor_alice@ritrovo.example"
+        },
+        {
+          "fill": "#password",
+          "value": "ritrovo-editor-demo"
+        },
+        {
+          "check": "#status"
+        },
+        {
+          "check": "[id=\"role_0193a5a0-0002-7000-8000-000000000002\"]"
+        },
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        }
+      ]
+    },
+    {
+      "out": "part-04/people-list.png",
+      "as": "admin",
+      "url": "/admin/people",
+      "full": true,
+      "expect": "text=viewer_carol"
+    },
+    {
+      "out": "part-04/roles.png",
+      "as": "admin",
+      "url": "/admin/people/roles",
+      "full": true,
+      "expect": "text=publisher"
+    },
+    {
+      "out": "part-04/permissions.png",
+      "as": "admin",
+      "url": "/admin/people/permissions",
+      "full": true,
+      "expect": "text=Declared by",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        }
+      ]
+    },
+    {
+      "out": "part-04/who-can.png",
+      "as": "admin",
+      "url": "/admin/people/who-can?path=/admin/people/permissions",
+      "full": true,
+      "expect": "text=administer users"
+    },
+    {
+      "out": "part-04/stages.png",
+      "as": "admin",
+      "url": "/admin/structure/stages",
+      "full": true,
+      "expect": "text=Legal Review"
+    },
+    {
+      "out": "part-04/content-move-alice.png",
+      "as": "editor_alice",
+      "url": "/admin/content?q=Garden+City+RubyConf",
+      "full": true,
+      "expect": "tbody input[name=\"ids[]\"]",
+      "steps": [
+        {
+          "check": "tbody input[name=\"ids[]\"] >> nth=0"
+        },
+        {
+          "select": "#action",
+          "label": "Move selected to stage"
+        },
+        {
+          "select": "#stage",
+          "label": "Curated"
+        }
+      ]
+    },
+    {
+      "out": "part-04/edit-move-bob.png",
+      "as": "publisher_bob",
+      "url": "/admin/content/80beda1b-f425-4aea-919b-be68a304228b/edit",
+      "full": true,
+      "expect": "text=Move to stage",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        },
+        {
+          "eval": "(() => { const l = [...document.querySelectorAll('label')].find((x) => x.textContent.trim() === 'Move to stage'); const s = l.closest('.form-item').querySelector('select'); s.size = s.options.length; })()"
+        }
+      ],
+      "note": "Mobile Makers, a conference on Curated: Garden City RubyConf is already Live on the finished site. The eval opens the Move to stage list so its choices show."
+    },
+    {
+      "out": "part-04/editorial-bob.png",
+      "as": "publisher_bob",
+      "url": "/admin/content/editorial?stage=curated",
+      "full": true,
+      "expect": "text=Publish to Live"
+    },
+    {
+      "out": "part-04/revisions.png",
+      "as": "editor_alice",
+      "url": "/item/01a225a7-169e-74be-be79-4036991e6fea/revisions",
+      "full": true,
+      "expect": "text=Created via admin UI"
+    },
+    {
+      "out": "part-04/compare.png",
+      "as": "editor_alice",
+      "url": "/item/01a225a7-169e-74be-be79-4036991e6fea/revisions",
+      "full": true,
+      "expect": "text=Portland, Oregno",
+      "steps": [
+        {
+          "check": "input[name=from] >> nth=4"
+        },
+        {
+          "check": "input[name=to] >> nth=3"
+        },
+        {
+          "click": "button:text-is(\"Compare selected\")",
+          "navigates": true
+        }
+      ]
+    },
+    {
+      "out": "part-04/lock-bob.png",
+      "as": "publisher_bob",
+      "url": "/admin/content",
+      "full": true,
+      "expect": "text=is editing this item",
+      "steps": [
+        {
+          "openAs": "editor_alice",
+          "url": "/admin/content/01a225a7-169e-74be-be79-4036991e6fea/edit"
+        },
+        {
+          "goto": "/admin/content/01a225a7-169e-74be-be79-4036991e6fea/edit"
+        },
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        }
+      ],
+      "note": "Bob starts on the content list so that Alice opens the form first and holds the lock; then Bob opens it. RustConf 2027 must not be locked by anyone else when the shot starts."
+    },
+    {
+      "out": "part-04/latest.png",
+      "as": "editor_alice",
+      "url": "/item/01a225a7-169e-74be-be79-4036991e6fea/latest",
+      "full": true,
+      "expect": "text=This draft is ahead",
+      "note": "Needs a draft of RustConf 2027 waiting: save one as Alice, take latest, moderated and audit, then publish it as Bob."
+    },
+    {
+      "out": "part-04/moderated.png",
+      "as": "publisher_bob",
+      "url": "/admin/content/moderated",
+      "full": true,
+      "expect": "text=RustConf 2027",
+      "note": "Needs the waiting draft, as for latest.png."
+    },
+    {
+      "out": "part-04/audit.png",
+      "as": "admin",
+      "url": "/admin/reports/audit",
+      "full": true,
+      "expect": "text=moderation_state=draft"
+    },
+    {
+      "out": "part-05/submit-step1.png",
+      "as": "viewer_carol",
+      "url": "/conferences/submit",
+      "steps": [
+        {
+          "fill": "#sub-name",
+          "value": "Trieste Rust Day 2027"
+        },
+        {
+          "fill": "#sub-url",
+          "value": "https://example.com/trieste-rust"
+        },
+        {
+          "fill": "#sub-start",
+          "value": "2027-05-08"
+        },
+        {
+          "fill": "#sub-end",
+          "value": "2027-05-10"
+        },
+        {
+          "fill": "#sub-city",
+          "value": "Trieste"
+        },
+        {
+          "fill": "#sub-country",
+          "value": "Italy"
+        }
+      ],
+      "expect": "p.ritrovo-progress:has-text('Step 1 of 3')"
+    },
+    {
+      "out": "part-05/submit-errors.png",
+      "as": "viewer_carol",
+      "url": "/conferences/submit",
+      "steps": [
+        {
+          "eval": "document.querySelector('form.ritrovo-submit-form').noValidate = true"
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        }
+      ],
+      "expect": "main :text('Give the conference a name.')"
+    },
+    {
+      "out": "part-05/submit-step2.png",
+      "as": "viewer_carol",
+      "url": "/conferences/submit",
+      "steps": [
+        {
+          "fill": "#sub-name",
+          "value": "Trieste Rust Day 2027"
+        },
+        {
+          "fill": "#sub-url",
+          "value": "https://example.com/trieste-rust"
+        },
+        {
+          "fill": "#sub-start",
+          "value": "2027-05-08"
+        },
+        {
+          "fill": "#sub-end",
+          "value": "2027-05-10"
+        },
+        {
+          "fill": "#sub-city",
+          "value": "Trieste"
+        },
+        {
+          "fill": "#sub-country",
+          "value": "Italy"
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        },
+        {
+          "fill": "#sub-cfp-url",
+          "value": "https://example.com/trieste-rust/cfp"
+        },
+        {
+          "fill": "#sub-cfp-end",
+          "value": "2027-06-01"
+        },
+        {
+          "fill": "#sub-description",
+          "value": "First paragraph.\n\nSecond paragraph."
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        }
+      ],
+      "expect": "main :text('A CFP cannot close after the event it is for.')"
+    },
+    {
+      "out": "part-05/submit-review.png",
+      "as": "viewer_carol",
+      "url": "/conferences/submit",
+      "steps": [
+        {
+          "fill": "#sub-name",
+          "value": "Trieste Rust Day 2027"
+        },
+        {
+          "fill": "#sub-url",
+          "value": "https://example.com/trieste-rust"
+        },
+        {
+          "fill": "#sub-start",
+          "value": "2027-05-08"
+        },
+        {
+          "fill": "#sub-end",
+          "value": "2027-05-10"
+        },
+        {
+          "fill": "#sub-city",
+          "value": "Trieste"
+        },
+        {
+          "fill": "#sub-country",
+          "value": "Italy"
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        },
+        {
+          "fill": "#sub-cfp-url",
+          "value": "https://example.com/trieste-rust/cfp"
+        },
+        {
+          "fill": "#sub-cfp-end",
+          "value": "2027-06-01"
+        },
+        {
+          "fill": "#sub-description",
+          "value": "First paragraph.\n\nSecond paragraph."
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        },
+        {
+          "fill": "#sub-cfp-end",
+          "value": "2027-03-01"
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        }
+      ],
+      "expect": "main button:has-text('Submit this conference')"
+    },
+    {
+      "out": "part-05/submit-thanks.png",
+      "as": "viewer_carol",
+      "url": "/conferences/submit",
+      "steps": [
+        {
+          "fill": "#sub-name",
+          "value": "Trieste Rust Day 2027"
+        },
+        {
+          "fill": "#sub-url",
+          "value": "https://example.com/trieste-rust"
+        },
+        {
+          "fill": "#sub-start",
+          "value": "2027-05-08"
+        },
+        {
+          "fill": "#sub-end",
+          "value": "2027-05-10"
+        },
+        {
+          "fill": "#sub-city",
+          "value": "Trieste"
+        },
+        {
+          "fill": "#sub-country",
+          "value": "Italy"
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        },
+        {
+          "fill": "#sub-cfp-url",
+          "value": "https://example.com/trieste-rust/cfp"
+        },
+        {
+          "fill": "#sub-cfp-end",
+          "value": "2027-06-01"
+        },
+        {
+          "fill": "#sub-description",
+          "value": "First paragraph.\n\nSecond paragraph."
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        },
+        {
+          "fill": "#sub-cfp-end",
+          "value": "2027-03-01"
+        },
+        {
+          "click": "form.ritrovo-submit-form button[type=submit]",
+          "navigates": true
+        },
+        {
+          "click": "main button:has-text('Submit this conference')",
+          "navigates": true
+        }
+      ],
+      "expect": "main :text('has been sent to the editors')"
+    },
+    {
+      "out": "part-05/content-submission.png",
+      "as": "editor_alice",
+      "url": "/admin/content",
+      "expect": "table tbody tr:first-child:has-text('Trieste Rust Day 2027'):has-text('viewer_carol'):has-text('Unpublished')"
+    },
+    {
+      "out": "part-05/submission-alice.png",
+      "as": "editor_alice",
+      "url": "/admin/content",
+      "steps": [
+        {
+          "click": "table tbody tr:first-child th a",
+          "navigates": true
+        },
+        {
+          "click": "a.local-tasks__link:has-text('View')",
+          "navigates": true
+        }
+      ],
+      "expect": "h1:has-text('Trieste Rust Day 2027')"
+    },
+    {
+      "out": "part-05/blocks-widget.png",
+      "as": "admin",
+      "url": "/admin/content/8009a0ee-c6f8-4d5b-a490-1ca8f14f9858/edit",
+      "steps": [
+        {
+          "waitFor": ".form-item--blocks .codex-editor"
+        }
+      ],
+      "clip": ".form-item--blocks"
+    },
+    {
+      "out": "part-05/formats.png",
+      "as": "admin",
+      "url": "/admin/config/formats",
+      "expect": "main :text('Filtered HTML')"
+    },
+    {
+      "out": "part-05/cfps.png",
+      "url": "/cfps",
+      "expect": "main :text('RustConf 2027')"
+    },
+    {
+      "out": "part-05/cfp-badge.png",
+      "url": "/conferences/trieste-rust-day-2027",
+      "expect": "main :text('CFP Open')"
+    },
+    {
+      "out": "part-05/item-add.png",
+      "as": "admin",
+      "url": "/admin/content/add/conference",
+      "expect": "main form",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        }
+      ]
+    },
+    {
+      "out": "part-06/bio.png",
+      "as": "attendee_dan",
+      "url": "/user/bio",
+      "expect": "main :text('Rust developer in Lyon. First EuroRust this year.')"
+    },
+    {
+      "out": "part-06/passkeys.png",
+      "as": "attendee_dan",
+      "url": "/user/passkeys",
+      "expect": "#register-passkey"
+    },
+    {
+      "out": "part-06/sessions.png",
+      "as": "attendee_dan",
+      "url": "/user/sessions",
+      "expect": "main :text('(this device)')"
+    },
+    {
+      "out": "part-06/subscriptions.png",
+      "as": "attendee_dan",
+      "url": "/user/01a225ba-406c-7379-a98a-cb2438100b4a/subscriptions",
+      "expect": "main :text('EuroRust 2027')"
+    },
+    {
+      "out": "part-06/comment-thread.png",
+      "as": "viewer_carol",
+      "url": "/conferences/eurorust-2027",
+      "expect": "main :text('Yes! Train from Lyon Part-Dieu')"
+    },
+    {
+      "out": "part-06/registration-mode.png",
+      "as": "admin",
+      "url": "/admin/config/site",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        }
+      ],
+      "expect": "input[type=radio][value=approval]:checked"
+    },
+    {
+      "out": "part-06/email-delivery.png",
+      "as": "admin",
+      "url": "/admin/config/site",
+      "clip": "fieldset:has(> legend:text-is('Email delivery'))",
+      "expect": "main :text('not configured')"
+    },
+    {
+      "out": "part-06/type-comment-settings.png",
+      "as": "admin",
+      "url": "/admin/structure/types/conference/edit",
+      "clip": "fieldset:has(> legend:text-is('Comment settings'))"
+    },
+    {
+      "out": "part-06/admin-comments.png",
+      "as": "admin",
+      "url": "/admin/content/comments",
+      "expect": "main :text('Yes! Train from Lyon')"
+    },
+    {
+      "out": "part-06/user-active.png",
+      "as": "admin",
+      "url": "/admin/people/01a225ba-406c-7379-a98a-cb2438100b4a/edit",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        }
+      ]
+    },
+    {
+      "out": "part-06/register-pending.png",
+      "url": "/user/register",
+      "steps": [
+        {
+          "fill": "#username",
+          "value": "a16c_shot_attendee"
+        },
+        {
+          "fill": "#mail",
+          "value": "a16c-shot@attendee.example"
+        },
+        {
+          "fill": "#password",
+          "value": "a16c-shot-attendee-pw"
+        },
+        {
+          "fill": "#confirm_password",
+          "value": "a16c-shot-attendee-pw"
+        },
+        {
+          "click": "form button#op",
+          "navigates": true
+        }
+      ],
+      "expect": "main :text('pending approval')"
+    },
+    {
+      "out": "part-06/people-blocked.png",
+      "as": "admin",
+      "url": "/admin/people",
+      "expect": "tr:has-text('attendee_dan'):has-text('Blocked')"
+    },
+    {
+      "out": "part-07/languages.png",
+      "as": "admin",
+      "url": "/admin/config/languages",
+      "expect": "main :text('Italiano')"
+    },
+    {
+      "out": "part-07/italian-front.png",
+      "url": "/it/",
+      "expect": "main :text('Tutte le conferenze')"
+    },
+    {
+      "out": "part-07/italian-conference.png",
+      "url": "/it/conferenze/rustlab-firenze-2026",
+      "expect": "h1:has-text('RustLab Firenze 2026')"
+    },
+    {
+      "out": "part-07/translations-queue.png",
+      "as": "admin",
+      "url": "/admin/content/translations",
+      "expect": "main a:has-text('Translate into it')",
+      "min": 5
+    },
+    {
+      "out": "part-07/translate-screen.png",
+      "as": "admin",
+      "url": "/admin/content/01a225a7-1752-702b-b225-7e6106a41579/translate/it",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        },
+        {
+          "fill": "#title",
+          "value": "EuroRust 2027 a Parigi"
+        },
+        {
+          "fill": "#field_city",
+          "value": "Parigi"
+        },
+        {
+          "fill": "#field_country",
+          "value": "Francia"
+        },
+        {
+          "fill": "#field_summary",
+          "value": "Rust in Europa, due giorni di talk."
+        },
+        {
+          "eval": "document.activeElement && document.activeElement.blur()"
+        }
+      ],
+      "expect": "main :text('Original:')",
+      "min": 3
+    },
+    {
+      "out": "part-07/italian-listing.png",
+      "url": "/it/conferenze",
+      "expect": "main a:has-text('View details')",
+      "min": 3
+    },
+    {
+      "out": "part-08/performance-cleared.png",
+      "as": "admin",
+      "url": "/admin/config/performance",
+      "steps": [
+        {
+          "click": "#cache_clear_form button#op",
+          "navigates": true
+        }
+      ],
+      "expect": "main :text('Caches cleared')"
+    },
+    {
+      "out": "part-08/site-log.png",
+      "as": "admin",
+      "url": "/admin/reports/log?q=AI+provider+call+failed",
+      "expect": "main td:text('AI provider call failed')",
+      "min": 10
+    },
+    {
+      "out": "part-08/status-report.png",
+      "as": "admin",
+      "url": "/admin/reports/status",
+      "expect": "main :text('Sent over plain HTTP')"
+    },
+    {
+      "out": "part-08/cron-report.png",
+      "as": "admin",
+      "url": "/admin/reports/cron",
+      "expect": "main :text('every 300 seconds')"
+    },
+    {
+      "out": "part-08/redirect-add.png",
+      "as": "admin",
+      "url": "/admin/config/redirects/add",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        },
+        {
+          "fill": "#source",
+          "value": "/conferences/wasmcon-online-2027"
+        },
+        {
+          "fill": "#destination",
+          "value": "/conferences/wasmcon-2027"
+        },
+        {
+          "eval": "document.activeElement && document.activeElement.blur()"
+        }
+      ],
+      "expect": "#status_code"
+    },
+    {
+      "out": "part-08/maintenance-on.png",
+      "as": "admin",
+      "url": "/admin/config/site",
+      "base_note": "BASE=http://localhost:3001 (a throwaway restore copy, Part 8 Step 4)",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        },
+        {
+          "check": "#site_maintenance_form input[type=checkbox]"
+        },
+        {
+          "click": "#site_maintenance_form button[type=submit]",
+          "navigates": true
+        }
+      ],
+      "expect": "main :text('The site is in maintenance mode.')"
+    },
+    {
+      "out": "part-08/maintenance-visitor.png",
+      "url": "/conferences",
+      "status": 503,
+      "base_note": "BASE=http://localhost:3001, after maintenance-on.png",
+      "expect": "body :text('maintenance')"
+    },
+    {
+      "out": "part-09/search-results.png",
+      "url": "/search?q=rust",
+      "expect": "main :text('results for')"
+    },
+    {
+      "out": "part-09/field-weights.png",
+      "as": "admin",
+      "url": "/admin/structure/types/conference/search",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        }
+      ],
+      "expect": "main :text('Description')"
+    },
+    {
+      "out": "part-09/search-report.png",
+      "as": "admin",
+      "url": "/admin/reports/search",
+      "expect": "main :text('Top queries')"
+    },
+    {
+      "out": "part-09/ai-providers.png",
+      "as": "admin",
+      "url": "/admin/system/ai-providers",
+      "expect": "main :text('RITROVO_OPENAI_API_KEY (not set)')",
+      "width": 1500
+    },
+    {
+      "out": "part-09/site-log-ai.png",
+      "as": "admin",
+      "url": "/admin/reports/log",
+      "steps": [
+        {
+          "fill": "#q",
+          "value": "AI provider"
+        },
+        {
+          "click": "#list-filter button#op",
+          "navigates": true
+        }
+      ],
+      "expect": "main td:text('AI provider call failed')",
+      "min": 5,
+      "width": 1440
+    },
+    {
+      "out": "part-09/ai-budgets.png",
+      "as": "admin",
+      "url": "/admin/system/ai-budgets",
+      "steps": [
+        {
+          "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => e.style.position = 'static')"
+        },
+        {
+          "eval": "for (let e = document.querySelector('.table-scroll'); e && e !== document.body; e = e.parentElement) e.style.maxWidth = 'none'"
+        }
+      ],
+      "expect": "main th:text-is('authenticated')",
+      "width": 1920
+    },
+    {
+      "out": "part-09/ai-assist-unavailable.png",
+      "as": "admin",
+      "url": "/admin/content/01a225a7-1752-702b-b225-7e6106a41579/edit",
+      "full": false,
+      "steps": [
+        {
+          "click": "button.ai-assist-btn[data-field=field_summary]"
+        },
+        {
+          "click": ".ai-assist-popover button[data-op=shorten]"
+        },
+        {
+          "waitFor": ".ai-assist-popover .ai-assist-error"
+        },
+        {
+          "eval": "document.querySelector('.ai-assist-popover').scrollIntoView({block: 'center'})"
+        }
+      ],
+      "expect": ".ai-assist-error:text('AI is temporarily unavailable')"
+    },
+    {
+      "out": "part-09/chat-tile.png",
+      "as": "admin",
+      "url": "/conferences",
+      "clip": "#tile-ask_ritrovo",
+      "steps": [
+        {
+          "fill": "#chat-input-ask_ritrovo",
+          "value": "Rust"
+        },
+        {
+          "click": "#chat-form-ask_ritrovo button[type=submit]"
+        },
+        {
+          "waitFor": "#chat-messages-ask_ritrovo :text('temporarily unavailable')"
+        }
+      ],
+      "width": 1440
+    },
+    {
+      "out": "part-09/assistant.png",
+      "as": "admin",
+      "url": "/ai/assistant/ritrovo_conference/01a225a7-1752-702b-b225-7e6106a41579",
+      "steps": [
+        {
+          "click": "button.assistant__suggestion:has-text('Which Rust conferences are coming up?')"
+        },
+        {
+          "click": "button#send"
+        },
+        {
+          "waitFor": "main :text('AI is temporarily unavailable')"
+        }
+      ]
+    }
+  ]
+}

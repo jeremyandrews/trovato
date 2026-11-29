@@ -18,7 +18,7 @@ subject they care about.
 Open `http://localhost:3000/` in a private window, so you see what a visitor
 sees.
 
-![The front page: the intro, the upcoming conferences and the tiles under them](images/part-03/front-page.png)
+![The front page as it is at the end of the tutorial: the intro, the upcoming conferences and the tiles under them, with no Comments section and with the Speakers tile from Step 5](images/part-03/front-page.png)
 
 From the top: the header with the brand and the main menu (Conferences,
 Speakers, Call for Papers, Topics, Similar), the introduction "Find your next
@@ -378,7 +378,7 @@ In the test run, `/location/Germany` showed 5 cards and
 A tile is a box placed in a region of the page. Open **Structure > Tiles**
 (`/admin/structure/tiles`).
 
-![The tiles screen: nine tiles grouped by region](images/part-03/tiles-admin.png)
+![The tiles screen: the nine tiles grouped by region, and the Speakers tile you add later in this step](images/part-03/tiles-admin.png)
 
 The nine tiles come from `demo/config/tile.*.yml`:
 
@@ -542,7 +542,7 @@ its details and alternative text." Your file is listed with its type, size,
 owner and the Status Permanent. Click **View** followed by your file's name, on
 its row.
 
-![A file's page, with its alternative text and details](images/part-03/file-detail.png)
+![A file's page, with its alternative text, here already set, and details](images/part-03/file-detail.png)
 
 The page shows an empty **Alternative text** box whose hint starts "Not set.",
 and the file's details: Filename, MIME Type, Size, URI, Public URL and more. Now
