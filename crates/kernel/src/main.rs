@@ -285,10 +285,11 @@ enum ConfigAction {
 enum MailAction {
     /// Show one blog's sending limits, or set its own in place of the
     /// network's `MAIL_BLOG_*_LIMIT` defaults. A limit not given keeps what
-    /// the blog has; 0 means no limit.
+    /// the blog has; 0 means no limit. With no blog named, list the blogs'
+    /// machine names.
     Limits {
         /// The blog's machine name.
-        blog: String,
+        blog: Option<String>,
         /// Bulk mail per hour.
         #[arg(long)]
         hourly: Option<u32>,
@@ -309,6 +310,11 @@ enum MailAction {
         /// A note kept with it: who asked, a ticket number.
         #[arg(long)]
         detail: Option<String>,
+    },
+    /// Say whether an address is on the suppression list, and why.
+    Suppressed {
+        /// The address.
+        address: String,
     },
     /// Take an address off the suppression list, whatever put it there.
     Unsuppress {
@@ -1837,7 +1843,6 @@ async fn find_user_and_role(
 /// status waits for a restart; everything else an import writes does not.
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
-/// `trovato cache clear`.
 /// Run a `trovato mail` command, through the kernel's own write functions
 /// (`services::mail_worker`), each change written to the site log.
 async fn run_mail_command(action: MailAction) -> Result<()> {
@@ -1854,12 +1859,27 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
             transactional_hourly,
             clear,
         } => {
+            let changing =
+                clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
+            let Some(blog) = blog else {
+                if changing {
+                    anyhow::bail!("name the blog whose limits to change");
+                }
+                let blogs: Vec<(String, String)> =
+                    sqlx::query_as("SELECT machine_name, name FROM tenant ORDER BY machine_name")
+                        .fetch_all(&pool)
+                        .await
+                        .context("failed to list the blogs")?;
+                println!("Blogs, by machine name:");
+                for (machine_name, name) in blogs {
+                    println!("  {machine_name}  ({name})");
+                }
+                return Ok(());
+            };
             let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &blog)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
             let mut limits = mail_worker::blog_mail_limits(&pool, tenant.id).await?;
-            let changing =
-                clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
             if clear {
                 limits = BlogMailLimits::default();
             }
@@ -1883,7 +1903,9 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
                 None if default == 0 => "no limit (network default)".to_string(),
                 None => format!("{default} (network default)"),
             };
-            println!("Mail limits for '{blog}':");
+            println!(
+                "Mail limits for '{blog}' (network defaults as this shell's MAIL_BLOG_* settings give them):"
+            );
             println!(
                 "  bulk per hour:          {}",
                 shown(limits.hourly, config.mail.blog_hourly_limit)
@@ -1901,19 +1923,38 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
             );
         }
         MailAction::Suppress { address, detail } => {
-            let added = mail_worker::suppress_address(&pool, &address, detail.as_deref()).await?;
+            let done = mail_worker::suppress_address(&pool, &address, detail.as_deref()).await?;
             let address = mail_worker::suppression_address(&address)?;
-            if added {
+            if done == mail_worker::Suppressed::Already {
+                println!(
+                    "{address} already gets no mail (a hard bounce or an earlier suppress); \
+                     left as it was, without the note."
+                );
+            } else {
                 system_log::record_info(
                     &pool,
                     "config",
                     "mail address suppressed",
-                    &[("address", &address), ("source", "cli")],
+                    &[
+                        ("address", &mail_worker::masked_address(&address)),
+                        ("source", "cli"),
+                    ],
                 )
                 .await;
-                println!("No blog will mail {address} any more.");
-            } else {
-                println!("{address} was already suppressed; left as it was.");
+                if done == mail_worker::Suppressed::Widened {
+                    println!(
+                        "{address} was suppressed for a complaint (bulk mail only); no blog \
+                         will send it any mail now."
+                    );
+                } else {
+                    println!("No blog will mail {address} any more.");
+                }
+            }
+        }
+        MailAction::Suppressed { address } => {
+            match mail_worker::suppression_reason(&pool, &address).await? {
+                Some(reason) => println!("{address} is suppressed: {reason}."),
+                None => println!("{address} is not suppressed."),
             }
         }
         MailAction::Unsuppress { address } => {
@@ -1925,7 +1966,7 @@ async fn run_mail_command(action: MailAction) -> Result<()> {
                         "config",
                         "mail address unsuppressed",
                         &[
-                            ("address", &address),
+                            ("address", &mail_worker::masked_address(&address)),
                             ("reason", &reason),
                             ("source", "cli"),
                         ],
@@ -1983,6 +2024,7 @@ async fn run_locale_command(action: LocaleAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato cache clear`.
 async fn run_cache_command(action: CacheAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {

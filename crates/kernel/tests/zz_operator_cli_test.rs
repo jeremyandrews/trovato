@@ -1652,3 +1652,82 @@ async fn mail_suppress_and_unsuppress_change_the_suppression_list() {
     .unwrap();
     assert_eq!(logged, 2, "one suppress and one unsuppress");
 }
+
+/// A complaint stops bulk mail only; `suppress` on such an address widens it
+/// to all mail, and `suppressed` says why an address is on the list. A note
+/// with a control character is refused. The site log keeps the address
+/// masked.
+#[tokio::test]
+async fn mail_suppress_widens_a_complaint_and_suppressed_reads_the_list() {
+    let db = migrated("cli_mail_widen").await;
+    sqlx::query(
+        "INSERT INTO mail_suppression (address, reason) VALUES ('fan@example.com', 'complaint')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("complaint"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppress", "FAN@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("any mail now"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "nobody@example.com"], "").await;
+    assert!(ran.stdout.contains("is not suppressed"), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "suppress", "x@example.com", "--detail", "a\u{7}b"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let logged: Vec<String> = sqlx::query_scalar(
+        "SELECT context::text FROM system_log WHERE message = 'mail address suppressed'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("F***@example.com"), "masked: {logged:?}");
+}
+
+/// Limits written by hand before B341 are read key by key, as the workers
+/// read them, so a merge keeps a good key beside a bad one; with no blog
+/// named, `limits` lists the blogs.
+#[tokio::test]
+async fn mail_limits_merge_keeps_a_hand_written_limit() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_legacy").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Old blog', 'old_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"mail_limits": {"hourly": 200, "daily": "1000"}}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "old_blog", "--transactional-hourly", "5"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            hourly: Some(200),
+            daily: None,
+            transactional_hourly: Some(5)
+        },
+        "the enforced hourly limit survives; the unreadable daily one was never enforced"
+    );
+    let ran = run(&db.url(), &["mail", "limits"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("old_blog  (Old blog)"), "{}", ran.all());
+}

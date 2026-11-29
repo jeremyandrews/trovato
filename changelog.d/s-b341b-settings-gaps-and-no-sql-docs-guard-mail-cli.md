@@ -11,3 +11,10 @@ blog, a valid address, a short note without control characters), leaves the
 rest of the blog's data alone, and writes the change to the site log. These
 are network settings with no blog admin page to belong on, which is why they
 are commands.
+
+`trovato mail limits` with no blog lists the blogs by machine name, and
+`trovato mail suppressed <address>` says whether and why an address is on the
+list. Limits written by hand before this are read key by key, as the workers
+read them, so changing one limit keeps the others. `suppress` on an address
+that is there for a complaint, which stops bulk mail only, widens it to all
+mail. The site log keeps suppressed addresses masked.

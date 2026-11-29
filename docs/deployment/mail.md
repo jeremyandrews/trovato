@@ -84,14 +84,17 @@ queued with the reason on it and goes when the window allows.
 name:
 
 ```bash
+trovato mail limits                      # list the blogs by machine name
 trovato mail limits some_blog --hourly 200 --daily 1000 --transactional-hourly 100
 trovato mail limits some_blog            # show what applies, and where it comes from
 trovato mail limits some_blog --clear    # back to the network defaults
 ```
 
 A limit not given keeps what the blog had, and 0 means no limit for that
-blog. The change is written to the site log, and workers pick it up within a
-minute. These are network settings, so they are on the command line of the
+blog. The defaults it shows are the `MAIL_BLOG_*` settings of the shell it
+runs in, so run it with the servers' settings. The change is written to the
+site log. Workers apply new limits within a minute; mail already held goes
+when its one minute hold ends, so within about two. These are network settings, so they are on the command line of the
 network's operator rather than on any one blog's admin pages.
 
 The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
@@ -101,8 +104,9 @@ The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
 
 Suppression is network wide: an address that hard bounced for one blog is not
 mailed by any. A hard bounce stops all mail to the address; a spam complaint
-stops bulk mail only, so the member can still reset their password. The
-suppression list is in `mail_suppression`.
+stops bulk mail only, so the member can still reset their password.
+`trovato mail suppressed <address>` says whether an address is on the
+suppression list, and why.
 
 The bounce webhook that fills it from the provider arrives in the second part
 of BG18; until then, suppress an address with the command line:
@@ -113,8 +117,10 @@ trovato mail unsuppress someone@example.com
 ```
 
 `suppress` stops all mail to the address from every blog, as a hard bounce
-does; `unsuppress` takes it off the list again, whatever put it there. Both
-are written to the site log.
+does; an address already on the list for a complaint (bulk mail only) is
+widened to all mail. `unsuppress` takes it off the list again, whatever put it
+there. Both are written to the site log with the address masked
+(`s***@example.com`), so the log is not a second copy of the list.
 
 ## Retention and personal data
 

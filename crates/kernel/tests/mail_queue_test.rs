@@ -999,10 +999,11 @@ fn an_address_suppressed_by_hand_is_not_mailed() {
         let mail = outbox(&app.db, sink.port, MailConfig::default());
         let tenant = blog(&app.db, None).await;
         let to = address("byhand");
-        assert!(
+        assert_eq!(
             mail_worker::suppress_address(&app.db, &to, Some("asked by support"))
                 .await
-                .unwrap()
+                .unwrap(),
+            mail_worker::Suppressed::Added
         );
         let pool = app.db.clone();
         let cleanup = to.clone();
