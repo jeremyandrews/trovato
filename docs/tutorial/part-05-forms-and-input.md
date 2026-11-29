@@ -105,22 +105,11 @@ id as well; a plugin route like this one carries the token only.
 
 ## Step 2: Where it lands
 
-Look at the row the form wrote:
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select i.status, sc.machine_name, i.fields->'field_description'
-   from item i join stage_config sc on sc.tag_id = i.stage_id
-   where i.title = 'Trieste Rust Day 2027'"
-```
-
-```text
-0|incoming|"First paragraph.\n\nSecond paragraph."
-```
-
-The submission is on Incoming and not published (status `0`), and its
-description is a plain string.
-The plugin writes the row with SQL, so it has no revision and no audit entry.
+The plugin writes the row itself rather than through the kernel's save path
+(see "Thank you" above: the submission arrived on Incoming, unpublished), so
+it carries no revision and no audit entry, and its description is stored as a
+plain string rather than through the block editor's structured format
+(Alice's view, below, shows what that means for how it renders).
 
 Carol cannot see what she sent: `/item/{id}` is "Page not found" for her,
 because Incoming is internal.

@@ -240,13 +240,15 @@ docker run -d --name ritrovo-restore-kernel --network ritrovo -p 3001:3000 \
 
 ```bash
 curl -s http://localhost:3001/health/ready
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc "select count(*) from item"
-docker exec ritrovo-restore-postgres psql -U trovato ritrovo -Atc "select count(*) from item"
 ```
 
-**Verify:** The two counts match. <http://localhost:3001/conferences> shows the same conferences.
+**Verify:** <http://localhost:3001/conferences> shows the same conferences.
 
 `[UI]` Sign in on <http://localhost:3001> as `admin`. Signing in on 3001 signs you out of 3000, and back.
+
+`[UI]` Compare the item count with the original: open **Content > Content** (`/admin/content`, no filter) on `localhost:3000` (sign back in there first) and on `localhost:3001`, and read the result count each reports at the top of the list.
+
+**Verify:** The two counts match.
 
 ### 4.4 The search index
 

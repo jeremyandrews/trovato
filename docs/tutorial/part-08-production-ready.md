@@ -425,20 +425,22 @@ docker run -d --name ritrovo-restore-kernel --network ritrovo -p 3001:3000 \
 ```
 
 It was ready two seconds after start on the test machine, with every plugin
-loaded and no migration to run. Check it, and compare the item count with the
-original:
+loaded and no migration to run. Check it:
 
 ```bash
 curl -s http://localhost:3001/health/ready
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc "select count(*) from item"
-docker exec ritrovo-restore-postgres psql -U trovato ritrovo -Atc "select count(*) from item"
 ```
 
-The two counts match. Open <http://localhost:3001/conferences>: the same
-conferences. Sign in there as `admin`. You have to, because the sessions were
-in the old Redis, and a restore onto a new Redis signs everyone
-out. Your browser keeps one set of cookies for `localhost` whatever the port, so
-signing in on 3001 signs you out of 3000, and back.
+Open <http://localhost:3001/conferences>: the same conferences. Sign in there
+as `admin`. You have to, because the sessions were in the old Redis, and a
+restore onto a new Redis signs everyone out. Your browser keeps one set of
+cookies for `localhost` whatever the port, so signing in on 3001 signs you out
+of 3000, and back.
+
+Compare the item count with the original: open **Content > Content**
+(`/admin/content`, no filter) on `localhost:3000` (sign back in there first)
+and on `localhost:3001`, and read the result count each reports at the top of
+the list. The two counts match.
 
 One thing is missing at first: the browser search index.
 

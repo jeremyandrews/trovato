@@ -197,14 +197,7 @@ docker restart ritrovo-kernel
 
 ### 6.1 Count conferences and queued jobs
 
-`[CLI]` Run both every half minute:
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select count(*) from item where type = 'conference'"
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select count(*) from plugin_queue"
-```
+`[UI]` Reload both every half minute: `/admin/content` filtered by type **Conference** (Step 7.1), and `/admin/config/importer` (Step 6.4) for **Jobs waiting in the import queue**.
 
 **Verify:** The conference count climbs and the queue empties. In the test run the queue peaked at 161 jobs and was empty 1 minute 43 seconds after the restart, with 5,689 conferences. Your count differs a little.
 
@@ -248,22 +241,15 @@ docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
 
 ### 7.2 Count by stage
 
-`[CLI]`
+`[UI]` Open **Structure > Stages** (`/admin/structure/stages`).
 
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select sc.machine_name, count(i.id) from stage_config sc
-   left join item i on i.stage_id = sc.tag_id and i.type = 'conference'
-   group by 1"
-```
-
-**Verify:** In the test run:
+**Verify:** Each stage lists what references it, items among them, counting every item on the site rather than conferences alone. In the test run:
 
 ```text
-curated|6
-live|38
-legal_review|0
-incoming|5645
+Curated: 6 items
+Live: 38 items
+Legal review: nothing
+Incoming: 5645 items
 ```
 
 `[CLI]`
