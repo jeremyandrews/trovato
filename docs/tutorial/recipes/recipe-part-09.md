@@ -35,7 +35,7 @@ curl -s 'http://localhost:3000/api/v1/search?q=rust'
 **Verify:** JSON of this shape:
 
 ```text
-{"data":[{"id":"c28d434a-...","type":"conference","title":"RustLab Firenze 2026","rank":0.12158542,"snippet":"RustLab Firenze 2026 ","url":"/item/c28d..."}...
+{"data":[{"id":"1b212fc5-...","type":"conference","title":"Trieste Rust Day 2027","rank":0.75990885,"snippet":"Trieste <mark>Rust</mark> Day 2027 ","url":"/item/1b21..."}...
 ```
 
 ### 1.2 Rebuild the browser index

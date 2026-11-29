@@ -275,26 +275,32 @@ Imported 54 translations into 'it'.
 Running servers have dropped their cached copies; the next request reads the database.
 ```
 
-A page under `/it/` now draws every string the kernel writes through its
-translation function in Italian. Open an address that does not exist,
-<http://localhost:3000/it/pagina-inesistente>: the heading reads
-`Pagina non trovata`, where <http://localhost:3000/pagina-inesistente> reads
-`Page not found`.
+The import changes a string only where the kernel draws it through its
+translation function, `t`, and only if `it.po` has it. On this site that is one
+place you can see. Open an address that does not exist,
+<http://localhost:3000/it/pagina-inesistente>. Its heading reads
+`Pagina non trovata`. At <http://localhost:3000/pagina-inesistente> it reads
+`Page not found`. The rest of the error page, "Error 404", the link home and
+the search box, stays English, because `it.po` does not have those strings.
 
-Ritrovo's own templates write their labels as plain English text, not through
-that function, so the import does not reach them. On this site Italian visitors
-read in Italian:
+Ritrovo's templates write their labels as plain English text, and its menu and
+filter labels are English values in its config. Neither goes through `t`, so
+the import does not reach them.
+
+So on this site, Italian visitors read in Italian:
 
 - each translated conference's title, description and the fields you
   translated;
 - the front page text, and its three buttons, which Ritrovo's front page
   template writes in both languages;
-- the pages the kernel draws, such as the error page.
+- the error page's heading.
 
 Everything else stays English: the menu, the listing and filter labels, tile
 titles such as "Recent Comments", headings like "Similar conferences" and
-"Comments", and the footer. The catalogue also travels with the site:
-`config export` writes each string as a `locale_string.*.yml` record.
+"Comments", and the footer.
+
+`config export` writes each imported string as a `locale_string.*.yml` record,
+so the strings move with the rest of the site's configuration.
 
 > **Do it this way.** Store a translated alias without the language prefix
 > ([Part 10: translation](part-10-best-practices.md#translation)). Keep the
