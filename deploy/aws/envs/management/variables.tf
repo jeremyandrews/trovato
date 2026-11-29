@@ -27,7 +27,7 @@ variable "admins" {
 }
 
 variable "monthly_budget_usd" {
-  description = "An email at 80% forecast and at 100%: about 485 at launch, 245 asleep."
+  description = "An email at 80% forecast and at 100%: about 490 at launch, 255 asleep."
   type        = number
   default     = 600
 }

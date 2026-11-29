@@ -30,6 +30,7 @@ resource "aws_kms_key" "state" {
   description             = "trovato: OpenTofu state"
   enable_key_rotation     = true
   deletion_window_in_days = 30
+  policy                  = data.aws_iam_policy_document.state_key.json
 }
 
 resource "aws_kms_alias" "state" {
@@ -94,17 +95,96 @@ resource "aws_s3_bucket_lifecycle_configuration" "state" {
 }
 
 resource "aws_s3_bucket_policy" "state" {
-  bucket = aws_s3_bucket.state.id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Sid       = "TlsOnly"
-      Effect    = "Deny"
-      Principal = "*"
-      Action    = "s3:*"
-      Resource  = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"]
-      Condition = { Bool = { "aws:SecureTransport" = "false" } }
-    }]
-  })
+  bucket     = aws_s3_bucket.state.id
+  policy     = data.aws_iam_policy_document.state_bucket.json
   depends_on = [aws_s3_bucket_public_access_block.state]
+}
+
+# ---- Who may use the state ----
+# This account's own principals through IAM (the key policy delegates to it),
+# and, once the organization exists, the admins' Identity Center role in any
+# member account: envs/eu-south-1-prod and envs/scratch are applied from a
+# session in their own account, whose state is kept here.
+
+data "aws_partition" "current" {}
+
+locals {
+  partition = data.aws_partition.current.partition
+  admin_role_pattern = [
+    "arn:${local.partition}:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${var.admin_permission_set}_*",
+  ]
+}
+
+data "aws_iam_policy_document" "state_key" {
+  statement {
+    sid       = "ThisAccount"
+    actions   = ["kms:*"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${local.partition}:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+  dynamic "statement" {
+    for_each = var.organization_id == "" ? [] : [var.organization_id]
+    content {
+      sid       = "OrganizationAdmins"
+      actions   = ["kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey", "kms:DescribeKey"]
+      resources = ["*"]
+      principals {
+        type        = "AWS"
+        identifiers = ["*"]
+      }
+      condition {
+        test     = "StringEquals"
+        variable = "aws:PrincipalOrgID"
+        values   = [statement.value]
+      }
+      condition {
+        test     = "ArnLike"
+        variable = "aws:PrincipalArn"
+        values   = local.admin_role_pattern
+      }
+    }
+  }
+}
+
+data "aws_iam_policy_document" "state_bucket" {
+  statement {
+    sid       = "TlsOnly"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+  dynamic "statement" {
+    for_each = var.organization_id == "" ? [] : [var.organization_id]
+    content {
+      sid       = "OrganizationAdmins"
+      actions   = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      resources = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"]
+      principals {
+        type        = "AWS"
+        identifiers = ["*"]
+      }
+      condition {
+        test     = "StringEquals"
+        variable = "aws:PrincipalOrgID"
+        values   = [statement.value]
+      }
+      condition {
+        test     = "ArnLike"
+        variable = "aws:PrincipalArn"
+        values   = local.admin_role_pattern
+      }
+    }
+  }
 }

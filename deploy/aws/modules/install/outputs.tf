@@ -93,7 +93,12 @@ output "vpc_cidr" {
   value = var.vpc_cidr
 }
 
+output "load_balancer_cidr" {
+  description = "The public subnets, where the load balancer is: the only source allowed to the sites' pods."
+  value       = module.network.public_cidr
+}
+
 output "trusted_proxies" {
-  description = "TRUSTED_PROXIES for the sites: the VPC (the load balancer) and Cloudflare."
-  value       = join(",", concat([var.vpc_cidr], var.cloudflare_ipv4, var.cloudflare_ipv6))
+  description = "TRUSTED_PROXIES for the sites: the load balancer's subnets and Cloudflare. Not the whole VPC: a pod is not a proxy."
+  value       = join(",", concat([module.network.public_cidr], var.cloudflare_ipv4, var.cloudflare_ipv6))
 }

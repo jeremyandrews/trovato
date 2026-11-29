@@ -60,8 +60,8 @@ MAX_REPLICAS="$(jq -r .web_replicas.max <<<"$json")"
 export MAX_REPLICAS
 TRUSTED_PROXIES="$(jq -r .trusted_proxies <<<"$json")"
 export TRUSTED_PROXIES
-VPC_CIDR="$(jq -r .vpc_cidr <<<"$json")"
-export VPC_CIDR
+LOAD_BALANCER_CIDR="$(jq -r .load_balancer_cidr <<<"$json")"
+export LOAD_BALANCER_CIDR
 HOST_RULES="$(jq -r '.hostnames[] | "    - host: \(.)\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: trovato\n                port:\n                  name: http"' <<<"$s")"
 export HOST_RULES
 

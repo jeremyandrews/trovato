@@ -23,6 +23,13 @@ variable "az_count" {
   description = "Availability zones to spread across."
   type        = number
   default     = 3
+  # The public subnets are the first four /20s, the private ones from the
+  # ninth: the first /18 must hold the public subnets and nothing else
+  # (output public_cidr).
+  validation {
+    condition     = var.az_count >= 2 && var.az_count <= 4
+    error_message = "Two to four availability zones."
+  }
 }
 
 variable "logs_kms_key_arn" {
