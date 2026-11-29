@@ -390,6 +390,46 @@ impl UrlAlias {
         Ok(rows.into_iter().collect())
     }
 
+    /// The address each of `ids` is actually served at: its canonical alias
+    /// across `stage_ids` (preferring `language`) when it has one, `/item/{id}`
+    /// otherwise, each prefixed for the request's active language
+    /// ([`crate::i18n::request_language_prefix`]), the one place a front-end
+    /// link adds it, instead of each template or route building its own.
+    ///
+    /// One query for the whole set of ids, never one per id. Keyed by `id`
+    /// (not by source), so a caller holding a row or an item needs no
+    /// `format!` of its own to look its address up. Every id gets an entry; a
+    /// failed lookup falls back to `/item/{id}` rather than failing the page,
+    /// the same way [`Self::canonical_aliases_for_stages`] already does for a
+    /// gather row.
+    pub async fn canonical_urls_for_ids(
+        pool: &PgPool,
+        ids: &[String],
+        stage_ids: &[Uuid],
+        language: &str,
+    ) -> std::collections::HashMap<String, String> {
+        if ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+
+        let sources: Vec<String> = ids.iter().map(|id| format!("/item/{id}")).collect();
+        let aliases = Self::canonical_aliases_for_stages(pool, &sources, stage_ids, language)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to resolve item URLs, falling back to /item/{{id}}");
+                std::collections::HashMap::new()
+            });
+
+        let prefix = crate::i18n::request_language_prefix();
+        ids.iter()
+            .map(|id| {
+                let source = format!("/item/{id}");
+                let path = aliases.get(&source).cloned().unwrap_or(source);
+                (id.clone(), format!("{prefix}{path}"))
+            })
+            .collect()
+    }
+
     /// Resolve many aliases back to their source paths in one query.
     ///
     /// The reverse of [`Self::canonical_aliases_for`], and it exists for the same
