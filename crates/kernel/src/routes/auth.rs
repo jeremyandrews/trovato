@@ -1648,8 +1648,10 @@ async fn get_current_user(state: &AppState, session: &Session) -> Result<User, R
 
 /// The profile form, `user_profile_form`, showing `values` (name, mail,
 /// timezone). It goes through `FormService::build` like every other form, so
-/// `tap_form_alter` reaches it.
-fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
+/// `tap_form_alter` reaches it. The email address is required only of an
+/// account that has one (`mail_required`): an account created without one
+/// can still save its name and timezone.
+fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let text = |key: &str| {
         values
@@ -1658,6 +1660,13 @@ fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
             .unwrap_or_default()
             .to_string()
     };
+    let mut mail = FormElement::input("email")
+        .title("Email address")
+        .default_value(text("mail"))
+        .weight(1);
+    if mail_required {
+        mail = mail.required();
+    }
     Form::new("user_profile_form")
         .action("/user/profile")
         .element(
@@ -1668,14 +1677,7 @@ fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
                 .default_value(text("name"))
                 .weight(0),
         )
-        .element(
-            "mail",
-            FormElement::input("email")
-                .title("Email address")
-                .required()
-                .default_value(text("mail"))
-                .weight(1),
-        )
+        .element("mail", mail)
         .element(
             "timezone",
             FormElement::textfield()
@@ -1770,7 +1772,10 @@ pub(crate) async fn render_profile(
     let render =
         |form, errors| super::admin_form::render_as(state, session, &user_ctx, form, errors);
     let form = match render(
-        build_profile_form(page.values.as_ref().unwrap_or(&stored)),
+        build_profile_form(
+            page.values.as_ref().unwrap_or(&stored),
+            user.mail_address().is_some(),
+        ),
         &page.profile_errors,
     )
     .await
@@ -1895,7 +1900,11 @@ async fn profile_update(
     }
 
     if mail.is_empty() {
-        errors.push("Email address is required.".to_string());
+        // An account created without an address may keep having none; one
+        // that has an address cannot clear it here.
+        if user.mail_address().is_some() {
+            errors.push("Email address is required.".to_string());
+        }
     } else if !is_valid_email(mail) || mail.parse::<lettre::Address>().is_err() {
         // The mail library's own parse too: the confirmation is queued to this
         // address, and one it cannot parse would never be sent (BG18).
