@@ -33,16 +33,28 @@ every part:
 | | |
 | :- | :- |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
-| Kernel image | `ghcr.io/jeremyandrews/trovato:nightly-3a3572d`, the image that Ritrovo commit pins in `kernel-release.toml` |
-| Kernel source | `jeremyandrews/trovato` at `3a3572d3a2c2605a5606ba55adedb8432d077d08` (0.106.0) |
+| Kernel image | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
+| Kernel source | `jeremyandrews/trovato` at `cad74d6509e115d9cd0005566843549be1c3a03a` (0.106.0) |
 
 The reader runs the published image, never a kernel build. Ritrovo's plugins are
 built by the reader from source and reach the kernel through `PLUGINS_DIR`.
 Nothing the reader runs depends on a compiled file committed anywhere.
 
-Features merged to kernel `main` after `3a3572d` are not in the image, so the
-tutorial cannot show them. FEATURE-MAP.md marks each one "not taught: after the
-pin". When Ritrovo moves its pin, the tutorial moves with it.
+The image is newer than the one Ritrovo `f48b9a1` names in `kernel-release.toml`
+(`nightly-3a3572d`). Running every step in a browser against that image found
+forms that could not be used: an item under a workflow could not be saved without
+moving it, the speaker field never searched, the translate screen blanked the
+fields a translator left empty, Preview on a form with a Blocks field saved the
+item, the passkeys and sessions pages did nothing, and a file upload spent the
+form's token so the save after it failed. #371 fixed the first four on `main`,
+and the last two were already fixed there. #372, whose merge is `cad74d6`, then
+fixed two more: the first click on Save on a Blocks form, and the Moderated
+list's Edit link. Ritrovo's plugins are built for kernel API 0.106, which `cad74d6`
+serves, and they load on it unchanged. The image also carries #373, which lets
+a site import Ritrovo's `it.po` (Part 7). The tutorial names `nightly-cad74d6`
+until Ritrovo moves its pin past it, and then moves with Ritrovo.
+
+Every feature on kernel `main` at `cad74d6` is in the image.
 
 ## The arc
 
@@ -102,8 +114,8 @@ Goal: a site of your own, with a page that lists conferences you typed in.
 
 Ends with: `/conferences` lists three conferences, soonest first, each at a
 readable URL.
-Screens: installer welcome; field list; add form; item page; gather form;
-`/conferences`; pathauto screen.
+Screens: installer welcome; field list; add form; gather form;
+`/conferences`; pathauto screen; `/conferences` with readable links.
 
 ### Part 2: Ritrovo arrives
 
@@ -126,9 +138,9 @@ Goal: thousands of real conferences, imported and kept current with no typing.
    Enable `ritrovo_notify`, restart, import again: it succeeds and replaces the
    Part 1 type and alias with Ritrovo's.
 5. **Turn it on.** Enable the other five, plus the kernel's `trovato_search`
-   and `trovato_ai`; import the seeds; restart. Why the order matters:
-   `tap_install` fires on the first boot after enable, and the importer looks
-   up the topics then.
+   and `trovato_ai`; import the seeds; restart. The configuration comes first
+   because `tap_install` fires on the first boot after enable, and the importer
+   looks up the topics then.
 6. **Watch it land.** The built-in cron, the queue, `/admin/reports/cron`, the
    importer's two screens, the topics category. Measured: drained in under two
    minutes.
@@ -137,7 +149,7 @@ Goal: thousands of real conferences, imported and kept current with no typing.
 
 Ends with: 5,600+ conferences in the database, the public listing showing the
 Live ones, filterable by topic and country.
-Screens: plugin list with the raw SQL marker; cron report; importer state;
+Screens: cron report; plugin list with the raw SQL marker; importer state;
 `/admin/content` full of conferences; `/conferences` with the filter form.
 
 ### Part 3: Look and feel, and finding a conference
@@ -161,7 +173,9 @@ them or on a topic.
 7. **The front page.** `site_front_page` naming an item.
 
 Ends with: the front page, a conference page with a speaker, a city listing.
-Screens: front page; conference page; speaker page; city listing; tiles admin.
+Screens: front page; conference page; speaker page; listing filtered by
+country; topic page; city listing; tiles admin; a speakers tile of your own;
+main menu; file page; front page setting; the finished front page.
 
 ### Part 4: The editorial engine
 
@@ -176,12 +190,22 @@ without the typo going live.
 3. **The workflow.** `variable.workflow.editorial.yml`; Ritrovo's editorial
    screen; promote as Alice, publish as Bob.
 4. **Fix a typo safely.** A revision; the revision list, compare and revert.
+   Then content moderation on the conference type: Alice's save over a
+   published conference is a draft, visitors keep the published version, and
+   Bob publishes the draft. Stages are moved before moderation is on, because
+   under moderation an editor's move of a published item is saved as a draft
+   and does not move it.
 5. **Keep editors from colliding.** Content locking; scheduled publishing.
 6. **Who did what.** The audit log.
 
 Ends with: a conference moved from Incoming to Live by two different people, a
-typo fixed and reverted, the history showing both.
-Screens: people list; editorial queue as Alice and as Bob; revision compare.
+typo fixed and reverted, the history showing both, and conferences moderated so
+an editor's fix waits for a publisher.
+Screens: add-user form; people list; roles; permission grid; "Who can do
+this?"; stages; Alice's content list with its one bulk action; Bob's edit form
+with Move to stage; Ritrovo's editorial queue as Bob; revision history;
+revision compare; the latest version (a draft ahead of the published one);
+moderated content; Bob's edit form while Alice holds the lock; audit log.
 
 ### Part 5: Forms and user input
 
@@ -202,7 +226,9 @@ speakers can see which calls for papers close soon.
 
 Ends with: a conference submitted by a signed-in organiser, reviewed and
 published, with its CFP badge counting down.
-Screens: submission form; a conference page with a CFP badge; block editor.
+Screens: the submission form's three steps, its server errors and thank-you
+page; the content list and the submission as Alice; block editor; text
+formats; `/cfps`; a conference page with a CFP badge; the kernel's add form.
 
 ### Part 6: Community
 
@@ -216,7 +242,10 @@ Goal: attendees can sign up, follow a conference and talk about it.
 4. **Mail.** The SMTP settings in the environment and the outbox.
 
 Ends with: a new account that follows a conference and has commented on it.
-Screens: registration; comments thread; subscriptions.
+Screens: registration mode; registration pending; users list with the new
+account blocked; the account made Active; bio page; passkeys; sessions; the
+conference type's comment settings; comments thread; comment moderation;
+subscriptions; the read-only Email delivery panel.
 
 ### Part 7: Going global
 
@@ -226,29 +255,37 @@ Goal: an Italian visitor reads the site in Italian.
 2. **Translated content.** The Italian seed; `item_translation`; the translate
    screen; `ritrovo_translate`.
 3. **Translated paths.** Italian aliases stored without the prefix, and why.
-4. **Interface strings.** `trovato_locale` and `it.po`; what is and is not
-   translated.
+4. **Interface strings.** `trovato locale import` and `it.po`; what is and is
+   not translated.
 
 Ends with: `/it/conferenze` and an Italian conference page.
-Screens: Italian listing; translate screen.
+Screens: languages; Italian front page; Italian conference page; translations
+queue; translate screen; Italian listing.
 
 ### Part 8: Production ready
 
-Goal: the site survives real traffic, a bad deploy and a lost disk.
+Goal: the site is ready to run in public: secrets out of the repository, a
+backup restored, monitoring behind tokens.
 
 1. **Settings that change for production.** `COOKIE_SECURE`, `SITE_URL`,
    `TRUSTED_PROXIES`, `CRON_KEY`, `JWT_SECRET`, `METRICS_TOKEN`,
    `HEALTH_TOKEN`, rate limits.
 2. **Caching.** The two tiers, tags, `CACHE_TTL_*`, `trovato cache clear`.
 3. **Watching it.** `/health`, `/metrics`, the site log, the status report.
-4. **Backups and restore.** `pg_dump`, the uploads volume, `config export`.
+4. **Backups and restore.** `pg_dump`, the uploads volume, a second kernel on
+   the restored copy; maintenance mode, tried on that copy; `config export`
+   into its own git repository.
 5. **Upgrades.** Pinning an image, `trovato migrate --status`,
    `MIGRATE_ON_START`.
-6. **Deploying.** One container behind a TLS proxy; more than one server.
+6. **Deploying.** One container behind a TLS proxy; more than one server; when
+   an address changes, a redirect at `/admin/config/redirects`, since changing
+   an alias leaves none.
 
 Ends with: a config export in version control, a backup restored into a fresh
 database, the metrics endpoint answering only with its token.
-Screens: status report; cron report; metrics.
+Screens: Performance page after Clear all caches; site log; status report;
+cron report; maintenance mode on, and a visitor's view of it; the add redirect
+form. (Metrics are shown as command output, not a screenshot.)
 
 ### Part 9: Search and AI
 
@@ -263,11 +300,14 @@ writing, without a surprise bill.
 4. **AI in the site.** AI Assist on the edit form, the Ask Ritrovo chat tile,
    similar conferences over pgvector, the conference assistant.
 5. **MCP.** Ritrovo's `docker-compose.mcp.yml`, what the server exposes.
-6. **With no key.** Every feature degrades cleanly; the demo runs without one.
+6. **With no key.** With the providers off, each feature says AI is not
+   available and sends nothing; the demo runs without a key.
 
 Ends with: search results for "rust", and the AI screens configured with
 budgets (with or without a key).
-Screens: search results; providers; budgets; chat tile.
+Screens: search results; field weights; search report; providers; site log
+filtered to AI provider failures; budgets; AI Assist popover; chat tile;
+conference assistant.
 
 ### Part 10: Best practices
 
@@ -281,14 +321,14 @@ One section per area, each rule followed by the file the facts lane checks:
 | Config or plugin | Model types, gathers, roles, stages, tiles in config; write a plugin only for behaviour (taps, routes, queues) | `crates/kernel/src/config_storage/yaml.rs`, `crates/kernel/src/plugin/info_parser.rs` |
 | Content types | Name fields once and never rename; mark only the fields you filter or sort on as indexed | `crates/kernel/src/gather/field_index.rs` |
 | Roles | Least privilege; the administrator flag is not a role; grant plugin permissions after the plugin has booted | `crates/kernel/src/models/role.rs`, `crates/kernel/src/content/item_service.rs` (`check_access`) |
-| Stages | One public stage; land imports on an internal stage; move items by workflow transitions | `crates/kernel/migrations/20260225000002_create_stage_config.sql` (`uq_stage_visibility_public`), `crates/kernel/src/models/workflow.rs` |
+| Stages | One public stage; land imports on an internal stage; move items by workflow transitions; moderate a type the public reads, and leave moves of published items to the publisher | `crates/kernel/migrations/20260225000002_create_stage_config.sql` (`uq_stage_visibility_public`), `crates/kernel/src/models/workflow.rs`, `crates/kernel/src/content/item_service.rs` (`update_moderated`) |
 | Tiles, gathers, templates | A gather for every list, a template per suggestion, never markup in config | `crates/kernel/src/theme/engine.rs` |
-| Caching | Invalidate by tag, not by waiting; know the item cache TTL | `crates/kernel/src/cache/mod.rs` (`invalidate_tag`), `crates/kernel/src/config.rs` (`CACHE_TTL_ITEMS`) |
+| Caching | A plugin's write to `item` clears the item caches, so keep the default `CACHE_TTL_ITEMS`; `trovato cache clear` after `psql`; a plugin has no cache call | `crates/kernel/src/host/db.rs` (`bump_tables`), `crates/kernel/src/cache/generation.rs` (`CacheKind::for_table`), `docs/plugin-development.md` (Caching) |
 | Search | Weight the fields people search; gate with `search content` | `crates/kernel/src/routes/search.rs` (`SEARCH_PERMISSION`) |
-| Translation | Store aliases without the language prefix | `crates/kernel/src/middleware/language.rs` (`negotiate_language`) |
-| AI | Keys only in the environment; a budget on every role that can call AI | `crates/kernel/src/host/ai.rs`, `crates/kernel/src/routes/api_chat.rs` |
-| Plugins | Declare the fewest capabilities; avoid `raw_sql` | `crates/kernel/src/plugin/db_policy.rs` (`PROTECTED_TABLES`) |
-| Security | `COOKIE_SECURE=always` behind TLS; `TRUSTED_PROXIES` set to the proxy; the CSP left on | `crates/kernel/src/session.rs`, `crates/kernel/src/client_addr.rs`, `crates/kernel/src/middleware/security_headers.rs` |
+| Translation | Store aliases without the language prefix; keep the item in the default language and the rest as translations; draw interface text through `t`; expect search to read no translations | `crates/kernel/src/middleware/language.rs` (`negotiate_language`), `crates/kernel/src/routes/item.rs` (`view_item`), `crates/kernel/src/i18n.rs` |
+| AI | Keys only in the environment; a provider disabled until its key is set, and no empty `KEY=`; a budget on every role that can call AI | `crates/kernel/src/host/ai.rs`, `crates/kernel/src/services/ai_provider.rs` (`resolve_provider`, `resolve_api_key`), `crates/kernel/src/routes/api_chat.rs` |
+| Plugins | Declare the fewest capabilities (`mail_users` only to mail members); refuse in `tap_form_validate`, not presave; write a field in its own shape; avoid `raw_sql` | `crates/kernel/src/plugin/db_policy.rs` (`PROTECTED_TABLES`), `crates/kernel/src/form/service.rs`, `crates/kernel/src/content/form.rs` |
+| Security | `SITE_URL` equal to the address people use; `COOKIE_SECURE=always` behind TLS; `TRUSTED_PROXIES` set to the proxy; the CSP left on | `crates/kernel/src/session.rs`, `crates/kernel/src/client_addr.rs`, `crates/kernel/src/middleware/security_headers.rs` |
 | Performance | Indexed fields for filters and sorts; the access scan cap | `crates/kernel/src/gather/access.rs` (`GATHER_ACCESS_MAX_SCAN`) |
 | Operations | Built-in cron with a sane interval; migrate under the lock; tokens on health and metrics | `crates/kernel/src/main.rs` (`cron_interval_secs`, `MIGRATE_ON_START`), `crates/kernel/src/routes/health.rs` |
 
@@ -389,17 +429,18 @@ common:
   Ritrovo's is `ritrovo` and the demo publishes no Postgres port.
 - Every form POST made with `curl` lacked `_form_build_id`, which the form
   pipeline has required since B83b, so each was refused as expired.
-- A signed-out request for a protected page answers 401 with a sign-in form,
-  not a redirect.
+- A signed-out browser asking for a protected page gets 403 "Access denied"
+  with a sign-in form, not a redirect (a JSON caller gets 401).
 - Every screenshot predated the B199 admin redesign.
 
 Counts of wrong statements found per part (a statement wrong in two ways counts
 once): Part 1, 65; Part 2, 64; Part 3, 78; Part 4, 59; Part 5, 46; Part 6, 39; Part 7, 46; Part 8, 27; Part 9, 30;
 the nine recipes, 214 between them. The largest single errors:
 Part 2 says imports land on Live and appear at once (they land on Incoming);
-Part 3 links images at `/files/{path}` (the route is `/file/{id}`); Part 4 creates users by `curl` registration and activates them in SQL (the
+Part 3's templates link images at `/file/{id}/download`, which no route answers (files are served at `/files/{path}`); Part 4 creates users by `curl` registration and activates them in SQL (the
 registration rate limit and the form pipeline both refuse it); Part 4 also
 documents a `SESSION_TTL` setting that does not exist; Part 6 describes an AJAX
 subscribe toggle that does not exist; Part 7 imports Italian aliases with the
-`/it` prefix, which no request can match; Part 8 documents S3 storage (removed
-before the pin) and four batch operations that nothing runs. Of the 101 images, 60 were referenced by no part.
+`/it` prefix, which no request can match; Part 8 documents S3 storage (absent
+at 3a3572d; cad74d6 has it again as `FILE_STORAGE=s3`, which the new Part 8
+uses) and four batch operations that nothing runs. Of the 101 images, 60 were referenced by no part.
