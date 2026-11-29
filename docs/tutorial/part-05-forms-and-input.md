@@ -79,7 +79,8 @@ Change the closing date to `2027-03-01` and click **Review** again. Step 3
 shows what you entered, with the description escaped as plain text, and a note
 on what the form cannot take: a logo, and topics. No form on this site sets
 topics (Part 3, Step 4). An editor can add the logo from the edit form, but only
-after typing the description again (Step 2).
+after typing the description again in its block editor (see "Bob makes it
+public" in Step 2 below).
 
 ![Step 3: the review table](images/part-05/submit-review.png)
 
