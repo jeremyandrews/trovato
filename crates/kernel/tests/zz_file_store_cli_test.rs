@@ -348,6 +348,9 @@ async fn serve_refuses_to_start_when_pod_identity_cannot_be_reached() {
     assert_ne!(code, Some(0), "{out}");
     assert!(out.contains("no credentials"), "{out}");
     assert!(out.contains("s3://podid"), "{out}");
+    // The refusal names the agent it could not reach, so it is this one, not
+    // an unset environment, that the check tried.
+    assert!(out.contains("127.0.0.1:1/v1/credentials"), "{out}");
     assert!(!out.contains("starting anyway"), "{out}");
 }
 
@@ -426,6 +429,10 @@ async fn serve_never_prints_the_token_a_pod_identity_error_echoes() {
     assert_ne!(code, Some(0), "{out}");
     assert!(out.contains("no credentials"), "{out}");
     assert!(out.contains("s3://podid-echo"), "{out}");
+    // The agent was asked, and answered: its status is reported, its body
+    // (which holds the token) is not.
+    assert!(out.contains("400 Bad Request"), "{out}");
+    assert!(out.contains("body withheld"), "{out}");
     assert!(
         !out.contains(&token),
         "the token must never be printed: {out}"

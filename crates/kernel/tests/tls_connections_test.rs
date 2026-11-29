@@ -16,7 +16,9 @@
 //! completes a real handshake against the test authority in
 //! `fixtures/tls/` and refuses a server its `sslrootcert` does not name; the
 //! Redis stand-ins check that the first bytes a client sends are a TLS
-//! ClientHello rather than a Redis command. No database or Redis is used.
+//! ClientHello rather than a Redis command, and that both Redis clients
+//! abort a handshake with a certificate no trusted authority signed. No
+//! database or Redis is used.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -187,5 +189,68 @@ async fn sessions_speak_tls_to_a_rediss_url() {
     assert!(
         tls,
         "sessions must not connect in plain text to a rediss:// server"
+    );
+}
+
+/// A Redis TLS stand-in: completes the server side of a TLS handshake with
+/// the test certificate, which no public authority signed. Sends whether the
+/// handshake completed: a client that verifies the server aborts it.
+async fn redis_tls_stand_in() -> (u16, oneshot::Receiver<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let handshake = acceptor().accept(socket).await;
+        let _ = tx.send(handshake.is_ok());
+    });
+    (port, rx)
+}
+
+/// ElastiCache's certificate is signed by a public authority; one that is
+/// not (the test authority) must be refused, or TLS would stop no one who
+/// can answer on the cache's address.
+#[tokio::test]
+async fn the_redis_client_refuses_a_server_no_public_authority_signed() {
+    let (port, handshake) = redis_tls_stand_in().await;
+    let client = redis::Client::open(format!("rediss://127.0.0.1:{port}/0")).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get_multiplexed_async_connection(),
+    )
+    .await;
+    assert!(
+        !matches!(result, Ok(Ok(_))),
+        "the client must not connect to an unverified server"
+    );
+    let handshake = tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !handshake,
+        "the redis client must reject a certificate no trusted authority signed"
+    );
+}
+
+#[tokio::test]
+async fn sessions_refuse_a_server_no_public_authority_signed() {
+    let (port, handshake) = redis_tls_stand_in().await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        trovato_kernel::session::create_session_layer(
+            &format!("rediss://127.0.0.1:{port}/0"),
+            tower_sessions::cookie::SameSite::Lax,
+            trovato_kernel::session::CookieSecure::Always,
+        ),
+    )
+    .await;
+    let handshake = tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !handshake,
+        "sessions must reject a certificate no trusted authority signed"
     );
 }
