@@ -324,16 +324,20 @@ pub async fn inject_site_context_for(
     // unconditionally made the order of the route's own inserts decide the
     // outcome: a route that set the language before calling this helper had it
     // silently replaced by the site default, and every translated page it served
-    // rendered with the wrong `<html lang>`.
+    // rendered with the wrong `<html lang>`. The fallback is the request's
+    // negotiated language (`crate::i18n::request_language`), the one its
+    // interface text is translated into, and the default outside a request.
     context.insert("available_languages", &state.known_languages());
     context.insert("default_language", &state.default_language());
+    let request_language =
+        crate::i18n::request_language().unwrap_or_else(|| state.default_language());
     if !context.contains_key("active_language") {
-        context.insert("active_language", &state.default_language());
+        context.insert("active_language", &request_language);
     }
     if !context.contains_key("text_direction") {
         context.insert(
             "text_direction",
-            crate::middleware::language::text_direction_for_language(&state.default_language()),
+            crate::middleware::language::text_direction_for_language(&request_language),
         );
     }
 

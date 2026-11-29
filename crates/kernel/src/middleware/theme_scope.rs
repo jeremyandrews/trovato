@@ -8,14 +8,17 @@
 //!
 //! The request's session is scoped here too (B85b), so a render that is not
 //! handed the session (`render_admin_template`) can still take the status
-//! messages waiting for it (`routes::flash`).
+//! messages waiting for it (`routes::flash`), and so is a place for its
+//! active language, which language negotiation fills in and every render's
+//! `t` reads (`crate::i18n::scope_request`).
 
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 
 /// Run the rest of the request inside its theme scope, with its session where
-/// the status messages are taken from (`routes::flash`), answering a request
+/// the status messages are taken from (`routes::flash`) and its language
+/// (`crate::i18n`), answering a request
 /// that spent a header CSRF token with the next one (`form::csrf`).
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
@@ -27,7 +30,7 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
         session.clone(),
         crate::routes::flash::scope_request(
             session,
-            crate::theme::scope_request(&path, next.run(request)),
+            crate::i18n::scope_request(crate::theme::scope_request(&path, next.run(request))),
         ),
     )
     .await

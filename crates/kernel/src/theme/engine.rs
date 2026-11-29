@@ -541,6 +541,21 @@ fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> St
         _ => format!("{month_name} {day}, {year}"),
     }
 }
+/// `date` (already localized) with the time of day: `{date}, {time}` in
+/// most languages, the 24 hour clock everywhere but English.
+fn format_date_time_localized(
+    date: &str,
+    dt: &chrono::DateTime<chrono::Utc>,
+    locale: &str,
+) -> String {
+    let primary = locale.split('-').next().unwrap_or(locale);
+    match primary {
+        "en" => format!("{date} at {}", dt.format("%-I:%M %p")),
+        "ja" | "zh" | "ko" => format!("{date} {}", dt.format("%H:%M")),
+        _ => format!("{date}, {}", dt.format("%H:%M")),
+    }
+}
+
 use trovato_sdk::render::RenderElement;
 use trovato_sdk::types::Item;
 
@@ -839,14 +854,22 @@ impl ThemeEngine {
         // Filter for formatting Unix timestamps as human-readable dates.
         //
         // Usage:
-        //   {{ timestamp | format_date }}                     — uses active_language locale
+        //   {{ timestamp | format_date }}                     — in the render's language (`crate::i18n`)
+        //   {{ timestamp | format_date(time=true) }}          — the date and the time of day
         //   {{ timestamp | format_date(locale="de") }}       — explicit locale
         //   {{ timestamp | format_date(format="%Y-%m-%d") }} — custom format (overrides locale)
+        //
+        // A value is a Unix timestamp, or an RFC 3339 string (a `DateTime`
+        // serialized into the context).
         tera.register_filter(
             "format_date",
             |value: &tera::Value, args: &std::collections::HashMap<String, tera::Value>| {
                 let timestamp = match value {
                     tera::Value::Number(n) => n.as_i64().unwrap_or(0),
+                    tera::Value::String(s) => match chrono::DateTime::parse_from_rfc3339(s) {
+                        Ok(dt) => dt.timestamp(),
+                        Err(_) => return Ok(tera::Value::String(String::new())),
+                    },
                     _ => return Ok(tera::Value::String(String::new())),
                 };
 
@@ -859,10 +882,24 @@ impl ThemeEngine {
                         .map(|dt| dt.format(fmt).to_string())
                         .unwrap_or_else(|| "Unknown date".to_string())
                 } else {
-                    // CLDR-localized formatting with correct month names
-                    let locale = args.get("locale").and_then(|v| v.as_str()).unwrap_or("en");
+                    // CLDR-localized formatting with correct month names, in
+                    // the language the page renders in unless one is named.
+                    let locale = args
+                        .get("locale")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(crate::i18n::current_language)
+                        .unwrap_or_else(|| "en".to_string());
+                    let with_time = args.get("time").and_then(|v| v.as_bool()).unwrap_or(false);
                     chrono::DateTime::from_timestamp(timestamp, 0)
-                        .map(|dt| format_date_localized(&dt, locale))
+                        .map(|dt| {
+                            let date = format_date_localized(&dt, &locale);
+                            if with_time {
+                                format_date_time_localized(&date, &dt, &locale)
+                            } else {
+                                date
+                            }
+                        })
                         .unwrap_or_else(|| "Unknown date".to_string())
                 };
 
@@ -1046,7 +1083,9 @@ impl ThemeEngine {
         tera.register_function(
             "admin_render",
             |_: &std::collections::HashMap<String, tera::Value>| {
-                Ok(tera::Value::Bool(crate::i18n::current_language().is_some()))
+                Ok(tera::Value::Bool(
+                    crate::i18n::render_scope_language().is_some(),
+                ))
             },
         );
         // Marker mode (tests only): every printed value is wrapped so a test
@@ -1796,6 +1835,41 @@ mod tests {
         ctx.insert("ts", &1739577600_i64); // 2025-02-15 00:00:00 UTC
         let result = tera.render("test", &ctx).unwrap();
         assert_eq!(result, "February 15, 2025");
+    }
+
+    /// A front-end render, inside a request whose language is Italian, with
+    /// no locale service (`trovato_locale` off): the date is Italian, `t`
+    /// returns the source, and the render is not an admin one.
+    #[test]
+    fn a_request_language_renders_dates_and_falls_back_to_the_source_without_a_locale() {
+        let mut tera = Tera::default();
+        ThemeEngine::register_filters(&mut tera, None);
+        tera.add_raw_template(
+            "test",
+            "{{ ts | format_date }}|{{ ts | format_date(time=true) }}|{{ t(s=\"Log in\") }}|{{ admin_render() }}",
+        )
+        .unwrap();
+        let mut ctx = tera::Context::new();
+        ctx.insert("ts", &1739620800_i64); // 2025-02-15 12:00:00 UTC
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = rt.block_on(crate::i18n::scope_request(async {
+            crate::i18n::set_request_language("it");
+            tera.render("test", &ctx).unwrap()
+        }));
+        assert_eq!(
+            result,
+            "15 febbraio 2025|15 febbraio 2025, 12:00|Log in|false"
+        );
+        // An RFC 3339 string formats the same.
+        tera.add_raw_template("rfc", "{{ ts | format_date(locale=\"en\", time=true) }}")
+            .unwrap();
+        ctx.insert("ts", "2025-02-15T12:00:00Z");
+        assert_eq!(
+            tera.render("rfc", &ctx).unwrap(),
+            "February 15, 2025 at 12:00 PM"
+        );
     }
 
     #[test]
