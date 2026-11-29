@@ -34,6 +34,19 @@
 (function (global) {
   'use strict';
 
+  // The words this script shows, in the page's language: trovatoText looks
+  // the English source up in the table the server renders into the page,
+  // and returns the source where there is none. {name} placeholders are
+  // filled from args.
+  const tr = (source, args) => (global.trovatoText ? global.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, (m, k) => (args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m)));
+
+  // The follow-up counter's words for `n` questions left.
+  function remainingText(n) {
+    return n === 1
+      ? tr('{count} follow-up remaining', { count: n })
+      : tr('{count} follow-ups remaining', { count: n });
+  }
+
   // ==========================================================================
   // CONFIGURATION — read from window.scolta.scoring, with defaults matching
   // the original implementation exactly.
@@ -309,7 +322,7 @@
     summaryEl.innerHTML = `
       <div class="scolta-ai-summary-label">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z"/></svg>
-        <span>AI Overview</span>
+        <span>${escapeHtml(tr('AI Overview'))}</span>
         <span class="scolta-ai-dots"><span>.</span><span>.</span><span>.</span></span>
       </div>
       <div class="scolta-ai-summary-text">
@@ -352,15 +365,15 @@
         summaryEl.innerHTML = `
           <div class="scolta-ai-summary-label">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z"/></svg>
-            <span>AI Overview</span>
+            <span>${escapeHtml(tr('AI Overview'))}</span>
           </div>
           <div class="scolta-ai-summary-text">${formatted}</div>
           <div id="scolta-followup-thread" class="scolta-ai-followup-thread" style="display:none;"></div>
           ${CONFIG.AI_MAX_FOLLOWUPS > 0 ? `<div class="scolta-ai-followup-input" id="scolta-followup-input">
-            <input type="text" id="scolta-followup-field" placeholder="Ask a follow-up question..."
+            <input type="text" id="scolta-followup-field" placeholder="${escapeHtml(tr('Ask a follow-up question...'))}"
                    data-scolta-followup-input>
-            <button id="scolta-followup-btn" data-scolta-followup-submit>Ask</button>
-            <span class="scolta-ai-followup-counter" id="scolta-followup-counter">${CONFIG.AI_MAX_FOLLOWUPS} remaining</span>
+            <button id="scolta-followup-btn" data-scolta-followup-submit>${escapeHtml(tr('Ask'))}</button>
+            <span class="scolta-ai-followup-counter" id="scolta-followup-counter">${escapeHtml(remainingText(CONFIG.AI_MAX_FOLLOWUPS))}</span>
           </div>` : ''}
           ${disclaimerHtml}`;
       } else {
@@ -372,9 +385,9 @@
       summaryEl.className = "scolta-ai-summary error";
       summaryEl.innerHTML = `<div class="scolta-ai-summary-label">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2z"/></svg>
-          <span>AI Overview</span>
+          <span>${escapeHtml(tr('AI Overview'))}</span>
         </div>
-        <div class="scolta-ai-summary-text">Summary unavailable. Results shown below.</div>`;
+        <div class="scolta-ai-summary-text">${escapeHtml(tr('Summary unavailable. Results shown below.'))}</div>`;
     }
   }
 
@@ -525,13 +538,13 @@
   function updateFollowUpCounter(remaining) {
     const CONFIG = getConfig();
     const counter = document.getElementById("scolta-followup-counter");
-    if (counter) counter.textContent = `${remaining} remaining`;
+    if (counter) counter.textContent = remainingText(remaining);
 
     if (remaining <= 0) {
       followUpCount = CONFIG.AI_MAX_FOLLOWUPS;
       const inputEl = document.getElementById("scolta-followup-input");
       if (inputEl) {
-        inputEl.innerHTML = '<span class="scolta-ai-followup-counter" style="width:100%;text-align:center;">Follow-up limit reached. Start a new search to ask more questions.</span>';
+        inputEl.innerHTML = '<span class="scolta-ai-followup-counter" style="width:100%;text-align:center;">' + escapeHtml(tr('Follow-up limit reached. Start a new search to ask more questions.')) + '</span>';
       }
     }
   }
@@ -602,7 +615,7 @@
         followUpCount++;
         updateFollowUpCounter(remaining);
       } else {
-        turnEl.querySelector(".scolta-ai-followup-answer").textContent = "No response available.";
+        turnEl.querySelector(".scolta-ai-followup-answer").textContent = tr('No response available.');
       }
     } catch (e) {
       if (e.name === 'AbortError') {
@@ -612,10 +625,10 @@
       }
       console.warn("[scolta:followup] failed:", e);
       if (e.message && e.message.includes('429')) {
-        turnEl.querySelector(".scolta-ai-followup-answer").textContent = "Follow-up limit reached.";
+        turnEl.querySelector(".scolta-ai-followup-answer").textContent = tr('Follow-up limit reached.');
         updateFollowUpCounter(0);
       } else {
-        turnEl.querySelector(".scolta-ai-followup-answer").textContent = "Follow-up unavailable. Please try again.";
+        turnEl.querySelector(".scolta-ai-followup-answer").textContent = tr('Follow-up unavailable. Please try again.');
         conversationMessages.pop();
       }
     }
@@ -639,7 +652,7 @@
       return;
     }
     container.style.display = "flex";
-    container.innerHTML = '<span style="font-size:0.8rem;color:#666;margin-right:0.2rem;">Also try:</span>' +
+    container.innerHTML = '<span style="font-size:0.8rem;color:#666;margin-right:0.2rem;">' + escapeHtml(tr('Also try:')) + '</span>' +
       filtered
         .map(t => `<span class="scolta-expanded-term" data-scolta-search-term="${escapeHtml(t)}">${escapeHtml(t)}</span>`)
         .join("");
@@ -976,7 +989,7 @@
     }
 
     els.layout.style.display = "grid";
-    els.results.innerHTML = '<p class="scolta-searching">Searching...</p>';
+    els.results.innerHTML = '<p class="scolta-searching">' + escapeHtml(tr('Searching...')) + '</p>';
     els.resultsHeader.innerHTML = "";
     els.noResults.style.display = "none";
     els.aiSummary.style.display = "none";
@@ -1082,7 +1095,7 @@
     const entries = Object.entries(filterCounts).sort((a, b) => b[1] - a[1]);
     if (entries.length === 0) { container.innerHTML = ""; return; }
 
-    let html = "<h3>Site</h3>";
+    let html = '<h3>' + escapeHtml(tr('Site')) + '</h3>';
     for (const [site, count] of entries) {
       const isActive = activeFilters.has(site);
       const checked = isActive ? "checked" : "";
@@ -1248,18 +1261,32 @@
 
     noResults.style.display = "none";
     const showing = Math.min(displayedCount + CONFIG.RESULTS_PER_PAGE, filtered.length);
-    const expandLabel = isExpanded ? ' (with expanded terms)' : '';
-    const filterLabel = activeFilters.size > 0 ? ` in ${[...activeFilters].join(', ')}` : '';
-    const orFallbackLabel = usedOrFallback ? ' — no exact matches found, showing partial matches' : '';
-    header.innerHTML = `<span>${filtered.length.toLocaleString()} results for "${escapeHtml(currentQuery)}"${filterLabel}${expandLabel}${orFallbackLabel}</span>
-                        <span>Showing ${showing}</span>`;
+    const countArgs = {
+      count: filtered.length.toLocaleString(),
+      query: currentQuery,
+      sites: [...activeFilters].join(', '),
+    };
+    let countLabel;
+    if (activeFilters.size > 0) {
+      countLabel = filtered.length === 1
+        ? tr('{count} result for "{query}" in {sites}', countArgs)
+        : tr('{count} results for "{query}" in {sites}', countArgs);
+    } else {
+      countLabel = filtered.length === 1
+        ? tr('{count} result for "{query}"', countArgs)
+        : tr('{count} results for "{query}"', countArgs);
+    }
+    const expandLabel = isExpanded ? ' ' + tr('(with expanded terms)') : '';
+    const orFallbackLabel = usedOrFallback ? ' — ' + tr('no exact matches found, showing partial matches') : '';
+    header.innerHTML = `<span>${escapeHtml(countLabel + expandLabel + orFallbackLabel)}</span>
+                        <span>${escapeHtml(tr('Showing {count}', { count: showing }))}</span>`;
 
     let html = "";
     for (let i = displayedCount; i < showing; i++) {
       const { data, excerpt } = filtered[i];
       // Every value from Pagefind as plain text (see htmlToText).
       const meta = function (key) { return htmlToText(data.meta?.[key] || ""); };
-      const title = meta("title") || "Untitled";
+      const title = meta("title") || tr('Untitled');
       const url = data.meta?.url || data.url || "#";
       const site = meta("site");
       const date = meta("date");
@@ -1336,12 +1363,12 @@
     root.innerHTML = `
       <div class="scolta-search-box">
         <div class="scolta-search-input-wrap">
-          <input type="text" id="scolta-query" placeholder="Search..."
+          <input type="text" id="scolta-query" placeholder="${escapeHtml(tr('Search...'))}"
                  autofocus autocomplete="off">
           <button class="scolta-search-clear" id="scolta-search-clear"
-                  style="display:none;" aria-label="Clear search">&times;</button>
+                  style="display:none;" aria-label="${escapeHtml(tr('Clear search'))}">&times;</button>
         </div>
-        <button class="scolta-search-btn" id="scolta-search-btn">Search</button>
+        <button class="scolta-search-btn" id="scolta-search-btn">${escapeHtml(tr('Search'))}</button>
       </div>
 
       <div id="scolta-expanded-terms" class="scolta-expanded-terms" style="display:none;"></div>
@@ -1352,13 +1379,13 @@
           <div id="scolta-ai-summary" style="display:none;"></div>
           <div class="scolta-results-header" id="scolta-results-header"></div>
           <div id="scolta-results"></div>
-          <button class="scolta-load-more" id="scolta-load-more" style="display:none;">Show more results</button>
+          <button class="scolta-load-more" id="scolta-load-more" style="display:none;">${escapeHtml(tr('Show more results'))}</button>
         </div>
       </div>
 
       <div class="scolta-no-results" id="scolta-no-results" style="display:none;">
-        <p style="font-size:1.2rem;">No results found.</p>
-        <p style="margin-top:0.5rem;">Try different keywords or clear your site filters.</p>
+        <p style="font-size:1.2rem;">${escapeHtml(tr('No results found.'))}</p>
+        <p style="margin-top:0.5rem;">${escapeHtml(tr('Try different keywords or clear your site filters.'))}</p>
       </div>
     `;
 

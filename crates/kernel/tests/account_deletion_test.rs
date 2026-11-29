@@ -447,11 +447,11 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
         )
         .await;
         assert!(
-            screen.contains("attributed to <strong>Anonymous</strong>"),
+            screen.contains("attributed to Anonymous"),
             "the screen must say the content is reattributed, got: {screen}"
         );
         assert!(
-            screen.contains("1 item(s)") && screen.contains("1 comment(s)"),
+            screen.contains("1 item you wrote") && screen.contains("1 comment you wrote"),
             "the screen must count what is affected, got: {screen}"
         );
         assert!(

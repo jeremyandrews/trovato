@@ -23,6 +23,7 @@ import { FieldLabel } from "@measured/puck";
 import type { Field, Fields } from "@measured/puck";
 import React, { useEffect, useState } from "react";
 
+import { tr } from "./i18n";
 import type { FieldDefinition, ImageValue } from "./registry";
 
 /** What a custom field needs from the page it is mounted on. */
@@ -31,10 +32,13 @@ export type EditorContext = {
   previewUrl: string;
 };
 
-const YES_NO = [
-  { label: "Yes", value: true },
-  { label: "No", value: false },
-];
+/** Built when a field is, so the words are in the viewer's language. */
+function yesNo() {
+  return [
+    { label: tr("Yes"), value: true },
+    { label: tr("No"), value: false },
+  ];
+}
 
 function labelOf(field: FieldDefinition): string | undefined {
   return field.label ?? undefined;
@@ -74,7 +78,7 @@ export function puckField(field: FieldDefinition, ctx: EditorContext, isKernel =
     case "heading_level":
       return withLabel({ type: "number", min: 2, max: 6 } as Field);
     case "boolean":
-      return withLabel({ type: "radio", options: YES_NO } as Field);
+      return withLabel({ type: "radio", options: yesNo() } as Field);
     case "select":
       return withLabel({
         type: "select",
@@ -97,9 +101,9 @@ export function puckField(field: FieldDefinition, ctx: EditorContext, isKernel =
       return withLabel({
         type: "object",
         objectFields: {
-          url: { type: "text", label: "URL" },
-          label: { type: "text", label: "Label" },
-          new_tab: { type: "radio", label: "Open in a new tab", options: YES_NO },
+          url: { type: "text", label: tr("URL") },
+          label: { type: "text", label: tr("Label") },
+          new_tab: { type: "radio", label: tr("Open in a new tab"), options: yesNo() },
         },
       } as Field);
     case "list": {
@@ -118,7 +122,7 @@ export function puckField(field: FieldDefinition, ctx: EditorContext, isKernel =
           ? {
               getItemSummary: (item: Record<string, unknown>, i?: number) =>
                 (typeof item?.[summaryField.name] === "string" && (item[summaryField.name] as string)) ||
-                `Item ${(i ?? 0) + 1}`,
+                tr("Item {n}", { n: (i ?? 0) + 1 }),
             }
           : {}),
       } as Field);
@@ -205,10 +209,10 @@ function RichTextField(props: {
       />
       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginTop: 4 }}>
         <button type="button" onClick={() => setShowPreview((s) => !s)}>
-          {showPreview ? "Hide preview" : "Preview"}
+          {showPreview ? tr("Hide preview") : tr("Preview")}
         </button>
         <span aria-live="polite" style={{ color: maxLength && count > maxLength ? "#b91c1c" : undefined }}>
-          Markdown{maxLength ? ` · ${count}/${maxLength}` : ""}
+          {maxLength ? tr("Markdown · {count}/{max}", { count, max: maxLength }) : tr("Markdown")}
         </span>
       </div>
       {showPreview && (
@@ -262,26 +266,26 @@ function ImageField(props: {
             })
           }
         >
-          Choose from media library
+          {tr("Choose from media library")}
         </button>
         {value.src ? (
           <button type="button" disabled={readOnly} onClick={() => onChange({})}>
-            Remove
+            {tr("Remove")}
           </button>
         ) : null}
       </div>
       <input
         style={inputStyle}
-        aria-label={`${label}: image URL`}
-        placeholder="/files/… or https://…"
+        aria-label={tr("{label}: image URL", { label })}
+        placeholder={tr("/files/… or https://…")}
         value={value.src ?? ""}
         readOnly={readOnly}
         onChange={(e) => set({ src: e.currentTarget.value })}
       />
       <input
         style={{ ...inputStyle, marginTop: 6 }}
-        aria-label={`${label}: alt text`}
-        placeholder="Alt text"
+        aria-label={tr("{label}: alt text", { label })}
+        placeholder={tr("Alt text")}
         value={value.alt ?? ""}
         readOnly={readOnly || value.decorative}
         aria-invalid={missingAlt}
@@ -294,11 +298,11 @@ function ImageField(props: {
           disabled={readOnly}
           onChange={(e) => set({ decorative: e.currentTarget.checked })}
         />
-        Decorative (no alt text)
+        {tr("Decorative (no alt text)")}
       </label>
       {missingAlt ? (
         <p role="alert" style={{ color: "#b91c1c", fontSize: 12, margin: "4px 0 0" }}>
-          An image needs alt text, or must be marked decorative.
+          {tr("An image needs alt text, or must be marked decorative.")}
         </p>
       ) : help ? (
         <p style={{ fontSize: 12, margin: "4px 0 0" }}>{help}</p>
@@ -353,7 +357,7 @@ function ReferenceField(props: {
           disabled={readOnly}
           onChange={(e) => onChange(e.currentTarget.value)}
         >
-          <option value="">— None —</option>
+          <option value="">{tr("— None —")}</option>
           {choices.map((c) => (
             <option key={c.id} value={c.id}>
               {c.title}
@@ -369,8 +373,8 @@ function ReferenceField(props: {
     <FieldLabel label={label} el="div">
       <input
         style={inputStyle}
-        aria-label={`${label}: item id`}
-        placeholder="Item id"
+        aria-label={tr("{label}: item id", { label })}
+        placeholder={tr("Item id")}
         value={value}
         readOnly={readOnly}
         onChange={(e) => onChange(e.currentTarget.value.trim())}
@@ -379,8 +383,8 @@ function ReferenceField(props: {
         <>
           <input
             style={{ ...inputStyle, marginTop: 6 }}
-            aria-label={`${label}: search by title`}
-            placeholder="Search by title…"
+            aria-label={tr("{label}: search by title", { label })}
+            placeholder={tr("Search by title…")}
             value={query}
             readOnly={readOnly}
             onChange={(e) => setQuery(e.currentTarget.value)}

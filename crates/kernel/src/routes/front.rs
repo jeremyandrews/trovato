@@ -72,10 +72,12 @@ async fn front_page(
     }
     inject_site_context(&state, &session, &mut context, "/").await;
 
-    match state
-        .theme()
-        .render_page("/front", "Home", &content, &mut context)
-    {
+    match state.theme().render_page(
+        "/front",
+        &crate::i18n::text("Home", &[]),
+        &content,
+        &mut context,
+    ) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to render the front page");

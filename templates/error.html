@@ -22,5 +22,5 @@
   {{ login_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
   {% endif %}
   <p class="error-page__status">{{ t(s="Error {status}", status=status) }}</p>
-  <p class="error-page__home"><a href="{{ home | safe }}">{{ home_label }}</a></p> {# SAFE: `home` is the constant "/" or "/admin", set by middleware::error_page, never user text #}
+  <p class="error-page__home"><a href="{% if not admin_path %}{{ language_prefix | default(value="") }}{% endif %}{{ home | safe }}">{{ home_label }}</a></p> {# SAFE: `home` is the constant "/" or "/admin", set by middleware::error_page, never user text #}
 </section>

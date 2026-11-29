@@ -1398,11 +1398,14 @@ async fn reply_page(
     context.insert("mode", "reply");
     context.insert(
         "page_title",
-        if parent.is_some() {
-            "Reply to comment"
-        } else {
-            "Add new comment"
-        },
+        &crate::i18n::text(
+            if parent.is_some() {
+                "Reply to comment"
+            } else {
+                "Add new comment"
+            },
+            &[],
+        ),
     );
     if let Some(parent) = &parent {
         context.insert("comment", &comment_for_page(state, parent).await);
@@ -1562,7 +1565,7 @@ async fn render_edit_page(
 ) -> axum::response::Response {
     let mut context = tera::Context::new();
     context.insert("mode", "edit");
-    context.insert("page_title", "Edit comment");
+    context.insert("page_title", &crate::i18n::text("Edit comment", &[]));
     context.insert("comment", &comment_for_page(state, comment).await);
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);
@@ -1743,7 +1746,7 @@ async fn render_delete_page(
 ) -> axum::response::Response {
     let mut context = tera::Context::new();
     context.insert("mode", "delete");
-    context.insert("page_title", "Delete comment");
+    context.insert("page_title", &crate::i18n::text("Delete comment", &[]));
     context.insert("comment", &comment_for_page(state, comment).await);
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);

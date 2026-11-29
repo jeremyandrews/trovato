@@ -563,6 +563,152 @@ fn import_two_user_records_with_no_mail_coexist() {
 // own, as `zz_operator_cli_test.rs` runs its own CLI tests)
 // =============================================================================
 
+/// An account with no address can save its profile: the email field is
+/// required only of an account that has an address, so a name or timezone
+/// change is not refused for the empty field the account was created with.
+#[test]
+fn an_account_with_no_mail_saves_its_profile() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, admin_cookies) = admin(app, "b309-admin-p").await;
+        let name = common::username("b309-profile");
+        create_via_admin_form(app, &admin_cookies, &name).await;
+        let cookies = app.login(&name, PASSWORD).await;
+
+        let page = get(app, "/user/profile", &cookies).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        let mail_input = page
+            .body
+            .split("<input")
+            .find(|tag| tag.contains(r#"name="mail""#))
+            .and_then(|tag| tag.split('>').next())
+            .expect("the profile form has a mail input");
+        assert!(
+            !mail_input.contains("required"),
+            "the email field is not required of an account with none: {mail_input}"
+        );
+
+        let body = format!(
+            "{}&name={}&mail=&timezone={}&current_password=",
+            common::form_fields(&page.body, "user_profile_form"),
+            enc(&name),
+            enc("Europe/Rome")
+        );
+        let a = post_form(
+            app,
+            "/user/profile",
+            &cookies,
+            body,
+            &test_ip_for("b309-profile-save"),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        assert!(
+            a.body.contains("Profile updated successfully."),
+            "{}",
+            a.body
+        );
+        let user = app
+            .state
+            .users()
+            .find_by_name(&name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.timezone.as_deref(), Some("Europe/Rome"));
+        assert_eq!(user.mail, "");
+    });
+}
+
+/// "Notify user of new account" on an account with no address makes no
+/// sign in link: there is nowhere to send it, so none is minted and left
+/// valid, whether or not a mail transport is configured.
+#[test]
+fn notifying_an_account_with_no_mail_makes_no_sign_in_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, admin_cookies) = admin(app, "b309-admin-n").await;
+        let name = common::username("b309-notify");
+        let form = get(app, "/admin/people/add", &admin_cookies).await;
+        assert_eq!(form.status, StatusCode::OK, "{}", form.body);
+        delete_user_named_on_exit(app, &name);
+        let body = format!(
+            "{}&name={}&mail=&password={}&status=1&notify=1",
+            common::form_fields(&form.body, "user_form"),
+            enc(&name),
+            enc(PASSWORD)
+        );
+        let a = post_form(
+            app,
+            "/admin/people/add",
+            &admin_cookies,
+            body,
+            &test_ip_for("b309-notify-create"),
+        )
+        .await;
+        assert!(a.status.is_redirection(), "{}: {}", a.status, a.body);
+        let id = common::user_id_of(app, &name).await;
+
+        // The mail is handled after the answer; give it time to (not) happen.
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let tokens: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE user_id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(tokens, 0, "no sign in link for an account with no address");
+    });
+}
+
+/// An address taken by another account is refused as taken even when typed
+/// with spaces around it: the duplicate check sees the trimmed address the
+/// save would write, so the form answers with the field error rather than
+/// failing on the unique index.
+#[test]
+fn a_taken_address_typed_with_spaces_is_refused_as_taken() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, admin_cookies) = admin(app, "b309-admin-t").await;
+        let first = common::username("b309-taken");
+        let mail = format!("{first}@example.com");
+        app.create_test_user(&first, PASSWORD, &mail).await;
+        delete_user_named_on_exit(app, &first);
+
+        let second = common::username("b309-taken-2");
+        delete_user_named_on_exit(app, &second);
+        let form = get(app, "/admin/people/add", &admin_cookies).await;
+        assert_eq!(form.status, StatusCode::OK, "{}", form.body);
+        let body = format!(
+            "{}&name={}&mail={}&password={}&status=1",
+            common::form_fields(&form.body, "user_form"),
+            enc(&second),
+            enc(&format!("  {mail} ")),
+            enc(PASSWORD)
+        );
+        let a = post_form(
+            app,
+            "/admin/people/add",
+            &admin_cookies,
+            body,
+            &test_ip_for("b309-taken-create"),
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        assert!(a.body.contains("is already in use."), "{}", a.body);
+        assert!(
+            app.state
+                .users()
+                .find_by_name(&second)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
 mod cli {
     use std::path::{Path, PathBuf};
     use std::process::Stdio;

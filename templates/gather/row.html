@@ -15,7 +15,7 @@
     {% endif %}
 
     {% if row.author %}
-    <p class="gather-row__author">by {% if row.author.url %}<a href="{{ row.author.url }}">{{ row.author.name }}</a>{% else %}{{ row.author.name }}{% endif %}</p>
+    <p class="gather-row__author">{% if row.author.url %}{{ t(s="by", ctx="byline") }} <a href="{{ row.author.url }}">{{ row.author.name }}</a>{% else %}{{ t(s="by {name}", name=row.author.name) }}{% endif %}</p>
     {% endif %}
 
     {% if row.summary %}

@@ -64,7 +64,7 @@
 </head>
 <body>
     {% block body %}
-    <a href="#main-content" class="skip-link">Skip to main content</a>
+    <a href="#main-content" class="skip-link">{{ t(s="Skip to main content") }}</a>
 
     <header class="header">
         {% block header %}{% endblock %}
@@ -97,6 +97,7 @@
     {% endblock %}
 
     <div aria-live="polite" id="trovato-announcements" class="visually-hidden"></div>
+    {% include "script-text.html" %}
 
     {% block scripts %}{% endblock %}
     <script src="/static/js/site-nav.js"></script>

@@ -41,6 +41,7 @@ async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String, St
     let response = app
         .request_with_cookies(
             Request::get(uri)
+                .header("accept", "text/html")
                 .header("x-forwarded-for", test_ip_for("b199i18n"))
                 .body(Body::empty())
                 .unwrap(),
@@ -358,11 +359,164 @@ fn every_admin_page_passes_all_its_interface_text_through_the_translation_functi
     });
 }
 
+/// The same-site front-end page links on a page: not the admin, not files,
+/// feeds, scripts or the API, and not a link that acts when followed.
+fn front_end_links(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (at, _) in html.match_indices("href=\"") {
+        let from = at + 6;
+        let Some(len) = html[from..].find('"') else {
+            continue;
+        };
+        let href = i18n::strip_markers(&html[from..from + len]).replace("&#x2F;", "/");
+        let href = href.split('#').next().unwrap_or("").to_string();
+        let bare = href.split('?').next().unwrap_or("");
+        let page = bare.starts_with('/')
+            && !bare.starts_with("//")
+            && !bare.starts_with("/admin")
+            && !bare.starts_with("/static")
+            && !bare.starts_with("/api")
+            && !bare.starts_with("/files")
+            && !bare.starts_with("/system")
+            && !bare.contains("logout")
+            && !bare.contains("data-export")
+            && !bare.contains("/unsubscribe")
+            && !bare.ends_with(".xml")
+            && !bare.ends_with(".json")
+            && !bare.ends_with("/feed")
+            && !bare.ends_with("/rss")
+            && !bare.ends_with("/atom");
+        if page {
+            out.push(href);
+        }
+    }
+    out
+}
+
+/// A search result's snippet is the item's own text, printed as built HTML
+/// (`| safe`, its `<mark>`s in it), so no data marker can wrap it: the
+/// site's content, not interface text, and left out of the check.
+fn without_snippets(html: &str) -> String {
+    let open = "<div class=\"result-snippet\">";
+    let mut out = html.to_string();
+    let mut from = 0;
+    while let Some(at) = out[from..].find(open).map(|a| a + from) {
+        let body = at + open.len();
+        let Some(len) = out[body..].find("</div>") else {
+            break;
+        };
+        out.replace_range(body..body + len, "");
+        from = body;
+    }
+    out
+}
+
+/// Every front-end page a visitor or a signed-in person reaches, rendered in
+/// marker mode, prints no interface text that skipped `t` (B86b): the
+/// templates' words, the words a handler writes in Rust (a page title, the
+/// error page's heading), and the words a form builder writes, which the
+/// front-end form templates now translate as the admin's do. The crawl starts
+/// at the pages nobody links to from the front page and follows front-end
+/// links, one page per address shape, anonymous and then signed in.
+#[test]
+fn every_front_end_page_passes_all_its_interface_text_through_the_translation_function() {
+    markers_on();
+    run_test(async {
+        let app = shared_app().await;
+        for plugin in ["trovato_comments", "trovato_categories"] {
+            common::ensure_plugin_tables(app, plugin);
+            app.ensure_plugin_enabled(plugin).await;
+        }
+        app.ensure_conference_items().await;
+        let name = common::username("b86bfront");
+        let signed_in = app
+            .create_and_login_admin(
+                &name,
+                "correct-horse-battery-staple",
+                &format!("{name}@test.local"),
+            )
+            .await;
+
+        let starts = [
+            "/",
+            "/user/login",
+            "/user/register",
+            "/user/password",
+            "/search",
+            "/search?q=conference",
+            "/search?q=a",
+            "/b86b-no-such-page",
+            "/it/b86b-no-such-page",
+            "/admin",
+        ];
+        let signed_in_starts = [
+            "/",
+            "/user/profile",
+            "/user/sessions",
+            "/user/tokens",
+            "/user/passkeys",
+            "/user/delete",
+        ];
+
+        let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut errors = Vec::new();
+        let mut pages = 0;
+        for (who, cookies, start) in [
+            ("anonymous", "", &starts[..]),
+            ("signed in", signed_in.as_str(), &signed_in_starts[..]),
+        ] {
+            let mut seen_shapes = BTreeSet::new();
+            let mut queue: VecDeque<String> = start.iter().map(|s| s.to_string()).collect();
+            while let Some(path) = queue.pop_front() {
+                let shape_of = fold(&path);
+                if !seen_shapes.insert(shape_of.clone()) {
+                    continue;
+                }
+                pages += 1;
+                assert!(pages < 300, "the crawl ran away: {seen_shapes:?}");
+                let (status, content_type, html) = get(app, cookies, &path).await;
+                if status.is_server_error() {
+                    errors.push(format!("{who} {path}: {status}"));
+                    continue;
+                }
+                if !content_type.starts_with("text/html") {
+                    continue;
+                }
+                for link in front_end_links(&html) {
+                    queue.push_back(link);
+                }
+                let mut left = untranslated(&without_snippets(&html));
+                if !left.is_empty() {
+                    left.dedup();
+                    failures.insert(format!("{who} {shape_of} ({})", title_of(&html)), left);
+                }
+            }
+        }
+
+        assert!(
+            errors.is_empty(),
+            "front-end pages answered with a server error:\n{}",
+            errors.join("\n")
+        );
+        assert!(pages > 15, "the crawl reached only {pages} pages");
+        let report: Vec<String> = failures
+            .iter()
+            .map(|(page, texts)| format!("{page}\n    {}", texts.join("\n    ")))
+            .collect();
+        forget(app, "b86bfront").await;
+        assert!(
+            failures.is_empty(),
+            "{} of {pages} front-end page types print text that never passed through t():\n{}",
+            failures.len(),
+            report.join("\n")
+        );
+    });
+}
+
 /// A word a form builder writes in Rust (a field's title, a button) is seen
 /// too: in marker mode the engine marks it, `t` drops the mark, and one
-/// printed without `t` is reported. The admin form templates translate every
-/// such word; the front end's form templates print them as they are, which
-/// is what proves the check can see them.
+/// printed without `t` is reported. The admin form templates and the front
+/// end's translate every such word.
 #[test]
 fn form_builder_words_are_translated_on_admin_forms_and_caught_where_not() {
     markers_on();
@@ -404,14 +558,15 @@ fn form_builder_words_are_translated_on_admin_forms_and_caught_where_not() {
     let admin = i18n::scope("en", || engine.render_form(&multi).unwrap());
     assert_eq!(untranslated(&admin), Vec::<String>::new(), "{admin}");
 
+    // The front end's form templates translate the same words (B86b).
     let front = i18n::scope("en", || engine.render_form(&form("/b199")).unwrap());
-    let left = untranslated(&front);
-    for word in ["Name", "What people call it.", "Size", "Small", "Save"] {
-        assert!(
-            left.iter().any(|l| l.contains(word)),
-            "{word} printed without t is not caught: {left:?}"
-        );
-    }
+    assert_eq!(untranslated(&front), Vec::<String>::new(), "{front}");
+
+    // And a word printed without `t` is still caught: the mark survives a
+    // plain print (`i18n::tests::a_form_builder_word_is_reported_unless_it_went_through_t`
+    // proves the same on the function itself).
+    let printed = format!("<p>{}</p>", i18n::marker_escape(&i18n::mark_built("Save")));
+    assert_eq!(untranslated(&printed), vec!["Save".to_string()]);
 }
 
 /// A select whose labels are the site's data (category, tag, stage or field

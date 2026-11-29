@@ -112,6 +112,32 @@ read the new strings on the next request. `config export` writes the rows
 as YAML with the rest of the site's configuration (`locale_string.*.yml`),
 so they travel with it.
 
+Start from the template of every interface string in the tree,
+`translations/trovato.pot`: copy it to `it.po`, fill in the `msgstr`s (any
+gettext editor reads it), and import that. Regenerate the template after
+changing strings:
+
+```sh
+scripts/extract-pot.pl > translations/trovato.pot
+```
+
+It reads every `t(s="…")` in the templates (with its `plural` and `ctx`) and
+the strings Rust hands to translation (`UiMessage::new`, a form builder's
+`.title`, `.description`, `.placeholder` and `FormElement::submit`,
+`i18n::text`, `i18n::html`). A `t(s=variable)` is found where the variable's
+English is written, in Rust.
+
+## Words built in Rust on the front end
+
+A handler that writes interface words outside a template uses
+`i18n::text(source, args)` (a page title it hands `render_page`) or
+`i18n::html(source, args)` (escaped, for HTML it builds: a form's markup
+element, a Cancel link after a button), both in the request's language. A
+local link in such HTML starts with `i18n::request_language_prefix()`; a
+template writes `{{ language_prefix }}` (`/it` on an Italian page, nothing in
+the default language) before a local path, so the account links and the
+like keep the visitor in their language.
+
 Plural forms are stored under the singular
 and plural joined by the ASCII unit separator, U+001F
 (`i18n::plural_source_key`), and its translation is the language's forms joined
@@ -148,12 +174,20 @@ route in `docs/admin/inventory.md`), and fails naming the page and the text
 for any text node, `aria-label`, `title`, `placeholder`, `alt` or button value
 that is untranslated. It reached 74 page types on the test fixtures.
 
-`tests/admin-a11y/scripts/check-template-strings.mjs` is the same check done
-statically on template source, quicker while editing:
+`crates/kernel/tests/interface_text_guard_test.rs` is the same check done
+statically on the source of every template (mail templates excepted) and
+every script, and needs no database, so it is quick while editing:
 
 ```sh
-node tests/admin-a11y/scripts/check-template-strings.mjs templates/admin/*.html
+cargo test -p trovato-kernel --test interface_text_guard_test
 ```
+
+A template fails it with a letter in a text node or a shown attribute outside
+a Tera tag (a brand name such as Trovato is allowed: `ALLOWED_WORDS`). A
+script fails it when it assigns a literal word to `textContent`,
+`innerHTML`, `innerText`, `placeholder` or `title`, sets one as an
+`aria-label`, `title` or `placeholder`, or makes a text node of one; and when
+it asks for a word the translated table below does not hold.
 
 ## Words a form builder writes in Rust
 
@@ -164,13 +198,17 @@ admin form (an `/admin` action) the admin form templates
 like any template word and can be added to a `.po` file by their English
 source.
 
+The front end's form templates (`templates/form/*.html`) do the same since
+B86b, so a front-end form (login, registration, a comment, the search box)
+translates its builder words too. A widget's or a multi-value container's
+title is the content type's field label, the site's data, and is printed as
+it is.
+
 Marker mode sees them too. While it is on, the theme engine prefixes each
 such word with a third marker, `i18n::MARK_BUILT`. `t` drops that marker
 before it looks the word up, so a word printed without `t` keeps it, and the
-untranslated-string test reports it. That is also how
-`admin_i18n_test::form_builder_words_are_translated_on_admin_forms_and_caught_where_not`
-proves the check can see them: the front end's form templates print the same
-words untranslated, and the test finds every one.
+untranslated-string test reports it
+(`admin_i18n_test::form_builder_words_are_translated_on_admin_forms_and_caught_where_not`).
 
 ## Words scripts show
 
@@ -179,23 +217,27 @@ command palette's results (`GET /admin/search/suggest`) are rendered with
 `UiMessage::text` in the viewer's admin language, markers stripped, so the
 script only places them.
 
-An admin script must not build English sentences. The admin shell renders a
-table of the words the scripts use, translated:
+A script must not build English sentences. Every page (the admin shell
+and the front end's `base.html`) renders one table of the words scripts use,
+translated, `templates/script-text.html`:
 
 ```html
-<template id="admin-text"><span data-s="Close">Fermer</span>…</template>
+<template id="script-text" data-trovato-text><span data-s="Close">Chiudi</span>…</template>
 ```
 
-A script asks for a word by its English source, with `{name}` placeholders
-filled from an object:
+A script asks for a word by its English source with `window.trovatoText`
+(`static/js/trovato.js`, loaded in every page's head), with `{name}`
+placeholders filled from an object:
 
 ```js
-var tr = window.trovatoText;             // admin-shell.js
+var tr = window.trovatoText;             // trovato.js
 tr('Close');                             // "Fermer"
 tr('Selected: {name}', { name: file });  // a whole sentence
 ```
 
-A source missing from the table comes back as is, which is what a shared
-script (the compound field editor) shows on the front end, where there is no
-table. To add a word, add a `<span data-s>` to the table in
-`templates/page--admin.html` and use the same source in the script.
+A source missing from the table comes back as is. To add a word, add a line
+to `templates/script-text.html` and use the same source in the script; the
+guard test fails for a script word the table lacks. The page builder editor
+is TypeScript bundled by esbuild (`plugins/trovato_page_builder/editor`): its
+words go through `tr` (`src/i18n.ts`), the same function, and the guard reads
+its sources. The Puck library's own interface words are not reached.

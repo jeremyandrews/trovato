@@ -108,8 +108,9 @@ markup it used to strip: the `font` tag with `color`, `face` and `size`;
 attributes (`border`, `cellpadding`, `cellspacing`, `width`, `bgcolor`,
 `valign`, `height`, `nowrap`; `align` was already kept); and a `style`
 attribute, limited to a small allowlist of properties (color, font and text
-styling, box layout and spacing, not `position` or anything that can reach
-outside the element). This is presentational only: nothing that was
+styling, box layout and spacing, not `position`). A `margin`, `float` or
+`width` can still make an element overlap the content around it. This is
+presentational only: nothing that was
 dangerous before is allowed now, a `style` declaration whose value contains
 `url(`, `expression(`, a `javascript:` scheme, a backslash escape or a `/*`
 comment is still dropped regardless of its property. A site that relied on

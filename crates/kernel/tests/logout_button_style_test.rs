@@ -98,7 +98,7 @@ fn logout_reset_leaves_the_link_style_alone() {
 fn logout_stays_a_post_button_with_the_link_class() {
     let page = repo_file("templates/page.html");
     assert!(page.contains(
-        r#"<button type="submit" form="site_logout_form" class="site-nav__link site-nav__logout">Logout</button>"#
+        r#"<button type="submit" form="site_logout_form" class="site-nav__link site-nav__logout">{{ t(s="Logout") }}</button>"#
     ));
     assert!(page.contains("{{ logout_form | safe }}"));
     assert!(!page.contains(r#"action="/user/logout""#));

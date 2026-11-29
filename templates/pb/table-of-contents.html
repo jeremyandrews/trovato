@@ -1,6 +1,6 @@
 {# Table of contents — requires headings array injected by a two-pass renderer.
    Deferred to a follow-up: for now renders a placeholder if headings not provided. #}
-<nav class="pb-toc" aria-label="Table of contents">
+<nav class="pb-toc" aria-label="{{ t(s="Table of contents") }}">
   {% if headings %}
   <ul class="pb-toc__list">
     {% for heading in headings %}

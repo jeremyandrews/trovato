@@ -13,9 +13,9 @@
            {% if element.attributes['data-item'] %}data-item="{{ element.attributes['data-item'] }}"{% endif %}
            {% if element.attributes['data-owner-field'] %}data-owner-field="{{ element.attributes['data-owner-field'] }}" data-owner-hint="{{ element.attributes['data-owner-hint'] }}"{% endif %}
            value="{{ element.attributes['data-display'] | default(value='') }}"
-           placeholder="{{ element.attributes['data-placeholder'] | default(value='Search...') }}"
+           placeholder="{% if element.attributes['data-placeholder'] %}{{ element.attributes['data-placeholder'] }}{% else %}{{ t(s='Search...') }}{% endif %}"
            autocomplete="off"
            {% if element.required %}required{% endif %}{% if element.disabled %} disabled{% endif %}>
     <div class="record-ref-results" id="{{ name }}_results"></div>
-    {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ field_error }}</div>{% endif %}
+    {% if field_error %}<div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>{% endif %}
 </div>
