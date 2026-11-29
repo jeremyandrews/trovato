@@ -1,7 +1,7 @@
 //! Theme engine with Tera templates and suggestion resolution.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
@@ -178,66 +178,19 @@ fn is_allowed_id(element: &str, id: &str) -> bool {
     number.is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The sanitizer the `markdown` filter runs its output through.
-///
-/// `ammonia::clean`'s defaults strip every `class`, which is what made a
-/// highlighted code block impossible: `pulldown_cmark` renders a fenced
-/// ```` ```rust ```` block as `<code class="language-rust">`, the class was
-/// removed, and no highlighter — server-side or in the browser — could then tell
-/// what language the block was.
-///
-/// `class` is allowed back on `code`, `pre` and `span` only, and only for the
-/// values [`is_allowed_class`] accepts. Everything else is unchanged from
-/// ammonia's defaults, so a `class` on a `div`, a `style` attribute, an `onclick`
-/// and a `<script>` are all still removed.
-///
-/// The Markdown extensions [`MARKDOWN_OPTIONS`] turns on add exactly what they
-/// write and nothing more. Tables, `<del>` and `<sup>` are in ammonia's defaults
-/// already. Column alignment is a class on `th` and `td`, never the inline
-/// `style` pulldown-cmark would write, which this sanitizer drops and a strict
-/// CSP forbids. Footnotes keep their classes and their `fn-<n>` / `fnref-<n>`
-/// ids ([`is_allowed_id`]). A task list marker is an `<input>`, and every
-/// `<input>` that leaves here is disabled, whatever the source said: the
-/// sanitizer forces `disabled` rather than reading it, keeps `type` only when
-/// it is `checkbox`, and allows `checked` and nothing else.
-static MARKDOWN_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
-    let mut builder = ammonia::Builder::default();
-    builder.add_tag_attributes("code", ["class"]);
-    builder.add_tag_attributes("pre", ["class"]);
-    builder.add_tag_attributes("span", ["class"]);
-    builder.add_tag_attributes("th", ["class"]);
-    builder.add_tag_attributes("td", ["class"]);
-    builder.add_tag_attributes("sup", ["class"]);
-    builder.add_tag_attributes("div", ["class", "id"]);
-    builder.add_tag_attributes("a", ["id"]);
-    // `disabled` is the one forced attribute. ammonia keeps forced attributes
-    // in a HashMap and writes them in its iteration order, which changes from
-    // process to process, so forcing `type` as well would make the same
-    // Markdown render as different bytes on different runs.
-    builder.add_tags(["input"]);
-    builder.add_tag_attributes("input", ["checked"]);
-    builder.add_tag_attribute_values("input", "type", ["checkbox"]);
-    builder.set_tag_attribute_value("input", "disabled", "");
-    builder.attribute_filter(|element, attribute, value| match attribute {
-        "class" => {
-            let kept: Vec<&str> = value
-                .split_whitespace()
-                .filter(|class| {
-                    is_allowed_class(element, class) || is_allowed_extension_class(element, class)
-                })
-                .collect();
-            // No surviving class means no attribute, rather than `class=""`.
-            if kept.is_empty() {
-                None
-            } else {
-                Some(kept.join(" ").into())
-            }
-        }
-        "id" => is_allowed_id(element, value).then(|| value.into()),
-        _ => Some(value.into()),
-    });
-    builder
-});
+/// Whether one `class` value survives the Markdown sanitizer
+/// ([`crate::content::Policy::Markdown`]) on `element`: a code block's language
+/// or a highlighter's token ([`is_allowed_class`]), or what
+/// [`markdown_events`] writes on a table cell or a footnote
+/// ([`is_allowed_extension_class`]).
+pub(crate) fn is_allowed_markdown_class(element: &str, class: &str) -> bool {
+    is_allowed_class(element, class) || is_allowed_extension_class(element, class)
+}
+
+/// Whether an `id` value survives the Markdown sanitizer: [`is_allowed_id`].
+pub(crate) fn is_allowed_markdown_id(element: &str, id: &str) -> bool {
+    is_allowed_id(element, id)
+}
 
 /// The Markdown every Trovato site renders: CommonMark plus the GitHub
 /// extensions people write without thinking of them as extensions — tables,
@@ -251,7 +204,7 @@ const MARKDOWN_OPTIONS: pulldown_cmark::Options = pulldown_cmark::Options::ENABL
     .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
 /// The parser's events, with the extensions' markup rewritten into the shape
-/// [`MARKDOWN_SANITIZER`] lets through.
+/// the Markdown sanitizer ([`crate::content::Policy::Markdown`]) lets through.
 ///
 /// - A table cell is written here rather than by pulldown-cmark, with its
 ///   column's alignment as an `align-left`, `align-center` or `align-right`
@@ -382,7 +335,7 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
 
     // Sanitize to prevent XSS from raw HTML in Markdown, keeping the
     // classes a code block and a table need.
-    MARKDOWN_SANITIZER.clean(&html_output).to_string()
+    FilterPipeline::sanitize(crate::content::Policy::Markdown, &html_output)
 }
 
 /// CLDR-based localized month names for supported locales.
@@ -1014,16 +967,24 @@ impl ThemeEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("lazy");
 
-                let base = url.trim_start_matches('/');
-                let clean_alt = ammonia::clean(alt);
+                // Every value is escaped for the attribute it goes in. The alt
+                // used to go through `ammonia::clean`, which is for markup, not
+                // an attribute: it kept tags and wrote `"` as it was, so an alt
+                // with a quote in it ended the attribute and could add one of
+                // its own (B85b). It is text now, then escaped.
+                let escape = crate::routes::helpers::html_escape;
+                let base = escape(url.trim_start_matches('/'));
+                let loading = escape(loading);
+                let clean_alt = escape(&crate::content::page_meta::text_of(alt));
 
                 let mut avif_srcset = Vec::new();
                 let mut webp_srcset = Vec::new();
                 let mut jpeg_srcset = Vec::new();
                 let mut last_w = "1200";
 
-                for w in widths_str.split(',') {
-                    let w = w.trim();
+                let widths: Vec<String> = widths_str.split(',').map(|w| escape(w.trim())).collect();
+                for w in &widths {
+                    let w = w.as_str();
                     avif_srcset.push(format!("/files/styles/w{w}/{base}.avif {w}w"));
                     webp_srcset.push(format!("/files/styles/w{w}/{base}.webp {w}w"));
                     jpeg_srcset.push(format!("/files/styles/w{w}/{base} {w}w"));
@@ -2334,6 +2295,32 @@ mod tests {
             result.contains("loading=\"lazy\""),
             "missing lazy: {result}"
         );
+    }
+
+    /// **B85b.** An alt is text in an attribute: a quote in it cannot end the
+    /// attribute, and markup in it is not kept. It used to go through
+    /// `ammonia::clean`, which writes `"` as it is.
+    #[test]
+    fn responsive_image_alt_cannot_leave_its_attribute() {
+        let mut tera = Tera::default();
+        ThemeEngine::register_filters(&mut tera, None);
+        tera.add_raw_template(
+            "test",
+            r#"{{ url | responsive_image(alt=alt, loading=loading) | safe }}"#,
+        )
+        .unwrap();
+        let mut ctx = tera::Context::new();
+        ctx.insert("url", "/uploads/a\"b.jpg");
+        ctx.insert("alt", "Tom & <b>Jerry</b>\" onerror=\"alert(1)");
+        ctx.insert("loading", "lazy\" onload=\"x");
+        let result = tera.render("test", &ctx).unwrap();
+        assert!(
+            result.contains("alt=\"Tom &amp; Jerry&quot; onerror=&quot;alert(1)\""),
+            "{result}"
+        );
+        assert!(!result.contains("\" onerror"), "{result}");
+        assert!(!result.contains("\" onload"), "{result}");
+        assert!(result.contains("a&quot;b.jpg"), "{result}");
     }
 
     #[test]
