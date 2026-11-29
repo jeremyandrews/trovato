@@ -47,10 +47,6 @@ static HEADING_RE: LazyLock<Regex> =
 static MD_HEADING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^(#{1,6})\s").expect("hard-coded regex"));
 
-/// The sanitizer every component's HTML passes through. Built once: it is the
-/// same for every component and every page.
-static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(build_sanitizer);
-
 /// The standard components' stylesheet, linked whenever a page builder
 /// component renders.
 pub const STANDARD_STYLESHEET: &str = "/static/css/page-builder.css";
@@ -227,51 +223,6 @@ pub fn collect_references(page: &PuckPage, registry: &ComponentRegistry) -> Vec<
         walk(component, registry, 0, &mut out);
     }
     out
-}
-
-/// Build the Ammonia sanitizer for page builder components.
-///
-/// Allows `class` (components style themselves with their own and their
-/// declared variant classes), the semantic tags components use, and standard
-/// formatting. No `style`: inline CSS from a prop is how a page builder
-/// becomes a CSS injection surface (BL-67), so it is not allowed at all.
-fn build_sanitizer() -> ammonia::Builder<'static> {
-    let mut builder = ammonia::Builder::default();
-    builder.add_generic_attributes(["class"]);
-    // Allow semantic tags used by components
-    builder.add_tags([
-        "section",
-        "aside",
-        "details",
-        "summary",
-        "article",
-        "figure",
-        "figcaption",
-        "nav",
-        "iframe",
-    ]);
-    // Allow iframe attributes needed for YouTube embeds
-    builder.add_tag_attributes(
-        "iframe",
-        [
-            "src",
-            "title",
-            "frameborder",
-            "allow",
-            "allowfullscreen",
-            "loading",
-        ],
-    );
-    // Allow loading="lazy" on images
-    builder.add_tag_attributes("img", ["loading"]);
-    // Allow name on details (for accordion exclusive open)
-    builder.add_tag_attributes("details", ["name"]);
-    // A link field may open in a new tab; `_blank` is the one value allowed,
-    // and ammonia's default rel="noopener noreferrer" goes with it.
-    builder.add_tag_attribute_values("a", "target", ["_blank"]);
-    // Allow aria-label and role on any element
-    builder.add_generic_attributes(["aria-label", "role", "lang"]);
-    builder
 }
 
 /// Validate accessibility constraints on a component's props.
@@ -645,7 +596,10 @@ impl Renderer<'_> {
         }
 
         // Sanitize per-component
-        Ok(SANITIZER.clean(&html).to_string())
+        Ok(crate::content::FilterPipeline::sanitize(
+            crate::content::Policy::PageBuilder,
+            &html,
+        ))
     }
 }
 

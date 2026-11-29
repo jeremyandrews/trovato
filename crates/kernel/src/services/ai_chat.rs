@@ -760,18 +760,6 @@ pub(crate) fn parse_anthropic_stream(
 // Helpers
 // =============================================================================
 
-/// Strip all HTML tags from a string, keeping only text content.
-///
-/// Uses `ammonia` with an empty allowed-tag set, which properly handles
-/// edge cases (unclosed tags, comments, self-closing tags) that a naive
-/// char-by-char stripper would miss.
-fn strip_html_tags(s: &str) -> String {
-    ammonia::Builder::default()
-        .tags(std::collections::HashSet::new())
-        .clean(s)
-        .to_string()
-}
-
 /// Truncate a string to at most `max_len` characters on a char boundary.
 fn truncate_str(s: &str, max_len: usize) -> &str {
     if s.len() <= max_len {
@@ -828,7 +816,7 @@ fn format_item_fields(fields: &serde_json::Value) -> String {
         let label = field_key_to_label(key);
 
         // Strip HTML from field values (body fields may contain markup).
-        let clean = strip_html_tags(text);
+        let clean = crate::content::strip_html(text);
         let clean = clean.trim();
         if clean.is_empty() {
             continue;
@@ -1011,12 +999,18 @@ mod tests {
 
     #[test]
     fn strip_html_tags_basic() {
-        assert_eq!(strip_html_tags("<p>Hello <b>world</b></p>"), "Hello world");
-        assert_eq!(strip_html_tags("<mark>test</mark> content"), "test content");
-        assert_eq!(strip_html_tags("no tags here"), "no tags here");
-        assert_eq!(strip_html_tags(""), "");
+        assert_eq!(
+            crate::content::strip_html("<p>Hello <b>world</b></p>"),
+            "Hello world"
+        );
+        assert_eq!(
+            crate::content::strip_html("<mark>test</mark> content"),
+            "test content"
+        );
+        assert_eq!(crate::content::strip_html("no tags here"), "no tags here");
+        assert_eq!(crate::content::strip_html(""), "");
         // Handles edge cases the naive char-by-char approach would miss:
-        assert_eq!(strip_html_tags("a <!-- comment --> b"), "a  b");
+        assert_eq!(crate::content::strip_html("a <!-- comment --> b"), "a  b");
     }
 
     #[test]
