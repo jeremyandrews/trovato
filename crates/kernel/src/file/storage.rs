@@ -77,6 +77,135 @@ impl std::fmt::Display for StoreUnreachable {
 
 impl std::error::Error for StoreUnreachable {}
 
+/// A failed request to an S3 store, with the response body reduced to S3's
+/// error `Code` and `Message`.
+///
+/// `object_store` puts the whole response body into its error text, and S3's
+/// bodies can carry the caller's own credentials: a `SignatureDoesNotMatch`
+/// body echoes the canonical request, `x-amz-security-token` header and all,
+/// and an `ExpiredToken` body echoes the token as `<Token-0>`. Every S3 error
+/// Trovato returns or logs is this type instead, so no session token reaches
+/// a log, a status page or an error message.
+#[derive(Debug)]
+pub struct S3RequestFailed {
+    message: String,
+    outage: bool,
+}
+
+impl S3RequestFailed {
+    /// Wrap `e`, keeping whether it was an outage and none of its body.
+    fn new(e: &(dyn std::error::Error + 'static)) -> Self {
+        let chain = std::iter::successors(Some(e), |cause| cause.source());
+        let mut text = String::new();
+        let mut outage = false;
+        for cause in chain {
+            outage |= is_outage(cause);
+            let part = cause.to_string();
+            if !text.contains(&part) {
+                if !text.is_empty() {
+                    text.push_str(": ");
+                }
+                text.push_str(&part);
+            }
+        }
+        Self {
+            message: redact_s3_text(&text),
+            outage,
+        }
+    }
+}
+
+impl std::fmt::Display for S3RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for S3RequestFailed {}
+
+/// `text` with every response body replaced by its S3 `Code` and `Message`,
+/// and any security token or signature that is left cut out.
+///
+/// A body is whatever follows a status line (`non-2xx status code: 403
+/// Forbidden: <body>` or `error response: <body>`); an XML `<Error>` keeps its
+/// `Code` and `Message`, anything else is dropped whole. Then any
+/// `x-amz-security-token`, `X-Amz-Signature` or `Signature=` value still in the
+/// text (a URL in a transport error) is replaced.
+pub fn redact_s3_text(text: &str) -> String {
+    const MARKERS: [&str; 2] = ["non-2xx status code: ", "error response: "];
+    let mut out = text.to_string();
+    for marker in MARKERS {
+        let Some(at) = out.find(marker) else { continue };
+        let after = at + marker.len();
+        let (status, body) = match marker {
+            // `403 Forbidden: <body>`: keep the status, judge the body.
+            "non-2xx status code: " => match out[after..].find(": ") {
+                Some(colon) => (
+                    out[after..after + colon].to_string(),
+                    out[after + colon + 2..].to_string(),
+                ),
+                None => (out[after..].to_string(), String::new()),
+            },
+            _ => (String::new(), out[after..].to_string()),
+        };
+        let tag = |name: &str| {
+            let open = format!("<{name}>");
+            let close = format!("</{name}>");
+            let start = body.find(&open)? + open.len();
+            let end = body[start..].find(&close)? + start;
+            Some(body[start..end].trim().to_string())
+        };
+        let summary = match (tag("Code"), tag("Message")) {
+            (Some(code), Some(message)) => format!("{code}: {message}"),
+            (Some(code), None) => code,
+            _ if body.trim().is_empty() => String::new(),
+            _ => "(response body withheld)".to_string(),
+        };
+        let mut kept = out[..after].to_string();
+        kept.push_str(&status);
+        if !summary.is_empty() {
+            if !status.is_empty() {
+                kept.push_str(": ");
+            }
+            kept.push_str(&summary);
+        }
+        out = kept;
+    }
+    for secret in [
+        "x-amz-security-token",
+        "X-Amz-Security-Token",
+        "X-Amz-Signature",
+        "x-amz-signature",
+        "Signature",
+    ] {
+        let mut from = 0;
+        while let Some(found) = out[from..].find(secret) {
+            let start = from + found + secret.len();
+            let Some(sep) = out[start..].chars().next() else {
+                break;
+            };
+            if sep != '=' && sep != ':' {
+                from = start;
+                continue;
+            }
+            let value_start = start + 1;
+            let value_end = out[value_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | '"' | '<' | ')'))
+                .map_or(out.len(), |i| value_start + i);
+            out.replace_range(value_start..value_end, "[redacted]");
+            from = value_start + "[redacted]".len();
+        }
+    }
+    out
+}
+
+/// How long the startup check waits for the store's credentials. A store
+/// with no credentials at all (an EKS pod with no Pod Identity association
+/// falls back to the instance metadata service, which a pod cannot reach)
+/// must fail the start: a timeout here refuses, where the store check's
+/// timeout ([`REMOTE_STARTUP_CHECK_LIMIT`]) starts anyway.
+pub const CREDENTIALS_CHECK_LIMIT: Duration = Duration::from_secs(5);
+
 /// Whether one cause in an S3 error chain says the store gave no definite
 /// answer: a transport failure (connect, send, time out, interrupted), or a
 /// 5xx, 408 or 429 status after the client's retries. A 3xx (the region's
@@ -85,6 +214,9 @@ impl std::error::Error for StoreUnreachable {}
 /// keeps the status type private, so the status is read from its message.
 fn is_outage(cause: &(dyn std::error::Error + 'static)) -> bool {
     use object_store::client::{HttpError, HttpErrorKind};
+    if let Some(failed) = cause.downcast_ref::<S3RequestFailed>() {
+        return failed.outage;
+    }
     if let Some(http) = cause.downcast_ref::<HttpError>() {
         return !matches!(http.kind(), HttpErrorKind::Decode);
     }
@@ -112,10 +244,17 @@ pub const REMOTE_STARTUP_CHECK_LIMIT: std::time::Duration = std::time::Duration:
 /// region) stops the start; one that cannot be reached, or does not answer
 /// within [`REMOTE_STARTUP_CHECK_LIMIT`], is logged and the server starts, so
 /// a pod restarted during the store's outage does not crash loop.
+///
+/// Before any of that, a remote store must have credentials
+/// ([`FileStorage::check_credentials`]): a missing role is a setting to fix,
+/// whatever the reason the credential source did not answer.
 pub async fn startup_check(store: &dyn FileStorage) -> Result<()> {
     if store.local_dir().is_some() {
         return store.check_usable().await;
     }
+    // No credentials is a definite answer, never an outage: a pod with no
+    // Pod Identity must fail its deploy, not start and fail every upload.
+    store.check_credentials().await?;
     match tokio::time::timeout(REMOTE_STARTUP_CHECK_LIMIT, store.check_usable()).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) if is_unreachable(&e) => {
@@ -169,6 +308,14 @@ pub trait FileStorage: Send + Sync {
     /// cannot use (a broken mount, a missing bucket, a role without the right
     /// permissions) fails the deploy, not the first upload.
     async fn check_usable(&self) -> Result<()>;
+
+    /// Prove this server holds credentials for the store, within
+    /// [`CREDENTIALS_CHECK_LIMIT`]. A store that needs none (a directory)
+    /// passes. Failing it is always a definite answer: the server must not
+    /// start.
+    async fn check_credentials(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Where files go, for messages: a directory, or a bucket and prefix.
     /// Never includes a credential.
@@ -341,7 +488,8 @@ impl S3FileStorage {
     fn map_err(uri: &str, e: object_store::Error, what: &str) -> anyhow::Error {
         match e {
             object_store::Error::NotFound { .. } => StorageNotFound(uri.to_string()).into(),
-            other => anyhow::Error::new(other).context(format!("failed to {what} {uri}")),
+            other => anyhow::Error::new(S3RequestFailed::new(&other))
+                .context(format!("failed to {what} {uri}")),
         }
     }
 }
@@ -402,8 +550,33 @@ impl FileStorage for S3FileStorage {
         "s3"
     }
 
+    async fn check_credentials(&self) -> Result<()> {
+        let refused = |why: String| {
+            anyhow::anyhow!(
+                "the file store {} is not usable: this server has no credentials for it ({why}). \
+                 On EKS, give the service account a Pod Identity association; elsewhere set \
+                 AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or run with an instance role.",
+                self.describe()
+            )
+        };
+        match tokio::time::timeout(
+            CREDENTIALS_CHECK_LIMIT,
+            self.store.credentials().get_credential(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(refused(S3RequestFailed::new(&e).to_string())),
+            Err(_) => Err(refused(format!(
+                "no credential source answered within {} seconds",
+                CREDENTIALS_CHECK_LIMIT.as_secs()
+            ))),
+        }
+    }
+
     async fn check_usable(&self) -> Result<()> {
         let uri = format!("local://.trovato-write-check-{}", uuid::Uuid::now_v7());
+        self.check_credentials().await?;
         let fail = |step: &str, e: &anyhow::Error| {
             let message = format!(
                 "the file store {} is not usable: could not {step} a test file ({e:#}). \
