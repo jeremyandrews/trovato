@@ -10,8 +10,8 @@ Two terms from the existing performance tests are used throughout, in their
 existing meaning (`docs/performance-tests.md`): a **cold** request is the first
 one after every in-process cache is cleared and every non-session Redis key is
 gone; a **warm** request is one immediately preceded by the same request once.
-`scripts/bench.sh` approximates warm with its warmup requests before each
-timed run; it has no isolated cold mode yet (see Method and First fix 6).
+`scripts/bench.sh`'s warmup requests before each timed run give warm; its
+`--cold` flag (First fix 6, `docs/performance/MEASURING.md`) gives cold.
 
 ## Targets
 
@@ -54,15 +54,22 @@ concede "fast at any scale" before the first fix ships.
   `--concurrency` workers, `--runs` times, and reports the median over the runs
   of the median and the p99, with every run's figures beside it. `--save`
   writes `benchmarks/baseline.json`; `--baseline` compares a new run against
-  it. This already covers the read scenarios in Targets; it has no
-  cold-request mode yet (First fix 6).
+  it; `--out FILE` writes a run's own report anywhere, alongside or instead of
+  `--save`. `--cold` measures a cold request instead of warm: one at a time, a
+  full cache clear and settle wait before each, no warmup (First fix 6,
+  done). `--login NAME:PASSWORD` signs in through the real login form first,
+  so a signed-in page (`--pages admin`, `/admin/content`) can be measured too.
+  `docs/performance/MEASURING.md` gives the exact commands.
 - **Concurrent users and writes.** `benchmarks/load-test/src/main.rs`'s
-  `loadtest` binary is a mixed-workload tool, but its "write" requests just hit
-  `/health`, "for now, actual writes need auth" (its own comment, line 291).
-  Goose, the Rust load testing tool, is the preferred load generator for a
-  rewrite of this tool: scenarios that log in, hold a session and exercise
-  real write routes, so item-save and authenticated-editor targets can be
-  checked end to end (First fix 7).
+  `loadtest` binary is a Goose load test (First fix 7, done): an `anonymous`
+  scenario (front page, the newest item weighted heaviest, a tag page, the
+  feed), a `search` scenario, and an `editor` scenario that signs in, views
+  `/admin/content` and saves an item with a changed title through the real
+  form, checking the response actually redirected and shows the new title
+  rather than trusting a bare `200` (a stale form answers one too). Goose's
+  own `--scenarios`, `--users`, `--run-time` and `--report-file` flags drive
+  it; item-save and authenticated-editor targets are checked end to end, not
+  inferred from reading code.
 - **Dataset generator.** `trovato generate --items N [--comments C] [--tags T]
   [--users U] --seed S --admin-password PW` (`crates/kernel/src/generate.rs`)
   writes a deterministic site; the same arguments always write the same rows,
@@ -129,8 +136,8 @@ concede "fast at any scale" before the first fix ships.
 3. **Skip the per-row access scan for types with no view-affecting taps.** `fetch_access_filtered` (`gather/gather_service.rs:1472`) always pays for a `jsonb_build_object` candidate scan and a `row_to_json` window, though a published item on the live stage needs no plugin check (`docs/performance-tests.md`'s own note). A plain count and one windowed select when a type registers no such tap drops the extra statement on the common case. Effect: candidate win on BL-166 and BL-167, unmeasured until tried. Risk: must preserve the backfill loop's own pager correctness. Proof: `scripts/bench.sh --compare` on `category` and `feed`, plus a test that the backfill round count stays 1.
 4. **Bound the search pager's count (BL-165).** `search/mod.rs:258-290`'s count reads every match before the pager shows a number. Effect: a one-word query should fall from 6 to 9 seconds toward sub-100 ms if the count is capped. Risk: the pager's wording changes, a product decision; justify it in the pull request per Guardrails. Proof: `scripts/bench.sh --pages search --compare`.
 5. **Give cron and queue workers a pool of their own.** The single `PgPool` (`db.rs` `create_pool`, default max 10) is shared with web requests. Effect: fewer stalls once queue jobs and page requests compete for the same 10 connections. Risk: one more `PgPoolOptions` call, not a new abstraction. Proof: `scripts/bench.sh` at 100 concurrent clients, before and after, the pool gauge in `/metrics`.
-6. **Give the benchmark a cold mode.** `bench.rs` warms up, then measures steady state; it cannot check the cold row of Targets. Effect: a real gate for cold p99, what every visitor sees right after a write. Risk: low, test tooling only. Proof: the new mode's own first run.
-7. **Move the load tool onto Goose with real writes.** `benchmarks/load-test/src/main.rs`'s "write" requests hit `/health` today. Effect: the item-save and editor targets become checkable end to end, not inferred from reading code. Risk: moderate effort, no production code touched. Proof: a Goose run reporting real p50/p99 for a logged-in save.
+6. **Give the benchmark a cold mode.** Done: `bench.rs`'s `--cold` clears every cache (its own `--clear-command`, plus a direct Redis wipe for the keyed Redis-tier values generations do not reach) and settles before each timed request, one at a time, no warmup. Effect: a real gate for cold p99, what every visitor sees right after a write. Proof: `benchmarks/results/TP6/`'s cold run, and its miss counts against `tests/fixtures/performance_counts.toml`'s `item.anonymous.cold` row.
+7. **Move the load tool onto Goose with real writes.** Done: `benchmarks/load-test/src/main.rs` is now a Goose load test with an `editor` scenario that signs in and saves an item with a changed title through the real form. Effect: the item-save and editor targets are checkable end to end, not inferred from reading code. Proof: `benchmarks/results/TP6/`'s `editor` scenario report, and the database rows its saves actually changed.
 8. **Pipeline the independent tail of `update_moderated`.** Audit write, cache invalidation and embed-job enqueue do not depend on each other but run serially (`content/item_service.rs:1575`). Effect: lower item-save p99. Risk: readability; comment why each step is independent, keep anything that must follow commit (cache invalidation) after it. Proof: `scripts/bench.sh` against a save route, before and after.
 9. **Land indexed Gather field filters for non-tag fields.** `GatherQueryBuilder::field_expr` never uses the GIN index outside tag containment; `Design-Query-Engine.md`'s "Expression Indexes" proposal is undesigned in code. Effect: the only way the 200-field, 1-million-item scale point gets a real target. Risk: highest here, a new admin-facing index lifecycle; keep it its own effort, as this plan already defers its target. Proof: a filter on a non-tag field, before and after, at 1 million items.
 10. **Add a performance-test case for the backfill round count.** Once fix 3 lands, assert that a published-content gather runs exactly 1 backfill round, so a change that starts denying rows is caught by the cheap gate, not discovered at scale. Risk: none. Proof: the test, and `TROVATO_PERF_RECORD=1` showing the count.

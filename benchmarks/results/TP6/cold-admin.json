@@ -1,0 +1,20 @@
+{
+  "label": "TP6-cold",
+  "requests": 30,
+  "concurrency": 1,
+  "cold": true,
+  "pages": {
+    "admin": {
+      "path": "/admin/content",
+      "median_ms": 37.077003,
+      "p99_ms": 50.283675,
+      "runs": [
+        {
+          "median_ms": 37.077003,
+          "p99_ms": 50.283675,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

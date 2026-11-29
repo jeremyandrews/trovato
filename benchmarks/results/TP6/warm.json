@@ -1,0 +1,96 @@
+{
+  "label": "TP6-warm",
+  "requests": 2000,
+  "concurrency": 8,
+  "cold": false,
+  "pages": {
+    "category": {
+      "path": "/blog/tag/topic-1",
+      "median_ms": 93.289786,
+      "p99_ms": 101.55940500000001,
+      "runs": [
+        {
+          "median_ms": 93.289786,
+          "p99_ms": 101.014573,
+          "errors": 0
+        },
+        {
+          "median_ms": 93.287458,
+          "p99_ms": 101.55940500000001,
+          "errors": 0
+        },
+        {
+          "median_ms": 93.545563,
+          "p99_ms": 187.817566,
+          "errors": 0
+        }
+      ]
+    },
+    "feed": {
+      "path": "/blog/feed.xml",
+      "median_ms": 210.224227,
+      "p99_ms": 394.35123300000004,
+      "runs": [
+        {
+          "median_ms": 210.224227,
+          "p99_ms": 392.611293,
+          "errors": 0
+        },
+        {
+          "median_ms": 209.143946,
+          "p99_ms": 395.451027,
+          "errors": 0
+        },
+        {
+          "median_ms": 210.3022,
+          "p99_ms": 394.35123300000004,
+          "errors": 0
+        }
+      ]
+    },
+    "front": {
+      "path": "/",
+      "median_ms": 210.983531,
+      "p99_ms": 389.616138,
+      "runs": [
+        {
+          "median_ms": 210.983531,
+          "p99_ms": 389.616138,
+          "errors": 0
+        },
+        {
+          "median_ms": 209.964221,
+          "p99_ms": 387.6593,
+          "errors": 0
+        },
+        {
+          "median_ms": 291.562671,
+          "p99_ms": 402.10414,
+          "errors": 0
+        }
+      ]
+    },
+    "item": {
+      "path": "/item/a591c6c4-50e5-480f-1005-e982d8a76703",
+      "median_ms": 91.763148,
+      "p99_ms": 100.49297,
+      "runs": [
+        {
+          "median_ms": 92.337896,
+          "p99_ms": 104.113474,
+          "errors": 0
+        },
+        {
+          "median_ms": 91.763148,
+          "p99_ms": 100.49297,
+          "errors": 0
+        },
+        {
+          "median_ms": 89.23397700000001,
+          "p99_ms": 98.59501599999999,
+          "errors": 0
+        }
+      ]
+    }
+  }
+}

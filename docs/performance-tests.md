@@ -12,8 +12,12 @@ request did with a number committed to the repository:
 Counts are the same on every machine and every run, so the tests run on every
 pull request and fail on the commit that adds a query, not three releases
 later when somebody looks at a graph. Timings belong to the benchmark
-(see the timing benchmark in the BG14 design), which is run by hand and never
-on a pull request.
+(see the timing benchmark in the BG14 design): `scripts/bench.sh` measures a
+page warm or, with `--cold`, cold the same way a visit here does (a full
+cache clear and settle wait right before the timed request), and
+`benchmarks/load-test/src/main.rs`'s Goose load test measures concurrent
+users and real signed-in saves. Both are run by hand or on a schedule, never
+on a pull request; `docs/performance/MEASURING.md` gives the exact commands.
 
 The tests live in `crates/kernel/tests/performance_test.rs`. The harness is
 `crates/kernel/tests/common/perf.rs`. The expected numbers are in
