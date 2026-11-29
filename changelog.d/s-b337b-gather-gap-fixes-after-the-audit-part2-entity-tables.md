@@ -13,7 +13,8 @@ holding the permission its own admin screen takes (`administer comments`,
 `view audit log`). The permission is checked when the gather runs, not only
 at its page, so an include or a tile cannot reach the table without it, and a
 weaker permission a definition declares adds to it rather than replacing it.
-The denylist of secret-bearing tables still wins. A definition over one of
-these tables that has no stages must say `"stage_aware": false` and is
-refused by name otherwise; the four plugin seeds never said it, and a
-migration in each plugin now does.
+The denylist of secret-bearing tables still wins. These rows skip the item
+access pass, so such a gather may not join `item` or `item_translation`, and
+a table with no stages is read whole whatever the definition's `stage_aware`
+says, as a plugin's own table already is; the four plugin seeds leave it
+unset, which would otherwise have failed on a missing `stage_id` column.

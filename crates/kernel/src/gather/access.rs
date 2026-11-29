@@ -158,12 +158,18 @@ pub fn authorize_gather(viewer: &UserContext, query: &GatherQuery) -> Result<(),
     if viewer.can(permission) {
         return Ok(());
     }
+    Err(denied(viewer, permission))
+}
+
+/// The refusal for `viewer`, who lacks `permission`: [`GatherDenied::Anonymous`]
+/// when no one is signed in, [`GatherDenied::Forbidden`] otherwise.
+pub(crate) fn denied(viewer: &UserContext, permission: &str) -> GatherDenied {
     let permission = permission.to_string();
-    Err(if viewer.authenticated {
+    if viewer.authenticated {
         GatherDenied::Forbidden { permission }
     } else {
         GatherDenied::Anonymous { permission }
-    })
+    }
 }
 
 fn parse_uuid(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<Uuid> {

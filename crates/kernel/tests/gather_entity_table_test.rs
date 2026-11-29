@@ -96,12 +96,15 @@ async fn pending_comment(app: &TestApp, author: Uuid, body: &str) {
         .id;
     sqlx::query(
         "INSERT INTO comment (id, item_id, author_id, body, body_format, status, created, changed) \
-         VALUES ($1, $2, $3, $4, 'plain_text', 0, 1, 1)",
+         VALUES ($1, $2, $3, $4, 'plain_text', 0, $5, $5)",
     )
     .bind(Uuid::now_v7())
     .bind(item)
     .bind(author)
     .bind(body)
+    // Now, so it sorts first in a listing ordered newest first however many
+    // comments other tests have left in the shared database.
+    .bind(chrono::Utc::now().timestamp())
     .execute(&app.db)
     .await
     .expect("insert comment");
@@ -142,21 +145,20 @@ fn comment_admin_list_shows_the_moderation_queue_to_a_comment_administrator() {
     });
 }
 
-/// The same page refuses a signed-in visitor without the permission, and the
-/// moderation queue is not shown to them.
+/// The same page refuses a signed-in visitor without the permission. The
+/// seed declares none, so before B331 the page asked only for the record
+/// baseline, `access content`; this is the page's gate, and
+/// `a_declared_permission_does_not_replace_the_tables_own` is the run-time one.
 #[test]
 fn comment_admin_list_is_refused_without_administer_comments() {
     run_test(async {
         let app = shared_app().await;
         ensure_plugin_tables(app, "trovato_comments");
         app.state.gather().reload_from_db().await.expect("reload");
-        let (reader, cookies) = user_holding(app, "b331reader", &["access content"]).await;
-        let body = format!("hidden-{}", Uuid::now_v7().simple());
-        pending_comment(app, reader, &body).await;
+        let (_, cookies) = user_holding(app, "b331reader", &["access content"]).await;
 
         let (status, html) = get(app, "/gather/comment_admin_list", &cookies).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{html}");
-        assert!(!html.contains(&body), "{html}");
     });
 }
 
@@ -194,7 +196,10 @@ fn core_url_aliases_answers_for_an_administrator() {
 }
 
 /// Every plugin-seeded admin listing runs, as its migrations leave it, for an
-/// administrator: the stage flag its seed left unset is corrected.
+/// administrator. The seeds leave `stage_aware` unset, so it is true, on
+/// tables with no `stage_id`; the kernel reads such a table whole, so they
+/// need no correction. Each is counted in SQL, as a plugin's own table is,
+/// rather than by the item access pass.
 #[test]
 fn every_seeded_admin_listing_runs_for_an_administrator() {
     run_test(async {
@@ -214,9 +219,16 @@ fn every_seeded_admin_listing_runs_for_an_administrator() {
                     .expect("the seeded gather exists");
             let definition: QueryDefinition =
                 serde_json::from_value(definition).expect("definition parses");
-            run_as(app, &definition, Some(admin()))
+            assert!(definition.stage_aware, "{query_id} is seeded stage aware");
+            let result = run_as(app, &definition, Some(admin()))
                 .await
                 .unwrap_or_else(|e| panic!("{query_id} runs: {e:#}"));
+            assert!(
+                result.total >= result.items.len() as u64,
+                "{query_id}: counted {} for a page of {}",
+                result.total,
+                result.items.len()
+            );
         }
         for query_id in ["core.comment_list", "core.url_aliases"] {
             let query = app.state.gather().get_query(query_id).expect("registered");
@@ -257,41 +269,76 @@ fn a_declared_permission_does_not_replace_the_tables_own() {
     });
 }
 
-/// A stage-aware definition over a table with no stages is refused by name,
-/// rather than sent to Postgres to fail on a missing `stage_id` column.
+/// A definition over a table with no stages need not say so: one that leaves
+/// `stage_aware` at its default reads the table whole, rather than failing in
+/// Postgres on a missing `stage_id` column.
 #[test]
-fn a_stage_aware_definition_over_an_unstaged_table_is_refused_by_name() {
+fn a_stage_aware_definition_over_an_unstaged_table_reads_it_whole() {
     run_test(async {
         let app = shared_app().await;
-        let definition = QueryDefinition {
-            base_table: "category".to_string(),
-            stage_aware: true,
-            ..Default::default()
-        };
-        let error = run_as(app, &definition, Some(admin()))
+        let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "category",
+            "sorts": [{"field": "weight", "direction": "asc"}]
+        }))
+        .expect("definition parses");
+        assert!(definition.stage_aware);
+        run_as(app, &definition, Some(admin()))
             .await
-            .expect_err("refused");
-        assert!(
-            format!("{error:#}").contains("\"stage_aware\": false"),
-            "got: {error:#}"
-        );
+            .expect("reads category");
     });
 }
 
-/// The denylist still wins, and a table on neither list is still refused.
+/// An entity table's rows skip the item access pass, so it may not join the
+/// content that pass protects: a comment moderator would otherwise read the
+/// title and fields of every item, unpublished or not.
+#[test]
+fn an_entity_table_may_not_join_item() {
+    run_test(async {
+        let app = shared_app().await;
+        for target in ["item", "item_translation"] {
+            let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+                "base_table": "comment",
+                "relationships": [{
+                    "name": "parent",
+                    "target_table": target,
+                    "join_type": "inner",
+                    "local_field": "item_id",
+                    "foreign_field": "id"
+                }],
+                "fields": [{"field_name": "title", "table_alias": "parent"}]
+            }))
+            .expect("definition parses");
+            let error = run_as(app, &definition, Some(admin()))
+                .await
+                .expect_err("refused");
+            assert!(
+                format!("{error:#}").contains(&format!("may not join '{target}'")),
+                "got: {error:#}"
+            );
+        }
+    });
+}
+
+/// A denied table and a table on neither list are refused, each for its own
+/// reason, and not by Postgres.
 #[test]
 fn other_tables_are_still_refused() {
     run_test(async {
         let app = shared_app().await;
-        for table in ["users", "item_type", "gather_query"] {
+        for (table, reason) in [
+            ("users", "may not be read by a gather"),
+            ("item_type", "is not a content table"),
+            ("gather_query", "is not a content table"),
+        ] {
             let definition = QueryDefinition {
                 base_table: table.to_string(),
                 stage_aware: false,
                 ..Default::default()
             };
-            run_as(app, &definition, Some(admin()))
+            let error = run_as(app, &definition, Some(admin()))
                 .await
                 .expect_err(table);
+            assert!(format!("{error:#}").contains(reason), "{table}: {error:#}");
         }
     });
 }

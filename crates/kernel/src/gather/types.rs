@@ -1082,9 +1082,9 @@ pub struct GatherEntityTable {
     pub table: &'static str,
     /// The permission a viewer needs to read it.
     pub permission: &'static str,
-    /// Whether the table has a `stage_id` column. A definition over a table
-    /// without one must set `"stage_aware": false`; it is refused otherwise,
-    /// rather than sent to Postgres to fail on a missing column.
+    /// Whether the table has a `stage_id` column. A table without one is read
+    /// whole, whatever the definition's `stage_aware` says, as a plugin's own
+    /// table is.
     pub staged: bool,
 }
 
@@ -1311,6 +1311,13 @@ mod tests {
         assert_eq!(q.required_permission(), Some("administer site"));
         let q = gather(serde_json::json!({"base_table": "audit_log"}));
         assert_eq!(q.required_permission(), Some("view audit log"));
+        // A declared one is what the page asks for; the table's own is
+        // enforced again when the gather runs.
+        let q = gather(serde_json::json!({
+            "base_table": "comment",
+            "access": {"permission": "view moderation"}
+        }));
+        assert_eq!(q.required_permission(), Some("view moderation"));
     }
 
     #[test]

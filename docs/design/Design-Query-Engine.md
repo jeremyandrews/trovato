@@ -342,15 +342,18 @@ applies to a gather's page, its includes and its tiles alike, and a declared
 
 An entity row has no item access of its own (a pending comment is not an
 unpublished item), so the permission is the whole grant: the rows are read
-like a plugin's own table, with no item access pass and no row `url` or
-`author`. A definition over a table with no stages must set
-`"stage_aware": false`; it is refused by name otherwise. The comment
-moderation queue, for example:
+like a plugin's own table, counted in SQL, with no item access pass and no
+row `url` or `author`. For the same reason an entity table may not join
+`item` or `item_translation`, whose rows that pass would have filtered. A
+table with no stages is read whole whatever `stage_aware` says; `url_alias`
+has stages and honours it (the shipped `core.url_aliases` sets it to `false`
+to list every stage's aliases). These listings are for the people who
+administer the table; a public "recent comments" list is not one of them.
+The comment moderation queue, for example:
 
 ```json
 {
   "base_table": "comment",
-  "stage_aware": false,
   "filters": [
     {"field": "status", "operator": "equals", "value": null,
      "exposed": true, "exposed_label": "Status"}
