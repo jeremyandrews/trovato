@@ -274,10 +274,18 @@ fn a_deleted_item_removes_its_revisions_comments_alias_and_search_entry() {
         // The delete bumped the item cache's generation from a background
         // task; a server (this one included) only drops its cached copy on
         // its next 250 ms poll, so the request right after the delete has to
-        // let that land first, the same as every other test that measures a
-        // write through a request immediately after making it.
-        common::settle_cache_generations().await;
-        let (status, _) = request(app, &format!("/item/{item}")).await;
+        // let that land first, or it can still see the cached copy. Polled
+        // until it does, rather than a fixed wait, so this holds under
+        // however loaded the runner is, the same as `feed_test.rs`'s own
+        // wait for a cache bump to reach a request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let (status, _) = request(app, &format!("/item/{item}")).await;
+            if status == StatusCode::NOT_FOUND || std::time::Instant::now() >= deadline {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
         assert_eq!(
             status,
             StatusCode::NOT_FOUND,
