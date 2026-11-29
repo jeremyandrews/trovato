@@ -2834,8 +2834,8 @@ parents:
     /// content model that file described moved to the Ritrovo repository
     /// (`demo/config/`, jeremyandrews/ritrovo#11). A compile-time `include_str!`
     /// of a file another project owns is a build that breaks when they rename a
-    /// field, so it reads the kernel's own fixture now. The tutorial's copy stays
-    /// on disk and is still shipped; it is simply not what this asserts on.
+    /// field, so it reads the kernel's own fixture now. A16 deleted the tutorial's
+    /// copy.
     #[test]
     fn fixture_workshop_yaml_deserializes() {
         let yaml = include_str!("../../tests/fixtures/config-set/item_type.workshop.yml");

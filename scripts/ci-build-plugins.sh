@@ -12,6 +12,15 @@
 #
 # A test that needs a new plugin: add it to PLUGINS below, and nowhere else.
 #
+# One plugin the tests load is not in this repository: ritrovo_importer, the
+# external consumer crates/kernel/tests/ritrovo_paired_consumer_test.rs drives.
+# Its compiled module used to be committed under plugins/ritrovo_importer/. It is
+# built here instead, from a pinned commit of the public Ritrovo repository and
+# a lockfile kept beside the test (Ritrovo does not commit one), and copied to
+# plugins/ritrovo_importer/ with a BUILT_FROM file naming the commit and the
+# module's sha256, which the test checks. It needs the network once per clean
+# target directory. It is not in --list: that list is the in-tree plugins.
+#
 #   ./scripts/ci-build-plugins.sh          build and copy into plugins/
 #   ./scripts/ci-build-plugins.sh --list   print the list, one per line
 #
@@ -80,3 +89,28 @@ for name in "${PLUGINS[@]}"; do
   cp "$out/$name.wasm" "plugins/$name/"
 done
 echo "built and copied ${#PLUGINS[@]} plugins into plugins/"
+
+# The external paired consumer. Keep RITROVO_COMMIT in step with RITROVO_COMMIT
+# in crates/kernel/tests/ritrovo_paired_consumer_test.rs, which asserts it.
+RITROVO_REPO=https://github.com/jeremyandrews/ritrovo.git
+RITROVO_COMMIT=8e72d373c4c606ddb4c00ebb51d6c75e34aa37bd
+RITROVO_LOCK="$ROOT/crates/kernel/tests/fixtures/ritrovo-importer/Cargo.lock"
+src="${CARGO_TARGET_DIR:-$ROOT/target}/ritrovo-importer-src"
+if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null)" != "$RITROVO_COMMIT" ]; then
+  rm -rf "$src"
+  mkdir -p "$src"
+  git -C "$src" init -q
+  git -C "$src" fetch -q --depth 1 "$RITROVO_REPO" "$RITROVO_COMMIT"
+  git -C "$src" checkout -q FETCH_HEAD
+fi
+cp "$RITROVO_LOCK" "$src/Cargo.lock"
+# Its own target directory, so its workspace and this one never share artifacts.
+CARGO_TARGET_DIR="$src/target" cargo build --manifest-path "$src/Cargo.toml" \
+  --locked -p ritrovo_importer --target wasm32-wasip1 --release
+mkdir -p plugins/ritrovo_importer
+cp "$src/target/wasm32-wasip1/release/ritrovo_importer.wasm" plugins/ritrovo_importer/
+sum=$(sha256sum plugins/ritrovo_importer/ritrovo_importer.wasm 2>/dev/null \
+  || shasum -a 256 plugins/ritrovo_importer/ritrovo_importer.wasm)
+printf 'commit %s\nsha256 %s\n' "$RITROVO_COMMIT" "${sum%% *}" \
+  > plugins/ritrovo_importer/BUILT_FROM
+echo "built ritrovo_importer from Ritrovo $RITROVO_COMMIT into plugins/ritrovo_importer/"
