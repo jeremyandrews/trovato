@@ -3,7 +3,7 @@
 //!
 //! `templates/search.html` built every result's link by hand,
 //! `/item/{{ result.id }}`, because `SearchResult` carried an `id` and nothing
-//! else — the same defect `resolve_row_urls` fixed for a gather row, left open
+//! else: the same defect `resolve_row_urls` fixed for a gather row, left open
 //! here. The search route now resolves the whole page of results through the
 //! same alias lookup, once, and hands the template a ready `url`.
 //!

@@ -392,7 +392,7 @@ impl UrlAlias {
 
     /// The address each of `ids` is actually served at: its canonical alias
     /// across `stage_ids` (preferring `language`) when it has one, `/item/{id}`
-    /// otherwise — each prefixed for the request's active language
+    /// otherwise, each prefixed for the request's active language
     /// ([`crate::i18n::request_language_prefix`]), the one place a front-end
     /// link adds it, instead of each template or route building its own.
     ///

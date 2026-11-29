@@ -18,3 +18,7 @@ and now carries the prefix as well.
 Two more front-end links had the same defect: the redirect a comment form
 posts back to after a submission, and an item reference in a page-builder
 page. Both now resolve through the same helper too.
+
+The search page pays for this with one more query, the same on every page of
+results however many it shows: 15 statements on a cold anonymous search where
+it was 14, and 11 warm where it was 10.

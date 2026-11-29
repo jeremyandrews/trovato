@@ -153,8 +153,8 @@ pub struct SearchResultJson {
 }
 
 /// A search result as the HTML page's template sees it: [`crate::search::SearchResult`]
-/// plus `url`, the item's canonical address — its alias when it has one,
-/// `/item/{id}` otherwise, both prefixed for the page's language — resolved
+/// plus `url`, the item's canonical address (its alias when it has one,
+/// `/item/{id}` otherwise, both prefixed for the page's language), resolved
 /// once for the whole page of results
 /// ([`UrlAlias::canonical_urls_for_ids`]), never one lookup per result.
 #[derive(Debug, Serialize)]
