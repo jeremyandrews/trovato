@@ -4,21 +4,14 @@ This guide walks through setting up a traditional website with pages, blog posts
 
 ## 1. Run the Installer
 
-Start the Trovato server and navigate to `http://localhost:3000`. You'll be redirected to `/install` if the site hasn't been set up yet.
-
-The installer prompts you to:
-- Create an admin account (username, email, password)
-- Set a site name and optional slogan
-- Configure the site email address
-
-Complete the wizard to finish installation.
+Start the kernel and run the installer as the tutorial describes in [Part 1, Step 1: Run the kernel](tutorial/part-01-hello-trovato.md#step-1-run-the-kernel). Part 1 then goes on to your own content type, a gather, a URL alias and a pathauto pattern ([Step 2: A content type](tutorial/part-01-hello-trovato.md#step-2-a-content-type)). This guide needs none of that: it uses the content types a fresh site already has.
 
 ## 2. Create a Home Page
 
-1. Log in and go to **Admin > Content > Add Content > Page**
+1. Log in and go to **Admin > Content > Add Content > Basic Page**
 2. Enter a title like "Welcome to My Site"
 3. Add body content describing your site
-4. Set **Status** to Published and **Promote** to Yes
+4. Check **Published**, and under **Publishing options** check **Promoted to front page** (the fieldset appears only for a user with `administer content` or `publish content`)
 5. Save the page
 
 To make this the dedicated front page:
@@ -46,10 +39,10 @@ If no front page is configured, the home page (`/`) automatically shows all prom
 
 ## 3. Create an About Page
 
-1. Go to **Admin > Content > Add Content > Page**
+1. Go to **Admin > Content > Add Content > Basic Page**
 2. Title: "About Us"
 3. Add your about content
-4. Set Status to Published
+4. Check **Published**
 5. Save the page
 
 Now add a URL alias so visitors can access it at `/about`:
@@ -60,9 +53,9 @@ Visit `http://localhost:3000/about` to see the page rendered with the site heade
 
 ## 4. Write Blog Posts
 
-1. Go to **Admin > Content > Add Content > Blog**
+1. Go to **Admin > Content > Add Content > Blog Post**
 2. Enter a title and body content
-3. Set Status to Published
+3. Check **Published**
 4. Save
 
 Repeat to create several blog posts. Each post renders with the blog template showing the title, publication date, and body content.
@@ -82,28 +75,16 @@ The `/blog` URL is automatically set up as an alias for the `blog_listing` Gathe
 
 Navigation appears automatically in the site header. Out of the box you'll see:
 
-- **Home** — links to `/`
-- **Blog** — links to `/blog` (registered by the blog plugin)
+- **Home**, linking to `/`
+- **Blog**, linking to `/blog` (registered by the blog plugin for anyone with `access content`)
 
-Any plugin that registers public menu items (permission = empty) will automatically appear in the navigation bar, sorted by weight.
+A top-level menu entry from any plugin appears in the navigation bar, sorted by weight, for every visitor who may see it. Once the site has a `main` menu (built under **Admin > Structure > Menus**), the header draws that menu instead of the plugin entries.
 
-The navigation also shows contextual links:
-- **Admin** and **Logout** for authenticated users
+The navigation also shows account links:
+- **Logged in as {name}**, **Profile** and **Logout** for signed-in users, and **Admin** for those who may use the admin area
 - **Login** for anonymous visitors
+- any plugin entries registered under `/user`, and the site's `user` menu
 
 ## Template Customization
 
-Trovato uses a template suggestion system. To customize the appearance:
-
-- `templates/page.html` — site-wide layout (header, nav, footer)
-- `templates/elements/item--page.html` — page content type template
-- `templates/elements/item--blog.html` — blog content type template
-- `templates/page--front.html` — layout of the default front page (the promoted listing). A configured front page uses the layout of the path it is configured as.
-- `templates/gather/view--blog_listing.html` — blog listing template
-
-Templates are resolved from most specific to least specific. For example, viewing a blog post checks for:
-1. `elements/item--blog--{uuid}.html` (specific item)
-2. `elements/item--blog.html` (blog type)
-3. `elements/item.html` (default)
-
-Override any template by creating a more specific version in the `templates/` directory.
+The site-wide layout is `templates/page.html`, a content type's item template is `templates/elements/item--{type}.html` (so `item--page.html` and `item--blog.html`), the blog listing is `templates/gather/query--blog_listing.html`, and the default front page (the promoted listing) uses `templates/page--front.html`; a configured front page uses the layout of the path it is configured as. Templates resolve from most specific to least, so a blog post checks `elements/item--blog--{uuid}.html`, then `elements/item--blog.html`, then `elements/item.html`. Override one by creating a more specific file in `templates/`. [Part 3, Step 1: The Render Tree & Tera Templates](tutorial/part-03-look-and-feel.md#step-1-the-render-tree--tera-templates) covers the full suggestion order and where the kernel looks for templates.

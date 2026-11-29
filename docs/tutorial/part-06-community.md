@@ -1,513 +1,377 @@
-# Part 6: Community & Plugin Communication
+# Part 6: Community
 
-Part 5 opened the front door to user input with forms, rich text editing, and two new plugins. Part 6 turns Ritrovo into a community platform.
+So far only you and your staff have accounts. In this part a visitor signs up
+as an attendee, waits for you to let them in, signs in with a passkey, comments
+on a conference and follows it. You choose who may register, approve the new
+account, set how comments work on each content type, moderate them, and see
+what the site does about mail when it has no mail server.
 
-Users will post **threaded comments** on conferences, **subscribe** to events they care about, and receive **notifications** when things change. Behind the scenes, three plugins cooperate through shared queues -- demonstrating the most sophisticated pattern in the Trovato plugin ecosystem: plugin-to-plugin communication without direct dependencies.
+| | |
+| :- | :- |
+| You need | Parts 1 to 5 finished, and a browser that can create a passkey |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
+| Time | about 30 minutes |
 
-**Start state:** Form API, two plugin designs (`ritrovo_cfp`, `ritrovo_access`), user profile editing, no discussion features.
-**End state:** Threaded comments with moderation, user subscriptions, notification delivery via `ritrovo_notify`, plugin-to-plugin collaboration through shared queues.
+You switch between accounts often in this part. Keep `admin` signed in in your
+normal window, and use a private window for the attendee and the others.
 
-> **Implementation note:** The kernel has a comment model (`models/comment.rs`, 293 lines) with a full REST API (`routes/comment.rs`, 745 lines) and a threaded display template (`templates/elements/comments.html`). The `user_subscriptions` table exists with subscribe/unsubscribe/list operations (`models/subscription.rs`). The `ritrovo_notify` plugin (132 lines) provides notification infrastructure with queue workers. The queue system is shared with `ritrovo_importer`. All features described in this part are implemented.
+## Step 1: Choose who may register
 
----
+Sign in as `admin` and open **Configuration > Site settings**
+(`/admin/config/site`). The **User registration** section has three choices:
 
-## Step 1: Threaded Comments
+- **Open**: anyone can register.
+- **Visitors, but administrator approval is required**: a new account stays
+  blocked until an administrator activates it.
+- **Admin only**: administrators create accounts, and `/user/register` is
+  closed.
 
-Comments are a third content type built on the same Item model as conferences and speakers. But unlike those types, comments have a self-referencing RecordReference field that creates threaded hierarchies.
+**Open** is selected. Ritrovo set it, with this file from `demo/config/`:
 
-### The Comment Model
-
-Comments are stored as items with type `comment` and three key fields:
-
-| Field | Type | Purpose |
-|---|---|---|
-| `field_body` | TextValue (`filtered_html`) | Comment text |
-| `field_conference` | RecordReference | Parent conference being discussed |
-| `field_parent` | RecordReference (self) | Parent comment for threading (null = top-level) |
-
-The `field_parent` self-reference is what makes threading work. A reply to a reply is simply a comment whose `field_parent` points to another comment rather than being null.
-
-### Comment Display: Recursive CTE
-
-Building a threaded comment tree from flat database rows uses a recursive Common Table Expression:
-
-```sql
-WITH RECURSIVE comment_tree AS (
-    -- Base case: top-level comments on this conference
-    SELECT c.id, c.title, c.fields, c.author_id, c.created, c.changed,
-           0 AS depth, ARRAY[c.created] AS sort_path
-    FROM item c
-    WHERE c.type = 'comment'
-      AND c.fields->>'field_conference' = $1
-      AND c.fields->>'field_parent' IS NULL
-      AND c.status = 1
-
-    UNION ALL
-
-    -- Recursive case: replies to comments in the tree
-    SELECT c.id, c.title, c.fields, c.author_id, c.created, c.changed,
-           ct.depth + 1, ct.sort_path || c.created
-    FROM item c
-    JOIN comment_tree ct ON c.fields->>'field_parent' = ct.id::text
-    WHERE c.type = 'comment' AND c.status = 1
-)
-SELECT * FROM comment_tree
-ORDER BY sort_path;
+```yaml
+# User registration mode: open with admin approval
+key: allow_user_registration
+value: true
 ```
 
-The `sort_path` array ensures comments are ordered chronologically within each thread branch. The `depth` column controls indentation in the template.
+The comment says approval, but the value means **Open**. `allow_user_registration`
+is the kernel's older yes-or-no setting, kept as a fallback, and `true` reads as
+Open. The setting the kernel uses now is `user_registration`, with the values
+`open`, `approval` and `admin_only`. A site that sets neither is Admin only.
 
-### Comment Permissions
+Select **Visitors, but administrator approval is required** and click **Save
+settings**:
 
-The `ritrovo_access` plugin (Part 5) declares comment-related permissions:
+```text
+Done: Settings saved successfully.
+```
 
-| Permission | Who | What |
-|---|---|---|
-| `post comments` | authenticated + editor + publisher | Submit new comments |
-| `edit own comments` | authenticated + editor + publisher | Edit/delete own comments |
-| `edit any comments` | editor + publisher | Edit/delete any comment (moderation) |
+![Site settings with registration set to administrator approval](images/part-06/registration-mode.png)
 
-Anonymous users can read published comments but cannot post.
+Saving writes `user_registration` and removes the old `allow_user_registration`
+row, so `user_registration` is now the only source of the setting. It is a site
+variable, so `config export` writes it as `variable.user_registration.yml`, and
+Part 8 puts it in your own config set. The
+**Notifications** section on the same page has **Notify admin when new users
+register**. Leave it off: Step 10 shows that this site sends no mail.
 
-### Comment Form
+## Step 2: Register as an attendee
 
-Below each conference detail page, authenticated users with `post comments` see a comment form:
-- Body field with `filtered_html` format (basic formatting, no arbitrary HTML)
-- Hidden field for `field_conference` (the current conference UUID)
-- Hidden field for `field_parent` (null for top-level, comment UUID for replies)
-- CSRF token
-- Reply links on existing comments that pre-fill `field_parent`
+In the private window, open <http://localhost:3000/user/register>. **Create new
+account** asks for a username, an email address and a password twice. Fill it
+in:
 
-### Access Control
+| Field | Value |
+| :- | :- |
+| Username | `attendee_dan` |
+| Email address | `dan@attendee.example` |
+| Password | `dan-attendee-pw-2026` |
+| Confirm password | `dan-attendee-pw-2026` |
 
-Comments use the standard Item access control chain. The `check_access()` model from Part 4 applies:
-1. Admin bypass
-2. Published view (anyone with `access content` can read published comments)
-3. Plugin hooks (`tap_item_access` from `ritrovo_access`)
-4. Role-based fallback (checking `edit own comments`, `edit any comments`, etc.)
+The browser refuses a password shorter than 12 characters before anything is
+sent. Click **Create new account**:
 
-### Verify
+> Thank you for applying for an account. Your account is currently pending
+> approval by the site administrator.
+
+![The registration page after applying, pending approval](images/part-06/register-pending.png)
+
+The account exists, blocked. Try to sign in as `attendee_dan` at `/user/login`:
+the page says "Invalid username or password", the same words as for a wrong
+password, so that nobody can learn which accounts exist. You cannot sign in
+until an administrator activates you.
+
+Registration is limited to 3 attempts an hour from one address, and a form
+that fails validation counts as one. If you mistype twice, the fourth try gets
+"Too many requests" and you wait an hour.
+
+With **Open** selected the result would be much the same on this site. The
+account is again created blocked, until the visitor follows a link in a
+verification mail, and this site has no mail server, so the page says:
+
+> Registration successful! However, we were unable to send the verification
+> email. Please contact the site administrator to activate your account.
+
+Either way, on a site with no mail an administrator lets each new member in.
+
+## Step 3: Approve the account
+
+Back in the admin window, open **People > Users** (`/admin/people`).
+`attendee_dan` is listed with the status **Blocked**.
+
+![The users list with attendee_dan blocked](images/part-06/people-blocked.png)
+
+There is no separate approval queue. An account waiting for approval shows as
+Blocked, the same as one you blocked yourself, so the blocked accounts in this
+list are the queue.
+
+Click **Edit** on `attendee_dan`. Under **Status and permissions**, tick
+**Active** ("Blocked users cannot log in.") and click **Save changes**. You are
+back on the list, and Dan is Active.
+
+![Dan's account with Active ticked](images/part-06/user-active.png)
+
+Leave the roles alone. Every signed-in account holds **authenticated user**,
+and Ritrovo's grants on that role are what an attendee needs:
+
+```yaml
+permissions:
+- access content
+- search content
+- create content
+- edit own content
+- edit own comments
+- manage own subscriptions
+- post comments
+- use ai
+- use ai chat
+- use filtered_html
+- view own profile
+```
+
+That is `demo/config/role.00000000-0000-0000-0000-000000000002.yml`. It grants
+posting comments and editing your own, but not deleting them.
+
+In the private window, sign in as `attendee_dan` / `dan-attendee-pw-2026`. It
+works now.
+
+## Step 4: The attendee's pages
+
+Dan's header has two links about him.
+
+**Account** opens `/user/profile`, the kernel's account page: username, email
+address and timezone, a password change, **Download my data (JSON)** (once an
+hour), API tokens, and **Delete my account**.
+
+**Your profile** opens `/user/bio`, which Ritrovo's `ritrovo_forms` plugin adds:
+a short bio, which only Dan sees for now, and a link to the conferences Dan
+follows. In **About you**, type:
+
+```text
+Rust developer in Lyon. First EuroRust this year.
+```
+
+Click **Save profile**. The page says "Your profile has been saved." and shows
+the text under **How it will read**.
+
+![Dan's profile page with the saved bio](images/part-06/bio.png)
+
+## Step 5: Sign in with a passkey
+
+A passkey lets a member sign in with their device instead of a password. Still
+as Dan, open <http://localhost:3000/user/passkeys>. Nothing links here yet, so
+type the address.
+
+![The passkeys page, before a passkey is added](images/part-06/passkeys.png)
+
+Under **Name this device (optional)**, type `laptop` and click **Register a
+passkey**. Your browser or password manager asks you to confirm, and the
+passkey appears under **Your passkeys**.
+
+A passkey belongs to one site address, and the kernel takes that address from
+`SITE_URL`. You have not set it, so it is the default,
+`http://localhost:3000`, the address you open. If you mapped another host port
+in Part 1, the browser's address and `SITE_URL` differ and the passkey is
+refused; set `SITE_URL` to the address in your browser. Part 8 sets `SITE_URL`
+explicitly, as a public site must.
+
+Sign out, open `/user/login`, and click **Sign in with a passkey**. Confirm on
+your device, and you are Dan again, with no password typed. The **Password**
+section on the passkeys page can remove the password once a member has another
+way back in; leave Dan's.
+
+Now open `/user/sessions`. **Active sessions** lists every device signed in to
+the account, with its IP address, when it signed in and when it was last
+active. The browser you are using is marked "(this device)".
+
+![Dan's active sessions](images/part-06/sessions.png)
+
+**Rename** gives a session a name you recognise. **Sign out everywhere else**
+ends every session but this one, which is what a member does after losing a
+phone.
+
+## Step 6: Set how comments work
+
+Comments come from the kernel's `trovato_comments` plugin, which is on by
+default. Each content type has its own settings. As `admin`, open
+**Structure > Content types**, edit **Conference**
+(`/admin/structure/types/conference/edit`), and find **Comment settings**:
+
+| Setting | Choices | Ritrovo's |
+| :- | :- | :- |
+| Comments | Open; Closed: shown, no new comments; Hidden: not shown, no new comments | Open |
+| Display mode | Threaded: replies under the comment they answer; Flat: every comment in date order | Threaded |
+| Display order | Oldest first; Newest first | Oldest first |
+| Comments per page | a number | 50 |
+
+![The comment settings on the conference type](images/part-06/type-comment-settings.png)
+
+Ritrovo's `item_type.conference.yml` sets none of these, so the kernel's
+defaults apply, and they suit a conference. Leave them.
+
+The **Basic Page** type has the same defaults, and that is less welcome. Open
+<http://localhost:3000/> signed out: under the welcome text is "Comments", "No
+comments yet. Be the first to comment!" The front page and the footer pages
+(About, Contact, Privacy) are pages, and Ritrovo leaves comments open on them.
+Edit the page type (`/admin/structure/types/page/edit`), set **Comments** to
+**Hidden: not shown, no new comments**, and click **Save content type**. The
+front page loses its empty thread.
+
+## Step 7: Post, reply and edit
+
+In Dan's window, open <http://localhost:3000/conferences/eurorust-2027>. Below
+the conference is **Add a Comment**. In **Your comment**, type:
+
+```text
+Is anyone else coming from Lyon? Happy to share a train.
+```
+
+Leave **Subject (optional)** empty: a subject typed on this page is not kept.
+Click **Post Comment**. The page reloads at your comment, says "Your comment was
+posted." and the heading reads **Comments (1)**.
+
+Now a second member answers. Sign out, and sign in as `viewer_carol` /
+`ritrovo-viewer-demo` from Part 4. Every account holds the authenticated role,
+so Carol may comment too. Click **Reply** under Dan's comment. The comment form below the thread now
+says "Replying to comment …" with a **Cancel** button, and the cursor is in
+**Your comment**. Type:
+
+```text
+Yes! Train from Lyon Part-Dieu on the first morning. See you there.
+```
+
+Click **Post Comment**. The reply sits under Dan's comment, indented, and the
+heading reads **Comments (2)**.
+
+![The thread on EuroRust 2027: Dan's comment and Carol's reply](images/part-06/comment-thread.png)
+
+Sign back in as Dan. His comment has **Reply** and **Edit**, and no **Delete**,
+because Ritrovo grants `edit own comments` and not `delete own comments`. Click
+**Edit**. **Edit comment** opens at `/comment/{id}/edit`. Change the text to:
+
+```text
+Is anyone else coming from Lyon? Happy to share a train, either day.
+```
+
+Click **Save**. Back on the conference: "Your comment has been updated."
+
+The **Recent Comments** tile in the sidebar of `/` and of every conference page
+lists the five newest comments on Live conferences. Ritrovo's importer rewrites
+it on each cron run, so both comments appear there within 30 seconds.
+
+## Step 8: Moderate
+
+As `admin`, open **Content > Comments** (`/admin/content/comments`). It lists
+every comment, with its author, the item it is on, its status and when it was
+posted. Filter by text, by author, or by **Status**: Pending review, Published,
+Unpublished or Spam.
+
+![The comment moderation screen with Dan's and Carol's comments](images/part-06/admin-comments.png)
+
+Each row has **Unpublish**, **Mark as spam**, **Edit** and **Delete**, each
+named after the comment. Click
+**Unpublish** on Carol's reply and reload the conference page in Dan's window:
+the reply is gone. Its row on the moderation screen now offers **Approve**;
+click it, and the reply is back.
+
+Below the list, **Comment settings** sets how new comments arrive. **New
+comments** is **Publish immediately** or **Hold for review**. With Hold for
+review, a new comment waits as Pending review until a moderator publishes it.
+Ritrovo sets nothing here, so the kernel's default, Publish immediately, applies;
+leave it. Editors and publishers can moderate,
+because Ritrovo grants both roles `administer comments`.
+
+**E-mail content authors about new comments** is ticked. On this site it does
+nothing, for the reason in Step 10.
+
+## Step 9: Follow a conference
+
+Ritrovo's `ritrovo_notify` plugin lets a member keep a list of conferences they
+follow. Nothing on the conference page links to it yet, so you reach it by
+address.
+
+You need the conference's id. Find it:
 
 ```bash
-# Comment model exists
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM item WHERE type = 'comment';"
-# 0 (no comments yet)
-
-# Comment-related permissions exist
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT DISTINCT permission FROM role_permissions WHERE permission LIKE '%comment%';"
+docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
+  "select id from item where title = 'EuroRust 2027'"
 ```
 
-<details>
-<summary>Under the Hood: Why Comments Are Items</summary>
+As Dan, open **Your profile** (`/user/bio`) and click **Your subscriptions**.
+The address is `/user/{Dan's id}/subscriptions`, and the page says "You are not
+following any conferences yet." Add `?conference=` and the conference id to the
+end of that address, and open it:
 
-Comments could have been a separate table with their own model. Making them items has three advantages:
+```text
+http://localhost:3000/user/<Dan's id>/subscriptions?conference=<EuroRust's id>
+```
 
-1. **Access control for free.** The entire `check_access()` pipeline -- admin bypass, plugin hooks, role-based fallback -- works on comments without any comment-specific code.
+The page now offers **EuroRust 2027** with a **Subscribe** button. Click it:
 
-2. **Revisions for free.** Every comment edit creates a revision, giving moderators an audit trail.
+> You are now subscribed to EuroRust 2027.
 
-3. **Render pipeline for free.** Comments go through the same Build > Alter > Sanitize > Render pipeline, so `filtered_html` sanitization, `tap_item_view` hooks, and template resolution all apply.
+![Dan's subscriptions, following EuroRust 2027](images/part-06/subscriptions.png)
 
-The cost is that comments share the `item` table with conferences and speakers. For a tutorial-sized site this is fine. At scale, a denormalized comment table might be more efficient, but the access control and revision benefits are significant.
+EuroRust 2027 is in the list, with **Unsubscribe** beside it. A member sees only
+their own list: Dan opening another member's address gets "You can only see your
+own subscriptions." The **My Subscriptions** tile in the sidebar, shown only to
+signed-in members, links to `/user/bio#subscriptions`, the way back to this
+list.
 
-</details>
+The list is all `ritrovo_notify` does. It sends no mail, and it writes no
+notice when a followed conference changes. The kernel can mail a member from a
+plugin: a plugin that declares `mail_users = true` under `[capabilities]` calls
+`send-to-user` with a member's id, and the kernel looks up the address
+([Mailing a member](../plugin-development.md#mailing-a-member)). Ritrovo does
+not use it yet.
 
----
+## Step 10: Mail
 
-## Step 2: Comment Moderation
+Open **Configuration > Site settings** again and scroll to **Email delivery**.
+It is read-only:
 
-Editors need tools to manage comments across the site. The comment moderation queue provides a filtered view of recent comments with approve/delete actions.
+![The read-only Email delivery panel: SMTP host not configured](images/part-06/email-delivery.png)
 
-### Moderation Queue
+> Set in the server environment (SMTP_HOST, SMTP_PORT, SMTP_ENCRYPTION,
+> SMTP_FROM_EMAIL, SMTP_USERNAME, SMTP_PASSWORD) and read at startup; change
+> them there and restart the server.
 
-The moderation view (accessible to users with `edit any comments`) shows:
+**SMTP host** reads "not configured: mail is not sent". Click **Send test email**:
 
-| Column | Content |
-|---|---|
-| Conference | Title of the parent conference (linked) |
-| Author | Username of the commenter |
-| Date | Comment creation timestamp |
-| Body | Truncated preview of the comment text |
-| Actions | Approve, Delete |
+```text
+Error: Email service is not configured. Set the SMTP_HOST environment variable and restart the server.
+```
 
-The queue is filterable by date range and conference. It shows both published and unpublished comments, with unpublished comments highlighted for review.
-
-### Moderation Actions
-
-| Action | Effect | Security |
-|---|---|---|
-| Approve | Sets `status = 1` (published) | CSRF-protected POST |
-| Delete | Removes the comment (cascades to replies or re-parents them) | CSRF-protected POST with confirmation |
-
-When a comment is deleted, its replies can either be:
-- **Cascaded** -- deleted along with the parent (simpler)
-- **Re-parented** -- promoted to the parent's level (preserves discussion)
-
-The default behavior is cascade deletion, which is simpler to reason about and prevents orphaned threads.
-
-### Flash Messages
-
-After moderation actions, a flash message confirms the result: "Comment approved." or "Comment and 2 replies deleted."
-
-### Verify
+The kernel builds its mail service only when `SMTP_HOST` is set. Without it,
+nothing is sent and nothing is queued for later. The outbox table that the mail
+workers drain stays empty, and no admin screen shows it:
 
 ```bash
-# Moderation requires edit any comments permission (editor or publisher)
-# Admin always has access via is_admin bypass
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/comments
-# 200 (admin access)
+docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
+  "select count(*) from mail_outbox"
 ```
 
----
-
-## Step 3: User Subscriptions
-
-Authenticated users can subscribe to conferences to receive notifications about changes.
-
-### Subscription Storage
-
-Subscriptions will be stored in a `user_subscriptions` join table:
-
-```sql
-CREATE TABLE user_subscriptions (
-    user_id UUID NOT NULL REFERENCES users(id),
-    item_id UUID NOT NULL REFERENCES item(id),
-    created BIGINT NOT NULL,
-    PRIMARY KEY (user_id, item_id)
-);
+```text
+0
 ```
 
-> The `user_subscriptions` table is created by the migration `20260315000001_create_user_subscriptions.sql`. The `Subscription` model in `models/subscription.rs` provides `subscribe()`, `unsubscribe()`, `is_subscribed()`, and `list_subscribers()` operations.
-
-The composite primary key prevents duplicate subscriptions.
-
-### Subscribe/Unsubscribe Toggle
-
-Conference detail pages show a toggle button for authenticated users:
-
-- **Not subscribed:** "Subscribe" button
-- **Subscribed:** "Subscribed" button (visually distinct, click to unsubscribe)
-
-The toggle works via AJAX (POST with CSRF token, returns updated button HTML) with a progressive enhancement fallback (full page reload).
-
-### My Subscriptions Page
-
-Each user has a private subscriptions page at `/user/{uid}/subscriptions` showing:
-- Conference title (linked to detail page)
-- Event dates
-- Current stage badge
-- Unsubscribe button
-
-Subscription privacy: users can only view their own subscriptions. Attempting to view another user's subscriptions returns 403.
-
-### Verify
-
-```bash
-# Subscription table exists
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "\d user_subscriptions"
-# Expect: user_id, item_id, created columns with PK
-
-# Subscription count for a user
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM user_subscriptions;"
-# 0 (no subscriptions yet)
-```
-
----
-
-## Step 4: The `ritrovo_notify` Plugin
-
-The `ritrovo_notify` plugin is the fourth Ritrovo plugin. It implements subscriptions, notification delivery, and digest emails.
-
-> The `ritrovo_notify` plugin lives at `plugins/ritrovo_notify/src/lib.rs` (132 lines). It implements `tap_perm`, `tap_menu`, `tap_item_view` (subscribe toggle), and `tap_queue_info` (notification queue declaration).
-
-### What It Does
-
-| Tap | Behavior |
-|---|---|
-| `tap_menu` | Registers the `/user/{uid}/subscriptions` route |
-| `tap_item_view` | Injects Subscribe/Unsubscribe toggle button on conference detail pages |
-| `tap_item_insert` | When a comment is posted on a subscribed conference, queues notifications for subscribers |
-| `tap_item_update` | When a subscribed conference changes, queues notifications for each subscriber |
-| `tap_queue_info` | Declares the `ritrovo_notifications` queue |
-| `tap_queue_worker` | Processes notification events: sends email or queues for digest |
-| `tap_cron` | Daily digest aggregation -- batches pending notifications per user |
-
-### Notification Flow
-
-```
-Conference updated (dates change, venue change, CFP status)
-  → tap_item_update fires in ritrovo_notify
-  → Plugin queries user_subscriptions for this item
-  → For each subscriber, pushes notification to ritrovo_notifications queue
-  → tap_queue_worker picks up notification events
-  → Sends email (immediate) or stores for digest (daily)
-  → tap_cron (daily) aggregates pending digests and sends batch emails
-```
-
-### Email Delivery
-
-For the tutorial, email delivery is handled by the kernel's email service. If no SMTP server is configured, emails are logged but not sent. In production, configure SMTP via environment variables:
-
-```
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_USERNAME=notifications@example.com
-SMTP_PASSWORD=...
-SMTP_ENCRYPTION=starttls
-SMTP_FROM_EMAIL=notifications@ritrovo.example.com
-```
-
-The email service (`services/email.rs`) supports both plain text and HTML email bodies.
-
-### Notification Preferences
-
-Users can set their notification preference in their profile:
-- **Immediate** -- each notification triggers an email
-- **Daily digest** -- notifications are batched and sent once per day
-
-The preference is stored in the user's JSONB `data` field:
-
-```json
-{
-  "notification_preference": "digest"
-}
-```
-
-### Building the Plugin
-
-```bash
-cd plugins/ritrovo_notify
-cargo build --target wasm32-wasip1 --release
-cp target/wasm32-wasip1/release/ritrovo_notify.wasm ../../plugin-dist/
-cargo run --release --bin trovato -- plugin install ritrovo_notify
-```
-
-### SDK Features Used
-
-- `tap_menu` -- Route registration
-- `tap_item_view` -- Subscribe button injection
-- `tap_item_update` -- Change detection and notification queueing
-- `tap_queue_info` / `tap_queue_worker` -- Queue declaration and processing
-- `tap_cron` -- Scheduled digest aggregation
-- `queue_push()` host function -- Writing notification events
-- User lookup host functions -- Finding subscribers
-- Email dispatch host function -- Sending notifications
-
-### Verify
-
-```bash
-# Plugin installed
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT name, status FROM plugins WHERE name = 'ritrovo_notify';"
-# Expect: ritrovo_notify, 1
-
-# Queue exists
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM plugin_queue WHERE queue_name = 'ritrovo_notifications';"
-```
-
-<details>
-<summary>Under the Hood: The Queue System</summary>
-
-Trovato's queue system is backed by both PostgreSQL and Redis:
-
-- **`plugin_queue` table** -- Persistent storage for queue items with `queue_name`, `data` (JSONB), `status`, `attempts`, `created`, and `locked_until` columns.
-- **Redis** -- Used for queue signaling (notify workers that items are available).
-
-The `tap_queue_worker` dispatch cycle:
-
-```
-Cron runs → dispatch tap_queue_worker for each queue
-  → Lock N items (SET locked_until = NOW() + timeout)
-  → Pass items to the plugin worker
-  → On success: delete the queue item
-  → On failure: increment attempts, unlock
-  → After max attempts: move to dead letter (status = 'dead')
-```
-
-Queue items are processed serially within a queue to prevent ordering issues. Failed items are retried up to N times (configurable per queue), then dead-lettered for manual inspection.
-
-The `queue_push()` WASM host function lets plugins write to any queue by name. The producing plugin does not need to know which plugin consumes from that queue -- the queue name is the only coupling point.
-
-</details>
-
----
-
-## Step 5: Plugin-to-Plugin Communication
-
-Three plugins now form a collaboration chain. This step demonstrates the full event flow from CFP deadline detection to user notification delivery.
-
-### The Event Flow
-
-```
-ritrovo_cfp (Part 6)                    ritrovo_notify (Part 6)
-┌──────────────────┐                    ┌──────────────────┐
-│ tap_cron         │                    │ tap_queue_worker  │
-│  detects CFP     │── queue_push() ──→ │  reads event      │
-│  entering 7-day  │   "ritrovo_       │  finds subscribers│
-│  window          │   notifications"  │  sends email/     │
-└──────────────────┘                    │  queues digest    │
-                                        └──────────────────┘
-```
-
-### No Direct Dependency
-
-The key architectural insight: `ritrovo_cfp` writes to the `ritrovo_notifications` queue by name. `ritrovo_notify` reads from it by name. Neither plugin imports, references, or even knows about the other.
-
-This means:
-- You can install `ritrovo_cfp` without `ritrovo_notify` -- events accumulate in the queue but nobody processes them
-- You can install `ritrovo_notify` without `ritrovo_cfp` -- the notification worker processes whatever events arrive
-- You can replace either plugin with a different implementation that uses the same queue name
-
-[<img src="images/part-06/conference-with-cfp.png" width="600" alt="A conference detail page showing the CFP closing soon badge with deadline date">](images/part-06/conference-with-cfp.png)
-
-### Queue Message Format
-
-Events on the `ritrovo_notifications` queue follow a common JSON format:
-
-```json
-{
-  "event_type": "cfp_closing_soon",
-  "item_id": "conference-uuid",
-  "metadata": {
-    "conference_name": "RustConf 2026",
-    "cfp_end_date": "2026-04-15",
-    "days_remaining": 6
-  }
-}
-```
-
-The `event_type` field tells the consumer how to handle the event. Different event types produce different notification templates.
-
-### Error Handling
-
-- **Failed notifications** -- logged and retried on the next queue processing cycle
-- **Poison messages** -- malformed JSON or unknown event types are dead-lettered after max retries
-- **Dead letter inspection** -- dead-lettered items remain in `plugin_queue` with `status = 'dead'` for manual review
-
-### Testing the Flow
-
-```bash
-# Set a conference's CFP end date to 5 days from now
-FUTURE=$(date -v+5d +%Y-%m-%d)
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "UPDATE item SET fields = jsonb_set(fields, '{field_cfp_end_date}', '\"$FUTURE\"')
-      WHERE id = '$ID';"
-
-# Subscribe to that conference (via the UI or directly)
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "INSERT INTO user_subscriptions (user_id, item_id, created)
-      SELECT u.id, '$ID'::uuid, EXTRACT(EPOCH FROM NOW())::bigint
-      FROM users u WHERE u.name = 'editor_alice'
-      ON CONFLICT DO NOTHING;"
-
-# Trigger cron (which dispatches tap_cron to ritrovo_cfp)
-cargo run --release --bin trovato -- cron
-
-# Check the notification queue
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT queue_name, data->>'event_type', status FROM plugin_queue ORDER BY created DESC LIMIT 5;"
-# Expect: ritrovo_notifications, cfp_closing_soon, pending
-```
-
-### Verify
-
-```bash
-# Verify plugin collaboration
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT name, status FROM plugins WHERE name IN ('ritrovo_cfp', 'ritrovo_access', 'ritrovo_notify') ORDER BY name;"
-# Expect: three rows, all status 1
-```
-
-[<img src="images/part-06/plugins-admin.png" width="600" alt="The plugin management admin page showing installed plugins with status and actions">](images/part-06/plugins-admin.png)
-
----
-
-## Step 6: Comment Notifications
-
-The notification system extends to comments: when someone comments on a conference you are subscribed to, you receive a notification.
-
-### How It Works
-
-The `ritrovo_notify` plugin's `tap_item_insert` handler checks:
-1. Is the new item a `comment`?
-2. What conference does it belong to? (read `field_conference`)
-3. Who is subscribed to that conference?
-4. Queue a notification for each subscriber
-
-### Self-Notification Suppression
-
-If you post a comment on a conference you are subscribed to, you do not receive a notification about your own comment. The plugin compares the comment author's user ID against the subscriber list and skips matches.
-
-### Digest Aggregation
-
-Multiple comments on the same conference are grouped in the daily digest:
-- "3 new comments on RustConf 2026" (with a link to the conference page)
-- Not "Comment by Alice", "Comment by Bob", "Comment by Carol" separately
-
-### Published Comments Only
-
-Notifications are sent only for published comments (`status = 1`). If comment moderation requires approval, the notification fires when the moderator approves, not when the comment is first submitted.
-
-### Verify
-
-```bash
-# Post a comment (via UI) on a conference that editor_alice is subscribed to
-# Check that a notification was queued
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT data->>'event_type' FROM plugin_queue WHERE queue_name = 'ritrovo_notifications' ORDER BY created DESC LIMIT 3;"
-```
-
----
-
-## What You've Built
-
-By the end of Part 6, you have:
-
-- **Threaded comments** on conferences using recursive CTE queries, with `filtered_html` body text and per-comment access control.
-- **Comment moderation** with approve/delete actions, filterable queue, and cascade deletion.
-- **User subscriptions** with AJAX toggle, private "My Subscriptions" page, and privacy enforcement.
-- **`ritrovo_notify` plugin** implementing subscription management, notification queuing, email delivery (console for tutorial, SMTP for production), and daily digest aggregation.
-- **Plugin-to-plugin communication** through shared queues: `ritrovo_cfp` produces events, `ritrovo_notify` consumes them, with zero coupling.
-- **Comment notifications** with self-notification suppression, digest aggregation, and moderation-aware delivery.
-
-You also now understand:
-
-- How a recursive CTE builds threaded comment trees from flat database rows.
-- How per-item access control lets different users read, post, edit, and delete comments based on their permissions.
-- How the queue system enables decoupled plugin collaboration without shared code or imports.
-- How `tap_cron` and `tap_queue_worker` cooperate for scheduled processing and event delivery.
-- How three plugins (`ritrovo_access`, `ritrovo_cfp`, `ritrovo_notify`) work together through taps and queues with zero coupling.
-
-The plugin architecture has proven itself. Each plugin is independently deployable, testable, and understandable. The kernel dispatches, the queue connects, and plugins never need to know each other exist.
-
-[<img src="images/part-06/front-page-community.png" width="600" alt="The Ritrovo front page with community features including comments, subscriptions, and CFP badges">](images/part-06/front-page-community.png)
-
----
-
-## What's Deferred
-
-| Feature | Deferred To | Reason |
-|---|---|---|
-| Internationalization | Part 7 | Separate concern |
-| REST API | Part 7 | API endpoints, authentication, rate limiting |
-| Translation workflow | Part 7 | `ritrovo_translate` plugin |
-| Caching & performance | Part 8 | Tag-based invalidation, L1/L2 cache |
-| Batch operations | Part 8 | Bulk publish at scale |
-| S3 storage | Part 8 | Production file storage |
-| Comment spam prevention | Future | CAPTCHA, rate limiting on comments |
-| Real email delivery | Future | Tutorial uses console logging; production uses SMTP |
-| User avatars | Future | File field on user profiles |
-
----
-
-## Related
-
-- [Part 5: Forms & User Input](part-05-forms-and-input.md)
-- [Part 7: Going Global](part-07-going-global.md)
-- [Plugin SDK Design](../design/Design-Plugin-SDK.md)
-- [Web Layer Design](../design/Design-Web-Layer.md)
+So on this site no verification mail goes to a new member, no notice of a new
+registration goes to you, and no comment notice goes to a content's author.
+When a member deletes their account, the kernel says a confirmation will follow
+by mail, and it sends none.
+
+To send mail, recreate the kernel container as in Part 2 with `SMTP_HOST` and
+the other variables set to your mail provider's values. `SMTP_PORT` defaults to
+587 and `SMTP_ENCRYPTION` to `starttls`. Links in mail are built from
+`SITE_URL`, which Part 8 sets.
+
+> **Do it this way.** Set registration with `user_registration` (`open`,
+> `approval` or `admin_only`), not the old `allow_user_registration` key, and
+> keep it in your config set. Keep `SITE_URL` equal to the address people use,
+> or passkeys and mailed links break
+> ([Part 10: security](part-10-best-practices.md#security)). Give a plugin
+> `mail_users` only when it mails members
+> ([Part 10: plugins](part-10-best-practices.md#plugins)).
+
+[Part 7](part-07-going-global.md) serves the site to Italian visitors in Italian.

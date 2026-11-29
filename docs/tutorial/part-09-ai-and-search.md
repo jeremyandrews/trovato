@@ -1,258 +1,420 @@
-# Part 9: AI & Intelligent Search
+# Part 9: Search and AI
 
-Your conference site has content, structure, editorial workflow, community features, internationalization, and production infrastructure. Now you teach it to think. This part covers Trovato's AI integration — provider configuration, content enrichment, intelligent search with Scolta, and the chatbot.
+Visitors have searched Ritrovo since Part 2. Now you see how that search works
+and tune it, then turn to AI: editors get help writing on the edit
+form, members can ask the site a question, and visitors can find conferences
+like one they already know. AI is the one feature that costs money each time it
+runs, so before anything calls a model you put a budget on every role, and you
+make sure the site sends nothing to a provider while you have no key. You can
+follow the whole part without a key; where a key changes what you see, the text
+says so.
 
-The guiding principle: **AI as infrastructure, not afterthought.** The kernel manages API keys, budgets, and providers so plugins never touch credentials. And critically: **no vector database required.** Scolta provides AI-powered search using Pagefind for client-side indexing and AI for query expansion and summarization — no Elasticsearch, no Solr, no pgvector needed for the default path.
+| | |
+| :- | :- |
+| You need | Part 8 finished. Optional: an Anthropic API key, an OpenAI API key, or both |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-f3daf40` |
+| Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
+| Time | about 30 minutes, plus 3 minutes to build the MCP server if you want it |
 
----
+## Step 1: Search
 
-## Step 1: Enable the AI Plugin
+Open <http://localhost:3000/search?q=rust>, signed in or not.
 
-The `trovato_ai` plugin provides AI features: field rules, form assist buttons, chat actions, and permissions. It ships with Trovato but is disabled by default.
+![Search results for "rust"](images/part-09/search-results.png)
 
-```bash
-# Enable the plugin
-cargo run --release --bin trovato -- plugin enable trovato_ai
+On the test site the page said `Found 4 results for "rust"`: RustLab Firenze
+2026, RustConf 2027, EuroRust 2027 and the About Ritrovo page. Yours depends on
+which conferences are Live today.
 
-# Restart the server
-# (kill and restart your server process)
-```
+The administrator gets the same four, although dozens of conferences on
+Incoming have "rust" in their name. Search shows what is on Live, or, for
+someone who holds `use stages`, the stage their session is working in. It never
+mixes in the internal stages.
 
-After restart, verify the plugin is loaded:
+### Who may search
 
-```bash
-curl -s http://localhost:3000/health
-# {"status":"healthy","postgres":true,"redis":true}
-```
+`/search` and the JSON search ask for the `search content` permission. Ritrovo
+grants it to the anonymous user and to each of its own roles, so visitors
+search. A role without it gets `You are not allowed to search this site.` on
+`/search`, and the API answers 403 to a signed-in member and 401 to a visitor.
 
-Check the admin plugins page — `trovato_ai` should show as "Enabled":
-
-[<img src="images/part-ai/plugins-ai-enabled.png" width="600" alt="Plugins admin page showing trovato_ai as enabled">](images/part-ai/plugins-ai-enabled.png)
-
----
-
-## Step 2: Configure an AI Provider
-
-Trovato supports OpenAI-compatible and Anthropic providers. API keys are stored as **environment variable references** — the database stores the variable name (e.g., `ANTHROPIC_API_KEY`), never the key itself. The kernel resolves the key from the environment at runtime. WASM plugins never see the key.
-
-### Set the API Key
-
-Add your API key as an environment variable:
-
-```bash
-# In your .env file (gitignored):
-ANTHROPIC_API_KEY=sk-ant-...
-
-# Or export directly:
-export ANTHROPIC_API_KEY=sk-ant-...
-```
-
-### Configure the Provider
-
-Navigate to **Admin > AI Providers** (`/admin/system/ai-providers`):
-
-[<img src="images/part-ai/ai-config-providers.png" width="600" alt="AI Providers admin showing Anthropic configured with masked API key and Chat as the default operation">](images/part-ai/ai-config-providers.png)
-
-Add a provider:
-- **Label:** Anthropic
-- **Protocol:** Anthropic
-- **Base URL:** `https://api.anthropic.com/v1`
-- **API Key Env Var:** `ANTHROPIC_API_KEY`
-- **Model for Chat:** `claude-sonnet-4-20250514`
-- **Rate Limit:** 30 requests/minute
-
-Set Anthropic as the default provider for Chat operations in the "Default Providers" section.
-
-### Test the Connection
-
-Click "Test Connection" next to the provider. A green checkmark confirms the key is valid and the provider is reachable.
-
----
-
-## Step 3: Token Budgets & Usage
-
-Monitor AI costs and set per-role limits at **Admin > AI Budgets** (`/admin/system/ai-budgets`):
-
-[<img src="images/part-ai/ai-budgets.png" width="600" alt="AI Token Budgets dashboard showing usage by provider, top users, and per-role budget configuration">](images/part-ai/ai-budgets.png)
-
-The dashboard shows:
-- **Usage this month** — total tokens by provider and total requests
-- **Top users** — who's using the most AI tokens
-- **Budget configuration** — set maximum tokens per period for each role
-
-Budget enforcement modes:
-- **Deny:** Reject the request when budget is exceeded
-- **Warn:** Allow but log a warning
-- **Unlimited:** Leave blank for no limit
-
----
-
-## Step 4: AI Assist on Content Forms
-
-With `trovato_ai` enabled, content editing forms gain **AI Assist** buttons next to text fields. These appear on the admin content forms at `/admin/content/add/{type}` and `/admin/content/{id}/edit`.
-
-[<img src="images/part-ai/content-form-ai-assist.png" width="600" alt="Content creation form showing AI Assist buttons next to text input fields">](images/part-ai/content-form-ai-assist.png)
-
-Click "AI Assist" to open a popover with five operations:
-
-| Operation | What It Does |
-|---|---|
-| **Rewrite** | Improve clarity and flow while preserving meaning |
-| **Expand** | Add more detail and supporting information |
-| **Shorten** | Reduce to roughly half length, keeping key points |
-| **Translate** | Translate to a selected language (10 languages) |
-| **Adjust Tone** | Rewrite in a different tone (formal, casual, technical, etc.) |
-
-The AI-transformed text appears as a preview. Click **Accept** to replace the field value or **Reject** to dismiss.
-
-All operations go through `POST /api/v1/ai/assist` — same provider, same budget, same rate limits.
-
-### Test It
+The API gives the same results as JSON, ten a page and at most 50:
 
 ```bash
-# Log in and get a CSRF token
-CSRF=$(curl -s -b cookies.txt http://localhost:3000/admin \
-  | grep -oE 'csrf-token" content="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-
-# Test AI assist
-curl -s -b cookies.txt \
-  -X POST http://localhost:3000/api/v1/ai/assist \
-  -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: $CSRF" \
-  -d '{"text": "A conference about Rust.", "operation": "expand"}'
-# Returns: {"result": "..expanded text..", "tokens_used": 150}
+curl -s 'http://localhost:3000/api/v1/search?q=rust'
 ```
 
----
-
-## Step 5: Chat Configuration
-
-Configure the chatbot at **Admin > AI Chat** (`/admin/system/ai-chat`):
-
-[<img src="images/part-ai/ai-chat-settings.png" width="600" alt="AI Chat Configuration showing system prompt editor, RAG toggle, model settings, and rate limiting">](images/part-ai/ai-chat-settings.png)
-
-Settings include:
-- **System prompt** — The chatbot's personality and instructions
-- **RAG (Retrieval-Augmented Generation)** — Whether search results are injected as context
-- **Model** — Which AI model to use and token limits
-- **Conversation** — How many turns of history to retain
-- **Rate limiting** — Requests per hour per user
-
-The chatbot is accessible at `POST /api/v1/chat` and renders as a Tile that can be placed in any Slot. Here it is in the sidebar of the conferences page, answering a question about Rust conferences:
-
-[<img src="images/part-ai/chatbot-conversation.png" width="600" alt="Conferences page with AI chatbot in the sidebar showing a conversation about Rust conferences in 2026">](images/part-ai/chatbot-conversation.png)
-
----
-
-## Step 6: Field Rules (Automatic Content Enrichment)
-
-Field rules automate content enrichment — when a conference description changes, AI auto-generates a summary. Rules are configured in site config under `trovato_ai.field_rules` and fire via `tap_item_presave`.
-
-Example rule:
-```json
-{
-  "item_type": "conference",
-  "source_field": "field_description",
-  "target_field": "field_summary",
-  "trigger": "on_change",
-  "prompt": "Summarize this conference in 2 sentences: {field_description}",
-  "behavior": "fill_if_empty",
-  "weight": 0
-}
+```text
+{"data":[{"id":"c28d434a-...","type":"conference","title":"RustLab Firenze 2026","rank":0.12158542,"snippet":"RustLab Firenze 2026 ","url":"/item/c28d..."}...
 ```
 
-Behaviors:
-- **fill_if_empty** — Only generate if the target field is blank
-- **always_update** — Regenerate on every save
-- **suggest** — Store the suggestion without writing to the field
+### Two layers
 
----
+- **The server search** runs in Postgres, over a search vector the kernel keeps
+  for every item. It answers `/search` and `/api/v1/search`, applies the viewer's
+  stages and permissions, and ranks by field weight.
+- **The browser layer** is a Pagefind index the kernel builds itself, at each
+  cron run, into the first `STATIC_DIR` entry: `/var/lib/ritrovo/index/pagefind`,
+  on the `ritrovo-index` volume from Part 2. The search page loads it from
+  `/static/pagefind/` and searches as you type. A change reaches it at the next
+  cron run, within 300 seconds now.
 
-## Step 7: Intelligent Search with Scolta
+The Pagefind index is a set of static files, so anyone can download it whatever
+the `search content` permission says. The kernel puts in it only what an
+anonymous visitor may see.
 
-Trovato integrates **Scolta** for AI-powered search that works **without any vector database**. Pagefind handles client-side indexing, and AI enhances the search experience with query expansion and summaries.
-
-### How It Works
-
-1. **Pagefind** builds a static search index from published content on the Live stage (via cron). It is Live only: an editor reading another stage finds that stage's items through the server-side search, never through Pagefind
-2. **scolta.js** runs client-side scoring: recency decay, title/content match boost, deduplication
-3. **AI query expansion** — "performance issues" also finds "site speed optimization"
-4. **AI summary** — A streaming answer appears above results, citing sources
-5. **Follow-up conversation** — Users can ask follow-up questions
-
-### Enable Search Indexing
-
-The `trovato_search` plugin detects content changes and signals the kernel to rebuild the Pagefind index:
+To have the kernel rebuild the browser index from scratch:
 
 ```bash
-cargo run --release --bin trovato -- plugin enable trovato_search
-# Restart server, then trigger cron:
-curl -s -X POST http://localhost:3000/cron/default-cron-key | jq '.status'
+docker exec ritrovo-kernel ./trovato search rebuild
 ```
 
-### Search Page
+```text
+A full search index rebuild will run at the next cron run (if the trovato_search plugin is installed).
+```
 
-Visit `/search` to see the Scolta search UI:
+The next cron run logs `search index: full build reason=a full rebuild was requested`.
 
-[<img src="images/part-ai/search-scolta.png" width="600" alt="Scolta search showing AI-expanded terms (Rust programming, Rust language, systems programming, Mozilla Rust), an AI Overview summary citing RustConf and EuroRust, and results with yellow-highlighted matching terms">](images/part-ai/search-scolta.png)
+### Field weights
 
-### Why No Vector Database?
+Go to **Structure > Content types**, and open **Conference**'s search settings
+(`/admin/structure/types/conference/search`).
 
-Most sites don't need embeddings for good search. Scolta's approach:
+![Search configuration for the conference type, with each field's weight](images/part-09/field-weights.png)
 
-| | Scolta (Pagefind + AI) | Vector Database (pgvector) |
-|---|---|---|
-| **Infrastructure** | None beyond Trovato | Requires pgvector extension |
-| **Index updates** | Automatic via cron | Requires embedding generation per item |
-| **AI dependency** | Optional (search works without AI) | Required for embedding generation |
-| **Cost** | AI calls only on search queries | AI calls on every content save + search |
-| **Best for** | Most sites | Pure semantic similarity use cases |
+Each text field has a weight, from A (highest) to D. The title is always A.
+Ritrovo sets **Description** (a Blocks field) to B and **City** and **Country**
+to C, in its `search_field_config.*.yml` files. One more file weights
+`field_topic_names` at C: the importer's cron writes the names of a
+conference's topics under that key, and since it is not a declared field, the
+table does not show it. Every other text field is searched at D,
+the default, and that includes **Editor Notes** and **Source ID**. Dates,
+booleans, files and the speakers reference are not text and are not searched.
 
-Start with Scolta. Only add pgvector if you have a specific need for embedding-based similarity that keyword search + AI expansion can't address.
+To weight a field that has none, choose it under **Weight a field**, pick B, C
+or D, and click **Set weight**. To change a weight, first click **Remove the
+weight of** that field in the table. Then click **Reindex all Conference
+content** so existing items pick up the new weight. The checkboxes at the top take the type
+out of search, or its comments.
 
-### AI Search Endpoints
+### What people search for
 
-When AI is configured, scolta.js automatically uses these endpoints:
+**Reports > Search report** (`/admin/reports/search`) shows the searches of the
+last 7, 30 or 90 days, the top queries, and the ones that found nothing, which
+tell you what visitors look for and do not find. It keeps a count per day, not
+who searched, strips email addresses and long numbers, and keeps 90 days.
+Searches in the browser layer are counted too.
 
-| Endpoint | Method | What It Does |
-|---|---|---|
-| `/api/v1/search/expand` | POST | Returns alternative search terms |
-| `/api/v1/search/summarize` | POST | Streams an AI summary of top results |
-| `/api/v1/search/followup` | POST | Handles follow-up conversation |
+![The search report, with "rust" at the top](images/part-09/search-report.png)
 
----
+**Configuration > Search settings** (`/admin/config/search`) tunes ranking:
+recency, boosts per type and priority pages. Its **AI stages** (query expansion,
+an AI summary above the results, follow-up questions) are all off in Ritrovo.
+Each one calls the chat provider on a search. Leave them off for now; the
+server refuses a stage that is off, and does not only hide it.
 
-## Step 8: MCP Server
+## Step 2: AI providers
 
-The `trovato_mcp` binary exposes Trovato as an MCP (Model Context Protocol) server. External AI tools like Claude Desktop, Cursor, or VS Code can interact with your site's content.
+Go to **Extend > AI providers** (`/admin/system/ai-providers`).
+
+![The AI providers screen: Anthropic and OpenAI, both keys not set](images/part-09/ai-providers.png)
+
+Ritrovo's configuration from Part 2 set up two providers: Anthropic for chat,
+with `claude-haiku-5-5`, and OpenAI for embeddings, with
+`text-embedding-3-small`. The **API Key** column shows
+`RITROVO_ANTHROPIC_API_KEY (not set)` and `RITROVO_OPENAI_API_KEY (not set)`.
+That is the name of an environment variable, not a key. Ritrovo's
+`demo/config/variable.ai_providers.yml` says why:
+
+```yaml
+# NO KEY IS HERE, OR ANYWHERE IN THIS REPOSITORY. `api_key_env` is the NAME of
+# an environment variable the kernel reads when it makes a call, and the value
+# is never stored. docker-compose.demo.yml passes both through to the kernel,
+```
+
+So the key is in neither the database nor a config export. Your containers do
+not use that compose file; "Adding a key", below, puts the variables in your
+kernel's environment.
+
+### What the site sends with no key
+
+Both providers are **Enabled**, as Ritrovo ships them, and the kernel calls an
+enabled provider whether or not its key is set. Every item you saved through the
+kernel since Part 2 queued a job that asks OpenAI for the item's embedding.
+Cron sends the item's text, gets a 401, and tries again later. Go to **Reports >
+Recent log messages**, type `AI provider` in **Message contains**, and click
+**Filter**:
+
+![The site log filtered to AI provider failures](images/part-09/site-log-ai.png)
+
+```text
+services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding
+```
+
+It costs nothing, since the provider refuses the request. But your content
+leaves the site, to a provider you have no account with, and the log fills.
+Until you have a key, turn both providers off:
+
+1. Click **Edit Anthropic**, uncheck **Enabled**, and click **Save provider**.
+   The list says `Provider "Anthropic" has been updated.`
+2. Do the same for **OpenAI**.
+
+Both now show **Disabled**. The kernel never picks a disabled provider, so
+every AI feature answers "not available" without a request leaving the site.
+The embedding jobs already queued are dropped at their next try. The items
+stay waiting, and only the backfill in Step 4 queues them again.
+
+While the providers are off:
+
+- **Default Providers**, below the list, offers only enabled providers. Do not
+  click **Save defaults** now; leave chat on Anthropic and embeddings on OpenAI
+  for when you turn them back on.
+- Ritrovo's file sets `enabled: true`. If you import `demo/config` again, the
+  providers are back on.
+
+### The Test button
+
+Each provider has a **Test** button, **Test Anthropic** and **Test OpenAI**. It asks the provider for its list of
+models, which costs nothing. With no key, the **Connection Test Result** panel
+shows the provider's refusal:
+
+```text
+❌ HTTP 401 Unauthorized: {"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"},...
+```
+
+The test goes out even for a disabled provider, since you asked for it.
+
+### Adding a key
+
+When you have a key, add it to the env file from Part 8, by the variable name
+the provider screen shows. Add a line only for a key you have:
 
 ```bash
-# Start the MCP server (connects to the same database)
-TROVATO_API_TOKEN=your-token cargo run --release --bin trovato-mcp
+echo 'RITROVO_ANTHROPIC_API_KEY=sk-ant-...' >> ../ritrovo.env
+echo 'RITROVO_OPENAI_API_KEY=sk-...' >> ../ritrovo.env
 ```
 
-Available MCP tools: content CRUD, search, Gather queries, categories, content types.
+Never write `RITROVO_OPENAI_API_KEY=` with nothing after it. The kernel counts a
+variable that is set as a key, even an empty one: the screen would say `(set)`,
+and every call would go out with an empty key.
 
----
+The environment is fixed when a container is created, so create the kernel
+again with the `docker rm -f ritrovo-kernel` and `docker run` from Part 8,
+Step 1, unchanged. The provider screen then says `(set)` for each key you added.
+Edit that provider, check **Enabled**, save, and click **Test Anthropic** (or
+**Test OpenAI**). A working key
+answers `✅ Connected successfully (HTTP 200 OK)`.
 
-## What You Built
+Never put a key in a file in the Ritrovo checkout, in a commit or in a config
+set. The checkout is mounted into the container and Ritrovo's repository is
+public.
 
-This part added intelligence to your conference site:
+## Step 3: Budgets
 
-- **AI provider configuration** with secure key management (keys never in database or WASM)
-- **AI Assist buttons** on content editing forms for inline text operations
-- **Field rules** for automatic content enrichment on save
-- **Token budgets** for cost control with per-role limits — monitor usage and set per-role maximums at `/admin/system/ai-budgets`
-- **Chatbot** with streaming responses and RAG context from search — configured at `/admin/system/ai-chat`, accessible via `POST /api/v1/chat` SSE endpoint, rendered as a Tile placeable in any Slot
-- **Scolta search** — AI-powered search without a vector database, with query expansion, AI summaries, and highlighted matching terms
-- **MCP server** connecting external AI tools to your content — run `trovato-mcp` with an API token to expose content CRUD, search, and Gather to Claude Desktop, Cursor, or VS Code
+Before any member can spend money, set how much. Go to **Extend > AI budgets**
+(`/admin/system/ai-budgets`).
 
-The AI infrastructure is one `ai_request()` host function that any plugin can call. One plugin (`trovato_ai`) replaces what would be a dozen separate modules in other CMS platforms.
+![AI Token Budgets: the per-role grid for both providers](images/part-09/ai-budgets.png)
 
----
+The top of the page is usage for the period: tokens and requests per provider,
+and the top users, each with a **Details for** *name* link. Below it, **Budget
+Configuration**:
 
-## Related
+- **Budget Period**: Daily, Weekly or Monthly.
+- **Action When Limit Exceeded**: **Deny request**, or **Allow with warning**,
+  which only logs.
+- A grid, one row per provider and one column per role: the most tokens a member
+  of that role may use in a period. `0` means unlimited. Blank means no budget
+  for that role.
 
-- [Part 3: Look & Feel](part-03-look-and-feel.md) — Pagefind client-side search setup
-- [Part 8: Production Ready](part-08-production-ready.md) — Deployment and infrastructure
-- [AI Integration Design](../design/ai-integration.md) — Architecture and design decisions
+Ritrovo's `demo/config/variable.ai_token_budgets.yml` filled it in:
+
+```yaml
+key: ai_token_budgets
+value:
+  period: daily
+  action_on_limit: deny
+  defaults:
+    0193a5a0-0005-7000-8000-000000000001:
+      authenticated: 20000
+      editor: 100000
+      publisher: 100000
+```
+
+and the same three lines for OpenAI. The grid has a column **authenticated**
+beside **authenticated user**. The first is not a role you can give anyone: it
+is the kernel's name for every signed-in member, so the 20,000 covers everyone
+who signs in, and an editor or publisher gets the higher line. A member gets the
+highest limit among their roles. The administrator is a flag on the account, not
+a role, so your own calls count against the `authenticated` line.
+
+Give every role that can call AI a line, because a role with no line and no
+`authenticated` line is unlimited. Never put `0` on a role unless you mean
+unlimited: a member of that role gets no limit at all.
+
+At the limit, in deny mode, the kernel refuses the call before it reaches the
+provider.
+In a test with a day's usage already past 20,000, AI Assist answered 429 and
+the popover read:
+
+```text
+Rate limit exceeded for token_budget. Retry after 3600s.
+```
+
+The usage dashboard then listed that user with the tokens used, and their
+**Details for** page takes a limit for one person, under **Per-User Overrides**,
+blank to use the role's.
+
+What the budget does not cover: embeddings. No budget limits them, because the
+kernel makes them for itself. They are still logged, and with a key they count
+in the per-provider usage totals, but not under any user. Ritrovo measured a full embedding of its 5,698
+items at under 0.013 USD, and a similar-conference search at about two
+millionths of a dollar. The prices the usage log estimates cost with are in
+`variable.ai_pricing.yml`.
+
+## Step 4: AI in the site
+
+Each feature below needs the chat provider or the embedding provider. With the
+providers off, each one answers that AI is not available, and no request leaves
+the site.
+
+### AI Assist on the edit form
+
+Open any conference's edit form as `admin`. Next to the text fields is an **AI
+Assist** button. Click it next to **Summary**: a popover offers **Rewrite**,
+**Expand**, **Shorten**, **Translate** and **Adjust Tone**. Choose **Shorten**.
+
+![The AI Assist popover saying AI is temporarily unavailable](images/part-09/ai-assist-unavailable.png)
+
+With no provider, the popover reads `AI is temporarily unavailable`, with a
+**Dismiss** button. With a key, it shows the shortened text.
+
+The buttons are on every one-line and multi-line text field, including some
+where they make no sense, such as the URL alias, the revision log message and
+the source id. The Blocks description has none. AI Assist needs the `use ai
+chat` permission, and it counts against the `ai_assist` rate limit, 10 a minute.
+
+### The Ask Ritrovo chat tile
+
+Signed in, any public page has an **Ask Ritrovo** tile in the sidebar. A visitor
+does not see it: Ritrovo's tile is for the `authenticated user` role, and not on
+`/admin` pages. Type `Rust` and click **Send**.
+
+![The Ask Ritrovo tile with its answer to "Rust"](images/part-09/chat-tile.png)
+
+With no provider it answers `Error: AI is temporarily unavailable`. With a key
+the answer is drawn from the site's own Live conferences: the chat searches
+first and gives the model the results. Its settings are at **Extend > AI chat**
+(`/admin/system/ai-chat`): the system prompt, how many search results it uses,
+the model's maximum tokens, how many turns of history it keeps, and
+**Requests per hour per user**, 20 in Ritrovo.
+
+### The conference assistant
+
+Ritrovo's `ritrovo_cfp` plugin adds an assistant for editors. It is configured
+at **Extend > AI assistant** (`/admin/system/ai-assistant`), which lists the
+**Conference assistant**: it can look up conferences and calls for papers, and
+propose a corrected CFP end date for the conference it is opened on. It needs
+`edit any content`. Its limits are there too: 40 messages and 20,000 tokens per
+conversation, 30 messages per person an hour.
+
+Open <http://localhost:3000/conferences/eurorust-2027> as `admin` and click
+**Configure with AI: Conference assistant**. The page has suggested questions,
+a message box and a counter, `0 of 40 messages, 0 of 20000 tokens.` Click
+**Which Rust conferences are coming up?**
+
+![The conference assistant for EuroRust 2027](images/part-09/assistant.png)
+
+With no provider, the assistant says AI is not available, and nothing changes.
+With a key it answers from the site's data, through its three tools.
+
+### Similar conferences
+
+<http://localhost:3000/conferences/similar?q=rust+conferences+in+europe> lists
+Live conferences ranked by how close their text is to the query. It is a gather
+with the kernel's `semantic_similarity` filter, over pgvector, the extension in
+the Postgres image you started in Part 1.
+
+With no provider the page answers `No similar conferences found.` It needs an
+embedding for every conference, made by the embedding provider. As `admin`,
+<http://localhost:3000/admin/embed/status> shows how many items are embedded,
+waiting or failed. Conferences the importer wrote never passed through a save,
+so they have no embedding job. With an OpenAI key, queue them with the
+kernel's backfill, as Ritrovo's `docs/AI.md` shows under "Similar conferences";
+cron then embeds up to 100 items a run. The backfill sends every item on every
+stage, Incoming and editors' notes included.
+
+## Step 5: MCP
+
+`trovato-mcp` is the kernel's MCP server. It lets an MCP client, such as Claude
+Desktop, list, read, search, create and change content on your site, as one
+Trovato user with exactly that user's permissions. It calls no model and spends
+no tokens.
+
+It is not in the image; you build it from the kernel's source. It runs on your
+machine and connects to the site's Postgres and Redis directly.
+
+1. **Build it** from the kernel commit your image was built from. It took two
+   and a half minutes on the test machine:
+
+   ```bash
+   cargo install --git https://github.com/jeremyandrews/trovato.git --rev f3daf40cb86eddff3d74526bab2e2021ad8ccaa5 --locked trovato-mcp
+   ```
+
+2. **Reach the database and Redis.** Your containers publish neither. Ritrovo's
+   `docker-compose.mcp.yml` publishes the demo's on `127.0.0.1:55433` and
+   `127.0.0.1:56380`, loopback only. For your containers, the same means
+   creating `ritrovo-postgres` and `ritrovo-redis` again with those `-p` options.
+   The database is on its volume and survives; everyone is signed out.
+3. **Give it the same plugins and templates** the site runs, copied out of the
+   kernel container with `docker cp` (`/app/templates`, `/app/plugins`) plus
+   your checkout's `overlay/plugins` and `docs/tutorial/templates`. It builds the
+   same kernel state the site does, and refuses to start without the templates.
+4. **Give it an API token.** Signed in, open `/user/tokens`, give the token a
+   name and an expiry in days, and click **Create token**. It is shown once.
+   A token can do anything your account can, so use the account the client
+   should act as, not `admin`, and revoke the token when you are done.
+
+`docs/AI.md` in Ritrovo, under "The MCP server", has the exact variables and the
+Claude Desktop configuration.
+
+The server offers ten tools: `create_item`, `delete_item`, `get_item`,
+`list_categories`, `list_content_types`, `list_items`, `list_tags`, `run_gather`,
+`search` and `update_item`, and three resources: `trovato://content-types`,
+`trovato://site-config` and `trovato://recent-items`. `search` for `rust`
+returns the same conferences as the search page. `run_gather` refuses Ritrovo's
+gathers, because their ids contain a dot (`ritrovo.upcoming_conferences`) and
+the tool accepts only lowercase letters, digits and underscores.
+
+## Step 6: With no key
+
+What each AI feature does with no key depends on whether its provider is
+enabled. Turned off, as in Step 2, nothing leaves the site. Left on, as Ritrovo
+ships, these send a request with no key, and the provider refuses it:
+
+| Feature | With no key, providers enabled | Request sent? | Providers disabled |
+| :- | :- | :- | :- |
+| Embedding on save (cron) | nothing visible; the site log fills with 401s | yes, the item's text | no request |
+| AI Assist | `AI is temporarily unavailable` | yes | same answer, no request |
+| Ask Ritrovo tile | `Error: AI is temporarily unavailable` | yes | same answer, no request |
+| Conference assistant | `The model provider refused the request.` | yes | not available, no request |
+| Similar conferences | `No similar conferences found.` | yes, the visitor's query, on each view | same answer, no request |
+| Search AI stages | off in Ritrovo: the server answers 404 | no | no |
+| Provider Test button | the provider's 401 | yes, when you click it | yes, when you click it |
+
+After three failures, the kernel stops calling that provider for a
+while (its circuit breaker opens), and an answer then reads
+`The model provider is unavailable right now.` instead. Ritrovo's translation
+drafts are off unless you switch them on, so they send nothing either way.
+
+Everything you built in Parts 1 to 8 works with no AI at all.
+
+> **Do it this way.** Keys only in the environment, by the variable name the
+> provider names; a provider disabled until its key is set
+> ([Part 10: AI](part-10-best-practices.md#ai)). A budget line on every role
+> that can call AI, and never a 0 you did not mean. Weight the fields people
+> search, and grant `search content` on purpose
+> ([search](part-10-best-practices.md#search)).
+
+[Part 10](part-10-best-practices.md) collects the rules from every part, each
+with the kernel code that makes it true.

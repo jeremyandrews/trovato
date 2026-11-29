@@ -1,6 +1,7 @@
 # Trovato Plugin Quick Reference
 
-A condensed reference for Trovato plugin development.
+A condensed reference for Trovato plugin development. The step-by-step guide is
+[plugin-development.md](plugin-development.md).
 
 ---
 
@@ -10,7 +11,8 @@ A condensed reference for Trovato plugin development.
 # Install WASM target
 rustup target add wasm32-wasip1
 
-# Build plugin
+# Build plugin (first add "plugins/my_plugin" to `members` in the root
+# Cargo.toml: the workspace lists its members one by one)
 cargo build -p my_plugin --target wasm32-wasip1 --release
 cp target/wasm32-wasip1/release/my_plugin.wasm plugins/my_plugin/
 ```
@@ -37,6 +39,11 @@ dependencies = []
 implements = ["tap_item_info", "tap_item_view"]
 weight = 0
 
+# Required for any host call: with no [capabilities] table the plugin gets no
+# host interface at all. See plugin-capabilities.md.
+[capabilities]
+host_interfaces = ["logging"]
+
 # Optional (API 0.105): tables of your own holding site configuration,
 # carried by `trovato config export` / `config import`.
 [config]
@@ -53,15 +60,16 @@ secret_columns = { my_plugin_setting = ["api_key"] }
 
 ```rust
 use trovato_sdk::prelude::*;
+use trovato_sdk::host; // the prelude does not bring `host` into scope
 
 // Basic tap (no input)
 #[plugin_tap]
 fn tap_item_info() -> Vec<ContentTypeDefinition> { vec![] }
 
-// Tap with input
+// Tap with input: the item, and HTML to add to its page
 #[plugin_tap]
-fn tap_item_view(input: ItemViewInput) -> RenderElement {
-    render::container().build()
+fn tap_item_view(item: Item) -> String {
+    String::new()
 }
 
 // Tap that can fail (an Err is logged by the kernel)
@@ -82,8 +90,8 @@ refuses the call with a documented error rather than truncating it.
 | Category | Tap | Input | Output |
 |----------|-----|-------|--------|
 | **Content Types** | `tap_item_info` | - | `Vec<ContentTypeDefinition>` |
-| **View** | `tap_item_view` | `ItemViewInput` | `RenderElement` |
-| **View** | `tap_item_view_alter` | `ItemViewAlterInput` | `RenderElement` |
+| **View** | `tap_item_view` | `Item` | `String` of HTML (a serialized `RenderElement` is drawn too) |
+| **View** | `tap_item_view_alter` | declared in the WIT, not called by the kernel yet | |
 | **CRUD** | `tap_item_presave` | `{item_type, title, fields, status}` | `{"fields": {...}}`, merged into the write |
 | **CRUD** | `tap_item_insert` | the created item | ignored (notification) |
 | **CRUD** | `tap_item_update` | the updated item | ignored (notification) |
@@ -98,11 +106,10 @@ refuses the call with a documented error rather than truncating it.
 | **System** | `tap_menu` | - | `Vec<MenuDefinition>` |
 | **System** | `tap_perm` | - | `Vec<PermissionDefinition>` |
 | **System** | `tap_admin_nav` | - | `Vec<AdminNavDefinition>` |
-| **System** | `tap_cron` | - | `Result<(), String>` |
+| **System** | `tap_cron` | `CronInput {timestamp}` | `Result<(), String>` |
 | **System** | `tap_timer` | `TimerInput {name, payload, run_at, fired_at, repeat_secs, attempt}` | `{}` or `{"error": "..."}` |
 | **Lifecycle** | `tap_install` | - | `Result<(), String>` |
-| **Lifecycle** | `tap_enable` | - | `Result<(), String>` |
-| **Lifecycle** | `tap_disable` | - | `Result<(), String>` |
+| **Lifecycle** | `tap_enable`, `tap_disable` | declared in the WIT, not called by the kernel yet | |
 
 ---
 
@@ -142,6 +149,7 @@ ContentTypeDefinition {
     machine_name: "article".to_string(),
     label: "Article".to_string(),
     description: "Description".to_string(),
+    title_label: None, // or Some("Headline".to_string())
     fields: vec![
         FieldDefinition::new("body", FieldType::TextLong)
             .label("Body")
@@ -213,7 +221,10 @@ AccessResult::Deny     // Deny (wins over Grant)
 AccessResult::Neutral  // No opinion
 ```
 
-**Rule:** `Deny > Grant > Neutral`. All Neutral = Deny.
+**Rule:** `Deny > Grant > Neutral`. When every plugin is Neutral, the kernel
+falls back to role permissions: `{op} any content`, `{op} any {type}`,
+`{op} {type} content`, the `own` variants for the author, and
+`view own unpublished content`.
 
 ---
 
@@ -221,26 +232,24 @@ AccessResult::Neutral  // No opinion
 
 ### Logging
 ```rust
-host::log(LogLevel::Info, "plugin", "message");
-host::log(LogLevel::Error, "plugin", "error");
+host::log("info", "plugin", "message");   // trace, debug, info, warn, error
+host::log("error", "plugin", "error");
 ```
 
 ### Variables (Persistent)
 ```rust
-let val = host::variable::get("key", "default");
-host::variable::set("key", "value")?;
+let val = host::variables_get("key", "default")?;   // Result<String, i32>
+host::variables_set("key", "value")?;
 ```
 
 ### Request Context
-```rust
-host::context::set("key", "value");
-let val = host::context::get("key");  // Option<String>
-```
+The WIT declares `request-context` get and set, but the SDK has no binding for
+them yet, so a plugin cannot call them through `trovato_sdk::host`.
 
 ### User
 ```rust
-let user_id = host::user::current_user_id();
-let has_perm = host::user::has_permission("permission name");
+let user_id = host::current_user_id();                          // String
+let has_perm = host::current_user_has_permission("permission name");
 // Other users' public facts, by id (≤ 100 a call). Needs `user-api` and
 // `user_directory = true` under [capabilities]; never an address.
 let users = host::load_users(&[id_a, id_b])?;   // Vec<UserSummary>
@@ -317,11 +326,8 @@ let gone = host::timer_cancel("close:7")?; // bool
 ```
 
 ### Cache
-```rust
-let cached = host::cache::get("bin", "key");
-host::cache::set("bin", "key", &value, json!(["tag:items"]));
-host::cache::invalidate_tag("tag:items");
-```
+The WIT declares `cache-api`, but the SDK has no binding for it yet, so a
+plugin cannot call the cache through `trovato_sdk::host`.
 
 ### Database
 Your own tables only (migration-created or `db_tables`); content goes through
@@ -351,8 +357,9 @@ host::search_index_enqueue(&[id.as_str()])?;                      // ≤ 10,000 
 
 ### Inter-Plugin
 ```rust
-if host::plugin::exists("other_plugin") {
-    let result = host::plugin::invoke("other_plugin", "func", json!({}))?;
+if host::plugin_exists("other_plugin") {
+    // payload and answer are JSON strings; Err(String) on failure
+    let result = host::invoke("other_plugin", "func", &json!({}).to_string())?;
 }
 ```
 
@@ -394,9 +401,9 @@ PermissionDefinition::new(
 
 ### Check Item Type
 ```rust
-fn tap_item_view(input: ItemViewInput) -> RenderElement {
-    if input.item.item_type != "my_type" {
-        return render::container().build();  // Empty for other types
+fn tap_item_view(item: Item) -> String {
+    if item.item_type != "my_type" {
+        return String::new();  // Nothing for other types
     }
     // Handle my_type...
 }
@@ -404,19 +411,9 @@ fn tap_item_view(input: ItemViewInput) -> RenderElement {
 
 ### Check Permissions
 ```rust
-if !host::user::has_permission("edit content") {
+if !host::current_user_has_permission("edit content") {
     return Err("Permission denied".into());
 }
-```
-
-### Cache Results
-```rust
-let cache_key = format!("item:{}", item_id);
-if let Some(cached) = host::cache::get("views", &cache_key) {
-    return Ok(cached);
-}
-let result = compute_expensive();
-host::cache::set("views", &cache_key, &result, json!(["tag:items"]));
 ```
 
 ---
@@ -435,9 +432,8 @@ host::cache::set("views", &cache_key, &result, json!(["tag:items"]));
 
 ## Do
 
-- Use `trovato_sdk::prelude::*`
+- Use `trovato_sdk::prelude::*` and `trovato_sdk::host`
 - Return descriptive errors
 - Use structured queries
-- Cache expensive operations
 - Check permissions
 - Handle missing data with `Option`
