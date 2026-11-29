@@ -233,11 +233,14 @@ as `/it/conferenze` never matches (`negotiate_language` in
 `url_alias.*.yml` files are stored this way
 ([Part 7](part-07-going-global.md)).
 
-**Expect server search to stem as English.** The search vector uses the
-`english` configuration for every item, whatever its language
-(`item_search_vector` in
-`crates/kernel/migrations/20261128000001_comment_subject.sql`). Server search
-finds Italian text by its exact words, not by their stems.
+**Expect search to see only an item's own language.** The search vector is
+built from the item's own title and fields, with the `english` configuration
+whatever its language (`item_search_vector` in
+`crates/kernel/migrations/20261128000001_comment_subject.sql`), and the browser
+index reads the same item rows. Neither reads `item_translation`, so a word that
+appears only in a translation is not found: on this site `Parigi`, from
+EuroRust 2027's Italian title, finds nothing. Italian text stored on an item
+itself is found by its exact words, not by their stems.
 
 ## AI
 

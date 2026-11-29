@@ -60,6 +60,9 @@ curl -s 'http://localhost:3000/api/v1/search?q=rust'
   `/static/pagefind/` and searches as you type. A change reaches it at the next
   cron run, within 300 seconds now.
 
+Both layers read each item as it is stored, not its translations. A word that is
+only in Part 7's Italian translation, such as `Parigi`, finds nothing.
+
 The Pagefind index is a set of static files, so anyone can download it whatever
 the `search content` permission says. The kernel puts in it only what an
 anonymous visitor may see.

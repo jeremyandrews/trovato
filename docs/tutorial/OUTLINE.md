@@ -436,7 +436,7 @@ Counts of wrong statements found per part (a statement wrong in two ways counts
 once): Part 1, 65; Part 2, 64; Part 3, 78; Part 4, 59; Part 5, 46; Part 6, 39; Part 7, 46; Part 8, 27; Part 9, 30;
 the nine recipes, 214 between them. The largest single errors:
 Part 2 says imports land on Live and appear at once (they land on Incoming);
-Part 3 links images at `/files/{path}` (the route is `/file/{id}`); Part 4 creates users by `curl` registration and activates them in SQL (the
+Part 3's templates link images at `/file/{id}/download`, which no route answers (files are served at `/files/{path}`); Part 4 creates users by `curl` registration and activates them in SQL (the
 registration rate limit and the form pipeline both refuse it); Part 4 also
 documents a `SESSION_TTL` setting that does not exist; Part 6 describes an AJAX
 subscribe toggle that does not exist; Part 7 imports Italian aliases with the
