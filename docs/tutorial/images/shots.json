@@ -208,7 +208,13 @@
       "out": "part-03/front-page.png",
       "url": "/",
       "full": true,
-      "expect": "#tile-topic_cloud"
+      "expect": "main h2:has-text('Comments'), main h3:has-text('Comments')",
+      "note": "Part 3's starting state: for the capture the Basic Page type's Comments were set back to Open and the Speakers tile made inactive, both restored after. The step fails a take while the Speakers tile is active. Recent Comments still lists Part 6's comments: the tile shows them even when unpublished, so only deleting them would empty it.",
+      "steps": [
+        {
+          "eval": "if (document.querySelector('#tile-sidebar_speakers')) throw new Error('Speakers tile is still active')"
+        }
+      ]
     },
     {
       "out": "part-03/conference-page.png",
@@ -270,7 +276,8 @@
       "as": "admin",
       "url": "/admin/content/files/01a225b0-9a0d-771c-97e5-736514238ef5",
       "full": true,
-      "expect": "text=Public URL"
+      "expect": "text=Not set.",
+      "note": "The \"Not set.\" hint shows only while the file has no alternative text at all (NULL; saving the box empty stores an empty string and drops the hint). For the capture alt_text was set to NULL in file_managed, as after the reader's upload, and \"RustConf logo\" saved back through the form after."
     },
     {
       "out": "part-03/site-settings.png",
@@ -334,13 +341,21 @@
       "out": "part-04/permissions.png",
       "as": "admin",
       "url": "/admin/people/permissions",
-      "full": true,
-      "expect": "text=Declared by",
+      "expect": ".permissions-table thead th:has-text('viewer')",
       "steps": [
         {
           "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
+        },
+        {
+          "eval": "document.querySelector('main').style.maxWidth = 'none'"
+        },
+        {
+          "eval": "document.querySelectorAll('.permissions-table tbody tr').forEach((r, i) => { if (i > 24) r.style.display = 'none'; })"
         }
-      ]
+      ],
+      "width": 2000,
+      "clip": ".table-scroll",
+      "note": "Width 2000 and the admin column's 1280 px cap lifted so every role column, editor, publisher and viewer among them, fits without scrolling the card; the clip keeps the grid's first 25 rows (the kernel's content, revision, editorial transition and stage permissions)."
     },
     {
       "out": "part-04/who-can.png",
@@ -380,17 +395,17 @@
       "out": "part-04/edit-move-bob.png",
       "as": "publisher_bob",
       "url": "/admin/content/80beda1b-f425-4aea-919b-be68a304228b/edit",
-      "full": true,
-      "expect": "text=Move to stage",
+      "expect": "#_stage option:has-text('Stay on Curated')",
       "steps": [
         {
           "eval": "document.querySelectorAll('.form-actions--sticky').forEach(e => { e.style.position = 'static'; })"
         },
         {
-          "eval": "(() => { const l = [...document.querySelectorAll('label')].find((x) => x.textContent.trim() === 'Move to stage'); const s = l.closest('.form-item').querySelector('select'); s.size = s.options.length; })()"
+          "eval": "(() => { const s = document.querySelector('#_stage'); s.size = s.options.length; const box = document.createElement('div'); box.id = 'shot-move'; box.style.padding = '16px 24px'; box.style.background = getComputedStyle(document.querySelector('.admin-card')).backgroundColor; const stage = s.closest('.form-item'); stage.before(box); box.append(stage, document.querySelector('#log').closest('.form-item'), document.querySelector('#op').closest('.form-actions')); let n = box.nextElementSibling; while (n) { n.style.visibility = 'hidden'; n = n.nextElementSibling; } })()"
         }
       ],
-      "note": "Mobile Makers, a conference on Curated: Garden City RubyConf is already Live on the finished site. The eval opens the Move to stage list so its choices show."
+      "note": "Mobile Makers, a conference on Curated (Garden City RubyConf is already Live on the finished site). The steps open the Move to stage list so its three choices show, and gather Move to stage, Revision log message and Save into one box to clip: the Moderation state box (Part 4 turns moderation on later) and Part 9's AI Assist buttons stay out.",
+      "clip": "#shot-move"
     },
     {
       "out": "part-04/editorial-bob.png",
@@ -450,8 +465,8 @@
       "as": "editor_alice",
       "url": "/item/01a225a7-169e-74be-be79-4036991e6fea/latest",
       "full": true,
-      "expect": "text=This draft is ahead",
-      "note": "Needs a draft of RustConf 2027 waiting: save one as Alice, take latest, moderated and audit, then publish it as Bob."
+      "expect": "text=City: add the state",
+      "note": "Needs a draft of RustConf 2027 waiting. Its City already reads \"Portland, Oregon\" on the finished site, so Alice saves it with no field change, Change to Draft and the text's log message \"City: add the state\"; take latest, moderated, then Bob publishes it (log \"Publish the new city\") and audit is taken."
     },
     {
       "out": "part-04/moderated.png",
@@ -459,14 +474,24 @@
       "url": "/admin/content/moderated",
       "full": true,
       "expect": "text=RustConf 2027",
-      "note": "Needs the waiting draft, as for latest.png."
+      "note": "Needs the waiting draft, as for latest.png (same draft)."
     },
     {
       "out": "part-04/audit.png",
       "as": "admin",
       "url": "/admin/reports/audit",
-      "full": true,
-      "expect": "text=moderation_state=draft"
+      "expect": "main table tbody tr:has-text('editor_alice'):has-text('moderation_state=draft')",
+      "width": 1600,
+      "steps": [
+        {
+          "eval": "document.querySelector('main').style.maxWidth = 'none'"
+        },
+        {
+          "eval": "(() => { const keep = (t) => t === '2026-11-29 06:41:26' || t === '2026-11-29 06:41:10' || (t >= '2026-11-29 05:05:00' && t <= '2026-11-29 05:07:35'); document.querySelectorAll('main table tbody tr').forEach((r) => { if (!keep(r.querySelector('.log-time').textContent.trim())) r.style.display = 'none'; }); })()"
+        }
+      ],
+      "clip": "main table",
+      "note": "Part 4's own rows only. The steps keep the rows of the fresh draft and publish (06:41:10 Alice, moderation_state=draft; 06:41:26 Bob) and of Steps 1 to 4 (05:05:06 to 05:07:35: accounts and roles, the Garden City moves, Alice's saves, the moderation permissions) and hide the rest: later parts, the first take's draft and publish, and the shot passes' throwaway rows (a16c_shot_attendee, the deleted Trieste, tile and file changes). Width 1600 and the admin column's cap lifted so Details is readable. The times in the step are this site's; a retake needs them changed."
     },
     {
       "out": "part-05/submit-step1.png",
@@ -695,7 +720,9 @@
       "out": "part-05/content-submission.png",
       "as": "editor_alice",
       "url": "/admin/content",
-      "expect": "table tbody tr:first-child:has-text('Trieste Rust Day 2027'):has-text('viewer_carol'):has-text('Unpublished')"
+      "expect": "table tbody tr:first-child:has-text('Trieste Rust Day 2027'):has-text('viewer_carol'):has-text('Unpublished')",
+      "full": false,
+      "note": "Needs a fresh submission on top: as viewer_carol, send Part 5's Trieste Rust Day 2027 through the form's three steps (a throwaway copy, Incoming, unpublished), take this as editor_alice, then delete the copy as admin (/admin/content/{id}/delete) and its leftover ritrovo_form_state rows. Viewport only (1280x800), so the shot stops above the site's own, published Trieste Rust Day 2027 further down."
     },
     {
       "out": "part-05/submission-alice.png",
@@ -874,8 +901,8 @@
       "out": "part-07/translations-queue.png",
       "as": "admin",
       "url": "/admin/content/translations",
-      "expect": "main a:has-text('Translate into it')",
-      "min": 5
+      "expect": "main tr:has-text('EuroRust 2027')",
+      "note": "EuroRust 2027 must have no Italian translation yet: remove it first (translate screen > Remove this translation > confirm), take this and translate-screen, then save the four values from Part 7 again."
     },
     {
       "out": "part-07/translate-screen.png",
@@ -906,7 +933,8 @@
         }
       ],
       "expect": "main :text('Original:')",
-      "min": 3
+      "min": 3,
+      "note": "Taken with no Italian translation saved yet (see translations-queue), so the screen has no Remove this translation panel; the steps type the four values, not saved."
     },
     {
       "out": "part-07/italian-listing.png",

@@ -292,6 +292,7 @@ Click **Create alias**, then open <http://localhost:3000/conferences>.
 ![Three conferences listed at /conferences, soonest first](images/part-01/conferences-listing.png)
 
 WasmCon (July) comes first, then RustConf (September), then EuroRust (October).
+The date under each title is the day you created the item, not its start date.
 Each row links to its item. If the page is empty, check the three filters: a
 typo in `fields.field_start_date` matches nothing.
 
@@ -339,7 +340,7 @@ Each prints `200`.
 Open `/conferences` again: three conferences, soonest first, each linking to its
 readable address.
 
-![The conference list, with readable links](images/part-01/conferences-final.png)
+![The same three conferences at /conferences, soonest first](images/part-01/conferences-final.png)
 
 > **Do it this way.** Pick machine names once and keep them: a field's name is
 > its key in every item, every gather and every template

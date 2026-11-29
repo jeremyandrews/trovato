@@ -81,7 +81,7 @@ Open <http://localhost:3000/it/> in the browser. The front page greets you in
 Italian, with **Tutte le conferenze**, **Call for papers aperte** and **Cerca**
 under the welcome text.
 
-![The front page at /it/, in Italian](images/part-07/italian-front.png)
+![The front page at /it/, its welcome text and buttons in Italian](images/part-07/italian-front.png)
 
 ## Step 3: An Italian conference
 

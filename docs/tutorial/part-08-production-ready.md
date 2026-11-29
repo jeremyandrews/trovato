@@ -291,7 +291,7 @@ Go to **Reports > Recent log messages** (`/admin/reports/log`). The **Site log**
 keeps every warning and error, whatever `RUST_LOG` says, newest first. Filter by
 **Message contains**, **Level** and **Type**.
 
-![The site log, with repeated AI provider failures](images/part-08/site-log.png)
+![The site log filtered on "AI provider call failed": one row per failed embedding call](images/part-08/site-log.png)
 
 Yours has rows like these:
 

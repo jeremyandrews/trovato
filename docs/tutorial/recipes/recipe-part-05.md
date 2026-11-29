@@ -1,7 +1,7 @@
 # Recipe: Part 5: Forms and user input
 
 > **Synced with:** `docs/tutorial/part-05-forms-and-input.md`
-> **Sync hash:** 71ae8466
+> **Sync hash:** 13537925
 > **Last verified:** 2026-11-29
 >
 > Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.

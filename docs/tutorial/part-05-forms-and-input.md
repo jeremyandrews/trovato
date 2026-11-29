@@ -266,7 +266,7 @@ It lists conferences whose call for papers has an address and has not closed,
 soonest deadline first. `stage_aware: true` makes it show what the viewer may
 see, so a visitor sees Live only.
 
-![Open CFPs: RustConf 2027 and your submission](images/part-05/cfps.png)
+![Open CFPs: your submission, then RustConf 2027](images/part-05/cfps.png)
 
 The list is short: your RustConf 2027 from Part 1 and the submission you
 published. Most imported conferences are past or have no call for papers, and

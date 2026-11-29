@@ -1,7 +1,7 @@
 # Recipe: Part 7: Going global
 
 > **Synced with:** `docs/tutorial/part-07-going-global.md`
-> **Sync hash:** 5eb0eb72
+> **Sync hash:** fd52d39b
 > **Last verified:** 2026-11-29
 >
 > Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.

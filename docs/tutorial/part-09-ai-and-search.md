@@ -133,8 +133,6 @@ server refuses a stage that is off, and does not only hide it.
 
 Go to **Extend > AI providers** (`/admin/system/ai-providers`).
 
-![The AI providers screen: Anthropic and OpenAI, both keys not set](images/part-09/ai-providers.png)
-
 Ritrovo's configuration from Part 2 set up two providers: Anthropic for chat,
 with `claude-haiku-5-5`, and OpenAI for embeddings, with
 `text-embedding-3-small`. The **API Key** column shows
@@ -179,6 +177,8 @@ every AI feature answers "not available" without a request leaving the site.
 The site log still records each such answer, as a warning `Service
 unavailable`. The kernel drops the embedding jobs already queued at their next
 try, and logs nothing for them. The items stay waiting, and only the backfill in Step 4 queues them again.
+
+![The AI providers screen: Anthropic and OpenAI, keys not set, both Disabled](images/part-09/ai-providers.png)
 
 While the providers are off:
 
@@ -323,7 +323,7 @@ Signed in, any public page has an **Ask Ritrovo** tile in the sidebar. A visitor
 does not see it: Ritrovo's tile is for the `authenticated user` role, and not on
 `/admin` pages. Type `Rust` and click **Send**.
 
-![The Ask Ritrovo tile with its answer to "Rust"](images/part-09/chat-tile.png)
+![The Ask Ritrovo tile: "Rust" sent, and the answer "Error: AI is temporarily unavailable"](images/part-09/chat-tile.png)
 
 With no provider it answers `Error: AI is temporarily unavailable`. With a key
 the answer is drawn from the site's own Live conferences: the chat searches

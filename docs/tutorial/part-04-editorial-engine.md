@@ -63,7 +63,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 `./trovato user roles viewer_carol` lists a user's roles. All three ways write
 the same row, and the audit log records each (Step 6).
 
-![The users list with the three new accounts, all Active](images/part-04/people-list.png)
+![The users list with the three new accounts, all Active, and attendee_dan, who signs up in Part 6](images/part-04/people-list.png)
 
 The roles came from Ritrovo's configuration in Part 2, one file per role in
 `demo/config/`. **People > Roles** (`/admin/people/roles`) lists them with a
@@ -107,7 +107,7 @@ each permission comes from: "Kernel", or the plugin that declares it in its
 `tap_perm`, such as `ritrovo_access` or `trovato_content_locking`. Saving the
 grid changes only the rows it shows.
 
-![The permission grid, with the Declared by column](images/part-04/permissions.png)
+![The top of the permission grid as it is after Step 4: the Declared by column and one column per role, editor, publisher and viewer among them](images/part-04/permissions.png)
 
 The comments at the top of Ritrovo's `editor`, `publisher` and `viewer` role
 files say no role can hold a plugin's permission, because the kernel does not
@@ -228,7 +228,7 @@ RubyConf**. Near the foot of the form, **Move to stage** offers what Bob may do
 from Curated: **Stay on Curated**, **Incoming** or **Live**. Choose **Live** and
 click **Save**.
 
-![Bob's edit form for a Curated conference: Move to stage, with Live among the choices](images/part-04/edit-move-bob.png)
+![Move to stage on Bob's edit form for a Curated conference: Stay on Curated, Incoming and Live](images/part-04/edit-move-bob.png)
 
 ```text
 Done: Conference Garden City RubyConf has been updated.
@@ -430,7 +430,7 @@ As `admin`, open **Reports > Audit log** (`/admin/reports/audit`). Only an
 administrator can: the page needs `view audit log`, which no Ritrovo role
 holds.
 
-![The audit log: user, action, item and details for each change](images/part-04/audit.png)
+![This part's rows in the audit log: Bob's publish and Alice's draft with moderation_state=draft on top, then the moderation permissions, the saves and moves, and the three accounts with their roles](images/part-04/audit.png)
 
 Each row has a time, a user, an action, a type and id, the address it came
 from and details. You find the three accounts and their roles from Step 1,

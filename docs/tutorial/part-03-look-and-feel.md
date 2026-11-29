@@ -18,7 +18,7 @@ subject they care about.
 Open `http://localhost:3000/` in a private window, so you see what a visitor
 sees.
 
-![The front page as it is at the end of the tutorial: the intro, the upcoming conferences and the tiles under them, with no Comments section and with the Speakers tile from Step 5](images/part-03/front-page.png)
+![The front page: the intro, an empty Comments section, the upcoming conferences and four tiles under them; Recent Comments already lists two comments from Part 6](images/part-03/front-page.png)
 
 From the top: the header with the brand and the main menu (Conferences,
 Speakers, Call for Papers, Topics, Similar), the introduction "Find your next
@@ -542,7 +542,7 @@ its details and alternative text." Your file is listed with its type, size,
 owner and the Status Permanent. Click **View** followed by your file's name, on
 its row.
 
-![A file's page, with its alternative text, here already set, and details](images/part-03/file-detail.png)
+![A file's page, with its alternative text and details](images/part-03/file-detail.png)
 
 The page shows an empty **Alternative text** box whose hint starts "Not set.",
 and the file's details: Filename, MIME Type, Size, URI, Public URL and more. Now
@@ -641,7 +641,7 @@ that.
 For pages, the bundled blog, a front page and menus on a site with no plugins,
 see [Building your first site](../building-your-first-site.md).
 
-![The finished front page, with the Speakers tile](images/part-03/front-page-final.png)
+![The front page with the Speakers tile, taken at the end of the tutorial: no Comments section, and Part 6's comments under Recent Comments](images/part-03/front-page-final.png)
 
 > **Do it this way.** Make every list a gather, and show it in a region with a
 > `gather_query` tile, not a body rewritten by cron. Give each thing a template
