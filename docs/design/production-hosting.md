@@ -1332,7 +1332,9 @@ the pull request.
   release); 39 checks, of which round 1's scripts fail 15; always recording
   the previous image fails 4). Removing the migration from `deploy.sh`
   fails 7 of them; ignoring its failure fails 4. `check_site` at its
-  boundaries and the reserved names (17); `has_value`, where an AWS error
+  boundaries, the reserved names, and scratch's one site kept apart from
+  production's (20); `add-site.sh` run again with another image than the
+  site runs is refused before any call (3; without the guard, 1 fails); `has_value`, where an AWS error
   ends the script rather than reading as an empty secret, against a stand-in
   that answers only the exact query (4); `init-secrets.sh` against a stand-in
   `aws` that holds the Valkey token state: a first run rotates then sets, a
