@@ -19,6 +19,8 @@ pub mod tile;
 pub mod url_alias;
 pub mod user;
 pub mod user_mail_preference;
+pub mod user_recovery_code;
+pub mod user_totp;
 pub mod webauthn_credential;
 pub mod workflow;
 
@@ -44,6 +46,8 @@ pub use subscription::Subscription;
 pub use tenant::{DEFAULT_TENANT_ID, Tenant, TenantContext};
 pub use url_alias::{CreateUrlAlias, UpdateUrlAlias, UrlAlias};
 pub use user::{CreateUser, UpdateUser, User};
+pub use user_recovery_code::UserRecoveryCode;
+pub use user_totp::UserTotp;
 pub use webauthn_credential::WebauthnCredential;
 
 /// The current Unix time in seconds.

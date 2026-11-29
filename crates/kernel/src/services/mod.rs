@@ -32,6 +32,7 @@ pub mod redirect;
 pub mod role;
 pub mod session_registry;
 pub mod tile;
+pub mod totp;
 pub mod url_alias;
 pub mod user;
 pub mod vector_store;

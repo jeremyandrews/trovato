@@ -1,0 +1,254 @@
+//! TOTP (RFC 6238) enrolment and one-time recovery codes (B350).
+//!
+//! The stored TOTP secret is never the plain secret: it is sealed under
+//! [`crate::secret_box::SecretBox`] with the owning user's id as associated
+//! data (see [`seal_secret`]/[`unseal_secret`]). A recovery code is never
+//! stored at all — only its HMAC-SHA256 under a second key the same
+//! `SecretBox` derives, compared in constant time
+//! ([`recovery_code_matches`]), because a one-time code needs no more than a
+//! password does.
+//!
+//! Replay protection is [`checked_step`] returning the matched time step
+//! rather than a bare yes/no: the caller persists `last_used_step` with that
+//! value in the same statement that checks it was not already used
+//! ([`crate::models::UserTotp::advance_step`]), so two requests racing to
+//! replay one code cannot both win.
+
+use anyhow::{Context, Result};
+use hmac::{Hmac, Mac};
+use rand::Rng;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use totp_rs::{Algorithm, Builder, Totp};
+use uuid::Uuid;
+
+use crate::secret_box::SecretBox;
+
+/// HKDF purpose label for sealing the TOTP secret.
+const TOTP_SECRET_PURPOSE: &str = "totp.secret";
+/// HKDF purpose label for the recovery-code HMAC key. Deliberately not
+/// [`TOTP_SECRET_PURPOSE`]: a key derived for one purpose must say nothing
+/// about a key derived for the other, even under the same master key.
+const RECOVERY_CODE_PURPOSE: &str = "totp.recovery_code";
+
+/// How many recovery codes a confirmed enrolment gets.
+pub const RECOVERY_CODE_COUNT: usize = 10;
+/// Characters per recovery code.
+const RECOVERY_CODE_LEN: usize = 10;
+/// RFC 4648 base32 alphabet (no padding character needed: every code is a
+/// fixed length).
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// Build a [`Totp`]: SHA-1, 6 digits, 30-second step, one step of skew (the
+/// RFC 6238 recommended values, and what every authenticator app assumes).
+///
+/// `secret` is `None` to generate a fresh random secret (new enrolment) or
+/// `Some` to rebuild the `Totp` from a previously stored, now-unsealed secret
+/// (checking a code). `issuer`/`account_name` are what the QR code and
+/// manual-entry label show; a check does not need them to be meaningful, only
+/// present (`build` requires them non-empty for `to_url`, which checking
+/// never calls).
+pub fn build_totp(secret: Option<Vec<u8>>, issuer: &str, account_name: &str) -> Result<Totp> {
+    let mut builder = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_issuer(Some(issuer))
+        .with_account_name(account_name);
+    if let Some(secret) = secret {
+        builder = builder.with_secret(secret);
+    }
+    builder.build().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Seal `totp`'s secret under `secret_box`, bound to `user_id`.
+pub fn seal_secret(secret_box: &SecretBox, user_id: Uuid, totp: &Totp) -> Vec<u8> {
+    secret_box.seal(
+        TOTP_SECRET_PURPOSE,
+        user_id.as_bytes(),
+        totp.secret().as_ref(),
+    )
+}
+
+/// Unseal a secret stored for `user_id`.
+pub fn unseal_secret(secret_box: &SecretBox, user_id: Uuid, sealed: &[u8]) -> Result<Vec<u8>> {
+    secret_box
+        .open(TOTP_SECRET_PURPOSE, user_id.as_bytes(), sealed)
+        .map_err(|_| anyhow::anyhow!("could not unseal the stored TOTP secret"))
+}
+
+/// The manual-entry secret, base32, as the setup page shows it.
+pub fn manual_secret(totp: &Totp) -> String {
+    totp.secret().to_base32()
+}
+
+/// Inline `<svg>` for the setup page's QR code, encoding the `otpauth://` URL.
+///
+/// No inline `<script>` or `<style>`: plain SVG markup with presentation
+/// attributes, which the kernel's CSP (no `'unsafe-inline'` on `script-src`)
+/// has no opinion about either way.
+pub fn qr_svg(totp: &Totp) -> Result<String> {
+    let url = totp.to_url().context("could not build the otpauth URL")?;
+    let qr = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Medium)
+        .map_err(|_| anyhow::anyhow!("the otpauth URL is too long to encode as a QR code"))?;
+    Ok(qr_to_svg(&qr, 2))
+}
+
+/// Render a [`qrcodegen::QrCode`] as a self-contained `<svg>` element.
+fn qr_to_svg(qr: &qrcodegen::QrCode, border: i32) -> String {
+    let dimension = qr.size() + border * 2;
+    let mut path = String::new();
+    for y in 0..qr.size() {
+        for x in 0..qr.size() {
+            if qr.get_module(x, y) {
+                if !path.is_empty() {
+                    path.push(' ');
+                }
+                path.push_str(&format!("M{},{}h1v1h-1z", x + border, y + border));
+            }
+        }
+    }
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {dimension} {dimension}\" \
+         role=\"img\" aria-label=\"Authenticator app QR code\">\
+         <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\
+         <path d=\"{path}\" fill=\"#000000\"/></svg>"
+    )
+}
+
+/// Check `code` against `totp`, accepting only a time step strictly greater
+/// than `last_used_step`. Returns the matched step on success, for the caller
+/// to persist atomically with [`crate::models::UserTotp::advance_step`].
+///
+/// This function alone does not prevent replay — two concurrent calls given
+/// the same still-valid code both return the same step. The database
+/// statement that conditions the update on `last_used_step < step` is what
+/// makes only one of them stick.
+pub fn checked_step(totp: &Totp, code: &str, last_used_step: i64) -> Option<i64> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let step = i64::try_from(totp.check(code, now)?).ok()?;
+    (step > last_used_step).then_some(step)
+}
+
+/// Fresh recovery codes for a confirmed enrolment: each a plaintext code to
+/// show once, paired with the HMAC-SHA256 to store instead of it.
+pub fn generate_recovery_codes(secret_box: &SecretBox, user_id: Uuid) -> Vec<(String, Vec<u8>)> {
+    let mut rng = rand::thread_rng();
+    (0..RECOVERY_CODE_COUNT)
+        .map(|_| {
+            let code: String = (0..RECOVERY_CODE_LEN)
+                .map(|_| BASE32_ALPHABET[rng.gen_range(0..32)] as char)
+                .collect();
+            let hash = hash_recovery_code(secret_box, user_id, &code);
+            (code, hash)
+        })
+        .collect()
+}
+
+/// Format a recovery code in groups for display, e.g. `ABCDE-FGHIJ`.
+pub fn format_recovery_code(code: &str) -> String {
+    let half = code.len() / 2;
+    format!("{}-{}", &code[..half], &code[half..])
+}
+
+/// Normalize a recovery code as a user might type it back (stray spaces,
+/// the display dash, lower case) before hashing or comparing it.
+fn normalize_recovery_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// HMAC-SHA256 of `code` (normalized) under the recovery-code purpose key,
+/// bound to `user_id` — never the code itself.
+pub fn hash_recovery_code(secret_box: &SecretBox, user_id: Uuid, code: &str) -> Vec<u8> {
+    let key = secret_box.derive_key(RECOVERY_CODE_PURPOSE);
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key length");
+    mac.update(user_id.as_bytes());
+    mac.update(normalize_recovery_code(code).as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Constant-time: does `hash` match the HMAC of `code` for `user_id`?
+pub fn recovery_code_matches(secret_box: &SecretBox, user_id: Uuid, code: &str, hash: &[u8]) -> bool {
+    let expected = hash_recovery_code(secret_box, user_id, code);
+    expected.ct_eq(hash).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret_box() -> SecretBox {
+        SecretBox::new([7u8; 32])
+    }
+
+    #[test]
+    fn a_fresh_totp_has_a_working_secret_and_url() {
+        let totp = build_totp(None, "Trovato", "alice").unwrap();
+        assert!(!manual_secret(&totp).is_empty());
+        assert!(qr_svg(&totp).unwrap().starts_with("<svg"));
+    }
+
+    #[test]
+    fn secret_round_trips_through_the_secret_box() {
+        let sb = secret_box();
+        let user_id = Uuid::new_v4();
+        let totp = build_totp(None, "Trovato", "alice").unwrap();
+        let sealed = seal_secret(&sb, user_id, &totp);
+        let unsealed = unseal_secret(&sb, user_id, &sealed).unwrap();
+        assert_eq!(unsealed, totp.secret().as_ref());
+        // Not the plain secret: the sealed bytes must differ from it.
+        assert_ne!(sealed, totp.secret().as_ref());
+    }
+
+    #[test]
+    fn checked_step_rejects_a_replayed_step() {
+        let totp = build_totp(None, "Trovato", "alice").unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let code = totp.generate(now).to_string();
+
+        let step = checked_step(&totp, &code, 0).expect("a fresh code must check out");
+        // The same code again, with `last_used_step` already at the step it
+        // matched, must not check out a second time.
+        assert_eq!(checked_step(&totp, &code, step), None);
+    }
+
+    #[test]
+    fn checked_step_rejects_a_wrong_code() {
+        let totp = build_totp(None, "Trovato", "alice").unwrap();
+        assert_eq!(checked_step(&totp, "000000", 0), None);
+    }
+
+    #[test]
+    fn recovery_codes_are_distinct_and_verify() {
+        let sb = secret_box();
+        let user_id = Uuid::new_v4();
+        let codes = generate_recovery_codes(&sb, user_id);
+        assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
+
+        let plain: std::collections::HashSet<_> = codes.iter().map(|(c, _)| c.clone()).collect();
+        assert_eq!(plain.len(), RECOVERY_CODE_COUNT, "codes must not repeat");
+
+        for (code, hash) in &codes {
+            assert!(recovery_code_matches(&sb, user_id, code, hash));
+            // Not stored in the clear: the hash must not be the code's bytes.
+            assert_ne!(hash.as_slice(), code.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_recovery_code_does_not_match_another_users_hash() {
+        let sb = secret_box();
+        let (code, hash) = &generate_recovery_codes(&sb, Uuid::new_v4())[0];
+        let other_user = Uuid::new_v4();
+        assert!(!recovery_code_matches(&sb, other_user, code, hash));
+    }
+
+    #[test]
+    fn display_formatting_is_reversible_by_normalization() {
+        let code = "ABCDEFGHIJ";
+        let shown = format_recovery_code(code);
+        assert_eq!(shown, "ABCDE-FGHIJ");
+        assert_eq!(normalize_recovery_code(&shown.to_lowercase()), code);
+    }
+}
