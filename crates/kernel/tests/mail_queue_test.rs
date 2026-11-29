@@ -27,7 +27,7 @@ use trovato_kernel::config::MailConfig;
 use trovato_kernel::models::CreateUser;
 use trovato_kernel::services::email::{EmailService, MailSecret, NewMail, SECRET_MARKER};
 use trovato_kernel::services::mail_transport::SmtpTransport;
-use trovato_kernel::services::mail_worker::{DrainScope, Lane, MailWorker};
+use trovato_kernel::services::mail_worker::{self, DrainScope, Lane, MailWorker};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -988,6 +988,57 @@ fn a_bounced_or_complaining_address_is_suppressed() {
     });
 }
 
+/// An address suppressed by hand, through what `trovato mail suppress`
+/// calls (B341), gets no mail from any blog; taken off the list again, it
+/// does.
+#[test]
+fn an_address_suppressed_by_hand_is_not_mailed() {
+    run_test(async {
+        let app = shared_app().await;
+        let sink = SmtpSink::start().await;
+        let mail = outbox(&app.db, sink.port, MailConfig::default());
+        let tenant = blog(&app.db, None).await;
+        let to = address("byhand");
+        assert!(
+            mail_worker::suppress_address(&app.db, &to, Some("asked by support"))
+                .await
+                .unwrap()
+        );
+        let pool = app.db.clone();
+        let cleanup = to.clone();
+        defer_cleanup(move || async move {
+            let _ = mail_worker::unsuppress_address(&pool, &cleanup).await;
+        });
+
+        mail.queue_now(NewMail::account("test", &to, "First", "Body").tenant(tenant))
+            .await
+            .unwrap();
+        let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
+            .drain()
+            .await
+            .unwrap();
+        assert_eq!(stats.suppressed, 1, "{stats:?}");
+        assert!(mail_to(&sink, &to).is_empty(), "nothing reaches it");
+
+        assert_eq!(
+            mail_worker::unsuppress_address(&app.db, &to)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("manual")
+        );
+        mail.queue_now(NewMail::account("test", &to, "Second", "Body").tenant(tenant))
+            .await
+            .unwrap();
+        let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
+            .drain()
+            .await
+            .unwrap();
+        assert_eq!(stats.sent, 1, "{stats:?}");
+        assert_eq!(mail_to(&sink, &to).len(), 1);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Priority and limits
 // ---------------------------------------------------------------------------
@@ -1117,13 +1168,18 @@ fn a_blog_over_its_limit_is_held_not_dropped() {
             .await
             .unwrap();
 
-        // The network raises the blog's limit; the held mail goes.
-        sqlx::query("UPDATE tenant SET data = $2 WHERE id = $1")
-            .bind(tenant)
-            .bind(serde_json::json!({ "mail_limits": { "hourly": 10 } }))
-            .execute(&app.db)
-            .await
-            .unwrap();
+        // The network raises the blog's limit, through what `trovato mail
+        // limits` calls (B341); the held mail goes.
+        mail_worker::set_blog_mail_limits(
+            &app.db,
+            tenant,
+            &mail_worker::BlogMailLimits {
+                hourly: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let stats = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant))
             .drain()
             .await

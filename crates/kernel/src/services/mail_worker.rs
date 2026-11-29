@@ -899,6 +899,134 @@ pub async fn purge(pool: &PgPool, config: &MailConfig, batch: i64) -> Result<(u6
     Ok((cleared, deleted))
 }
 
+// ---------------------------------------------------------------------------
+// Operator settings (B341): one blog's limits, and the suppression list
+// ---------------------------------------------------------------------------
+
+/// One blog's own sending limits, overriding the network's
+/// `MAIL_BLOG_*_LIMIT` defaults for that blog. Stored as `mail_limits` in the
+/// blog's `tenant.data`, which the workers read (`allowance`). A field left
+/// out takes the network default; 0 means no limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BlogMailLimits {
+    /// Bulk mail per hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<u32>,
+    /// Bulk mail per 24 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<u32>,
+    /// Transactional mail per hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transactional_hourly: Option<u32>,
+}
+
+impl BlogMailLimits {
+    /// Whether every limit takes the network default.
+    pub fn is_empty(&self) -> bool {
+        self.hourly.is_none() && self.daily.is_none() && self.transactional_hourly.is_none()
+    }
+}
+
+/// The blog `tenant`'s own limits; empty when it has none, or none the
+/// workers could read either.
+pub async fn blog_mail_limits(pool: &PgPool, tenant: Uuid) -> Result<BlogMailLimits> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT data->'mail_limits' FROM tenant WHERE id = $1")
+            .bind(tenant)
+            .fetch_optional(pool)
+            .await
+            .context("failed to read the blog's mail limits")?
+            .flatten();
+    Ok(value
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+/// Save the blog `tenant`'s own limits, the one write path for
+/// `trovato mail limits`. Empty limits remove the key, so the blog takes the
+/// network defaults again. The rest of `tenant.data` is left as it is.
+/// Workers pick the change up within their sender cache's refresh.
+pub async fn set_blog_mail_limits(
+    pool: &PgPool,
+    tenant: Uuid,
+    limits: &BlogMailLimits,
+) -> Result<()> {
+    let value = if limits.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_value(limits)?)
+    };
+    let updated = sqlx::query(
+        "UPDATE tenant SET data = CASE WHEN $2::jsonb IS NULL \
+             THEN coalesce(data, '{}'::jsonb) - 'mail_limits' \
+             ELSE jsonb_set(coalesce(data, '{}'::jsonb), '{mail_limits}', $2::jsonb) END \
+         WHERE id = $1",
+    )
+    .bind(tenant)
+    .bind(value)
+    .execute(pool)
+    .await
+    .context("failed to save the blog's mail limits")?
+    .rows_affected();
+    if updated == 0 {
+        anyhow::bail!("no blog with id {tenant}");
+    }
+    Ok(())
+}
+
+/// The longest note kept with a manual suppression.
+pub const SUPPRESSION_DETAIL_MAX: usize = 500;
+
+/// Check and normalise an address for the suppression list: a valid email
+/// address, lower case, as the workers compare it.
+pub fn suppression_address(address: &str) -> Result<String> {
+    let address = address.trim().to_lowercase();
+    if address.parse::<lettre::Address>().is_err() {
+        anyhow::bail!("not an email address: {address}");
+    }
+    Ok(address)
+}
+
+/// Stop all mail to `address` from every blog, as a hard bounce does: the
+/// one write path for `trovato mail suppress`. `detail` is the operator's
+/// note (a ticket number, who asked). Returns `false` when the address was
+/// already suppressed, for any reason, and leaves that entry as it was.
+pub async fn suppress_address(pool: &PgPool, address: &str, detail: Option<&str>) -> Result<bool> {
+    let address = suppression_address(address)?;
+    let detail = detail.map(str::trim).filter(|d| !d.is_empty());
+    if let Some(d) = detail {
+        if d.chars().count() > SUPPRESSION_DETAIL_MAX {
+            anyhow::bail!("the note is longer than {SUPPRESSION_DETAIL_MAX} characters");
+        }
+        if crate::services::email::has_control(d) {
+            anyhow::bail!("the note may not hold control characters");
+        }
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO mail_suppression (address, reason, detail) VALUES ($1, 'manual', $2) \
+         ON CONFLICT (address) DO NOTHING",
+    )
+    .bind(&address)
+    .bind(detail)
+    .execute(pool)
+    .await
+    .context("failed to suppress the address")?
+    .rows_affected();
+    Ok(inserted == 1)
+}
+
+/// Take `address` off the suppression list, whatever put it there: the one
+/// write path for `trovato mail unsuppress`. Returns its reason, or `None`
+/// when it was not on the list.
+pub async fn unsuppress_address(pool: &PgPool, address: &str) -> Result<Option<String>> {
+    let address = suppression_address(address)?;
+    sqlx::query_scalar("DELETE FROM mail_suppression WHERE address = $1 RETURNING reason")
+        .bind(&address)
+        .fetch_optional(pool)
+        .await
+        .context("failed to remove the suppression")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

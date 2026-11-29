@@ -18,6 +18,8 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato mail limits <blog> [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | Show or set one blog's own sending limits. |
+| `trovato mail suppress <address> [--detail <note>]` / `unsuppress <address>` | Stop, or allow again, all mail to an address from every blog. |
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
@@ -150,6 +152,24 @@ kinds they may have written.
 
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
+
+## `trovato mail`
+
+```
+trovato mail limits <blog> [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]
+trovato mail suppress <address> [--detail <note>]
+trovato mail unsuppress <address>
+```
+
+Network mail settings, for the network's operator
+([mail](deployment/mail.md)). `limits` shows the limits that apply to the
+blog with that machine name and whether each is the blog's own or the
+network default (`MAIL_BLOG_HOURLY_LIMIT` and its neighbours); given a limit,
+it sets the blog's own, keeping the ones not given; 0 means no limit; `--clear`
+drops the blog's own so the defaults apply again. `suppress` puts an address
+on the suppression list (reason `manual`, with the note), so no blog mails it;
+`unsuppress` takes it off. A malformed address is refused. Each change is
+written to the site log.
 
 ## `trovato locale import`
 

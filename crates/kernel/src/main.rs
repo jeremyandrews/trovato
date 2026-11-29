@@ -111,6 +111,12 @@ enum Commands {
         #[command(subcommand)]
         action: LocaleAction,
     },
+    /// Network mail settings: one blog's own sending limits, and the list
+    /// of addresses no blog may mail.
+    Mail {
+        #[command(subcommand)]
+        action: MailAction,
+    },
     /// Static search index commands.
     Search {
         #[command(subcommand)]
@@ -272,6 +278,42 @@ enum ConfigAction {
         /// Validate files without writing to the database.
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MailAction {
+    /// Show one blog's sending limits, or set its own in place of the
+    /// network's `MAIL_BLOG_*_LIMIT` defaults. A limit not given keeps what
+    /// the blog has; 0 means no limit.
+    Limits {
+        /// The blog's machine name.
+        blog: String,
+        /// Bulk mail per hour.
+        #[arg(long)]
+        hourly: Option<u32>,
+        /// Bulk mail per 24 hours.
+        #[arg(long)]
+        daily: Option<u32>,
+        /// Transactional mail per hour.
+        #[arg(long)]
+        transactional_hourly: Option<u32>,
+        /// Drop the blog's own limits, so the network defaults apply again.
+        #[arg(long, conflicts_with_all = ["hourly", "daily", "transactional_hourly"])]
+        clear: bool,
+    },
+    /// Stop all mail to an address from every blog, as a hard bounce does.
+    Suppress {
+        /// The address.
+        address: String,
+        /// A note kept with it: who asked, a ticket number.
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Take an address off the suppression list, whatever put it there.
+    Unsuppress {
+        /// The address.
+        address: String,
     },
 }
 
@@ -439,6 +481,7 @@ async fn main() -> Result<()> {
         Some(Commands::User { action }) => run_user_command(action).await,
         Some(Commands::Cache { action }) => run_cache_command(action).await,
         Some(Commands::Locale { action }) => run_locale_command(action).await,
+        Some(Commands::Mail { action }) => run_mail_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
@@ -1795,6 +1838,108 @@ async fn find_user_and_role(
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
 /// `trovato cache clear`.
+/// Run a `trovato mail` command, through the kernel's own write functions
+/// (`services::mail_worker`), each change written to the site log.
+async fn run_mail_command(action: MailAction) -> Result<()> {
+    use crate::services::mail_worker::{self, BlogMailLimits};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        MailAction::Limits {
+            blog,
+            hourly,
+            daily,
+            transactional_hourly,
+            clear,
+        } => {
+            let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &blog)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
+            let mut limits = mail_worker::blog_mail_limits(&pool, tenant.id).await?;
+            let changing =
+                clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
+            if clear {
+                limits = BlogMailLimits::default();
+            }
+            limits.hourly = hourly.or(limits.hourly);
+            limits.daily = daily.or(limits.daily);
+            limits.transactional_hourly = transactional_hourly.or(limits.transactional_hourly);
+            if changing {
+                mail_worker::set_blog_mail_limits(&pool, tenant.id, &limits).await?;
+                let stored = serde_json::to_string(&limits)?;
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "blog mail limits saved",
+                    &[("blog", &blog), ("mail_limits", &stored), ("source", "cli")],
+                )
+                .await;
+            }
+            let shown = |own: Option<u32>, default: i64| match own {
+                Some(0) => "no limit (this blog's own)".to_string(),
+                Some(n) => format!("{n} (this blog's own)"),
+                None if default == 0 => "no limit (network default)".to_string(),
+                None => format!("{default} (network default)"),
+            };
+            println!("Mail limits for '{blog}':");
+            println!(
+                "  bulk per hour:          {}",
+                shown(limits.hourly, config.mail.blog_hourly_limit)
+            );
+            println!(
+                "  bulk per day:           {}",
+                shown(limits.daily, config.mail.blog_daily_limit)
+            );
+            println!(
+                "  transactional per hour: {}",
+                shown(
+                    limits.transactional_hourly,
+                    config.mail.blog_transactional_hourly_limit
+                )
+            );
+        }
+        MailAction::Suppress { address, detail } => {
+            let added = mail_worker::suppress_address(&pool, &address, detail.as_deref()).await?;
+            let address = mail_worker::suppression_address(&address)?;
+            if added {
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "mail address suppressed",
+                    &[("address", &address), ("source", "cli")],
+                )
+                .await;
+                println!("No blog will mail {address} any more.");
+            } else {
+                println!("{address} was already suppressed; left as it was.");
+            }
+        }
+        MailAction::Unsuppress { address } => {
+            let address = mail_worker::suppression_address(&address)?;
+            match mail_worker::unsuppress_address(&pool, &address).await? {
+                Some(reason) => {
+                    system_log::record_info(
+                        &pool,
+                        "config",
+                        "mail address unsuppressed",
+                        &[
+                            ("address", &address),
+                            ("reason", &reason),
+                            ("source", "cli"),
+                        ],
+                    )
+                    .await;
+                    println!("{address} may be mailed again (it was suppressed for: {reason}).");
+                }
+                None => println!("{address} was not suppressed."),
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_search_command(action: SearchAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)

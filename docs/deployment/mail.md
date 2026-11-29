@@ -80,15 +80,19 @@ queued with the reason on it and goes when the window allows.
 | `MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT` | 500 | transactional mail per blog per hour |
 | `MAIL_NETWORK_HOURLY_LIMIT` | 20000 | bulk mail for the whole network per hour; transactional mail is never held by it |
 
-0 means no limit. To give one blog different limits, set them on its tenant
-row:
+0 means no limit. To give one blog different limits, name it by its machine
+name:
 
-```sql
-UPDATE tenant
-SET data = jsonb_set(coalesce(data, '{}'), '{mail_limits}',
-                     '{"hourly": 200, "daily": 1000, "transactional_hourly": 100}')
-WHERE machine_name = 'some_blog';
+```bash
+trovato mail limits some_blog --hourly 200 --daily 1000 --transactional-hourly 100
+trovato mail limits some_blog            # show what applies, and where it comes from
+trovato mail limits some_blog --clear    # back to the network defaults
 ```
+
+A limit not given keeps what the blog had, and 0 means no limit for that
+blog. The change is written to the site log, and workers pick it up within a
+minute. These are network settings, so they are on the command line of the
+network's operator rather than on any one blog's admin pages.
 
 The request rate limit buckets (`mail`, `mail_users`, `mail_recipient`,
 `reset_mail`, `recovery`) still apply before a message is queued.
@@ -101,12 +105,16 @@ stops bulk mail only, so the member can still reset their password. The
 suppression list is in `mail_suppression`.
 
 The bounce webhook that fills it from the provider arrives in the second part
-of BG18; until then, suppress an address by hand:
+of BG18; until then, suppress an address with the command line:
 
-```sql
-INSERT INTO mail_suppression (address, reason, detail)
-VALUES (lower('someone@example.com'), 'manual', 'asked by support ticket 123');
+```bash
+trovato mail suppress someone@example.com --detail "asked by support ticket 123"
+trovato mail unsuppress someone@example.com
 ```
+
+`suppress` stops all mail to the address from every blog, as a hard bounce
+does; `unsuppress` takes it off the list again, whatever put it there. Both
+are written to the site log.
 
 ## Retention and personal data
 

@@ -42,8 +42,8 @@ capability can be added, and the doc fixed alongside it.
 | - | - | - | - | - |
 | G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | Deliberately excluded from `config import` (`RUNTIME_STATE_KEYS`, `config_storage/mod.rs:57-62`): it is per-process runtime state (whether *this* deployment runs the resident queue runner), not portable site configuration, so a settings-form or YAML path would be the wrong shape for it | A `trovato config set queue_runner <value>` or dedicated `trovato queue-runner enable/disable [--poll-interval-secs N]` CLI command, operator-only by design, named in the task as a Part 2 gap |
 | G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | Has no runtime-state exclusion, but `admin_embed.rs` today is a JSON-only API (`GET /admin/embed/status`, `POST /admin/embed/backfill`) with no form to read or write policy | An HTML settings section on the existing embed admin surface, through the normal form pipeline, named in the task as a Part 2 gap |
-| G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | No admin UI or CLI writes it; only read by `mail_worker.rs` | Not named in the task's Part 2 list; flagged here as a follow-up, not scheduled in this series |
-| G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | Same: no admin UI or CLI; the doc already says why ("the bounce webhook ... arrives in the second part of BG18; until then, suppress an address by hand") | Same: flagged, not scheduled here |
+| G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | **Done in Part 4.** A network setting with no tenant admin UI to put it in: per blog limits are the network operator's, not a blog administrator's, so the scripted path is the whole surface | `trovato mail limits <blog> [--hourly N] [--daily N] [--transactional-hourly N] [--clear]`, through `mail_worker::set_blog_mail_limits` (keeps the rest of `tenant.data`), written to the site log; `mail.md` lost its SQL |
+| G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | **Done in Part 4.** Network wide, same reasoning as G3, and the bounce webhook that fills it automatically is still to come (BG18) | `trovato mail suppress <address> [--detail note]` and `trovato mail unsuppress <address>`, through `mail_worker::suppress_address` / `unsuppress_address` (address checked and lower cased as the workers compare it), written to the site log; `mail.md` lost its SQL |
 | G5 | `part-06-community.md:356-358` (before this part's fix) | `mail_outbox` count | No admin screen reports outbox size; the doc already says so in the surrounding prose | Same: flagged, not scheduled here; the tutorial passage was simplified to drop the query rather than invent one |
 
 G1 through G3 confirm the three settings named in the task description
@@ -79,5 +79,6 @@ blocks once the replacement exists.
    Markdown, with an allow list (this document's "Reviewed, left alone"
    table, machine-readable) for the cases above that are staying.
 
-G3 through G5 are not scheduled in this series; they are recorded here so the
-next person who finds them does not have to re-derive that no path exists.
+G3 and G4 were done in Part 4 as `trovato mail` commands. G5 stays a note:
+the tutorial no longer asks for the outbox count, so no doc points at SQL
+for it.
