@@ -828,7 +828,7 @@ to be outside both.
 
   | Finding | Severity | Where | Why accepted |
   |---|---|---|---|
-  | AVD-AWS-0040, EKS public endpoint | Critical | `modules/eks` | Deploy, rollback and break glass must work from a laptop with cluster credentials alone (decision 8); a private endpoint needs a VPN or bastion in front, one more thing that must be up during an outage. The endpoint is limited to the admins' networks (`admin_cidrs`, a validation refuses `0.0.0.0/0`, so AVD-AWS-0041 passes), and every request still needs an IAM or service account identity. **This is the one high or critical finding accepted; Jeremy may overrule it** (README, Making the API private). |
+  | AVD-AWS-0040, EKS public endpoint | Critical | `modules/eks` | Deploy, rollback and break glass must work from a laptop with cluster credentials alone (decision 8); a private endpoint needs a VPN or bastion in front, one more thing that must be up during an outage. The endpoint is limited to the admins' networks (`admin_cidrs`, a validation refuses `0.0.0.0/0`, so AVD-AWS-0041 passes), and every request still needs an IAM or service account identity. **This is the one high or critical finding accepted; Jeremy accepted it on 2026-11-29** (README, Making the API private). |
   | AVD-AWS-0177, RDS deletion protection | Medium | `modules/database` | On everywhere but scratch, whose `tofu destroy` must run. |
   | AVD-AWS-0089, bucket access logs | Low | `bootstrap`, `modules/log-archive` | Every access is by an operator's session or a service, recorded by the organization trail; access logs of the log bucket would be logs of logs. |
   | AVD-AWS-0163, CloudTrail bucket logging | Low | `modules/log-archive` | As above. |
@@ -963,7 +963,7 @@ by the management account (consolidated billing).
   the database's copies in the Frankfurt vault; files are kept against
   mistakes (versioning, the replica), not against a stolen admin session.
   Object Lock on the replica bucket would close that, at the price of
-  never deleting a file before its retention ends; it is Jeremy's call. That role is itself kept as it is (`KeepTheAccessRole`):
+  never deleting a file before its retention ends. Jeremy ruled on 2026-11-29: no Object Lock on the file replicas for now, to be decided again before trovato.blog takes real users. That role is itself kept as it is (`KeepTheAccessRole`):
   nobody in a member account may change whom it trusts, its policies or its
   tags, or delete it, or an admin of production could make it trust
   production and borrow the exemption; any change to it pages, whoever
