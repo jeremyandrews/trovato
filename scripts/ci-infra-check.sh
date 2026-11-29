@@ -9,8 +9,9 @@
 #   3. tflint with the AWS ruleset over every environment and module;
 #   4. trivy config over deploy/aws: zero findings of any severity; an
 #      accepted one is ignored in place with its reason (#trivy:ignore);
-#   5. one site's manifests rendered from a fixture of `tofu output` and the
-#      platform manifests, through kubeconform;
+#   5. one site's manifests (and its migrate Job and the database step)
+#      rendered from a fixture of `tofu output`, and the platform manifests,
+#      through kubeconform; then create-site.sql against PostgreSQL 16;
 #   6. shellcheck over deploy/aws/scripts;
 #   7. no static AWS key in a workflow, every base image pinned by digest.
 #
@@ -55,15 +56,32 @@ step "trivy config (zero findings)"
 docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
     --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' .
 
-step "kubeconform: one rendered site and the platform"
+step "kubeconform: one rendered site, its migrate Job, the database step and the platform"
 INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
     bash "$AWS/scripts/render-site.sh" trovato-rs \
     "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))"
-# The CRDs (ExternalSecret, NodePool, NodeClass, IngressClassParams) have no
-# published schema in kubeconform's default location; they are skipped and
-# counted, the core kinds are checked strictly.
-"$KUBECONFORM" -strict -summary -ignore-missing-schemas \
-    "$WORK"/sites/trovato-rs/*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml
+site="$WORK/sites/trovato-rs"
+# What deploy.sh and add-site.sh fill in at run time, with fixture values.
+IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))" \
+    RELEASE=000000000000 bash -c "source '$AWS/scripts/lib.sh'; render '$site/migrate-job.yaml.template'" >"$site/migrate-job.yaml"
+export AWS_REGION=eu-south-1 DBA_READER_ROLE=arn:aws:iam::111122223333:role/trovato-dba-reader \
+    DB_HOST=trovato.abcdefghijkl.eu-south-1.rds.amazonaws.com DB_MASTER_SECRET_ARN=arn:aws:secretsmanager:eu-south-1:111122223333:secret:rds-db \
+    DB_NAME=trovato_rs RUN=20261129000000 SECRET_PREFIX=trovato/trovato-rs SITE=trovato-rs
+for f in 00-dba.yaml create-site-job.yaml; do
+    bash -c "source '$AWS/scripts/lib.sh'; render '$AWS/kubernetes/dba/$f'" >"$WORK/dba-$f"
+done
+# Nothing left unfilled anywhere.
+if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/dba-*.yaml; then
+    echo "a placeholder was left unfilled"; exit 1
+fi
+# The custom resources have no schema in kubeconform's default location: they
+# are skipped by kind, by name, so a core kind with a mistyped apiVersion
+# still fails instead of being skipped.
+"$KUBECONFORM" -strict -summary -skip ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams \
+    "$site"/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
+
+step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
+bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
 
 step "shellcheck deploy/aws/scripts"
 shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Prove deploy/aws/kubernetes/dba/create-site.sql against PostgreSQL 16 the
+# way RDS runs it: as a master user that is not a superuser (CREATEDB,
+# CREATEROLE). Two sites, a rerun, a rotation to the _b login, and the DDL
+# Trovato runs while it serves. Needs Docker; run by scripts/ci-infra-check.sh.
+#
+#   deploy/aws/scripts/test-create-site.sh
+set -euo pipefail
+
+SQL="${CREATE_SITE_SQL:-$(cd "$(dirname "$0")/.." && pwd)/kubernetes/dba/create-site.sql}"
+IMAGE="postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37"
+NAME="trovato-create-site-test-$$"
+FAILS=0
+
+docker run -d --rm --name "$NAME" -e POSTGRES_PASSWORD=super "$IMAGE" >/dev/null
+trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 60); do docker exec "$NAME" pg_isready -q -h 127.0.0.1 2>/dev/null && break; sleep 1; done
+docker cp "$SQL" "$NAME:/create-site.sql" >/dev/null
+
+# psql as a user (password = user name), in a database; extra args follow.
+as() {
+    local user="$1" db="$2"
+    shift 2
+    docker exec -e PGPASSWORD="$user" "$NAME" psql -h 127.0.0.1 -U "$user" -d "$db" -X -q -v ON_ERROR_STOP=1 -At "$@"
+}
+# A site as the master: db, owner, app.
+site() {
+    as master postgres -v db="$1" -v owner="$2" -v owner_password="$2" -v app="$3" -v app_password="$3" -f /create-site.sql >/dev/null
+}
+expect() {
+    local label="$1" want="$2"
+    shift 2
+    local got
+    got="$("$@" 2>&1)" || got="ERROR"
+    if [[ "$got" == *"$want"* ]]; then echo "ok   $label"; else echo "FAIL $label: wanted '$want', got '$got'"; FAILS=$((FAILS + 1)); fi
+}
+refused() {
+    local label="$1"
+    shift
+    if "$@" >/dev/null 2>&1; then echo "FAIL $label: was allowed"; FAILS=$((FAILS + 1)); else echo "ok   $label"; fi
+}
+
+docker exec -e PGPASSWORD=super "$NAME" psql -h 127.0.0.1 -U postgres -X -q \
+    -c "CREATE ROLE master LOGIN CREATEDB CREATEROLE PASSWORD 'master'" >/dev/null
+
+site site_a site_a_owner site_a_app_a
+site site_a site_a_owner site_a_app_a
+echo "ok   the script runs twice for one site"
+site site_b site_b_owner site_b_app_a
+
+expect "the app acts as the owner" "site_a_owner" as site_a_app_a site_a -c "SELECT current_user"
+as site_a_app_a site_a -c "CREATE TABLE item (id int PRIMARY KEY, v text)"
+expect "the owner owns what the app creates" "site_a_owner" as site_a_app_a site_a -c "SELECT tableowner FROM pg_tables WHERE tablename = 'item'"
+as site_a_owner site_a -c "CREATE TABLE made_by_migrate (id int)"
+expect "the app writes rows" "1" as site_a_app_a site_a -c "INSERT INTO made_by_migrate VALUES (1); SELECT count(*) FROM made_by_migrate"
+# What field_index.rs does while serving.
+expect "the app indexes a migrated table" "" as site_a_app_a site_a -c "CREATE INDEX made_by_migrate_id ON made_by_migrate (id)"
+expect "the app replaces a function" "" as site_a_app_a site_a -c "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+expect "the app adds statistics" "" as site_a_app_a site_a -c "CREATE STATISTICS s ON id, v FROM item"
+
+# Rotation: the _b login takes over everything _a made.
+site site_a site_a_owner site_a_app_b
+expect "_b alters what _a created" "" as site_a_app_b site_a -c "ALTER TABLE item ADD COLUMN w text; DROP INDEX made_by_migrate_id; CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'"
+
+refused "a site's app cannot connect to another site's database" as site_b_app_a site_a -c "SELECT 1"
+refused "a site's owner cannot connect to another site's database" as site_b_owner site_a -c "SELECT 1"
+refused "the app cannot create a database" as site_a_app_a site_a -c "CREATE DATABASE other"
+refused "the app cannot create a role" as site_a_app_a site_a -c "CREATE ROLE other"
+refused "the app cannot read another site's tables through its owner" as site_a_app_a site_b -c "SELECT 1"
+
+echo
+if [[ "$FAILS" -ne 0 ]]; then
+    echo "$FAILS check(s) failed"
+    exit 1
+fi
+echo "create-site.sql: all checks passed"

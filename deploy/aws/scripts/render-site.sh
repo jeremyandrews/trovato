@@ -26,45 +26,45 @@ SITE="$site"
 export SITE
 IMAGE="$image"
 export IMAGE
-AWS_REGION="$(jq -r .region <<<"$json")"
+AWS_REGION="$(jq -er .region <<<"$json")"
 export AWS_REGION
-BUCKET="$(jq -r .bucket <<<"$s")"
+BUCKET="$(jq -er .bucket <<<"$s")"
 export BUCKET
-SECRETS_READER_ROLE="$(jq -r .secrets_reader_role <<<"$s")"
+SECRETS_READER_ROLE="$(jq -er .secrets_reader_role <<<"$s")"
 export SECRETS_READER_ROLE
-SECRET_PREFIX="$(jq -r .name <<<"$json")/$site"
+SECRET_PREFIX="$(jq -er .name <<<"$json")/$site"
 export SECRET_PREFIX
-SHARED_PREFIX="$(jq -r .name <<<"$json")/shared"
+SHARED_PREFIX="$(jq -er .name <<<"$json")/shared"
 export SHARED_PREFIX
-DB_HOST="$(jq -r .database_address <<<"$json")"
+DB_HOST="$(jq -er .database_address <<<"$json")"
 export DB_HOST
 DB_NAME="${site//-/_}"
 export DB_NAME
-REDIS_HOST="$(jq -r .cache_endpoint <<<"$json")"
+REDIS_HOST="$(jq -er .cache_endpoint <<<"$json")"
 export REDIS_HOST
-REDIS_DB="$(jq -r .redis_db <<<"$s")"
+REDIS_DB="$(jq -er .redis_db <<<"$s")"
 export REDIS_DB
-SITE_URL="https://$(jq -r '.hostnames[0]' <<<"$s")"
+SITE_URL="https://$(jq -er '.hostnames[0]' <<<"$s")"
 export SITE_URL
-MAIL_FROM="noreply@$(jq -r .mail_domain <<<"$s")"
+MAIL_FROM="noreply@$(jq -er .mail_domain <<<"$s")"
 export MAIL_FROM
-CERT_ARN="$(jq -r .certificate_arn <<<"$s")"
+CERT_ARN="$(jq -er .certificate_arn <<<"$s")"
 export CERT_ARN
-ALB_SECURITY_GROUP="$(jq -r .alb_security_group_id <<<"$json")"
+ALB_SECURITY_GROUP="$(jq -er .alb_security_group_id <<<"$json")"
 export ALB_SECURITY_GROUP
-EFS_ID="$(jq -r .efs_id <<<"$json")"
+EFS_ID="$(jq -er .efs_id <<<"$json")"
 export EFS_ID
-EFS_ACCESS_POINT="$(jq -r .efs_access_point_id <<<"$s")"
+EFS_ACCESS_POINT="$(jq -er .efs_access_point_id <<<"$s")"
 export EFS_ACCESS_POINT
-MIN_REPLICAS="$(jq -r .web_replicas.min <<<"$json")"
+MIN_REPLICAS="$(jq -er .web_replicas.min <<<"$json")"
 export MIN_REPLICAS
-MAX_REPLICAS="$(jq -r .web_replicas.max <<<"$json")"
+MAX_REPLICAS="$(jq -er .web_replicas.max <<<"$json")"
 export MAX_REPLICAS
-TRUSTED_PROXIES="$(jq -r .trusted_proxies <<<"$json")"
+TRUSTED_PROXIES="$(jq -er .trusted_proxies <<<"$json")"
 export TRUSTED_PROXIES
-LOAD_BALANCER_CIDR="$(jq -r .load_balancer_cidr <<<"$json")"
+LOAD_BALANCER_CIDR="$(jq -er .load_balancer_cidr <<<"$json")"
 export LOAD_BALANCER_CIDR
-HOST_RULES="$(jq -r '.hostnames[] | "    - host: \(.)\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: trovato\n                port:\n                  name: http"' <<<"$s")"
+HOST_RULES="$(jq -er '.hostnames[] | "    - host: \(.)\n      http:\n        paths:\n          - path: /\n            pathType: Prefix\n            backend:\n              service:\n                name: trovato\n                port:\n                  name: http"' <<<"$s")"
 export HOST_RULES
 
 out="$SITES_DIR/$site"

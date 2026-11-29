@@ -171,15 +171,16 @@ pub fn redact_s3_text(text: &str) -> String {
         }
         out = kept;
     }
-    for secret in [
-        "x-amz-security-token",
-        "X-Amz-Security-Token",
-        "X-Amz-Signature",
-        "x-amz-signature",
-        "Signature",
-    ] {
+    // Matched without regard to case (a header name, a query parameter); the
+    // value may follow `=`, `:` or `: `.
+    for secret in ["x-amz-security-token", "x-amz-signature", "signature"] {
         let mut from = 0;
-        while let Some(found) = out[from..].find(secret) {
+        loop {
+            // ASCII lowering keeps every byte offset where it was.
+            let lower = out.to_ascii_lowercase();
+            let Some(found) = lower[from..].find(secret) else {
+                break;
+            };
             let start = from + found + secret.len();
             let Some(sep) = out[start..].chars().next() else {
                 break;
@@ -188,7 +189,10 @@ pub fn redact_s3_text(text: &str) -> String {
                 from = start;
                 continue;
             }
-            let value_start = start + 1;
+            let mut value_start = start + 1;
+            while out[value_start..].starts_with(' ') {
+                value_start += 1;
+            }
             let value_end = out[value_start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | '"' | '<' | ')'))
                 .map_or(out.len(), |i| value_start + i);
@@ -824,5 +828,70 @@ mod tests {
         assert!(message.contains(&dir.display().to_string()), "{message}");
         assert!(message.contains("UPLOADS_DIR"), "{message}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    // SECURITY REGRESSION TEST — BG16 part 2: no S3 response body and no
+    // session token or signature reaches a log.
+    const TOKEN: &str = "IQoJb3JpZ2luX2VjEXAMPLETOKEN";
+
+    #[test]
+    fn redact_keeps_the_code_and_message_of_an_s3_error_body() {
+        let text = format!(
+            "Error performing PUT https://b.s3.amazonaws.com/x: Server returned non-2xx status code: \
+             403 Forbidden: <?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match</Message>\
+             <CanonicalRequest>PUT /x\nx-amz-security-token:{TOKEN}\n</CanonicalRequest></Error>"
+        );
+        let out = redact_s3_text(&text);
+        assert!(!out.contains(TOKEN), "{out}");
+        assert!(!out.contains("CanonicalRequest"), "{out}");
+        assert!(
+            out.ends_with(
+                "403 Forbidden: SignatureDoesNotMatch: The request signature we calculated does not match"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn redact_withholds_a_body_that_is_not_an_s3_error() {
+        let out = redact_s3_text(&format!(
+            "Server returned non-2xx status code: 502 Bad Gateway: <html>proxy {TOKEN}</html>"
+        ));
+        assert_eq!(
+            out,
+            "Server returned non-2xx status code: 502 Bad Gateway: (response body withheld)"
+        );
+        let out = redact_s3_text("Server returned non-2xx status code: 500 Internal Server Error: ");
+        assert_eq!(out, "Server returned non-2xx status code: 500 Internal Server Error");
+        let out = redact_s3_text(&format!("Got invalid error response: {{\"token\":\"{TOKEN}\"}}"));
+        assert_eq!(out, "Got invalid error response: (response body withheld)");
+    }
+
+    #[test]
+    fn redact_cuts_tokens_and_signatures_from_urls_and_headers() {
+        for text in [
+            format!("GET https://b/x?X-Amz-Security-Token={TOKEN}&X-Amz-Signature=abc123 failed"),
+            format!("header x-amz-security-token: {TOKEN} sent"),
+            format!("header X-AMZ-SECURITY-TOKEN:{TOKEN}"),
+            format!("Authorization: AWS4-HMAC-SHA256 Credential=A/x, Signature={TOKEN}"),
+        ] {
+            let out = redact_s3_text(&text);
+            assert!(!out.contains(TOKEN), "{text} -> {out}");
+            assert!(!out.contains("abc123"), "{text} -> {out}");
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+    }
+
+    #[test]
+    fn redact_leaves_ordinary_text_alone() {
+        for text in [
+            "SignatureDoesNotMatch",
+            "bucket trovato-files in eu-south-1: connection refused",
+            "città: è già",
+            "",
+        ] {
+            assert_eq!(redact_s3_text(text), text);
+        }
     }
 }

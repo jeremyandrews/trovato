@@ -320,10 +320,10 @@ async fn serve_refuses_to_start_with_no_credentials() {
     assert!(!out.contains("starting anyway"), "{out}");
 }
 
-/// The same when the Pod Identity agent itself does not answer: the server
-/// must not start and fail every upload.
+/// The same when the Pod Identity agent cannot be reached (nothing listens):
+/// the server must not start and fail every upload.
 #[tokio::test]
-async fn serve_refuses_to_start_when_pod_identity_does_not_answer() {
+async fn serve_refuses_to_start_when_pod_identity_cannot_be_reached() {
     let work = TempDir::new("serve-podid");
     let endpoint = fake_s3("200 OK", String::new()).await;
     let token_file = work.0.join("eks-pod-identity-token");
@@ -349,5 +349,82 @@ async fn serve_refuses_to_start_when_pod_identity_does_not_answer() {
     assert!(out.contains("no credentials"), "{out}");
     assert!(out.contains("s3://podid"), "{out}");
     assert!(!out.contains("starting anyway"), "{out}");
-    assert!(!out.contains("a-projected-token"), "{out}");
+}
+
+/// The likeliest way a pod has no credentials: the request is accepted and
+/// never answered. The credential check's own limit then refuses the start,
+/// where the store check's limit would have started the server anyway.
+#[tokio::test]
+async fn serve_refuses_to_start_when_pod_identity_never_answers() {
+    let work = TempDir::new("serve-podid-hang");
+    let endpoint = fake_s3("200 OK", String::new()).await;
+    let token_file = work.0.join("eks-pod-identity-token");
+    std::fs::write(&token_file, "a-projected-token").unwrap();
+    let token_path = token_file.to_string_lossy().into_owned();
+    // Accepts every connection, reads, and never writes a byte.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            held.push(socket);
+        }
+    });
+    let uri = format!("http://{silent_addr}/v1/credentials");
+    let env = [
+        ("FILE_STORAGE", "s3"),
+        ("S3_BUCKET", "podid-hang"),
+        ("S3_REGION", "us-east-1"),
+        ("S3_ENDPOINT", endpoint.as_str()),
+        ("S3_ALLOW_HTTP", "true"),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", uri.as_str()),
+        (
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            token_path.as_str(),
+        ),
+    ];
+    let (code, out) = run(&work.0, &env, &["serve"]).await;
+    assert_ne!(code, Some(0), "{out}");
+    assert!(
+        out.contains("no credential source answered within 5 seconds"),
+        "{out}"
+    );
+    assert!(out.contains("s3://podid-hang"), "{out}");
+    assert!(!out.contains("starting anyway"), "{out}");
+}
+
+/// A Pod Identity agent that refuses, echoing the projected token in its
+/// error body: the server does not start, and the token is not printed.
+#[tokio::test]
+async fn serve_never_prints_the_token_a_pod_identity_error_echoes() {
+    let work = TempDir::new("serve-podid-echo");
+    let endpoint = fake_s3("200 OK", String::new()).await;
+    let token = format!("PROJECTED{}", Uuid::now_v7().simple());
+    let token_file = work.0.join("eks-pod-identity-token");
+    std::fs::write(&token_file, &token).unwrap();
+    let token_path = token_file.to_string_lossy().into_owned();
+    let agent = fake_s3(
+        "400 Bad Request",
+        format!("{{\"Message\":\"invalid token {token}\"}}"),
+    )
+    .await;
+    let uri = format!("{agent}/v1/credentials");
+    let env = [
+        ("FILE_STORAGE", "s3"),
+        ("S3_BUCKET", "podid-echo"),
+        ("S3_REGION", "us-east-1"),
+        ("S3_ENDPOINT", endpoint.as_str()),
+        ("S3_ALLOW_HTTP", "true"),
+        ("AWS_CONTAINER_CREDENTIALS_FULL_URI", uri.as_str()),
+        (
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            token_path.as_str(),
+        ),
+        ("RUST_LOG", "debug"),
+    ];
+    let (code, out) = run(&work.0, &env, &["serve"]).await;
+    assert_ne!(code, Some(0), "{out}");
+    assert!(out.contains("no credentials"), "{out}");
+    assert!(out.contains("s3://podid-echo"), "{out}");
+    assert!(!out.contains(&token), "the token must never be printed: {out}");
 }
