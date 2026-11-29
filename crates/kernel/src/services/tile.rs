@@ -178,6 +178,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "gather_query" => render_gather_tile(tile, render).await?,
         "language_switcher" => render_language_switcher_tile(tile, render)?,
         "user_login" => render_login_tile(tile, render).await?,
+        "search_form" => render_search_form_tile(tile, render).await?,
         "chat" => chat_widget(&tile.machine_name),
         _ => "<p>Unknown tile type</p>".to_string(),
     };
@@ -482,6 +483,52 @@ async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
     let mut context = tera::Context::new();
     context.insert("tile", tile);
     context.insert("login_form", &html);
+    Some(render_tile_template(tile, render, &context))
+}
+
+/// A `search_form` tile (B343): a site search box without writing any HTML,
+/// built through the same forms pipeline the search page's own box is
+/// (`routes::search::search_form`, posted through `admin_form::render_as`) —
+/// a GET form that needs no `_token` and saves nothing, so it can be dropped
+/// anywhere a page is rendered. `label` and `placeholder` in its config
+/// become the field's title (its visible `<label>`) and placeholder text,
+/// "Search" and "Search…" when either is blank. Its action carries the
+/// viewer's language prefix ([`crate::i18n::request_language_prefix`]), so a
+/// page read at `/it/...` posts to `/it/search`, not `/search`.
+///
+/// `None` on the search page itself (`render_login_tile`'s rule for
+/// `/user/login`, here for `/search`): that page already shows the same form,
+/// and a second copy of it, same id and all, would help nobody.
+async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    if render.current_path.starts_with("/search") {
+        return None;
+    }
+    let label = tile
+        .config
+        .get("label")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Search");
+    let placeholder = tile
+        .config
+        .get("placeholder")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Search…");
+    let action = format!("{}/search", crate::i18n::request_language_prefix());
+    let form = crate::routes::search::search_form(
+        crate::form::FormElement::input("search")
+            .title(label)
+            .placeholder(placeholder),
+    )
+    .action(action);
+    let html =
+        crate::routes::admin_form::render_as(render.state, render.session, render.viewer, form, &[])
+            .await
+            .ok()?;
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    context.insert("search_form", &html);
     Some(render_tile_template(tile, render, &context))
 }
 

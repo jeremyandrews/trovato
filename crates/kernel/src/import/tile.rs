@@ -24,6 +24,7 @@ const TILE_TYPES: &[&str] = &[
     "language_switcher",
     "chat",
     "user_login",
+    "search_form",
 ];
 
 /// A stored tile, as a record would describe it.
