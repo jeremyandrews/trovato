@@ -7,7 +7,7 @@
         {% if element.disabled %}disabled{% endif %}
         {% if element.attributes %}{% for key, value in element.attributes %}{% if key != "class" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
     >
-        {{ element.value | default(value="Submit") }}
+        {{ t(s=element.value | default(value="Submit")) }}
     </button>
     {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
 </div>

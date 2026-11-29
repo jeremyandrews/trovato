@@ -174,9 +174,11 @@ pub fn build_login_form(destination: Option<&str>) -> crate::form::Form {
         )
         .element(
             "forgot",
-            FormElement::markup(
-                r#"<a href="/user/password-reset" class="login-form__forgot">Forgot password?</a>"#,
-            )
+            FormElement::markup(format!(
+                r#"<a href="{}/user/password-reset" class="login-form__forgot">{}</a>"#,
+                crate::i18n::request_language_prefix(),
+                crate::i18n::html("Forgot password?", &[])
+            ))
             .weight(3),
         )
         .element("op", FormElement::submit("Sign in").weight(100));

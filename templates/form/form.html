@@ -8,18 +8,18 @@
     {% if form.ajax_token %}<input type="hidden" name="_ajax_token" value="{{ form.ajax_token }}">{% endif %}
 
     {% if form.title %}
-    <h2 class="form__title">{{ form.title }}</h2>
+    <h2 class="form__title">{{ t(s=form.title) }}</h2>
     {% endif %}
 
     {% if form.description %}
-    <p class="form__description">{{ form.description }}</p>
+    <p class="form__description">{{ t(s=form.description) }}</p>
     {% endif %}
 
     {% if errors %}
     <div class="form__errors" role="alert">
         <ul>
             {% for error in errors %}
-            <li>{{ error.message }}</li>
+            <li>{% if error.message %}{{ t(s=error.message) }}{% endif %}</li>
             {% endfor %}
         </ul>
     </div>

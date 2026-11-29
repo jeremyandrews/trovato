@@ -880,7 +880,7 @@ impl ThemeEngine {
                     // Custom strftime format — bypasses locale (user's explicit choice)
                     chrono::DateTime::from_timestamp(timestamp, 0)
                         .map(|dt| dt.format(fmt).to_string())
-                        .unwrap_or_else(|| "Unknown date".to_string())
+                        .unwrap_or_else(|| crate::i18n::text("Unknown date", &[]))
                 } else {
                     // CLDR-localized formatting with correct month names, in
                     // the language the page renders in unless one is named.
@@ -900,7 +900,7 @@ impl ThemeEngine {
                                 date
                             }
                         })
-                        .unwrap_or_else(|| "Unknown date".to_string())
+                        .unwrap_or_else(|| crate::i18n::text("Unknown date", &[]))
                 };
 
                 Ok(tera::Value::String(formatted))
@@ -1855,7 +1855,7 @@ mod tests {
             .build()
             .unwrap();
         let result = rt.block_on(crate::i18n::scope_request(async {
-            crate::i18n::set_request_language("it");
+            crate::i18n::set_request_language("it", "/it");
             tera.render("test", &ctx).unwrap()
         }));
         assert_eq!(

@@ -350,6 +350,14 @@ pub async fn inject_site_context_for(
         .map(str::to_string)
         .unwrap_or_else(|| state.default_language());
 
+    // What a template writes before a local path so the link stays in this
+    // language: `/it` on an Italian page, nothing in the default language
+    // unless the site prefixes it (`LanguageSet::prefix`).
+    context.insert(
+        "language_prefix",
+        &state.languages().prefix(&active_language),
+    );
+
     // The address as asked for, kept beside `current_path` rather than instead
     // of it. A route that knows the original sets it before calling this; the
     // fallback is `current_path`, which is right for every route that is never

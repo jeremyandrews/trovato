@@ -126,7 +126,11 @@ fn build_reauth_form() -> crate::form::Form {
         .element(
             "op",
             FormElement::submit("Continue")
-                .suffix(r#"<a href="/user/profile" class="form-actions__cancel">Cancel</a>"#)
+                .suffix(format!(
+                    r#"<a href="{}/user/profile" class="form-actions__cancel">{}</a>"#,
+                    crate::i18n::request_language_prefix(),
+                    crate::i18n::html("Cancel", &[])
+                ))
                 .weight(100),
         )
 }
@@ -147,7 +151,11 @@ fn build_final_form() -> crate::form::Form {
                     "style",
                     "background: #c00; color: #fff; border: none; border-radius: 4px;",
                 )
-                .suffix(r#"<a href="/user/profile" class="form-actions__cancel">Cancel</a>"#)
+                .suffix(format!(
+                    r#"<a href="{}/user/profile" class="form-actions__cancel">{}</a>"#,
+                    crate::i18n::request_language_prefix(),
+                    crate::i18n::html("Cancel", &[])
+                ))
                 .weight(100),
         )
 }
