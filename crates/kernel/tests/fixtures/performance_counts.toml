@@ -468,8 +468,8 @@ count = 1
 sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at) values ($?) returning *"
 
 ["category.anonymous.cold"]
-queries = 19
-cache_gets = 21
+queries = 20
+cache_gets = 22
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -500,6 +500,10 @@ sql = "select permission from role_permissions where role_id = $?"
 ["category.anonymous.cold".statements."select:select:289b112e"]
 count = 1
 sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["category.anonymous.cold".statements."select:select:29b68729"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.anonymous.cold".statements."select:select:d449cb9c"]
 count = 1
@@ -534,8 +538,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.anonymous.warm"]
-queries = 15
-cache_gets = 21
+queries = 16
+cache_gets = 22
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -554,6 +558,10 @@ sql = "select id, category_id, label, description, slug, weight, created, change
 ["category.anonymous.warm".statements."select:select:289b112e"]
 count = 1
 sql = 'select jsonb_build_object(?, to_jsonb(t.id), ?, to_jsonb(t.type), ?, to_jsonb(t.author_id), ?, to_jsonb(t.stage_id), ?, to_jsonb(t.status)) from (select "item".* from "item" where "item"."status" = ? and (trovato_field_list(item.filter_values->?) @> array_append(?::text[], ?::text)) and "item"."status" = ? and "item"."stage_id" = ? and "item"."type" = ? order by "item"."created" desc limit ? offset ?) t'
+
+["category.anonymous.warm".statements."select:select:29b68729"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.anonymous.warm".statements."select:select:d449cb9c"]
 count = 1
@@ -584,8 +592,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
-queries = 21
-cache_gets = 22
+queries = 22
+cache_gets = 23
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -620,6 +628,10 @@ sql = "select permission from role_permissions where role_id = $?"
 ["category.user.cold".statements."select:roles:e4ee5500"]
 count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
+
+["category.user.cold".statements."select:select:29b68729"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.user.cold".statements."select:select:3f9064ec"]
 count = 1
@@ -658,8 +670,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.warm"]
-queries = 15
-cache_gets = 22
+queries = 16
+cache_gets = 23
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -674,6 +686,10 @@ sql = "commit"
 ["category.user.warm".statements."select:category_tag:5f11b90e"]
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
+
+["category.user.warm".statements."select:select:29b68729"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.user.warm".statements."select:select:3f9064ec"]
 count = 1
@@ -1083,7 +1099,7 @@ sql = "set local statement_timeout = ?"
 
 ["item.anonymous.cold"]
 queries = 22
-cache_gets = 17
+cache_gets = 16
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -1141,7 +1157,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["item.anonymous.warm"]
 queries = 14
-cache_gets = 17
+cache_gets = 16
 cache_misses = 2
 cache_sets = 0
 plugin_calls = 0
@@ -1191,7 +1207,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["item.user.cold"]
 queries = 24
-cache_gets = 18
+cache_gets = 17
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -1257,7 +1273,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["item.user.warm"]
 queries = 14
-cache_gets = 18
+cache_gets = 17
 cache_misses = 2
 cache_sets = 0
 plugin_calls = 0

@@ -50,6 +50,18 @@ pub struct AliasMatch {
     pub own_alias: Option<String>,
 }
 
+/// What [`UrlAlias::pages_at_aliases`] found at one alias.
+#[derive(Debug, Clone)]
+pub struct AliasedPage {
+    /// The alias asked about.
+    pub alias: String,
+    /// The path it serves (`/item/{id}`, `/gather/{query_id}`, ...).
+    pub source: String,
+    /// The item at `source`, when it is one, titled in the requested
+    /// language; its `fields` are not loaded.
+    pub item: Option<crate::models::Item>,
+}
+
 /// Input for creating a URL alias.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateUrlAlias {
@@ -428,6 +440,86 @@ impl UrlAlias {
                 (id.clone(), format!("{prefix}{path}"))
             })
             .collect()
+    }
+
+    /// What each of `aliases` points at, and the item behind it when that is
+    /// an item, in one query: the lookup a breadcrumb trail makes for every
+    /// parent segment of a page's address at once
+    /// ([`crate::routes::helpers::breadcrumb_trail`]).
+    ///
+    /// Rows are chosen as [`Self::sources_for_aliases`] chooses them. An item
+    /// comes with empty `fields` (the caller asks only whether the viewer may
+    /// open it and what it is called) and, when `translate_to` names a
+    /// language, with its non-empty title in that language if it has one.
+    /// `translate_to` is `None` in the default language: `item_translation`
+    /// belongs to the content translation plugin and need not exist then.
+    /// Aliases that resolve to nothing are absent.
+    pub async fn pages_at_aliases(
+        pool: &PgPool,
+        aliases: &[String],
+        stage_ids: &[Uuid],
+        language: &str,
+        translate_to: Option<&str>,
+    ) -> Result<Vec<AliasedPage>> {
+        use sqlx::{FromRow, Row};
+
+        if aliases.is_empty() || stage_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // The source is cast to a uuid only when it is exactly `/item/` and a
+        // well formed uuid, so a malformed alias source cannot fail the query.
+        let (title, translation) = if translate_to.is_some() {
+            (
+                "COALESCE(NULLIF(t.title, ''), i.title)",
+                "LEFT JOIN item_translation t ON t.item_id = i.id AND t.language = $4",
+            )
+        } else {
+            ("i.title", "")
+        };
+        let sql = format!(
+            r#"
+            SELECT a.alias AS page_alias, a.source AS page_source,
+                   i.id, i.current_revision_id, i.type, {title} AS title,
+                   i.author_id, i.status, i.created, i.changed, i.promote, i.sticky,
+                   '{{}}'::jsonb AS fields, i.stage_id, i.language, i.item_group_id,
+                   i.retention_days
+            FROM (
+                SELECT DISTINCT ON (alias) alias, source
+                FROM url_alias
+                WHERE alias = ANY($1) AND stage_id = ANY($2)
+                ORDER BY alias, (language = $3) DESC, created DESC, id DESC
+            ) a
+            LEFT JOIN item i
+                   ON i.id = CASE WHEN a.source ~ '^/item/[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$'
+                                  THEN substring(a.source FROM 7)::uuid END
+            {translation}
+            "#
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql))
+            .bind(aliases)
+            .bind(stage_ids)
+            .bind(language);
+        if let Some(target) = translate_to {
+            query = query.bind(target);
+        }
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .context("failed to resolve aliases to pages")?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(AliasedPage {
+                    alias: row.try_get("page_alias")?,
+                    source: row.try_get("page_source")?,
+                    // No item behind the alias leaves every item column NULL,
+                    // which does not decode: that is the `None`.
+                    item: crate::models::Item::from_row(row).ok(),
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
+            .context("failed to read aliased pages")
     }
 
     /// Resolve many aliases back to their source paths in one query.

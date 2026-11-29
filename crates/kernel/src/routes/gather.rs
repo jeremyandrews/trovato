@@ -763,12 +763,39 @@ pub async fn execute_and_render(
         context.insert("feeds", &feeds);
     }
 
-    // Build breadcrumbs: Home > the page's title
-    let breadcrumbs = vec![
-        serde_json::json!({"path": "/", "title": "Home"}),
-        serde_json::json!({"path": null, "title": page_title}),
-    ];
-    context.insert("breadcrumbs", &breadcrumbs);
+    // The breadcrumb trail, walked from the address the page was asked at
+    // (its language prefix stripped, percent-decoded as aliases are stored);
+    // none on the front page.
+    let own_path = match requested_path {
+        Some(requested) => {
+            crate::middleware::path_alias::strip_language_prefix(
+                requested,
+                &state.known_languages(),
+            )
+            .0
+        }
+        None => base_path.to_string(),
+    };
+    let own_path = match urlencoding::decode(&own_path) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => own_path.clone(),
+    };
+    let anonymous = crate::tap::UserContext::anonymous();
+    let breadcrumbs = super::helpers::breadcrumb_trail(
+        state,
+        query_context.viewer.as_ref().unwrap_or(&anonymous),
+        &own_path,
+        &page_title,
+        &stage_ids,
+        query_context
+            .language
+            .as_deref()
+            .unwrap_or(&state.default_language()),
+    )
+    .await;
+    if !breadcrumbs.is_empty() {
+        context.insert("breadcrumbs", &breadcrumbs);
+    }
 
     let page_html = state
         .theme()

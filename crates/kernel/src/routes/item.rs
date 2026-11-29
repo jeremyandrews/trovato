@@ -819,18 +819,24 @@ async fn view_item(
     super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
         .await;
 
-    // Build breadcrumbs: Home > Content Type Label > Item Title
-    let type_label = state
-        .content_types()
-        .get(&item.item_type)
-        .map(|ct| ct.label.clone())
-        .unwrap_or_else(|| item.item_type.clone());
-    let breadcrumbs = vec![
-        serde_json::json!({"path": "/", "title": "Home"}),
-        serde_json::json!({"path": null, "title": type_label}),
-        serde_json::json!({"path": null, "title": item.title}),
-    ];
-    context.insert("breadcrumbs", &breadcrumbs);
+    // The breadcrumb trail, walked from the item's canonical address (so an
+    // item reached at `/item/{uuid}` still gets the trail its alias gives it);
+    // none on the front page.
+    let stage_ids =
+        super::helpers::read_stages(&state, &user, super::helpers::session_stage(&session).await)
+            .await;
+    let breadcrumbs = super::helpers::breadcrumb_trail(
+        &state,
+        &user,
+        &canonical_path,
+        &item.title,
+        &stage_ids,
+        &active_language,
+    )
+    .await;
+    if !breadcrumbs.is_empty() {
+        context.insert("breadcrumbs", &breadcrumbs);
+    }
 
     // Head metadata: meta description, canonical link, Open Graph tags. Built
     // here rather than in a plugin because `<head>` is not reachable from one —
