@@ -280,8 +280,9 @@ translation function, `t`, and only if `it.po` has it. On this site that is one
 place you can see. Open an address that does not exist,
 <http://localhost:3000/it/pagina-inesistente>. Its heading reads
 `Pagina non trovata`. At <http://localhost:3000/pagina-inesistente> it reads
-`Page not found`. The rest of the error page, "Error 404", the link home and
-the search box, stays English, because `it.po` does not have those strings.
+`Page not found`. The rest of the page stays English (the line `Not Found`
+under the heading, the search box and the link home), because `it.po` does not
+have those strings.
 
 Ritrovo's templates write their labels as plain English text, and its menu and
 filter labels are English values in its config. Neither goes through `t`, so
