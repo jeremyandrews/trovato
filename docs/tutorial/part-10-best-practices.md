@@ -239,8 +239,10 @@ whatever its language (`item_search_vector` in
 `crates/kernel/migrations/20261128000001_comment_subject.sql`), and the browser
 index reads the same item rows. Neither reads `item_translation`, so a word that
 appears only in a translation is not found: on this site `Parigi`, from
-EuroRust 2027's Italian title, finds nothing. Italian text stored on an item
-itself is found by its exact words, not by their stems.
+EuroRust 2027's Italian title, finds nothing. Server search finds Italian text
+stored on an item by its exact words, not by their stems. The browser index
+files an item under its own language and stems it as that language
+(`crates/kernel/src/cron/pagefind.rs`).
 
 ## AI
 

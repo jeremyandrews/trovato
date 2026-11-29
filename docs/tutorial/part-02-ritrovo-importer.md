@@ -135,8 +135,11 @@ raw_sql = true
   network, logging, the queue and the user directory.
 - **`raw_sql = true`** grants the plugin SQL that the kernel does not compile.
   Such SQL can read any table outside the kernel's protected set, with no
-  viewer, stage or language applied. The importer needs it to write thousands
-  of items fast. Grant it only to code you trust with all of your content.
+  viewer, stage or language applied. The importer uses it to insert each
+  conference from its queue worker, to rewrite the five data tiles on every
+  cron run (Part 3), and to write each conference's topic names for search
+  (Part 9). [Part 10](part-10-best-practices.md#plugins) says why the inserts
+  are SQL. Grant it only to code you trust with all of your content.
 
 The comment above `raw_sql` is out of date: this kernel refuses raw SQL to a
 plugin that does not declare it, and **Extend > Plugins** (`/admin/plugins`)
