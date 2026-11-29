@@ -266,6 +266,12 @@ expect "keys: a credentials file written by a step fails" 1 keys '        run: p
 expect "keys: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/no-such-directory"
 expect "keys: a # earlier on the line hides nothing" 1 keys '        run: curl https://example.com/#a && aws configure set aws_access_key_id $K'
 expect "keys: a comment line is not a hit" 0 keys '      # never set aws_access_key_id here: OIDC only'
+expect "keys: a setting in upper case fails" 1 keys '        run: aws configure set AWS_SECRET_ACCESS_KEY "$S"'
+mkdir -p "$WORK/tree/scripts" "$WORK/tree/.github/workflows" "$WORK/tree/.github/actions/a"
+cp "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/tree/scripts/"
+printf 'on: push\n' > "$WORK/tree/.github/workflows/ok.yml"
+printf 'runs:\n  steps:\n    - run: echo AKIAIOSFODNN7EXAMPLE\n' > "$WORK/tree/.github/actions/a/action.yml"
+expect "keys: with no argument, .github/actions is checked too" 1 "$WORK/tree/scripts/ci-check-no-static-aws-keys.sh"
 expect "pinned: a missing Dockerfile fails" 1 "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/no-such-Dockerfile"
 expect "pinned: COPY --from an earlier stage passes" 0 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
 COPY --from=base /a /b'
@@ -296,7 +302,13 @@ set -euo pipefail
 s="$ROT_STATE"
 arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
 case "$1 $2" in
-  "iam list-access-keys") cat "$s/keys" ;;
+  "iam list-access-keys")
+    # The file holds the keys oldest first; without the sort the script asks
+    # for, they come newest first.
+    case "$*" in
+      *"sort_by(AccessKeyMetadata, &CreateDate)"*) cat "$s/keys" ;;
+      *) read -r -a k < "$s/keys" || true; for ((i = ${#k[@]} - 1; i >= 0; i--)); do printf '%s ' "${k[$i]}"; done ;;
+    esac ;;
   "iam create-access-key")
     printf ' NEWKEY' >> "$s/keys"
     echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
@@ -490,6 +502,12 @@ expect "deploy: the same release again, once the migration is fixed" 0 dep deplo
 dep_state retried
 expect "deploy: the retry deletes the failed Job and runs it again" 0 before "$WORK/dep/retried" "log: deleted job migrate-333333333333" "log: applied job migrate-333333333333"
 has "deploy: the retry runs its image" "$WORK/dep/retried" "image: $V3"
+expect "deploy: the running release again" 0 dep deploy.sh blog "$V3"
+dep_state same
+has "deploy: keeps the release before as the way back" "$WORK/dep/same" "previous: $V2"
+touch "$WORK/dep/state/stuck"
+expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh blog "$V3"
+rm "$WORK/dep/state/stuck"
 
 # A restart (a new SMTP key) makes a revision with the same image, so the
 # revision before is the same release: rollback must go to the release
@@ -553,6 +571,8 @@ expect "smtp: a failing xxd is an error, not a wrong password" 1 env PATH="$WORK
 mkdir -p "$WORK/hv"
 cat > "$WORK/hv/aws" <<'STUB'
 #!/usr/bin/env bash
+# The query decides "empty": anything but the one has_value sends is refused.
+printf '%s\n' "$@" | grep -qxF -- 'length(VersionIdsToStages || `{}`)' || { echo "unexpected query" >&2; exit 2; }
 case "$HV" in
   empty) echo 0 ;;
   set) echo 1 ;;
@@ -561,11 +581,95 @@ esac
 STUB
 chmod +x "$WORK/hv/aws"
 has_value_of() { ( export HV="$1" PATH="$WORK/hv:$PATH" TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && if has_value s; then echo has; else echo empty; fi ); }
-has_value_of set > "$WORK/hv/set" 2>&1; has "secret: a secret with a version has a value" "$WORK/hv/set" "has"
-has_value_of empty > "$WORK/hv/empty" 2>&1; has "secret: a secret with no version is empty" "$WORK/hv/empty" "empty"
+has_value_of set > "$WORK/hv/set" 2>&1 || true; has "secret: a secret with a version has a value" "$WORK/hv/set" "has"
+has_value_of empty > "$WORK/hv/empty" 2>&1 || true; has "secret: a secret with no version is empty" "$WORK/hv/empty" "empty"
 expect "secret: an AWS error ends the script" 1 has_value_of error
 has_value_of error > "$WORK/hv/error" 2>&1 || true
 expect "secret: and is never taken for empty" 1 grep -qx empty "$WORK/hv/error"
+
+# ── deploy/aws/scripts/init-secrets.sh (BG16b) ──────────────────────────────
+# A stand-in aws keeps the two shared secrets (a file each, absent while
+# empty), the cache's token state (none, optional after ROTATE, required
+# after SET; SET is refused once it is required, as AWS does) and the SMTP
+# user's keys, and logs every change in order.
+mkdir -p "$WORK/init/bin"
+cat > "$WORK/init/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+s="$INIT_STATE"
+arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+file() { echo "$s/secret-$(arg --secret-id "$@" | tr / _)"; }
+case "$1 $2" in
+  "secretsmanager describe-secret")
+    [ "$(arg --query "$@")" = 'length(VersionIdsToStages || `{}`)' ] || { echo "unexpected query" >&2; exit 2; }
+    if [ -e "$(file "$@")" ]; then echo 1; else echo 0; fi ;;
+  "secretsmanager get-secret-value") cat "$(file "$@")" ;;
+  "secretsmanager put-secret-value")
+    f=$(arg --secret-string "$@"); cat "${f#file://}" > "$(file "$@")"; echo "put $(arg --secret-id "$@")" >> "$s/log" ;;
+  "elasticache describe-replication-groups")
+    if [ "$(cat "$s/auth")" = none ]; then echo False; else echo True; fi ;;
+  "elasticache modify-replication-group")
+    f=$(arg --cli-input-yaml "$@"); strategy=$(sed -nE 's/^AuthTokenUpdateStrategy: //p' "${f#file://}")
+    echo "modify $strategy" >> "$s/log"
+    case "$strategy $(cat "$s/auth")" in
+      "ROTATE "*) echo optional > "$s/auth" ;;
+      "SET optional") echo required > "$s/auth" ;;
+      *) echo "InvalidParameterCombination" >&2; exit 254 ;;
+    esac ;;
+  "elasticache wait") ;;
+  "iam list-access-keys") cat "$s/keys" ;;
+  "iam create-access-key")
+    printf ' NEWKEY' >> "$s/keys"; echo "create key" >> "$s/log"
+    echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
+  "iam delete-access-key")
+    id=$(arg --access-key-id "$@"); echo "deleted $id" >> "$s/log"
+    read -r -a k < "$s/keys" || true; out=""; for x in "${k[@]}"; do [ "$x" = "$id" ] || out="$out $x"; done
+    printf '%s' "$out" > "$s/keys" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/init/bin/aws"
+# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail]:
+# one run from that state; "mail" means the mail secret has a value.
+init() {
+  local st="$WORK/init/state"
+  rm -rf "$st" && mkdir "$st" && : > "$st/log"
+  echo "$1" > "$st/auth"
+  [ -z "$2" ] || printf '%s' "$2" > "$st/secret-trovato_shared_redis"
+  printf '%s' "$3" > "$st/keys"
+  [ -z "${4:-}" ] || printf '{"smtp_username":"OLDKEY","smtp_password":"p"}' > "$st/secret-trovato_shared_mail"
+  PATH="$WORK/init/bin:$PATH" INIT_STATE="$st" TMPDIR="$WORK" \
+    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/init-secrets.sh"
+}
+init_state() { # init_state <name>: the log and the redis secret's fields
+  { sed 's/^/log: /' "$WORK/init/state/log"
+    jq -r '"required: \(.required)", "token: \(.token)"' "$WORK/init/state/secret-trovato_shared_redis" 2>/dev/null || true; } > "$WORK/init/$1"
+}
+
+expect "init: a new install" 0 init none "" ""
+init_state new
+expect "init: the token is made optional, then required" 0 before "$WORK/init/new" "log: modify ROTATE" "log: modify SET"
+expect "init: the token is stored before the cluster is touched" 0 before "$WORK/init/new" "log: put trovato/shared/redis" "log: modify ROTATE"
+has "init: the secret records that the token is required" "$WORK/init/new" "required: true"
+has "init: an SMTP key is made" "$WORK/init/new" "log: create key"
+expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" mail
+init_state again
+expect "init: and sends no SET to a token already required" 1 grep -q modify "$WORK/init/again"
+expect "init: and makes no key" 1 grep -q "create key" "$WORK/init/again"
+has "init: and keeps the token" "$WORK/init/again" "token: T1"
+expect "init: a run that stopped after ROTATE finishes" 0 init optional "{\"token\":\"T1\",\"required\":false}" ""
+init_state rotated
+has "init: with SET only" "$WORK/init/rotated" "log: modify SET"
+expect "init: and no second ROTATE" 1 grep -q "modify ROTATE" "$WORK/init/rotated"
+has "init: with the same token" "$WORK/init/rotated" "token: T1"
+has "init: then records it required" "$WORK/init/rotated" "required: true"
+expect "init: a run that stopped before ROTATE, token stored" 0 init none "{\"token\":\"T1\",\"required\":false}" ""
+init_state stored
+has "init: rotates in the stored token, not a new one" "$WORK/init/stored" "token: T1"
+expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
+init_state stray
+expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

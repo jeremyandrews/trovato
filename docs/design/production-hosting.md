@@ -1307,14 +1307,21 @@ the pull request.
   restart, rollback goes to the release before, where `rollout undo` would
   stay on the same image; a named release; a rollback whose rollout times
   out, run again, is refused rather than rolling forward; a tag is refused;
-  32 checks, of which round 1's scripts fail 11). Removing the migration from `deploy.sh`
+  deploying the running release again keeps the release before as the way
+  back; a rollout that does not finish fails; 35 checks, of which round 1's
+  scripts fail 11; always recording the previous image fails 4). Removing the migration from `deploy.sh`
   fails 7 of them; ignoring its failure fails 4. `check_site` at its
   boundaries and the reserved names (17); `has_value`, where an AWS error
-  ends the script rather than reading as an empty secret (4); the SMTP
-  password of a made-up key against a value computed separately with
-  Perl's Digest::SHA (1); the static key check against `aws configure set`
+  ends the script rather than reading as an empty secret, against a stand-in
+  that answers only the exact query (4); `init-secrets.sh` against a stand-in
+  `aws` that holds the Valkey token state: a first run rotates then sets, a
+  rerun after either step finishes without a refused SET, stray SMTP keys
+  are deleted before a new one (18; the script before round 4 fails 6); the
+  SMTP password of a made-up key against a value computed separately with
+  Perl's Digest::SHA, and a failing `xxd` is an error (2); the static key check against `aws configure set`
   with a profile, a credentials file written by a step, a `#` earlier on
-  the line, a comment line and a missing directory (5); the pin check
+  the line, a comment line, a missing directory, a setting in upper case and
+  `.github/actions` checked when no directory is named (7); the pin check
   against a missing Dockerfile, and `COPY --from=` and `RUN --mount=...,from=`
   naming an earlier stage (passes) or an unpinned image (fails) (4).
 - The Infrastructure job (`scripts/ci-infra-check.sh`): every tofu root
@@ -1340,7 +1347,9 @@ the pull request.
   passwords (the server takes SCRAM passwords on every connection, as RDS
   does: each login's own works, a wrong one is refused, a rerun sets a new
   one), and no role reaches another site, each refusal checked for its
-  reason (decision 3). 25 checks. The first version of the SQL fails it;
+  reason (decision 3), and neither the app (with `SET ROLE NONE`) nor the owner
+  can create a database or role. 28 checks; giving the app CREATEDB and
+  CREATEROLE fails 2. The first version of the SQL fails it;
   without the app's membership in the owner 19 checks fail (its CONNECT
   comes through the membership); without the
   PASSWORD clauses most fail. Review round 2 found four checks that could

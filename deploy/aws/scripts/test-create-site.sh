@@ -97,8 +97,12 @@ refused "and the old one no longer works" "password authentication failed" as si
 
 refused "a site's app cannot connect to another site's database" "permission denied for database" as site_b_app_a site_a -c "SELECT 1"
 refused "a site's owner cannot connect to another site's database" "permission denied for database" as site_b_owner site_a -c "SELECT 1"
+# As the login itself too (SET ROLE NONE drops the owner it acts as).
 refused "the app cannot create a database" "permission denied to create database" as site_a_app_a site_a -c "CREATE DATABASE other"
 refused "the app cannot create a role" "permission denied to create role" as site_a_app_a site_a -c "CREATE ROLE other"
+refused "the app's own login cannot create a database" "permission denied to create database" as site_a_app_a site_a -c "SET ROLE NONE" -c "CREATE DATABASE other"
+refused "the app's own login cannot create a role" "permission denied to create role" as site_a_app_a site_a -c "SET ROLE NONE" -c "CREATE ROLE other"
+refused "the owner cannot create a database" "permission denied to create database" as site_a_owner site_a -c "CREATE DATABASE other"
 
 echo
 if [[ "$FAILS" -ne 0 ]]; then

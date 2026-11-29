@@ -8,7 +8,8 @@
 #   deploy/aws/scripts/init-secrets.sh
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need tofu aws jq openssl xxd
+need aws jq openssl xxd
+[[ -n "${INSTALL_JSON:-}" ]] || need tofu
 
 json="$(install_json)"
 region="$(jq -r .region <<<"$json")"
