@@ -300,6 +300,36 @@ fn a_leading_dash_still_excludes_a_word() {
     });
 }
 
+/// Two leading dashes cancel back out to a plain match, as
+/// `websearch_to_tsquery` reads them (each `-` is its own negation, and two
+/// negations cancel), rather than excluding the word twice over.
+#[test]
+fn two_leading_dashes_on_a_word_cancel_back_to_a_plain_match() {
+    run_test(async {
+        common::hold_until_cleanup(SERIAL.lock().await);
+        let term = unique_term("zqdashcancel");
+        let both = unique_term("zqdashboth");
+        publish(
+            "With both words",
+            &format!("<p>{term} {both} together.</p>"),
+        )
+        .await;
+        publish(
+            "Without the second word",
+            &format!("<p>{term} alone here.</p>"),
+        )
+        .await;
+
+        let (status, html) = get(&search_uri(&format!("{term} --{both}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            result_count(&html),
+            1,
+            "--{both} should cancel back to requiring {both}, not excluding it:\n{html}"
+        );
+    });
+}
+
 /// `a or b` still matches either.
 #[test]
 fn or_between_words_still_matches_either() {
@@ -345,6 +375,19 @@ fn b160_punctuation_and_tsquery_operators_still_answer_200() {
             assert!(
                 !html.contains("<script>alert(1)") && !html.contains("<b>zq"),
                 "{query:?} must not reach the page as markup"
+            );
+        }
+
+        // The operator characters attached directly to the word, with no
+        // space, must be read as text within it, not swallow the word along
+        // with the operator: the item is still found, not just a 200.
+        for query in [format!("{term}:*"), format!("{term}!"), format!("({term})")] {
+            let (status, html) = get(&search_uri(&query)).await;
+            assert_eq!(status, StatusCode::OK, "{query:?} answered {status}");
+            assert_eq!(
+                result_count(&html),
+                1,
+                "{query:?} should still find the item, not only answer 200:\n{html}"
             );
         }
     });

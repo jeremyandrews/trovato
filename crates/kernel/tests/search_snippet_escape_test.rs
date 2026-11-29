@@ -279,3 +279,26 @@ fn bare_string_body_is_still_text() {
         );
     });
 }
+
+/// B307: a bare word that matches a longer word only as a prefix highlights
+/// that whole longer word, not just the typed prefix.
+#[test]
+fn a_prefix_match_highlights_the_whole_matched_word() {
+    run_test(async {
+        let base = unique_term("zqprefixsnip");
+        let suffix = unique_term("zqsuffixsnip");
+        publish(
+            "Prefix snippet holder",
+            &format!("<p>Running {base}{suffix} today.</p>"),
+        )
+        .await;
+
+        let snippet = rendered_snippet(&base).await;
+
+        assert!(
+            snippet.contains(&format!("<mark>{base}{suffix}</mark>")),
+            "the typed prefix {base:?} should highlight the whole word {base}{suffix}, \
+             not just the prefix; got: {snippet}"
+        );
+    });
+}

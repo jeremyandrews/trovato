@@ -160,11 +160,14 @@ enum Token {
 }
 
 /// Split cleaned query text into the units `websearch_to_tsquery` understands:
-/// bare words, `"quoted phrases"`, the `or` keyword, and a leading `-` that
-/// excludes the word or phrase it is attached to (with or without a space:
-/// `-word` and `- word` both exclude `word`, as `websearch_to_tsquery` reads
-/// them). A unit built of punctuation alone (`&`, a lone `-`, `""`) holds no
-/// letter or digit and is dropped here, before it ever reaches SQL.
+/// bare words, `"quoted phrases"`, the `or` keyword, and one or more leading
+/// `-` that exclude the word or phrase they are attached to (with or without
+/// a space: `-word` and `- word` both exclude `word`). Each leading `-`
+/// toggles the negation rather than adding another one, as
+/// `websearch_to_tsquery` reads them: `--word` cancels back out to a plain
+/// match, `---word` excludes it again. A unit built of punctuation alone
+/// (`&`, a lone `-`, `""`) holds no letter or digit and is dropped here,
+/// before it ever reaches SQL.
 fn tokenize_query(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
@@ -179,16 +182,23 @@ fn tokenize_query(text: &str) -> Vec<Token> {
             break;
         }
 
+        // Each leading `-` toggles the negation, as `websearch_to_tsquery`
+        // reads it: `--word` (or `- -word`) cancels back out to a plain
+        // match, it does not double-exclude. Only the dashes consumed here,
+        // before the word starts, count; a dash inside the word (`e-mail`)
+        // is part of the word, not another negation.
         let mut negate = false;
-        if chars[i] == '-' {
+        let mut saw_dash = false;
+        while i < len && chars[i] == '-' {
+            negate = !negate;
+            saw_dash = true;
             i += 1;
             while i < len && chars[i].is_whitespace() {
                 i += 1;
             }
-            negate = true;
-            if i >= len {
-                break;
-            }
+        }
+        if saw_dash && i >= len {
+            break;
         }
 
         if chars[i] == '"' {
@@ -877,6 +887,21 @@ mod tests {
     #[test]
     fn a_lone_dash_excludes_nothing() {
         assert_eq!(build_prefix_tsquery("-"), "");
+    }
+
+    #[test]
+    fn two_leading_dashes_cancel_back_to_a_plain_match() {
+        // `websearch_to_tsquery('english', 'topic --spam')` reads each `-` as
+        // its own negation: `!!'spam'`, a double negative that cancels back
+        // to matching `spam`, not excluding it. `topic --spam` must still
+        // require `spam`, as it did before B307.
+        assert_eq!(build_prefix_tsquery("topic --spam"), "'topic':* & 'spam':*");
+        assert_eq!(build_prefix_tsquery("- -spam"), "'spam':*");
+    }
+
+    #[test]
+    fn three_leading_dashes_still_exclude() {
+        assert_eq!(build_prefix_tsquery("---spam"), "!'spam':*");
     }
 
     #[test]
