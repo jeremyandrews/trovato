@@ -228,6 +228,20 @@ fn a_deleted_item_removes_its_revisions_comments_alias_and_search_entry() {
         let (status, _) = request(app, &format!("/item/{item}")).await;
         assert_eq!(status, StatusCode::OK, "servable before the delete");
 
+        // Drained before the delete, so the row the delete leaves behind (if
+        // any) can only be one the delete itself (or the cascaded comment
+        // delete) queued, not the upsert the setup above already queued and
+        // this test never drained.
+        sqlx::query("DELETE FROM search_index_queue WHERE item_id = $1")
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            queued_search_op(app, item).await.is_none(),
+            "drained before the delete"
+        );
+
         let report = run(app, &[delete_line("item", item)], false)
             .await
             .expect("delete the item");
@@ -253,8 +267,8 @@ fn a_deleted_item_removes_its_revisions_comments_alias_and_search_entry() {
         assert!(
             queued_search_op(app, item).await.is_some(),
             "the item was queued for reprocessing, as a direct delete would queue it; the \
-             drain treats an item that is gone as a delete regardless of which trigger's op \
-             value won the race with the cascaded comment delete"
+             drain above rules out the only other row that could have made this pass \
+             regardless of whether the delete queues anything at all"
         );
 
         let (status, _) = request(app, &format!("/item/{item}")).await;
@@ -680,6 +694,161 @@ fn an_unreferenced_user_is_deleted_and_a_rerun_is_unchanged() {
             .expect("rerun");
         assert_eq!(again.of("user").unchanged, 1);
         assert_eq!(again.changes(), 0);
+    });
+}
+
+/// A user named by nothing but `config_revision.author_id`, or by nothing
+/// but `stage_deletion.deleted_by`, is refused too: every other way of
+/// deleting an account clears these two administrative provenance columns
+/// rather than blocking on them, but an import `delete` must not erase who
+/// made a config change or who deleted something in a stage as a side effect
+/// of a line in a file.
+#[test]
+fn a_user_referenced_only_by_a_config_revision_or_a_stage_deletion_is_also_refused() {
+    run_test(async {
+        let app = shared_app().await;
+
+        let config_author = Uuid::now_v7();
+        forget_rows(app, "users", vec![config_author]);
+        let revision_id = Uuid::now_v7();
+        forget_rows(app, "config_revision", vec![revision_id]);
+        run(
+            app,
+            &[user_line(
+                config_author,
+                &common::username("b310_config_author"),
+                Y2014,
+            )],
+            false,
+        )
+        .await
+        .expect("set up");
+        sqlx::query(
+            "INSERT INTO config_revision (id, entity_type, entity_id, data, created, author_id) \
+             VALUES ($1, 'item_type', 'b310_test_type', '{}'::jsonb, $2, $3)",
+        )
+        .bind(revision_id)
+        .bind(Y2014)
+        .bind(config_author)
+        .execute(&app.db)
+        .await
+        .expect("insert the config revision");
+
+        let error = run(app, &[delete_line("user", config_author)], false)
+            .await
+            .expect_err("refused: a config revision still names this author");
+        error
+            .downcast_ref::<ImportFailed>()
+            .expect("an ImportFailed");
+        assert!(
+            row_exists(app, "users", config_author).await,
+            "nothing was written"
+        );
+
+        let deleter = Uuid::now_v7();
+        forget_rows(app, "users", vec![deleter]);
+        let entity_id = Uuid::now_v7().to_string();
+        run(
+            app,
+            &[user_line(deleter, &common::username("b310_deleter"), Y2014)],
+            false,
+        )
+        .await
+        .expect("set up");
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at, \
+             deleted_by) VALUES ($1, 'item', $2, $3, $4)",
+        )
+        .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+        .bind(&entity_id)
+        .bind(Y2014)
+        .bind(deleter)
+        .execute(&app.db)
+        .await
+        .expect("insert the stage deletion");
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let entity_id = entity_id.clone();
+            move || async move {
+                let _ = sqlx::query(
+                    "DELETE FROM stage_deletion WHERE entity_type = 'item' AND entity_id = $1",
+                )
+                .bind(&entity_id)
+                .execute(&pool)
+                .await;
+            }
+        });
+
+        let error = run(app, &[delete_line("user", deleter)], false)
+            .await
+            .expect_err("refused: a stage deletion still names this actor");
+        error
+            .downcast_ref::<ImportFailed>()
+            .expect("an ImportFailed");
+        assert!(
+            row_exists(app, "users", deleter).await,
+            "nothing was written"
+        );
+    });
+}
+
+/// A user's delete ends its sessions and writes `account.deleted`, both only
+/// once the import has committed: the two consequences `UserService::delete`
+/// has, that a bare `User::delete_in` does not.
+#[test]
+fn a_deleted_user_s_sessions_end_and_its_deletion_is_audited() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = Uuid::now_v7();
+        forget_rows(app, "users", vec![id]);
+        let name = common::username("b310_session_ender");
+
+        run(app, &[user_line(id, &name, Y2014)], false)
+            .await
+            .expect("set up");
+
+        app.state
+            .session_registry()
+            .observe(
+                id,
+                Uuid::now_v7(),
+                &format!("session-{}", Uuid::now_v7().simple()),
+                "203.0.113.9",
+                "Mozilla/5.0",
+                false,
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .expect("index a session");
+        assert_eq!(
+            app.state.session_registry().list(id).await.unwrap().len(),
+            1,
+            "the session is indexed before the delete"
+        );
+
+        let report = run(app, &[delete_line("user", id)], false)
+            .await
+            .expect("delete the user");
+        assert_eq!(report.of("user").deleted, 1);
+
+        assert_eq!(
+            app.state.session_registry().list(id).await.unwrap().len(),
+            0,
+            "its session ended once the import committed"
+        );
+
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_audit_log WHERE kind = 'account.deleted' \
+             AND subject_hash = $1",
+        )
+        .bind(trovato_kernel::audit::hash_subject(&id.to_string()))
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            audited, 1,
+            "the deletion is audited, as every other path's is"
+        );
     });
 }
 

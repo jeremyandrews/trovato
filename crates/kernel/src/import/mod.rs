@@ -67,6 +67,13 @@ pub struct ImportReport {
     pub counts: BTreeMap<&'static str, Counts>,
     /// What telling the running servers came to, when anything changed.
     pub cache_note: Option<String>,
+    /// A `file` delete whose bytes could not be confirmed removed after the
+    /// commit (storage returned an error, or the check for a path reclaimed
+    /// since could not be answered): the uri, and why. Not a failure of the
+    /// import, which has already committed by the time this is known, but
+    /// still something the operator must see and act on, since nothing here
+    /// retries it.
+    pub file_cleanup_warnings: Vec<String>,
 }
 
 impl ImportReport {
@@ -146,6 +153,11 @@ pub(crate) struct Run<'a> {
     /// before: storage deletion cannot be rolled back, and a `file_managed`
     /// row restored by a rollback must still have its bytes behind it).
     pub(crate) file_bytes_to_remove: Vec<String>,
+    /// Accounts a `delete` record removed, whose sessions are ended once the
+    /// transaction has committed: Redis cannot join the transaction, and a
+    /// rolled back import (a later line failing, or `--dry-run`) must not end
+    /// a session for an account it did not, after all, delete.
+    pub(crate) users_to_revoke_sessions: Vec<Uuid>,
 }
 
 /// What became of one record.
@@ -186,6 +198,7 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         touched: HashSet::new(),
         deleted: HashSet::new(),
         file_bytes_to_remove: Vec::new(),
+        users_to_revoke_sessions: Vec::new(),
     };
     let mut report = ImportReport {
         dry_run,
@@ -294,13 +307,40 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
                         uri = %uri, error = %format!("{e:#}"),
                         "import: failed to delete a file's bytes after its delete record committed"
                     );
+                    report.file_cleanup_warnings.push(format!(
+                        "{uri}: its bytes could not be deleted after the delete record \
+                         committed ({e:#})"
+                    ));
                 }
             }
-            Err(e) => warn!(
-                uri = %uri, error = %format!("{e:#}"),
-                "import: could not check whether another file claimed this path; its bytes \
-                 were left in place rather than risk deleting a path now in use"
-            ),
+            Err(e) => {
+                warn!(
+                    uri = %uri, error = %format!("{e:#}"),
+                    "import: could not check whether another file claimed this path; its bytes \
+                     were left in place rather than risk deleting a path now in use"
+                );
+                report.file_cleanup_warnings.push(format!(
+                    "{uri}: could not check whether another file had claimed this path; its \
+                     bytes were left in place rather than risk deleting a path now in use ({e:#})"
+                ));
+            }
+        }
+    }
+
+    // Ending a deleted account's sessions is not transactional either
+    // (Redis), so it waits for the same reason the file bytes above do: a
+    // commit that already happened is the only thing that makes an account's
+    // deletion real.
+    for user_id in std::mem::take(&mut run.users_to_revoke_sessions) {
+        if let Err(e) = state
+            .session_registry()
+            .revoke_all_except(user_id, None)
+            .await
+        {
+            warn!(
+                user_id = %user_id, error = %format!("{e:#}"),
+                "import: failed to end a deleted account's sessions"
+            );
         }
     }
 

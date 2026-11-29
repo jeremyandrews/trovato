@@ -1710,6 +1710,9 @@ async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()>
     if let Some(note) = &report.cache_note {
         println!("{note}");
     }
+    for warning in &report.file_cleanup_warnings {
+        println!("Warning: {warning}");
+    }
     Ok(())
 }
 

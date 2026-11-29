@@ -267,17 +267,29 @@ transaction, never a bare `DELETE` that skips the kernel's own cleanup:
   registers new bytes at the exact path a `delete` just freed, the
   post-commit cleanup checks for that new claim first and leaves the bytes
   alone; a check it cannot answer is treated as a claim, not as permission to
-  delete.
+  delete. Either way, the import has already committed by the time this
+  runs, so neither case is turned into a failure of the command; both are
+  added to the report's `file_cleanup_warnings` instead (and printed after
+  the summary), so an operator who must act on it is told, not left reading
+  only the server's own log.
 - **`user`**: refused while anything stored still authors or owns it (an
-  item, a revision, a comment or a file). Every other way of deleting an
-  account (`UserService::delete`, the admin delete button) hands such rows to
-  the anonymous author instead of refusing; import does not, because a
-  migration should not silently reattribute a site's content to "Anonymous"
-  as a side effect of a line in a file. The import fails naming the record,
-  and nothing from the file is written. Once nothing refers to it, the
-  delete still clears the two administrative provenance fields
-  (`config_revision.author_id`, `stage_deletion.deleted_by`) a stored row can
-  hold without blocking it, the same as every other deletion path.
+  item, a revision, a comment or a file), while either of the two
+  administrative provenance columns `User::delete_in` otherwise clears
+  silently still names it (`config_revision.author_id`,
+  `stage_deletion.deleted_by`), or while it is the site's one remaining
+  active superuser. Every other way of deleting an account
+  (`UserService::delete`, the admin delete button) hands a referencing row to
+  the anonymous author, or clears a provenance column, instead of refusing;
+  import does not, because a migration should not silently reattribute a
+  site's content, or erase who did an administrative act, as a side effect of
+  a line in a file, and should not be able to leave a site without an
+  administrator. The import fails naming the record, and nothing from the
+  file is written. Once a delete is allowed, the account's sessions are ended
+  and its `account.deleted` security event is written, the same two
+  consequences `UserService::delete` has, queued for after the import
+  commits for the same reason the `file` bytes above are: ending a session
+  is not transactional, and an event naming an account as deleted must not
+  be written for an import a later line then rolls back.
 
 An id a `delete` names that is not stored counts as *unchanged*: deleting
 something already gone is not an error, so a rerun of the same file (the
@@ -338,11 +350,18 @@ request, with no restart. One audit row (`import`) records the counts.
 ## What the import does not do, on purpose
 
 - **No plugin taps** (`tap_item_presave`, `tap_item_insert`, `tap_item_update`,
-  `tap_comment_insert`, `tap_user_register`, …). A presave tap may rewrite the
-  fields, which would store something other than the file and make every rerun
-  a change; the notification taps send mail to subscribers and new users, which
-  a migration of ten years of content must not. Search plugins are reached
-  through the search index queue the triggers fill.
+  `tap_item_delete`, `tap_comment_insert`, `tap_user_register`, …). A presave
+  tap may rewrite the fields, which would store something other than the file
+  and make every rerun a change; the notification taps send mail to
+  subscribers and new users, which a migration of ten years of content must
+  not. A plugin that keeps its own state in step with an item (scheduled
+  publishing's timers, for one) never heard `tap_item_insert` or
+  `tap_item_update` for an item import wrote in the first place, so a `delete`
+  record has nothing of that plugin's to clean up either; where it does (an
+  item created on the live site, later removed by an import's `delete`), the
+  plugin's own handling of a since-vanished item is the same whether the item
+  went by an admin delete or by this. Search plugins are reached through the
+  search index queue the triggers fill, not a tap.
 - **No automatic aliases.** Pathauto runs on item creates through the forms;
   an import writes the aliases its file lists and no others, so a site keeps
   the addresses it had.
