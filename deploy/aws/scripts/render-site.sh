@@ -9,7 +9,9 @@
 # rollback.sh do not: they use the committed files.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need tofu jq awk
+need jq awk
+# The outputs come from tofu unless given (CI renders from a fixture).
+[[ -n "${INSTALL_JSON:-}" ]] || need tofu
 
 site="${1:-}"
 image="${2:-}"
