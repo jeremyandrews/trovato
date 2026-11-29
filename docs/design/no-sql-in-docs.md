@@ -41,7 +41,7 @@ capability can be added, and the doc fixed alongside it.
 | # | File : line(s) | Key / table | Why no UI/CLI exists | Recommended fix |
 | - | - | - | - | - |
 | G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | Deliberately excluded from `config import` (`RUNTIME_STATE_KEYS`, `config_storage/mod.rs:57-62`): it is per-process runtime state (whether *this* deployment runs the resident queue runner), not portable site configuration, so a settings-form or YAML path would be the wrong shape for it | A `trovato config set queue_runner <value>` or dedicated `trovato queue-runner enable/disable [--poll-interval-secs N]` CLI command, operator-only by design, named in the task as a Part 2 gap |
-| G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | Has no runtime-state exclusion, but `admin_embed.rs` today is a JSON-only API (`GET /admin/embed/status`, `POST /admin/embed/backfill`) with no form to read or write policy | An HTML settings section on the existing embed admin surface, through the normal form pipeline, named in the task as a Part 2 gap |
+| G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | **Done in Part 3.** It was already importable as `variable.embed_policy.yml` (not a runtime key), but had no form | **Configuration > Search settings** (`/admin/config/search`) gained an **Embedding** form, one **Embed when saved** box per content type, saved by `POST /admin/config/search/embedding` in `admin_embed.rs` through the form pipeline (`administer site`; a type the site does not have is refused) and `EmbedPolicy::save`. `plugin-queue.md` lost its SQL and names the admin path, then the YAML file |
 | G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | No admin UI or CLI writes it; only read by `mail_worker.rs` | Not named in the task's Part 2 list; flagged here as a follow-up, not scheduled in this series |
 | G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | Same: no admin UI or CLI; the doc already says why ("the bounce webhook ... arrives in the second part of BG18; until then, suppress an address by hand") | Same: flagged, not scheduled here |
 | G5 | `part-06-community.md:356-358` (before this part's fix) | `mail_outbox` count | No admin screen reports outbox size; the doc already says so in the surrounding prose | Same: flagged, not scheduled here; the tutorial passage was simplified to drop the query rather than invent one |
@@ -72,8 +72,8 @@ blocks once the replacement exists.
 
 1. G1 (`queue_runner`): a `trovato` CLI command, operator-only by design, then
    `plugin-queue.md` loses its SQL.
-2. G2 (`embed_policy`): a settings section on the embed admin page, then
-   `plugin-queue.md` loses its other SQL block.
+2. G2 (`embed_policy`): done in Part 3, on the search settings page;
+   `plugin-queue.md` lost its other SQL block.
 3. A guard in `./scripts/pre-commit-check.sh` (or the docs lint it calls)
    that fails on a writing SQL statement or a `psql` command in user facing
    Markdown, with an allow list (this document's "Reviewed, left alone"

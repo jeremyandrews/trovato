@@ -1,0 +1,249 @@
+- link "Skip to main content":
+  - /url: "#main"
+- banner:
+  - link "Trovato Administration":
+    - /url: /admin
+    - img "Trovato"
+    - text: Administration
+  - search:
+    - text: Search the administration
+    - searchbox "Search the administration"
+    - button "Search"
+  - button "Quick search"
+  - list:
+    - listitem:
+      - link "View site":
+        - /url: /
+    - listitem:
+      - link "Your preferences":
+        - /url: /admin/preferences
+- navigation "Administration":
+  - list:
+    - listitem:
+      - link "Dashboard":
+        - /url: /admin
+    - listitem:
+      - heading "Content" [level=2]:
+        - button "Content"
+    - listitem:
+      - heading "Structure" [level=2]:
+        - button "Structure"
+    - listitem:
+      - heading "Appearance" [level=2]:
+        - button "Appearance"
+    - listitem:
+      - heading "People" [level=2]:
+        - button "People"
+    - listitem:
+      - heading "Extend" [level=2]:
+        - button "Extend"
+    - listitem:
+      - heading "Configuration" [level=2]:
+        - button "Configuration" [expanded]
+      - list:
+        - listitem:
+          - link "Overview":
+            - /url: /admin/config/overview
+        - listitem:
+          - link "Site settings":
+            - /url: /admin/config/site
+        - listitem:
+          - link "Performance":
+            - /url: /admin/config/performance
+        - listitem:
+          - link "Languages":
+            - /url: /admin/config/languages
+        - listitem:
+          - link "Text formats":
+            - /url: /admin/config/formats
+        - listitem:
+          - link "Search settings":
+            - /url: /admin/config/search
+        - listitem:
+          - link "Stages":
+            - /url: /admin/structure/stages
+        - listitem:
+          - link "Redirects":
+            - /url: /admin/config/redirects
+        - listitem:
+          - link "Account recovery":
+            - /url: /admin/recovery
+    - listitem:
+      - heading "Reports" [level=2]:
+        - button "Reports"
+- main:
+  - navigation "Breadcrumb":
+    - list:
+      - listitem:
+        - link "Administration":
+          - /url: /admin
+      - listitem:
+        - link "Configuration":
+          - /url: /admin/config/overview
+      - listitem: Search settings
+  - heading "Search settings" [level=1]
+  - paragraph: How the site's search works and what it covers.
+  - group "Ranking signals":
+    - text: Ranking signals
+    - paragraph: Applied in the browser to Pagefind results. A result's score is its Pagefind position plus the recency, title and excerpt signals, multiplied by its type boost and any priority page boost.
+    - text: Recency boost, maximum
+    - paragraph: From 0 to 10.
+    - spinbutton "Recency boost, maximum": "0.5"
+    - text: Recency half life (days)
+    - paragraph: From 1 to 36500.
+    - spinbutton "Recency half life (days)": "365"
+    - text: Age penalty starts after (days)
+    - paragraph: From 1 to 36500.
+    - spinbutton "Age penalty starts after (days)": "1825"
+    - text: Age penalty, maximum
+    - paragraph: From 0 to 1.
+    - spinbutton "Age penalty, maximum": "0.3"
+    - text: Title match boost
+    - paragraph: From 0 to 100.
+    - spinbutton "Title match boost": "1"
+    - text: All terms in title multiplier
+    - paragraph: From 0 to 100.
+    - spinbutton "All terms in title multiplier": "1.5"
+    - text: Excerpt match boost
+    - paragraph: From 0 to 100.
+    - spinbutton "Excerpt match boost": "0.4"
+    - text: Excerpt length (characters)
+    - paragraph: From 50 to 2000.
+    - spinbutton "Excerpt length (characters)": "300"
+    - text: Results per page
+    - paragraph: From 1 to 100.
+    - spinbutton "Results per page": "10"
+    - text: Results scored per query
+    - paragraph: From 1 to 500.
+    - spinbutton "Results scored per query": "50"
+  - group "Type boosts":
+    - text: Type boosts
+    - paragraph: A multiplier on every result of the type, in the browser and in server search alike. Leave empty for 1 (no boost); from 0 to 100. Which fields of a type are searched, and at what weight, is set on that type's own search screen.
+    - region "Boost per content type":
+      - table "Boost per content type":
+        - caption: Boost per content type
+        - rowgroup:
+          - row "Type Boost Field weights":
+            - columnheader "Type"
+            - columnheader "Boost"
+            - columnheader "Field weights"
+        - rowgroup:
+          - row "Basic Page page Boost for Basic Page Field weights for Basic Page":
+            - rowheader "Basic Page page":
+              - text: Basic Page
+              - code: page
+            - cell "Boost for Basic Page":
+              - text: Boost for Basic Page
+              - spinbutton "Boost for Basic Page"
+            - cell "Field weights for Basic Page":
+              - link "Field weights for Basic Page":
+                - /url: /admin/structure/types/page/search
+          - row "Blog Post blog Boost for Blog Post Field weights for Blog Post":
+            - rowheader "Blog Post blog":
+              - text: Blog Post
+              - code: blog
+            - cell "Boost for Blog Post":
+              - text: Boost for Blog Post
+              - spinbutton "Boost for Blog Post"
+            - cell "Field weights for Blog Post":
+              - link "Field weights for Blog Post":
+                - /url: /admin/structure/types/blog/search
+          - row "Media media Boost for Media Field weights for Media":
+            - rowheader "Media media":
+              - text: Media
+              - code: media
+            - cell "Boost for Media":
+              - text: Boost for Media
+              - spinbutton "Boost for Media"
+            - cell "Field weights for Media":
+              - link "Field weights for Media":
+                - /url: /admin/structure/types/media/search
+  - group "Priority pages":
+    - text: Priority pages
+    - paragraph: When a query contains the keyword as a whole word, the result at that path is boosted. Applied in the browser. Paths start with /; at most 50 rows.
+    - text: Priority page boost
+    - paragraph: From 1 to 100.
+    - spinbutton "Priority page boost": "10"
+    - region "Keywords and the pages they boost":
+      - table "Keywords and the pages they boost":
+        - caption: Keywords and the pages they boost
+        - rowgroup:
+          - row "Keyword Path":
+            - columnheader "Keyword"
+            - columnheader "Path"
+        - rowgroup:
+          - row:
+            - cell:
+              - textbox "Keyword 1"
+            - cell:
+              - textbox "Path 1":
+                - /placeholder: /about
+          - row:
+            - cell:
+              - textbox "Keyword 2"
+            - cell:
+              - textbox "Path 2":
+                - /placeholder: /about
+          - row:
+            - cell:
+              - textbox "Keyword 3"
+            - cell:
+              - textbox "Path 3":
+                - /placeholder: /about
+    - paragraph: Save to get more empty rows. Empty rows are ignored.
+  - group "AI stages":
+    - text: AI stages
+    - paragraph: Each stage calls the configured AI provider and costs tokens. A stage switched off here is refused by the server, not only hidden on the search page.
+    - 'checkbox "Query expansion: related terms searched alongside the query" [checked]'
+    - text: "Query expansion: related terms searched alongside the query"
+    - 'checkbox "Summary: an AI answer above the results" [checked]'
+    - text: "Summary: an AI answer above the results"
+    - checkbox "Follow-up questions after the summary" [checked]
+    - text: Follow-up questions after the summary Follow-up questions allowed
+    - paragraph: From 0 to 20.
+    - spinbutton "Follow-up questions allowed": "3"
+    - text: Results the summary reads
+    - paragraph: From 1 to 20.
+    - spinbutton "Results the summary reads": "5"
+    - text: Summary context (characters)
+    - paragraph: From 100 to 20000.
+    - spinbutton "Summary context (characters)": "2000"
+  - group "Analytics":
+    - text: Analytics
+    - paragraph: "Counts queries per day for the search report: the query text with email addresses and long numbers removed, how often it was searched and how often it found nothing. Nothing that identifies a visitor is stored: no IP address, account, session, browser or time finer than the day."
+    - checkbox "Record search analytics" [checked]
+    - text: Record search analytics Keep analytics for (days)
+    - paragraph: From 1 to 365.
+    - spinbutton "Keep analytics for (days)": "90"
+  - group "Search index":
+    - text: Search index
+    - paragraph: Each change to content rewrites only its own part of the search index. A deleted or unpublished item leaves a freed slot that the next new item reuses; while freed slots are left over they shift ranking slightly, so past this share of a language's slots the whole index is rebuilt densely at the next cron run.
+    - text: Compact the search index above this percentage of freed slots
+    - paragraph: From 0.5 to 50.
+    - spinbutton "Compact the search index above this percentage of freed slots": "5"
+  - group "Sentiment":
+    - text: Sentiment
+    - paragraph:
+      - strong: Sends follow-up text to the configured AI provider and costs tokens.
+      - text: Each follow-up question is classified as satisfied, confused or unmet, after the answer has been sent, and only the count of each label is kept. Needs analytics switched on. Off by default.
+    - checkbox "Classify follow-up sentiment"
+    - text: Classify follow-up sentiment
+  - paragraph:
+    - strong: "What this changes:"
+    - text: how every search on the site ranks its results, which AI stages it may call, and what the search report records, from the next search on.
+  - button "Save settings"
+  - region "Embedding":
+    - heading "Embedding" [level=2]
+    - group "Embed when saved":
+      - text: Embed when saved
+      - paragraph: "By default an item's embedding, which similarity search and related content use, is made from the queue after the item is saved, so saving never waits on the AI provider. Tick a type to make its embedding while the item is saved instead: the save takes longer, and the item is findable by similarity at once. This only matters once an embedding provider is set under AI providers."
+      - checkbox "Basic Page (page)" [checked]
+      - text: Basic Page (page)
+      - checkbox "Blog Post (blog)" [checked]
+      - text: Blog Post (blog)
+      - checkbox "Media (media)"
+      - text: Media (media)
+    - button "Save embedding setting"
+  - paragraph:
+    - link "Who can do this?":
+      - /url: /admin/people/who-can?path=/admin/config/search

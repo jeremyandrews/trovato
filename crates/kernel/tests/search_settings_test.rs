@@ -527,3 +527,129 @@ fn server_search_orders_equal_matches_by_type_boost() {
         );
     });
 }
+
+// =============================================================================
+// Embedding policy (B341)
+// =============================================================================
+
+/// POST the embedding form on the search settings screen with `extra`, as an
+/// administrator. Returns the status and the body.
+async fn save_embedding(app: &TestApp, extra: &str) -> (StatusCode, String) {
+    let cookies = admin_session(app).await;
+    let response = get(app, &cookies, "/admin/config/search").await;
+    let refreshed = extract_cookies(&response);
+    let cookies = if refreshed.is_empty() {
+        cookies
+    } else {
+        refreshed
+    };
+    let html = body_text(response).await;
+    let body = format!(
+        "{}{extra}",
+        common::form_fields(&html, "search_embedding_form")
+    );
+    let response = app
+        .request_with_cookies(
+            Request::post("/admin/config/search/embedding")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            &cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_text(response).await)
+}
+
+/// Whether the kernel's item save embeds `item_type` from the queue: the
+/// question `ItemService` asks the stored policy on every save.
+async fn embeds_from_the_queue(app: &TestApp, item_type: &str) -> bool {
+    trovato_kernel::services::embed_index::EmbedPolicy::load(&app.db)
+        .await
+        .is_async(item_type)
+}
+
+/// B341: which types embed when saved is set on the search settings screen,
+/// through the forms pipeline, and the item save path's own policy read sees
+/// it. A type the site does not have is refused and changes nothing.
+///
+/// `conference`, not `page`: the async embed tests save pages and expect them
+/// queued, and this setting is one row for the whole test database.
+#[test]
+fn the_embedding_policy_is_set_on_the_search_settings_screen() {
+    run_test(async {
+        let _guard = SETTINGS.lock().await;
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+        defer_cleanup(move || async move {
+            let _ = SiteConfig::delete(&app.db, "embed_policy").await;
+        });
+        assert!(
+            embeds_from_the_queue(app, "conference").await,
+            "the default"
+        );
+
+        let (status, html) = save_embedding(app, "&sync_conference=1").await;
+        assert!(status.is_redirection(), "saved: {status}: {html}");
+        assert!(
+            !embeds_from_the_queue(app, "conference").await,
+            "a ticked type embeds when saved"
+        );
+        assert!(
+            embeds_from_the_queue(app, "page").await,
+            "an unticked type keeps the queue"
+        );
+
+        let cookies = admin_session(app).await;
+        let html = body_text(get(app, &cookies, "/admin/config/search").await).await;
+        let form = common::form_in(&html, "search_embedding_form").expect("the form");
+        assert!(
+            form.contains(r#"name="sync_conference""#) && form.contains("checked"),
+            "the form shows the saved box ticked"
+        );
+
+        let (status, html) = save_embedding(app, "&sync_conference=1&sync_no_such_type=1").await;
+        assert!(!status.is_redirection(), "refused: {status}");
+        assert!(html.contains("no longer exists"), "{html}");
+        assert!(
+            !embeds_from_the_queue(app, "conference").await,
+            "a refused save changes nothing"
+        );
+
+        let (status, _) = save_embedding(app, "").await;
+        assert!(status.is_redirection());
+        assert!(
+            embeds_from_the_queue(app, "conference").await,
+            "unticked, the type goes back to the queue"
+        );
+    });
+}
+
+/// Saving the embedding policy takes `administer site`, as the screen does.
+#[test]
+fn saving_the_embedding_policy_requires_the_permission() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, plain) = common::user_holding(app, "embedusr", &["access content"]).await;
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/config/search/embedding")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("sync_page=1"))
+                    .unwrap(),
+                &plain,
+            )
+            .await;
+        assert!(
+            !response.status().is_success() && !response.status().is_redirection()
+                || response.status().is_redirection()
+                    && response
+                        .headers()
+                        .get("location")
+                        .is_some_and(|l| l.to_str().unwrap_or("").starts_with("/user/login")),
+            "refused, got {}",
+            response.status()
+        );
+        assert!(embeds_from_the_queue(app, "page").await, "nothing saved");
+    });
+}

@@ -168,6 +168,12 @@ the page's one level-1 heading and its intro sentence.
   row headers are links such as "Add a text alternative to photo.jpg"),
   "Your settings" and "How this administration is checked". Tree:
   [screen-reader/a11y-report.yml](screen-reader/a11y-report.yml).
+- **Search settings** (Configuration): the settings form's fieldsets, then a
+  second region, "Embedding", holding the group "Embed when saved": its
+  explanation, then one checkbox per content type named "Basic Page (page)"
+  and so on, announced checked or not, and the "Save embedding setting"
+  button. Tree:
+  [screen-reader/search-settings.yml](screen-reader/search-settings.yml).
 - **Command palette** (Quick search, `/`): a modal dialog "Quick search"
   holding a search landmark: "Quick search, heading level 2", then
   "Search the administration, combobox, collapsed" and the instruction

@@ -43,6 +43,9 @@ const PAGE_TYPES = {
   // and the accessibility report.
   'who-can': '/admin/people/who-can?path=/admin/structure/menus',
   'a11y-report': '/admin/reports/accessibility',
+  // A settings page with a second form of its own: which content types
+  // embed when saved (B341).
+  'search-settings': '/admin/config/search',
   confirm: async (page) => {
     // A row's Delete opens its own page; a bulk delete still asks here.
     await page.goto('/admin/content');
