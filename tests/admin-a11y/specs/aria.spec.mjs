@@ -43,6 +43,9 @@ const PAGE_TYPES = {
   // and the accessibility report.
   'who-can': '/admin/people/who-can?path=/admin/structure/menus',
   'a11y-report': '/admin/reports/accessibility',
+  // A report with settings forms of its own: the built-in scheduler and the
+  // resident queue runner (B341).
+  'cron-report': '/admin/reports/cron',
   confirm: async (page) => {
     // A row's Delete opens its own page; a bulk delete still asks here.
     await page.goto('/admin/content');

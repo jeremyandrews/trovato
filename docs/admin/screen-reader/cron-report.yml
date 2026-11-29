@@ -1,0 +1,139 @@
+- link "Skip to main content":
+  - /url: "#main"
+- banner:
+  - link "Trovato Administration":
+    - /url: /admin
+    - img "Trovato"
+    - text: Administration
+  - search:
+    - text: Search the administration
+    - searchbox "Search the administration"
+    - button "Search"
+  - button "Quick search"
+  - list:
+    - listitem:
+      - link "View site":
+        - /url: /
+    - listitem:
+      - link "Your preferences":
+        - /url: /admin/preferences
+- navigation "Administration":
+  - list:
+    - listitem:
+      - link "Dashboard":
+        - /url: /admin
+    - listitem:
+      - heading "Content" [level=2]:
+        - button "Content"
+    - listitem:
+      - heading "Structure" [level=2]:
+        - button "Structure"
+    - listitem:
+      - heading "Appearance" [level=2]:
+        - button "Appearance"
+    - listitem:
+      - heading "People" [level=2]:
+        - button "People"
+    - listitem:
+      - heading "Extend" [level=2]:
+        - button "Extend"
+    - listitem:
+      - heading "Configuration" [level=2]:
+        - button "Configuration"
+    - listitem:
+      - heading "Reports" [level=2]:
+        - button "Reports" [expanded]
+      - list:
+        - listitem:
+          - link "Overview":
+            - /url: /admin/reports/overview
+        - listitem:
+          - link "Recent log messages":
+            - /url: /admin/reports/log
+        - listitem:
+          - link "Audit log":
+            - /url: /admin/reports/audit
+        - listitem:
+          - link "Status report":
+            - /url: /admin/reports/status
+        - listitem:
+          - link "Cron":
+            - /url: /admin/reports/cron
+        - listitem:
+          - link "Timers":
+            - /url: /admin/reports/timers
+        - listitem:
+          - link "Search report":
+            - /url: /admin/reports/search
+        - listitem:
+          - link "Accessibility":
+            - /url: /admin/reports/accessibility
+- main:
+  - navigation "Breadcrumb":
+    - list:
+      - listitem:
+        - link "Administration":
+          - /url: /admin
+      - listitem:
+        - link "Reports":
+          - /url: /admin/reports/overview
+      - listitem: Cron
+  - heading "Cron" [level=1]
+  - paragraph: Scheduled background tasks, when each last ran and whether it worked.
+  - paragraph:
+    - text: Cron runs routine sweeps on an interval. Work due at a known second, such as a scheduled publish, is a timer.
+    - link "Timers":
+      - /url: /admin/reports/timers
+  - region "Last run":
+    - heading "Last run" [level=2]
+    - table "Last run":
+      - caption: Last run
+      - rowgroup:
+        - row "When 2026-11-29 20:15:00 UTC":
+          - rowheader "When"
+          - cell "2026-11-29 20:15:00 UTC"
+        - row "Server Jeremys-Mac-Studio-3.local":
+          - rowheader "Server"
+          - cell "Jeremys-Mac-Studio-3.local"
+        - row "Result completed":
+          - rowheader "Result"
+          - cell "completed"
+        - row "Duration 27 ms":
+          - rowheader "Duration"
+          - cell "27 ms"
+        - 'row "Tasks cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 process_queues: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
+          - rowheader "Tasks"
+          - 'cell "cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 process_queues: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
+            - list:
+              - listitem: "cleanup_temp_files: 0"
+              - listitem: "cleanup_expired_sessions: 0"
+              - listitem: "cleanup_form_state_cache: 0"
+              - listitem: "process_queues: 0"
+              - listitem: tap_cron:trovato_scheduled_publishing
+              - listitem: tap_cron:trovato_search
+  - region "Run now":
+    - heading "Run now" [level=2]
+    - paragraph: Runs every cron task in this server's process, now, and records the run here.
+    - button "Run cron now"
+  - region "Built-in scheduler":
+    - heading "Built-in scheduler" [level=2]
+    - paragraph: "On: this server calls cron on its own every 300 seconds, with no external caller needed."
+    - paragraph: "An external caller to the cron URL keeps working alongside it: every caller takes the same lock, so two runs never overlap, and a scheduled run waits out one that happened recently."
+    - text: Scheduled interval (seconds) (required)
+    - paragraph: How often this server runs cron on its own, with no external caller needed. The default is 300 (five minutes); 0 turns the built-in scheduler off.
+    - textbox "Scheduled interval (seconds) (required)": "300"
+    - button "Save scheduler setting"
+  - region "Resident queue runner":
+    - heading "Resident queue runner" [level=2]
+    - paragraph: "On: this server's runner drains queued jobs every 3 seconds, and its cron leaves them to it."
+    - paragraph: Turn it on when queued work should finish within seconds rather than by the next cron run. It needs a server that keeps running between requests.
+    - checkbox "Run the resident queue runner" [checked]
+    - text: Run the resident queue runner
+    - paragraph: Drains queued jobs on its own short cycle instead of at each cron run. Turning it on takes effect when each server next starts, and cron keeps draining until then; turning it off takes effect within one cycle.
+    - text: Queue runner cycle (seconds) (required)
+    - paragraph: How long the runner waits between passes. From 1 to 3600; the default is 5.
+    - textbox "Queue runner cycle (seconds) (required)": "3"
+    - button "Save queue runner setting"
+  - paragraph:
+    - link "Who can do this?":
+      - /url: /admin/people/who-can?path=/admin/reports/cron

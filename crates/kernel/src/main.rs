@@ -111,6 +111,13 @@ enum Commands {
         #[command(subcommand)]
         action: LocaleAction,
     },
+    /// The resident queue runner: drain queued jobs on a short cycle of
+    /// their own instead of at each cron run. The same setting as the cron
+    /// report's (`/admin/reports/cron`), for scripted setups.
+    QueueRunner {
+        #[command(subcommand)]
+        action: QueueRunnerAction,
+    },
     /// Static search index commands.
     Search {
         #[command(subcommand)]
@@ -273,6 +280,22 @@ enum ConfigAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum QueueRunnerAction {
+    /// Turn the runner on. Each server starts it when it next starts.
+    Enable {
+        /// Seconds between passes, from 1 to 3600 (default: keep the saved
+        /// value, 5 when none is saved).
+        #[arg(long)]
+        poll_interval_secs: Option<u64>,
+    },
+    /// Turn the runner off. Running servers stop draining within one cycle,
+    /// and cron drains the queue again.
+    Disable,
+    /// Print the saved setting.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -439,6 +462,7 @@ async fn main() -> Result<()> {
         Some(Commands::User { action }) => run_user_command(action).await,
         Some(Commands::Cache { action }) => run_cache_command(action).await,
         Some(Commands::Locale { action }) => run_locale_command(action).await,
+        Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
@@ -1795,6 +1819,63 @@ async fn find_user_and_role(
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
 /// `trovato cache clear`.
+/// Run a `trovato queue-runner` command: the cron report's save path
+/// ([`crate::cron::save_queue_runner_config`]), and the same site log entry.
+async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    let mut setting = crate::cron::load_queue_runner_config(&pool).await;
+    let describe = |s: &crate::cron::QueueRunnerConfig| {
+        if s.enabled {
+            format!("on, every {} seconds", s.poll_interval_secs)
+        } else {
+            format!(
+                "off (cron drains the queue; the saved cycle is {} seconds)",
+                s.poll_interval_secs
+            )
+        }
+    };
+    match action {
+        QueueRunnerAction::Show => {
+            println!("Resident queue runner: {}.", describe(&setting));
+            return Ok(());
+        }
+        QueueRunnerAction::Enable { poll_interval_secs } => {
+            setting.enabled = true;
+            if let Some(secs) = poll_interval_secs {
+                setting.poll_interval_secs = secs;
+            }
+        }
+        QueueRunnerAction::Disable => setting.enabled = false,
+    }
+    crate::cron::save_queue_runner_config(&pool, &setting).await?;
+    let enabled = setting.enabled.to_string();
+    let secs = setting.poll_interval_secs.to_string();
+    system_log::record_info(
+        &pool,
+        "config",
+        "queue runner setting saved",
+        &[
+            ("enabled", &enabled),
+            ("poll_interval_secs", &secs),
+            ("source", "cli"),
+        ],
+    )
+    .await;
+    println!("Resident queue runner: {}.", describe(&setting));
+    if setting.enabled {
+        println!(
+            "Each server starts the runner when it next starts: restart running servers \
+             for it to take effect."
+        );
+    } else {
+        println!("Running servers stop draining within one cycle; cron drains the queue again.");
+    }
+    Ok(())
+}
+
 async fn run_search_command(action: SearchAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)

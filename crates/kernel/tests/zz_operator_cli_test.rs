@@ -1506,3 +1506,73 @@ mod interrupted_password_prompt {
         .await;
     }
 }
+
+// =============================================================================
+// trovato queue-runner (B341)
+// =============================================================================
+
+/// The resident queue runner's setting, as the kernel reads it.
+async fn queue_runner_config(pool: &PgPool) -> trovato_kernel::cron::QueueRunnerConfig {
+    trovato_kernel::models::SiteConfig::get(pool, "queue_runner")
+        .await
+        .unwrap()
+        .map(|v| serde_json::from_value(v).unwrap())
+        .unwrap_or_default()
+}
+
+/// `trovato queue-runner enable` and `disable` change the setting the
+/// kernel reads at boot and on every cron run, with no SQL, and write the
+/// change to the site log as the cron report's form does. A value out of
+/// range is refused and changes nothing.
+#[tokio::test]
+async fn queue_runner_enable_and_disable_change_the_kernels_setting() {
+    let db = migrated("cli_queue_runner").await;
+    assert!(
+        !queue_runner_config(db.pool()).await.enabled,
+        "off by default"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "2"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(config.enabled, "{}", ran.all());
+    assert_eq!(config.poll_interval_secs, 2);
+    assert!(
+        ran.stdout.contains("restart"),
+        "says a restart starts it: {}",
+        ran.all()
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' \
+         AND message = 'queue runner setting saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 1, "the change is in the site log");
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "0"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "0 is refused: {}", ran.all());
+    assert!(ran.stderr.contains("1 to 3600"), "{}", ran.all());
+    assert_eq!(queue_runner_config(db.pool()).await.poll_interval_secs, 2);
+
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(config.poll_interval_secs, 2, "disable keeps the interval");
+
+    let ran = run(&db.url(), &["queue-runner", "show"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("off"), "{}", ran.all());
+}

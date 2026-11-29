@@ -18,6 +18,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
@@ -150,6 +151,24 @@ kinds they may have written.
 
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
+
+## `trovato queue-runner`
+
+```
+trovato queue-runner enable [--poll-interval-secs <n>]
+trovato queue-runner disable
+trovato queue-runner show
+```
+
+The resident queue runner's setting, for a scripted setup; in the admin it is
+the **Resident queue runner** form on **Reports > Cron**
+(`/admin/reports/cron`). Both save through the same code, which refuses a
+cycle outside 1 to 3600 seconds, and both write a `config` entry to the site
+log. `enable` without `--poll-interval-secs` keeps the saved cycle (5 seconds
+when none was saved). Each server starts the runner when it next starts, and
+its cron keeps draining the queue until then; `disable` takes effect within
+one cycle with no restart. What the runner does:
+[Cadence: when does the queue drain?](plugin-queue.md#cadence-when-does-the-queue-drain).
 
 ## `trovato locale import`
 

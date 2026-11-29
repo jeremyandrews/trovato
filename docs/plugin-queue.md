@@ -114,30 +114,41 @@ v1.
   deployment's contract.
 
 - **Resident queue-runner (opt-in).** For sub-cron latency, enable a
-  kernel-owned background task that drains on its own cadence. When enabled, the
-  cron-request drain **steps aside** (no double-draining); the runner owns
-  draining. Claims use `FOR UPDATE SKIP LOCKED`, so even overlapping drainers
+  kernel-owned background task that drains on its own cadence. Once a server's
+  runner is running, that server's cron drain **steps aside** (no
+  double-draining); the runner owns draining. Claims use `FOR UPDATE SKIP LOCKED`, so even overlapping drainers
   never double-deliver beyond the at-least-once contract.
 
-### Enabling the resident runner (operators)
+### Enabling the resident runner
 
-Set the `queue_runner` key in `site_config` (default tenant):
+In the admin, go to **Reports > Cron** (`/admin/reports/cron`). Under
+**Resident queue runner**, tick **Run the resident queue runner**, set
+**Queue runner cycle (seconds)** (from 1 to 3600; the default is 5), and press
+**Save queue runner setting**. Saving needs the `administer site` permission;
+someone with only `run cron` sees whether the runner is on, not the form.
 
-```sql
--- Enable with a 5-second poll interval:
-INSERT INTO site_config (key, value, updated)
-VALUES ('queue_runner', '{"enabled": true, "poll_interval_secs": 5}'::jsonb, NOW())
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated = NOW();
+For a scripted setup, the `trovato` command line saves the same setting
+through the same code, and writes the same entry to the site log:
+
+```bash
+trovato queue-runner enable --poll-interval-secs 5
+trovato queue-runner disable
+trovato queue-runner show
 ```
 
-- `enabled` (bool, default `false`)
-- `poll_interval_secs` (u64, default 5; floored at 1)
+`enable` without `--poll-interval-secs` keeps the saved cycle. The setting is
+not part of `trovato config export`: whether a deployment runs a resident
+runner is a choice about that deployment's servers, so a config set copied to
+another site does not carry it.
 
-**Runtime behavior:** the runner is **spawned at boot only when `enabled` is true**
-— the default deployment starts no scheduler. The runner and the cron drain both
-re-read this key each cycle, so a **runtime disable** takes effect without a
-restart (the runner idles, cron resumes draining). **Enabling** at runtime
-requires a restart to spawn the task.
+**Runtime behavior:** the runner is **spawned at boot only when it is on**,
+so the default deployment starts no scheduler. The runner and the cron drain
+both re-read the setting each cycle, so **turning it off** takes effect
+without a restart (the runner idles, cron resumes draining). **Turning it on**
+takes effect when each server next starts, since that is when the runner task
+is spawned. Until a server has restarted, its cron keeps draining the queue,
+so switching the runner on never leaves queued jobs waiting for nobody; the
+cron report says which state the server you are looking at is in.
 
 **Deployment note (ops runbook).** The resident runner needs a long-lived server
 process; it participates in graceful shutdown (it drains-in-progress jobs finish,
