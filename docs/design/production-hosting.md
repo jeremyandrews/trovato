@@ -1064,13 +1064,12 @@ argument is worth rechecking then.
   never another site's), its own Redis database (others' too, with the
   shared token: decision 4), and the internet through the NAT. It cannot
   reach another site's pods (network policy), secrets or bucket (IAM and the
-  bucket policy's principal list). It **can** reach the shared EFS file
-  system over NFS: an access point gives each site its own directory to the
-  CSI driver, but a pod that speaks NFS itself is not held to it, so a
-  compromised site could rewrite another site's Pagefind index (stored
-  script in search results). An EFS file system policy requiring the access
-  point, or the index in the file store (the named follow-up, decision 5),
-  closes it. Not done in part 2: see "Did not converge" in the report.
+  bucket policy's principal list). Nor the shared EFS file system: an
+  access point gives each site its own directory, but a pod speaking NFS
+  itself would not be held to it and could rewrite another site's Pagefind
+  index. The node mounts the volume, so the pods never need the NFS port,
+  and the site's egress policy allows only DNS, Postgres, Valkey, HTTPS,
+  SMTP and the Pod Identity agent.
 - (Part 2) The load balancer takes HTTPS from all of Cloudflare's address
   space, so another Cloudflare customer can point a zone at the origin and
   reach it without this site's Cloudflare rules (WAF, rate limits).
