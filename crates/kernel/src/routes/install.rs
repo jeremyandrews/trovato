@@ -547,6 +547,7 @@ async fn install_admin_submit(
         password: posted.get("password").unwrap_or_default().to_string(),
         mail: email.to_string(),
         is_admin: true,
+        display_name: String::new(),
     };
 
     let created = state.users().create(input, &viewer, "installer").await;

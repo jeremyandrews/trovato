@@ -330,6 +330,10 @@ enum UserAction {
         /// simply does not.
         #[arg(long, value_name = "ADDRESS")]
         mail: Option<String>,
+        /// Shown to readers in place of the username (item bylines,
+        /// comments, feeds). Leave unset to show the username.
+        #[arg(long = "display-name", value_name = "NAME")]
+        display_name: Option<String>,
         /// Give the account this role (repeatable).
         #[arg(long = "role", value_name = "ROLE")]
         roles: Vec<String>,
@@ -1442,6 +1446,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         UserAction::Create {
             username,
             mail,
+            display_name,
             roles,
             blocked,
             no_password,
@@ -1451,6 +1456,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 // Trimmed: a whitespace-only address is "no address", as the
                 // admin form's storage path treats it.
                 mail: mail.unwrap_or_default().trim().to_string(),
+                display_name: display_name.unwrap_or_default().trim().to_string(),
                 roles,
                 blocked,
             };
@@ -1563,6 +1569,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
 struct NewAccount {
     username: String,
     mail: String,
+    display_name: String,
     roles: Vec<String>,
     blocked: bool,
 }
@@ -1589,6 +1596,7 @@ async fn create_user_from_cli(
         None,
         &account.username,
         &account.mail,
+        &account.display_name,
         password.as_deref(),
     )
     .await;
@@ -1613,6 +1621,7 @@ async fn create_user_from_cli(
         // Never a superuser: the form allows it only to a superuser, and
         // nobody is signed in here.
         is_admin: false,
+        display_name: account.display_name.clone(),
     };
     let nobody = tap::UserContext::anonymous();
     let user = if account.blocked {

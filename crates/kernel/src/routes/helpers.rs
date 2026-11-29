@@ -994,6 +994,21 @@ pub fn validate_username(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validate an account's display name: `name` trimmed, as it is stored.
+///
+/// Empty is always valid (it means "not set"); otherwise at most 255
+/// characters and no control characters, the same shape a username's own
+/// check gives a theme to rely on.
+pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
+    if name.len() > 255 {
+        return Err("Display name must be 255 characters or fewer.");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("Display name may not contain control characters.");
+    }
+    Ok(())
+}
+
 /// Require an authenticated, active **admin** user for JSON API endpoints.
 ///
 /// `401` when nobody is signed in, `403` when the signed-in user is not an

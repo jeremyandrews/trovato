@@ -97,6 +97,17 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Accounts gain a `display_name` column
+
+**Who is affected:** nobody who does not use it. No action needed.
+
+**What changed.** `users` gains `display_name VARCHAR(255) NOT NULL DEFAULT ''`,
+an expand migration: every existing account's `display_name` is empty, which
+means "not set", so every page renders exactly as before until an account or
+an administrator sets one. A set display name is shown to readers in place of
+the login name (item bylines, comments, feeds, "Logged in as"); the login name
+itself never changes and stays what signs an account in.
+
 ### `full_html` renders more markup than before
 
 **Who is affected:** a site with stored `full_html` content, in particular

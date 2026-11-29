@@ -790,7 +790,7 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
         return HashMap::new();
     }
     let rows: Result<Vec<(Uuid, i64, Option<String>)>, _> = sqlx::query_as(
-        "SELECT i.id, i.changed, u.name FROM item i \
+        "SELECT i.id, i.changed, COALESCE(NULLIF(btrim(u.display_name), ''), u.name) FROM item i \
          LEFT JOIN users u ON u.id = i.author_id \
          WHERE i.id = ANY($1)",
     )
@@ -818,8 +818,9 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     }
 }
 
-/// The name to publish for an author: the account name, unless it is empty or
-/// an email address, which a feed must never carry.
+/// The name to publish for an author: the display name when set, else the
+/// account name, unless it is empty or an email address, which a feed must
+/// never carry.
 fn author_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() || name.contains('@') {
