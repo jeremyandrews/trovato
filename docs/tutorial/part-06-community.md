@@ -176,8 +176,11 @@ in Part 1, the browser's address and `SITE_URL` differ and the passkey is
 refused; set `SITE_URL` to the address in your browser. Part 8 sets `SITE_URL`
 explicitly, as a public site must.
 
-Sign out, open `/user/login`, and click **Sign in with a passkey**. Confirm on
-your device, and you are Dan again, with no password typed. The **Password**
+Click **Logout**, open `/user/login`, type `attendee_dan` in **Username or
+e-mail address**, and click **Sign in with a passkey**. The kernel asks for the
+username first because its passkeys are tied to an account rather than offered
+by the browser on their own. Confirm on your device, and you are Dan again, with
+no password typed. The **Password**
 section on the passkeys page can remove the password once a member has another
 way back in; leave Dan's.
 

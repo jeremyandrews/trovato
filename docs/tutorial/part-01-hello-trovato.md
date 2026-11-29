@@ -254,10 +254,20 @@ Click **Load preview** to see the rows the query finds, then **Create query**.
 
 ![The gather form with three filters and a sort](images/part-01/gather-form.png)
 
-Every gather is served at `/gather/{query_id}`, so `/gather/upcoming_conferences`
-already shows your list. The canonical URL makes its pager links and filter form
-point at `/conferences` instead. Nothing answers at `/conferences` yet, so those
-links are 404s for the moment. A URL alias fixes it.
+Every gather is served at `/gather/{query_id}`. Saving one with a canonical URL
+also adds a permanent redirect from that address to the canonical one, and points
+the gather's pager links and filter form there too:
+
+```bash
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' http://localhost:3000/gather/upcoming_conferences
+```
+
+```text
+301 http://localhost:3000/conferences
+```
+
+Nothing answers at `/conferences` yet, so the redirect lands on a 404 for the
+moment. A URL alias fixes it.
 
 ### The alias
 

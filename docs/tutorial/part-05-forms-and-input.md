@@ -126,8 +126,9 @@ show it: it lists the oldest 50 conferences on Incoming.
 
 ![The content list as Alice: the submission on top, Unpublished](images/part-05/content-submission.png)
 
-Open it. Alice sees the conference page with the description, and the call for
-papers badge (Step 4). The description is escaped text in one paragraph: the
+Its title opens the edit form, which you do not save for a submission (see
+below). Click the form's **View** tab instead: Alice sees the conference page
+with the description, and the call for papers badge (Step 4). The description is escaped text in one paragraph: the
 page does not split it at the blank line.
 
 ![The submission as Alice sees it](images/part-05/submission-alice.png)

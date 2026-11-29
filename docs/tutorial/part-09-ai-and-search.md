@@ -22,7 +22,7 @@ Open <http://localhost:3000/search?q=rust>, signed in or not.
 
 ![Search results for "rust"](images/part-09/search-results.png)
 
-On the test site the page said `Found 4 results for "rust"`: RustLab Firenze
+On the test site the page said `4 results for "rust"`: RustLab Firenze
 2026, RustConf 2027, EuroRust 2027 and the About Ritrovo page. Yours depends on
 which conferences are Live today.
 
@@ -93,8 +93,8 @@ booleans, files and the speakers reference are not text and are not searched.
 
 To weight a field that has none, choose it under **Weight a field**, pick B, C
 or D, and click **Set weight**. To change a weight, first click **Remove the
-weight of** that field in the table. Then click **Reindex all Conference
-content** so existing items pick up the new weight. The checkboxes at the top take the type
+weight of** that field in the table. Then click **Reindex all content** so
+existing items pick up the new weight. The checkboxes at the top take the type
 out of search, or its comments.
 
 ### What people search for
@@ -156,7 +156,7 @@ leaves the site, to a provider you have no account with, and the log fills.
 Until you have a key, turn both providers off:
 
 1. Click **Edit Anthropic**, uncheck **Enabled**, and click **Save provider**.
-   The list says `Provider "Anthropic" has been updated.`
+   The list says `Done: Provider "Anthropic" has been updated.`
 2. Do the same for **OpenAI**.
 
 Both now show **Disabled**. The kernel never picks a disabled provider, so
@@ -321,7 +321,8 @@ conversation, 30 messages per person an hour.
 Open <http://localhost:3000/conferences/eurorust-2027> as `admin` and click
 **Configure with AI: Conference assistant**. The page has suggested questions,
 a message box and a counter, `0 of 40 messages, 0 of 20000 tokens.` Click
-**Which Rust conferences are coming up?**
+**Which Rust conferences are coming up?**, which puts the question in the
+message box, and click **Send**.
 
 ![The conference assistant for EuroRust 2027](images/part-09/assistant.png)
 
@@ -403,8 +404,9 @@ ships, these send a request with no key, and the provider refuses it:
 | Provider Test button | the provider's 401 | yes, when you click it | yes, when you click it |
 
 After three failures, the kernel stops calling that provider for a
-while (its circuit breaker opens), and an answer then reads
-`The model provider is unavailable right now.` instead. Ritrovo's translation
+while (its circuit breaker opens). The conference assistant then reads
+`The model provider is unavailable right now.`; AI Assist and the Ask Ritrovo
+tile keep saying `AI is temporarily unavailable`. Ritrovo's translation
 drafts are off unless you switch them on, so they send nothing either way.
 
 Everything you built in Parts 1 to 8 works with no AI at all.

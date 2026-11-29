@@ -285,8 +285,11 @@ data, so Country suggests every country as you type.
 Type `Germany` in **Country** and click **Apply**. The address becomes:
 
 ```text
-/conferences?fields.field_country=Germany
+/conferences?fields.field_topics=&fields.field_country=Germany&fields.field_online=&fields.field_language=&op=
 ```
+
+The form sends every filter, empty or not. Leave out the empty ones and
+`/conferences?fields.field_country=Germany` gives the same listing.
 
 ![The conference list filtered to Germany](images/part-03/conferences-germany.png)
 

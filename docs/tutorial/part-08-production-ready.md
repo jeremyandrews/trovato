@@ -113,8 +113,9 @@ curl -s -H "Authorization: Bearer $HEALTH_TOKEN" http://localhost:3000/health
 
 The first answer is `{"status":"healthy"}`, all a stranger gets. The second is
 the detailed report, and in its `services` part the `optional` list now has
-`["oauth",{"status":"Healthy"}]` where it had
-`["oauth",{"status":"Unavailable","detail":"not configured"}]` before. The
+`["oauth",{"status":"Healthy"}]`. Before the change it read
+`["oauth",{"detail":"not configured","status":"Unavailable"}]`, as the `email`
+entry still does, because no SMTP server is set. The
 dashboard's **Recent errors** panel still lists the old `JWT_SECRET` entries:
 it shows the site log's last 24 hours, and they leave it in their own time.
 
@@ -481,8 +482,9 @@ then.
 
 `trovato config export` writes your structure as files: content types, gathers,
 roles, stages, tiles, menus, aliases, redirects, site settings and every item.
-It has no users, no comments, no uploaded files and no logs, so a site rebuilt
-from it has nobody to sign in. It is what you keep in version control, beside
+It has no users, no comments and no logs, so a site rebuilt from it has nobody
+to sign in. It does carry each uploaded file, as a `file.*.yml` record with its
+bytes under `files/`, but not the image styles' resized copies. It is what you keep in version control, beside
 the backup.
 
 Export it out of the container and into a repository of its own:

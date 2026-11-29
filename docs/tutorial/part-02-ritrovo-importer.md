@@ -318,9 +318,10 @@ topics.
 
 ## Step 6: Watch it land
 
-Within a few seconds of the restart, `tap_install` has queued the history and
-the kernel's built-in scheduler starts working through it, 100 jobs every 30
-seconds. Count the conferences and the jobs still waiting:
+On the restart, `tap_install` starts queuing the history in batches of up to 50
+conferences, 265 batches over 12 years in the test run, taking about a minute. The kernel's built-in
+scheduler works through the queue at the same time, 100 jobs every 30 seconds.
+Count the conferences and the jobs still waiting:
 
 ```bash
 docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
@@ -329,8 +330,8 @@ docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
   "select count(*) from plugin_queue"
 ```
 
-Run them again every half minute. In the test run the queue started at 85 jobs
-and was empty 1 minute 40 seconds after the restart, with 5,689 conferences in
+Run them again every half minute. In the test run the queue peaked at 161 jobs
+and was empty 1 minute 43 seconds after the restart, with 5,689 conferences in
 the database. Your count will differ a little, because confs.tech changes every
 day.
 
