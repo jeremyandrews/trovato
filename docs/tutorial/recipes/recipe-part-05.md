@@ -1,10 +1,10 @@
 # Recipe: Part 5: Forms and user input
 
 > **Synced with:** `docs/tutorial/part-05-forms-and-input.md`
-> **Sync hash:** e1011f59
+> **Sync hash:** 71ae8466
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
@@ -62,7 +62,7 @@ The call for papers closes after the conference ends. A CFP cannot close after t
 
 **Verify:**
 
-> Thank you. Trieste Rust Day 2027 has been sent to the editors. It is not on the site yet. Every submission arrives on the Incoming stage and is read by an editor before it is published, so it will not appear in the conference listing, or in search, until one of them has reviewed it.
+> Thank you. Trieste Rust Day 2027 has been sent to the editors. It is not on the site yet. Every submission arrives on the Incoming stage and is read by an editor before it is published, so it will not appear in the conference listing, or in search, until one of them has reviewed it. Nobody will chase you for more detail: if something is missing, an editor fills it in.
 
 ---
 
@@ -89,15 +89,15 @@ Carol gets "Page not found" at the submission's `/item/{id}`.
 
 ### 2.2 Alice promotes it
 
-`[UI]` Sign in as `editor_alice` and open **Content** (`/admin/content`). Click the submission's title, then the form's **View** tab; do not save the edit form. Back on the list, tick its row, choose **Move selected to stage**, target **Curated**, and apply.
+`[UI]` Sign in as `editor_alice` and open **Content > Content** (`/admin/content`). Click the submission's title, then the form's **View** tab; do not save the edit form. Back on **Content > Content**, tick its row, choose **Move selected to stage**, target **Curated**, and click **Apply**.
 
 **Verify:** The submission is the top row, author `viewer_carol`, status **Unpublished**. The View page shows the description as escaped text in one paragraph, and the CFP badge. The move says "Done: 1 item moved."
 
 ### 2.3 Bob makes it public
 
-`[UI]` Sign in as `publisher_bob`, open **Content**, filter on `Trieste Rust Day 2027`, and tick the row. Apply two bulk actions:
+`[UI]` Sign in as `publisher_bob`, open **Content > Content**, filter on `Trieste Rust Day 2027`, and tick the row. Apply two bulk actions, each with **Apply**:
 
-1. **Move selected to stage**, target **Live**.
+1. **Move selected to stage**, target **Live**. The list forgets its filter after each action, so filter and tick the row again.
 2. **Publish selected**.
 
 Open the submission's address in the private window, then `/cfps`.
@@ -165,7 +165,7 @@ CFP Open — 92 days left
 
 ### 4.3 The date check that only logs
 
-`[UI]` As `admin`, edit a conference, set its **CFP End Date** after its **End Date**, and save. Open **Reports > Recent log messages** (`/admin/reports/log`). Then put the date back and save.
+`[UI]` As `admin`, edit an imported conference that has a call for papers, such as Appdevcon (not your submission), set its **CFP End Date** after its **End Date**, and save. Open **Reports > Recent log messages** (`/admin/reports/log`). Then put the date back and save.
 
 **Verify:** The save succeeds. The log has a warning of this form:
 
@@ -183,6 +183,6 @@ saving "Appdevcon" anyway: The call for papers closes on 2027-12-31, after the c
 
 ## Step 5: Kernel form features
 
-`[UI]` As `admin`, open `/admin/content/add/conference`. Send it empty, then leave the form with **Cancel**.
+`[UI]` As `admin`, open `/admin/content/add/conference`, then leave the form with **Cancel**.
 
-**Verify:** **Conference Name**, **Start Date** and **End Date** are marked required. Sent empty, the form comes back with "Title is required.", "Start Date is required." and "End Date is required.", at the top and under each field. **Publishing options** has **Promoted to front page**, **Sticky at top of lists**, **Authored by** and **Authored on (UTC)**. The **Moderation state** box replaces **Published**, and there is no **Move to stage**. **Preview** is offered.
+**Verify:** **Conference Name**, **Start Date** and **End Date** are marked required. The browser stops an empty send; a request sent empty past the browser's check comes back with "Title is required.", "Start Date is required." and "End Date is required.", at the top and under each field. **Publishing options** has **Promoted to front page**, **Sticky at top of lists**, **Authored by** and **Authored on (UTC)**. The **Moderation state** box takes the place of **Published**, and there is no **Move to stage**. **Preview** is offered.

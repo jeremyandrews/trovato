@@ -1,10 +1,11 @@
 # Part 3: Look and feel, and finding a conference
 
 At the end of Part 2 the site had thousands of conferences and Ritrovo's
-templates already drawing them. You find out which file draws which page, so
-you can look at any screen of the site and know where it comes from. You give a conference a speaker and a logo, find conferences by topic, country and
-city, place a tile of your own, and see how the front page is chosen. By the end
-a visitor sees a conference site, and can find a conference near them or on a
+templates already drawing them. You find out which file draws which page, so you
+can look at any screen of the site and know where it comes from. You give a
+conference a speaker and a logo, find conferences by topic, country and city,
+place a tile of your own, and see how the front page is chosen. By the end a
+visitor sees a conference site, and can find a conference near them or on a
 subject they care about.
 
 | | |
@@ -21,8 +22,9 @@ sees.
 
 From the top: the header with the brand and the main menu (Conferences,
 Speakers, Call for Papers, Topics, Similar), the introduction "Find your next
-conference", three buttons, six "Upcoming conferences" cards, then four tiles:
-Conferences This Month, CFPs Closing Soon, Topic Cloud and Recent Comments.
+conference", an empty "Comments" section (Part 6 turns it off), three buttons,
+six "Upcoming conferences" cards, then four tiles: Conferences This Month, CFPs
+Closing Soon, Topic Cloud and Recent Comments.
 
 ## Step 1: Which file draws what
 
@@ -62,15 +64,15 @@ The ones this part reads:
 ### Suggestions
 
 For each thing it draws, the kernel builds a list of template names, most
-specific first, and uses the first one that exists. These lists are called
-suggestions.
+specific first, and uses the first one that exists. The kernel calls these
+lists suggestions.
 
 | What | Suggestions, in order |
 | :- | :- |
-| An item | `elements/item--{type}--{id}`, `elements/item--{type}`, `elements/item` |
+| An item | `elements/item--{type}--{id}.html`, `elements/item--{type}.html`, `elements/item.html` |
 | A gather | `gather/query--{query_id}.html`, `gather/query--{format}.html`, `gather/query.html` |
-| A page | `page--{path, with / as --}`, `page--admin` (admin paths only), `page` |
-| A tile | `elements/tile--{type}--{machine_name}`, `elements/tile--{type}` |
+| A page | `page--{path, with / as --}.html`, `page--admin.html` (admin paths only), `page.html` |
+| A tile | `elements/tile--{type}--{machine_name}.html`, `elements/tile--{type}.html` |
 
 So the kernel draws a conference with `elements/item--conference.html`, because
 no file names one conference by its id. The `/conferences` listing is the gather
@@ -78,17 +80,17 @@ no file names one conference by its id. The `/conferences` listing is the gather
 `gather/query--ritrovo.upcoming_conferences.html` draws it. `/topics` would use
 `page--topics.html` if one existed, and otherwise `page.html`.
 
-`page--front.html` applies only to the
-kernel's own front page, the list of promoted items. Ritrovo's front page is an
-item (Step 7), and an item's page is drawn under the path `/item/{uuid}`, so its
-page suggestion is `page--item--{uuid}`. Ritrovo has a file of that name. Its
-first line is all the code; the rest is a comment:
+`page--front.html` applies only to the kernel's own front page, the list of
+promoted items. Ritrovo's front page is an item (Step 7), and an item's page is
+drawn under the path `/item/{uuid}`, so its page suggestion is
+`page--item--{uuid}.html`. Ritrovo has a file of that name. Its first line is
+all the code; the rest is a comment:
 
 ```text
 {% extends "page--front.html" %}
 ```
 
-That file is the whole trick: it gives the welcome item the front page layout.
+That one line gives the welcome item the front page layout.
 
 ### What a template is given
 
@@ -114,21 +116,10 @@ The kernel reads templates once, at start. After you change one, restart the
 kernel to see the change.
 
 A template that does not parse stops the kernel from starting, and the log names
-the file and the spot. With a missing `}` in an item template, the start ends
-with:
+the file, the line and the column.
 
-```text
-Caused by:
-    0: failed to load templates from the search path
-    1: template /bad/elements/item--conference.html does not parse: --> 1:38
-         |
-       1 | {% if item.title %}<h1>{{ item.title }</h1>
-         |                                      ^---
-         |
-         = expected `or`, `and`, `not`, `<=`, `>=`, `<`, `>`, `==`, `!=`, `+`, `-`, `*`, `/`, `%`, a filter, or a variable end (`}}`)
-```
-
-A template that parses but fails while drawing behaves by kind. A gather
+What a template does when it parses but fails while drawing depends on its
+kind. A gather
 template logs `gather template render failed`. An item template logs nothing:
 the kernel prints the item's title as a heading and an unstyled list of its
 fields instead. If a page of yours turns into a plain field list, look for an
@@ -136,17 +127,19 @@ error in its item template.
 
 ## Step 2: The conference page
 
-Visit a seed conference. In the test run, Codemotion Roma 2026 was at
-`/item/031e0e55-59d2-4f4c-a2e2-81c50bce5b62`. You can also click any card on
-`/conferences`, but the seed's Italian conferences are the ones with speakers.
+Visit a seed conference. Codemotion Roma 2026 is at
+`/item/031e0e55-59d2-4f4c-a2e2-81c50bce5b62` on every Ritrovo site. You can also
+click any card on `/conferences`, but the seed's Italian conferences are the
+ones with speakers.
 
 ![A conference page: topic breadcrumb, dates and place, topic pill, speakers](images/part-03/conference-page.png)
 
 Open `docs/tutorial/templates/elements/item--conference.html` beside it and read
 down the page:
 
-- **The breadcrumb**, "Home › Web Platform › Codemotion Roma 2026", is built from
-  the conference's first topic and the topic tree. It carries the class
+- **The breadcrumb**, "Home › Web Platform › Codemotion Roma 2026": the
+  template builds it from the conference's first topic and the topic tree. It
+  carries the class
   `breadcrumb--topics`, and when `page.html` sees that class in the content it
   leaves out the kernel's own breadcrumb, which would say "Home › Conference ›
   Codemotion Roma 2026".
@@ -154,7 +147,7 @@ down the page:
 - **Dates, place and language**: `field_start_date` and `field_end_date`, then
   `field_city` and `field_country`, "Online" when `field_online` is set, and
   `field_language` in capitals as a badge.
-- **The CFP badge** is worked out in the template from `field_cfp_end_date` and
+- **The CFP badge**: the template works it out from `field_cfp_end_date` and
   today's date: "CFP Open" with the days left, then "CFP Closing" in the last 14
   days, "CFP Urgent" in the last 7, and "CFP Closes Today!".
 - **The topic pills** come from the topic terms.
@@ -162,9 +155,10 @@ down the page:
   "Submit a Talk ↗", the CFP deadline and a schedule PDF follow, each drawn only
   when the conference has it. A "Similar conferences" link is always there.
   Your Part 1 summaries do not show: the template prints a summary only when it
-  is a plain string, and the kernel's form stores it with its text format (Part
-  5, Step 3).
-- **Speakers** close the page.
+  is a plain string, and the kernel's form stores it with its text format
+  (Part 5, Step 3).
+- **Speakers** close the conference's own part of the page. Under it the kernel
+  adds a Comments section, which Part 6 sets up.
 
 The logo shows how a file reaches a page. A File field stores only a file's id.
 The kernel looks the file up and hands the template its public URL and its
@@ -223,13 +217,14 @@ The comment at the top of that file gives the reason: "One place says who spoke
 where, so the two cannot disagree."
 
 Give your own conference a speaker. Sign in as `admin` in your normal window,
-open **Content** (`/admin/content`), type `RustConf 2027` in **Title contains**,
-click **Filter**, then **Edit RustConf 2027**.
+open **Content > Content** (`/admin/content`), type `RustConf 2027` in **Title
+contains**, click **Filter**, then **Edit RustConf 2027**.
 
 1. Find **Speakers**. Its box says "Search Speaker...".
 2. Type `Ada`. After two letters the box looks up speakers, and offers **Ada
    Okonkwo**. Click it.
-3. Leave **Move to stage** on "Stay on Live".
+3. Leave **Move to stage** on "Stay on Live". Stages are Part 4's subject;
+   Live is the public one.
 4. Click **Save**.
 
 ```text
@@ -369,14 +364,12 @@ In the test run, `/location/Germany` showed 5 cards and
 `/location/Germany/Munich` showed 2. These pages have rough edges:
 
 - The match is exact. `/location/germany` shows nothing.
-- Country is free text, and the sources disagree: the seed writes `IT`, confs.tech
-  writes `Germany`, `U.S.A.` and `U.K.`, and your Part 1 conferences say
-  `United States`. Each spelling is its own listing.
-- Nothing on the site links to these pages. The conference page and the cards
-  print the city and country as plain text.
-- The line under the heading, "Upcoming conferences filtered by country and city
-  (from URL path segments)", is the gather's `description`, written for
-  developers and shown to visitors.
+- Country is free text, and the sources disagree: the seed writes `IT`,
+  confs.tech writes `Germany`, `U.S.A.` and `U.K.`, and your Part 1 conferences
+  say `United States`. Each spelling is its own listing.
+- Nothing on the site links to these pages.
+- The line under the heading is the gather's `description`, written for
+  developers and shown to visitors. The topic pages show theirs too.
 
 ## Step 5: Regions, tiles and menus
 
@@ -433,7 +426,7 @@ Content bottom. It has no Navigation, and the kernel draws no content top or
 bottom region. Do not save the Upcoming conferences tile from this form: it
 would move to Sidebar.
 
-### Two tiles that are not what they look like
+### The Search tile and the five data tiles
 
 **Search.** The header shows the word "Search" and no box to type in. The tile's
 body in `tile.0193a5a0-0003-7000-8000-000000000004.yml` is a form:
@@ -454,8 +447,8 @@ prints it, `full_html` included, and that cleaning removes `form`, `input` and
 goes to `/search`, which Part 9 explains.
 
 **The five data tiles.** Conferences This Month, CFPs Closing Soon, Topic Cloud,
-Recent Comments and Upcoming conferences look like lists from the database, and
-they are, but they are `custom_html` tiles. `ritrovo_importer` rewrites their
+Recent Comments and Upcoming conferences show lists from the database, but they
+are `custom_html` tiles. `ritrovo_importer` rewrites their
 bodies on every cron run, from `plugins/ritrovo_importer/src/tiles.rs`:
 
 ```rust
@@ -483,9 +476,9 @@ gather as the visitor and lists its first rows. Try it with a tile of your own:
 
 Reload the front page in the private window. A Speakers tile lists Ada Okonkwo,
 Bruno Sala and Chiara Ferri, each a link to the speaker's page, and a "More"
-link to `/speakers`, the gather's canonical URL. The kernel draws it with its own
-`elements/tile--gather_query.html`, the template its suggestion falls back to.
-The tile has no path rule, so it shows beside every public page, conference
+link to `/speakers`, the gather's canonical URL. The kernel draws it with its
+own `elements/tile--gather_query.html`, the template its suggestion falls back
+to. The tile has no path rule, so it shows beside every public page, conference
 pages included.
 
 ![A gather tile of your own, listing three speakers](images/part-03/tile-speakers.png)
@@ -522,7 +515,7 @@ API documentation, Data sources and Privacy. "API documentation" points at
 Give RustConf 2027 a logo. You need an image file on your machine, a PNG or JPEG
 under 10 MB.
 
-1. Open **Edit RustConf 2027** again, from **Content**.
+1. Open **Edit RustConf 2027** again, from **Content > Content**.
 2. Under **Logo**, choose your file with the file button. The upload starts at
    once. When it finishes, a preview of the image and a **Remove** button
    appear.
@@ -534,19 +527,20 @@ nothing uses after six hours.
 
 Visit `/conferences/rustconf-2027`. The logo sits under the dates and the
 badges, above the links. Your file has no alternative text yet, so the template
-wrote its fallback:
+wrote its fallback. Inspect the logo in the browser's developer tools:
 
 ```text
 <img src="/files/2026/11/…_logo.png" alt="RustConf 2027 logo" loading="lazy">
 ```
 
 Your path differs: the kernel files uploads by year and month and gives each a
-unique name.
+unique name. View Source writes each `/` in the address as `&#x2F;`, the
+template's escaping.
 
-Open **Content > Files** (`/admin/content/files`): "Every uploaded file, with its
-details and alternative text." Your file is listed with its type, size, owner
-and the Status Permanent. Click **View** followed by your file's name, on its
-row.
+Open **Content > Files** (`/admin/content/files`): "Every uploaded file, with
+its details and alternative text." Your file is listed with its type, size,
+owner and the Status Permanent. Click **View** followed by your file's name, on
+its row.
 
 ![A file's page, with its alternative text and details](images/part-03/file-detail.png)
 
@@ -559,8 +553,8 @@ open **Reports > Accessibility**
 1 image has no text alternative. A screen reader says nothing useful for it, and nothing shows if it fails to load.
 ```
 
-Under it, the link "Add a text alternative to" and your file's name leads back
-to the file's page. Type a description of the image
+Under it, a link that reads "Add a text alternative to" followed by your file's
+name leads back to the file's page. Type a description of the image
 in **Alternative text**, such as `RustConf logo`, and click **Save**. Reload the
 conference page. The `alt` is now your text, because the template
 prefers the file's alternative text to its fallback. The accessibility report
@@ -569,9 +563,9 @@ says "Every image has a text alternative."
 ### Image styles
 
 The kernel can serve a resized copy of any uploaded image. The plugin
-`trovato_image_styles` is enabled on your site and defines three styles: `thumbnail`
-(cropped to 100x100), `medium` (500 wide) and `large` (1000 wide). A style's
-copy is at:
+`trovato_image_styles` is enabled on your site and defines three styles:
+`thumbnail` (cropped to 100x100), `medium` (500 wide) and `large` (1000 wide). A
+style's copy is at:
 
 ```text
 /files/styles/{style}/{path}
@@ -586,8 +580,9 @@ The styles are rows the plugin installs. There is no screen to change them. The
 plugin registers a link to `/admin/config/image-styles`, which **Structure >
 Menus** lists under "Plugin-registered navigation", and that address answers
 "Page not found". Ritrovo's templates use no style. In a template of
-your own, the kernel's `responsive_image` filter writes an `<img>` with `w400`,
-`w800` and `w1200` copies in its `srcset`.
+your own, the kernel's `responsive_image` filter writes a `<picture>` whose
+`<img>` lists `w400`, `w800` and `w1200` copies in its `srcset`, with AVIF and
+WebP sources beside it.
 
 ## Step 7: The front page
 
@@ -599,10 +594,11 @@ key: site_front_page
 value: /item/7c1d4c55-2d39-4b4a-9a3e-0b1f6a2c9e06
 ```
 
-That item is the seed page "Find your next conference". Its body is the introduction
-you saw at the top of `/`. Because it is an item, `page--item--7c1d….html` draws
-it with `page--front.html` (Step 1), which puts the intro first, then the
-navigation region's Upcoming conferences, then the sidebar tiles as a grid.
+That item is the seed page "Find your next conference". Its body is the
+introduction you saw at the top of `/`. Because it is an item,
+`page--item--7c1d….html` draws it with `page--front.html` (Step 1), which puts
+the intro first, then the navigation region's Upcoming conferences, then the
+sidebar tiles as a grid.
 
 The same setting is on **Configuration > Site settings** (`/admin/config/site`),
 in the **Front page** section, as **Default front page**:
@@ -620,6 +616,9 @@ Try it. Set it to `/conferences` and click **Save settings**:
 Done: Settings saved successfully.
 ```
 
+The page also warns that the session cookie is not Secure. That is
+`COOKIE_SECURE=never` from Part 1, and Part 8 explains it.
+
 Reload `/` in the private window. It shows "Upcoming Conferences", the full
 listing with its filters, at the address `/`. The front page layout is gone,
 because the path is no longer the welcome item. Set it to `/no/such/path` and
@@ -631,8 +630,8 @@ Front page /no/such/path does not resolve: this site answers 404 Not Found there
 
 Put it back to `/item/7c1d4c55-2d39-4b4a-9a3e-0b1f6a2c9e06` and save. The
 comments in `variable.site_front_page.yml` and `page--front.html` say that a
-front page other than an item is answered with a redirect. On this kernel it is
-served in place, as you saw.
+front page other than an item is answered with a redirect. This kernel serves
+it in place, as you saw.
 
 A change on this form, like your speaker tile, lives in your database. The
 next `config import` of `demo/config` puts `site_front_page` back to what the
@@ -646,8 +645,9 @@ see [Building your first site](../building-your-first-site.md).
 
 > **Do it this way.** Make every list a gather, and show it in a region with a
 > `gather_query` tile, not a body rewritten by cron. Give each thing a template
-> by its suggestion name, and keep markup in templates, not in config
-> ([Part 10: tiles, gathers and templates](part-10-best-practices.md#tiles-gathers-and-templates)).
+> by its suggestion name, and keep markup in templates, not in config ([Part 10:
+> tiles, gathers and
+> templates](part-10-best-practices.md#tiles-gathers-and-templates)).
 
 [Part 4](part-04-editorial-engine.md) puts people and stages between the
 importer and the public: nothing goes Live until someone checks it.

@@ -124,12 +124,13 @@ raw_sql = true
     the current and next year for the next five topics, and skips files that
     have not changed since the last fetch.
   - `tap_queue_info` and `tap_queue_worker` declare a work queue and process one
-    job from it: one topic's conferences, checked and written.
+    job from it: up to 50 conferences of one topic and year, checked and
+    written.
   - `tap_perm`, `tap_menu` and `tap_api` add the importer's permissions (the
     conference permissions and `administer conference import`), two admin
     screens and two JSON endpoints, and the code that answers them.
-- **`[migrations]`** are SQL files the kernel runs, once each, when the plugin is
-  enabled. The importer's first one creates a table for its own state.
+- **`[migrations]`** are SQL files the kernel runs, once each, when the plugin
+  is enabled. The importer's first one creates a table for its own state.
 - **`[capabilities]`** is what the plugin may reach. The kernel hands it
   exactly the host interfaces listed, and nothing else: here the database, the
   network, logging, the queue and the user directory.
@@ -222,7 +223,8 @@ ritrovo_notify       1.2.0        disabled       no            1
 ```
 
 All six Ritrovo plugins are there, among the kernel's own, and all six are
-disabled. `./trovato` is the kernel's command line. It lives in the image at
+disabled. The list is not sorted, so the order changes from run to run.
+`./trovato` is the kernel's command line. It lives in the image at
 `/app/trovato`, and `docker exec` runs it inside the container you started, with
 the same database settings.
 
@@ -256,14 +258,16 @@ docker exec ritrovo-kernel ./trovato plugin enable ritrovo_notify
 docker restart ritrovo-kernel
 ```
 
-The command line prints a reminder:
+The command line confirms it and prints a reminder:
 
 ```text
+Plugin 'ritrovo_notify' enabled.
 Note: if the server is running, restart it for CLI changes to take effect.
 ```
 
 A plugin you enable from the command line starts working on the server's next
-start. Run the dry run again, then the real import:
+start. Run the dry run again, then the real import. The dry run now ends with
+`Would import 115 config entities` and the same list as below:
 
 ```bash
 docker exec ritrovo-kernel ./trovato config import /ritrovo/demo/config --dry-run
@@ -284,6 +288,7 @@ Imported 115 config entities (/ritrovo/demo/config)
   tile: 9
   url_alias: 10
   variable: 12
+Running servers have dropped their cached copies; the next request reads the database.
 ```
 
 The import took two seconds. It replaced your `conference` type with Ritrovo's,
@@ -292,8 +297,8 @@ every value, because you used the same machine names. Your `/conferences` alias
 now points at Ritrovo's gather, `ritrovo.upcoming_conferences`.
 
 The import reads only the files in the directory it is given, not the folders
-inside it. Ritrovo's sample content is in two such folders, imported in the next
-step.
+inside it. Ritrovo's sample content is in two such folders, which you import in
+the next step.
 
 ## Step 5: Turn on the rest
 
@@ -341,11 +346,14 @@ day.
 
 Sign in as `admin` and open **Reports > Cron** (`/admin/reports/cron`). The last
 run lists every task it ran, including `tap_cron:ritrovo_importer` and
-`tap_queue_worker`, and the **Built-in scheduler** panel says where the interval
-comes from:
+`tap_queue_worker`. The **Built-in scheduler** panel says it is on, and that
+`CRON_INTERVAL_SECS` sets it:
 
 > On: this server calls cron on its own every 30 seconds, with no external
 > caller needed.
+>
+> Set by the CRON_INTERVAL_SECS environment variable, which overrides the site
+> setting. Change or unset it and restart to change this.
 
 ![The cron report: the last run's tasks and the built-in scheduler](images/part-02/cron-report.png)
 
@@ -362,13 +370,15 @@ what it imported, newest start date first, with the source id it matches on.
 
 ![The importer's status screen](images/part-02/importer-status.png)
 
-- **Last import run** is a Unix timestamp. The importer fetches again once 86,400
-  seconds (a day) have passed.
+- **Last import run** is a Unix timestamp. The importer fetches again once
+  86,400 seconds (a day) have passed.
 - **Topics per cron cycle** and **Next topics**: once a day the importer fetches
-  the next five of confs.tech's 25 topics (this year and next), so every topic is
-  fetched again every five days.
+  the next five of confs.tech's 25 topics (this year and next), so every topic
+  is fetched again every five days.
 - **Cached ETags**: one per file already fetched. A file that has not changed
   since is skipped.
+- **Feeds with no topic term** names the confs.tech topics that have no term in
+  Ritrovo's category. Their conferences arrive with no topic.
 - **Jobs waiting in the import queue** reaches 0 when the import is done.
 
 The note at the bottom of the screen, "There is no internal scheduler", was
@@ -403,8 +413,13 @@ incoming|5645
 The importer puts every conference on **Incoming**, a stage the public never
 sees. Ritrovo's configuration defines four stages, and only **Live** is public.
 So that the site has something to show, `ritrovo_access` moves a few once the
-import settles: the twenty soonest upcoming conferences to Live and the next six
-to **Curated**. It logs the move:
+import settles: the soonest upcoming conferences to Live and the next ones to
+**Curated**, about three to one, up to 60 and 20. In the test run, with 26
+upcoming, that was 20 and 6. It writes the move to the kernel's container log:
+
+```bash
+docker logs ritrovo-kernel 2>&1 | grep 'demo seed'
+```
 
 ```text
 demo seed: published 20, curated 6, of 26 upcoming
@@ -413,19 +428,22 @@ demo seed: published 20, curated 6, of 26 upcoming
 The other Live conferences are your three from Part 1 and the fifteen Italian
 ones from the sample content.
 
-Sign out, or open a private window, and visit `/conferences`. A visitor sees the
+Click **Logout** at the top of a public page, or open a private window, and
+visit `/conferences`. A visitor sees the
 upcoming Live conferences only, with a filter form at the top: **Topic** is the
-category tree, and **Country** suggests every country in the data as you type.
+category tree, **Country** suggests every country in the data as you type, and
+**Online Only** and **Language** narrow the list further.
 
 ![The public conference list with its topic and country filters](images/part-02/conferences.png)
 
 Thousands of conferences sit unseen on Incoming. Moving them through Curated to
 Live, by people with the right role, is Part 4.
 
-> **Do it this way.** Keep configuration in files and import the whole set,
-> dry run first ([Part 10: configuration](part-10-best-practices.md#configuration)).
+> **Do it this way.** Keep configuration in files and import the whole set, dry
+> run first ([Part 10: configuration](part-10-best-practices.md#configuration)).
 > Enable a plugin, then restart, before you import anything that names its
-> permissions. Grant `raw_sql` only to code you would trust with every table.
+> permissions ([roles](part-10-best-practices.md#roles)). Grant `raw_sql` only
+> to code you would trust with all of your content.
 
 [Part 3](part-03-look-and-feel.md) gives Ritrovo its look, and gives visitors
 ways to find a conference near them or on a topic.

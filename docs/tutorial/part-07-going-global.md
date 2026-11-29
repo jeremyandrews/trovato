@@ -1,15 +1,15 @@
 # Part 7: Going global
 
 Many of the conferences on Ritrovo happen in Italy, and their audience reads
-Italian. You see how the site already serves Italian: under the
-`/it/` prefix, with Italian text for fifteen conferences and the front page, at
+Italian. Now you see how the site already serves Italian: under the `/it/`
+prefix, with Italian text for fifteen conferences and the front page, at
 Italian addresses like `/it/conferenze`. Then you translate one of your own
 conferences, give it an Italian address, load Ritrovo's Italian interface
 strings, and learn which words on the page stay English, and why.
 
 | | |
 | :- | :- |
-| You need | Parts 1 to 6 finished |
+| You need | Part 6 finished |
 | Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 20 minutes |
@@ -40,8 +40,8 @@ weight: 1
 ```
 
 The default language has no prefix. Below the table, **Serve the default
-language under its prefix too (/en/...)** is off, so an address that starts
-with `/en/` is sent, permanently, to the same address without it:
+language under its prefix too (/en/...)** is off, so the kernel redirects an
+address that starts with `/en/`, permanently, to the same address without it:
 
 ```bash
 curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
@@ -52,7 +52,7 @@ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 308 http://localhost:3000/conferences
 ```
 
-Leave it off. One address per page in the default language is what you want.
+Leave it off. Keep one address per page in the default language.
 
 ## Step 2: How a request gets its language
 
@@ -86,10 +86,11 @@ under the welcome text.
 ## Step 3: An Italian conference
 
 The fifteen Italian conferences you imported in Part 2 come from
-`demo/config/seed-italian/`. Each conference has three kinds of file there:
-the item, its translation, and two aliases. The item itself is in English, with `field_language: "it"`, which records that the conference is held
-in Italian. Its Italian text is a separate **translation**, one
-`item_translation.*.it.yml` file:
+`demo/config/seed-italian/`. Each conference has four files there: the item,
+its Italian translation, and two aliases. The item itself is in English, with
+`field_language: "it"`, which records that the conference is held in Italian.
+Its Italian text is a separate **translation**, one `item_translation.*.it.yml`
+file:
 
 ```yaml
 item_id: 031e0e55-59d2-4f4c-a2e2-81c50bce5b62
@@ -107,8 +108,8 @@ asked for in Italian, the kernel lays the translation over the item, field by
 field, and shows the item's own value for every field the translation leaves
 out.
 
-The item is in English and its translation in Italian because the kernel applies a
-translation only when the request is not in the default language. Stored the
+The item is in English and its translation in Italian because the kernel applies
+a translation only when the request is not in the default language. Stored the
 other way round, the English text would never be shown. The seed's `README.md`
 explains this under "Why the record is English and the translation Italian".
 
@@ -116,8 +117,8 @@ Open <http://localhost:3000/it/conferenze/rustlab-firenze-2026>.
 
 ![RustLab Firenze 2026 in Italian, with the EN switcher](images/part-07/italian-conference.png)
 
-The description is Italian. The page has a language switcher, **EN**, that links to the
-English page, `/item/{id}`; on the English page it reads **IT** and links
+The description is Italian. The page has a language switcher, **EN**, that links
+to the English page, `/item/{id}`; on the English page it reads **IT** and links
 `/it/item/{id}`. Ritrovo's conference template draws it. Listings and the front
 page have no switcher.
 
@@ -135,18 +136,19 @@ to it, so type the address:
 ![The translations queue, soonest conference first](images/part-07/translations-queue.png)
 
 Each row has the conference's start date, stage, language, a **Translate into
-it** link and an AI draft column. The list is ordered by start date, 50 to a
-page, so EuroRust 2027, in October, may be pages in. Go straight to its
-translate screen instead. You found its id in Part 6:
+it** link and an AI draft column. The list holds upcoming conferences, ordered
+by start date, 50 to a page, so EuroRust 2027, in October, is near the bottom.
+Go straight to its translate screen instead. You found its id in Part 6:
 
 ```bash
 docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where title = 'EuroRust 2027'"
+  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
 ```
 
 Open `http://localhost:3000/admin/content/<that id>/translate/it`. **Translation
 (it): EuroRust 2027** has one box per text field of the conference, each with
-its English under it as "Original: ...". Fill in four:
+its English under it as "Original: ..." (or "The original is empty."). Fill
+in four:
 
 | Field | Value |
 | :- | :- |
@@ -162,8 +164,8 @@ only the Italian text.
 ![The translate screen for EuroRust 2027, each box with its original](images/part-07/translate-screen.png)
 
 Leave the other boxes empty. A box you leave empty is not translated, so the
-page keeps the original: the website and CFP links stay what they are in
-English. Click **Save translation**:
+page keeps the original: the website link stays what it is in English. Click
+**Save translation**:
 
 ```text
 Done: The it translation has been saved.
@@ -171,16 +173,20 @@ Done: The it translation has been saved.
 
 Open <http://localhost:3000/it/conferences/eurorust-2027>. The title is
 "EuroRust 2027 a Parigi", the place "Parigi, Francia", and the **Website ↗**
-link is still there.
+link is still there. The Italian summary shows under the title, though the
+English one does not: the translate screen saves it as a plain string, which is
+what Ritrovo's template prints (Part 5, Step 3).
 
 The description is not on the translate screen. It is a block list, and the
-screen offers text fields only, so an Italian description is written in an
-`item_translation.<id>.it.yml` file like the seed's and imported with `config
+screen offers text fields only, so you write an Italian description in an
+`item_translation.<id>.it.yml` file like the seed's and import it with `config
 import`.
 
 `ritrovo_translate` can also ask an AI provider for draft translations, three
 conferences per cron run, which then show in the Draft column for an editor to
-copy in. It is off until you set it up, and Part 9 covers AI. A draft is never
+copy in. It is off unless the plugin variable `assist_enabled` is `1`, and it
+needs an AI provider. This tutorial leaves it off; Part 9 sets up the
+providers it would call. A draft is never
 published by itself: a person saves the translation on this screen.
 
 ## Step 5: An Italian address
@@ -198,8 +204,9 @@ alias**, and fill in:
 | Alias path | `/conferenze/eurorust-2027` |
 | Language | `it` |
 
-Click **Create alias**. Now <http://localhost:3000/it/conferenze/eurorust-2027>
-is the Italian page, and the old Italian address forwards to it:
+**Language** already holds `en`; replace it with `it`. Click **Create alias**.
+Now <http://localhost:3000/it/conferenze/eurorust-2027> is the Italian page, and
+the old Italian address forwards to it:
 
 ```bash
 curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
@@ -212,9 +219,9 @@ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 
 The alias is `/conferenze/...`, not `/it/conferenze/...`. The kernel removes the
 language prefix and records the language before it looks the alias up, so the
-lookup is for `/conferenze/eurorust-2027` in Italian. An alias stored with
-`/it` in it would never match. Ritrovo's Italian aliases are stored the same
-way; this is the one for the listing:
+lookup is for `/conferenze/eurorust-2027` in Italian. An alias stored with `/it`
+in it would answer only at `/it/it/...`. Ritrovo's Italian aliases are stored
+the same way; this is the one for the listing:
 
 ```yaml
 source: /gather/ritrovo.upcoming_conferences
@@ -253,15 +260,16 @@ Italian. The footer links have no prefix either.
 
 The listing's labels are English: the menu, "Upcoming Conferences", the filter
 form, "View details →", the footer. These are interface strings, the words the
-templates and the kernel write, not the content. Ritrovo has Italian for 54 of
-them in `demo/config/locale/it.po`:
+templates and the kernel write, not the content. Ritrovo has Italian for 54
+interface strings in `demo/config/locale/it.po`, many of them the words on
+this listing:
 
 ```text
 msgid "Conferences"
 msgstr "Conferenze"
 
-msgid "Topics"
-msgstr "Argomenti"
+msgid "Page not found"
+msgstr "Pagina non trovata"
 ```
 
 Load them into the site's catalogue:
@@ -270,26 +278,30 @@ Load them into the site's catalogue:
 docker exec ritrovo-kernel ./trovato locale import --language it /ritrovo/demo/config/locale/it.po
 ```
 
+It prints a log line, then:
+
 ```text
 Imported 54 translations into 'it'.
 Running servers have dropped their cached copies; the next request reads the database.
 ```
 
-The import changes a string only where the kernel draws it through its
-translation function, `t`, and only if `it.po` has it. On this site that is one
-place you can see. Open an address that does not exist,
-<http://localhost:3000/it/pagina-inesistente>. Its heading reads
-`Pagina non trovata`. At <http://localhost:3000/pagina-inesistente> it reads
-`Page not found`. The rest of the page stays English. `it.po` has no Italian
-for the line `Not Found` under the heading or for the link home. The search
-box's words are not drawn through `t`, so its **Search** button stays English,
-although `it.po` translates "Search".
+The import changes a string only where the kernel passes it through its
+translation function (`t` in a template, `i18n::translate` in the kernel's own
+code), and only if `it.po` has it. On this site you can see it in one place: the
+error page. Open an address that does not exist,
+<http://localhost:3000/it/pagina-inesistente>. Its heading, and the title in the
+browser tab, read `Pagina non trovata`. At
+<http://localhost:3000/pagina-inesistente> it reads `Page not found`. The rest
+of the page stays English. `it.po` has no Italian for the line `Not Found` under
+the heading or for the link home. The kernel writes the search box's labels as
+English text, not through `t`, so its **Search** button stays English, although
+`it.po` translates "Search".
 
 Ritrovo's templates write their labels as plain English text, and its menu and
 filter labels are English values in its config. Neither goes through `t`, so
 the import does not reach them.
 
-So on this site, Italian visitors read in Italian:
+On this site, Italian visitors read in Italian:
 
 - each translated conference's title, description and the fields you
   translated;
@@ -298,8 +310,8 @@ So on this site, Italian visitors read in Italian:
 - the error page's heading.
 
 Everything else stays English: the menu, the listing and filter labels, tile
-titles such as "Recent Comments", headings like "Similar conferences" and
-"Comments", and the footer.
+titles such as "Recent Comments", the "Similar conferences" link and the
+"Comments" heading, and the footer.
 
 `config export` writes each imported string as a `locale_string.*.yml` record,
 so the strings move with the rest of the site's configuration.

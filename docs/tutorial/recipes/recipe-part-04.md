@@ -1,10 +1,10 @@
 # Recipe: Part 4: The editorial engine
 
 > **Synced with:** `docs/tutorial/part-04-editorial-engine.md`
-> **Sync hash:** c59ddfc7
+> **Sync hash:** 6d81f3a2
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
@@ -58,7 +58,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 
 ### 1.4 Roles and permissions
 
-`[UI]` Open **People > Roles** (`/admin/people/roles`), then **People > Permissions** (`/admin/people/permissions`), then the **Who can do this?** link at the foot of the permission grid.
+`[UI]` Open **People > Roles** (`/admin/people/roles`), then **People > Permissions** (`/admin/people/permissions`), then the **Who can do this?** link at the foot of the permission grid (shown to someone who may change permissions, such as `admin`).
 
 **Verify:** The roles page shows permission counts `editor` 13, `publisher` 17, `viewer` 2. The grid has one row per permission, one column per role, and a **Declared by** column naming "Kernel" or a plugin. **Who can do this?** says the page needs "administer users" and that no role holds it.
 
@@ -87,7 +87,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 
 ### 3.1 Alice promotes
 
-`[UI]` Sign in as `editor_alice` / `ritrovo-editor-demo`. Open **Content** (`/admin/content`), filter on `Garden City RubyConf`, and tick its row. In **Bulk action** choose **Move selected to stage**, target stage **Curated**, and apply.
+`[UI]` Sign in as `editor_alice` / `ritrovo-editor-demo`. Open **Content > Content** (`/admin/content`), filter on `Garden City RubyConf`, and tick its row. In **Bulk action** choose **Move selected to stage**, target stage **Curated**, and click **Apply**.
 
 **Verify:** Alice's bulk list offers only **Move selected to stage**. The message is:
 
@@ -95,7 +95,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 Done: 1 item moved.
 ```
 
-`[UI]` Filter again (the list forgets its filter after a bulk action), tick the same conference, and move it to **Live**.
+`[UI]` The list forgets its filter after a bulk action. Filter on `Garden City RubyConf` again, tick it, and move it to **Live**.
 
 **Verify:**
 
@@ -105,7 +105,7 @@ Error: 0 items moved. Failed: 1.
 
 ### 3.2 Bob publishes
 
-`[UI]` Sign in as `publisher_bob` / `ritrovo-publisher-demo`, find the conference, and click **Edit Garden City RubyConf**. In **Move to stage**, choose **Live** and click **Save**.
+`[UI]` An open edit form locks its item for three minutes (Step 5), so close a form you do not save before another account opens the same item. Sign in as `publisher_bob` / `ritrovo-publisher-demo`, find the conference, and click **Edit Garden City RubyConf**. In **Move to stage**, choose **Live** and click **Save**.
 
 **Verify:** **Move to stage** offers **Stay on Curated**, **Incoming** and **Live**. The message is:
 
@@ -183,4 +183,4 @@ If Bob saves, the form comes back with "Another editor is editing this item. You
 
 `[UI]` As `admin`, open **Reports > Audit log** (`/admin/reports/audit`).
 
-**Verify:** Each row has a time, user, action, type and id, the address and details. The three accounts and their roles from Step 1, Alice's and Bob's saves, the bulk moves, and Alice's draft with `moderation_state=draft` in its details are listed. A stage move shows as `update item`.
+**Verify:** Each row has a time, user, action, type and id, the address and details. The log lists the three accounts and their roles from Step 1, Alice's and Bob's saves, the bulk moves, and Alice's draft with `moderation_state=draft` in its details. A stage move shows as action `update` on type `item`, with the title, type and status in its details but not the stage.

@@ -1,16 +1,16 @@
 # Recipe: Part 7: Going global
 
 > **Synced with:** `docs/tutorial/part-07-going-global.md`
-> **Sync hash:** cf1d0e6f
+> **Sync hash:** 5eb0eb72
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
 ## Prerequisites
 
-- Parts 1 to 6 finished. Signed in as `admin` / `ritrovo-tutorial-pw`.
+- Part 6 finished. Signed in as `admin` / `ritrovo-tutorial-pw`.
 - Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 
 ---
@@ -82,7 +82,7 @@ Without the header, the same address answers `<html lang="en" dir="ltr">`.
 
 ```bash
 docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where title = 'EuroRust 2027'"
+  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
 ```
 
 `[UI]` Open `http://localhost:3000/admin/content/<that id>/translate/it`. In **Translation (it): EuroRust 2027**, fill in four boxes and leave the rest empty:
@@ -104,7 +104,7 @@ Done: The it translation has been saved.
 
 `[UI]` Open <http://localhost:3000/it/conferences/eurorust-2027>.
 
-**Verify:** The title is "EuroRust 2027 a Parigi", the place "Parigi, Francia", and the **Website ↗** link is still there.
+**Verify:** The title is "EuroRust 2027 a Parigi", the place "Parigi, Francia", and the **Website ↗** link is still there. The Italian summary, `Rust in Europa, due giorni di talk.`, shows under the title.
 
 ---
 
@@ -118,7 +118,7 @@ Done: The it translation has been saved.
 | Alias path | `/conferenze/eurorust-2027` |
 | Language | `it` |
 
-Click **Create alias**.
+**Language** already holds `en`; replace it with `it`. Click **Create alias**.
 
 `[CLI]`
 
@@ -147,8 +147,8 @@ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 docker exec ritrovo-kernel ./trovato locale import --language it /ritrovo/demo/config/locale/it.po
 ```
 
-**Verify:** It prints `Imported 54 translations into 'it'.` and `Running servers have dropped their cached copies; the next request reads the database.`
+**Verify:** After a log line, it prints `Imported 54 translations into 'it'.` and `Running servers have dropped their cached copies; the next request reads the database.`
 
 `[UI]` Open `http://localhost:3000/it/pagina-inesistente`, then `http://localhost:3000/pagina-inesistente`.
 
-**Verify:** The first page's heading reads `Pagina non trovata`, the second `Page not found`. On `/it/conferenze`, the menu, the listing and filter labels, tile titles such as "Recent Comments", headings like "Similar conferences" and "Comments", and the footer stay in English. Translated conference fields and the front page text and its three buttons are in Italian.
+**Verify:** The first page's heading and browser tab title read `Pagina non trovata`, the second's heading `Page not found`. On `/it/conferenze`, the menu, the listing and filter labels and the footer stay in English. On an Italian conference page, such as `/it/conferenze/rustlab-firenze-2026`, the "Recent Comments" tile title, the "Similar conferences" link and the "Comments" heading stay in English too. Translated conference fields and the front page text and its three buttons are in Italian.

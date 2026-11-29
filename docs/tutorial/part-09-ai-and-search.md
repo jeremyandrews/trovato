@@ -4,8 +4,8 @@ Visitors have searched Ritrovo since Part 2. Now you see how that search works
 and tune it, then turn to AI: editors get help writing on the edit
 form, members can ask the site a question, and visitors can find conferences
 like one they already know. AI is the one feature that costs money each time it
-runs, so before anything calls a model you put a budget on every role, and you
-make sure the site sends nothing to a provider while you have no key. You can
+runs, so before anything calls a model you check that every role has a budget,
+and you make sure the site sends nothing to a provider while you have no key. You can
 follow the whole part without a key; where a key changes what you see, the text
 says so.
 
@@ -23,14 +23,14 @@ Open <http://localhost:3000/search?q=rust>, signed in or not.
 ![Search results for "rust"](images/part-09/search-results.png)
 
 On the test site the page said `5 results for "rust"`: Trieste Rust Day 2027,
-the conference you added in Part 5, then RustLab Firenze 2026, RustConf 2027,
-EuroRust 2027 and the About Ritrovo page. Yours depends on which conferences
-are Live today.
+the conference you added in Part 5, then RustConf 2027, RustLab Firenze 2026,
+EuroRust 2027 and the About Ritrovo page. The API, below, ranks RustLab above
+RustConf. Yours depends on which conferences are Live today.
 
 The administrator gets the same results, although dozens of conferences on
-Incoming have "rust" in their name. Search shows what is on Live, or, for
-someone who holds `use stages`, the stage their session is working in. It never
-mixes in the internal stages.
+Incoming have "rust" in their name. Search shows what is on Live. The one
+exception is a holder of the `use stages` permission who has switched their
+session to another stage: they see that stage, with Live beneath it.
 
 ### Who may search
 
@@ -60,8 +60,11 @@ curl -s 'http://localhost:3000/api/v1/search?q=rust'
   `/static/pagefind/` and searches as you type. A change reaches it at the next
   cron run, within 300 seconds now.
 
-Both layers read each item as it is stored, not its translations. A word that is
-only in Part 7's Italian translation, such as `Parigi`, finds nothing.
+Both layers read an item's own title and fields, not its translations. A word
+that is only in Part 7's Italian translation, such as `Parigi`, finds nothing.
+The server search stems every item as English, whatever its language, so it
+finds Italian text stored on an item only by its exact words. The browser layer
+stems an item in the item's own language.
 
 The Pagefind index is a set of static files, so anyone can download it whatever
 the `search content` permission says. The kernel puts in it only what an
@@ -77,28 +80,32 @@ docker exec ritrovo-kernel ./trovato search rebuild
 A full search index rebuild will run at the next cron run (if the trovato_search plugin is installed).
 ```
 
-The next cron run logs `search index: full build reason=a full rebuild was requested`.
+Within 300 seconds, `docker logs ritrovo-kernel` shows `search index: full
+build reason=a full rebuild was requested`.
 
 ### Field weights
 
-Go to **Structure > Content types**, and open **Conference**'s search settings
-(`/admin/structure/types/conference/search`).
+Go to **Structure > Content types**, click **Manage fields of Conference**, then
+**Search config** (`/admin/structure/types/conference/search`).
 
 ![Search configuration for the conference type, with each field's weight](images/part-09/field-weights.png)
 
 Each text field (Text or TextLong) has a weight, from A (highest) to D. The
 title is always A. Ritrovo sets **Description** (a Blocks field) to B and
 **City** and **Country** to C, in its `search_field_config.*.yml` files.
-Neither search layer reads a Blocks field unless it has a weight, so the B is
-what brings the description in. Even then, both layers read only a plain text
-value. A description stored as blocks, from the block editor or from Ritrovo's
-seed files, has none, so its words are not searched. Part 5's submission form
-saves the description as plain text, so Trieste Rust Day 2027's description is
-searched at B: `paragraph` finds it. One more file weights `field_topic_names` at C: the importer's
-cron writes the names of a conference's topics under that key, and since it is
-not a declared field, the table does not show it. Every other text field is
-searched at D, the default, and that includes **Editor Notes** and **Source ID**. Dates,
-booleans, files and the speakers reference are not text and are not searched.
+Neither search layer reads a Blocks field without a weight; the B brings the
+description in. Even then, both layers read only a plain string. A description
+stored as blocks, from the block editor or from Ritrovo's seed files, has none,
+and its words are not searched. Part 5's submission form saves the description
+as a plain string, so Trieste Rust Day 2027's description is searched at B:
+`paragraph` finds it. One more file weights `field_topic_names` at C: the
+importer's cron writes the names of a conference's topics under that key, and
+since it is not a declared field, the table does not show it. Every other text
+field is searched at D, the default, and that includes **Editor Notes** and
+**Source ID**. So a visitor's search can find a Live conference by words in its
+editor notes, though the result does not show them; write nothing there you
+would not publish. Dates, booleans, files and the speakers reference are not
+text and are not searched.
 
 To weight a field that has none, choose it under **Weight a field**, pick B, C
 or D, and click **Set weight**. To change a weight, first click **Remove the
@@ -109,9 +116,9 @@ out of search, or its comments.
 ### What people search for
 
 **Reports > Search report** (`/admin/reports/search`) shows the searches of the
-last 7, 30 or 90 days, the top queries, and the ones that found nothing, which
-tell you what visitors look for and do not find. It keeps a count per day, not
-who searched, strips email addresses and long numbers, and keeps 90 days.
+last 7, 30 or 90 days, the top queries, and the ones that found nothing. It
+stores a count per day and not who searched, strips email addresses and long
+numbers, and holds the last 90 days.
 Searches in the browser layer are counted too.
 
 ![The search report, with "rust" at the top](images/part-09/search-report.png)
@@ -147,18 +154,17 @@ kernel's environment.
 
 ### What the site sends with no key
 
-Both providers are **Enabled**, as Ritrovo ships them, and the kernel calls an
+Part 8 showed the site log filling with 401s from the embedding provider. Both
+providers are **Enabled**, as Ritrovo ships them, and the kernel calls an
 enabled provider whether or not its key is set. Every item you saved through the
-kernel since Part 2 queued a job that asks OpenAI for the item's embedding.
-Cron sends the item's text, gets a 401, and tries again later. Go to **Reports >
-Recent log messages**, type `AI provider` in **Message contains**, and click
+kernel since Part 2 queued a job that asks OpenAI for the item's embedding: a
+list of numbers that places the item's text by meaning, so that similar texts
+sit close together. Cron sends the item's text, gets a 401, and tries again
+later, up to five times for each save. To see only these rows, go to **Reports
+> Recent log messages**, type `AI provider` in **Message contains**, and click
 **Filter**:
 
 ![The site log filtered to AI provider failures](images/part-09/site-log-ai.png)
-
-```text
-services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding provider=0193a5a0-0005-7000-8000-000000000002
-```
 
 It costs nothing, since the provider refuses the request. But your content
 leaves the site, to a provider you have no account with, and the log fills.
@@ -170,7 +176,8 @@ Until you have a key, turn both providers off:
 
 Both now show **Disabled**. The kernel never picks a disabled provider, so
 every AI feature answers "not available" without a request leaving the site.
-The embedding jobs already queued are dropped at their next try. The items
+The kernel drops the embedding jobs already queued at their next try. Each
+refusal is still logged, as a warning `Service unavailable`. The items
 stay waiting, and only the backfill in Step 4 queues them again.
 
 While the providers are off:
@@ -179,13 +186,16 @@ While the providers are off:
   click **Save defaults** now; leave chat on Anthropic and embeddings on OpenAI
   for when you turn them back on.
 - Ritrovo's file sets `enabled: true`. If you import `demo/config` again, the
-  providers are back on.
+  providers are back on. So is everything else the set names: its role files
+  list their permissions, so the import revokes the moderation permissions you
+  granted in Part 4, and its `conference` type turns moderation off. Keep such
+  changes in your own config set (Part 8) and import that.
 
 ### The Test button
 
-Each provider has a **Test** button, **Test Anthropic** and **Test OpenAI**. It asks the provider for its list of
-models, which costs nothing. With no key, the **Connection Test Result** panel
-shows the provider's refusal:
+Each provider has a **Test** button, **Test Anthropic** and **Test OpenAI**. It
+asks the provider for its list of models, which costs nothing. With no key, the
+**Connection Test Result** panel shows the provider's refusal:
 
 ```text
 ❌ HTTP 401 Unauthorized: {"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"},...
@@ -196,7 +206,8 @@ The test goes out even for a disabled provider, since you asked for it.
 ### Adding a key
 
 When you have a key, add it to the env file from Part 8, by the variable name
-the provider screen shows. Add a line only for a key you have:
+the provider screen shows. Run these from inside your `ritrovo/` checkout, as
+in Part 8. Add a line only for a key you have:
 
 ```bash
 echo 'RITROVO_ANTHROPIC_API_KEY=sk-ant-...' >> ../ritrovo.env
@@ -211,8 +222,8 @@ The environment is fixed when a container is created, so create the kernel
 again with the `docker rm -f ritrovo-kernel` and `docker run` from Part 8,
 Step 1, unchanged. The provider screen then says `(set)` for each key you added.
 Edit that provider, check **Enabled**, save, and click **Test Anthropic** (or
-**Test OpenAI**). A working key
-answers `✅ Connected successfully (HTTP 200 OK)`.
+**Test OpenAI**). A working key answers `✅ Connected successfully (HTTP 200
+OK)`.
 
 Never put a key in a file in the Ritrovo checkout, in a commit or in a config
 set. The checkout is mounted into the container and Ritrovo's repository is
@@ -220,8 +231,8 @@ public.
 
 ## Step 3: Budgets
 
-Before any member can spend money, set how much. Go to **Extend > AI budgets**
-(`/admin/system/ai-budgets`).
+Before any member can spend money, check how much they may spend. Go to
+**Extend > AI budgets** (`/admin/system/ai-budgets`).
 
 ![AI Token Budgets: the per-role grid for both providers](images/part-09/ai-budgets.png)
 
@@ -250,12 +261,14 @@ value:
       publisher: 100000
 ```
 
-and the same three lines for OpenAI. The grid has a column **authenticated**
-beside **authenticated user**. The first is not a role you can give anyone: it
-is the kernel's name for every signed-in member, so the 20,000 covers everyone
-who signs in, and an editor or publisher gets the higher line. A member gets the
-highest limit among their roles. The administrator is a flag on the account, not
-a role, so your own calls count against the `authenticated` line.
+and the same three lines for OpenAI, then a `plugin_defaults` line that caps
+Ritrovo's translation drafts at 20,000 tokens a day. The grid has a column
+**authenticated** beside **authenticated user**. The first is not a role you can
+give anyone: it is the kernel's name for every signed-in member, so the 20,000
+covers everyone who signs in, and an editor or publisher gets the higher line. A
+member gets the highest limit among their roles. The administrator is a flag on
+the account, not a role, so your own calls count against the `authenticated`
+line.
 
 Give every role that can call AI a line, because a role with no line and no
 `authenticated` line is unlimited. Never put `0` on a role unless you mean
@@ -276,10 +289,10 @@ blank to use the role's.
 
 What the budget does not cover: embeddings. No budget limits them, because the
 kernel makes them for itself. They are still logged, and with a key they count
-in the per-provider usage totals, but not under any user. Ritrovo measured a full embedding of its 5,698
-items at under 0.013 USD, and a similar-conference search at about two
-millionths of a dollar. The prices the usage log estimates cost with are in
-`variable.ai_pricing.yml`.
+in the per-provider usage totals, but not under any user. Ritrovo measured a
+full embedding of its 5,698 items at under 0.013 USD, and a similar-conference
+search at about two millionths of a dollar. The usage log estimates cost from
+the prices in `variable.ai_pricing.yml`.
 
 ## Step 4: AI in the site
 
@@ -300,8 +313,9 @@ With no provider, the popover reads `AI is temporarily unavailable`, with a
 
 The buttons are on every one-line and multi-line text field, including some
 where they make no sense, such as the URL alias, the revision log message and
-the source id. The Blocks description has none. AI Assist needs the `use ai
-chat` permission, and it counts against the `ai_assist` rate limit, 10 a minute.
+the source id. The Blocks description has none. AI Assist needs the `use ai` and
+`use ai chat` permissions, and it counts against the `ai_assist` rate limit, 10
+a minute.
 
 ### The Ask Ritrovo chat tile
 
@@ -324,18 +338,20 @@ Ritrovo's `ritrovo_cfp` plugin adds an assistant for editors. It is configured
 at **Extend > AI assistant** (`/admin/system/ai-assistant`), which lists the
 **Conference assistant**: it can look up conferences and calls for papers, and
 propose a corrected CFP end date for the conference it is opened on. It needs
-`edit any content`. Its limits are there too: 40 messages and 20,000 tokens per
-conversation, 30 messages per person an hour.
+`use ai`, `use ai assistant` and `edit any content`; Ritrovo's editor and
+publisher roles hold all three. Its limits are there too: 40 messages and 20,000
+tokens per conversation, 30 messages per person an hour.
 
 Open <http://localhost:3000/conferences/eurorust-2027> as `admin` and click
 **Configure with AI: Conference assistant**. The page has suggested questions,
 a message box and a counter, `0 of 40 messages, 0 of 20000 tokens.` Click
 **Which Rust conferences are coming up?**, which puts the question in the
-message box, and click **Send**.
+message box, and click **Send** below the message box.
 
 ![The conference assistant for EuroRust 2027](images/part-09/assistant.png)
 
-With no provider, the assistant says AI is not available, and nothing changes.
+With no provider, the assistant answers `AI is temporarily unavailable`, and
+nothing changes.
 With a key it answers from the site's data, through its three tools.
 
 ### Similar conferences
@@ -347,25 +363,28 @@ the Postgres image you started in Part 1.
 
 With no provider the page answers `No similar conferences found.` It needs an
 embedding for every conference, made by the embedding provider. As `admin`,
-<http://localhost:3000/admin/embed/status> shows how many items are embedded,
-waiting or failed. Conferences the importer wrote never passed through a save,
-so they have no embedding job. With an OpenAI key, queue them with the
-kernel's backfill, as Ritrovo's `docs/AI.md` shows under "Similar conferences";
-cron then embeds up to 100 items a run. The backfill sends every item on every
-stage, Incoming and editors' notes included.
+<http://localhost:3000/admin/embed/status> answers a line of JSON, such as
+`{"failed":4,"indexed":0,"pending":2}`: embedded, waiting and failed.
+Conferences the importer wrote never passed through a save, so they have no
+embedding job. With an OpenAI key, queue them with the kernel's backfill, as
+Ritrovo's `docs/AI.md` shows under "Similar conferences"; cron then embeds up to
+100 items a run. The backfill sends every item on every stage, Incoming and
+editors' notes included.
 
 ## Step 5: MCP
 
-`trovato-mcp` is the kernel's MCP server. It lets an MCP client, such as Claude
-Desktop, list, read, search, create and change content on your site, as one
-Trovato user with exactly that user's permissions. It calls no model and spends
-no tokens.
+`trovato-mcp` is the kernel's server for the Model Context Protocol (MCP), the
+protocol AI clients such as Claude Desktop use to call tools. It lets an MCP
+client, such as Claude Desktop, list, read, search, create and change content on
+your site, as one Trovato user with exactly that user's permissions. It calls no
+model and spends no tokens.
 
 It is not in the image; you build it from the kernel's source. It runs on your
 machine and connects to the site's Postgres and Redis directly.
 
 1. **Build it** from the kernel commit your image was built from. It took two
-   and a half minutes on the test machine:
+   and a half minutes on the test machine. From inside `ritrovo/`, cargo uses
+   Ritrovo's pinned Rust and says so:
 
    ```bash
    cargo install --git https://github.com/jeremyandrews/trovato.git --rev cad74d6509e115d9cd0005566843549be1c3a03a --locked trovato-mcp
@@ -397,13 +416,22 @@ machine and connects to the site's Postgres and Redis directly.
    cp -R overlay/plugins ~/.ritrovo-mcp/ritrovo-plugins
    ```
 
-4. **Give it an API token.** Signed in, open `/user/tokens`, give the token a
-   name and an expiry in days, and click **Create token**. It is shown once.
-   Save it in `~/.ritrovo-mcp/token` and `chmod 600` the file. A token can do
-   anything your account can, so use the account the client should act as, not
-   `admin`, and revoke the token when you are done.
+4. **Give it an API token.** The new Redis signed you out. Sign in as the
+   account the client should act as (`editor_alice` on the test site). Open
+   `/user/tokens`, give the token a name and an expiry in days, and click
+   **Create token**. The token is in the field under **Your new
+   token**, shown once. Save it:
 
-The server takes four variables and the token file:
+   ```bash
+   printf '%s\n' 'PASTE-THE-TOKEN-HERE' > ~/.ritrovo-mcp/token
+   chmod 600 ~/.ritrovo-mcp/token
+   ```
+
+   A token can do anything its account can, so never make one as `admin`, and
+   revoke it when you are done.
+
+The server takes four variables, and the token file as `--token-file
+~/.ritrovo-mcp/token`. In a shell, type them unquoted, so `~` expands:
 
 | Variable | Value |
 | :- | :- |
@@ -412,9 +440,8 @@ The server takes four variables and the token file:
 | `TEMPLATES_DIR` | `~/.ritrovo-mcp/kernel-templates:<your checkout>/docs/tutorial/templates` |
 | `PLUGINS_DIR` | `~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins` |
 
-and `--token-file ~/.ritrovo-mcp/token`. Check that it starts, from inside your
-`ritrovo/` checkout. The server talks to its client on standard input; this
-gives it an empty one, so it stops at once:
+Check that it starts, from inside your `ritrovo/` checkout. The server talks to
+its client on standard input; this gives it an empty one, so it stops at once:
 
 ```bash
 DATABASE_URL=postgres://trovato:trovato@127.0.0.1:55433/ritrovo \
@@ -432,9 +459,12 @@ INFO trovato_mcp: Authenticated MCP user user_id=... username=editor_alice is_ad
 ```
 
 That line means the token works and the server loaded the site's plugins and
-templates. It ends with `Error: failed to start MCP server` and `connection
-closed: initialize request`, which only means no client connected. If it ends
-with `invalid or expired API token` instead, the token file is wrong.
+templates. Before it, `loaded enabled plugins ... failed=0` says every plugin
+loaded. Ignore the WARN lines and
+`JWT_SECRET is not configured; OAuth2 disabled`: the MCP server does not use
+OAuth2. It ends with `Error: failed to start MCP server` and
+`connection closed: initialize request`, which only means no client connected.
+If it ends with `invalid or expired API token` instead, the token file is wrong.
 
 Then add it to your MCP client. These are the paths Ritrovo's `docs/AI.md`
 uses, so its Claude Desktop configuration (under "The MCP server", step 5)
@@ -444,7 +474,8 @@ Ritrovo's compose demo, not your containers.
 The server offers ten tools: `create_item`, `delete_item`, `get_item`,
 `list_categories`, `list_content_types`, `list_items`, `list_tags`, `run_gather`,
 `search` and `update_item`, and three resources: `trovato://content-types`,
-`trovato://site-config` and `trovato://recent-items`. `search` for `rust`
+`trovato://site-config` and `trovato://recent-items`, plus one template,
+`trovato://content-type/{name}`. `search` for `rust`
 returns the same conferences as the search page. `run_gather` refuses Ritrovo's
 gathers, because their ids contain a dot (`ritrovo.upcoming_conferences`) and
 the tool accepts only lowercase letters, digits and underscores.
@@ -460,23 +491,23 @@ ships, these send a request with no key, and the provider refuses it:
 | Embedding on save (cron) | nothing visible; the site log fills with 401s | yes, the item's text | no request |
 | AI Assist | `AI is temporarily unavailable` | yes | same answer, no request |
 | Ask Ritrovo tile | `Error: AI is temporarily unavailable` | yes | same answer, no request |
-| Conference assistant | `The model provider refused the request.` | yes | not available, no request |
+| Conference assistant | `The model provider refused the request.` | yes | `AI is temporarily unavailable`, no request |
 | Similar conferences | `No similar conferences found.` | yes, the visitor's query, on each view | same answer, no request |
 | Search AI stages | off in Ritrovo: the server answers 404 | no | no |
 | Provider Test button | the provider's 401 | yes, when you click it | yes, when you click it |
 
-After three failures, the kernel stops calling that provider for a
-while (its circuit breaker opens). The conference assistant then reads
-`The model provider is unavailable right now.`; AI Assist and the Ask Ritrovo
-tile keep saying `AI is temporarily unavailable`. Ritrovo's translation
+After three failures, the kernel stops making that kind of call (chat, or
+embedding) for a while: its circuit breaker opens. The conference assistant then
+reads `The model provider is unavailable right now.`; AI Assist and the Ask
+Ritrovo tile keep saying `AI is temporarily unavailable`. Ritrovo's translation
 drafts are off unless you switch them on, so they send nothing either way.
 
 Everything you built in Parts 1 to 8 works with no AI at all.
 
-> **Do it this way.** Keys only in the environment, by the variable name the
-> provider names; a provider disabled until its key is set
-> ([Part 10: AI](part-10-best-practices.md#ai)). A budget line on every role
-> that can call AI, and never a 0 you did not mean. Weight the fields people
+> **Do it this way.** Keep keys only in the environment, by the variable name
+> the provider screen shows, and disable a provider until its key is set
+> ([Part 10: AI](part-10-best-practices.md#ai)). Give every role that can call
+> AI a budget line, and never a 0 you did not mean. Weight the fields people
 > search, and grant `search content` on purpose
 > ([search](part-10-best-practices.md#search)).
 

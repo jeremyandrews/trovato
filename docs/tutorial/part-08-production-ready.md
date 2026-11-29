@@ -10,7 +10,7 @@ sits in its own git repository, you have restored a backup and checked it, and
 
 | | |
 | :- | :- |
-| You need | Parts 1 to 7 finished, and `openssl` (any recent version) |
+| You need | Part 7 finished, and `openssl` (any recent version) |
 | Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 45 minutes |
@@ -39,10 +39,11 @@ EOF
 `openssl rand -hex 32` prints 64 random hexadecimal characters. Each secret:
 
 - **`JWT_SECRET`** signs the tokens of the bundled OAuth2 plugin,
-  `trovato_oauth2`, which is enabled by default. Without it the plugin stays off,
-  and every start logs `JWT_SECRET is not configured; OAuth2 disabled`: that is
-  the entry you have seen on the dashboard since Part 1. The kernel needs at
-  least 32 bytes and switches OAuth2 off with a shorter one.
+  `trovato_oauth2`, which is enabled by default. Without it the plugin is loaded
+  but OAuth2 is off, and every start logs
+  `JWT_SECRET is not configured; OAuth2 disabled`: that is the entry you have
+  seen on the dashboard since Part 1. The kernel needs at least 32 bytes and
+  switches OAuth2 off with a shorter one.
 - **`METRICS_TOKEN`** opens `/metrics` to whoever sends it as a bearer token.
   Without it, `/metrics` answers 404 to everyone outside the container.
 - **`HEALTH_TOKEN`** does the same for the detailed health report.
@@ -55,6 +56,7 @@ one the kernel refuses to start, and `docker logs ritrovo-kernel` says why:
 
 ```text
 Error: failed to load configuration
+
 Caused by:
     HEALTH_TOKEN must be at least 32 characters (for example `openssl rand -hex 32`)
 ```
@@ -115,9 +117,9 @@ The first answer is `{"status":"healthy"}`, all a stranger gets. The second is
 the detailed report, and in its `services` part the `optional` list now has
 `["oauth",{"status":"Healthy"}]`. Before the change it read
 `["oauth",{"detail":"not configured","status":"Unavailable"}]`, as the `email`
-entry still does, because no SMTP server is set. The
-dashboard's **Recent errors** panel still lists the old `JWT_SECRET` entries:
-it shows the site log's last 24 hours, and they leave it in their own time.
+entry still does, because no SMTP server is set. The dashboard's **Recent
+errors** panel still lists the old `JWT_SECRET` entries: it shows the site
+log's last 24 hours, and they drop out of it once they are a day old.
 
 ### The session cookie
 
@@ -140,17 +142,14 @@ The kernel will not let you take `never` to a public site by mistake. With an
 COOKIE_SECURE=never is refused because SITE_URL (https://ritrovo.example) is https://: a site served over HTTPS must keep its session cookie Secure. Unset COOKIE_SECURE, or set it to always.
 ```
 
-So the rule is: the day the site is served over HTTPS, set `SITE_URL` to its
-`https://` address and remove the `COOKIE_SECURE` line. Step 6 shows that
-setup.
+The day the site goes to HTTPS, set `SITE_URL` to its `https://` address and
+remove the `COOKIE_SECURE` line. Step 6 shows that setup.
 
-Do not judge the default on `localhost`. Chrome and Firefox keep a `Secure`
-cookie on `http://localhost`, so sign-in with the default works there; Safari
-does not, as Part 1 says. In a test
-with the default and a plain HTTP address on the local network, sign-in failed
-with `Invalid or expired form token. Please try again.` (a 400), because the
-browser never sent the cookie back. That is what a visitor would get on a real
-site served over plain HTTP.
+Chrome and Firefox keep a `Secure` cookie on `http://localhost`, so sign-in
+with the default works there; Safari does not, as Part 1 says. On any other
+plain HTTP address, sign-in with the default fails with `Invalid or expired
+form token. Please try again.` (a 400), because the browser never sends the
+cookie back.
 
 ### Rate limits
 
@@ -169,8 +168,8 @@ unless noted:
 There are more, for mail, password recovery and the search AI stages. You can
 change a count, not its window, with an environment variable named after the
 bucket, such as `TROVATO_RATE_LIMIT_LOGIN=10`, or with the site setting
-`rate_limit.login`. The variable wins. A value that is not a positive whole
-number is ignored, with a warning in the log.
+`rate_limit.login`. The variable wins. The kernel ignores a value that is not a
+positive whole number and logs a warning.
 
 The address a limit counts is only right when the kernel knows the client's real
 address. Behind a proxy that needs `TRUSTED_PROXIES`, in Step 6.
@@ -188,7 +187,7 @@ The kernel keeps copies of what it reads often, in two places.
    server within about a quarter of a second.
 2. **In Redis, shared by all servers**, with tags: search keeps its settings
    there. The kernel declares a cache interface for plugins too, but the plugin
-   SDK has no binding for it yet, so a plugin cannot use it
+   SDK has no binding for it, so a plugin cannot use it
    ([Caching](../plugin-development.md#caching)).
 
 The kernel does not cache rendered pages. Static files go out with
@@ -197,10 +196,11 @@ The kernel does not cache rendered pages. Static files go out with
 A plugin's database writes go through the kernel too. When a plugin writes to
 `item`, `item_revision` or `item_translation`, with a structured call or with
 its own SQL, the kernel bumps the items counter, and every server drops its
-cached items within the same quarter of a second. So Ritrovo's editorial
-screen, which moves a conference to another stage with SQL, needs no help from
-the cache settings, and you leave them at their defaults. Ritrovo's own demo
-sets `CACHE_TTL_ITEMS=10` for a gap this kernel has closed.
+cached items within the same quarter of a second. So Ritrovo's editorial screen,
+which moves a conference to another stage with its own SQL through the `db` host
+interface, needs no help from the cache settings, and you leave them at their
+defaults. Ritrovo's own demo sets `CACHE_TTL_ITEMS=10` for a gap this kernel has
+closed.
 
 A change made behind the kernel's back is the exception: a row changed with
 `psql` bumps no counter. The kernel serves the old copy until it expires.
@@ -228,9 +228,11 @@ It takes about a second: it waits until every server has seen the change.
 `--kind items` clears one kind. `trovato config import` clears the caches on its
 own.
 
-The same is a button. Go to **Configuration > Performance**
-(`/admin/config/performance`) and click **Clear all caches**. The page lists
-what it clears and says `Done: Caches cleared.`
+The admin pages have a button for the same thing. Go to **Configuration >
+Performance** (`/admin/config/performance`) and click **Clear all caches**. The
+page lists what it clears and says `Done: Caches cleared.` The click waits for
+every server too, so the site log records it as a `very slow request`; that
+entry is expected.
 
 ![The Performance page after Clear all caches, with the kinds it cleared](images/part-08/performance-cleared.png)
 
@@ -258,6 +260,8 @@ signed in as the administrator does not count.
 
 ### Metrics
 
+In a new terminal, run `. ../ritrovo.env` first, so `$METRICS_TOKEN` is set.
+
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3000/metrics
 curl -s -H "Authorization: Bearer $METRICS_TOKEN" http://localhost:3000/metrics | tail -n 1
@@ -275,15 +279,21 @@ misses by cache, the database pool (`trovato_db_pool_size`, `_idle`, `_active`,
 `_max`), uploads, rate limit rejections and the AI and mail circuit breakers.
 Point your Prometheus at it with the token as a bearer credential.
 
+Every response also carries a `Server-Timing` header. A visitor sees only the
+total; signed in as the administrator, your browser's developer tools show the
+breakdown: database time and queries, cache gets and misses, plugin calls and
+rendering. The kernel logs a request slower than 100 milliseconds as `slow
+request`. `SERVER_TIMING=all` gives everyone the full line, `off` nobody.
+
 ### The site log
 
 Go to **Reports > Recent log messages** (`/admin/reports/log`). The **Site log**
 keeps every warning and error, whatever `RUST_LOG` says, newest first. Filter by
 **Message contains**, **Level** and **Type**.
 
-![The site log, with repeated AI provider failures at the top](images/part-08/site-log.png)
+![The site log, with repeated AI provider failures](images/part-08/site-log.png)
 
-Yours is likely full of rows like these:
+Yours has rows like these:
 
 ```text
 services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding provider=0193a5a0-0005-7000-8000-000000000002
@@ -292,14 +302,19 @@ circuit_breaker | circuit breaker opening after reaching failure threshold | bre
 
 Every item you saved since Part 2 queued a request for an embedding, and cron
 sent it to the AI provider with no key. The provider said no. Part 9 explains
-it and stops it. `SYSTEM_LOG_RETENTION_DAYS` and `SYSTEM_LOG_MAX_ROWS` set how
+it and stops it. On the test site, further back, from the Part 2 import, were
+many `plugin execute-raw failed` rows naming `duplicate key value violates
+unique constraint "uniq_item_conference_source_id"`: two import jobs met the
+same conference, and the database refused the second copy. They stop once the
+import is done. `SYSTEM_LOG_RETENTION_DAYS` and `SYSTEM_LOG_MAX_ROWS` set how
 long the kernel keeps the log.
 
 ### The status report
 
 Go to **Reports > Status report** (`/admin/reports/status`). It checks the
-kernel version, the database and its schema, Redis, cron, the uploads directory,
-the field indexes, the session cookie and maintenance mode, now.
+kernel version and whether a newer one is out, the database and its schema,
+Redis, cron, the uploads directory, the field indexes, the session cookie and
+maintenance mode.
 
 ![The status report: every check OK but the session cookie](images/part-08/status-report.png)
 
@@ -320,23 +335,14 @@ server (the container id), the result, how long it took, and what each task did.
 
 The **Built-in scheduler** panel now says
 `On: this server calls cron on its own every 300 seconds, with no external caller needed.`
-With `CRON_INTERVAL_SECS` gone, the panel has a form,
-**Scheduled interval (seconds)**, which stores the interval as a site setting.
-The variable, when set, wins over it.
-
-### Timing a page
-
-Every response carries a `Server-Timing` header. A visitor sees only the total.
-Signed in as the administrator, your browser's developer tools show the whole
-line for any page: database time and the number of queries, cache gets and
-misses, plugin calls and rendering. A request slower than 100 milliseconds is
-logged as `slow request` with the same counts. `SERVER_TIMING=all` gives everyone
-the full line, `off` nobody.
+With `CRON_INTERVAL_SECS` gone, the panel has a form, **Scheduled interval
+(seconds)**, which stores the interval as a site setting. The variable, when
+set, wins over it.
 
 ## Step 4: Backups and restore
 
-A backup is something you have restored. Take one now and restore it into a
-second, fresh copy of the site that runs beside the first.
+Take a backup now, and restore it into a second, fresh copy of the site that
+runs beside the first: you only know a backup works once you have restored it.
 
 The site keeps its state in three places:
 
@@ -429,8 +435,8 @@ docker exec ritrovo-restore-postgres psql -U trovato ritrovo -Atc "select count(
 ```
 
 The two counts match. Open <http://localhost:3001/conferences>: the same
-conferences. Sign in there as `admin`. You have to, because the
-sessions were in the old Redis, and a restore onto a new Redis signs everyone
+conferences. Sign in there as `admin`. You have to, because the sessions were
+in the old Redis, and a restore onto a new Redis signs everyone
 out. Your browser keeps one set of cookies for `localhost` whatever the port, so
 signing in on 3001 signs you out of 3000, and back.
 
@@ -451,10 +457,11 @@ database, without the browser layer.
 ### Maintenance mode
 
 The restored copy is a safe place to try maintenance mode, which you need for an
-upgrade that cannot run while the site serves. On 3001, go to **Configuration >
-Site settings** (`/admin/config/site`), check **Put the site into maintenance
-mode** in the **Maintenance mode** section, and click **Save maintenance mode**.
-The page warns `The site is in maintenance mode. Visitors get a 503 and the message below.`
+upgrade that cannot run while the site serves. On 3001, go to
+**Configuration > Site settings** (`/admin/config/site`), check **Put the site
+into maintenance mode** in the **Maintenance mode** section, and click **Save
+maintenance mode**. The page warns
+`The site is in maintenance mode. Visitors get a 503 and the message below.`
 
 ![Site settings with maintenance mode on](images/part-08/maintenance-on.png)
 
@@ -483,11 +490,11 @@ then.
 ### A config export is not a backup
 
 `trovato config export` writes your structure as files: content types, gathers,
-roles, stages, tiles, menus, aliases, redirects, site settings and every item.
-It has no users, no comments and no logs, so a site rebuilt from it has nobody
-to sign in. It does carry each uploaded file, as a `file.*.yml` record with its
-bytes under `files/`, but not the image styles' resized copies. It is what you keep in version control, beside
-the backup.
+roles, stages, tiles, menus, aliases, redirects, interface strings, site
+settings and every item. It has no users, no comments and no logs, so a site
+rebuilt from it has nobody to sign in. It does carry each uploaded file, as a
+`file.*.yml` record with its bytes under `files/`, but not the image styles'
+resized copies. It is what you keep in version control, beside the backup.
 
 Export it out of the container and into a repository of its own:
 
@@ -519,9 +526,9 @@ Exported 5962 config entities (/tmp/site-config)
 
 Your counts differ. The three warnings name gathers that ship with the kernel's
 own OAuth2, scheduled publishing and webhook plugins; they come back with those
-plugins and nothing of yours is missing. No secret is written in the clear: an
-AI provider file names its key's environment variable, and plugin secrets are
-written as `env:TROVATO_SECRET_...` references. When you export again into a
+plugins and nothing of yours is missing. The export writes no secret in the
+clear: an AI provider file names its key's environment variable, and plugin
+secrets become `env:TROVATO_SECRET_...` references. When you export again into a
 directory that already holds a set, add `--clean` to remove the files of things
 that no longer exist.
 
@@ -534,8 +541,8 @@ kernel commit it was built from. Keep naming the exact image you run, and move
 to a new one on purpose. Ritrovo does this in `kernel-release.toml`, and its
 script `scripts/sync-kernel-release.sh` is the one way it moves the pin: it
 rewrites every place where naming the wrong kernel would break something (the
-revs, the plugin manifests, the demo image), and Ritrovo's plugins are then
-rebuilt against the new SDK. A kernel loads a plugin built for its own major
+revs, the plugin manifests, the demo image), and then Ritrovo rebuilds its
+plugins against the new SDK. A kernel loads a plugin built for its own major
 version and the same or an older minor, so Ritrovo's plugins, built for 0.106,
 keep loading on a newer 0.10x kernel until you rebuild them.
 
@@ -555,7 +562,7 @@ Plugin trovato_webhooks: 3 applied, 0 pending, 0 unknown
 Pending: 0
 ```
 
-Your numbers may differ. Before you move to a new image, ask the new image what
+Your numbers differ. Before you move to a new image, ask the new image what
 it would apply, against your database, without changing anything. Replace
 `NEWSHA` with the new image's tag:
 
@@ -586,11 +593,11 @@ then the new image.
 
 With more than one server, migrate as its own step. Set `MIGRATE_ON_START=false`
 on the servers, run `trovato migrate` once from the new image, then roll the
-servers. A server that starts on a schema that is behind waits, answers only
-its probes, and logs
+servers. A server that starts on a schema that is behind waits, answers only its
+probes, and logs
 `MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready`.
-The kernel repository's `docs/deployment/upgrades.md` has the Kubernetes version,
-with a migration job and readiness on `/health/ready`.
+The kernel repository's `docs/deployment/upgrades.md` has the Kubernetes
+version, with a migration job and readiness on `/health/ready`.
 
 ## Step 6: Deploying
 
@@ -612,10 +619,10 @@ the proxy's, so every visitor would share one rate limit, and the audit log
 would name the proxy. Set it, and the kernel takes the client address from
 `X-Forwarded-For`, but only when the request came from a listed address. It
 believes `X-Forwarded-Proto` only from there too, and that is what turns on the
-`Strict-Transport-Security` header. A wrong range shows: in a test with a range
-that did not include the Docker gateway the kernel saw, no HSTS header came
-back. A range wider than your proxies lets a client choose its own address. A
-malformed entry stops the kernel at start.
+`Strict-Transport-Security` header. In a test, `TRUSTED_PROXIES` was set to a
+range that left out the Docker gateway, the address the kernel saw requests come
+from, and no HSTS header came back. A range wider than your proxies lets a
+client choose its own address. A malformed entry stops the kernel at start.
 
 Keep `/health` off any proxy on the same host or in the same pod that does not
 add `X-Forwarded-For`. A loopback caller that sends no forwarding header gets
@@ -628,13 +635,15 @@ a change before it blocks anything.
 ### More than one server
 
 Two kernels pointed at the same Postgres, the same Redis and the same shared
-directory are one site. Put a load balancer in front; no sticky sessions are
-needed, because sessions are in Redis. What else they share:
+directory are one site. Put a load balancer in front. You need no sticky
+sessions, because sessions are in Redis. What else they share:
 
 - **Files.** `UPLOADS_DIR` on a directory every server mounts read-write (NFS,
   EFS, a `ReadWriteMany` volume), or uploads in an S3 bucket with
   `FILE_STORAGE=s3`.
-- **The search index.** `PAGEFIND_OUTPUT_DIR` on the shared directory.
+- **The search index.** By default it is written under the first `STATIC_DIR`
+  entry (Part 2). Set `PAGEFIND_OUTPUT_DIR` to a directory on the shared mount,
+  so the index one server builds is the one every server serves.
 - **Cron.** Every server's built-in scheduler takes the same Redis lock, so a run
   happens once. You need no cron container.
 
@@ -644,17 +653,18 @@ server, one at a time. The kernel repository's `docker-compose.cluster.yml` runs
 two kernels behind HAProxy on port 8095, and `docs/deployment/multi-server.md`
 covers the rest.
 
-Before you trust a cluster with traffic, load it. `trovato generate` writes a
-synthetic site of a size you choose into an empty database (it refuses one that
-holds anything it did not write), and the kernel repository's
-`benchmarks/load-test` drives requests at it. Neither touches your Ritrovo data.
+Before you trust a cluster with traffic, load it: `trovato generate` writes a
+synthetic site into an empty database, and the kernel repository's
+`benchmarks/load-test` drives requests at it.
 
 ### When an address changes
 
-Sooner or later an item's address changes, and the old one is in search
-engines, in mail and in other people's pages. On this kernel, changing an alias
-does not leave a redirect behind: the old address answers 404. You add the
-redirect yourself. Try it on the conference from Part 1:
+When an item's address changes, the old one is still in search engines, in
+mail and in other people's pages. On this kernel, changing an alias does not
+leave a redirect behind: the old address answers 404. (Part 7's 308 was a
+different case: the English alias still existed, and the kernel sent the
+Italian request to the item's new Italian alias.) You add the redirect
+yourself. Try it on the conference from Part 1:
 
 1. Go to **Structure > URL aliases** (`/admin/structure/aliases`), type
    `wasmcon` in **Alias or source contains** and click **Filter**.
@@ -683,12 +693,12 @@ alias, on the aliases screen or in an item's **URL Alias** field. The
 **Redirects** list also holds the redirects the kernel made for the gathers
 Ritrovo gave an alias in Part 2.
 
-> **Do it this way.** Secrets in an env file outside the repository, each from
-> `openssl rand -hex 32`; tokens on health and metrics
+> **Do it this way.** Keep secrets in an env file outside the repository, each
+> from `openssl rand -hex 32`, and put tokens on health and metrics
 > ([Part 10: operations](part-10-best-practices.md#operations)). Behind TLS,
-> `COOKIE_SECURE` left at its default and `TRUSTED_PROXIES` set to the proxy
+> leave `COOKIE_SECURE` at its default and set `TRUSTED_PROXIES` to the proxy
 > only ([security](part-10-best-practices.md#security)). Clear caches after any
 > write behind the kernel's back ([caching](part-10-best-practices.md#caching)).
 
-[Part 9](part-09-ai-and-search.md) explains search, and turns on AI with a
-budget on every role, so it cannot run up a bill.
+[Part 9](part-09-ai-and-search.md) explains search, and sets AI up so it sends
+nothing without a key and stays inside a budget on every role.

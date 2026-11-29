@@ -4,8 +4,7 @@ Parts 1 to 9 built Ritrovo one step at a time. This part is the rules to take
 to your next site. Each rule says what to do and why, and names the kernel code
 that makes it true, as a path in the `jeremyandrews/trovato` repository and a
 function or constant in it. Where Ritrovo gets a rule right or wrong, the
-Ritrovo file is named too. Read the code when a rule surprises you: the code is
-the rule, and this page only points at it.
+Ritrovo file is named too. Read the code when a rule surprises you.
 
 ## Configuration
 
@@ -32,6 +31,14 @@ so the fix is to run the import again.
 `permissions` replaces the role's grants and revokes any it does not name. A file
 with no `permissions` key leaves the grants alone (`RoleExport` and the role
 grant pass in `import_config`, same file).
+
+**Set registration with `user_registration`.** The setting takes `open`,
+`approval` or `admin_only`. The old boolean `allow_user_registration` is read
+only as a fallback, and any save of the site settings form removes it; a site
+that sets neither is admin only (`RegistrationMode`, `USER_REGISTRATION_KEY`
+and `LEGACY_REGISTRATION_KEY` in `crates/kernel/src/models/site_config.rs`).
+Ritrovo's `variable.allow_user_registration.yml` still uses the boolean
+([Part 6](part-06-community.md)).
 
 **Never put a secret in a config file.** Export writes secrets as
 `env:TROVATO_SECRET_...` references, and import refuses a file that holds a
@@ -64,19 +71,21 @@ label, whether it is required, its cardinality, its filterable setting and, for
 a category reference, its category, but never its name (`update_field`,
 `set_field_setting` and `set_field_category` in
 `crates/kernel/src/content/type_registry.rs`). Renaming means
-a new field and moving the values yourself. Part 1 has you use Ritrovo's names
-for exactly this reason ([Part 1](part-01-hello-trovato.md)).
+a new field and moving the values yourself. [Part 1](part-01-hello-trovato.md)
+has you use Ritrovo's names for this reason.
 
 **Index the fields you filter or sort on, and no others.** A field marked
-"Filterable and sortable" (`filterable` in its settings) is copied into
-`item.filter_values` by a trigger on every write, and gets an index and
-statistics of its own. A field that does not say either way is indexed when a
+"Filterable and sortable" (`filterable` in its settings) gets an index and
+statistics of its own, and a trigger copies it into `item.filter_values` on
+every write. The kernel indexes a field that does not say either way when a
 registered gather filters or sorts on it, and not otherwise (`is_marked` and
 `SETTING` in `crates/kernel/src/gather/field_index.rs`). So leave the setting
-unset and let the gathers decide, tick it for a field you know you will filter
-on, and set it to false only for a field a gather uses on a type too small to
-need an index. Ritrovo's `item_type.conference.yml` sets it on no field and lets
-its gathers decide.
+unset in config and let the gathers decide (saving a field's edit form sets it
+one way or the other, `edit_field_submit` in
+`crates/kernel/src/routes/admin_content_type.rs`), tick it for a field you know
+you will filter on, and set it to false only for a field a gather uses on a type
+too small to need an index. Ritrovo's `item_type.conference.yml` sets it on no
+field and lets its gathers decide.
 
 ## Roles
 
@@ -96,8 +105,8 @@ you can, and do day-to-day work as a user with a role.
 learns a plugin's permissions from its `tap_perm` when it boots with the plugin
 enabled. Until then, a role file naming one fails import with "unknown
 permission" (`known_permissions` and `validate_role_permissions` in
-`crates/kernel/src/config_storage/yaml.rs`). Part 2 hits this on
-`manage own subscriptions` ([Part 2](part-02-ritrovo-importer.md)).
+`crates/kernel/src/config_storage/yaml.rs`).
+[Part 2](part-02-ritrovo-importer.md) hits this on `manage own subscriptions`.
 
 ## Stages
 
@@ -143,10 +152,11 @@ of published items belong to the publisher ([Part 4](part-04-editorial-engine.md
 **Make every list a gather.** A gather runs as the viewer, with the same stage
 and item access as every other read, and a `gather_query` tile shows its first
 rows in a region (`render_gather_tile` in `crates/kernel/src/services/tile.rs`).
-Ritrovo does this wrong for its sidebar lists: `tile.0193a5a0-0003-7000-8000-000000000001.yml`
-is a `custom_html` tile whose body the importer's cron rewrites, because the
-tile's comment says a `gather_query` tile rendered nothing. On this kernel it
-renders the gather's rows.
+Ritrovo does this wrong for its sidebar lists:
+`tile.0193a5a0-0003-7000-8000-000000000001.yml` is a `custom_html` tile whose
+body the importer's cron rewrites; its comment says that was because a
+`gather_query` tile rendered nothing. On this kernel it renders the gather's
+rows.
 
 **Give each thing its own template, by suggestion.** The kernel picks the most
 specific template that exists: `elements/item--{type}--{id}`, then
@@ -155,8 +165,8 @@ specific template that exists: `elements/item--{type}--{id}`, then
 `crates/kernel/src/theme/engine.rs`), and `gather/query--{query_id}`, then
 `gather/query--{format}`, then `gather/query` for a gather
 (`render_gather_with_theme` in `crates/kernel/src/routes/gather.rs`). Ritrovo's
-`item--conference.html` and `query--ritrovo.upcoming_conferences.html` are this
-([Part 3](part-03-look-and-feel.md)).
+`item--conference.html` and `query--ritrovo.upcoming_conferences.html` follow
+this rule ([Part 3](part-03-look-and-feel.md)).
 
 **Keep markup in templates, not in config.** A `custom_html` tile's body is a
 string in config, the same for every viewer, and kept apart from the theme
@@ -194,7 +204,7 @@ caches to `CACHE_TTL`, 60 (`CacheConfig::from_env` in
 for the servers to see it (`clear_everywhere` in
 `crates/kernel/src/cache/mod.rs`). `config import` does this on its own.
 
-**A plugin has no cache of its own yet.** The WIT declares a `cache-api`
+**Do not plan on a plugin cache.** The WIT declares a `cache-api`
 interface (get, set, invalidate by tag; `crates/kernel/src/host/cache.rs`), but
 the plugin SDK has no binding for it, so a plugin cannot call it
 ([Caching](../plugin-development.md#caching)).
@@ -208,19 +218,20 @@ unless you configure it; and a configured field gets its weight
 `item_search_vector` in
 `crates/kernel/migrations/20261128000001_comment_subject.sql`). A field of
 another type, such as Blocks, is indexed only if you configure it, and then
-only a plain text value counts: a value stored as blocks adds nothing at any
+only a plain string counts: a value stored as blocks adds nothing at any
 weight (`item_search_vector`; `searchable_fields` and `field_plain_text` in
 `crates/kernel/src/cron/pagefind.rs`). Ritrovo weights the city, the country
 and `field_topic_names` (the topic names its importer writes into each
-conference) C, and the description B, which reaches a description saved as
-plain text, as Part 5's submission form saves it, and not one stored as blocks
+conference) C, and the description B, which counts only for a description
+saved as a plain string, such as one sent through Part 5's submission form
 (`search_field_config.*.yml`, [Part 9](part-09-ai-and-search.md)).
 
 **Grant `search content` to the roles that should search.** `/search` and the
 JSON search both ask for it, and refuse everyone else
-(`SEARCH_PERMISSION` in `crates/kernel/src/routes/search.rs`). Results only ever
-include items on the stages the viewer may read. Ritrovo grants it to the
-anonymous role, so visitors search.
+(`SEARCH_PERMISSION` in `crates/kernel/src/routes/search.rs`). Results come from
+Live, or, for a holder of `use stages`, from the stage their session works in
+with Live beneath it (`read_stages` in `crates/kernel/src/routes/helpers.rs`).
+Ritrovo grants it to the anonymous role, so visitors search.
 
 ## Translation
 
@@ -233,7 +244,22 @@ as `/it/conferenze` never matches (`negotiate_language` in
 `url_alias.*.yml` files are stored this way
 ([Part 7](part-07-going-global.md)).
 
-**Expect search to see only an item's own language.** The search vector is
+**Write the item in the default language and the rest as translations.** The
+kernel lays a translation over an item only when the request is not in the
+default language, so an item stored in Italian with an English translation
+never shows the English (`view_item` in `crates/kernel/src/routes/item.rs`,
+`apply_translation_overlay` in `crates/kernel/src/routes/helpers.rs`).
+Ritrovo's Italian seed keeps each item in English for this reason
+([Part 7](part-07-going-global.md)).
+
+**Draw interface text through `t`.** An imported `.po` file reaches only
+strings a template writes with `t` or the kernel passes to `translate`
+(`crates/kernel/src/i18n.rs`); a label typed as plain text in a template stays
+in the language it was typed in. Ritrovo's templates write English literals,
+so its `it.po` changes only the kernel's own strings
+([Part 7](part-07-going-global.md)).
+
+**Expect search to read items, not their translations.** The search vector is
 built from the item's own title and fields, with the `english` configuration
 whatever its language (`item_search_vector` in
 `crates/kernel/migrations/20261128000001_comment_subject.sql`), and the browser
@@ -264,12 +290,13 @@ enabled ([Part 9](part-09-ai-and-search.md)).
 
 **Put a budget line on every role that can call AI, and never a zero.** With no
 budget config, or no line for a member's roles, a call is unlimited. A member
-gets the highest limit among their roles, and a role whose limit is 0 makes
-every member of it unlimited (`check_budget` and `resolve_role_budget` in
+gets their own override if they have one, else the highest limit among their
+roles, and a role whose limit is 0 makes every member of it unlimited
+(`check_budget` and `resolve_role_budget` in
 `crates/kernel/src/services/ai_token_budget.rs`). Give every provider an
 `authenticated` line, which covers every signed-in member, and an
-`anonymous user` line if visitors hold `use ai`. The chat route checks
-`use ai` and `use ai chat`, then its hourly rate limit, then the budget
+`anonymous user` line if visitors hold `use ai`. The chat route checks `use ai`
+and `use ai chat`, then its hourly rate limit, then the budget
 (`crates/kernel/src/routes/api_chat.rs`). Ritrovo's
 `variable.ai_token_budgets.yml` does this, daily, in deny mode
 ([Part 9](part-09-ai-and-search.md)).
@@ -302,7 +329,10 @@ format. The kernel's edit form builds each field's widget from that shape
 `crates/plugin-sdk/src/types.rs`). A plugin that writes a Blocks field as a
 plain string leaves a value the edit form cannot read, and saving the form
 erases it. Ritrovo's `ritrovo_forms` stores a submission's description that way
-([Part 5](part-05-forms-and-input.md)).
+([Part 5](part-05-forms-and-input.md)). On this kernel the right shape costs
+search: text saved as blocks is in neither search ([Search](#search)). Keep the
+shape anyway, and put the words people search for in a text field, such as the
+conference's Summary.
 
 **Avoid `raw_sql`.** The kernel parses and checks every raw statement and
 refuses one that names a table on the protected floor (`PROTECTED_TABLES` in
@@ -334,25 +364,27 @@ default, and `never`; there is no `auto` (`CookieSecure` in
 `crates/kernel/src/session.rs`). `never` is for plain `http://` on a development
 machine, as in Part 1. The kernel refuses to start with `never` when `SITE_URL`
 is `https://`, or with `COOKIE_SAME_SITE=none` (`cookie_secure_from` in
-`crates/kernel/src/config.rs`). Part 8 says when to remove it: the day the site
-is served over HTTPS ([Part 8](part-08-production-ready.md#the-session-cookie)).
+`crates/kernel/src/config.rs`).
+[Part 8](part-08-production-ready.md#the-session-cookie) says when to remove
+it: the day you serve the site over HTTPS.
 
 **Set `TRUSTED_PROXIES` to your proxy, and only your proxy.** Unset, it trusts
-no one: the socket peer is the client and `X-Forwarded-For` is ignored. Set,
-the kernel reads `X-Forwarded-For` only from a listed peer. It reads the header
+no one: the socket peer is the client and `X-Forwarded-For` is ignored. Set, the
+kernel reads `X-Forwarded-For` only from a listed peer. It reads the header
 right to left and skips the listed hops. It believes `X-Forwarded-Proto` only
-from a listed peer too, and that is what turns on `Strict-Transport-Security` (`resolve_client_addr` and
-`forwarded_https` in `crates/kernel/src/client_addr.rs`). Rate limits, sign-in
-lockout and the audit log all use this address. Behind a proxy with it unset,
-every visitor shares the proxy's address and its rate limit. A range wider than
-your proxies lets a client pick its own address.
+from a listed peer too, and that is what turns on `Strict-Transport-Security`
+(`resolve_client_addr` and `forwarded_https` in
+`crates/kernel/src/client_addr.rs`). Rate limits, sign-in lockout and the audit
+log all use this address. Behind a proxy with it unset, every visitor shares the
+proxy's address and its rate limit. A range wider than your proxies lets a
+client pick its own address.
 
 **Leave the CSP enforcing.** It cannot be turned off. `CSP_REPORT_ONLY` sends
 it as report-only, for watching a change before it blocks, and `CSP_REPORT_URI`
 adds a report address (`SecurityHeaders` and `DEFAULT_CSP` in
 `crates/kernel/src/middleware/security_headers.rs`). The policy refuses inline
 scripts and `on*=` handlers, so put JavaScript in files under `static/js/` and
-pass data in `<script type="application/json">` blocks.
+pass data in `<script type="application/json">` elements.
 
 ## Performance
 
@@ -362,8 +394,8 @@ it from `item.fields`, which gives the same answer without the index
 (`crates/kernel/src/gather/field_index.rs`).
 
 **Narrow a gather by stage and status in its definition.** The kernel checks
-item access on each row after it fetches it. The kernel fetches
-candidates in growing windows until the page is full, but stops after
+item access on each row after it fetches it. It fetches candidates in growing
+windows until the page is full, but stops after
 `GATHER_ACCESS_MAX_SCAN` candidates (default 1000) or `GATHER_ACCESS_MAX_ROUNDS`
 rounds (default 6), and then serves a short page (`GatherAccessConfig` in
 `crates/kernel/src/gather/access.rs`, `fetch_access_filtered` in

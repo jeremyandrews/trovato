@@ -1,10 +1,10 @@
 # Recipe: Part 2: Ritrovo arrives
 
 > **Synced with:** `docs/tutorial/part-02-ritrovo-importer.md`
-> **Sync hash:** 8ae3d5d1
+> **Sync hash:** e11a4f50
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
@@ -96,7 +96,7 @@ curl -s http://localhost:3000/health
 docker exec ritrovo-kernel ./trovato plugin list
 ```
 
-**Verify:** The list has all six Ritrovo plugins among the kernel's own, each `disabled`:
+**Verify:** The list has all six Ritrovo plugins among the kernel's own, each `disabled`. The list is not sorted, so the order changes from run to run:
 
 ```text
 ritrovo_access       1.2.0        disabled       no            0
@@ -138,6 +138,7 @@ docker restart ritrovo-kernel
 **Verify:** The command line prints:
 
 ```text
+Plugin 'ritrovo_notify' enabled.
 Note: if the server is running, restart it for CLI changes to take effect.
 ```
 
@@ -150,7 +151,7 @@ docker exec ritrovo-kernel ./trovato config import /ritrovo/demo/config --dry-ru
 docker exec ritrovo-kernel ./trovato config import /ritrovo/demo/config
 ```
 
-**Verify:**
+**Verify:** The dry run ends with `Would import 115 config entities` and the same list. The import prints:
 
 ```text
 Imported 115 config entities (/ritrovo/demo/config)
@@ -166,6 +167,7 @@ Imported 115 config entities (/ritrovo/demo/config)
   tile: 9
   url_alias: 10
   variable: 12
+Running servers have dropped their cached copies; the next request reads the database.
 ```
 
 Your three conferences keep their values, and `/conferences` now points at `ritrovo.upcoming_conferences`.
@@ -213,6 +215,8 @@ docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
 **Verify:** The last run lists `tap_cron:ritrovo_importer` and `tap_queue_worker` among its tasks, and the **Built-in scheduler** panel says:
 
 > On: this server calls cron on its own every 30 seconds, with no external caller needed.
+>
+> Set by the CRON_INTERVAL_SECS environment variable, which overrides the site setting. Change or unset it and restart to change this.
 
 ### 6.3 The plugin list
 
@@ -224,7 +228,7 @@ docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
 
 `[UI]` Open `/admin/content/conferences`, then `/admin/config/importer`.
 
-**Verify:** The first lists imported conferences, newest start date first, with the source id. The second shows **Last import run** (a Unix timestamp), **Topics per cron cycle**, **Next topics**, **Cached ETags**, and **Jobs waiting in the import queue**, which reaches 0 when the import is done. Ignore its note "There is no internal scheduler".
+**Verify:** The first lists imported conferences, newest start date first, with the source id. The second shows **Last import run** (a Unix timestamp), **Topics per cron cycle**, **Next topics**, **Cached ETags**, **Feeds with no topic term** (confs.tech topics with no term in Ritrovo's category, whose conferences arrive with no topic), and **Jobs waiting in the import queue**, which reaches 0 when the import is done. Ignore its note "There is no internal scheduler".
 
 ### 6.5 The topics category
 
@@ -262,10 +266,16 @@ legal_review|0
 incoming|5645
 ```
 
-`ritrovo_access` logs `demo seed: published 20, curated 6, of 26 upcoming`.
+`[CLI]`
+
+```bash
+docker logs ritrovo-kernel 2>&1 | grep 'demo seed'
+```
+
+**Verify:** `ritrovo_access` moved the soonest upcoming conferences to Live and the next ones to Curated, about three to one, up to 60 and 20. In the test run the line was `demo seed: published 20, curated 6, of 26 upcoming`.
 
 ### 7.3 The public listing
 
-`[UI]` Sign out, or open a private window, and visit `/conferences`.
+`[UI]` Click **Logout** at the top of a public page, or open a private window, and visit `/conferences`.
 
-**Verify:** Only upcoming Live conferences, with a filter form at the top: **Topic** is the category tree, and **Country** suggests every country in the data as you type.
+**Verify:** Only upcoming Live conferences, with a filter form at the top: **Topic** is the category tree, **Country** suggests every country in the data as you type, and **Online Only** and **Language** narrow the list further.

@@ -1,10 +1,10 @@
 # Recipe: Part 9: Search and AI
 
 > **Synced with:** `docs/tutorial/part-09-ai-and-search.md`
-> **Sync hash:** de3fc2ec
+> **Sync hash:** 530072fa
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
@@ -24,7 +24,7 @@
 
 `[UI]` Open <http://localhost:3000/search?q=rust>, signed in or not.
 
-**Verify:** On the test site: `5 results for "rust"`, Trieste Rust Day 2027, RustLab Firenze 2026, RustConf 2027, EuroRust 2027 and the About Ritrovo page. Yours depends on what is Live today. The administrator gets the same results.
+**Verify:** On the test site: `5 results for "rust"`, Trieste Rust Day 2027, RustConf 2027, RustLab Firenze 2026, EuroRust 2027 and the About Ritrovo page (the API ranks RustLab above RustConf). Yours depends on what is Live today. The administrator gets the same results.
 
 `[CLI]`
 
@@ -52,13 +52,22 @@ docker exec ritrovo-kernel ./trovato search rebuild
 A full search index rebuild will run at the next cron run (if the trovato_search plugin is installed).
 ```
 
-The next cron run logs `search index: full build reason=a full rebuild was requested`.
+Within 300 seconds, `docker logs ritrovo-kernel` shows `search index: full build reason=a full rebuild was requested`.
 
 ### 1.3 Field weights
 
-`[UI]` Go to **Structure > Content types** and open **Conference**'s search settings (`/admin/structure/types/conference/search`).
+`[UI]` Go to **Structure > Content types**, click **Manage fields of Conference**, then **Search config** (`/admin/structure/types/conference/search`).
 
 **Verify:** The title is A, **Description** B, **City** and **Country** C. Other text fields, including **Editor Notes** and **Source ID**, are D. The screen has **Weight a field**, **Set weight**, **Remove the weight of** per row, and **Reindex all content**.
+
+`[CLI]`
+
+```bash
+curl -s 'http://localhost:3000/api/v1/search?q=paragraph'
+curl -s 'http://localhost:3000/api/v1/search?q=Parigi'
+```
+
+**Verify:** The first finds one result, Trieste Rust Day 2027: its description, sent through Part 5's form as a plain string, is searched at B. The second has `"total":0`.
 
 ### 1.4 Search report and settings
 
@@ -128,7 +137,7 @@ echo 'RITROVO_OPENAI_API_KEY=sk-...' >> ../ritrovo.env
 
 `[UI]` Go to **Extend > AI budgets** (`/admin/system/ai-budgets`). Leave the values as Ritrovo set them.
 
-**Verify:** Usage for the period at the top, per provider, with the top users. Under **Budget Configuration**: **Budget Period** Daily, **Action When Limit Exceeded** Deny request, and for each provider `authenticated` 20000, `editor` 100000, `publisher` 100000. The grid has a column **authenticated** beside **authenticated user**.
+**Verify:** Usage for the period at the top, per provider, with the top users. Under **Budget Configuration**: **Budget Period** Daily, **Action When Limit Exceeded** Deny request, and for each provider `authenticated` 20000, `editor` 100000, `publisher` 100000. Ritrovo's file also caps its translation drafts at 20,000 tokens a day (`plugin_defaults`). The grid has a column **authenticated** beside **authenticated user**.
 
 ---
 
@@ -148,15 +157,15 @@ echo 'RITROVO_OPENAI_API_KEY=sk-...' >> ../ritrovo.env
 
 ### 4.3 The conference assistant
 
-`[UI]` Open **Extend > AI assistant** (`/admin/system/ai-assistant`). Then, as `admin`, open <http://localhost:3000/conferences/eurorust-2027>, click **Configure with AI: Conference assistant**, click **Which Rust conferences are coming up?**, and click **Send**.
+`[UI]` Open **Extend > AI assistant** (`/admin/system/ai-assistant`). Then, as `admin`, open <http://localhost:3000/conferences/eurorust-2027>, click **Configure with AI: Conference assistant**, click **Which Rust conferences are coming up?**, and click **Send** below the message box.
 
-**Verify:** The settings list the **Conference assistant** with 40 messages and 20,000 tokens per conversation and 30 messages per person an hour. The assistant page shows `0 of 40 messages, 0 of 20000 tokens.` before you send. With no provider it says AI is not available, and nothing changes.
+**Verify:** The settings list the **Conference assistant** with 40 messages and 20,000 tokens per conversation and 30 messages per person an hour. The assistant page shows `0 of 40 messages, 0 of 20000 tokens.` before you send. With no provider it answers `AI is temporarily unavailable`, and nothing changes.
 
 ### 4.4 Similar conferences
 
 `[UI]` Open <http://localhost:3000/conferences/similar?q=rust+conferences+in+europe>, then, as `admin`, <http://localhost:3000/admin/embed/status>.
 
-**Verify:** With no provider: `No similar conferences found.` The status page shows how many items are embedded, waiting or failed.
+**Verify:** With no provider: `No similar conferences found.` The status page answers a line of JSON, such as `{"failed":4,"indexed":0,"pending":2}`: embedded, waiting and failed.
 
 ---
 
@@ -200,7 +209,14 @@ cp -R overlay/plugins ~/.ritrovo-mcp/ritrovo-plugins
 
 ### 5.4 An API token
 
-`[UI]` Signed in as the account the client should act as (not `admin`), open `/user/tokens`, give the token a name and an expiry in days, and click **Create token**. Save the token, shown once, in `~/.ritrovo-mcp/token` and `chmod 600` the file.
+`[UI]` Sign in again (5.2 signed you out) as the account the client should act as (`editor_alice` on the test site; never `admin`), open `/user/tokens`, give the token a name and an expiry in days, and click **Create token**. The token is in the field under **Your new token**, shown once.
+
+`[CLI]`
+
+```bash
+printf '%s\n' 'PASTE-THE-TOKEN-HERE' > ~/.ritrovo-mcp/token
+chmod 600 ~/.ritrovo-mcp/token
+```
 
 ### 5.5 Check that it starts
 
@@ -220,13 +236,13 @@ DATABASE_URL=postgres://trovato:trovato@127.0.0.1:55433/ritrovo \
 INFO trovato_mcp: Authenticated MCP user user_id=... username=editor_alice is_admin=false permissions=20
 ```
 
-It ends with `Error: failed to start MCP server` and `connection closed: initialize request`, which means no client connected. `invalid or expired API token` means the token file is wrong.
+Before it, `loaded enabled plugins ... failed=0`. Ignore the WARN lines and `JWT_SECRET is not configured; OAuth2 disabled`. It ends with `Error: failed to start MCP server` and `connection closed: initialize request`, which means no client connected. `invalid or expired API token` means the token file is wrong.
 
 ### 5.6 Add it to your MCP client
 
 `[UI]` Use the Claude Desktop configuration in Ritrovo's `docs/AI.md` ("The MCP server", step 5), with every path written out in full.
 
-**Verify:** The client lists ten tools (`create_item`, `delete_item`, `get_item`, `list_categories`, `list_content_types`, `list_items`, `list_tags`, `run_gather`, `search`, `update_item`) and three resources (`trovato://content-types`, `trovato://site-config`, `trovato://recent-items`). `search` for `rust` returns the same conferences as the search page.
+**Verify:** The client lists ten tools (`create_item`, `delete_item`, `get_item`, `list_categories`, `list_content_types`, `list_items`, `list_tags`, `run_gather`, `search`, `update_item`) and three resources (`trovato://content-types`, `trovato://site-config`, `trovato://recent-items`), plus the template `trovato://content-type/{name}`. `search` for `rust` returns the same conferences as the search page.
 
 ---
 
@@ -234,4 +250,4 @@ It ends with `Error: failed to start MCP server` and `connection closed: initial
 
 `[UI]` No new action. Compare what you saw in Steps 2 and 4 with the part's table.
 
-**Verify:** With the providers disabled, nothing leaves the site: AI Assist and the Ask Ritrovo tile give the same answers as above, the conference assistant says it is not available, Similar conferences says `No similar conferences found.`, search AI stages answer 404, and only the provider Test button sends a request when you click it.
+**Verify:** With the providers disabled, nothing leaves the site: AI Assist and the Ask Ritrovo tile give the same answers as above, the conference assistant answers `AI is temporarily unavailable`, Similar conferences says `No similar conferences found.`, search AI stages answer 404, and only the provider Test button sends a request when you click it.

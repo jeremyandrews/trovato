@@ -1,10 +1,10 @@
 # Recipe: Part 1: Hello, Trovato
 
 > **Synced with:** `docs/tutorial/part-01-hello-trovato.md`
-> **Sync hash:** 7bbc097d
+> **Sync hash:** 4d03363b
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
@@ -53,15 +53,15 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
 curl http://localhost:3000/health
 ```
 
-**Verify:** `{"status":"healthy"}` within a few seconds. A reset connection means the kernel is still starting: try again. If it never answers, read `docker logs ritrovo-kernel`; if the kernel started before Postgres was ready, run `docker restart ritrovo-kernel`.
+**Verify:** `{"status":"healthy"}` within a few seconds. A reset connection or an empty reply means the kernel is still starting: try again. If it never answers, read `docker logs ritrovo-kernel`; if the kernel started before Postgres was ready, run `docker restart ritrovo-kernel`.
 
 ### 1.3 The installer
 
 `[UI]` Open <http://localhost:3000>. Every request goes to the installer.
 
 1. **Welcome**: it checks the database, Redis and the migrations. Click **Continue**.
-2. **Create Admin Account**: username `admin`, an email address, password `ritrovo-tutorial-pw`.
-3. **Site Configuration**: Site Name `Ritrovo`, Site Slogan `Conferences worth the trip`, and a Site Email.
+2. **Create Admin Account**: username `admin`, an email address such as `admin@ritrovo.example`, password `ritrovo-tutorial-pw` under **Password** and again under **Confirm Password**. Click **Create Admin Account**.
+3. **Site Configuration**: Site Name `Ritrovo`, Site Slogan `Conferences worth the trip`, and a Site Email such as `site@ritrovo.example`. Click **Save and Continue**.
 4. **Installation Complete.**
 
 `[UI]` The installer does not sign you in. Go to <http://localhost:3000/user/login> and sign in as `admin` / `ritrovo-tutorial-pw`.
@@ -135,7 +135,7 @@ For Website URL the form suggests `field_website_url`: change it to `field_url`.
 
 ### 3.2 View one, and read it as JSON
 
-`[UI]` Click a title in the list to open its edit form, then the **View** tab. The address is `/item/{id}`, with a UUID. The page shows each field with its label.
+`[UI]` Click a title in the list to open its edit form, then the **View** tab. The address is `/item/{id}`, with a UUID. The page shows each field, most with its label.
 
 `[CLI]` Copy the id from the address bar:
 

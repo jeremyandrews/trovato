@@ -1,8 +1,8 @@
 # Part 4: The editorial engine
 
 At the end of Part 2 thousands of conferences sat on Incoming, where no visitor
-can see them. You give the site people with different jobs: an
-editor who checks a conference and moves it on, and a publisher who decides
+can see them. Now you give the site people with different jobs: an editor who
+checks a conference and moves it on, and a publisher who decides
 what goes public. You move a conference from Incoming to Live by those two
 people, and you set the site up so an editor's fix to a public conference waits
 as a draft until the publisher has read it. Every change leaves a revision you
@@ -76,6 +76,7 @@ The editor role holds `edit any content` but not
 public or remove it:
 
 ```yaml
+id: 0193a5a0-0002-7000-8000-000000000003
 name: publisher
 created: "2026-01-01T00:00:00Z"
 permissions:
@@ -109,10 +110,12 @@ grid changes only the rows it shows.
 ![The permission grid, with the Declared by column](images/part-04/permissions.png)
 
 The comments at the top of Ritrovo's `editor`, `publisher` and `viewer` role
-files say no role can hold a plugin's permission at this kernel. That is out of
-date: the grid lists them, and a role can be granted any of them.
+files say no role can hold a plugin's permission, because the kernel does not
+dispatch `tap_perm`. That is out of date: the grid lists them, and a role can be
+granted any of them.
 
-Every admin page has a **Who can do this?** link at the foot. It names the
+For someone who may change permissions, such as `admin`, every admin page has a
+**Who can do this?** link at the foot. It names the
 permission the page needs and the roles that hold it. For the permission grid
 it says that the page needs "administer users" and that no role holds it, so
 only site administrators may open it.
@@ -194,10 +197,10 @@ only the administrator can put an item there.
 
 ### Alice promotes
 
-Sign in as `editor_alice` and open **Content** (`/admin/content`). Filter on
-`Garden City RubyConf` again and tick its row. Alice's **Bulk action** list
-offers one action, **Move selected to stage**. Choose it, choose **Curated** as
-the target stage, and apply:
+Sign in as `editor_alice` and open **Content > Content** (`/admin/content`).
+Filter on `Garden City RubyConf` again and tick its row. Alice's **Bulk action**
+list offers one action, **Move selected to stage**. Choose it, choose
+**Curated** as the target stage, and click **Apply**:
 
 ```text
 Done: 1 item moved.
@@ -205,22 +208,25 @@ Done: 1 item moved.
 
 ![Alice's content list: the only bulk action she has is Move selected to stage](images/part-04/content-move-alice.png)
 
-Try a move she may not make: tick the same conference and move it to **Live**.
+After a bulk action the list forgets its filter. Try a move she may not make:
+filter on `Garden City RubyConf` again, tick it and move it to **Live**.
 
 ```text
 Error: 0 items moved. Failed: 1.
 ```
 
-The message does not say why. The reason is the workflow: Curated to Live needs
-`publish content`, and Alice does not hold it. After a bulk action the list
-forgets its filter, so filter again before the next one.
+The message does not say why: Curated to Live needs `publish content`, and Alice
+does not hold it.
 
 ### Bob publishes
 
+An open edit form locks its item for three minutes (Step 5), so close a form you
+do not save before another account opens the same item.
+
 Sign in as `publisher_bob`, find the conference, and click **Edit Garden City
-RubyConf**. Near the
-foot of the form, **Move to stage** offers what Bob may do from Curated: **Stay
-on Curated**, **Incoming** or **Live**. Choose **Live** and click **Save**.
+RubyConf**. Near the foot of the form, **Move to stage** offers what Bob may do
+from Curated: **Stay on Curated**, **Incoming** or **Live**. Choose **Live** and
+click **Save**.
 
 ![Bob's edit form: Move to stage, with Live among the choices](images/part-04/edit-move-bob.png)
 
@@ -257,7 +263,8 @@ not use it, because of what it leaves out:
   after "Publish to Live".
 
 Its footnote about the kernel not dispatching `tap_perm` is out of date too.
-The kernel's tools in this step do all of what that list leaves out.
+The bulk action and the edit form you used above reach every conference and
+write a revision and an audit entry for each move.
 
 Ritrovo's `docker-compose.demo.yml` sets `CACHE_TTL_ITEMS=10` so that a move on
 this screen shows at once, a reason that no longer holds: at this kernel a
@@ -269,9 +276,9 @@ within a quarter of a second.
 ### Every save is live
 
 Sign in as Alice, find `RustConf 2027` on `/admin/content` (one of your three
-conferences from Part 1) and click **Edit RustConf 2027**. Change **City** from `Portland` to
-`Portland, Oregno`, with the typo. In **Revision log message** type
-`City: add the state`, then click **Save**.
+conferences from Part 1) and click **Edit RustConf 2027**. Change **City** from
+`Portland` to `Portland, Oregno`, with the typo. In **Revision log message**
+type `City: add the state`, then click **Save**.
 
 Load `/conferences/rustconf-2027` in the private window: the typo is already
 public. On this site, an editor's save goes straight to visitors.
@@ -285,8 +292,8 @@ Open the conference's **Revisions** tab (`/item/{id}/revisions`):
 Each row is one save, newest first, with its date, author, title and log
 message. Alice's reads "City: add the state". If you did Part 3, its two saves
 (the speaker and the logo) are under hers, and the Part 1 save, "Created via
-admin UI", is at the bottom. The two radio columns pick two revisions; click **Compare
-selected**:
+admin UI", is at the bottom. The two radio columns pick two revisions; click
+**Compare selected**:
 
 ![Compare revisions: the City row, Portland removed and the new value added](images/part-04/compare.png)
 
@@ -301,8 +308,8 @@ and the private window shows `Portland` again. A revert is a new save: the
 history keeps the typo, the fix and the revert.
 
 Imported conferences have no first revision, because the importer writes them
-with SQL. The first edit of one leaves nothing to revert to, so its original
-values cannot be brought back from the history.
+with SQL. The first edit of one leaves nothing to revert to, so the
+history cannot bring back its original values.
 
 ### Turn on content moderation
 
@@ -342,8 +349,9 @@ box: "Current state: Published", and **Change to** offers only **Draft**. Set
 **City** to `Portland, Oregon`, type `City: add the state` as the log message,
 and click **Save**.
 
-The private window still shows `Portland`. Alice's change is saved beside the
-published version, not over it. She can read it at `/item/{id}/latest`:
+The private window still shows `Portland`. The kernel saves Alice's change
+beside the published version, not over it. She can read it at
+`/item/{id}/latest`:
 
 ![The latest version: a draft ahead of the published one](images/part-04/latest.png)
 
@@ -393,6 +401,8 @@ form as Bob. Bob sees:
 Warning: editor_alice is editing this item. A save made now is refused until they finish, or until their lock lapses at 00:50 UTC if they stop editing.
 ```
 
+The time is when Alice's lock runs out, so yours differs.
+
 ![Bob's edit form while Alice holds the lock](images/part-04/lock-bob.png)
 
 If Bob saves anyway, the form comes back with "Another editor is editing this
@@ -407,11 +417,12 @@ save.
 
 The kernel's `trovato_scheduled_publishing` plugin is on too, but it does not
 fit Ritrovo. It publishes an item whose fields hold `field_publish_on` as a Unix
-timestamp, and no form offers that field. It changes the published flag, not
-the stage, and Ritrovo publishes by stage. Its **Scheduled** menu entry
-(`/admin/content/scheduled`) answers "Page not found". To use it on your own
-type, add an Integer field named `field_publish_on` and keep the items on Live
-unpublished until then.
+timestamp, and no form offers that field. It changes the published flag, not the
+stage, and Ritrovo publishes by stage. The plugin registers a **Scheduled**
+entry, which **Structure > Menus** lists under "Plugin-registered navigation",
+and its address, `/admin/content/scheduled`, answers "Page not found". To use it
+on your own type, add an Integer field named `field_publish_on` and keep the
+items on Live unpublished until then.
 
 ## Step 6: Who did what
 
@@ -426,10 +437,11 @@ from and details. You find the three accounts and their roles from Step 1,
 Alice's and Bob's saves, the bulk moves, and Alice's draft with
 `moderation_state=draft` in its details.
 
-The log records a stage move as `update item`, without the stage in its
-details. It records nothing a plugin writes with SQL: the importer, a move on
-Ritrovo's editorial screen, and a submission from Part 5's form. A plugin's own
-warnings go to **Reports > Recent log messages** (`/admin/reports/log`) instead.
+The log records a stage move as action `update` on type `item`, with the title,
+type and status in its details but not the stage. It records nothing a plugin
+writes with SQL: the importer, a move on Ritrovo's editorial screen, and a
+submission from Part 5's form. A plugin's own warnings go to **Reports > Recent
+log messages** (`/admin/reports/log`, headed "Site log") instead.
 
 > **Do it this way.** Split promoting from publishing across two roles, and move
 > items by workflow transitions with the kernel's tools, which write a revision

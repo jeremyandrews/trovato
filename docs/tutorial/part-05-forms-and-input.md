@@ -16,10 +16,11 @@ each conference page counts down the days to its deadline.
 ## Step 1: The submission form
 
 Sign in as `viewer_carol`. The account links sit on a second header row, under
-the brand. The row starts with **Submit a Conference**, before **Your profile**
-and **Account**. It links to `/conferences/submit`. The `ritrovo_forms` plugin serves this page. It
-registers the route in its `tap_menu` and answers it in its `tap_api`, and it
-asks for the permission `create content`:
+the brand. The row starts with **Submit a Conference**, which links to
+`/conferences/submit`, then **Your profile** and **Account**. The
+`ritrovo_forms` plugin serves this page. It registers the route in its
+`tap_menu` and answers it in its `tap_api`, and it asks for the permission
+`create content`:
 
 ```rust
 const SUBMITTER: &str = "create content";
@@ -47,10 +48,12 @@ Fill it in:
 | Country | `Italy` |
 
 The browser checks the required fields and the address before it sends
-anything. The plugin checks them again on the server, because a request need not come from
-the browser at all. Sent empty, the step comes back with a list at the top:
+anything. Click **Continue** with the step empty and the browser stops at
+**Conference name**. The plugin checks them again on the server, because a
+request need not come from the browser at all. A request sent past the
+browser's check comes back with a list at the top:
 
-![Step 1 sent empty: the server's error list](images/part-05/submit-errors.png)
+![Step 1 sent past the browser's check: the server's error list](images/part-05/submit-errors.png)
 
 ```text
 Give the conference a name.
@@ -63,9 +66,9 @@ The plugin also refuses an address with no `http://` or `https://`, and an end
 date before the start date. Click **Continue**.
 
 Step 2, **Call for papers and description**, asks for **Call for papers
-address**, **Call for papers closes** and **Description** ("Plain text. A
-blank line starts a new paragraph."). Enter `https://example.com/trieste-rust/cfp`,
-a closing date of `2027-06-01`, after the conference ends, and a description of
+address**, **Call for papers closes** and **Description** ("Plain text. A blank
+line starts a new paragraph."). Enter `https://example.com/trieste-rust/cfp`, a
+closing date of `2027-06-01`, after the conference ends, and a description of
 two paragraphs, `First paragraph.` and `Second paragraph.` with a blank line
 between them. Click **Review**:
 
@@ -89,15 +92,16 @@ Click **Submit this conference**:
 > Thank you. Trieste Rust Day 2027 has been sent to the editors. It is not on
 > the site yet. Every submission arrives on the Incoming stage and is read by an
 > editor before it is published, so it will not appear in the conference
-> listing, or in search, until one of them has reviewed it.
+> listing, or in search, until one of them has reviewed it. Nobody will chase
+> you for more detail: if something is missing, an editor fills it in.
 
 ![The thank-you page](images/part-05/submit-thanks.png)
 
-Each step's form carries a hidden `_token`, the session's CSRF token. The
-kernel checks it before the request reaches the plugin: it refuses a post with
-a wrong or missing token with 403 and a message that starts "Invalid or missing
-CSRF token", and the plugin never sees it. The kernel's own forms carry a form build id as well; a
-plugin route like this one carries the token only.
+Each step's form carries a hidden `_token`, the session's CSRF token. The kernel
+checks it before the request reaches the plugin: it refuses a post with a wrong
+or missing token with 403 and a message that starts "Invalid or missing CSRF
+token", and the plugin never sees it. The kernel's own forms carry a form build
+id as well; a plugin route like this one carries the token only.
 
 ## Step 2: Where it lands
 
@@ -114,8 +118,8 @@ docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
 0|incoming|"First paragraph.\n\nSecond paragraph."
 ```
 
-The submission is on Incoming, it is
-not published (status `0`), and its description is stored as a plain string.
+The submission is on Incoming and not published (status `0`), and its
+description is a plain string.
 The plugin writes the row with SQL, so it has no revision and no audit entry.
 
 Carol cannot see what she sent: `/item/{id}` is "Page not found" for her,
@@ -123,30 +127,32 @@ because Incoming is internal.
 
 ### Alice finds it and promotes it
 
-Sign in as `editor_alice` and open **Content** (`/admin/content`). The list is
-sorted by last update, so the submission is the top row, author
+Sign in as `editor_alice` and open **Content > Content** (`/admin/content`). The
+list is sorted by last update, so the submission is the top row, author
 `viewer_carol`, status **Unpublished**. Ritrovo's editorial screen would not
 show it: it lists the oldest 50 conferences on Incoming.
 
 ![The content list as Alice: the submission on top, Unpublished](images/part-05/content-submission.png)
 
-Its title opens the edit form, which you do not save for a submission (see
-below). Click the form's **View** tab instead: Alice sees the conference page
-with the description, and the call for papers badge (Step 4). The description is escaped text in one paragraph: the
-page does not split it at the blank line.
+Its title opens the edit form, which you do not save for a submission ("Bob
+makes it public" says why). Click the form's **View** tab instead: Alice sees
+the conference page with the description, and the call for papers badge
+(Step 4). The description is escaped text in one paragraph: the page does not
+split it at the blank line.
 
 ![The submission as Alice sees it](images/part-05/submission-alice.png)
 
-Tick its row, choose **Move selected to stage**, target **Curated**, and
-apply: "Done: 1 item moved." This move works under moderation, because the
-submission is not published.
+Back on **Content > Content**, tick its row, choose **Move selected to stage**,
+target **Curated**, and click **Apply**: "Done: 1 item moved." This move works
+under moderation, because the submission is not published.
 
 ### Bob makes it public
 
-Sign in as `publisher_bob`, open **Content**, filter on the title and tick the
-row. Two bulk actions:
+Sign in as `publisher_bob`, open **Content > Content**, filter on the title and
+tick the row. Two bulk actions, each with **Apply**:
 
-1. **Move selected to stage**, target **Live**: "Done: 1 item moved."
+1. **Move selected to stage**, target **Live**: "Done: 1 item moved." The list
+   forgets its filter after each action, so filter and tick the row again.
 2. **Publish selected**: "Done: 1 item published."
 
 The conference needs both, because a stage and the published flag are separate
@@ -160,21 +166,21 @@ stores: it opens empty, and saving the form erases the description. Until you
 have typed the description again in the block editor, do not save a submitted
 conference from its edit form.
 
-The **Publish to Live** button on Ritrovo's editorial screen is no substitute
-either. It changes the stage and not the published flag, so the submission
-stays invisible.
+Ritrovo's editorial screen is no substitute (Part 4, Step 3): its **Publish to
+Live** leaves the published flag alone.
 
 ## Step 3: Rich text
 
 A conference's **Description** is a Blocks field: a list of blocks, each a
-paragraph, heading, list, quote, code, image, delimiter or embed. Open any
+paragraph, heading, list, quote, code, image or delimiter from the + menu, or
+an embed, made by pasting a YouTube or Vimeo link. Open any
 conference's edit form: the field is an editor with "Start writing or click +
 to add a block...".
 
 ![The Description field's block editor](images/part-05/blocks-widget.png)
 
 The editor's scripts load from `cdn.jsdelivr.net`, so a machine with no network
-gets no editor. What you type is saved as JSON:
+gets no editor. The editor saves what you type as JSON:
 
 ```json
 [{"type":"paragraph","weight":0,"data":{"text":"Appdevcon is a typed paragraph."}}]
@@ -216,12 +222,12 @@ Rich text in the other fields goes through a text format. As `admin`, open
 | Plain Text | Escape all HTML | every role |
 
 Filtered HTML keeps the tags in its list, such as `<p>`, `<a>`, `<strong>`,
-headings, lists, tables and `<img>`, and on them only the attributes its edit
-form names: `href`, `title` and `target` on a link, `src`, `alt`, `title`,
-`width` and `height` on an image. Every link gets `rel="noopener noreferrer"`.
-An editor chooses a format in the **Text format** select under a long text
-field; on a conference that is **Summary**. Blocks do not use a text format:
-the kernel checks block text against its own fixed list.
+headings, lists, tables and `<img>`, and on them only these attributes: `href`,
+`title` and `target` on a link, `src`, `alt`, `title`, `width` and `height` on
+an image, and `colspan` and `rowspan` on a table cell. Every link gets
+`rel="noopener noreferrer"`. An editor chooses a format in the **Text format**
+select under a long text field; on a conference that is **Summary**. Blocks do
+not use a text format: the kernel checks block text against its own fixed list.
 
 Ritrovo's conference template prints a Summary only when it is a plain string.
 One saved through the kernel's form is stored with its format, so it does not
@@ -256,9 +262,9 @@ Open `/cfps` as a visitor. It is a gather,
   stage_aware: true
 ```
 
-Conferences whose call for papers has an address and has not closed, soonest
-deadline first. `stage_aware: true` makes it show what the viewer may see, so a
-visitor sees Live only.
+It lists conferences whose call for papers has an address and has not closed,
+soonest deadline first. `stage_aware: true` makes it show what the viewer may
+see, so a visitor sees Live only.
 
 ![Open CFPs: RustConf 2027 and your submission](images/part-05/cfps.png)
 
@@ -289,11 +295,12 @@ again, with the same rule.
 
 ### The date check that only logs
 
-`ritrovo_cfp` also checks, on every save, that a call for papers does not
-close after its conference ends. As `admin`, edit a conference and set its
-**CFP End Date** after its **End Date**. The save succeeds, and the page counts
-down to the wrong date. The only trace is a warning, in **Reports > Recent log
-messages** (`/admin/reports/log`):
+`ritrovo_cfp` also checks, on every save, that a call for papers does not close
+after its conference ends. As `admin`, edit an imported conference that has a
+call for papers, such as Appdevcon (not your submission: Step 2 says why), and
+set its **CFP End Date** after its **End Date**. The save succeeds, and the page
+counts down to the wrong date. The only trace is a warning, in **Reports >
+Recent log messages** (`/admin/reports/log`):
 
 ```text
 saving "Appdevcon" anyway: The call for papers closes on 2027-12-31, after the conference ends on 2027-03-18. A CFP cannot close after the event it is for.
@@ -320,16 +327,17 @@ form lets the bad date through.
 
 ### CAPTCHA
 
-The submission form is open to every account, and in Part 6 anyone can make
-one. The kernel ships `trovato_captcha` for this, and Ritrovo leaves it off.
-It checks a Cloudflare Turnstile answer, so it needs a Turnstile secret key in
-the plugin's `turnstile_secret_key` variable and an outbound HTTPS connection
-to Cloudflare. It does not draw the Turnstile widget on any page; your theme
-would have to. With no key or no answer it lets the form through. And it runs
-only on forms built with the kernel's form pipeline: the submission form is a
-plugin route, and comments are posted outside the pipeline too, so it reaches
-neither. Do not turn it on for this site. What stands between a submission and the
-public site is the sign-in requirement and Part 4's review.
+The submission form is open to every account, and right now anyone can register
+one (Part 6 adds approval). The kernel ships `trovato_captcha` for this, and
+Ritrovo leaves it off. It checks a Cloudflare Turnstile answer, so it needs a
+Turnstile secret key in the plugin's `turnstile_secret_key` variable and an
+outbound HTTPS connection to Cloudflare. It does not draw the Turnstile widget
+on any page; your theme would have to. With no key or no answer it lets the form
+through. And it runs only on forms built with the kernel's form pipeline: the
+submission form is a plugin route, and comments are posted outside the pipeline
+too, so it reaches neither. Do not turn it on for this site. Two things stand
+between a submission and the public site: the sign-in requirement and Part 4's
+review.
 
 ## Step 5: Kernel form features
 
@@ -340,15 +348,16 @@ Open it as `admin`:
 ![The kernel's conference add form, with required markers](images/part-05/item-add.png)
 
 - **Required fields** are marked: **Conference Name**, **Start Date** and **End
-  Date**. Sent empty, the form comes back with "Title is required.", "Start Date
-  is required." and "End Date is required.", at the top and under each field.
+  Date**. The browser stops an empty send. A request sent empty past the
+  browser's check comes back with "Title is required.", "Start Date is
+  required." and "End Date is required.", at the top and under each field.
   The first names the field by its internal name, not its label.
 - **Publishing options**: **Promoted to front page** and **Sticky at top of
   lists** for a role with `publish content`, plus **Authored by** and **Authored
-  on (UTC)** for one with `administer content`.
-  Because conferences are moderated since Part 4, the **Published** checkbox is
-  replaced by the **Moderation state** box. A new item has no **Move to stage**;
-  it lands on the default stage, which in Ritrovo's configuration is Live.
+  on (UTC)** for one with `administer content`. Conferences have been moderated
+  since Part 4, so the **Moderation state** box takes the place of the
+  **Published** checkbox. A new item has no **Move to stage**; it lands on the
+  default stage, which in Ritrovo's configuration is Live.
 - **Preview** shows the item as it will look, without saving it. The content
   type decides whether preview is offered or required, under **Preview before
   submitting** on the type's form; conference has "Preview offered".

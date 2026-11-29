@@ -1,16 +1,16 @@
 # Recipe: Part 8: Production ready
 
 > **Synced with:** `docs/tutorial/part-08-production-ready.md`
-> **Sync hash:** 2112d083
+> **Sync hash:** b40d33ac
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
 ## Prerequisites
 
-- Parts 1 to 7 finished. Admin `admin` / `ritrovo-tutorial-pw`.
+- Part 7 finished. Admin `admin` / `ritrovo-tutorial-pw`.
 - `openssl` (any recent version).
 - Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - Run every command from inside the `ritrovo/` checkout. Files with secrets and backups go in its parent directory.
@@ -72,6 +72,7 @@ curl -s -H "Authorization: Bearer $HEALTH_TOKEN" http://localhost:3000/health
 
 ```text
 Error: failed to load configuration
+
 Caused by:
     HEALTH_TOKEN must be at least 32 characters (for example `openssl rand -hex 32`)
 ```
@@ -101,7 +102,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 
 `[UI]` Go to **Configuration > Performance** (`/admin/config/performance`) and click **Clear all caches**.
 
-**Verify:** The page lists what it cleared and says `Done: Caches cleared.`
+**Verify:** The page lists what it cleared and says `Done: Caches cleared.` The site log records the click as a `very slow request`; that entry is expected.
 
 ---
 
@@ -121,7 +122,7 @@ curl -s http://localhost:3000/health/ready   # {"status":"ready"}
 
 ### 3.2 Metrics
 
-`[CLI]`
+`[CLI]` In a new terminal, run `. ../ritrovo.env` first.
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3000/metrics
@@ -139,7 +140,7 @@ curl -s -H "Authorization: Bearer $METRICS_TOKEN" http://localhost:3000/metrics 
 
 `[UI]` Go to **Reports > Recent log messages** (`/admin/reports/log`).
 
-**Verify:** The **Site log** has filters **Message contains**, **Level** and **Type**, and is likely full of rows like:
+**Verify:** The **Site log** has filters **Message contains**, **Level** and **Type**. On the test site it was full of rows like:
 
 ```text
 services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding provider=0193a5a0-0005-7000-8000-000000000002
@@ -322,7 +323,7 @@ Your counts differ.
 docker exec ritrovo-kernel ./trovato migrate --status
 ```
 
-**Verify:** Numbers may differ:
+**Verify:** Your numbers differ:
 
 ```text
 Kernel: 101 applied, 0 pending, 0 unknown (applied by a newer release)

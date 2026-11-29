@@ -1,16 +1,16 @@
 # Recipe: Part 6: Community
 
 > **Synced with:** `docs/tutorial/part-06-community.md`
-> **Sync hash:** 6796a35c
+> **Sync hash:** d4894e4d
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
 ## Prerequisites
 
-- Parts 1 to 5 finished. `admin` / `ritrovo-tutorial-pw` and `viewer_carol` / `ritrovo-viewer-demo` exist.
+- Part 5 finished. `admin` / `ritrovo-tutorial-pw` and `viewer_carol` / `ritrovo-viewer-demo` exist.
 - Kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
 - A browser that can create a passkey.
 - Keep `admin` signed in in the normal window. Use a private window for the attendee and the others.
@@ -55,7 +55,7 @@ Click **Create new account**.
 
 ## Step 3: Approve the account
 
-`[UI]` In the admin window, open **People > Users** (`/admin/people`). Click **Edit** on `attendee_dan`. Under **Status and permissions**, tick **Active** and click **Save changes**. Leave the roles alone.
+`[UI]` In the admin window, open **People > Users** (`/admin/people`). Click **Edit attendee_dan**. Under **Status and permissions**, tick **Active** and click **Save changes**. Leave the roles alone.
 
 **Verify:** Before the change `attendee_dan` shows **Blocked**; after it, you are back on the list and Dan is Active.
 
@@ -85,7 +85,7 @@ Click **Save profile**.
 
 `[UI]` As Dan, type the address <http://localhost:3000/user/passkeys>. Under **Name this device (optional)**, type `laptop` and click **Register a passkey**. Confirm in the browser or password manager.
 
-**Verify:** The passkey appears under **Your passkeys**. If you mapped a host port other than 3000 in Part 1, the passkey is refused unless `SITE_URL` matches the browser's address.
+**Verify:** The passkey appears under **Your passkeys**. If you open the site at any address other than `http://localhost:3000`, the passkey is refused unless `SITE_URL` matches the browser's address.
 
 ### 5.2 Sign in with it
 
@@ -133,7 +133,7 @@ Leave **Subject (optional)** empty. Click **Post Comment**.
 
 ### 7.2 Carol replies
 
-`[UI]` Sign out, sign in as `viewer_carol` / `ritrovo-viewer-demo`, open the same page, and click **Reply** under Dan's comment. Type:
+`[UI]` Click **Logout**, sign in as `viewer_carol` / `ritrovo-viewer-demo`, open the same page, and click **Reply** under Dan's comment. Type:
 
 ```text
 Yes! Train from Lyon Part-Dieu on the first morning. See you there.
@@ -161,7 +161,7 @@ Click **Save**.
 
 `[UI]` As `admin`, open **Content > Comments** (`/admin/content/comments`). Click **Unpublish** on Carol's reply and reload the conference in Dan's window. Then click **Approve** on her row. Leave **Comment settings** below the list as it is (**New comments**: Publish immediately).
 
-**Verify:** The list shows each comment's author, item, status and time, with **Unpublish**, **Mark as spam**, **Edit** and **Delete** per row. After Unpublish the reply is gone from the page; after Approve it is back.
+**Verify:** The list shows each comment's author, item, status and time, with **Unpublish**, **Mark as spam**, **Edit** and **Delete** per row. After Unpublish the reply is gone from the thread (the **Recent Comments** tile drops it at the next cron run, within 30 seconds); after Approve it is back.
 
 ---
 
@@ -171,7 +171,7 @@ Click **Save**.
 
 ```bash
 docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where title = 'EuroRust 2027'"
+  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
 ```
 
 `[UI]` As Dan, open **Your profile** (`/user/bio`) and click **Your subscriptions**.

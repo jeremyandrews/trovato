@@ -46,10 +46,10 @@ forms that could not be used: an item under a workflow could not be saved withou
 moving it, the speaker field never searched, the translate screen blanked the
 fields a translator left empty, Preview on a form with a Blocks field saved the
 item, the passkeys and sessions pages did nothing, and a file upload spent the
-form's token so the save after it failed. The first four were fixed on `main` in
-#371, and the first click on Save on a Blocks form and the Moderated list's
-Edit link in #372, whose merge is `cad74d6`; the last two were already fixed on
-`main`. Ritrovo's plugins are built for kernel API 0.106, which `cad74d6`
+form's token so the save after it failed. #371 fixed the first four on `main`,
+and the last two were already fixed there. #372, whose merge is `cad74d6`, then
+fixed two more: the first click on Save on a Blocks form, and the Moderated
+list's Edit link. Ritrovo's plugins are built for kernel API 0.106, which `cad74d6`
 serves, and they load on it unchanged. The image also carries #373, which lets
 a site import Ritrovo's `it.po` (Part 7). The tutorial names `nightly-cad74d6`
 until Ritrovo moves its pin past it, and then moves with Ritrovo.
@@ -138,9 +138,9 @@ Goal: thousands of real conferences, imported and kept current with no typing.
    Enable `ritrovo_notify`, restart, import again: it succeeds and replaces the
    Part 1 type and alias with Ritrovo's.
 5. **Turn it on.** Enable the other five, plus the kernel's `trovato_search`
-   and `trovato_ai`; import the seeds; restart. Why the order matters:
-   `tap_install` fires on the first boot after enable, and the importer looks
-   up the topics then.
+   and `trovato_ai`; import the seeds; restart. The configuration comes first
+   because `tap_install` fires on the first boot after enable, and the importer
+   looks up the topics then.
 6. **Watch it land.** The built-in cron, the queue, `/admin/reports/cron`, the
    importer's two screens, the topics category. Measured: drained in under two
    minutes.
@@ -255,8 +255,8 @@ Goal: an Italian visitor reads the site in Italian.
 2. **Translated content.** The Italian seed; `item_translation`; the translate
    screen; `ritrovo_translate`.
 3. **Translated paths.** Italian aliases stored without the prefix, and why.
-4. **Interface strings.** `trovato_locale` and `it.po`; what is and is not
-   translated.
+4. **Interface strings.** `trovato locale import` and `it.po`; what is and is
+   not translated.
 
 Ends with: `/it/conferenze` and an Italian conference page.
 Screens: languages; Italian front page; Italian conference page; translations
@@ -300,7 +300,8 @@ writing, without a surprise bill.
 4. **AI in the site.** AI Assist on the edit form, the Ask Ritrovo chat tile,
    similar conferences over pgvector, the conference assistant.
 5. **MCP.** Ritrovo's `docker-compose.mcp.yml`, what the server exposes.
-6. **With no key.** Every feature degrades cleanly; the demo runs without one.
+6. **With no key.** With the providers off, each feature says AI is not
+   available and sends nothing; the demo runs without a key.
 
 Ends with: search results for "rust", and the AI screens configured with
 budgets (with or without a key).
@@ -322,9 +323,9 @@ One section per area, each rule followed by the file the facts lane checks:
 | Roles | Least privilege; the administrator flag is not a role; grant plugin permissions after the plugin has booted | `crates/kernel/src/models/role.rs`, `crates/kernel/src/content/item_service.rs` (`check_access`) |
 | Stages | One public stage; land imports on an internal stage; move items by workflow transitions; moderate a type the public reads, and leave moves of published items to the publisher | `crates/kernel/migrations/20260225000002_create_stage_config.sql` (`uq_stage_visibility_public`), `crates/kernel/src/models/workflow.rs`, `crates/kernel/src/content/item_service.rs` (`update_moderated`) |
 | Tiles, gathers, templates | A gather for every list, a template per suggestion, never markup in config | `crates/kernel/src/theme/engine.rs` |
-| Caching | A plugin's write to `item` clears the item caches, so keep the default `CACHE_TTL_ITEMS`; `trovato cache clear` after `psql`; a plugin has no cache call yet | `crates/kernel/src/host/db.rs` (`bump_tables`), `crates/kernel/src/cache/generation.rs` (`CacheKind::for_table`), `docs/plugin-development.md` (Caching) |
+| Caching | A plugin's write to `item` clears the item caches, so keep the default `CACHE_TTL_ITEMS`; `trovato cache clear` after `psql`; a plugin has no cache call | `crates/kernel/src/host/db.rs` (`bump_tables`), `crates/kernel/src/cache/generation.rs` (`CacheKind::for_table`), `docs/plugin-development.md` (Caching) |
 | Search | Weight the fields people search; gate with `search content` | `crates/kernel/src/routes/search.rs` (`SEARCH_PERMISSION`) |
-| Translation | Store aliases without the language prefix | `crates/kernel/src/middleware/language.rs` (`negotiate_language`) |
+| Translation | Store aliases without the language prefix; keep the item in the default language and the rest as translations; draw interface text through `t`; expect search to read no translations | `crates/kernel/src/middleware/language.rs` (`negotiate_language`), `crates/kernel/src/routes/item.rs` (`view_item`), `crates/kernel/src/i18n.rs` |
 | AI | Keys only in the environment; a provider disabled until its key is set, and no empty `KEY=`; a budget on every role that can call AI | `crates/kernel/src/host/ai.rs`, `crates/kernel/src/services/ai_provider.rs` (`resolve_provider`, `resolve_api_key`), `crates/kernel/src/routes/api_chat.rs` |
 | Plugins | Declare the fewest capabilities (`mail_users` only to mail members); refuse in `tap_form_validate`, not presave; write a field in its own shape; avoid `raw_sql` | `crates/kernel/src/plugin/db_policy.rs` (`PROTECTED_TABLES`), `crates/kernel/src/form/service.rs`, `crates/kernel/src/content/form.rs` |
 | Security | `SITE_URL` equal to the address people use; `COOKIE_SECURE=always` behind TLS; `TRUSTED_PROXIES` set to the proxy; the CSP left on | `crates/kernel/src/session.rs`, `crates/kernel/src/client_addr.rs`, `crates/kernel/src/middleware/security_headers.rs` |
@@ -441,4 +442,5 @@ registration rate limit and the form pipeline both refuse it); Part 4 also
 documents a `SESSION_TTL` setting that does not exist; Part 6 describes an AJAX
 subscribe toggle that does not exist; Part 7 imports Italian aliases with the
 `/it` prefix, which no request can match; Part 8 documents S3 storage (removed
-before the pin) and four batch operations that nothing runs. Of the 101 images, 60 were referenced by no part.
+at 3a3572d; cad74d6 has it again as `FILE_STORAGE=s3`, which the new Part 8
+uses) and four batch operations that nothing runs. Of the 101 images, 60 were referenced by no part.

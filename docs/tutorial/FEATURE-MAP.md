@@ -92,7 +92,7 @@ it.
 | Items (content entities with type, title, status, author, created, changed) | user/admin | `crates/kernel/src/content/item_service.rs` | yes: demo/config/seed-content/item.*.yml | P1.3 |
 | Content types: admin create and edit, plus types plugins declare through tap_item_info | admin/developer | `crates/kernel/src/routes/admin_content_type.rs` | yes: demo/config/item_type.conference.yml | P1.2 |
 | Field types (Text, TextLong, Integer, Float, Boolean, Date, Email, File, RecordReference, Compound, Blocks, CategoryReference) | admin/developer | `crates/plugin-sdk/src/types.rs` | yes: Text/TextLong/Date/Boolean/File/Blocks/RecordReference in item_type.*.yml | P1.2 (kinds); P3.3 (RecordReference); P3.6 (File); P5.3 (Blocks) |
-| Field add, edit and delete on a type, with duplicate names refused | admin | `crates/kernel/src/routes/admin_content_type.rs` | no | P1.2 |
+| Field add, edit and delete on a type, with duplicate names refused | admin | `crates/kernel/src/routes/admin_content_type.rs` | no | P1.2 (add); edit, delete and the duplicate-name check not taught: Part 1 adds each field once and never meets a clash |
 | Fixes: a content type save keeps its fields, and plugin types merge on boot | admin/developer | `crates/kernel/src/content/type_registry.rs` | yes: types declared in config (item_type.*.yml) | not taught: internal (no user or developer action) |
 | CategoryReference field (tag picker, `referenced_tags` in templates) | admin/developer | `crates/kernel/src/routes/category.rs` | no: item_type.conference.yml:9-11 comment says the kernel has no such field kind (stale) | not taught: Ritrovo declares no category field (`field_topics` is left undeclared on purpose, item_type.conference.yml), so no form has a Topics field (P3.4) |
 | RecordReference field, autocomplete, and `reverse_references` | user/developer | `static/js/record-ref.js` | yes: item_type.speaker.yml:5-12 (reverse_references.conference) | P3.3 |
@@ -142,7 +142,7 @@ it.
 | Feature | Kind | Code | Ritrovo uses it | Taught |
 | :- | :- | :- | :- | :- |
 | Gather query engine (filters, sorts, relationships, includes, pager) | developer/admin | `crates/kernel/src/gather/query_builder.rs` | yes: demo/config/gather_query.*.yml (9) | P1.4 |
-| Gather builder admin UI (create, edit, clone, delete, preview) | admin | `crates/kernel/src/routes/gather_admin.rs` | no | P1.4 |
+| Gather builder admin UI (create, edit, clone, delete, preview) | admin | `crates/kernel/src/routes/gather_admin.rs` | no | P1.4 (create, preview); clone and delete not taught: the reader builds one gather and never copies or removes one |
 | Gather builder keeps keys it cannot edit | admin | `static/js/gather-builder.js` | no | not taught: no step edits one of Ritrovo's gathers in the builder; their files are the source (P2.4) |
 | Gather pages and route aliases (`routes:` with url args) | user | `crates/kernel/src/routes/gather_routes.rs` | yes: gather_query.ritrovo.by_city.yml (routes, url_arg) | P3.4 |
 | Gather display formats (`table`, `list`) and table columns | user/developer | `templates/gather/query--table.html` | yes: 7 table and 2 list formats in gather_query.*.yml | P1.4 |
@@ -229,7 +229,7 @@ it.
 
 | Feature | Kind | Code | Ritrovo uses it | Taught |
 | :- | :- | :- | :- | :- |
-| Login by username or e-mail, JSON login | user | `crates/kernel/src/routes/auth.rs` | yes: scripts/demo-users.sh:44 | P1.1 |
+| Login by username or e-mail, JSON login | user | `crates/kernel/src/routes/auth.rs` | yes: scripts/demo-users.sh:44 | P1.1 (username); e-mail and JSON login not taught: the reader signs in through the form |
 | Registration modes (open, admin approval, closed) | admin | `crates/kernel/src/routes/auth.rs` | yes (old boolean): demo/config/variable.allow_user_registration.yml | P6.1 |
 | E-mail verification | user | `crates/kernel/src/models/email_verification.rs` | no | P6.2 |
 | Passkeys (WebAuthn register, login, rename, revoke, remove password) | user | `crates/kernel/src/services/webauthn.rs` | no | P6.5 |
@@ -305,13 +305,12 @@ it.
 | Content translation admin (translate, edit, delete per language) | admin | `crates/kernel/src/routes/admin_translation.rs` | yes: tutorial page--admin--content--translations.html | P7.4 |
 | Translations as config (`item_translation.<uuid>.<lang>.yml`) | operator | `crates/kernel/src/config_storage/direct.rs` | yes: demo/config/seed-italian | P7.3 |
 | Plugin translation writes through item-api | developer | `crates/kernel/src/host/item.rs` | no (ritrovo_translate uses raw_sql on item_translation) | not taught: `ritrovo_translate` writes translations with SQL; P10 gives the item-api rule |
-| hreflang links, front-page translations, `<html lang>` | user | `crates/kernel/src/routes/front.rs` | yes: ritrovo_translate/src/lib.rs (hreflang) | P7.2 |
+| hreflang links, front-page translations, `<html lang>` | user | `crates/kernel/src/routes/front.rs` | yes: ritrovo_translate/src/lib.rs (hreflang) | P7.2 (`<html lang>`, the front page); hreflang links not taught: no step reads the page head |
 | Admin interface translation function `t`, pseudo-locales | admin/developer | `crates/kernel/src/i18n.rs` | no | not taught: admin interface languages, no story step |
 | Admin JavaScript strings translated | admin | `static/js/ai-admin.js` | no | not taught: internal (no user or developer action) |
 | Interface strings from .po (trovato_locale) | admin | `plugins/trovato_locale/trovato_locale.info.toml` | yes: demo/config/locale/it.po | P7.6 |
 | Config entity translation overlay | admin | `plugins/trovato_config_translation/trovato_config_translation.info.toml` | no | not taught: Ritrovo translates no config entities |
-| Front-end language scope (`t`, forms, flash messages, the error page and dates in the request's language; default-language fallback) | user/developer | `crates/kernel/src/i18n.rs` | yes: demo/config/locale/it.po, Accept-Language on /it/ pages | P7.2; P7.6 |
-| `trovato locale import --language <lang> <file.po>` | operator | `crates/kernel/src/services/locale.rs` | yes: demo/config/locale/it.po | P7.6 |
+| Front-end language scope (`t`, forms, flash messages, the error page and dates in the request's language; default-language fallback) | user/developer | `crates/kernel/src/i18n.rs` | yes: demo/config/locale/it.po; Accept-Language on /conferences | P7.2 (`<html lang>`); P7.6 (the error page's heading); forms, flash messages and dates not taught: Ritrovo's pages draw none of them through `t` or `format_date` |
 | Translate screen: an empty box is a field not translated | admin | `crates/kernel/src/routes/admin_translation.rs` | yes: tutorial page--admin--content--translations.html | P7.4 |
 | Taken-name and duplicate-role messages in the admin language | admin | `crates/kernel/src/routes/admin_user.rs` | no | not taught: admin interface languages, no story step |
 
@@ -445,7 +444,7 @@ it.
 | `trovato serve` | operator | `crates/kernel/src/main.rs` | yes: scripts/serve-demo.sh | P1.1 |
 | `trovato migrate` (advisory lock, status, dry run), `MIGRATE_ON_START` | operator | `crates/kernel/src/migrate.rs` | no | P8.5 |
 | Expand and contract migration rule | developer | `crates/kernel/src/migration_rule.rs` | no | P8.5 |
-| Health endpoints (`/health`, live, ready, `HEALTH_TOKEN`) and graceful drain | operator | `crates/kernel/src/routes/health.rs` | yes: scripts/serve-demo.sh | P1.1; P8.3 |
+| Health endpoints (`/health`, live, ready, `HEALTH_TOKEN`) and graceful drain | operator | `crates/kernel/src/routes/health.rs` | yes: scripts/serve-demo.sh | P1.1; P8.3 (the endpoints and `HEALTH_TOKEN`); graceful drain not taught: the reader never stops a server under load |
 | `/metrics` (Prometheus, `METRICS_TOKEN`, cache and HTTP series) | operator | `crates/kernel/src/routes/metrics.rs` | no | P8.3 |
 | OTLP trace export (`TRACING_EXPORT=otlp`, Gander spans) | operator | `crates/kernel/src/telemetry/export.rs` | no | not taught: Ritrovo runs no trace collector; tracing.md covers it |
 | Site log (system_log, retention) | admin/operator | `crates/kernel/src/system_log.rs` | no | P4.6; P8.3 |
@@ -455,7 +454,7 @@ it.
 | Multi-server clusters (shared PG, Redis, volume; session reconnect) | operator | `docs/deployment/multi-server.md` | no | P8.6 |
 | Multi-tenancy (tenant model, `TENANT_RESOLUTION_METHOD`) | operator | `crates/kernel/src/middleware/tenant.rs` | no | not taught: one site per database in the story |
 | Docker images (multi-arch, built plugins only), Kubernetes manifests | operator | `Dockerfile` | yes: docker-compose.demo.yml | P1.1; P8.6 |
-| `PLUGINS_DIR` search path, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | yes: scripts/assemble-overlay.sh | P2.3 |
+| `PLUGINS_DIR` search path, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | yes: scripts/assemble-overlay.sh | P2.3 (`PLUGINS_DIR`); `DISABLED_PLUGINS` not taught: the reader turns plugins on and off with `trovato plugin` |
 | Production hosting design doc | operator | `docs/design/production-hosting.md` | no | not taught: a design note; Part 8 is the operator's guide |
 | Sitemap.xml (absolute, hreflang) and robots.txt | user/operator | `crates/kernel/src/routes/sitemap.rs` | no | P8.1 |
 | MCP server (tools list_items, get_item, create_item, update_item, delete_item, list_content_types, list_categories, list_tags, run_gather, search) | developer | `crates/mcp-server/src/server.rs` | no (docker-compose.mcp.yml exists, not checked) | P9.5 |
@@ -574,12 +573,12 @@ it.
 | Core: `DATABASE_URL`, `DATABASE_MAX_CONNECTIONS`, `REDIS_URL`, `PORT`, `SITE_URL` | operator | `crates/kernel/src/config.rs` | yes: scripts/serve-demo.sh | P1.1; P8.1 |
 | Paths: `PLUGINS_DIR`, `TEMPLATES_DIR`, `STATIC_DIR`, `THEMES_DIR`, `UPLOADS_DIR`, `FILES_URL`, `PAGEFIND_OUTPUT_DIR` | operator | `crates/kernel/src/config.rs` | yes: demo-bootstrap.sh:32 | P2.3 |
 | Storage: `FILE_STORAGE`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_ALLOW_HTTP` | operator | `crates/kernel/src/config.rs` | no | P8.6 (`FILE_STORAGE`) |
-| Cron and timers: `CRON_KEY`, `CRON_INTERVAL_SECS`, `TIMER_MAX_*`, `TIMER_MIN_REPEAT_SECS` | operator | `crates/kernel/src/config.rs` | yes: CRON_KEY in demo-cron.sh | P2.3; P8.1 |
+| Cron and timers: `CRON_KEY`, `CRON_INTERVAL_SECS`, `TIMER_MAX_*`, `TIMER_MIN_REPEAT_SECS` | operator | `crates/kernel/src/config.rs` | yes: CRON_KEY in demo-cron.sh | P2.3 (`CRON_INTERVAL_SECS`); P8.1 (`CRON_KEY`); `TIMER_*` not taught: the defaults suit Ritrovo |
 | Plugin limits: `PLUGIN_FUEL_LIMIT`, `PLUGIN_ENABLE_FUEL`, `PLUGIN_LIMIT_*`, `PLUGIN_MAX_*`, `PLUGIN_*_WALLCLOCK_SECS`, `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS`, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | no | not taught: defaults suit Ritrovo; plugin-development.md lists them |
 | Mail: `SMTP_*` (env only), `MAIL_WORKERS`, `MAIL_BATCH`, `MAIL_*_LIMIT`, `MAIL_*_RETENTION_DAYS` | operator | `crates/kernel/src/config.rs` | no | P6.10 |
 | Security: `TRUSTED_PROXIES`, `CLIENT_IP_STORAGE`, `COOKIE_SECURE`, `COOKIE_SAME_SITE`, `CSP_REPORT_URI`, `CSP_REPORT_ONLY`, `CORS_ALLOWED_ORIGINS`, `JWT_SECRET`, `SECURITY_AUDIT_RETENTION_DAYS` | operator | `crates/kernel/src/config.rs` | no | P8.1; P8.6 |
 | Rate limits: `TROVATO_RATE_LIMIT_<BUCKET>[__<ROLE>]` | operator | `crates/kernel/src/middleware/rate_limit.rs` | no | P8.1 |
 | Observability: `METRICS_TOKEN`, `HEALTH_TOKEN`, `SERVER_TIMING`, `QUERY_SLOW_THRESHOLD_MS`, `TRACING_EXPORT`, `OTEL_*`, `SYSTEM_LOG_*`, `RUST_LOG` | operator | `crates/kernel/src/config.rs` | no | P8.3 |
-| Lifecycle: `MIGRATE_ON_START`, `SHUTDOWN_DRAIN_SECS`, `SHUTDOWN_TIMEOUT_SECS`, `UPDATE_CHECK`, `UPDATE_CHECK_ENDPOINT`, `UPDATE_CHECK_INTERVAL_SECS` | operator | `crates/kernel/src/config.rs` | no | P8.5 |
+| Lifecycle: `MIGRATE_ON_START`, `SHUTDOWN_DRAIN_SECS`, `SHUTDOWN_TIMEOUT_SECS`, `UPDATE_CHECK`, `UPDATE_CHECK_ENDPOINT`, `UPDATE_CHECK_INTERVAL_SECS` | operator | `crates/kernel/src/config.rs` | no | P8.5 (`MIGRATE_ON_START`); `SHUTDOWN_*` and `UPDATE_CHECK*` not taught: the defaults suit Ritrovo, and P8.3's status report shows the update check's result |
 | Caching and gathers: `CACHE_TTL`, `CACHE_TTL_*`, `GATHER_MAX_PAGE_SIZE`, `GATHER_ACCESS_MAX_SCAN` | operator | `crates/kernel/src/config.rs` | no | P8.2; P10 |
 | i18n and tenancy: `LANGUAGE_NEGOTIATION_METHODS`, `TENANT_RESOLUTION_METHOD`, `TROVATO_PSEUDO_LOCALES` | operator | `crates/kernel/src/config.rs` | no | P7.2 |

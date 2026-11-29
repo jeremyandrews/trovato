@@ -1,10 +1,10 @@
 # Recipe: Part 3: Look and feel, and finding a conference
 
 > **Synced with:** `docs/tutorial/part-03-look-and-feel.md`
-> **Sync hash:** 9a1a18ff
+> **Sync hash:** b9408d03
 > **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
@@ -16,7 +16,7 @@
 
 `[UI]` Open `http://localhost:3000/` in the private window.
 
-**Verify:** From the top: the header with the brand and the main menu (Conferences, Speakers, Call for Papers, Topics, Similar), the introduction "Find your next conference", three buttons, six "Upcoming conferences" cards, then four tiles: Conferences This Month, CFPs Closing Soon, Topic Cloud and Recent Comments.
+**Verify:** From the top: the header with the brand and the main menu (Conferences, Speakers, Call for Papers, Topics, Similar), the introduction "Find your next conference", an empty "Comments" section (Part 6 turns it off), three buttons, six "Upcoming conferences" cards, then four tiles: Conferences This Month, CFPs Closing Soon, Topic Cloud and Recent Comments.
 
 ---
 
@@ -28,31 +28,31 @@
 docker exec ritrovo-kernel find /ritrovo/docs/tutorial/templates -name '*.html'
 ```
 
-**Verify:** The list includes `page.html`, `page--front.html`, `elements/item--conference.html`, `elements/item--speaker.html`, `gather/query--ritrovo.upcoming_conferences.html` and its siblings, `gather/includes/conf-card.html`, and a `page--item--{uuid}` file whose first line is:
+**Verify:** The list includes `page.html`, `page--front.html`, `elements/item--conference.html`, `elements/item--speaker.html`, `gather/query--ritrovo.upcoming_conferences.html` and its siblings, `gather/includes/conf-card.html`, and a `page--item--{uuid}.html` file whose first line is:
 
 ```text
 {% extends "page--front.html" %}
 ```
 
-The kernel reads templates once, at start: after changing one, restart the kernel. A template that does not parse stops the start, and the log names the file and the spot.
+The kernel reads templates once, at start: after changing one, restart the kernel. If a template does not parse, the kernel does not start, and the log names the file, the line and the column.
 
 ---
 
 ## Step 2: The conference page
 
-`[UI]` In the private window, visit a seed conference. In the test run, Codemotion Roma 2026 was at `/item/031e0e55-59d2-4f4c-a2e2-81c50bce5b62`. Open `docs/tutorial/templates/elements/item--conference.html` beside it.
+`[UI]` In the private window, visit a seed conference. Codemotion Roma 2026 is at `/item/031e0e55-59d2-4f4c-a2e2-81c50bce5b62` on every Ritrovo site. Open `docs/tutorial/templates/elements/item--conference.html` beside it.
 
-**Verify:** The page has, in order: the breadcrumb "Home › Web Platform › Codemotion Roma 2026"; the title; dates, place and a language badge; a CFP badge when a deadline applies; the topic pills; the logo, description, links and CFP deadline where the conference has them; a "Similar conferences" link; and Speakers at the end.
+**Verify:** The page has, in order: the breadcrumb "Home › Web Platform › Codemotion Roma 2026"; the title; dates, place and a language badge; a CFP badge when a deadline applies; the topic pills; the logo, description, links and CFP deadline where the conference has them; a "Similar conferences" link; Speakers; then the kernel's Comments section.
 
 ---
 
 ## Step 3: Speakers
 
-`[UI]` In the normal window, signed in as `admin`, open **Content** (`/admin/content`), type `RustConf 2027` in **Title contains**, click **Filter**, then **Edit RustConf 2027**.
+`[UI]` In the normal window, signed in as `admin`, open **Content > Content** (`/admin/content`), type `RustConf 2027` in **Title contains**, click **Filter**, then **Edit RustConf 2027**.
 
 1. Find **Speakers**. Its box says "Search Speaker...".
 2. Type `Ada`, and click **Ada Okonkwo** when it is offered.
-3. Leave **Move to stage** on "Stay on Live".
+3. Leave **Move to stage** on "Stay on Live" (Live is the public stage; Part 4 covers stages).
 4. Click **Save**.
 
 **Verify:**
@@ -172,14 +172,14 @@ The footer holds About, Contact, API documentation, Data sources and Privacy. `/
 
 ### 6.1 Upload a logo
 
-`[UI]` From **Content**, open **Edit RustConf 2027**.
+`[UI]` From **Content > Content**, open **Edit RustConf 2027**.
 
 1. Under **Logo**, choose your image file with the file button. Wait for the preview and the **Remove** button.
 2. Leave **Move to stage** on "Stay on Live" and click **Save**.
 
 Visit `/conferences/rustconf-2027`.
 
-**Verify:** The logo sits under the dates and badges, above the links, with the fallback alternative text (your path differs):
+**Verify:** The logo sits under the dates and badges, above the links, with the fallback alternative text. The browser's element inspector shows (your path differs; View Source writes each `/` as `&#x2F;`):
 
 ```text
 <img src="/files/2026/11/…_logo.png" alt="RustConf 2027 logo" loading="lazy">
@@ -197,7 +197,7 @@ Visit `/conferences/rustconf-2027`.
 
 ### 6.3 Add alternative text
 
-`[UI]` Follow "Add a text alternative to" and your file's name back to the file's page. In **Alternative text**, type `RustConf logo` and click **Save**. Reload the conference page and the accessibility report.
+`[UI]` Follow the link "Add a text alternative to" followed by your file's name back to the file's page. In **Alternative text**, type `RustConf logo` and click **Save**. Reload the conference page and the accessibility report.
 
 **Verify:** The `alt` on the conference page is your text. The report says "Every image has a text alternative."
 
@@ -205,7 +205,7 @@ Visit `/conferences/rustconf-2027`.
 
 `[UI]` Open your logo's public URL with `/files/` changed to `/files/styles/thumbnail/`.
 
-**Verify:** A resized copy (thumbnail is cropped to 100x100), served as JPEG.
+**Verify:** A resized copy (thumbnail is cropped to 100x100). The copy is JPEG data, whatever the original was.
 
 ---
 
@@ -219,7 +219,9 @@ Visit `/conferences/rustconf-2027`.
 Done: Settings saved successfully.
 ```
 
-Reloading `/` in the private window shows "Upcoming Conferences", the full listing with its filters, at `/`.
+The page also warns that the session cookie is not Secure (`COOKIE_SECURE=never` from Part 1; Part 8 explains it).
+
+Reload `/` in the private window: it shows "Upcoming Conferences", the full listing with its filters.
 
 `[UI]` Set **Default front page** to `/no/such/path` and click **Save settings**.
 

@@ -23,7 +23,7 @@ To make this the dedicated front page:
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
   ```
 
-The front page is not limited to an item. Any path this site serves can be the front page — a gather route such as `/conferences`, a plugin route, an aliased path:
+The front page is not limited to an item. Any path this site serves can be the front page: a gather route such as `/conferences`, a plugin route, an aliased path:
 
 ```sql
 INSERT INTO site_config (key, value)
@@ -31,7 +31,7 @@ VALUES ('site_front_page', '"/conferences"')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 ```
 
-`/` then answers with exactly what that path renders, with the address bar unchanged and no redirect: the request is served as the configured path, through the same routes and the same access checks, so a paged listing pages through `/?page=2` and its filters work as query strings on `/`. A visitor who may not see the target gets what they would get at the target (a login redirect or a 403). The page carries `<link rel="canonical">` to `/`, and the target path still works at its own address. The path must be local — absolute, no scheme, no host — so a front page can never point off-site, and the settings form refuses a path the site answers 404 for. If the target later disappears (a deleted item, a removed gather), `/` shows the default listing below and logs one warning.
+`/` then answers with exactly what that path renders, with the address bar unchanged and no redirect: the request is served as the configured path, through the same routes and the same access checks, so a paged listing pages through `/?page=2` and its filters work as query strings on `/`. A visitor who may not see the target gets what they would get at the target (a login redirect or a 403). The page carries `<link rel="canonical">` to `/`, and the target path still works at its own address. The path must be local (absolute, with no scheme and no host), so a front page can never point off-site, and the settings form refuses a path the site answers 404 for. If the target later disappears (a deleted item, a removed gather), `/` shows the default listing below and logs one warning.
 
 The front page path is cached in memory. Saving it in the settings form takes effect at once on every server; a value written straight into `site_config` with SQL, as above, takes effect within a minute.
 

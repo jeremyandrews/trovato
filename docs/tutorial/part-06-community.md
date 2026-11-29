@@ -8,7 +8,7 @@ what the site does about mail when it has no mail server.
 
 | | |
 | :- | :- |
-| You need | Parts 1 to 5 finished, and a browser that can create a passkey |
+| You need | Part 5 finished, and a browser that can create a passkey |
 | Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
 | Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
 | Time | about 30 minutes |
@@ -49,12 +49,13 @@ Done: Settings saved successfully.
 
 ![Site settings with registration set to administrator approval](images/part-06/registration-mode.png)
 
-Saving writes `user_registration` and removes the old `allow_user_registration`
-row, so `user_registration` is now the only source of the setting. It is a site
-variable, so `config export` writes it as `variable.user_registration.yml`, and
-Part 8 puts it in your own config set. The
-**Notifications** section on the same page has **Notify admin when new users
-register**. Leave it off: Step 10 shows that this site sends no mail.
+Any save of this form writes `user_registration` and removes the old
+`allow_user_registration` row. On your site that happened when you saved the
+front page in Part 3, so `user_registration` is now the only source of the
+setting. It is a site variable, so `config export` writes it as
+`variable.user_registration.yml`, and Part 8 puts it in your own config set.
+The **Notifications** section on the same page has **Notify admin when new
+users register**. Leave it off: Step 10 shows that this site sends no mail.
 
 ## Step 2: Register as an attendee
 
@@ -87,7 +88,7 @@ that fails validation counts as one. After three tries, the fourth gets "Too
 many requests" and you wait an hour.
 
 With **Open** selected the result would be much the same on this site. The
-account is again created blocked, until the visitor follows a link in a
+kernel again creates the account blocked, until the visitor follows a link in a
 verification mail, and this site has no mail server, so the page says:
 
 > Registration successful! However, we were unable to send the verification
@@ -106,7 +107,7 @@ There is no separate approval queue. An account waiting for approval shows as
 Blocked, the same as one you blocked yourself, so the blocked accounts in this
 list are the queue.
 
-Click **Edit** on `attendee_dan`. Under **Status and permissions**, tick
+Click **Edit attendee_dan**. Under **Status and permissions**, tick
 **Active** ("Blocked users cannot log in.") and click **Save changes**. You are
 back on the list, and Dan is Active.
 
@@ -171,8 +172,8 @@ passkey appears under **Your passkeys**.
 
 A passkey belongs to one site address, and the kernel takes that address from
 `SITE_URL`. You have not set it, so it is the default,
-`http://localhost:3000`, the address you open. If you mapped another host port
-in Part 1, the browser's address and `SITE_URL` differ and the passkey is
+`http://localhost:3000`, the address you open. If you open the site at any other
+address, the browser's address and `SITE_URL` differ and the passkey is
 refused; set `SITE_URL` to the address in your browser. Part 8 sets `SITE_URL`
 explicitly, as a public site must.
 
@@ -180,9 +181,8 @@ Click **Logout**, open `/user/login`, type `attendee_dan` in **Username or
 e-mail address**, and click **Sign in with a passkey**. The kernel asks for the
 username first because its passkeys are tied to an account rather than offered
 by the browser on their own. Confirm on your device, and you are Dan again, with
-no password typed. The **Password**
-section on the passkeys page can remove the password once a member has another
-way back in; leave Dan's.
+no password typed. The **Password** section on the passkeys page can remove the
+password once a member has another way back in; leave Dan's.
 
 Now open `/user/sessions`. **Active sessions** lists every device signed in to
 the account, with its IP address, when it signed in and when it was last
@@ -213,13 +213,14 @@ default. Each content type has its own settings. As `admin`, open
 Ritrovo's `item_type.conference.yml` sets none of these, so the kernel's
 defaults apply, and they suit a conference. Leave them.
 
-The **Basic Page** type has the same defaults, and that is less welcome. Open
-<http://localhost:3000/> signed out: under the welcome text is "Comments", "No
-comments yet. Be the first to comment!" The front page and the footer pages
-(About, Contact, Privacy) are pages, and Ritrovo leaves comments open on them.
-Edit the page type (`/admin/structure/types/page/edit`), set **Comments** to
-**Hidden: not shown, no new comments**, and click **Save content type**. The
-front page loses its empty thread.
+The **Basic Page** type has the same defaults, which leave comments open on
+every page. Open <http://localhost:3000/> signed out: under the welcome text is
+"Comments", "No comments yet. Be the first to comment!" The front page and the
+footer pages (About, Contact, Data sources, Privacy) are pages, and Ritrovo
+leaves comments open on them. Edit the page type
+(`/admin/structure/types/page/edit`), set **Comments** to **Hidden: not shown,
+no new comments**, and click **Save content type**. The front page loses its
+empty thread.
 
 ## Step 7: Post, reply and edit
 
@@ -234,11 +235,11 @@ Leave **Subject (optional)** empty: a subject typed on this page is not kept.
 Click **Post Comment**. The page reloads at your comment, says "Your comment was
 posted." and the heading reads **Comments (1)**.
 
-Now a second member answers. Sign out, and sign in as `viewer_carol` /
+Now a second member answers. Click **Logout**, and sign in as `viewer_carol` /
 `ritrovo-viewer-demo` from Part 4. Every account holds the authenticated role,
-so Carol may comment too. Click **Reply** under Dan's comment. The comment form below the thread now
-says "Replying to comment …" with a **Cancel** button, and the cursor is in
-**Your comment**. Type:
+so Carol may comment too. Click **Reply** under Dan's comment. The comment form
+below the thread now says "Replying to comment …" with a **Cancel** button, and
+the cursor is in **Your comment**. Type:
 
 ```text
 Yes! Train from Lyon Part-Dieu on the first morning. See you there.
@@ -260,30 +261,31 @@ Is anyone else coming from Lyon? Happy to share a train, either day.
 Click **Save**. Back on the conference: "Your comment has been updated."
 
 The **Recent Comments** tile in the sidebar of `/` and of every conference page
-lists the five newest comments on Live conferences. Ritrovo's importer rewrites
+lists the five newest published comments on Live items. Ritrovo's importer rewrites
 it on each cron run, so both comments appear there within 30 seconds.
 
 ## Step 8: Moderate
 
 As `admin`, open **Content > Comments** (`/admin/content/comments`). It lists
 every comment, with its author, the item it is on, its status and when it was
-posted. Filter by text, by author, or by **Status**: Pending review, Published,
-Unpublished or Spam.
+posted. Filter with **Comment or author contains**, or by **Status**: Pending
+review, Published, Unpublished or Spam.
 
 ![The comment moderation screen with Dan's and Carol's comments](images/part-06/admin-comments.png)
 
 Each row has **Unpublish**, **Mark as spam**, **Edit** and **Delete**, each
-named after the comment. Click
-**Unpublish** on Carol's reply and reload the conference page in Dan's window:
-the reply is gone. Its row on the moderation screen now offers **Approve**;
-click it, and the reply is back.
+named after the comment. Click **Unpublish** on Carol's reply and reload the
+conference page in Dan's window: the reply is gone from the thread. The **Recent
+Comments** tile drops it at the next cron run, within 30 seconds. Its row on the
+moderation screen now offers **Approve**; click it, and the reply is back.
 
 Below the list, **Comment settings** sets how new comments arrive. **New
 comments** is **Publish immediately** or **Hold for review**. With Hold for
-review, a new comment waits as Pending review until a moderator publishes it.
-Ritrovo sets nothing here, so the kernel's default, Publish immediately, applies;
-leave it. Editors and publishers can moderate,
-because Ritrovo grants both roles `administer comments`.
+review, a new comment waits as Pending review until a moderator publishes it,
+unless its author holds `skip comment approval` or already has three approved
+comments. Ritrovo sets nothing here, so the kernel's default, Publish
+immediately, applies; leave it. Editors and publishers can moderate, because
+Ritrovo grants both roles `administer comments`.
 
 **E-mail content authors about new comments** is ticked. On this site it does
 nothing, for the reason in Step 10.
@@ -298,7 +300,7 @@ You need the conference's id. Find it:
 
 ```bash
 docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where title = 'EuroRust 2027'"
+  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
 ```
 
 As Dan, open **Your profile** (`/user/bio`) and click **Your subscriptions**.
@@ -322,10 +324,12 @@ own subscriptions." The **My Subscriptions** tile in the sidebar, shown only to
 signed-in members, links to `/user/bio#subscriptions`, the way back to this
 list.
 
-The list is all `ritrovo_notify` does. It sends no mail, and it writes no
-notice when a followed conference changes. The kernel can mail a member from a
-plugin: a plugin that declares `mail_users = true` under `[capabilities]` calls
-`send-to-user` with a member's id, and the kernel looks up the address
+The list is all `ritrovo_notify` does. It sends no mail. Its page says you will
+be told there when a followed conference changes, but nothing in
+`ritrovo_notify` writes those notices. The kernel can mail a member from a
+plugin: a plugin that lists `mail` in `host_interfaces` and declares
+`mail_users = true` under `[capabilities]` calls `host::mail_send_to_user` with
+a member's id, and the kernel looks up the address
 ([Mailing a member](../plugin-development.md#mailing-a-member)). Ritrovo does
 not use it yet.
 
@@ -347,7 +351,7 @@ Error: Email service is not configured. Set the SMTP_HOST environment variable a
 ```
 
 The kernel builds its mail service only when `SMTP_HOST` is set. Without it,
-nothing is sent and nothing is queued for later. The outbox table that the mail
+the kernel sends nothing and queues nothing for later. The outbox table that the mail
 workers drain stays empty, and no admin screen shows it:
 
 ```bash
@@ -366,13 +370,14 @@ by mail, and it sends none.
 
 To send mail, recreate the kernel container as in Part 2 with `SMTP_HOST` and
 the other variables set to your mail provider's values. `SMTP_PORT` defaults to
-587 and `SMTP_ENCRYPTION` to `starttls`. Links in mail are built from
+587 and `SMTP_ENCRYPTION` to `starttls`. The kernel builds links in mail from
 `SITE_URL`, which Part 8 sets.
 
 > **Do it this way.** Set registration with `user_registration` (`open`,
 > `approval` or `admin_only`), not the old `allow_user_registration` key, and
-> keep it in your config set. Keep `SITE_URL` equal to the address people use,
-> or passkeys and mailed links break
+> keep it in your config set
+> ([Part 10: configuration](part-10-best-practices.md#configuration)). Keep
+> `SITE_URL` equal to the address people use, or passkeys and mailed links break
 > ([Part 10: security](part-10-best-practices.md#security)). Give a plugin
 > `mail_users` only when it mails members
 > ([Part 10: plugins](part-10-best-practices.md#plugins)).
