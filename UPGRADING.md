@@ -682,7 +682,7 @@ browser ranking stays as it was until the index is rebuilt.
 **What to do.** Request a rebuild and let cron run it:
 
 ```sh
-psql "$DATABASE_URL" -c "UPDATE pagefind_index_status SET rebuild_requested = true WHERE id = 1"
+trovato search rebuild
 curl -X POST http://localhost:3000/cron/<your cron key>
 ```
 

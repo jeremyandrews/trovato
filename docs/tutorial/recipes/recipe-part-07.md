@@ -78,14 +78,7 @@ Without the header, the same address answers `<html lang="en" dir="ltr">`.
 
 **Verify:** The queue lists upcoming conferences with no translation, each row with start date, stage, language, a **Translate into it** link and an AI draft column.
 
-`[CLI]`
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
-```
-
-`[UI]` Open `http://localhost:3000/admin/content/<that id>/translate/it`. In **Translation (it): EuroRust 2027**, fill in four boxes and leave the rest empty:
+`[UI]` Use the id you found in Part 6 (`/admin/content`'s edit link); open `http://localhost:3000/admin/content/<that id>/translate/it`. In **Translation (it): EuroRust 2027**, fill in four boxes and leave the rest empty:
 
 | Field | Value |
 | :- | :- |

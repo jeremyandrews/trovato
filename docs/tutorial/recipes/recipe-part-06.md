@@ -167,12 +167,7 @@ Click **Save**.
 
 ## Step 9: Follow a conference
 
-`[CLI]`
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
-```
+`[UI]` Open **Content > Content** (`/admin/content`), type `EuroRust 2027` into **Title contains**, and click through to its edit form: the address bar reads `/admin/content/<id>/edit`. That `<id>` is the one you need.
 
 `[UI]` As Dan, open **Your profile** (`/user/bio`) and click **Your subscriptions**.
 
@@ -204,15 +199,5 @@ EuroRust 2027 is listed with **Unsubscribe** beside it.
 Error: Email service is not configured. Set the SMTP_HOST environment variable and restart the server.
 ```
 
-`[CLI]`
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select count(*) from mail_outbox"
-```
-
-**Verify:**
-
-```text
-0
-```
+The kernel sends nothing and queues nothing for later: the outbox table that
+the mail workers drain stays empty, and no admin screen shows it.
