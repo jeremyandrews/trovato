@@ -240,22 +240,9 @@ Dead-lettered jobs are inspectable and recoverable two ways.
   (attempts cleared) for another run.
 - `POST /api/v1/queue/dlq/{id}/delete` — discard a dead job.
 
-**SQL / CLI (operators):**
-
-```sql
--- Inspect the dead-letter tier:
-SELECT id, plugin_name, queue_name, attempts, max_attempts,
-       dead_reason, to_timestamp(dead_at) AS dead_at, last_error
-FROM plugin_queue
-WHERE status = 'dead'
-ORDER BY dead_at DESC;
-
--- Requeue a specific dead job:
-UPDATE plugin_queue
-SET status = 'ready', attempts = 0, next_attempt_at = 0, locked_until = 0,
-    dead_reason = NULL, dead_at = NULL, last_error = NULL
-WHERE id = <id> AND status = 'dead';
-```
+That JSON API is the whole surface: there is no separate SQL or CLI path, so an
+operator inspecting or requeuing a dead job uses the same two endpoints a
+dashboard would.
 
 ## Schema (kernel-internal)
 

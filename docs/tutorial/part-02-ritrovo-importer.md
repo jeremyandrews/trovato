@@ -330,16 +330,12 @@ On the restart, `tap_install` starts queuing the history in batches of up to 50
 conferences: 265 batches over 12 years in the test run, in about a minute. The
 kernel's built-in scheduler works through the queue at the same time, 100 jobs
 every 30 seconds.
-Count the conferences and the jobs still waiting:
+Watch the conferences land and the jobs still waiting, both on admin pages,
+with no need to look at the database: `/admin/content` filtered by type
+**Conference** counts the conferences (Step 7 shows this screen), and
+`/admin/config/importer`, below, counts **Jobs waiting in the import queue**.
 
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select count(*) from item where type = 'conference'"
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select count(*) from plugin_queue"
-```
-
-Run them again every half minute. In the test run the queue peaked at 161 jobs
+Reload both every half minute. In the test run the queue peaked at 161 jobs
 and was empty 1 minute 43 seconds after the restart, with 5,689 conferences in
 the database. Your count will differ a little, because confs.tech changes every
 day.
@@ -394,21 +390,20 @@ Open `/admin/content` and filter by type **Conference**: thousands of rows.
 
 ![The content list full of imported conferences](images/part-02/admin-content.png)
 
-Now count them by editorial stage:
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select sc.machine_name, count(i.id) from stage_config sc
-   left join item i on i.stage_id = sc.tag_id and i.type = 'conference'
-   group by 1"
-```
+Now see them split by editorial stage. Open **Structure > Stages**
+(`/admin/structure/stages`): each stage lists what references it, items among
+them, counting every item on the site rather than conferences alone. In the
+test run:
 
 ```text
-curated|6
-live|38
-legal_review|0
-incoming|5645
+Curated: 6 items
+Live: 38 items
+Legal review: nothing
+Incoming: 5645 items
 ```
+
+At this point in the tutorial they are nearly all conferences, for the reason
+below.
 
 The importer puts every conference on **Incoming**, a stage the public never
 sees. Ritrovo's configuration defines four stages, and only **Live** is public.

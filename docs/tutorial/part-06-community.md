@@ -296,12 +296,10 @@ Ritrovo's `ritrovo_notify` plugin lets a member keep a list of conferences they
 follow. Nothing on the conference page links to it yet, so you reach it by
 address.
 
-You need the conference's id. Find it:
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
-```
+You need the conference's id. Open **Content > Content** (`/admin/content`),
+type `EuroRust 2027` into **Title contains**, and click through to its edit
+form: the address bar reads `/admin/content/<id>/edit`. That `<id>` is the one
+you need.
 
 As Dan, open **Your profile** (`/user/bio`) and click **Your subscriptions**.
 The address is `/user/{Dan's id}/subscriptions`, and the page says "You are not
@@ -351,17 +349,8 @@ Error: Email service is not configured. Set the SMTP_HOST environment variable a
 ```
 
 The kernel builds its mail service only when `SMTP_HOST` is set. Without it,
-the kernel sends nothing and queues nothing for later. The outbox table that the mail
-workers drain stays empty, and no admin screen shows it:
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select count(*) from mail_outbox"
-```
-
-```text
-0
-```
+the kernel sends nothing and queues nothing for later. The outbox table that
+the mail workers drain stays empty, and no admin screen shows it.
 
 So on this site no verification mail goes to a new member, no notice of a new
 registration goes to you, and no comment notice goes to a content's author.
