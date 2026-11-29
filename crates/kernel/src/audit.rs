@@ -247,6 +247,12 @@ pub enum SecurityEventKind {
     /// An administrator changed the timer throttles. `details.before` and
     /// `details.after` are the settings either side.
     TimerSettingsChanged,
+
+    // ── Password policy (B351) ──────────────────────────────────────────────
+    /// An administrator changed the site's password policy on
+    /// `/admin/config/people/security`. `details.before` and `details.after`
+    /// hold the policy either side.
+    PasswordPolicyChanged,
 }
 
 impl SecurityEventKind {
@@ -291,6 +297,7 @@ impl SecurityEventKind {
             Self::RolePermissionsChanged => "role.permissions_changed",
             Self::TimerChanged => "timer.changed",
             Self::TimerSettingsChanged => "timer.settings_changed",
+            Self::PasswordPolicyChanged => "password.policy_changed",
         }
     }
 }

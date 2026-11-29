@@ -15,6 +15,7 @@ pub mod path_alias;
 pub mod query_profiler;
 pub mod rate_limit;
 pub mod redirect;
+pub mod required_action;
 pub mod requested_path;
 pub mod security_headers;
 pub mod session_tracking;
@@ -38,6 +39,7 @@ pub use rate_limit::{
     role_config_key, role_env_key, role_key,
 };
 pub use redirect::check_redirect;
+pub use required_action::{SESSION_PASSWORD_CHANGE_REQUIRED, enforce_required_actions};
 pub use requested_path::RequestedPath;
 pub use security_headers::{SecurityHeaders, inject_security_headers};
 pub use session_tracking::track_session;

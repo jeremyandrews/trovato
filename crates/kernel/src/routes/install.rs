@@ -424,7 +424,10 @@ async fn install_admin_form(State(state): State<AppState>, session: Session) -> 
 }
 
 /// What is wrong with a submitted administrator form, field by field.
-fn admin_form_errors(posted: &PostedForm) -> Vec<ValidationError> {
+///
+/// The policy this checks against is always the default: no site setting is
+/// stored yet at this point in the install wizard.
+async fn admin_form_errors(state: &AppState, posted: &PostedForm) -> Vec<ValidationError> {
     let username = posted.get("username").unwrap_or_default().trim();
     let email = posted.get("email").unwrap_or_default().trim();
     let password = posted.get("password").unwrap_or_default();
@@ -435,7 +438,7 @@ fn admin_form_errors(posted: &PostedForm) -> Vec<ValidationError> {
     if email.is_empty() || !is_valid_email(email) {
         errors.push(ValidationError::field("email", "Valid email is required"));
     }
-    if let Err(msg) = validate_password(password) {
+    if let Err(msg) = validate_password(state, password).await {
         errors.push(ValidationError::field("password", msg));
     } else if password != posted.get("password_confirm").unwrap_or_default() {
         errors.push(ValidationError::field(
@@ -462,7 +465,7 @@ async fn install_admin_submit(
     // the fields.
     let posted = PostedForm(pairs);
     let viewer = UserContext::anonymous();
-    let errors = admin_form_errors(&posted);
+    let errors = admin_form_errors(&state, &posted).await;
     let checked =
         super::admin_form::check_as(&state, &session, &viewer, &posted, ADMIN_FORM_ID, errors)
             .await;

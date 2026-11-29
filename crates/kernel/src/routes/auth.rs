@@ -613,8 +613,35 @@ async fn attempt_login(
     // Create session
     setup_session(session, user.id, request.remember_me).await?;
 
+    // A password login, and only a password login: the one path that proves
+    // the account used the password the policy times, so it is the one path
+    // that may find it expired (B351). Passkey and recovery logins reach
+    // `setup_session` too, through their own routes, and ask nothing of it.
+    flag_password_change_if_expired(state, session, &user).await;
+
     info!(user_id = %user.id, "user logged in");
     Ok(())
+}
+
+/// Flag the signed-in session for a forced password change when `user`'s
+/// password has outlived the site's maximum age
+/// ([`crate::models::PasswordPolicy::expired`]). The session gate
+/// (`middleware::required_action`) reads the flag on every later request
+/// until the change succeeds.
+async fn flag_password_change_if_expired(state: &AppState, session: &Session, user: &User) {
+    let policy = crate::models::PasswordPolicy::load(state.db()).await;
+    if !policy.expired(user.pass_changed, chrono::Utc::now()) {
+        return;
+    }
+    if let Err(e) = session
+        .insert(
+            crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED,
+            true,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, user_id = %user.id, "failed to flag an expired password");
+    }
 }
 
 /// JSON login handler.
@@ -1031,8 +1058,8 @@ async fn validate_registration_input(
         errors.push("Please enter a valid email address.".to_string());
     }
 
-    if let Err(msg) = validate_password(password) {
-        errors.push(msg.to_string());
+    if let Err(msg) = validate_password(state, password).await {
+        errors.push(msg);
     }
 
     // Uniqueness. A taken name is said to be taken, by name: names are public
@@ -2212,8 +2239,8 @@ async fn password_change(
         errors.push("Current password is incorrect.".to_string());
     }
 
-    if let Err(msg) = validate_password(new_password) {
-        errors.push(msg.to_string());
+    if let Err(msg) = validate_password(&state, new_password).await {
+        errors.push(msg);
     }
 
     if new_password != confirm_password {
@@ -2254,6 +2281,12 @@ async fn password_change(
                     None,
                     &super::item_form::tap_state(&state, &user_ctx),
                 )
+                .await;
+
+            // The change this session owed, if any, is made: the gate stops
+            // asking (`middleware::required_action`).
+            let _ = session
+                .remove::<bool>(crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED)
                 .await;
 
             // A changed password ends the account's sessions everywhere else:

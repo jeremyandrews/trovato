@@ -779,7 +779,7 @@ async fn recover_reset(
         .into_response();
     }
 
-    if let Err(message) = validate_password(&body.new_password) {
+    if let Err(message) = validate_password(&state, &body.new_password).await {
         return crate::error::AppError::with_status(StatusCode::BAD_REQUEST, message)
             .into_response();
     }

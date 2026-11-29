@@ -446,8 +446,8 @@ async fn set_password(
             Ok(input) => input,
             Err(rejection) => return rejection.into_response(),
         };
-        if let Err(msg) = validate_password(&input.password) {
-            return AppError::bad_request(msg.to_string()).into_response();
+        if let Err(msg) = validate_password(&state, &input.password).await {
+            return AppError::bad_request(msg).into_response();
         }
         return match reset_password(&state, &token, &input.password).await {
             Ok(true) => Json(JsonSuccess {
@@ -470,7 +470,7 @@ async fn set_password(
     let mut errors = Vec::new();
     if password != posted.get("confirm_password").unwrap_or_default() {
         errors.push(ValidationError::form("Passwords do not match."));
-    } else if let Err(msg) = validate_password(password) {
+    } else if let Err(msg) = validate_password(&state, password).await {
         errors.push(ValidationError::form(msg));
     }
     let viewer = super::helpers::get_user_context(&session, &state).await;

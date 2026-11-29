@@ -602,6 +602,18 @@ pub const LINKS: &[Link] = &[
             "Names, addresses and hosts that may or may not register and sign in.",
         )
     },
+    Link {
+        icon: Some("lock"),
+        synonyms: &["password", "minimum length", "expiry", "complexity"],
+        ..page(
+            People,
+            "Password policy",
+            "/admin/config/people/security",
+            Permission("administer site"),
+            "Minimum length, which character classes are required, and how long a \
+             password may stand before it must be changed.",
+        )
+    },
     // --- Extend ---
     Link {
         icon: Some("plug"),

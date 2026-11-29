@@ -150,6 +150,27 @@ an administrator sets one. A set display name is shown to readers in place of
 the login name (item bylines, comments, feeds, "Logged in as"); the login name
 itself never changes and stays what signs an account in.
 
+### The password minimum now counts characters, and a maximum age starts counting when it is switched on
+
+**Who is affected:** nobody who has not set a password policy. No action
+needed on upgrade.
+
+**What changed.** `users` gains `pass_changed TIMESTAMPTZ`, an expand
+migration, nullable with no backfill: nobody knows when an existing password
+was actually set, so every existing account's `pass_changed` is `NULL` until
+it next sets or changes a password. A new settings page,
+`/admin/config/people/security` (`administer site`), sets the site's password
+policy: minimum length, required character classes and a maximum age in
+days. The minimum length was always a fixed 12 to 128 characters; it is
+counted in characters now, not bytes, so a multi-byte password that used to
+be refused at 12 bytes is counted by how many characters it actually has.
+
+When a maximum age is set, it is counted from `pass_changed`, or, for an
+account with none, from the moment the maximum age was switched on, not
+from when the account's password was actually set. Turning the rule on
+therefore does not force every existing account to change its password at
+once.
+
 ### `full_html` renders more markup than before
 
 **Who is affected:** a site with stored `full_html` content, in particular
