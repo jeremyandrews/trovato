@@ -81,7 +81,18 @@ pub struct GatherService {
     pool: PgPool,
     categories: Arc<CategoryService>,
     extensions: Arc<GatherExtensionRegistry>,
-    /// Registered queries by query_id (TTL-bounded).
+    /// Registered queries by query_id.
+    ///
+    /// Not time-to-live bounded: freshness comes from the periodic background
+    /// reload (`AppState::new`'s spawned task, which calls
+    /// [`Self::reload_from_db`] every `GatherConfig::ttl`) and from the explicit
+    /// insert/invalidate every write already does, not from expiring entries on
+    /// a clock. A query is registered at startup and read on every request to
+    /// its route; a cache that could momentarily forget it between two
+    /// deliberate updates would 404 a page that is still there (B349). The
+    /// reload itself removes an entry the instant it confirms the row is gone
+    /// from the database (`load_queries`), which is the only state change a
+    /// reader must ever see.
     queries: Cache<String, GatherQuery>,
     /// Cache of distinct field values per `"item_type::source_field"`.
     distinct_values_cache: Cache<String, Vec<String>>,
@@ -256,10 +267,10 @@ impl GatherService {
             pool,
             categories,
             extensions,
-            queries: Cache::builder()
-                .max_capacity(MAX_CAPACITY)
-                .time_to_live(config.ttl)
-                .build(),
+            // No `time_to_live` here (deliberately, see the field doc below):
+            // a TTL on this cache raced the very background reload meant to
+            // refresh it (B349).
+            queries: Cache::builder().max_capacity(MAX_CAPACITY).build(),
             distinct_values_cache: Cache::builder()
                 .max_capacity(DISTINCT_VALUES_CAPACITY)
                 .time_to_live(DISTINCT_VALUES_TTL)
