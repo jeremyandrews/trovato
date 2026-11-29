@@ -36,11 +36,14 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       topologySpreadConstraints:
-        # Never two zones apart: without it, consolidation could pack every
-        # server into one zone, and losing that zone would lose them all. A
-        # pod that cannot keep the spread waits for Auto Mode to add a node
-        # in the zone it needs; asleep, one pod is never apart from anything.
+        # One server per zone, across the three zones: without it,
+        # consolidation could pack every server into one zone, and losing that
+        # zone would lose them all. maxSkew alone counts only the zones that
+        # have nodes (one, after waking from a single node); minDomains counts
+        # three, so a second server waits for Auto Mode to add a node in another
+        # zone. Asleep, one server stands anywhere.
         - maxSkew: 1
+          minDomains: 3
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: DoNotSchedule
           labelSelector:

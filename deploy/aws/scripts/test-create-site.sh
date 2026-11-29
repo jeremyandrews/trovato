@@ -102,6 +102,9 @@ master_sql site_c_owner changed -v db=site_c -v owner=site_c_owner -v app=site_c
 expect "a rerun sets the new password" "1" docker exec -e PGPASSWORD=changed "$NAME" psql -h 127.0.0.1 -U site_c_app_a -d site_c -X -At -c "SELECT 1"
 refused "and the old one no longer works" "password authentication failed" as site_c_app_a site_c -c "SELECT 1"
 refused "a missing password stops the script" "OWNER_PASSWORD and APP_PASSWORD must be set" master_sql site_d_owner "" -v db=site_d -v owner=site_d_owner -v app=site_d_app_a -f /create-site.sql
+as master postgres -c "CREATE DATABASE not_a_site" >/dev/null
+refused "a database the site does not own is refused" "that database exists and is not this site's" master_sql site_e_owner site_e_app_a -v db=not_a_site -v owner=site_e_owner -v app=site_e_app_a -f /create-site.sql
+expect "and its privileges are untouched" "t" as master postgres -c "SELECT datacl IS NULL FROM pg_database WHERE datname = 'not_a_site'"
 expect "and it creates no role" "0" as master postgres -c "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'site_d%'"
 
 refused "a site's app cannot connect to another site's database" "permission denied for database" as site_b_app_a site_a -c "SELECT 1"

@@ -452,11 +452,18 @@ case "$1 $2" in
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     case "$*" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
       *jsonpath*) cat "$s/image" ;;
     esac ;;
   "set image") echo "${4#trovato=}" > "$s/image"; revision; log "set image ${4#trovato=}" ;;
   "annotate deployment/trovato")
-    case "$3" in trovato.io/previous-image=*) echo "${3#*=}" > "$s/previous" ;; esac ;;
+    for a in "${@:3}"; do
+      case "$a" in
+        trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
+        trovato.io/rolling-back-from-) rm -f "$s/from" ;;
+      esac
+    done ;;
   "rollout restart") revision; log "restarted" ;;
   "rollout undo") tail -n 2 "$s/revisions" | head -n 1 > "$s/image"; revision; log "undo" ;;
   "rollout status") [ ! -e "$s/stuck" ] ;;
@@ -543,16 +550,29 @@ expect "deploy: rollback to a named release" 0 dep rollback.sh blog "$V1"
 dep_state named
 has "deploy: the named release runs" "$WORK/dep/named" "image: $V1"
 expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh blog "$V1"
-# A rollback whose rollout times out, then run again: it must not go
-# forward to the release it was leaving.
+# A rollback whose rollout times out, then run again: it finishes that
+# rollback (the release it left becomes the way back, the manifest follows)
+# and never goes forward to the release it was leaving.
 expect "deploy: a release to roll back from" 0 dep deploy.sh blog "$V3"
 touch "$WORK/dep/state/stuck"
 expect "deploy: a rollback that times out fails" 1 dep rollback.sh blog
-rm "$WORK/dep/state/stuck"
-expect "deploy: running it again is refused, not a roll forward" 1 dep rollback.sh blog
 dep_state stuck
-has "deploy: the stuck rollback still names the release before" "$WORK/dep/stuck" "image: $V1"
-has "deploy: and the release it left is not recorded as the way back" "$WORK/dep/stuck" "previous: $V1"
+has "deploy: until it is up, the release it left is not the way back" "$WORK/dep/stuck" "previous: $V1"
+has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V3"
+rm "$WORK/dep/state/stuck"
+expect "deploy: running it again finishes the rollback" 0 dep rollback.sh blog
+dep_state finished
+has "deploy: still on the release before, not a roll forward" "$WORK/dep/finished" "image: $V1"
+expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
+has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
+has "deploy: and the manifest follows" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: a third run is refused" 1 dep rollback.sh blog "$V1"
+touch "$WORK/dep/state/stuck"
+dep rollback.sh blog >/dev/null 2>&1 || true
+rm "$WORK/dep/state/stuck"
+has "deploy: a stopped rollback is marked" "$WORK/dep/state/from" "$V1"
+expect "deploy: a deploy after it" 0 dep deploy.sh blog "$V2"
+expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
 expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
 expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
 
@@ -579,16 +599,35 @@ expect "site: dba is refused" 1 site_name dba
 expect "site: an aws- name is refused" 1 site_name aws-blog
 expect "site: an eks- name is refused" 1 site_name eks-blog
 expect "site: an amazon- name is refused" 1 site_name amazon-blog
+expect "site: postgres is refused" 1 site_name postgres
+expect "site: template1 is refused" 1 site_name template1
+expect "site: rdsadmin is refused" 1 site_name rdsadmin
 
 # ── deploy/aws/scripts/lib.sh smtp_password (BG16b) ─────────────────────────
 # AWS's derivation (https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html)
-# of a made-up key; the expected value was computed separately with Perl's
-# Digest::SHA. A wrong password here would have rotation delete the key that
-# works.
+# of a made-up key; the expected value was computed separately (and is
+# computed again below with openssl). A wrong password here would have
+# rotation delete the key that works.
 smtp "made-up-secret-for-the-derivation-test" eu-south-1 > "$WORK/smtp"; echo >> "$WORK/smtp"
 has "smtp: the derived password matches an independent implementation" "$WORK/smtp" "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
-mkdir -p "$WORK/noxxd" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noxxd/xxd" && chmod +x "$WORK/noxxd/xxd"
-expect "smtp: a failing xxd is an error, not a wrong password" 1 env PATH="$WORK/noxxd:$PATH" bash -c 'cd "$1" && export TMPDIR="$2" && source deploy/aws/scripts/lib.sh && P="$(smtp_password k eu-south-1)" && echo "$P"' _ "$ROOT" "$WORK"
+smtp_openssl() { # the same chain with openssl, key on the command line
+  local sig h; sig=$(printf 11111111 | openssl dgst -sha256 -mac HMAC -macopt "key:AWS4$1" -binary | xxd -p -c 256)
+  for h in "$2" ses aws4_request SendRawEmail; do sig=$(printf '%s' "$h" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$sig" -binary | xxd -p -c 256); done
+  { printf '\004'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A
+}
+expect "smtp: openssl computes the same password" 0 test "$(smtp_openssl made-up-secret-for-the-derivation-test eu-south-1)" = "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+# Every program it runs is logged with its arguments: the key is in none.
+mkdir -p "$WORK/argv"
+for c in perl openssl xxd; do
+  real=$(command -v "$c" || true); [ -n "$real" ] || continue
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/log"\nexec "%s" "$@"\n' "$WORK/argv" "$real" > "$WORK/argv/$c"; chmod +x "$WORK/argv/$c"
+done
+: > "$WORK/argv/log"
+PATH="$WORK/argv:$PATH" smtp "made-up-secret-for-the-derivation-test" eu-south-1 > /dev/null
+expect "smtp: something ran" 0 test -s "$WORK/argv/log"
+expect "smtp: the key is on no command line" 1 grep -q made-up-secret "$WORK/argv/log"
+mkdir -p "$WORK/noperl" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noperl/perl" && chmod +x "$WORK/noperl/perl"
+expect "smtp: a failing perl is an error, not a wrong password" 1 env PATH="$WORK/noperl:$PATH" bash -c 'cd "$1" && export TMPDIR="$2" && source deploy/aws/scripts/lib.sh && P="$(smtp_password k eu-south-1)" && echo "$P"' _ "$ROOT" "$WORK"
 
 # ── deploy/aws/scripts/lib.sh has_value (BG16b) ─────────────────────────────
 # An AWS error must end the script, not read as "no value": the callers

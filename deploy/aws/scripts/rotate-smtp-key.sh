@@ -7,11 +7,11 @@
 #   deploy/aws/scripts/rotate-smtp-key.sh
 #
 # Neither the key nor the password is printed. A run that stops partway is
-# finished by running it again. Needs tofu, aws, kubectl, jq,
-# openssl and xxd.
+# finished by running it again. Needs tofu, aws, kubectl, jq, openssl and
+# perl.
 # shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
-need aws kubectl jq openssl xxd
+need aws kubectl jq openssl perl
 [[ -n "${INSTALL_JSON:-}" ]] || need tofu
 
 json="$(install_json)"

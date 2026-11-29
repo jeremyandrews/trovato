@@ -48,6 +48,9 @@ check_site() {
     case "$1" in
         default | dba | shared | external-secrets | trovato-dba | kube-* | eks-* | amazon-* | aws-*)
             die "'$1' is a name the platform uses itself (modules/site)" ;;
+        # The site is also its database's name: never one Postgres or RDS has.
+        postgres | template0 | template1 | rdsadmin)
+            die "'$1' is a database PostgreSQL or RDS has itself (modules/site)" ;;
     esac
     # deploy/aws/sites/<site> is shared by every environment: a scratch site
     # with a production site's name would overwrite its committed manifests.
@@ -159,20 +162,18 @@ random_hex() {
 # The SES SMTP password for a secret access key in a region: AWS's
 # documented derivation (HMAC-SHA256 chain, version byte 4, base64).
 # https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html
-# The key passes through openssl's arguments for a moment on the operator's
-# own machine; only the derived password is stored.
+# The key reaches Perl (Digest::SHA, part of every Perl since 5.10) through
+# its environment, never a command line, which every user of the machine can
+# read; only the derived password is stored.
 smtp_password() {
-    local key="$1" region="$2" sig
-    hmac() { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -binary | xxd -p -c 256; }
-    sig="$(printf '%s' "11111111" | openssl dgst -sha256 -mac HMAC -macopt "key:AWS4$key" -binary | xxd -p -c 256)"
-    sig="$(hmac "$sig" "$region")"
-    sig="$(hmac "$sig" "ses")"
-    sig="$(hmac "$sig" "aws4_request")"
-    sig="$(hmac "$sig" "SendRawEmail")"
     local out
-    out="$({ printf '\x04'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A)"
-    # A failed openssl or xxd inside $(...) does not stop the script; a wrong
-    # password stored would fail mail silently. 33 bytes are 44 characters.
-    [[ ${#sig} -eq 64 && "$out" =~ ^[A-Za-z0-9+/]{44}$ ]] || die "could not derive the SMTP password (openssl and xxd are needed)"
+    # shellcheck disable=SC2016 # Perl's variables, not the shell's.
+    out="$(SMTP_KEY="$1" SMTP_REGION="$2" perl -MDigest::SHA=hmac_sha256 -MMIME::Base64 -e '
+        my $sig = hmac_sha256("11111111", "AWS4" . $ENV{SMTP_KEY});
+        $sig = hmac_sha256($_, $sig) for ($ENV{SMTP_REGION}, "ses", "aws4_request", "SendRawEmail");
+        print encode_base64("\x04" . $sig, "");
+    ')" || die "could not derive the SMTP password (perl with Digest::SHA is needed)"
+    # 33 bytes are 44 characters: anything else is not a password to store.
+    [[ "$out" =~ ^[A-Za-z0-9+/]{44}$ ]] || die "could not derive the SMTP password (perl with Digest::SHA is needed)"
     printf '%s' "$out"
 }

@@ -53,7 +53,7 @@ On the machine you apply from (macOS or Linux):
 | AWS CLI | 2.x | `aws --version` |
 | kubectl | within one minor of the cluster (1.35) | `kubectl version --client` |
 | Helm | 3.x | `helm version` |
-| jq, curl, openssl, awk, xxd, git | any recent | `jq --version` |
+| jq, curl, openssl, awk, perl (with Digest::SHA, in every Perl since 5.10), git | any recent | `jq --version` |
 
 For the checks CI runs (optional locally): Docker, tflint, kubeconform and
 shellcheck; then `./scripts/ci-infra-check.sh`.
@@ -485,7 +485,10 @@ deploy/aws/scripts/rollback.sh trovato-rs 1111...@sha256:...    # a named releas
 (`trovato.io/previous-image`), and `rollback.sh` with no image goes back to
 it: not `kubectl rollout undo`, because a restart (a new SMTP key, a changed
 secret) makes a revision with the same image. A rollback records the image it
-left, so running it twice goes forward again.
+left, so running it twice goes forward again. A rollback that stopped (its
+rollout timed out, or the run was cut off) is finished by running the same
+command again: it waits for the rollout, then records the way back and
+updates the manifest.
 
 The schema is never rolled back: every migration keeps the previous release
 working (expand, then contract; `docs/deployment/upgrades.md`).

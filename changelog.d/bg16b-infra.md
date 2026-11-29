@@ -24,5 +24,6 @@ the server started with every upload failing. An S3 error's response body
 never reaches a log any more: S3's `SignatureDoesNotMatch` body repeats the
 signed request, session token included, and the startup check printed it.
 Only S3's error code and message are kept, and any token or signature left in
-the text is redacted. The image style service's disk cache helpers, unused
+the text is redacted, including a token an S3-compatible server writes into
+its message. The image style service's disk cache helpers, unused
 since derivatives moved into the file store, are removed.

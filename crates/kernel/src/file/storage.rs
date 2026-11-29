@@ -123,6 +123,34 @@ impl std::fmt::Display for S3RequestFailed {
 
 impl std::error::Error for S3RequestFailed {}
 
+/// The Code and Message of an S3 error are kept, but an S3-compatible server
+/// may write the caller's session token into its message ("invalid token
+/// …"). Tokens and keys are long unbroken runs of base64 or hex; S3's own
+/// words, bucket names and object keys are broken by spaces, `-`, `.` or `/`
+/// well before this length.
+const OPAQUE_RUN: usize = 24;
+
+fn redact_opaque_runs(text: &str) -> String {
+    let opaque = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '=' | '_');
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if opaque(c) {
+            run.push(c);
+            continue;
+        }
+        if run.len() >= OPAQUE_RUN {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        out.push(c);
+    }
+    out.pop();
+    out
+}
+
 /// `text` with every response body replaced by its S3 `Code` and `Message`,
 /// and any security token or signature that is left cut out.
 ///
@@ -131,6 +159,7 @@ impl std::error::Error for S3RequestFailed {}
 /// `Code` and `Message`, anything else is dropped whole. Then any
 /// `x-amz-security-token`, `X-Amz-Signature` or `Signature=` value still in the
 /// text (a URL in a transport error) is replaced.
+/// The kept Code and Message also lose any long opaque run (`OPAQUE_RUN`).
 pub fn redact_s3_text(text: &str) -> String {
     const MARKERS: [&str; 2] = ["non-2xx status code: ", "error response: "];
     let mut out = text.to_string();
@@ -155,6 +184,7 @@ pub fn redact_s3_text(text: &str) -> String {
             let end = body[start..].find(&close)? + start;
             Some(body[start..end].trim().to_string())
         };
+        let tag = |name: &str| tag(name).map(|text| redact_opaque_runs(&text));
         let summary = match (tag("Code"), tag("Message")) {
             (Some(code), Some(message)) => format!("{code}: {message}"),
             (Some(code), None) => code,
@@ -848,6 +878,33 @@ mod tests {
         assert!(
             out.ends_with(
                 "403 Forbidden: SignatureDoesNotMatch: The request signature we calculated does not match"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn redact_cuts_a_token_an_s3_compatible_server_puts_in_its_message() {
+        let token = "SESSIONTOKEN0192f3a4b5c6d7e8f9a0b1c2d3e4f5a6";
+        let out = redact_s3_text(&format!(
+            "Server returned non-2xx status code: 403 Forbidden: <Error><Code>InvalidToken</Code>\
+             <Message>invalid token {token}</Message></Error>"
+        ));
+        assert!(!out.contains(token), "{out}");
+        assert!(
+            out.ends_with("403 Forbidden: InvalidToken: invalid token [redacted]"),
+            "{out}"
+        );
+        // Ordinary messages, bucket names and keys stay whole.
+        let out = redact_s3_text(
+            "Server returned non-2xx status code: 404 Not Found: <Error><Code>NoSuchKey</Code>\
+             <Message>The specified key does not exist: files/2026/11/a-photo-of-the-lake.jpg \
+             in trovato-files-eu-south-1-prod</Message></Error>",
+        );
+        assert!(
+            out.ends_with(
+                "404 Not Found: NoSuchKey: The specified key does not exist: \
+                 files/2026/11/a-photo-of-the-lake.jpg in trovato-files-eu-south-1-prod"
             ),
             "{out}"
         );

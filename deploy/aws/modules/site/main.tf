@@ -466,8 +466,23 @@ resource "aws_ecr_lifecycle_policy" "site" {
         action = { type = "expire" }
       },
       {
-        # known-good-* is never matched by any rule, so it is kept.
+        # A known-good image keeps its v* tag, so the next rule alone would
+        # expire it once 30 newer releases exist. An image this rule selects
+        # cannot be expired by a lower-priority rule
+        # (https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html#lp_evaluation_rules),
+        # and it expires only past 1,000 known-good images.
         rulePriority = 2
+        description  = "Keep every known-good release"
+        selection = {
+          tagStatus      = "tagged"
+          tagPatternList = ["known-good-*"]
+          countType      = "imageCountMoreThan"
+          countNumber    = 1000
+        }
+        action = { type = "expire" }
+      },
+      {
+        rulePriority = 3
         description  = "Keep the last 30 release images"
         selection = {
           tagStatus      = "tagged"

@@ -50,10 +50,11 @@ module "eks" {
   kubernetes_version  = var.kubernetes_version
   subnet_ids          = module.network.private_subnet_ids
   public_access_cidrs = var.admin_cidrs
-  # EKS wants the role ARN without its path.
-  admin_role_arns = [
-    for name in data.aws_iam_roles.admins.names : "arn:${local.partition}:iam::${local.account_id}:role/${name}"
-  ]
+  # The role's own ARN, path included: an access entry's role ARN "can
+  # include a path" (unlike the old aws-auth ConfigMap), and without it the
+  # ARN names no role
+  # (https://docs.aws.amazon.com/eks/latest/userguide/creating-access-entries.html).
+  admin_role_arns  = sort(data.aws_iam_roles.admins.arns)
   logs_kms_key_arn = module.shared.logs_kms_key_arn
 }
 

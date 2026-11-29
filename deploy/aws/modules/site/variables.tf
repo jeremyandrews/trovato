@@ -12,10 +12,11 @@ variable "site" {
   }
   # Namespaces and names the platform uses itself: a site called trovato-dba
   # would share the namespace holding the RDS master password; shared would
-  # share the shared secrets' prefix.
+  # share the shared secrets' prefix. The site also names its database, so
+  # never one PostgreSQL or RDS has itself.
   validation {
-    condition     = !contains(["default", "dba", "shared", "external-secrets", "trovato-dba"], var.site) && !can(regex("^(kube|eks|amazon|aws)-", var.site))
-    error_message = "That name is the platform's own (default, dba, shared, external-secrets, trovato-dba, or kube-, eks-, amazon-, aws-)."
+    condition     = !contains(["default", "dba", "shared", "external-secrets", "trovato-dba", "postgres", "template0", "template1", "rdsadmin"], var.site) && !can(regex("^(kube|eks|amazon|aws)-", var.site))
+    error_message = "That name is the platform's own (default, dba, shared, external-secrets, trovato-dba, the databases postgres, template0, template1 and rdsadmin, or kube-, eks-, amazon-, aws-)."
   }
 }
 

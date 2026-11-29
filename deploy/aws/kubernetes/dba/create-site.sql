@@ -52,6 +52,14 @@ ALTER ROLE :"app" SET idle_in_transaction_session_timeout = '60s';
 SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'owner')
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db') \gexec
 
+-- A database that is there already must be this site's: never change one
+-- that is not (postgres, template1, rdsadmin, another site's).
+SELECT pg_get_userbyid(datdba) = :'owner' AS owns FROM pg_database WHERE datname = :'db' \gset
+\if :owns
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'that database exists and is not this site''s'; END $$;
+\endif
+
 -- No other site's roles may connect.
 REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
 

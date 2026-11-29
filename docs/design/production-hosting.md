@@ -178,10 +178,12 @@ tofu would wait for one and fail the apply.
   (one per zone; 1 to 2 asleep, decision 14), a PodDisruptionBudget of
   `maxUnavailable: 1` (part 2: `minAvailable: 1` would block every node drain
   while asleep with one replica, until Auto Mode forced it), topology spread
-  across zones that refuses to place pods more than one zone apart
-  (`DoNotSchedule`, round 6: with `ScheduleAnyway`, consolidation could pack
-  every server into one zone; during a zone outage a replacement pod for
-  that zone waits, and the other zones serve);
+  across zones that refuses to place pods more than one zone apart and
+  counts all three zones (`DoNotSchedule` with `minDomains: 3`: with
+  `ScheduleAnyway`, consolidation could pack every server into one zone, and
+  without `minDomains` the spread counts only zones that already have nodes,
+  one after waking from a single node; during a zone outage a replacement
+  pod for that zone waits, and the other zones serve);
   Auto Mode adds and removes nodes for the pods. `DATABASE_MAX_CONNECTIONS=10`
   per pod (decision 3 sizes the database for the maximum).
 
@@ -627,8 +629,12 @@ store.
 - **Known good images kept.** ECR lifecycle: keep the last 30 release images
   and every image tagged `known-good-*` (the deploy script tags an image
   `known-good-<date>` after it has served an hour without a page), expire
-  untagged images after 14 days. Images are referenced by digest, tags are
-  immutable.
+  untagged images after 14 days. A known-good image keeps its `v*` tag too,
+  so its own rule comes first: ECR never expires an image a higher-priority
+  rule selects
+  (https://docs.aws.amazon.com/AmazonECR/latest/userguide/LifecyclePolicies.html#lp_evaluation_rules),
+  and that rule expires one only past 1,000 of them. Images are referenced by
+  digest, tags are immutable.
 
 ### 10. Backups and restore
 
@@ -1188,15 +1194,6 @@ argument is worth rechecking then.
     the VPC and load balancer are IPv4 only; they are kept so that turning
     on dual stack needs no security group change. All five EKS control
     plane log types stay on (trivy AVD-AWS-0038 asks for all five).
-  - `lib.sh` derives the SES SMTP password with `openssl dgst -mac HMAC`,
-    so the secret access key and the signing keys derived from it are on
-    openssl's command line while `init-secrets.sh` or `rotate-smtp-key.sh`
-    runs, visible to other users of the operator's machine. The scripts run
-    on the operator's own laptop, which other users do not share, and
-    the key can only send mail from the NAT address. Deriving it without a
-    command line needs a tool beyond the standard set (a Rust helper, part 3).
-    The database passwords, by contrast, reach `create-site.sql` through
-    the environment (`\getenv`), not psql's command line (round 6).
 - (Part 2) One critical trivy finding is accepted: the EKS API endpoint is
   public, limited to the admins' networks (decision 13). The README's "Making
   the API private" turns it off if Jeremy prefers a VPN.
@@ -1325,15 +1322,19 @@ the pull request.
   manifest; a retry deletes the failed Job and runs it again; after a real
   restart, rollback goes to the release before, where `rollout undo` would
   stay on the same image; a named release; a rollback whose rollout times
-  out, run again, is refused rather than rolling forward; a tag is refused;
+  out, run again, finishes that rollback (the way back and the manifest
+  follow) rather than rolling forward, and a deploy ends a rollback that
+  stopped; a tag is refused;
   deploying the running release again keeps the release before as the way
   back; a rollout that does not finish fails; a cluster it cannot ask fails
   with nothing applied and the way back kept (round 6: it had read as a first
-  release); 39 checks, of which round 1's scripts fail 15; always recording
+  release); 47 checks, of which round 1's scripts fail 18 and the rollback.sh
+  that refused a stopped rollback fails 4; always recording
   the previous image fails 4). Removing the migration from `deploy.sh`
   fails 7 of them; ignoring its failure fails 4. `check_site` at its
-  boundaries, the reserved names, and scratch's one site kept apart from
-  production's (20); `add-site.sh` run again with another image than the
+  boundaries, the reserved names (the database names PostgreSQL and RDS
+  have among them), and scratch's one site kept apart from production's
+  (23); `add-site.sh` run again with another image than the
   site runs is refused before any call (3; without the guard, 1 fails); `has_value`, where an AWS error
   ends the script rather than reading as an empty secret, against a stand-in
   that answers only the exact query (4); `init-secrets.sh` against a stand-in
@@ -1341,9 +1342,11 @@ the pull request.
   rerun after either step finishes without a refused SET, stray SMTP keys
   are deleted before a new one, and every token sent to the cluster is the
   stored one (22; the script before round 4 fails 6, sending a fresh random
-  token instead fails 4); the
-  SMTP password of a made-up key against a value computed separately with
-  Perl's Digest::SHA, and a failing `xxd` is an error (2); the static key check against `aws configure set`
+  token instead fails 4); the SMTP password of a made-up key (derived in
+  Perl with the key in its environment) against a value computed
+  separately and again with openssl, no program it runs given the key on
+  its command line (every one is logged with its arguments), and a failing
+  `perl` is an error (5); the static key check against `aws configure set`
   with a profile, a credentials file written by a step, a `#` earlier on
   the line, a comment line, a missing directory, a setting in upper case and
   `.github/actions` checked when no directory is named (7); the pin check
@@ -1375,8 +1378,10 @@ the pull request.
   one), and no role reaches another site, each refusal checked for its
   reason (decision 3), and neither the app (with `SET ROLE NONE`) nor the owner
   can create a database or role, and a missing password stops the script
-  before any role is made. 30 checks; giving the app CREATEDB and
-  CREATEROLE fails 2, and dropping the password check fails 2. The first version of the SQL fails it;
+  before any role is made, and a database that exists but is not the
+  site's is refused with its privileges untouched. 32 checks; giving the app
+  CREATEDB and CREATEROLE fails 2, dropping the password check fails 2, and
+  dropping the ownership check fails 2. The first version of the SQL fails it;
   without the app's membership in the owner 21 checks fail (its CONNECT
   comes through the membership); without the
   PASSWORD clauses most fail. Review round 2 found four checks that could

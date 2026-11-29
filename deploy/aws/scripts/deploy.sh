@@ -54,6 +54,7 @@ else
     # on a migrated schema.
     kubectl apply -f "$dir/50-deployment.yaml"
 fi
-kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" --overwrite
+# A new release ends any rollback that stopped half way (rollback.sh).
+kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" trovato.io/rolling-back-from- --overwrite
 kubectl -n "$site" rollout status deployment/trovato --timeout=15m
 echo "deployed $image to $site; commit $dir/50-deployment.yaml"

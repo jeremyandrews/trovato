@@ -100,6 +100,25 @@ if ! awk '/sid += "KeepTheAlarms"/ { inside = 1 } inside && /"sns:PutDataProtect
     echo "sns:PutDataProtectionPolicy must be in KeepTheAlarms and in the alerting watch" >&2
     exit 1
 fi
+# The servers of a site stand in three zones: the zone spread counts three
+# zones (minDomains) and refuses to place a server against it, or one zone
+# with nodes would take them all.
+if ! awk '/topologyKey: topology.kubernetes.io\/zone/ { z = 1 } /minDomains: 3$/ { m = 1 } /whenUnsatisfiable: DoNotSchedule$/ { d = 1 } END { exit !(z && m && d) }' "$AWS"/kubernetes/site/50-deployment.yaml; then
+    echo "kubernetes/site/50-deployment.yaml: the zone spread needs minDomains: 3 and DoNotSchedule" >&2
+    exit 1
+fi
+# The admins' access entries name their Identity Center role by its own ARN,
+# path included: a role ARN rebuilt without the path names no role.
+if ! grep -qE '^ +admin_role_arns += sort\(data\.aws_iam_roles\.admins\.arns\)$' "$AWS"/modules/install/main.tf; then
+    echo "modules/install: admin_role_arns must be the roles' own ARNs (data.aws_iam_roles.admins.arns)" >&2
+    exit 1
+fi
+# A known-good release keeps its v* tag: only a rule of its own, ahead of the
+# v* rule, keeps ECR from expiring it once 30 newer releases exist.
+if ! awk '/rulePriority/ { p = $3 } /tagPatternList = \["known-good-\*"\]/ { kg = p } /tagPatternList = \["v\*"\]/ { v = p } END { exit !(kg != "" && v != "" && kg + 0 < v + 0) }' "$AWS"/modules/site/main.tf; then
+    echo "modules/site: the ECR rule for known-good-* must come before the v* rule" >&2
+    exit 1
+fi
 # Every tofu call on an environment names the state variables: the backend
 # is configured from them, and OpenTofu evaluates them on every command.
 if grep -nE 'tofu -chdir' "$AWS"/scripts/*.sh | grep -v -- '-var-file="$STATE_VARS"'; then

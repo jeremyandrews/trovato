@@ -254,15 +254,16 @@ async fn fake_s3(status: &'static str, body: String) -> String {
 
 /// BG16 round 2: S3's error bodies echo the caller's credentials (a
 /// `SignatureDoesNotMatch` body holds the canonical request, session token
-/// header and all; an `ExpiredToken` body holds the token itself). `serve`
-/// names the error and the bucket, and never prints the token.
+/// header and all; an `ExpiredToken` body holds the token itself; an
+/// S3-compatible server may put it in the message). `serve` names the error
+/// and the bucket, and never prints the token.
 #[tokio::test]
 async fn serve_never_prints_the_session_token_an_s3_error_body_echoes() {
     let work = TempDir::new("serve-token");
     let token = format!("SESSIONTOKEN{}", Uuid::now_v7().simple());
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code>\
-         <Message>The request signature we calculated does not match the signature you provided.</Message>\
+         <Message>The request signature we calculated does not match the signature you provided for token {token}.</Message>\
          <CanonicalRequest>PUT /echo/key\n\nhost:127.0.0.1\nx-amz-security-token:{token}\n</CanonicalRequest>\
          <Token-0>{token}</Token-0></Error>"
     );
