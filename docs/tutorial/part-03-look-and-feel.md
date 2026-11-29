@@ -141,8 +141,9 @@ down the page:
   template builds it from the conference's first topic and the topic tree. It
   carries the class
   `breadcrumb--topics`, and when `page.html` sees that class in the content it
-  leaves out the kernel's own breadcrumb, which would say "Home › Conference ›
-  Codemotion Roma 2026".
+  leaves out the kernel's own breadcrumb, which would say "Home › Upcoming
+  Conferences › Codemotion Roma 2026", following the conference's address
+  `/conferences/codemotion-roma-2026` up to the gather page at `/conferences`.
 - **The title** is `<h1 class="item__title">{{ item.title }}</h1>`.
 - **Dates, place and language**: `field_start_date` and `field_end_date`, then
   `field_city` and `field_country`, "Online" when `field_online` is set, and

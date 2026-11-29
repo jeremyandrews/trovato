@@ -42,7 +42,7 @@ pub use site_config::{RegistrationMode, SiteConfig};
 pub use stage::{CreateStage, Stage, StageReferences};
 pub use subscription::Subscription;
 pub use tenant::{DEFAULT_TENANT_ID, Tenant, TenantContext};
-pub use url_alias::{CreateUrlAlias, UpdateUrlAlias, UrlAlias};
+pub use url_alias::{AliasedPage, CreateUrlAlias, UpdateUrlAlias, UrlAlias};
 pub use user::{CreateUser, UpdateUser, User};
 pub use webauthn_credential::WebauthnCredential;
 
