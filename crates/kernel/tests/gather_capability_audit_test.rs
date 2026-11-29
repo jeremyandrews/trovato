@@ -702,6 +702,13 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
                     widget: Default::default(),
                 },
             ],
+            // Ordered, so the assertion does not depend on the order Postgres
+            // happens to return the two rows in.
+            sorts: vec![QuerySort {
+                field: "created".to_string(),
+                direction: SortDirection::Asc,
+                nulls: None,
+            }],
             stage_aware: true,
             ..Default::default()
         };
