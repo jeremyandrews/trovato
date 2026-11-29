@@ -1,7 +1,7 @@
 # Recipe: Part 7: Going global
 
 > **Synced with:** `docs/tutorial/part-07-going-global.md`
-> **Sync hash:** a2e1f772
+> **Sync hash:** f60ef966
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
@@ -141,6 +141,14 @@ curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
 
 ## Step 6: Interface strings
 
-`[CLI]` No action. Ritrovo's `demo/config/locale/it.po` (54 strings) cannot be imported on this kernel: `/admin/config/locale` and `/admin/config/locale/import` answer 404, the command line has no locale command, and config import reads only `.yml` files. Skip this file.
+`[CLI]` Import Ritrovo's Italian interface strings:
 
-**Verify:** On `/it/conferenze`, the menu, the listing and filter labels, tile titles such as "Recent Comments", headings like "Similar conferences" and "Comments", and the footer are in English. Translated conference fields and the front page text and its three buttons are in Italian.
+```bash
+docker exec ritrovo-kernel ./trovato locale import --language it /ritrovo/demo/config/locale/it.po
+```
+
+**Verify:** It prints `Imported 54 translations into 'it'.` and `Running servers have dropped their cached copies; the next request reads the database.`
+
+`[UI]` Open `http://localhost:3000/it/pagina-inesistente`, then `http://localhost:3000/pagina-inesistente`.
+
+**Verify:** The first page's heading reads `Pagina non trovata`, the second `Page not found`. On `/it/conferenze`, the menu, the listing and filter labels, tile titles such as "Recent Comments", headings like "Similar conferences" and "Comments", and the footer stay in English. Translated conference fields and the front page text and its three buttons are in Italian.

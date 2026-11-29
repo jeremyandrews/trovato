@@ -1,7 +1,7 @@
 # Recipe: Part 1: Hello, Trovato
 
 > **Synced with:** `docs/tutorial/part-01-hello-trovato.md`
-> **Sync hash:** f1b91b8c
+> **Sync hash:** 7bbc097d
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.

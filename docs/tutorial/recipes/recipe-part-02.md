@@ -1,7 +1,7 @@
 # Recipe: Part 2: Ritrovo arrives
 
 > **Synced with:** `docs/tutorial/part-02-ritrovo-importer.md`
-> **Sync hash:** 54d2df27
+> **Sync hash:** 9e434c79
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.

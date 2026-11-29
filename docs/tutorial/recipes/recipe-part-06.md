@@ -1,7 +1,7 @@
 # Recipe: Part 6: Community
 
 > **Synced with:** `docs/tutorial/part-06-community.md`
-> **Sync hash:** 81f21688
+> **Sync hash:** 6796a35c
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.

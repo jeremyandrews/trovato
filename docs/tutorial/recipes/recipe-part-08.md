@@ -1,7 +1,7 @@
 # Recipe: Part 8: Production ready
 
 > **Synced with:** `docs/tutorial/part-08-production-ready.md`
-> **Sync hash:** 0eb53247
+> **Sync hash:** 2112d083
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.

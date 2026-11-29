@@ -1,7 +1,7 @@
 # Recipe: Part 3: Look and feel, and finding a conference
 
 > **Synced with:** `docs/tutorial/part-03-look-and-feel.md`
-> **Sync hash:** 85a6bfd5
+> **Sync hash:** 9a1a18ff
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.

@@ -4,8 +4,8 @@ Many of the conferences on Ritrovo happen in Italy, and their audience reads
 Italian. You see how the site already serves Italian: under the
 `/it/` prefix, with Italian text for fifteen conferences and the front page, at
 Italian addresses like `/it/conferenze`. Then you translate one of your own
-conferences, give it an Italian address, and learn which words on the page stay
-English on this kernel, and why.
+conferences, give it an Italian address, load Ritrovo's Italian interface
+strings, and learn which words on the page stay English, and why.
 
 | | |
 | :- | :- |
@@ -264,21 +264,37 @@ msgid "Topics"
 msgstr "Argomenti"
 ```
 
-This kernel cannot import that file. The kernel's `trovato_locale` plugin
-declares two admin pages for it, `/admin/config/locale` and
-`/admin/config/locale/import`, and both answer 404. The command line has no locale command, and config
-import reads only `.yml` files. Skip this file.
+Load them into the site's catalogue:
 
-So on this site, Italian visitors read in Italian:
+```bash
+docker exec ritrovo-kernel ./trovato locale import --language it /ritrovo/demo/config/locale/it.po
+```
+
+```text
+Imported 54 translations into 'it'.
+Running servers have dropped their cached copies; the next request reads the database.
+```
+
+A page under `/it/` now draws every string the kernel writes through its
+translation function in Italian. Open an address that does not exist,
+<http://localhost:3000/it/pagina-inesistente>: the heading reads
+`Pagina non trovata`, where <http://localhost:3000/pagina-inesistente> reads
+`Page not found`.
+
+Ritrovo's own templates write their labels as plain English text, not through
+that function, so the import does not reach them. On this site Italian visitors
+read in Italian:
 
 - each translated conference's title, description and the fields you
   translated;
 - the front page text, and its three buttons, which Ritrovo's front page
-  template writes in both languages.
+  template writes in both languages;
+- the pages the kernel draws, such as the error page.
 
 Everything else stays English: the menu, the listing and filter labels, tile
 titles such as "Recent Comments", headings like "Similar conferences" and
-"Comments", and the footer.
+"Comments", and the footer. The catalogue also travels with the site:
+`config export` writes each string as a `locale_string.*.yml` record.
 
 > **Do it this way.** Store a translated alias without the language prefix
 > ([Part 10: translation](part-10-best-practices.md#translation)). Keep the
