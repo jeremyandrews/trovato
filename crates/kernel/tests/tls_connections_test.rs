@@ -96,7 +96,7 @@ async fn redis_stand_in() -> (u16, oneshot::Receiver<bool>) {
 
 async fn connect_postgres(port: u16, root: &str) -> Result<(), sqlx::Error> {
     let url = format!(
-        "postgres://trovato:pw@localhost:{port}/trovato?sslmode=verify-full&sslrootcert={}",
+        "postgres://trovato:pw@127.0.0.1:{port}/trovato?sslmode=verify-full&sslrootcert={}",
         fixture(root).display()
     );
     sqlx::postgres::PgPoolOptions::new()
@@ -151,7 +151,7 @@ async fn postgres_refuses_a_server_its_root_does_not_name() {
 #[tokio::test]
 async fn the_redis_client_speaks_tls_to_a_rediss_url() {
     let (port, tls) = redis_stand_in().await;
-    let client = redis::Client::open(format!("rediss://localhost:{port}/0"))
+    let client = redis::Client::open(format!("rediss://127.0.0.1:{port}/0"))
         .expect("a rediss:// REDIS_URL must be accepted");
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
@@ -174,7 +174,7 @@ async fn sessions_speak_tls_to_a_rediss_url() {
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
         trovato_kernel::session::create_session_layer(
-            &format!("rediss://localhost:{port}/0"),
+            &format!("rediss://127.0.0.1:{port}/0"),
             tower_sessions::cookie::SameSite::Lax,
             trovato_kernel::session::CookieSecure::Always,
         ),

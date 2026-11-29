@@ -426,5 +426,8 @@ async fn serve_never_prints_the_token_a_pod_identity_error_echoes() {
     assert_ne!(code, Some(0), "{out}");
     assert!(out.contains("no credentials"), "{out}");
     assert!(out.contains("s3://podid-echo"), "{out}");
-    assert!(!out.contains(&token), "the token must never be printed: {out}");
+    assert!(
+        !out.contains(&token),
+        "the token must never be printed: {out}"
+    );
 }

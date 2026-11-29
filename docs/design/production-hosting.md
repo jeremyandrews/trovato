@@ -156,7 +156,11 @@ manifests, probes and drain as they are, and keeps deploy and rollback a
 `kubectl` matter. (Part 2) No managed node group fallback is built: Auto Mode
 is offered in every commercial region where EKS is
 (https://aws.amazon.com/blogs/aws/streamline-kubernetes-cluster-management-with-new-amazon-eks-auto-mode),
-Milan included, so the fallback would be code no apply ever runs.
+Milan included, so the fallback would be code no apply ever runs. The two
+add-ons the platform needs (metrics-server for the autoscaler, the EFS CSI
+driver) are made by `deploy/aws/scripts/platform.sh` after the node pool:
+with no built-in pool there is no node until then, and an add-on made by
+tofu would wait for one and fail the apply.
 
 - **Node pools.** (Part 2) One pool of our own, `trovato`
   (`deploy/aws/kubernetes/platform/nodepool.yaml`), instead of Auto Mode's
@@ -220,18 +224,31 @@ it does now.
   60000`, `statement_timeout = 0` (Trovato sets its own per statement) and
   `shared_preload_libraries` left at the default (`pg_stat_statements`).
   `pgvector` is available on RDS 16; the migrate Job runs as the database owner
-  so `CREATE EXTENSION vector` succeeds, while the pods run as a role that owns
-  nothing and can only read and write.
+  so `CREATE EXTENSION vector` succeeds. (Part 2: the pods act as the owner
+  too; see the next item.)
 - **One instance, a database per site** (part 2, decision 15). Each site has
   its own database, owner role (`<site>_owner`, the migrate Job's) and app
-  role (`<site>_app_a`, rotation adds `_b`), made by
-  `deploy/aws/kubernetes/dba/create-site.sql` as the RDS master user. The app
-  role can `CONNECT` to its own database only (`REVOKE ALL ... FROM PUBLIC`).
-  Proved locally against PostgreSQL 16 with a master user that, as on RDS, is
-  not a superuser: the script runs and reruns, `trovato migrate` as the owner
-  applies every kernel and plugin migration, the server is ready as the app
-  role, and the app role cannot create or drop a table but can write every
-  one. The connection budget above is per site: pods times ten, summed over
+  login (`<site>_app_a`, rotation adds `_b`), made by
+  `deploy/aws/kubernetes/dba/create-site.sql` as the RDS master user. The
+  decision's "pods run as a role that owns nothing" was wrong for Trovato,
+  which runs DDL while it serves: field index reconciliation
+  (`gather/field_index.rs`, at startup, on a field or gather save, on every
+  cron run) creates indexes, statistics and functions, and enabling a plugin
+  creates its tables. A role with row rights alone would fail all of those.
+  So the app login is a member of the owner and `SET ROLE`s to it at login:
+  everything, whoever creates it, is the owner's, and rotation from `_a` to
+  `_b` changes no ownership. The two logins exist for rotation, not to fence
+  the servers off from the schema. What separates sites is that each role
+  can `CONNECT` to its own database only (`REVOKE ALL ... FROM PUBLIC`), and
+  neither can create a database or a role.
+  `deploy/aws/scripts/test-create-site.sh` proves it in CI against
+  PostgreSQL 16 with a master user that, as on RDS, is not a superuser: the
+  script runs and reruns, the app acts as the owner, owns what it creates,
+  indexes a migrated table, replaces a function, adds statistics, the `_b`
+  login alters what `_a` made, and no role reaches another site's database.
+  The first version of the script fails it ("permission denied for schema
+  public"). Before CI, `trovato migrate` as the owner was run locally and
+  applied every kernel and plugin migration. The connection budget above is per site: pods times ten, summed over
   the sites, against one `max_connections`.
 - **Verified TLS** (part 2): `rds.force_ssl = 1`, and every URL says
   `sslmode=verify-full` against the region's RDS certificate bundle, mounted
@@ -483,8 +500,11 @@ store.
      so "use outside the cluster" cannot be seen as an SMTP send from another
      address; the SMTP endpoint refuses it (1). What CloudTrail does record is
      any AWS API call signed with the key: the key has no reason to make one,
-     so every such call pages (`smtp-key-used-on-an-api`, in the home region
-     and in us-east-1 for IAM and sign-in). Bounce and complaint rates are
+     so every such call pages (`smtp-key-used-on-an-api`), read-only calls
+     included (the rule takes all management events, not only writes), in
+     every region the install watches: Milan, Frankfurt and us-east-1. A
+     call in a region nobody watches is not seen. It is still refused,
+     since the key may do nothing but send from the NAT gateway's address. Bounce and complaint rates are
      morning items (part 3).
   3. *Rotated.* Every 90 days, and at once after any page in (2), by
      `deploy/aws/scripts/rotate-smtp-key.sh` (README, Rotating the SMTP
@@ -899,6 +919,23 @@ Identity Center, the budget and the organization trail
 member accounts the management environment creates. Members' bills are paid
 by the management account (consolidated billing).
 
+- Milan is an opt-in region: the management account turns it on in the
+  console (README, step 1), and `aws_account_region` turns it on in each
+  member.
+- Scratch is in its own `Sandbox` OU, whose only policy keeps it in the
+  organization. The Workloads OU's guardrails would refuse its `tofu
+  destroy` (GuardDuty, protected keys).
+- The guardrails also protect the keys of the copies. The KMS keys of the
+  audit logs, the backup vaults and the file replicas are tagged
+  `TrovatoProtected`. No principal in a member account may delete, disable,
+  re-tag or re-policy them, admins included. Only a session arriving from
+  the management account (`OrganizationAccountAccessRole`) may. Object Lock
+  and Vault Lock keep the objects, but a deleted key would make them
+  unreadable.
+- The state bucket lives in the management account. Each member account's
+  admins may use only their own environment's objects in it (`bootstrap`,
+  `member_state`), so a scratch session cannot touch production's state.
+
 **Moving billing to a company needs no rebuild.** Two ways, in order of
 preference:
 
@@ -1023,10 +1060,31 @@ argument is worth rechecking then.
   database and Redis connections (decision 18). The database URL verifies
   the server's certificate and host name; nothing connects in plain text.
 - (Part 2) What a compromised site's pod can reach: its own bucket prefix,
-  its own database as a role that cannot change the schema, its own Redis
-  database (others' too, with the shared token: decision 4), and the
-  internet through the NAT. It cannot reach another site's pods (network
-  policy), secrets or bucket (IAM and the bucket policy's principal list).
+  its own database (as its owner, decision 3: it can change its own schema,
+  never another site's), its own Redis database (others' too, with the
+  shared token: decision 4), and the internet through the NAT. It cannot
+  reach another site's pods (network policy), secrets or bucket (IAM and the
+  bucket policy's principal list). It **can** reach the shared EFS file
+  system over NFS: an access point gives each site its own directory to the
+  CSI driver, but a pod that speaks NFS itself is not held to it, so a
+  compromised site could rewrite another site's Pagefind index (stored
+  script in search results). An EFS file system policy requiring the access
+  point, or the index in the file store (the named follow-up, decision 5),
+  closes it. Not done in part 2: see "Did not converge" in the report.
+- (Part 2) The load balancer takes HTTPS from all of Cloudflare's address
+  space, so another Cloudflare customer can point a zone at the origin and
+  reach it without this site's Cloudflare rules (WAF, rate limits).
+  `TRUSTED_PROXIES` still names the real client, so this bypasses
+  Cloudflare's rules, not Trovato's. Authenticated origin pulls (the ALB's
+  mutual TLS against Cloudflare's origin pull authority) close it; that is
+  part 3, with the origin checker it also has to admit.
+- (Part 2) The audit trail and the backup copies cannot be made unreadable
+  from production: their KMS keys are tagged `TrovatoProtected`, and the
+  guardrail policy refuses deleting, disabling, re-tagging or re-policying
+  them from inside a member account (decision 16). Each account watched
+  pages on its own changes (decision 11, rule 5): the management account
+  in us-east-1, Milan and the trail's region, the log archive and
+  production in their regions and us-east-1.
 - (Part 2) One critical trivy finding is accepted: the EKS API endpoint is
   public, limited to the admins' networks (decision 13). The README's "Making
   the API private" turns it off if Jeremy prefers a VPN.
@@ -1125,13 +1183,15 @@ the pull request.
   verified TLS handshake; Postgres refuses a server whose certificate its root
   does not sign; the `redis` client and the session store each speak TLS to a
   `rediss://` URL (local TLS servers, `crates/kernel/tests/fixtures/tls/`).
-- `scripts/ci-scripts-test.sh`, 14 new cases: the static key check (fails on
+- `scripts/ci-scripts-test.sh`, 21 new cases (14, then 7 from review): the static key check (fails on
   an access key ID, a session key ID, `aws-access-key-id` or
   `aws-secret-access-key` given to an action, `AWS_SECRET_ACCESS_KEY` from a
   repository secret, `AWS_ACCESS_KEY_ID` set in a run step; passes the
-  repository's workflows, an OIDC role and a commented line) and the pinned
-  image check (fails on a tag alone, a tag after `--platform`, a stage used
-  before it is defined; passes the repository's Dockerfile, digests with an
+  repository's workflows, an OIDC role and a commented line; also fails on
+  quoted names, `AWS_SESSION_TOKEN`, `aws configure set`, and in a local
+  action) and the pinned image check (fails on a tag alone, a tag after
+  `--platform`, a stage used before it is defined, an empty or short digest;
+  passes the repository's Dockerfile, digests with an
   `ARG` registry, and stage names). `main`'s Dockerfile fails the pin check.
 - The Infrastructure job (`scripts/ci-infra-check.sh`): every tofu root
   validates, tflint and trivy report nothing, a site rendered from a fixture
@@ -1143,8 +1203,20 @@ the pull request.
   `process_responsive_skips_widths_larger_than_original`). They tested code
   that no longer exists; derivatives are covered by the S3 serving tests
   (part 1).
-- Checked by hand, not in CI: `deploy/aws/kubernetes/dba/create-site.sql`
-  against PostgreSQL 16 with a non-superuser master (decision 3); the
-  0.105.0 image running read-only as user 10001; the recovery after a
+- `deploy/aws/scripts/test-create-site.sh` (in the Infrastructure job):
+  `create-site.sql` against PostgreSQL 16 as a non-superuser master: reruns,
+  the app acts as the owner and runs the DDL Trovato runs while serving,
+  rotation to `_b`, no role reaches another site (decision 3). The first
+  version of the SQL fails it.
+- `file::storage` unit tests of `redact_s3_text`: an S3 error body keeps its
+  code and message and loses the rest, a body that is not S3's is withheld,
+  tokens and signatures are cut from URLs and headers in any case and after
+  `: `, ordinary text is left alone. The space and upper-case cases failed
+  on the first version.
+- `zz_file_store_cli_test.rs` also: a Pod Identity agent that accepts and
+  never answers (the 5 second limit refuses the start, where the store
+  check's limit would start anyway), and one that echoes the projected token
+  in its error (not printed).
+- Checked by hand, not in CI: the 0.105.0 image running read-only as user 10001; the recovery after a
   Postgres outage (decision 14); the SES SMTP password derivation against an
   independent implementation.

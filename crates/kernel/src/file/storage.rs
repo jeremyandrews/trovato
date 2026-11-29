@@ -862,9 +862,15 @@ mod tests {
             out,
             "Server returned non-2xx status code: 502 Bad Gateway: (response body withheld)"
         );
-        let out = redact_s3_text("Server returned non-2xx status code: 500 Internal Server Error: ");
-        assert_eq!(out, "Server returned non-2xx status code: 500 Internal Server Error");
-        let out = redact_s3_text(&format!("Got invalid error response: {{\"token\":\"{TOKEN}\"}}"));
+        let out =
+            redact_s3_text("Server returned non-2xx status code: 500 Internal Server Error: ");
+        assert_eq!(
+            out,
+            "Server returned non-2xx status code: 500 Internal Server Error"
+        );
+        let out = redact_s3_text(&format!(
+            "Got invalid error response: {{\"token\":\"{TOKEN}\"}}"
+        ));
         assert_eq!(out, "Got invalid error response: (response body withheld)");
     }
 

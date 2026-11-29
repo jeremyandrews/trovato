@@ -24,7 +24,7 @@ for file in "$@"; do
         stage="${words[$((i + 2))]:-}"
         if [[ "$stages" == *" $image "* ]]; then
             :
-        elif [[ "$image" != *@sha256:* ]]; then
+        elif ! [[ "$image" =~ @sha256:[0-9a-f]{64}$ ]]; then
             echo "$file: not pinned by digest: $line"
             status=1
         fi

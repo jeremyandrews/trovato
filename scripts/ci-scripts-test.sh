@@ -249,6 +249,14 @@ expect "keys: AWS_SECRET_ACCESS_KEY from a repository secret fails" 1 keys '    
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET }}'
 expect "keys: AWS_ACCESS_KEY_ID set in a run step fails" 1 keys '        run: AWS_ACCESS_KEY_ID=minio ./x.sh'
 expect "keys: a commented-out key setting passes" 0 keys '      # AWS_SECRET_ACCESS_KEY: is never set here'
+expect "keys: a quoted AWS_ACCESS_KEY_ID fails" 1 keys '    env:
+      "AWS_ACCESS_KEY_ID": ${{ secrets.K }}'
+expect "keys: a quoted aws-access-key-id input fails" 1 keys '        with:
+          '"'"'aws-access-key-id'"'"': ${{ secrets.K }}'
+expect "keys: AWS_SESSION_TOKEN set fails" 1 keys '    env:
+      AWS_SESSION_TOKEN: ${{ secrets.T }}'
+expect "keys: aws configure set of a key fails" 1 keys '        run: aws configure set aws_secret_access_key "$S"'
+expect "keys: a local action is checked too" 1 bash -c 'd=$(mktemp -d) && printf "runs:\n  env:\n    AWS_ACCESS_KEY_ID: x\n" > "$d/action.yml" && "$0" "$d"' "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
 
 # ── ci-check-pinned-images.sh (BG16) ─────────────────────────────────────────
 
@@ -259,6 +267,8 @@ FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7
 FROM chef AS cook
 FROM --platform=linux/arm64 debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 expect "pinned: a tag alone fails" 1 pinned 'FROM debian:bookworm-slim'
+expect "pinned: an empty digest fails" 1 pinned 'FROM debian:bookworm-slim@sha256:'
+expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
 expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
 expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
 FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
