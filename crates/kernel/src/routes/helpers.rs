@@ -1436,13 +1436,20 @@ pub async fn render_page_builder_field(
                 {
                     continue;
                 }
-                let source = format!("/item/{id}");
-                let url = crate::models::UrlAlias::find_by_source(state.db(), &source)
-                    .await
-                    .ok()
-                    .and_then(|aliases| aliases.into_iter().next())
-                    .map(|a| a.alias)
-                    .unwrap_or(source);
+                let language =
+                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+                let id_string = id.to_string();
+                let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+                    state.db(),
+                    std::slice::from_ref(&id_string),
+                    &[LIVE_STAGE_ID],
+                    &language,
+                )
+                .await;
+                let url = urls
+                    .get(&id_string)
+                    .cloned()
+                    .unwrap_or_else(|| format!("/item/{id}"));
                 resolved.insert(
                     key,
                     serde_json::json!({
@@ -1489,7 +1496,10 @@ pub async fn render_page_builder_field(
                             && let Some(obj) = row.as_object_mut()
                         {
                             obj.entry("url").or_insert_with(|| {
-                                serde_json::Value::String(format!("/item/{id}"))
+                                serde_json::Value::String(format!(
+                                    "{}/item/{id}",
+                                    crate::i18n::request_language_prefix()
+                                ))
                             });
                         }
                         row

@@ -553,15 +553,22 @@ async fn preview_page(
     .await
 }
 
-/// The item's own address, alias included when it has one, for the post-submit
-/// redirect.
+/// The item's own address, alias included when it has one and prefixed for
+/// the request's language, for the post-submit redirect and the comment
+/// page's own links back to the item.
 async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
-    let source = format!("/item/{item_id}");
-    crate::models::UrlAlias::get_canonical_alias(state.db(), &source)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(source)
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let id = item_id.to_string();
+    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+        state.db(),
+        std::slice::from_ref(&id),
+        &[crate::models::stage::LIVE_STAGE_ID],
+        &language,
+    )
+    .await;
+    urls.get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("/item/{item_id}"))
 }
 
 /// Create a comment. Shared by both request encodings.

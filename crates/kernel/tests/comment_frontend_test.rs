@@ -315,6 +315,65 @@ fn a_form_encoded_post_creates_the_comment_and_redirects() {
     });
 }
 
+/// B336 Part 1: the post-submit redirect lands on the item's alias, not
+/// `/item/{uuid}`, and under a language prefix the alias link carries it.
+///
+/// `item_path_for` resolved the alias with its own one-off query and never
+/// added the language prefix, the same B335 defect fixed elsewhere for a
+/// gather row, a search result and the stock front page.
+#[test]
+fn a_form_encoded_post_to_an_aliased_item_redirects_to_its_alias() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let item_id = create_item(app).await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let friendly = format!("/{tag}-comment-redirect");
+        trovato_kernel::models::UrlAlias::create(
+            &app.db,
+            trovato_kernel::models::CreateUrlAlias {
+                source: format!("/item/{item_id}"),
+                alias: friendly.clone(),
+                language: Some("en".to_string()),
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        )
+        .await
+        .expect("create alias");
+        let cookies = commenter(app).await;
+        let page = item_page(app, &cookies, item_id).await;
+        let body = format!(
+            "body={}&parent_id=&{}",
+            urlencode("Posted to an aliased item"),
+            common::form_fields(&page, "comment_form")
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post(format!("/api/item/{item_id}/comments"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            location.starts_with(&friendly),
+            "the redirect must return to the item's alias, was {location}"
+        );
+        assert!(
+            !location.starts_with(&format!("/item/{item_id}")),
+            "a UUID redirect is the defect this fixes, was {location}"
+        );
+    });
+}
+
 /// A held comment says so on the page. Without this, a reader posting into a
 /// moderated site sees their comment simply not appear.
 ///
