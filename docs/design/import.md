@@ -41,7 +41,7 @@ output. Every record has:
 
 | Key | Meaning |
 |---|---|
-| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect` or `tile`. |
+| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile` or `delete`. |
 | `id` | The record's id, a UUID the caller chooses. It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
@@ -221,7 +221,75 @@ record, which adds a revision.
 
 So a rerun of the same file writes nothing and reports 0 changes; editing one
 record and rerunning reports exactly 1. Records absent from the file are left
-alone: the importer never deletes.
+alone unless a `delete` record names them (below).
+
+## Delete
+
+```json
+{"type":"delete","kind":"item","id":"0193a5a0-0000-7000-8000-00000000f001"}
+```
+
+A migration reruns, and its source can drop a record between runs as easily as
+it can change one. `kind` is `item`, `comment`, `alias`, `tile`, `file` or
+`user` (not `revision`, immutable and never deleted on its own, and not
+`redirect`, out of scope here); `id` is the id the matching create used.
+
+Each delete calls the same path the admin delete button calls, `Item::delete_in`
+for an item and the equivalent for the others, inside the import's own
+transaction, never a bare `DELETE` that skips the kernel's own cleanup:
+
+- **`item`**: removed with its revisions (`ON DELETE CASCADE`), its comments
+  (the same cascade), its URL aliases and menu links, and its queued embed
+  jobs, exactly as `ItemService::delete` removes one. The database trigger
+  that queues a removal from the static search index fires on the same
+  `DELETE FROM item` either path runs.
+- **`comment`**: removed with its replies (`ON DELETE CASCADE` on `parent_id`),
+  exactly as the admin delete link removes one.
+- **`alias`**: removed by id, exactly as the admin delete link removes one.
+- **`tile`**: removed by id, exactly as the admin delete link removes one.
+- **`file`**: unregisters the `file_managed` row inside the transaction, as
+  every other kind does, then removes the bytes behind it once the
+  transaction has committed, never before: deleting storage is not
+  transactional, so doing it earlier could remove bytes a later line's
+  failure then has no way to put back, and it would also make `--dry-run`
+  remove real bytes, which it must never do. The bytes matter because a row
+  kept with no bytes behind it still denies access as a managed file would,
+  but a path with bytes and no row is unmanaged and served to anyone
+  (`ItemService::file_access`'s `Unmanaged` case; `FileService::delete`
+  removes storage before the row for the same reason, though in the other
+  order, since it has no surrounding transaction or dry run to keep safe
+  first). So a rolled back import removes no bytes, and a committed one is
+  left exposed for one short window: between the commit and the storage
+  removal the command runs right after it, during which the path is
+  unmanaged. A crash inside that window leaves the bytes on disk with
+  nothing retrying their removal; no storage write in this command is
+  crash-safe beyond that either. If a later `file` record in the same file
+  registers new bytes at the exact path a `delete` just freed, the
+  post-commit cleanup checks for that new claim first and leaves the bytes
+  alone; a check it cannot answer is treated as a claim, not as permission to
+  delete.
+- **`user`**: refused while anything stored still authors or owns it (an
+  item, a revision, a comment or a file). Every other way of deleting an
+  account (`UserService::delete`, the admin delete button) hands such rows to
+  the anonymous author instead of refusing; import does not, because a
+  migration should not silently reattribute a site's content to "Anonymous"
+  as a side effect of a line in a file. The import fails naming the record,
+  and nothing from the file is written. Once nothing refers to it, the
+  delete still clears the two administrative provenance fields
+  (`config_revision.author_id`, `stage_deletion.deleted_by`) a stored row can
+  hold without blocking it, the same as every other deletion path.
+
+An id a `delete` names that is not stored counts as *unchanged*: deleting
+something already gone is not an error, so a rerun of the same file (the
+normal case: a migration's source dropped a record once, and the file that
+said so is applied again later) changes nothing the second time. A `delete`
+and a create or change of the same id in the same file are refused, in either
+order: the file is contradicting itself about whether the record should exist.
+
+`Counts` gains a `deleted` field alongside `created`, `updated` and
+`unchanged`, counted against the kind the delete named (an `item` delete
+counts in the `item` line of the summary, not a separate one), and included
+in the total the command reports changed.
 
 ## Validation
 
@@ -284,7 +352,8 @@ request, with no restart. One audit row (`import`) records the counts.
   saved before the type was moderated.
 - **No AI embeddings** are queued; the kernel's embed job runs on the next
   save of each item.
-- **No deletes.** Records absent from the file are left as they are.
+- **No implicit deletes.** Records absent from the file are left as they are;
+  only a `delete` record ("Delete", above) removes one, and only by id.
 - **No file uploads or copies.** A `file` record registers a file a port has
   already placed in the files directory; the importer never fetches, uploads
   or writes bytes of its own. Image style derivatives are not generated at
@@ -296,9 +365,9 @@ request, with no restart. One audit row (`import`) records the counts.
 ```
 $ trovato import site.ndjson
 Imported site.ndjson (412 lines):
-  user: 2 created, 0 updated, 0 unchanged
-  item: 50 created, 0 updated, 0 unchanged
-  revision: 100 created, 0 updated, 0 unchanged
+  user: 2 created, 0 updated, 0 unchanged, 0 deleted
+  item: 50 created, 0 updated, 0 unchanged, 1 deleted
+  revision: 100 created, 0 updated, 0 unchanged, 0 deleted
   ...
 Running servers have dropped their cached copies; the next request reads the database.
 ```
