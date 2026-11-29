@@ -11,6 +11,10 @@
 (function () {
     'use strict';
 
+    var tr = function (source, args) {
+        return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
+    };
+
     // -------------------------------------------------------------------------
     // Configuration
     // -------------------------------------------------------------------------
@@ -95,7 +99,11 @@
 
         // Check if Editor.js is available
         if (typeof EditorJS === 'undefined') {
-            container.innerHTML = '<p style="color: var(--gray-500, #999);">Editor.js not loaded. Falling back to JSON editor.</p>';
+            var notice = document.createElement('p');
+            notice.style.color = 'var(--gray-500, #999)';
+            notice.textContent = tr('Editor.js not loaded. Falling back to JSON editor.');
+            container.innerHTML = '';
+            container.appendChild(notice);
             renderFallbackEditor(container, hiddenInput, existingBlocks);
             return;
         }
@@ -108,7 +116,7 @@
             data: editorData,
             readOnly: readOnly || false,
             tools: tools,
-            placeholder: 'Start writing or click + to add a block...',
+            placeholder: tr('Start writing or click + to add a block...'),
             onChange: function () {
                 // Debounce save
                 if (editor._saveTimer) clearTimeout(editor._saveTimer);
@@ -238,7 +246,10 @@
     function loadPreview(editor, previewContainer) {
         if (!editor) return;
 
-        previewContainer.innerHTML = '<p>Loading preview...</p>';
+        var loading = document.createElement('p');
+        loading.textContent = tr('Loading preview...');
+        previewContainer.innerHTML = '';
+        previewContainer.appendChild(loading);
 
         editor.save().then(function (outputData) {
             var blocks = editorJsToTrovato(outputData);
@@ -247,7 +258,7 @@
                 .then(function (response) {
                     // Server-side rendering uses ammonia sanitization, but
                     // use a sandboxed iframe for defense-in-depth.
-                    var html = (response && response.html) || '<p>No content.</p>';
+                    var html = (response && response.html) || '<p>' + tr('No content.') + '</p>';
                     var iframe = document.createElement('iframe');
                     iframe.sandbox = 'allow-same-origin';
                     iframe.style.width = '100%';
@@ -262,7 +273,7 @@
                     iframe.style.height = doc.body.scrollHeight + 'px';
                 })
                 .catch(function (err) {
-                    previewContainer.textContent = 'Preview failed: ' + err.message;
+                    previewContainer.textContent = tr('Preview failed: {message}', { message: err.message });
                 });
         });
     }

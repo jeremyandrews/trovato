@@ -22,6 +22,7 @@
 import type { Config } from "@measured/puck";
 import React, { useEffect, useState } from "react";
 
+import { tr } from "./i18n";
 import { defaultProps, puckFields, renderPreview, type EditorContext, type Preview } from "./fields";
 import type { ComponentDefinition, FieldDefinition } from "./registry";
 
@@ -107,7 +108,7 @@ export const standardRenders: Record<string, Render> = {
               {card.title && <H className="pb-card__title">{card.title}</H>}
               {card.body && <p className="pb-card__text">{card.body}</p>}
               {card.link_url && (
-                <a href={card.link_url} className="pb-card__link">{card.link_text || "Learn more"}</a>
+                <a href={card.link_url} className="pb-card__link">{card.link_text || tr("Learn more")}</a>
               )}
             </div>
           </article>
@@ -149,7 +150,7 @@ export const standardRenders: Record<string, Render> = {
         <div className="pb-feature__text">
           {title && <H className="pb-feature__title">{title}</H>}
           {body && <div className="pb-feature__body">{body}</div>}
-          {linkUrl && <a href={linkUrl} className="pb-feature__link">{linkText || "Learn more"}</a>}
+          {linkUrl && <a href={linkUrl} className="pb-feature__link">{linkText || tr("Learn more")}</a>}
         </div>
       </div>
     );
@@ -211,7 +212,7 @@ export const standardRenders: Record<string, Render> = {
         {videoId && (
           <iframe
             src={`https://www.youtube-nocookie.com/embed/${videoId}`}
-            title={title || "Video"}
+            title={title || tr("Video")}
             frameBorder="0"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowFullScreen
@@ -220,7 +221,7 @@ export const standardRenders: Record<string, Render> = {
         )}
         {transcriptUrl && (
           <figcaption className="pb-youtube__transcript">
-            <a href={transcriptUrl}>View transcript</a>
+            <a href={transcriptUrl}>{tr("View transcript")}</a>
           </figcaption>
         )}
       </figure>
@@ -269,13 +270,12 @@ function ServerPreview(props: {
 
   return (
     <div className="pb-server-preview" data-component={def.type_name}>
-      {failed ? <p className="pb-server-preview__note">Preview unavailable.</p> : null}
+      {failed ? <p className="pb-server-preview__note">{tr("Preview unavailable.")}</p> : null}
       {preview && preview.errors.length > 0 ? (
         <ul className="pb-server-preview__errors" role="alert">
           {preview.errors.map((e, i) => (
             <li key={i}>
-              {e.field ? `${e.field}: ` : ""}
-              {e.message}
+              {e.field ? tr("{field}: {message}", { field: e.field, message: e.message }) : e.message}
             </li>
           ))}
         </ul>
@@ -305,7 +305,7 @@ function ServerPreview(props: {
 export function rootConfig(rootFields: FieldDefinition[], ctx: EditorContext): NonNullable<Config<any>["root"]> {
   return {
     fields: {
-      title: { type: "text", label: "Title" },
+      title: { type: "text", label: tr("Title") },
       ...puckFields(rootFields, ctx, false),
     },
     defaultProps: { title: "", ...defaultProps(rootFields) },
