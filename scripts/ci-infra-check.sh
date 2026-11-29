@@ -12,7 +12,8 @@
 #   5. one site's manifests (and its migrate Job and the database step)
 #      rendered from a fixture of `tofu output`, and the platform manifests,
 #      through kubeconform; then create-site.sql against PostgreSQL 16;
-#   6. shellcheck over deploy/aws/scripts;
+#   6. shellcheck over deploy/aws/scripts, and every tofu call there names
+#      the state variables;
 #   7. no static AWS key in a workflow, every base image pinned by digest.
 #
 #   ./scripts/ci-infra-check.sh
@@ -85,6 +86,12 @@ bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
 
 step "shellcheck deploy/aws/scripts"
 shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh
+# Every tofu call on an environment names the state variables: the backend
+# is configured from them, and OpenTofu evaluates them on every command.
+if grep -nE 'tofu -chdir' "$AWS"/scripts/*.sh | grep -v -- '-var-file="$STATE_VARS"'; then
+    echo "a tofu call above has no -var-file=\"\$STATE_VARS\"" >&2
+    exit 1
+fi
 
 step "no static AWS key, pinned base images"
 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"

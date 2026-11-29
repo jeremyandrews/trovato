@@ -132,6 +132,15 @@ resource "aws_iam_organizations_features" "root" {
 
 # ---- Guardrails for every member account ----
 
+# The operators, as the guardrails name them: the management account's
+# access role (a tofu apply) and the admins' Identity Center role.
+locals {
+  operator_role_arns = [
+    "arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole",
+    "arn:${local.partition}:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${aws_ssoadmin_permission_set.admin.name}_*",
+  ]
+}
+
 data "aws_iam_policy_document" "guardrails" {
   statement {
     sid       = "StayInTheOrganization"
@@ -238,6 +247,7 @@ data "aws_iam_policy_document" "guardrails" {
       "events:RemoveTargets",
       "sns:DeleteTopic",
       "sns:SetTopicAttributes",
+      "sns:SetSubscriptionAttributes",
       "sns:AddPermission",
       "sns:RemovePermission",
       "sns:Unsubscribe",
@@ -249,10 +259,50 @@ data "aws_iam_policy_document" "guardrails" {
     condition {
       test     = "ArnNotLike"
       variable = "aws:PrincipalArn"
-      values = [
-        "arn:${local.partition}:iam::*:role/OrganizationAccountAccessRole",
-        "arn:${local.partition}:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${aws_ssoadmin_permission_set.admin.name}_*",
-      ]
+      values   = local.operator_role_arns
+    }
+  }
+  # The alert topics' keys (tagged TrovatoAlerts): a disabled key, or a
+  # policy without EventBridge, silences both topics and cannot page about
+  # itself. GuardDuty's detector and filters and the VPC flow logs likewise:
+  # switching one off, or a filter that archives findings, hides what they
+  # would report. Only an operator may change them.
+  statement {
+    sid    = "KeepTheAlarmKeys"
+    effect = "Deny"
+    actions = [
+      "kms:ScheduleKeyDeletion",
+      "kms:DisableKey",
+      "kms:PutKeyPolicy",
+      "kms:TagResource",
+      "kms:UntagResource",
+    ]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/TrovatoAlerts"
+      values   = ["true"]
+    }
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values   = local.operator_role_arns
+    }
+  }
+  statement {
+    sid    = "KeepTheWatchers"
+    effect = "Deny"
+    actions = [
+      "guardduty:UpdateDetector",
+      "guardduty:CreateFilter",
+      "guardduty:UpdateFilter",
+      "ec2:DeleteFlowLogs",
+    ]
+    resources = ["*"]
+    condition {
+      test     = "ArnNotLike"
+      variable = "aws:PrincipalArn"
+      values   = local.operator_role_arns
     }
   }
 }

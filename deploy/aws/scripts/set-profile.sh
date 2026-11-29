@@ -5,9 +5,10 @@
 #   deploy/aws/scripts/set-profile.sh sleep
 #   deploy/aws/scripts/set-profile.sh launch
 #
-# Writes envs/<env>/profile.auto.tfvars (commit it: every later apply keeps
-# the profile), applies in two steps so the database fails over once and is
+# Applies in two steps so the database fails over once and is
 # never rebooted as a single instance, then sets every site's replica range.
+# Then it writes envs/<env>/profile.auto.tfvars (commit it: every later
+# apply keeps the profile).
 # Each apply shows its plan and asks before it changes anything: read it,
 # since it also carries any other change waiting in the code. A run that
 # stops partway is finished by running it again; a step already done is
@@ -34,8 +35,6 @@ db_wait() {
     aws rds wait db-instance-available --db-instance-identifier "$id"
 }
 
-printf 'profile = "%s"\n' "$target" >"$ENV_DIR/profile.auto.tfvars"
-
 # The middle step is the sleep class with Multi-AZ on. It is done already
 # when going to sleep and the class is the sleep class, or when waking and
 # the standby is there.
@@ -47,15 +46,19 @@ if [[ "$target" == "sleep" && "$class" == "$sleep_class" ]] || [[ "$target" == "
     echo "$(stamp) step 1 of 2 already done ($class, Multi-AZ $multi_az)"
 else
     echo "$(stamp) step 1 of 2: the $target profile, database in its middle size (sleep class, Multi-AZ)"
-    tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS" -var db_transition=true
+    tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS" -var profile="$target" -var db_transition=true
     db_wait
 fi
 
 echo "$(stamp) step 2 of 2: the $target profile"
-tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS"
+tofu -chdir="$ENV_DIR" apply -var-file="$STATE_VARS" -var profile="$target"
 db_wait
+# Written only now: a run that stopped earlier leaves the file on the old
+# profile, and a plain apply from the middle step goes back to it with one
+# failover, never a class change on a single instance.
+printf 'profile = "%s"\n' "$target" >"$ENV_DIR/profile.auto.tfvars"
 
-json="$(tofu -chdir="$ENV_DIR" output -json install)"
+json="$(tofu -chdir="$ENV_DIR" output -var-file="$STATE_VARS" -json install)"
 min="$(jq -r .web_replicas.min <<<"$json")"
 max="$(jq -r .web_replicas.max <<<"$json")"
 for site in $(jq -r '.sites | keys[]' <<<"$json"); do

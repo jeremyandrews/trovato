@@ -159,7 +159,7 @@ Then the rest of the management environment:
 
 ```sh
 tofu apply -var-file=../../state.tfvars
-tofu output
+tofu output -var-file=../../state.tfvars
 cd ../../../..
 ```
 
@@ -175,7 +175,7 @@ Center, Settings ("AWS access portal URL").
 Each SNS subscription (`page_emails`, `morning_emails`) sends a confirmation
 email; open each (for Pushover it arrives as a notification) and confirm.
 There is one pair of topics per account and region watched: management in
-us-east-1, Milan and Frankfurt now; the log archive in us-east-1 and Milan
+us-east-1, Milan and Frankfurt now; the log archive in us-east-1 and Frankfurt
 (step 6); production in us-east-1, Milan and Frankfurt (step 7). Eight pairs,
 so with two admins, each with one page and one morning address, expect 32
 confirmations in all, 12 of them now; confirm every one, or that one stays
@@ -288,7 +288,7 @@ Mail: SES starts in its sandbox (it sends only to verified addresses). Put
 the DKIM records in Cloudflare (DNS only, not proxied):
 
 ```sh
-tofu -chdir=deploy/aws/envs/eu-south-1-prod output -json install | jq -r '.dkim_records[] | "\(.name)  CNAME  \(.value)"'
+tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.dkim_records[] | "\(.name)  CNAME  \(.value)"'
 ```
 
 Then ask for production access (AWS answers within a day):
@@ -351,7 +351,7 @@ the log archive (decision 7). Streaming needs GitHub Enterprise Cloud.
 
 1. Set `github_enterprise` in `deploy/aws/envs/log-archive/terraform.tfvars`
    to the enterprise's slug, and apply as in step 6.
-2. `tofu -chdir=deploy/aws/envs/log-archive output -json log_archive | jq -r '.github_audit_role_arn, .github_audit_bucket'`
+2. `tofu -chdir=deploy/aws/envs/log-archive output -var-file=../../state.tfvars -json log_archive | jq -r '.github_audit_role_arn, .github_audit_bucket'`
 3. In GitHub: the enterprise's Settings, Audit log, Log streaming, Configure
    stream, Amazon S3, OpenID Connect. Paste the role ARN and the bucket,
    region `eu-central-1`. "Check endpoint", then Save.
@@ -393,8 +393,8 @@ The platform is shared.
 3. Let the site's repository push its image. The role is printed by:
 
    ```sh
-   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -json install | jq -r '.ci_push_role_arns'
-   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -json install | jq -r '.sites.blog.repository_url'
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.ci_push_role_arns'
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.sites.blog.repository_url'
    ```
 
    In the site's repository, the release workflow uses
@@ -486,7 +486,7 @@ working (expand, then contract; `docs/deployment/upgrades.md`).
 ## 5. Sleeping and waking the platform
 
 The platform has two sizes (decision 14). `launch` is full size; `sleep`
-costs about half (about $265 a month against $500) for a time when the
+costs about half (about $285 a month against $525) for a time when the
 sites are quiet. The switch keeps all data and rebuilds nothing.
 
 | | launch | sleep |
@@ -542,7 +542,7 @@ rebooted as a single instance:
 
 | Step | To sleep | To wake |
 |---|---|---|
-| 1 | Database to `db.t4g.small`, still Multi-AZ: the standby is changed, then a **failover, 60 to 120 s** of failed writes. Valkey to one `cache.t4g.micro`, online. | Database gains a standby, still `db.t4g.small`: **no downtime**. Valkey to two `cache.t4g.small`, online. |
+| 1 | Database to `db.t4g.small`, still Multi-AZ: the standby is changed, then a **failover, 60 to 120 s** of failed writes. Valkey to one `cache.t4g.micro`, online. | Database gains a standby, still `db.t4g.small`: **no downtime**, but writes may be slower until the standby's disk is filled in the background (at 50 GB, minutes). Valkey to two `cache.t4g.small`, online. |
 | 2 | The standby is removed: **no downtime**. | Database to `db.t4g.medium`: the standby is changed, then a **failover, 60 to 120 s** of failed writes. |
 | then | Each site's servers: 1 to 2 | Each site's servers: 3 to 6 |
 
@@ -556,15 +556,27 @@ prints the time of each step. If it stops, run it again: it looks at the
 database and skips step 1 when it is done, so a rerun never costs a second
 failover.
 
-Not yet proved against AWS: whether ElastiCache takes the node type change
-and the failover change in one call (the provider sends them together).
-Switch scratch both ways before production's first switch.
+Not yet proved against AWS, so switch scratch both ways before production's
+first switch and time it:
+
+- whether ElastiCache takes the node type change and the failover change in
+  one call (the provider sends them together);
+- that a class change on a Multi-AZ instance changes the standby first and
+  costs one failover. AWS lists "an RDS DB instance modification" among the
+  causes of a failover and gives 60 to 120 seconds for one, but no page
+  states the order.
+
+`aws rds wait db-instance-available` gives up after 30 minutes; a slow
+step then ends the script with an error. Run it again: it waits for the
+database first and skips what is done.
 
 Sources:
 
-- the failover when the class of a Multi-AZ instance changes:
-  https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html
-- adding a standby has no downtime:
+- a modification can cause a failover, typically 60 to 120 seconds:
+  https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html
+- adding a standby has no downtime, may slow writes while its volume
+  initializes in the background, and AWS advises against it for a busy
+  production instance (here it runs on the small class, in daytime, watched):
   https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Migrating.html
 - removing it does not touch the primary:
   https://repost.aws/knowledge-center/rds-convert-single-az-multi-az
@@ -797,7 +809,7 @@ deploy/aws/scripts/add-site.sh scratch 111122223333.dkr.ecr.eu-south-1.amazonaws
 ```
 
 It starts at the sleep profile (`envs/scratch/profile.auto.tfvars`), about
-$265 a month while it exists. Destroy it when done. If it was woken, put it
+$285 a month while it exists. Destroy it when done. If it was woken, put it
 to sleep first: at launch GuardDuty Runtime Monitoring adds a VPC endpoint
 of its own that tofu does not know and that would hold the VPC; turning it
 off removes it and its security group (tagged `GuardDutyManaged=true`,

@@ -45,12 +45,18 @@ need() {
 # A site's machine name, checked the way modules/site checks it.
 check_site() {
     [[ "$1" =~ ^[a-z][a-z0-9-]{1,18}[a-z0-9]$ ]] || die "'$1' is not a site name: 3 to 20 of a-z, 0-9 and -, starting with a letter"
+    case "$1" in
+        default | dba | shared | external-secrets | trovato-dba | kube-* | eks-* | amazon-* | aws-*)
+            die "'$1' is a name the platform uses itself (modules/site)" ;;
+    esac
 }
 
 # `tofu output -json install` once per run (reads the state: needs AWS).
+# The backend is configured from the state variables, which OpenTofu
+# evaluates on every command, so output needs them as init does.
 install_json() {
     if [[ -z "${INSTALL_JSON:-}" ]]; then
-        INSTALL_JSON="$(tofu -chdir="$ENV_DIR" output -json install)"
+        INSTALL_JSON="$(tofu -chdir="$ENV_DIR" output -var-file="$STATE_VARS" -json install)"
     fi
     printf '%s' "$INSTALL_JSON"
 }

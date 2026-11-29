@@ -10,6 +10,13 @@ variable "site" {
     condition     = can(regex("^[a-z][a-z0-9-]{1,18}[a-z0-9]$", var.site))
     error_message = "3 to 20 characters: lower case letters, digits and hyphens, starting with a letter."
   }
+  # Namespaces and names the platform uses itself: a site called trovato-dba
+  # would share the namespace holding the RDS master password; shared would
+  # share the shared secrets' prefix.
+  validation {
+    condition     = !contains(["default", "dba", "shared", "external-secrets", "trovato-dba"], var.site) && !can(regex("^(kube|eks|amazon|aws)-", var.site))
+    error_message = "That name is the platform's own (default, dba, shared, external-secrets, trovato-dba, or kube-, eks-, amazon-, aws-)."
+  }
 }
 
 variable "hostnames" {

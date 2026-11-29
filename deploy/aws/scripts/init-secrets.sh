@@ -55,6 +55,12 @@ echo "Valkey requires the AUTH token in $redis_secret"
 if has_value "$mail_secret"; then
     echo "$mail_secret already has a value"
 else
+    # A key that exists while the secret is empty was made by a run that
+    # stopped before storing it: its secret is lost and nothing uses it.
+    for stray in $(aws iam list-access-keys --user-name "$smtp_user" --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+        echo "deleting $stray, made by a run that stopped before storing it"
+        aws iam delete-access-key --user-name "$smtp_user" --access-key-id "$stray"
+    done
     echo "creating the SES SMTP key for $smtp_user"
     key="$(aws iam create-access-key --user-name "$smtp_user" --output json)"
     id="$(jq -r .AccessKey.AccessKeyId <<<"$key")"

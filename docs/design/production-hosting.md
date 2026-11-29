@@ -845,8 +845,11 @@ instance reboots it (several minutes without a database). So each switch has
 a middle step, `db_transition`: the sleep class with Multi-AZ on.
 
 - To sleep: first the class is changed while Multi-AZ, which RDS does by
-  modifying the standby first and then failing over, 60 to 120 seconds
-  (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html).
+  modifying the standby first and then failing over, 60 to 120 seconds.
+  AWS lists a modification among the causes of a failover and gives that
+  time (https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html);
+  no AWS page states the standby-first order, so it is to be proved in
+  scratch before production's first switch (README).
   Then the standby is removed, which does not touch the primary
   (https://repost.aws/knowledge-center/rds-convert-single-az-multi-az).
 - To wake: first a standby is added, which has no downtime
@@ -943,8 +946,13 @@ by the management account (consolidated billing).
   production and borrow the exemption; any change to it pages, whoever
   makes it. The alert rules and topics are kept the same way
   (`KeepTheAlarms`): only the admins' role and the access role may change or
-  remove them, and every change to a rule, a topic, GuardDuty or the flow
-  logs is watched (decision 11).
+  remove them or their subscriptions. So are the topics' KMS keys (tagged
+  `TrovatoAlerts`, `KeepTheAlarmKeys`: a disabled key would silence both
+  topics and could not page about itself), GuardDuty's detector and filters
+  and the VPC flow logs (`KeepTheWatchers`). Every change to a rule, a
+  topic, a topic key, GuardDuty or the flow logs is watched in every region
+  (decision 11). Site names that are the platform's own (`trovato-dba`,
+  `shared`, `kube-*` and the like) are refused by tofu and the scripts.
 - The state bucket lives in the management account. Each member account's
   admins may use only their own environment's objects in it (`bootstrap`,
   `member_state`), so a scratch session cannot touch production's state.
@@ -1030,6 +1038,7 @@ in the price list (doubled from the next size down) or a usage guess.
 | Valkey | 2 × `cache.t4g.small` ($0.0288/h): 42 | 1 × `cache.t4g.micro` ($0.0144/h): 11 | 2 × `cache.t4g.medium`: 84 (est.) | 42 |
 | NAT gateway (one) and data | 39 | 39 | 62 | 39 |
 | Application load balancer | 28 | 28 | 80 | 28 |
+| Public IPv4 addresses (the NAT gateway and the load balancer in each of 3 zones, $0.005 an hour each) and node volumes (40 GiB gp3 each, est. $3.7) | 15 + 11 = 26 | 15 + 4 = 19 | 15 + 15 = 30 | 26 |
 | EFS (Pagefind index) | 1 | 1 | 10 (est.) | 1 |
 | S3 files + Frankfurt replica + requests | 5 | 5 | 120 | 5 |
 | AWS Backup snapshots + Frankfurt copies | 10 | 10 | 105 | 10 |
@@ -1042,14 +1051,17 @@ in the price list (doubled from the next size down) or a usage guess.
 | GitHub Enterprise Cloud (2 users) | 42 | 0 (streaming off, plan cancelled) | 42 | shared |
 | Pushover | about 10 once (2 admins) | | | shared |
 | Upptime status page | 0 | 0 | 0 | shared |
-| **Total a month** | **about 500** | **about 265** | **about 1,880** | **about 450** |
+| **Total a month** | **about 525** | **about 285** | **about 1,910** | **about 475** |
 
 Sleep prices are from the same Milan offer files (RDS `db.t4g.small`
 single-AZ PostgreSQL $0.036 an hour, gp3 single-AZ $0.133 per GB-month,
 ElastiCache Valkey `cache.t4g.micro` $0.0144 an hour). Asleep, the fixed
 costs dominate: the control plane, the NAT gateway and the load balancer are
-$140 of the $265, and the same in both profiles. The $265 assumes the GitHub
-Enterprise plan is cancelled while asleep; kept, it is about $307. Halving them would mean
+$140 of the $285, and the same in both profiles. The $285 assumes the GitHub
+Enterprise plan is cancelled while asleep; kept, it is about $325. The
+CloudTrail, GuardDuty and CloudWatch line is the least certain: the EKS
+audit log and the database's connection log grow with traffic, and
+Runtime Monitoring is billed per vCPU; measure it in the first month. Halving them would mean
 another design (no NAT gateway, a cheaper front door), not a profile.
 
 Cloudflare (BG9, BG17) is outside this table. At the growth size the database
@@ -1127,6 +1139,21 @@ argument is worth rechecking then.
     both); a repository deleted and recreated under the same name would
     match. Pushing an image never deploys it (`deploy.sh` takes a digest
     an operator names).
+  - Every SNS email carries an unsubscribe link that needs no sign-in, and
+    an unsubscribe made that way names no principal, so the watch on
+    `Unsubscribe` may not see it. Pushover forwards the email to phones.
+    Confirming each subscription with `AuthenticateOnUnsubscribe=true`
+    (https://docs.aws.amazon.com/sns/latest/api/API_ConfirmSubscription.html)
+    closes it; that needs the confirmation token from the email, so it is
+    a step for part 3's on-call guide.
+  - Not watched yet: a change of Identity Center's identity source or an
+    admin's MFA (`sso-directory.amazonaws.com`) and an added EKS identity
+    provider (`AssociateIdentityProviderConfig`). Part 3, with the
+    availability alerts.
+  - The External Secrets chart is pinned by version, not by digest, and the
+    RDS master password stays in the `trovato-dba` namespace's Secret
+    between site additions (refreshed hourly). Only the admins reach that
+    namespace.
   - The Cloudflare IPv6 rules on the load balancer apply to nothing while
     the VPC and load balancer are IPv4 only; they are kept so that turning
     on dual stack needs no security group change. All five EKS control
@@ -1241,19 +1268,32 @@ the pull request.
   `--platform`, a stage used before it is defined, an empty or short digest;
   passes the repository's Dockerfile, digests with an
   `ARG` registry, and stage names). `main`'s Dockerfile fails the pin check.
-- `scripts/ci-scripts-test.sh`, review round 2: `rotate-smtp-key.sh` against
-  stand-in `aws` and `kubectl` (one key rotated; a failed store deletes no
-  key; the rerun after it deletes the never-stored key and rotates again;
-  the rerun after a stored key finishes and never deletes it; neither key
-  in the secret stops; 19 checks, of which the first version of the script
-  fails 3: it deleted the new key and kept the old), and `deploy.sh` with
-  `rollback.sh` against a stand-in `kubectl` (the first release applies the
-  Deployment only after migrating; the replaced image is recorded; a
-  rollback after a restart goes to the release before, not the same image;
-  a tag is refused; 15 checks, of which the first version fails 6).
+- `scripts/ci-scripts-test.sh`, review rounds 2 and 3: `rotate-smtp-key.sh`
+  against stand-in `aws` and `kubectl` that log every delete and restart in
+  order (one key rotated, every site restarted before the old key is
+  deleted; a failed store deletes no key; the rerun after it deletes the
+  never-stored key and rotates again; the rerun after a stored key finishes
+  and never deletes it; neither key in the secret stops; a site whose
+  secret never takes the new key keeps the old key and restarts nothing;
+  25 checks, of which round 1's script fails 4: it deleted the new key and
+  kept the old). `deploy.sh` with `rollback.sh` against a stand-in
+  `kubectl` that keeps each migrate Job by name and the Deployment's
+  revisions (the migration runs before the Deployment is applied or its
+  image set; a failed migration exits 1 and leaves the image and the
+  manifest; a retry deletes the failed Job and runs it again; after a real
+  restart, rollback goes to the release before, where `rollout undo` would
+  stay on the same image; a named release; a tag is refused; 27 checks, of
+  which round 1's scripts fail 8). Removing the migration from `deploy.sh`
+  fails 7 of them; ignoring its failure fails 4. `check_site` at its
+  boundaries and the reserved names (12), the SMTP password of a made-up
+  key against a value computed separately with Perl's Digest::SHA (1), and
+  the static key check against `aws configure set` with a profile, a
+  credentials file written by a step and a missing directory (3).
 - The Infrastructure job (`scripts/ci-infra-check.sh`): every tofu root
   validates, tflint and trivy report nothing, a site rendered from a fixture
-  of the install's outputs passes kubeconform, and shellcheck passes.
+  of the install's outputs passes kubeconform, shellcheck passes, and every
+  tofu call in the scripts names the state variables (round 3 found that
+  `tofu output` fails without them).
 - Removed: the unit tests of the deleted `ImageStyleService` disk helpers
   (`cache_path_construction`, `cache_path_traversal_detected`,
   `normalize_path_resolves_parent_components`,
@@ -1265,11 +1305,15 @@ the pull request.
   `create-site.sql` against PostgreSQL 16 as a non-superuser master: reruns,
   the app acts as the owner and runs the DDL Trovato runs while serving
   (`CREATE INDEX CONCURRENTLY`, a plpgsql trigger function, statistics,
-  `ANALYZE`), the `_b` login alters, drops and replaces what `_a` made, no
-  role reaches another site (decision 3). Every check fails when it should:
-  the first version of the SQL fails it, and so does one without the app's
-  membership in the owner (11 checks). Review round 2 found four checks
-  that could not fail; they now can.
+  `ANALYZE`), the `_b` login alters, drops and replaces what `_a` made,
+  passwords (the server takes SCRAM passwords on every connection, as RDS
+  does: each login's own works, a wrong one is refused, a rerun sets a new
+  one), and no role reaches another site, each refusal checked for its
+  reason (decision 3). 25 checks. The first version of the SQL fails it;
+  without the app's membership in the owner 11 checks fail; without the
+  PASSWORD clauses most fail. Review round 2 found four checks that could
+  not fail and round 3 found that passwords were never checked (the image
+  trusts 127.0.0.1); both fixed.
 - `file::storage` unit tests of `redact_s3_text`: an S3 error body keeps its
   code and message and loses the rest, a body that is not S3's is withheld,
   tokens and signatures are cut from URLs and headers in any case and after

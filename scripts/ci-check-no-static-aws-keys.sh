@@ -8,7 +8,9 @@
 #   - AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY or AWS_SESSION_TOKEN set at all,
 #     quoted or not, from a literal or from a repository secret: a key kept in
 #     GitHub's secrets is still a static key,
-#   - `aws configure set` of a key, secret or session token.
+#   - `aws_access_key_id`, `aws_secret_access_key` or `aws_session_token`
+#     anywhere (`aws configure set`, with or without a profile, or a
+#     credentials file written by a step), in any case.
 # The CI MinIO's credentials are made at random per run by
 # scripts/ci-start-minio.sh and written to $GITHUB_ENV, never into a workflow.
 #
@@ -25,6 +27,11 @@ if [ "$#" = 0 ]; then
     fi
 fi
 status=0
+# Every directory must be there and readable: grep's own failure (exit 2)
+# must not read as "no hit".
+for dir in "$@"; do
+    [ -d "$dir" ] && [ -r "$dir" ] || { echo "cannot read $dir" >&2; exit 2; }
+done
 
 report() {
     echo "$1"
@@ -42,8 +49,8 @@ fi
 if hits=$(grep -rnE "^[^#]*${q}AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)${q}[[:space:]]*[:=]" "$@"); then
     report "a workflow sets an AWS credential (use OIDC and role-to-assume):" "$hits"
 fi
-if hits=$(grep -rnE '^[^#]*aws[[:space:]]+configure[[:space:]]+set[[:space:]]+([a-z_-]+\.)?aws_(access_key_id|secret_access_key|session_token)' "$@"); then
-    report "a workflow stores an AWS credential with aws configure (use OIDC and role-to-assume):" "$hits"
+if hits=$(grep -rniE '^[^#]*aws_(access_key_id|secret_access_key|session_token)' "$@"); then
+    report "a workflow writes an AWS credential setting (aws configure, a credentials file; use OIDC and role-to-assume):" "$hits"
 fi
 
 if [ "$status" = 0 ]; then

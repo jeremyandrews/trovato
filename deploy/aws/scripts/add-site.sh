@@ -97,7 +97,14 @@ done
 kubectl apply "${manifests[@]}"
 "$AWS_DIR/scripts/deploy.sh" "$site" "$image"
 
-alb="$(kubectl -n "$site" get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+# The load balancer takes a minute or two to appear after the first Ingress.
+alb=""
+for _ in $(seq 60); do
+    alb="$(kubectl -n "$site" get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+    [[ -n "$alb" ]] && break
+    sleep 5
+done
+[[ -n "$alb" ]] || die "$site is deployed, but its load balancer has no name after 5 minutes (kubectl -n $site describe ingress trovato)"
 echo
 echo "$site is up behind $alb. In Cloudflare, point each host name at it (CNAME, proxied, SSL Full (strict)):"
 jq -r '.hostnames[]' <<<"$s" | sed "s#^#  #; s#\$#  CNAME  $alb#"

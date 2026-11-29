@@ -12,7 +12,10 @@ IMAGE="postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e
 NAME="trovato-create-site-test-$$"
 FAILS=0
 
-docker run -d --rm --name "$NAME" -e POSTGRES_PASSWORD=super "$IMAGE" >/dev/null
+# Password authentication on every connection, as RDS: the image's default
+# trusts 127.0.0.1, which would let a wrong password in.
+docker run -d --rm --name "$NAME" -e POSTGRES_PASSWORD=super \
+    -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256 --auth-local=scram-sha-256" "$IMAGE" >/dev/null
 trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 60); do docker exec "$NAME" pg_isready -q -h 127.0.0.1 2>/dev/null && break; sleep 1; done
 docker cp "$SQL" "$NAME:/create-site.sql" >/dev/null
@@ -40,10 +43,17 @@ succeeds() {
     local out
     if out="$("$@" 2>&1)"; then echo "ok   $label"; else echo "FAIL $label: $out"; FAILS=$((FAILS + 1)); fi
 }
+# refused <label> <reason> <command...>: the command fails, for that reason.
 refused() {
-    local label="$1"
-    shift
-    if "$@" >/dev/null 2>&1; then echo "FAIL $label: was allowed"; FAILS=$((FAILS + 1)); else echo "ok   $label"; fi
+    local label="$1" reason="$2" out
+    shift 2
+    if out="$("$@" 2>&1)"; then
+        echo "FAIL $label: was allowed"; FAILS=$((FAILS + 1))
+    elif [[ "$out" != *"$reason"* ]]; then
+        echo "FAIL $label: refused, but not for '$reason': $out"; FAILS=$((FAILS + 1))
+    else
+        echo "ok   $label"
+    fi
 }
 
 docker exec -e PGPASSWORD=super "$NAME" psql -h 127.0.0.1 -U postgres -X -q \
@@ -75,11 +85,20 @@ succeeds "_b replaces a function _a created" as site_a_app_b site_a -c "CREATE O
 succeeds "_b drops statistics _a created" as site_a_app_b site_a -c "DROP STATISTICS IF EXISTS s"
 expect "the index _b dropped is gone" "0" as site_a_app_b site_a -c "SELECT count(*) FROM pg_indexes WHERE indexname = 'made_by_migrate_id'"
 
-refused "a site's app cannot connect to another site's database" as site_b_app_a site_a -c "SELECT 1"
-refused "a site's owner cannot connect to another site's database" as site_b_owner site_a -c "SELECT 1"
-refused "the app cannot create a database" as site_a_app_a site_a -c "CREATE DATABASE other"
-refused "the app cannot create a role" as site_a_app_a site_a -c "CREATE ROLE other"
-refused "the app cannot read another site's tables through its owner" as site_a_app_a site_b -c "SELECT 1"
+# Passwords (each login's is its name, set by the script).
+expect "_b logs in with its own password" "1" as site_a_app_b site_a -c "SELECT 1"
+expect "_a still logs in with its own" "1" as site_a_app_a site_a -c "SELECT 1"
+refused "a wrong password is refused" "password authentication failed" docker exec -e PGPASSWORD=wrong "$NAME" psql -h 127.0.0.1 -U site_a_app_a -d site_a -X -At -c "SELECT 1"
+# A rerun sets the password it is given (a rotation re-runs it for a login).
+site site_c site_c_owner site_c_app_a
+as master postgres -v db=site_c -v owner=site_c_owner -v owner_password=site_c_owner -v app=site_c_app_a -v app_password=changed -f /create-site.sql >/dev/null
+expect "a rerun sets the new password" "1" docker exec -e PGPASSWORD=changed "$NAME" psql -h 127.0.0.1 -U site_c_app_a -d site_c -X -At -c "SELECT 1"
+refused "and the old one no longer works" "password authentication failed" as site_c_app_a site_c -c "SELECT 1"
+
+refused "a site's app cannot connect to another site's database" "permission denied for database" as site_b_app_a site_a -c "SELECT 1"
+refused "a site's owner cannot connect to another site's database" "permission denied for database" as site_b_owner site_a -c "SELECT 1"
+refused "the app cannot create a database" "permission denied to create database" as site_a_app_a site_a -c "CREATE DATABASE other"
+refused "the app cannot create a role" "permission denied to create role" as site_a_app_a site_a -c "CREATE ROLE other"
 
 echo
 if [[ "$FAILS" -ne 0 ]]; then

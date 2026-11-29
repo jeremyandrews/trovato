@@ -81,11 +81,12 @@ locals {
     }
     alerting = {
       scope       = "any"
-      description = "An alert rule, an alert topic, GuardDuty or the flow logs changed"
-      sources     = ["events.amazonaws.com", "sns.amazonaws.com", "guardduty.amazonaws.com", "ec2.amazonaws.com"]
+      description = "An alert rule, an alert topic or its key, GuardDuty or the flow logs changed"
+      sources     = ["events.amazonaws.com", "sns.amazonaws.com", "guardduty.amazonaws.com", "ec2.amazonaws.com", "kms.amazonaws.com"]
       events = [
         "DisableRule", "DeleteRule", "PutRule", "PutTargets", "RemoveTargets",
-        "DeleteTopic", "SetTopicAttributes", "AddPermission", "RemovePermission", "Unsubscribe",
+        "DeleteTopic", "SetTopicAttributes", "SetSubscriptionAttributes", "AddPermission", "RemovePermission", "Unsubscribe",
+        "DisableKey", "ScheduleKeyDeletion", "PutKeyPolicy", "TagResource", "UntagResource",
         "UpdateDetector", "DeleteDetector", "CreateFilter", "UpdateFilter", "DeleteMembers",
         "DisassociateFromAdministratorAccount", "DeleteFlowLogs",
       ]
@@ -221,6 +222,11 @@ locals {
 resource "aws_kms_key" "topics" {
   description         = "${var.name}: alert topics (${data.aws_region.current.region})"
   enable_key_rotation = true
+  # A disabled or re-policied key silences both topics, and it cannot page
+  # about itself: only an operator may change it (envs/management,
+  # KeepTheAlarmKeys), and the change is a page from every region
+  # (watched: alerting).
+  tags = { TrovatoAlerts = "true" }
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -237,6 +243,8 @@ resource "aws_kms_key" "topics" {
         Principal = { Service = "events.amazonaws.com" }
         Action    = ["kms:GenerateDataKey*", "kms:Decrypt"]
         Resource  = "*"
+        # Only this account's rules (https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html#compatibility-with-aws-services).
+        Condition = { StringEquals = { "aws:SourceAccount" = var.account_id } }
       },
     ]
   })
