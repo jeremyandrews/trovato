@@ -61,9 +61,11 @@ Each setting is an environment variable:
 - `CRON_KEY` is the secret in the URL that lets something outside the site
   run its scheduled tasks. The kernel also runs them itself, as Part 2 shows.
 - `COOKIE_SECURE=never` lets the session cookie travel over plain `http://`.
-  The kernel marks the cookie `Secure` by default, and a browser never sends a
-  `Secure` cookie back to `http://localhost`, so without this line you could
-  not stay signed in. Part 8 removes it again, behind TLS.
+  The kernel marks the cookie `Secure` by default. Chrome and Firefox make an
+  exception for `localhost`, but Safari does not, and no browser does for
+  another host name or a LAN address, so this line keeps sign-in working in
+  every browser. It stays on your machine; Part 8 says to drop it only for a
+  site served over HTTPS.
 
 On its first start the kernel creates its tables. Check that it is up:
 

@@ -1,7 +1,7 @@
 # Part 6: Community
 
-So far only you and your staff have accounts. In this part a visitor signs up
-as an attendee, waits for you to let them in, signs in with a passkey, comments
+So far only you and your staff have accounts. Now a visitor signs up as an
+attendee, waits for you to let them in, signs in with a passkey, comments
 on a conference and follows it. You choose who may register, approve the new
 account, set how comments work on each content type, moderate them, and see
 what the site does about mail when it has no mail server.
@@ -83,8 +83,8 @@ password, so that nobody can learn which accounts exist. You cannot sign in
 until an administrator activates you.
 
 Registration is limited to 3 attempts an hour from one address, and a form
-that fails validation counts as one. If you mistype twice, the fourth try gets
-"Too many requests" and you wait an hour.
+that fails validation counts as one. After three tries, the fourth gets "Too
+many requests" and you wait an hour.
 
 With **Open** selected the result would be much the same on this site. The
 account is again created blocked, until the visitor follows a link in a

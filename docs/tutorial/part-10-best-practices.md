@@ -29,7 +29,7 @@ database error partway leaves the earlier writes in place. Saves are upserts,
 so the fix is to run the import again.
 
 **Write a role's permissions in its file.** A role file that lists
-`permissions` replaces the role's grants, revoking any it does not name. A file
+`permissions` replaces the role's grants and revokes any it does not name. A file
 with no `permissions` key leaves the grants alone (`RoleExport` and the role
 grant pass in `import_config`, same file).
 
@@ -145,8 +145,8 @@ and item access as every other read, and a `gather_query` tile shows its first
 rows in a region (`render_gather_tile` in `crates/kernel/src/services/tile.rs`).
 Ritrovo does this wrong for its sidebar lists: `tile.0193a5a0-0003-7000-8000-000000000001.yml`
 is a `custom_html` tile whose body the importer's cron rewrites, because the
-tile's comment says a `gather_query` tile rendered nothing. At the pinned kernel
-it renders the gather's rows.
+tile's comment says a `gather_query` tile rendered nothing. On this kernel it
+renders the gather's rows.
 
 **Give each thing its own template, by suggestion.** The kernel picks the most
 specific template that exists: `elements/item--{type}--{id}`, then
@@ -194,12 +194,10 @@ caches to `CACHE_TTL`, 60 (`CacheConfig::from_env` in
 for the servers to see it (`clear_everywhere` in
 `crates/kernel/src/cache/mod.rs`). `config import` does this on its own.
 
-**In a plugin, tag what you cache and invalidate by tag.** The cache host
-interface stores each value with its tags, and `invalidate-tag` drops every key
-carrying one at once (`crates/kernel/src/host/cache.rs`, `invalidate_tag` in
-`crates/kernel/src/cache/mod.rs`). Invalidate when the data changes; do not wait
-for the TTL. From cron and the queue worker the cache is not available, and
-`set` and `invalidate-tag` do nothing there.
+**A plugin has no cache of its own yet.** The WIT declares a `cache-api`
+interface (get, set, invalidate by tag; `crates/kernel/src/host/cache.rs`), but
+the plugin SDK has no binding for it, so a plugin cannot call it
+([Caching](../plugin-development.md#caching)).
 
 ## Search
 
@@ -208,10 +206,13 @@ to D. The title is always A; every text field of the type is indexed, at D
 unless you configure it; and a configured field gets its weight
 (`SearchService::configure_field` in `crates/kernel/src/search/mod.rs`,
 `item_search_vector` in
-`crates/kernel/migrations/20261128000001_comment_subject.sql`). Ritrovo weights
-the description B, and the city, the country and `field_topic_names` (the
-topic names its importer writes into each conference) C
-(`search_field_config.*.yml`, [Part 9](part-09-ai-and-search.md)).
+`crates/kernel/migrations/20261128000001_comment_subject.sql`). A Blocks field
+is not in the server search whatever its weight: the vector reads only text
+values, and a Blocks field is a list. Only the browser layer finds its words.
+Ritrovo weights the city, the country and `field_topic_names` (the topic names
+its importer writes into each conference) C, and the description B, which on
+this kernel changes nothing in server search (`search_field_config.*.yml`,
+[Part 9](part-09-ai-and-search.md)).
 
 **Grant `search content` to the roles that should search.** `/search` and the
 JSON search both ask for it, and refuse everyone else
@@ -310,7 +311,7 @@ worker, declare `item_background`, and the kernel binds the item service for
 those calls (`background_services` in `crates/kernel/src/cron/mod.rs`). Ritrovo's
 importer is the counter-example: `insert_conference` in
 `plugins/ritrovo_importer/src/lib.rs` uses a raw INSERT because, its comment
-says, the queue worker had no item service. The pinned kernel has one.
+says, the queue worker had no item service. This kernel has one.
 
 ## Security
 
@@ -326,13 +327,14 @@ default, and `never`; there is no `auto` (`CookieSecure` in
 `crates/kernel/src/session.rs`). `never` is for plain `http://` on a development
 machine, as in Part 1. The kernel refuses to start with `never` when `SITE_URL`
 is `https://`, or with `COOKIE_SAME_SITE=none` (`cookie_secure_from` in
-`crates/kernel/src/config.rs`). Part 8 removes it ([Part 8](part-08-production-ready.md)).
+`crates/kernel/src/config.rs`). Part 8 says when to remove it: the day the site
+is served over HTTPS ([Part 8](part-08-production-ready.md#the-session-cookie)).
 
 **Set `TRUSTED_PROXIES` to your proxy, and only your proxy.** Unset, it trusts
 no one: the socket peer is the client and `X-Forwarded-For` is ignored. Set,
-the kernel reads `X-Forwarded-For` only from a listed peer, from the right,
-skipping listed hops, and believes `X-Forwarded-Proto` only from one; that is
-what turns on `Strict-Transport-Security` (`resolve_client_addr` and
+the kernel reads `X-Forwarded-For` only from a listed peer. It reads the header
+right to left and skips the listed hops. It believes `X-Forwarded-Proto` only
+from a listed peer too, and that is what turns on `Strict-Transport-Security` (`resolve_client_addr` and
 `forwarded_https` in `crates/kernel/src/client_addr.rs`). Rate limits, sign-in
 lockout and the audit log all use this address. Behind a proxy with it unset,
 every visitor shares the proxy's address and its rate limit. A range wider than

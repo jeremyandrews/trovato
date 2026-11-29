@@ -185,9 +185,10 @@ The kernel keeps copies of what it reads often, in two places.
    in Redis. Every server reads the counters every 250 milliseconds and drops a
    kind whose counter moved. So a change made through the kernel shows on every
    server within about a quarter of a second.
-2. **In Redis, shared by all servers**, with tags. Plugins cache through it, and
-   search uses it. A plugin stores a value with tags and later drops every value
-   with a tag at once.
+2. **In Redis, shared by all servers**, with tags: search keeps its settings
+   there. The kernel declares a cache interface for plugins too, but the plugin
+   SDK has no binding for it yet, so a plugin cannot use it
+   ([Caching](../plugin-development.md#caching)).
 
 The kernel does not cache rendered pages. Static files go out with
 `Cache-Control: public, max-age=86400`, a day.
@@ -284,7 +285,7 @@ keeps every warning and error, whatever `RUST_LOG` says, newest first. Filter by
 Yours is likely full of rows like these:
 
 ```text
-services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding
+services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding provider=0193a5a0-0005-7000-8000-000000000002
 circuit_breaker | circuit breaker opening after reaching failure threshold | breaker=ai_provider:embedding failures=3 threshold=3
 ```
 
@@ -334,7 +335,7 @@ the full line, `off` nobody.
 ## Step 4: Backups and restore
 
 A backup is something you have restored. Take one now and restore it into a
-second, fresh copy of the site, running beside the first.
+second, fresh copy of the site that runs beside the first.
 
 The site keeps its state in three places:
 
@@ -584,7 +585,7 @@ then the new image.
 
 With more than one server, migrate as its own step. Set `MIGRATE_ON_START=false`
 on the servers, run `trovato migrate` once from the new image, then roll the
-servers. A server that starts on a schema that is behind waits, answering only
+servers. A server that starts on a schema that is behind waits, answers only
 its probes, and logs
 `MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready`.
 The kernel repository's `docs/deployment/upgrades.md` has the Kubernetes version,

@@ -1,7 +1,7 @@
 # Part 7: Going global
 
 Many of the conferences on Ritrovo happen in Italy, and their audience reads
-Italian. In this part you see how the site already serves Italian: under the
+Italian. You see how the site already serves Italian: under the
 `/it/` prefix, with Italian text for fifteen conferences and the front page, at
 Italian addresses like `/it/conferenze`. Then you translate one of your own
 conferences, give it an Italian address, and learn which words on the page stay

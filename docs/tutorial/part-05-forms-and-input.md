@@ -1,7 +1,7 @@
 # Part 5: Forms and user input
 
-In Part 4 you built the path a conference takes to go public. In this part
-organisers send in their own conferences through a form Ritrovo serves. A
+In Part 4 you built the path a conference takes to go public. Now organisers
+send in their own conferences through a form Ritrovo serves. A
 submission arrives on Incoming, waits for an editor, and goes through Part 4's
 flow to Live. Speakers get a list of calls for papers that are still open, and
 each conference page counts down the days to its deadline.
@@ -15,8 +15,9 @@ each conference page counts down the days to its deadline.
 
 ## Step 1: The submission form
 
-Sign in as `viewer_carol`. The main menu has a **Submit a Conference** link,
-to `/conferences/submit`. The `ritrovo_forms` plugin serves this page. It
+Sign in as `viewer_carol`. The account links at the top right, beside **Your
+profile** and **Account**, now include **Submit a Conference**, to
+`/conferences/submit`. The `ritrovo_forms` plugin serves this page. It
 registers the route in its `tap_menu` and answers it in its `tap_api`, and it
 asks for the permission `create content`:
 

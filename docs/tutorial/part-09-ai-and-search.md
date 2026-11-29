@@ -22,11 +22,12 @@ Open <http://localhost:3000/search?q=rust>, signed in or not.
 
 ![Search results for "rust"](images/part-09/search-results.png)
 
-On the test site the page said `4 results for "rust"`: RustLab Firenze
-2026, RustConf 2027, EuroRust 2027 and the About Ritrovo page. Yours depends on
-which conferences are Live today.
+On the test site the page said `5 results for "rust"`: Trieste Rust Day 2027,
+the conference you added in Part 5, then RustLab Firenze 2026, RustConf 2027,
+EuroRust 2027 and the About Ritrovo page. Yours depends on which conferences
+are Live today.
 
-The administrator gets the same four, although dozens of conferences on
+The administrator gets the same results, although dozens of conferences on
 Incoming have "rust" in their name. Search shows what is on Live, or, for
 someone who holds `use stages`, the stage their session is working in. It never
 mixes in the internal stages.
@@ -82,13 +83,16 @@ Go to **Structure > Content types**, and open **Conference**'s search settings
 
 ![Search configuration for the conference type, with each field's weight](images/part-09/field-weights.png)
 
-Each text field has a weight, from A (highest) to D. The title is always A.
-Ritrovo sets **Description** (a Blocks field) to B and **City** and **Country**
-to C, in its `search_field_config.*.yml` files. One more file weights
-`field_topic_names` at C: the importer's cron writes the names of a
-conference's topics under that key, and since it is not a declared field, the
-table does not show it. Every other text field is searched at D,
-the default, and that includes **Editor Notes** and **Source ID**. Dates,
+Each text field (Text or TextLong) has a weight, from A (highest) to D. The
+title is always A. Ritrovo sets **Description** (a Blocks field) to B and
+**City** and **Country** to C, in its `search_field_config.*.yml` files. The
+screen shows B for the description, but the server search reads only plain text
+values, and a Blocks field is a list of blocks, so its words are not in the
+server search at all. Only the browser layer finds a word that appears only in
+a description. One more file weights `field_topic_names` at C: the importer's
+cron writes the names of a conference's topics under that key, and since it is
+not a declared field, the table does not show it. Every other text field is
+searched at D, the default, and that includes **Editor Notes** and **Source ID**. Dates,
 booleans, files and the speakers reference are not text and are not searched.
 
 To weight a field that has none, choose it under **Weight a field**, pick B, C
@@ -148,7 +152,7 @@ Recent log messages**, type `AI provider` in **Message contains**, and click
 ![The site log filtered to AI provider failures](images/part-09/site-log-ai.png)
 
 ```text
-services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding
+services::ai_provider | AI provider call failed | http_status=401 model=text-embedding-3-small operation=embedding provider=0193a5a0-0005-7000-8000-000000000002
 ```
 
 It costs nothing, since the provider refuses the request. But your content
@@ -362,22 +366,51 @@ machine and connects to the site's Postgres and Redis directly.
    cargo install --git https://github.com/jeremyandrews/trovato.git --rev f3daf40cb86eddff3d74526bab2e2021ad8ccaa5 --locked trovato-mcp
    ```
 
-2. **Reach the database and Redis.** Your containers publish neither. Ritrovo's
-   `docker-compose.mcp.yml` publishes the demo's on `127.0.0.1:55433` and
-   `127.0.0.1:56380`, loopback only. For your containers, the same means
-   creating `ritrovo-postgres` and `ritrovo-redis` again with those `-p` options.
-   The database is on its volume and survives; everyone is signed out.
-3. **Give it the same plugins and templates** the site runs, copied out of the
-   kernel container with `docker cp` (`/app/templates`, `/app/plugins`) plus
-   your checkout's `overlay/plugins` and `docs/tutorial/templates`. It builds the
-   same kernel state the site does, and refuses to start without the templates.
+2. **Reach the database and Redis.** Your containers publish neither. Create
+   `ritrovo-postgres` and `ritrovo-redis` again with their ports published on
+   loopback only, at the addresses Ritrovo's `docker-compose.mcp.yml` uses:
+
+   ```bash
+   docker rm -f ritrovo-postgres ritrovo-redis
+   docker run -d --name ritrovo-postgres --network ritrovo \
+     -e POSTGRES_USER=trovato -e POSTGRES_PASSWORD=trovato -e POSTGRES_DB=ritrovo \
+     -v ritrovo-pg:/var/lib/postgresql/data -p 127.0.0.1:55433:5432 \
+     pgvector/pgvector:pg16
+   docker run -d --name ritrovo-redis --network ritrovo -p 127.0.0.1:56380:6379 redis:7-alpine
+   ```
+
+   The database is on its volume and survives. Redis starts empty, so everyone
+   is signed out. `ritrovo-kernel` reconnects on its own within a few seconds.
+3. **Give it the same plugins and templates** the site runs. It builds the same
+   kernel state the site does, and refuses to start without the templates. From
+   inside your `ritrovo/` checkout:
+
+   ```bash
+   mkdir -p ~/.ritrovo-mcp
+   docker cp ritrovo-kernel:/app/templates ~/.ritrovo-mcp/kernel-templates
+   docker cp ritrovo-kernel:/app/plugins ~/.ritrovo-mcp/kernel-plugins
+   cp -R overlay/plugins ~/.ritrovo-mcp/ritrovo-plugins
+   ```
+
 4. **Give it an API token.** Signed in, open `/user/tokens`, give the token a
    name and an expiry in days, and click **Create token**. It is shown once.
-   A token can do anything your account can, so use the account the client
-   should act as, not `admin`, and revoke the token when you are done.
+   Save it in `~/.ritrovo-mcp/token` and `chmod 600` the file. A token can do
+   anything your account can, so use the account the client should act as, not
+   `admin`, and revoke the token when you are done.
 
-`docs/AI.md` in Ritrovo, under "The MCP server", has the exact variables and the
-Claude Desktop configuration.
+The server takes four variables and the token file:
+
+| Variable | Value |
+| :- | :- |
+| `DATABASE_URL` | `postgres://trovato:trovato@127.0.0.1:55433/ritrovo` |
+| `REDIS_URL` | `redis://127.0.0.1:56380/0` |
+| `TEMPLATES_DIR` | `~/.ritrovo-mcp/kernel-templates:<your checkout>/docs/tutorial/templates` |
+| `PLUGINS_DIR` | `~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins` |
+
+and `--token-file ~/.ritrovo-mcp/token`. These are the paths Ritrovo's
+`docs/AI.md` uses, so its Claude Desktop configuration (under "The MCP server",
+step 5) works once you write every path out in full. Its other commands are for
+Ritrovo's compose demo, not your containers.
 
 The server offers ten tools: `create_item`, `delete_item`, `get_item`,
 `list_categories`, `list_content_types`, `list_items`, `list_tags`, `run_gather`,

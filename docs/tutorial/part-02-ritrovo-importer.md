@@ -1,7 +1,7 @@
 # Part 2: Ritrovo arrives
 
-In Part 1 you typed in three conferences. In this part about five and a half
-thousand more arrive on their own, from the public
+In Part 1 you typed in three conferences. Now about five and a half thousand
+more arrive on their own, from the public
 [confs.tech](https://github.com/tech-conferences/conference-data) data set, and
 the site keeps refreshing them without you. You also replace the content
 type, gather and alias you built by hand with Ritrovo's real ones, from files.
@@ -38,7 +38,7 @@ machine this was tested on, a build with an empty cargo cache took 22 seconds
 after the toolchain was in place.
 
 `cargo build` writes every plugin into one flat directory. The kernel wants one
-directory per plugin, holding the compiled file and its manifest side by side.
+directory per plugin, with the compiled file and its manifest side by side.
 Ritrovo's script copies them into that shape:
 
 ```bash
@@ -319,8 +319,9 @@ topics.
 ## Step 6: Watch it land
 
 On the restart, `tap_install` starts queuing the history in batches of up to 50
-conferences, 265 batches over 12 years in the test run, taking about a minute. The kernel's built-in
-scheduler works through the queue at the same time, 100 jobs every 30 seconds.
+conferences: 265 batches over 12 years in the test run, in about a minute. The
+kernel's built-in scheduler works through the queue at the same time, 100 jobs
+every 30 seconds.
 Count the conferences and the jobs still waiting:
 
 ```bash
@@ -346,8 +347,9 @@ comes from:
 ![The cron report: the last run's tasks and the built-in scheduler](images/part-02/cron-report.png)
 
 Open **Extend > Plugins** (`/admin/plugins`). All six Ritrovo plugins carry a
-**raw SQL** badge, as do `trovato_search` and `trovato_ai`, and a note above the
-table says how many plugins hold `raw_sql`.
+**raw SQL** badge, as do five of the kernel's own: `trovato_ai`, `trovato_book`,
+`trovato_scheduled_publishing`, `trovato_search` and `trovato_series`. A note
+above the table says that 11 plugins hold `raw_sql`.
 
 ![The plugin list, with the raw SQL badge on the plugins that hold the grant](images/part-02/plugin-list.png)
 

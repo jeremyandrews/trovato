@@ -158,9 +158,10 @@ down the page:
   today's date: "CFP Open" with the days left, then "CFP Closing" in the last 14
   days, "CFP Urgent" in the last 7, and "CFP Closes Today!".
 - **The topic pills** come from the topic terms.
-- **The logo**, the description, venue photos, the links "Website ↗", "Submit a
-  Talk ↗" and "Similar conferences", the CFP deadline and a schedule PDF follow,
-  each drawn only when the conference has it.
+- **The logo**, the summary, the description, venue photos, the links
+  "Website ↗" and "Submit a Talk ↗", the CFP deadline and a schedule PDF follow,
+  each drawn only when the conference has it. A "Similar conferences" link is
+  always there.
 - **Speakers** close the page.
 
 The logo shows how a file reaches a page. A File field stores only a file's id.
@@ -579,9 +580,10 @@ width, such as `w400`, gives a copy that wide without defining a style. Open
 your logo's public URL with `/files/` changed to `/files/styles/thumbnail/` to
 see it. The copies are JPEG, whatever the original was.
 
-The styles are rows the plugin installs. There is no screen to change them: the
-menu lists "Image Styles" under Configuration, and `/admin/config/image-styles`
-answers "Page not found". Ritrovo's templates use no style. In a template of
+The styles are rows the plugin installs. There is no screen to change them. The
+plugin registers a link to `/admin/config/image-styles`, which **Structure >
+Menus** lists under "Plugin-registered navigation", and that address answers
+"Page not found". Ritrovo's templates use no style. In a template of
 your own, the kernel's `responsive_image` filter writes an `<img>` with `w400`,
 `w800` and `w1200` copies in its `srcset`.
 

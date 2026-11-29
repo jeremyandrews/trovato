@@ -1,7 +1,7 @@
 # Part 4: The editorial engine
 
 At the end of Part 2 thousands of conferences sat on Incoming, where no visitor
-can see them. In this part you give the site people with different jobs: an
+can see them. You give the site people with different jobs: an
 editor who checks a conference and moves it on, and a publisher who decides
 what goes public. You move a conference from Incoming to Live by those two
 people, and you set the site up so an editor's fix to a public conference waits
@@ -141,9 +141,10 @@ A stage is where an item sits in the editorial flow. Live is the one public
 stage. An internal stage is visible only to signed-in people the site lets in.
 
 Try it. On `/admin/content`, type `Garden City RubyConf` in **Title contains**,
-click **Filter**, and open the conference. It is an imported conference from
-2015, on Incoming. Copy its address, `/item/` and an id, and open it in a
-private window: "Page not found". The kernel answers 404 rather than 403, so a visitor cannot tell an
+click **Filter**, and click its title. The title opens the edit form; click the
+form's **View** tab. It is an imported conference from 2015, on Incoming. Copy
+the address, now `/item/` and an id, and open it in a private window: "Page not
+found". The kernel answers 404 rather than 403, so a visitor cannot tell an
 unpublished conference from one that was never there.
 
 Open the same address as `viewer_carol`: also not found. As `editor_alice` or
