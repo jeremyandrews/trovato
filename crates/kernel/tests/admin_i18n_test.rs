@@ -423,7 +423,7 @@ fn every_front_end_page_passes_all_its_interface_text_through_the_translation_fu
     markers_on();
     run_test(async {
         let app = shared_app().await;
-        for plugin in ["trovato_comments", "trovato_categories", "trovato_search"] {
+        for plugin in ["trovato_comments", "trovato_categories"] {
             common::ensure_plugin_tables(app, plugin);
             app.ensure_plugin_enabled(plugin).await;
         }

@@ -6553,6 +6553,14 @@ msgstr ""
 msgid "— Select operation —"
 msgstr ""
 
+#: templates/elements/item--blog.html:12
+#: templates/elements/item.html:13
+#: templates/gather/query--blog_listing.html:24
+#: templates/gather/row.html:18
+msgctxt "byline"
+msgid "by"
+msgstr ""
+
 #: templates/page.html:24
 msgctxt "navigation"
 msgid "Main"
