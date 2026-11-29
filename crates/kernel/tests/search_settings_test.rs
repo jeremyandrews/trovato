@@ -573,26 +573,49 @@ async fn embeds_from_the_queue(app: &TestApp, item_type: &str) -> bool {
 /// through the forms pipeline, and the item save path's own policy read sees
 /// it. A type the site does not have is refused and changes nothing.
 ///
-/// `conference`, not `page`: the async embed tests save pages and expect them
-/// queued, and this setting is one row for the whole test database.
+/// The type ticked is one this test makes and removes, with a name of its
+/// own: the setting is one row for the whole test database, and a type other
+/// binaries save items of (`page`, `conference`) would embed on their saves
+/// while it is ticked.
 #[test]
 fn the_embedding_policy_is_set_on_the_search_settings_screen() {
     run_test(async {
-        let _guard = SETTINGS.lock().await;
         let app = shared_app().await;
-        app.ensure_conference_type().await;
+        common::hold_until_cleanup(SETTINGS.lock().await);
+        let ty = format!("b341emb{}", &Uuid::now_v7().simple().to_string()[24..]);
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, '', true, 'Title', 'b341_test', '{}'::jsonb)",
+        )
+        .bind(&ty)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .content_types()
+            .replace(&ty, &ty, None, serde_json::json!({}))
+            .await
+            .ok();
+        app.cleanup_content_type_on_exit(&ty);
+        // Put back what was saved before, not merely delete it.
+        let before = SiteConfig::get(&app.db, "embed_policy").await.unwrap();
         defer_cleanup(move || async move {
-            let _ = SiteConfig::delete(&app.db, "embed_policy").await;
+            match before {
+                Some(value) => SiteConfig::set(&app.db, "embed_policy", value)
+                    .await
+                    .unwrap(),
+                None => {
+                    let _ = SiteConfig::delete(&app.db, "embed_policy").await;
+                }
+            }
         });
-        assert!(
-            embeds_from_the_queue(app, "conference").await,
-            "the default"
-        );
+        assert!(embeds_from_the_queue(app, &ty).await, "the default");
+        let tick = format!("&sync_{ty}=1");
 
-        let (status, html) = save_embedding(app, "&sync_conference=1").await;
+        let (status, html) = save_embedding(app, &tick).await;
         assert!(status.is_redirection(), "saved: {status}: {html}");
         assert!(
-            !embeds_from_the_queue(app, "conference").await,
+            !embeds_from_the_queue(app, &ty).await,
             "a ticked type embeds when saved"
         );
         assert!(
@@ -603,23 +626,26 @@ fn the_embedding_policy_is_set_on_the_search_settings_screen() {
         let cookies = admin_session(app).await;
         let html = body_text(get(app, &cookies, "/admin/config/search").await).await;
         let form = common::form_in(&html, "search_embedding_form").expect("the form");
+        let at = form.find(&format!(r#"name="sync_{ty}""#)).expect("the box");
+        let start = form[..at].rfind('<').unwrap();
+        let tag = &form[start..at + form[at..].find('>').unwrap()];
         assert!(
-            form.contains(r#"name="sync_conference""#) && form.contains("checked"),
-            "the form shows the saved box ticked"
+            tag.contains("checked"),
+            "the form shows the saved box ticked: {tag}"
         );
 
-        let (status, html) = save_embedding(app, "&sync_conference=1&sync_no_such_type=1").await;
+        let (status, html) = save_embedding(app, &format!("{tick}&sync_no_such_type=1")).await;
         assert!(!status.is_redirection(), "refused: {status}");
         assert!(html.contains("no longer exists"), "{html}");
         assert!(
-            !embeds_from_the_queue(app, "conference").await,
+            !embeds_from_the_queue(app, &ty).await,
             "a refused save changes nothing"
         );
 
         let (status, _) = save_embedding(app, "").await;
         assert!(status.is_redirection());
         assert!(
-            embeds_from_the_queue(app, "conference").await,
+            embeds_from_the_queue(app, &ty).await,
             "unticked, the type goes back to the queue"
         );
     });
@@ -640,15 +666,10 @@ fn saving_the_embedding_policy_requires_the_permission() {
                 &plain,
             )
             .await;
-        assert!(
-            !response.status().is_success() && !response.status().is_redirection()
-                || response.status().is_redirection()
-                    && response
-                        .headers()
-                        .get("location")
-                        .is_some_and(|l| l.to_str().unwrap_or("").starts_with("/user/login")),
-            "refused, got {}",
-            response.status()
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "refused for the permission, before any token check"
         );
         assert!(embeds_from_the_queue(app, "page").await, "nothing saved");
     });

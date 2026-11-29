@@ -216,7 +216,10 @@ replaces the old silently-swallowed embed failure. Admin surface:
 
 Async is the default for every content type. A type can opt out and keep the
 synchronous best-effort embed on the save path: the save waits for the
-embedding, and the item is a similarity candidate at once.
+embedding, and the item is normally a similarity candidate at once. If that
+embed fails it is not retried; the item shows as `failed` until a backfill.
+Either way, embedding only happens on a site with an embedding provider (set
+under **Extend > AI providers**, `/admin/system/ai-providers`) and pgvector.
 
 In the admin, go to **Configuration > Search settings** (`/admin/config/search`).
 Below the search settings, the **Embedding** section lists every content type
@@ -224,9 +227,11 @@ under **Embed when saved**. Tick the types that should embed synchronously and
 press **Save embedding setting**. It takes the `administer site` permission, as
 the rest of the page does, and applies from the next save on, on every server.
 
-For a scripted setup the same setting is the `embed_policy` variable, a file
-named `variable.embed_policy.yml` in the directory `trovato config import <dir>`
-reads, and `trovato config export` writes it from a site where it is set:
+For a scripted setup the same setting is the `embed_policy` variable: put a
+file named `variable.embed_policy.yml` in the directory you pass to
+`trovato config import <dir>`. `trovato config export` writes this file when the
+setting is set. The names are content type machine names, the ones the form
+shows in brackets:
 
 ```yaml
 key: embed_policy
@@ -235,7 +240,9 @@ value:
     - page
 ```
 
-With no types ticked (or no such file), every type embeds asynchronously.
+With no types ticked, or `sync_types: []` in the file, every type embeds
+asynchronously; so does a site where the setting was never saved. Importing a
+directory without the file leaves the saved setting as it is.
 
 ## Dead-letter queue (DLQ) observability
 

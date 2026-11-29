@@ -68,8 +68,10 @@ pub fn embedding_form(
             "By default an item's embedding, which similarity search and related content \
              use, is made from the queue after the item is saved, so saving never waits on \
              the AI provider. Tick a type to make its embedding while the item is saved \
-             instead: the save takes longer, and the item is findable by similarity at once. \
-             This only matters once an embedding provider is set under AI providers.",
+             instead: the save takes longer, and the item is normally findable by similarity \
+             at once; if that embed fails it is not retried until a backfill. This only \
+             matters on a site with an embedding provider (Extend > AI providers) and \
+             pgvector.",
         )
         .weight(0);
     for (weight, ty) in (0..).zip(types) {
@@ -101,8 +103,9 @@ fn parse_embedding_form(
     known: &[String],
 ) -> Result<EmbedPolicy, Vec<ValidationError>> {
     let mut sync_types = Vec::new();
-    for (key, _) in &posted.0 {
-        let Some(machine_name) = key.strip_prefix("sync_") else {
+    for (key, value) in &posted.0 {
+        // A ticked box posts its value, 1; anything else is not a tick.
+        let Some(machine_name) = key.strip_prefix("sync_").filter(|_| value == "1") else {
             continue;
         };
         if !known.iter().any(|k| k == machine_name) {
