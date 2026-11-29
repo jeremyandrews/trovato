@@ -338,13 +338,20 @@
                     // would send none of them, so the server would take every
                     // Preview for a Save.
                     var submitter = e.submitter || null;
+                    // In a task of its own: the editors' saves can settle in a
+                    // microtask that runs while this submission is still being
+                    // dispatched, and a requestSubmit() made then is dropped
+                    // without a word (the form is still "firing submission
+                    // events"), so the first Save did nothing.
                     var resubmit = function () {
-                        form._blockEditorSaved = true;
-                        if (typeof form.requestSubmit === 'function') {
-                            form.requestSubmit(submitter);
-                        } else {
-                            form.submit();
-                        }
+                        setTimeout(function () {
+                            form._blockEditorSaved = true;
+                            if (typeof form.requestSubmit === 'function') {
+                                form.requestSubmit(submitter);
+                            } else {
+                                form.submit();
+                            }
+                        }, 0);
                     };
                     e.preventDefault();
                     Promise.all(editors.map(function (entry) {
