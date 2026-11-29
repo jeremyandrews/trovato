@@ -46,7 +46,9 @@
 //! - an id that never changes: `urn:uuid:<item id>`, so a new URL alias does
 //!   not make every reader show old posts as new;
 //! - the absolute link, from `SITE_URL` and the row's URL alias;
-//! - the author's account name (`dc:creator`, Atom `<author>`), never an email;
+//! - the author's display name when set, else their account name
+//!   (`dc:creator`, Atom `<author>`); a login name that looks like an email is
+//!   never published, a display name the account chose always is;
 //! - every taxonomy term on the item (`<category>`);
 //! - a plain-text summary: the item's summary field when it has one, otherwise
 //!   its body with the markup stripped, cut at a word boundary;
@@ -789,8 +791,8 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     if ids.is_empty() {
         return HashMap::new();
     }
-    let rows: Result<Vec<(Uuid, i64, Option<String>)>, _> = sqlx::query_as(
-        "SELECT i.id, i.changed, COALESCE(NULLIF(btrim(u.display_name), ''), u.name) FROM item i \
+    let rows: Result<Vec<(Uuid, i64, Option<String>, Option<String>)>, _> = sqlx::query_as(
+        "SELECT i.id, i.changed, NULLIF(btrim(u.display_name), ''), u.name FROM item i \
          LEFT JOIN users u ON u.id = i.author_id \
          WHERE i.id = ANY($1)",
     )
@@ -800,12 +802,12 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     match rows {
         Ok(rows) => rows
             .into_iter()
-            .map(|(id, changed, name)| {
+            .map(|(id, changed, display_name, name)| {
                 (
                     id,
                     EntryMeta {
                         changed,
-                        author: name.and_then(|n| author_name(&n)),
+                        author: author_name(display_name.as_deref(), name.as_deref()),
                     },
                 )
             })
@@ -818,11 +820,15 @@ async fn load_entry_meta(state: &AppState, ids: &[Uuid]) -> HashMap<Uuid, EntryM
     }
 }
 
-/// The name to publish for an author: the display name when set, else the
-/// account name, unless it is empty or an email address, which a feed must
-/// never carry.
-fn author_name(name: &str) -> Option<String> {
-    let name = name.trim();
+/// The name to publish for an author: the display name when the account set
+/// one, as is, since the account chose it deliberately; otherwise the login
+/// name, unless it is empty or an email address, which a feed must never
+/// carry as a name nobody chose for that purpose.
+fn author_name(display_name: Option<&str>, name: Option<&str>) -> Option<String> {
+    if let Some(display_name) = display_name {
+        return Some(display_name.to_string());
+    }
+    let name = name.unwrap_or("").trim();
     if name.is_empty() || name.contains('@') {
         None
     } else {
@@ -1660,10 +1666,21 @@ mod tests {
     }
 
     #[test]
-    fn an_email_is_never_an_author_name() {
-        assert_eq!(author_name("someone@example.com"), None);
-        assert_eq!(author_name("  "), None);
-        assert_eq!(author_name("jeremy").as_deref(), Some("jeremy"));
+    fn a_login_name_that_looks_like_an_email_is_never_an_author_name() {
+        assert_eq!(author_name(None, Some("someone@example.com")), None);
+        assert_eq!(author_name(None, Some("  ")), None);
+        assert_eq!(author_name(None, None), None);
+        assert_eq!(author_name(None, Some("jeremy")).as_deref(), Some("jeremy"));
+    }
+
+    #[test]
+    fn a_display_name_is_published_as_is_even_with_an_at_sign() {
+        // An account chose this name deliberately; unlike a login name that
+        // happens to look like an email address, a feed must still carry it.
+        assert_eq!(
+            author_name(Some("Writer @ Home"), Some("jeremy")).as_deref(),
+            Some("Writer @ Home")
+        );
     }
 
     #[test]

@@ -361,6 +361,52 @@ fn the_feed_author_uses_the_display_name_when_set_in_rss_and_atom() {
     });
 }
 
+/// A display name the account chose deliberately, even one containing `@`,
+/// is not the email-shaped login name the feed filters out: it must still
+/// reach both feed formats, as is.
+#[test]
+fn a_display_name_containing_an_at_sign_still_reaches_both_feed_formats() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let (author_id, _) = user_holding(app, "b311feedat", &[]).await;
+        set_display_name(app, author_id, "Writer @ Home").await;
+
+        let stamp = Uuid::now_v7().simple().to_string();
+        let path = format!("/rss/b311-feed-at-{stamp}.xml");
+        let mut query = feed_query(&format!("b311_feed_at_{stamp}"), &path);
+        query.definition.filters.push(
+            serde_json::from_value(serde_json::json!({
+                "field": "title",
+                "operator": "contains",
+                "value": &stamp[8..],
+            }))
+            .expect("title filter"),
+        );
+
+        let item_id = item_by(app, author_id, &format!("B311 feed item at {stamp}")).await;
+
+        register(app, &query).await;
+        let (status, rss) = fetch_feed(app, &query, &path).await;
+        assert_eq!(status, StatusCode::OK, "{rss}");
+        assert!(
+            rss.contains("<dc:creator>Writer @ Home</dc:creator>"),
+            "RSS should carry the display name even with an '@' in it: {rss}"
+        );
+
+        let atom_path = atom_of(&path);
+        let (status, atom) = fetch_feed(app, &query, &atom_path).await;
+        assert_eq!(status, StatusCode::OK, "{atom}");
+        assert!(
+            atom.contains("<author><name>Writer @ Home</name></author>"),
+            "Atom should carry the display name even with an '@' in it: {atom}"
+        );
+
+        unregister(app, &query).await;
+        let _ = item_id;
+    });
+}
+
 #[test]
 fn the_feed_author_shows_the_login_name_when_no_display_name_is_set() {
     run_test(async {
@@ -391,6 +437,14 @@ fn the_feed_author_shows_the_login_name_when_no_display_name_is_set() {
         assert!(
             rss.contains(&format!("<dc:creator>{name}</dc:creator>")),
             "with no display name set, the login name carries exactly as before: {rss}"
+        );
+
+        let atom_path = atom_of(&path);
+        let (status, atom) = fetch_feed(app, &query, &atom_path).await;
+        assert_eq!(status, StatusCode::OK, "{atom}");
+        assert!(
+            atom.contains(&format!("<author><name>{name}</name></author>")),
+            "with no display name set, Atom's author carries the login name exactly as before: {atom}"
         );
 
         unregister(app, &query).await;
@@ -430,6 +484,50 @@ fn logged_in_as_shows_the_login_name_when_no_display_name_is_set() {
         assert!(
             html.contains(&format!("Logged in as {name}")),
             "with no display name set, the login name shows exactly as before: {html}"
+        );
+    });
+}
+
+// ─── Public profile page ──────────────────────────────────────────────────────
+
+#[test]
+fn the_public_profile_page_shows_the_display_name_when_set() {
+    run_test(async {
+        let app = shared_app().await;
+        let (target_id, _) = user_holding(app, "b311profiletarget", &[]).await;
+        set_display_name(app, target_id, "Profile Page Name").await;
+        let (_, viewer_cookies) =
+            user_holding(app, "b311profileviewer", &["access user profiles"]).await;
+
+        let (status, html) = get(app, &viewer_cookies, &format!("/user/{target_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            html.contains("<title>Profile Page Name"),
+            "the page title should carry the display name: {html}"
+        );
+        assert!(
+            html.contains("user-profile__name\">Profile Page Name<"),
+            "the heading should carry the display name, not the login name: {html}"
+        );
+    });
+}
+
+#[test]
+fn the_public_profile_page_shows_the_login_name_when_no_display_name_is_set() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b311profileplain");
+        app.create_test_user(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let target_id = common::user_id_of(app, &name).await;
+        let (_, viewer_cookies) =
+            user_holding(app, "b311profileviewer2", &["access user profiles"]).await;
+
+        let (status, html) = get(app, &viewer_cookies, &format!("/user/{target_id}")).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(
+            html.contains(&format!("user-profile__name\">{name}<")),
+            "with no display name set, the heading shows the login name exactly as before: {html}"
         );
     });
 }
@@ -559,6 +657,41 @@ fn an_imported_user_record_with_no_display_name_shows_the_login_name() {
             .expect("the account exists");
         assert_eq!(user.display_name, "");
         assert_eq!(user.shown_name(), name, "falls back to the login name");
+    });
+}
+
+/// A display name with multibyte characters is measured in characters, the
+/// same unit `VARCHAR(255)` itself counts in, not UTF-8 bytes: 128 copies of
+/// an accented letter is 128 characters but 256 bytes, and must still be
+/// accepted and stored exactly.
+#[test]
+fn an_imported_user_record_keeps_a_long_multibyte_display_name_intact() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b311importedwide");
+        delete_user_named_on_exit(app, &name);
+        let id = Uuid::now_v7();
+        let display_name: String = std::iter::repeat_n('\u{e9}', 128).collect();
+        let line = serde_json::json!({
+            "type": "user",
+            "id": id,
+            "name": name,
+            "display_name": &display_name,
+            "status": 1,
+            "created": 1_700_000_000,
+        });
+        let text = format!("{line}\n");
+
+        let report = import(&app.state, text.as_bytes(), false)
+            .await
+            .expect("the import succeeds");
+        assert_eq!(report.of("user").created, 1, "{report:?}");
+
+        let user = User::find_by_id(&app.db, id)
+            .await
+            .unwrap()
+            .expect("the account exists");
+        assert_eq!(user.display_name, display_name);
     });
 }
 
