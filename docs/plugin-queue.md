@@ -116,8 +116,9 @@ v1.
 - **Resident queue-runner (opt-in).** For sub-cron latency, enable a
   kernel-owned background task that drains on its own cadence. Once a server's
   runner is running, that server's cron drain **steps aside** (no
-  double-draining); the runner owns draining. Claims use `FOR UPDATE SKIP LOCKED`, so even overlapping drainers
-  never double-deliver beyond the at-least-once contract.
+  double-draining); the runner owns draining. Claims use `FOR UPDATE SKIP
+  LOCKED`, so even overlapping drainers never double-deliver beyond the
+  at-least-once contract.
 
 ### Enabling the resident runner
 
@@ -143,12 +144,14 @@ another site does not carry it.
 
 **Runtime behavior:** the runner is **spawned at boot only when it is on**,
 so the default deployment starts no scheduler. The runner and the cron drain
-both re-read the setting each cycle, so **turning it off** takes effect
-without a restart (the runner idles, cron resumes draining). **Turning it on**
+both re-read the setting each cycle, so **turning it off**, or changing the
+cycle, takes effect at the runner's next pass without a restart (turned off,
+the runner idles and cron resumes draining). **Turning it on**
 takes effect when each server next starts, since that is when the runner task
 is spawned. Until a server has restarted, its cron keeps draining the queue,
-so switching the runner on never leaves queued jobs waiting for nobody; the
-cron report says which state the server you are looking at is in.
+so switching the runner on never leaves queued jobs waiting for nobody. The
+cron report says which state the server that answered is in; with several
+servers behind a load balancer, each reports its own, so restart them all.
 
 **Deployment note (ops runbook).** The resident runner needs a long-lived server
 process; it participates in graceful shutdown (it drains-in-progress jobs finish,

@@ -284,7 +284,8 @@ enum ConfigAction {
 
 #[derive(Subcommand)]
 enum QueueRunnerAction {
-    /// Turn the runner on. Each server starts it when it next starts.
+    /// Turn the runner on. Each server starts it when it next starts, unless
+    /// its runner is already running (switched off since it started).
     Enable {
         /// Seconds between passes, from 1 to 3600 (default: keep the saved
         /// value, 5 when none is saved).
@@ -1818,7 +1819,6 @@ async fn find_user_and_role(
 /// status waits for a restart; everything else an import writes does not.
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
-/// `trovato cache clear`.
 /// Run a `trovato queue-runner` command: the cron report's save path
 /// ([`crate::cron::save_queue_runner_config`]), and the same site log entry.
 async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
@@ -1867,8 +1867,8 @@ async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
     println!("Resident queue runner: {}.", describe(&setting));
     if setting.enabled {
         println!(
-            "Each server starts the runner when it next starts: restart running servers \
-             for it to take effect."
+            "A server whose runner is not already running starts it when it next starts: \
+             restart those servers. Their cron keeps draining the queue until then."
         );
     } else {
         println!("Running servers stop draining within one cycle; cron drains the queue again.");
@@ -1919,6 +1919,7 @@ async fn run_locale_command(action: LocaleAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato cache clear`.
 async fn run_cache_command(action: CacheAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {

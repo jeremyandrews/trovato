@@ -336,6 +336,10 @@ pub async fn save_queue_runner_config(pool: &PgPool, config: &QueueRunnerConfig)
         .await
 }
 
+/// The task a cron run lists when it left draining to this process's
+/// resident runner.
+pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident runner";
+
 /// Whether cron leaves draining to the resident runner: only when the setting
 /// is on **and** this process's runner is running. On but not yet started (the
 /// runner is spawned at boot) is cron's to drain, or nobody would.
@@ -345,9 +349,22 @@ fn runner_owns_drain(setting_on: bool, runner_running: bool) -> bool {
 
 /// Load the resident queue runner's setting; [`CronService::queue_runner_config`]
 /// is this on the service's pool.
+///
+/// A cycle outside [`QUEUE_RUNNER_POLL_RANGE`] is read as the nearest end of
+/// it. Before B341 the row was written by hand and any number was taken (0
+/// ran as 1), so a stored value the form would now refuse must still load,
+/// and still save back, or turning the runner off would be refused for a
+/// cycle nobody asked to change.
 pub async fn load_queue_runner_config(pool: &PgPool) -> QueueRunnerConfig {
     match crate::models::SiteConfig::get(pool, QUEUE_RUNNER_CONFIG_KEY).await {
-        Ok(Some(value)) => serde_json::from_value(value).unwrap_or_default(),
+        Ok(Some(value)) => {
+            let mut config: QueueRunnerConfig = serde_json::from_value(value).unwrap_or_default();
+            config.poll_interval_secs = config.poll_interval_secs.clamp(
+                *QUEUE_RUNNER_POLL_RANGE.start(),
+                *QUEUE_RUNNER_POLL_RANGE.end(),
+            );
+            config
+        }
         Ok(None) => QueueRunnerConfig::default(),
         Err(e) => {
             warn!(error = %e, "failed to read queue_runner config; runner stays off");
@@ -1662,7 +1679,7 @@ impl CronService {
         // A config read that cannot finish counts as "runner off", the answer a
         // failed read already gives: the cron drain then runs, and the `SKIP
         // LOCKED` claims make that safe even if a runner is draining too.
-        let runner_owns_drain = bounded(
+        let cron_steps_aside = bounded(
             "queue_runner_config",
             self.task_timeout,
             &mut tasks_run,
@@ -1670,8 +1687,10 @@ impl CronService {
         )
         .await
         .is_some_and(|config| runner_owns_drain(config.enabled, self.queue_runner_running()));
-        if runner_owns_drain {
+        if cron_steps_aside {
             debug!("resident queue-runner enabled; cron skips queue drains (D-46)");
+            // Said in the run's task list, so the cron report shows who drained.
+            tasks_run.push(QUEUE_DRAIN_LEFT_TO_RUNNER.to_string());
         } else {
             if let Some(ref dispatcher) = self.tap_dispatcher
                 && dispatcher.registry().has_tap("tap_queue_worker")

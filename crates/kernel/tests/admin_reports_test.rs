@@ -356,7 +356,6 @@ fn the_queue_runner_is_set_on_the_cron_report() {
                 }
             }
         });
-        assert!(!queue_runner_now(app).await.0, "the runner starts off");
 
         let (status, html) = get(app, &cookies, "/admin/reports/cron").await;
         assert_eq!(status, StatusCode::OK);

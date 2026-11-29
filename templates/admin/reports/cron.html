@@ -65,7 +65,7 @@
     {% if queue_runner_enabled and queue_runner_running %}
     <p>{{ t(s="On: this server's runner drains queued jobs every {secs} seconds, and its cron leaves them to it.", secs=queue_runner_interval_secs) }}</p>
     {% elif queue_runner_enabled %}
-    <p>{{ t(s="Saved as on, but this server has not started the runner: it starts when the server restarts. Until then cron keeps draining queued jobs.") }}</p>
+    <p>{{ t(s="Saved as on, but this server has not started the runner: it starts when this server restarts. Until then cron keeps draining queued jobs.") }}</p>
     {% elif queue_runner_running %}
     <p>{{ t(s="Off: this server's runner is idle and queued jobs are drained at each cron run.") }}</p>
     {% else %}

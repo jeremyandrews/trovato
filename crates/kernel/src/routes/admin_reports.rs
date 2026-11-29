@@ -133,7 +133,8 @@ fn queue_runner_settings_form(config: &QueueRunnerConfig) -> crate::form::Form {
                 .description(
                     "Drains queued jobs on its own short cycle instead of at each cron run. \
                      Turning it on takes effect when each server next starts, and cron keeps \
-                     draining until then; turning it off takes effect within one cycle.",
+                     draining until then; turning it off, or changing the cycle, takes effect \
+                     at the runner's next pass.",
                 )
                 .default_value(config.enabled)
                 .weight(0),
@@ -485,7 +486,7 @@ async fn save_queue_runner_settings(
     );
     super::admin_form::submitted(&state, &user, &form_state, &posted).await;
     let message = if config.enabled && !state.cron().queue_runner_running() {
-        "Queue runner setting saved. Restart the server to start the runner; cron keeps \
+        "Queue runner setting saved. Restart each server to start its runner; cron keeps \
          draining queued jobs until then."
     } else {
         "Queue runner setting saved."

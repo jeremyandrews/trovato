@@ -165,8 +165,9 @@ the **Resident queue runner** form on **Reports > Cron**
 (`/admin/reports/cron`). Both save through the same code, which refuses a
 cycle outside 1 to 3600 seconds, and both write a `config` entry to the site
 log. `enable` without `--poll-interval-secs` keeps the saved cycle (5 seconds
-when none was saved). Each server starts the runner when it next starts, and
-its cron keeps draining the queue until then; `disable` takes effect within
+when none was saved). Each server starts the runner when it next starts
+(unless it is still running one it started with), and its cron keeps
+draining the queue until then; `disable` takes effect within
 one cycle with no restart. What the runner does:
 [Cadence: when does the queue drain?](plugin-queue.md#cadence-when-does-the-queue-drain).
 
