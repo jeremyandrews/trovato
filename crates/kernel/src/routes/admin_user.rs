@@ -43,6 +43,7 @@ const PERMISSIONS_FORM_ID: &str = "permissions_form";
 struct UserValues {
     name: String,
     mail: String,
+    display_name: String,
     is_admin: bool,
     status: bool,
     notify: bool,
@@ -62,6 +63,11 @@ impl UserValues {
             // Trimmed here, so the duplicate check and the save see the
             // same address.
             mail: posted.get("mail").unwrap_or_default().trim().to_string(),
+            display_name: posted
+                .get("display_name")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             is_admin: posted.contains("is_admin"),
             status: posted.contains("status"),
             notify: posted.contains("notify"),
@@ -320,13 +326,13 @@ fn user_form(
         })
         .attribute("autocomplete", "new-password")
         .attribute("minlength", "12")
-        .weight(2);
+        .weight(3);
     if editing.is_none() {
         password = password.required();
     }
     let mut status = FormElement::fieldset()
         .title("Status and permissions")
-        .weight(3)
+        .weight(4)
         .child(
             "status",
             FormElement::checkbox()
@@ -374,6 +380,18 @@ fn user_form(
                 .weight(0),
         )
         .element(
+            "display_name",
+            FormElement::textfield()
+                .title("Display name")
+                .description(
+                    "Shown to readers in place of the username (item bylines, comments, \
+                     feeds). Leave blank to show the username.",
+                )
+                .default_value(values.display_name.clone())
+                .attribute("maxlength", "255")
+                .weight(1),
+        )
+        .element(
             "mail",
             FormElement::input("email")
                 .title("Email")
@@ -381,7 +399,7 @@ fn user_form(
                 .default_value(values.mail.clone())
                 .attribute("autocomplete", "email")
                 .attribute("spellcheck", "false")
-                .weight(1),
+                .weight(2),
         )
         .element("password", password)
         .element("status_and_permissions", status);
@@ -392,7 +410,7 @@ fn user_form(
         let mut fieldset = FormElement::fieldset()
             .title("Roles")
             .description("A role grants its permissions to every user who holds it.")
-            .weight(4)
+            .weight(5)
             .child(
                 "see_permissions",
                 FormElement::markup(links.see_permissions).weight(0),
@@ -537,15 +555,18 @@ async fn words(
 /// and with `trovato user create`. A name is required; an email address is
 /// not (an account with none logs in by name, and anything that would mail it
 /// simply does not), but when one is given it may not belong to another
-/// account (compared case-insensitively). A `password` of `None` is an
-/// account created with no password at all (`--no-password`); `Some` is
-/// checked by [`validate_password`]. Messages that name a value are in
-/// `admin`'s admin language.
+/// account (compared case-insensitively). `display_name` is checked by
+/// [`super::helpers::validate_display_name`] but never compared against other
+/// accounts: it names nobody. A `password` of `None` is an account created
+/// with no password at all (`--no-password`); `Some` is checked by
+/// [`validate_password`]. Messages that name a value are in `admin`'s admin
+/// language.
 pub(crate) async fn new_account_problems(
     state: &AppState,
     admin: Option<&crate::models::User>,
     name: &str,
     mail: &str,
+    display_name: &str,
     password: Option<&str>,
 ) -> Vec<ValidationError> {
     // The address is saved trimmed, so it is checked trimmed.
@@ -554,6 +575,10 @@ pub(crate) async fn new_account_problems(
 
     if name.trim().is_empty() {
         errors.push(ValidationError::field("name", "Username is required."));
+    }
+
+    if let Err(msg) = super::helpers::validate_display_name(display_name.trim()) {
+        errors.push(ValidationError::field("display_name", msg));
     }
 
     if let Some(password) = password
@@ -655,6 +680,7 @@ async fn add_user_submit(
         Some(&current_user),
         &values.name,
         &values.mail,
+        &values.display_name,
         Some(password.as_str()),
     )
     .await;
@@ -691,6 +717,7 @@ async fn add_user_submit(
         // superuser. Checked on the field rather than the route so that
         // managing ordinary users stays delegable.
         is_admin: values.is_admin && current_user.is_admin,
+        display_name: values.display_name.clone(),
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -842,6 +869,7 @@ async fn edit_user_form(
     let values = UserValues {
         name: target_user.name.clone(),
         mail: target_user.mail.clone(),
+        display_name: target_user.display_name.clone(),
         is_admin: target_user.is_admin,
         status: target_user.status == 1,
         notify: false,
@@ -914,6 +942,10 @@ async fn edit_user_submit(
             && let Err(msg) = validate_password(&password)
         {
             errors.push(ValidationError::field("password", msg));
+        }
+
+        if let Err(msg) = super::helpers::validate_display_name(&values.display_name) {
+            errors.push(ValidationError::field("display_name", msg));
         }
     }
 
@@ -998,6 +1030,7 @@ async fn edit_user_submit(
         timezone: None,
         language: None,
         data: None,
+        display_name: Some(values.display_name.clone()),
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;

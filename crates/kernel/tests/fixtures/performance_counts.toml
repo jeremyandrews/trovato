@@ -441,9 +441,9 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 1
 sql = "select * from users where lower(mail) = lower($?)"
 
-["admin_user_edit.admin.post".statements."update:users:1f87c5c0"]
+["admin_user_edit.admin.post".statements."update:users:a2af4bfa"]
 count = 1
-sql = "update users set name = $?, mail = $?, is_admin = $?, status = $? from (select id, name, mail, status, is_admin from users where id = $? for update) as before where users.id = before.id returning users.*, before.name as before_name, before.mail as before_mail, before.status as before_status, before.is_admin as before_is_admin"
+sql = "update users set name = $?, mail = $?, is_admin = $?, status = $?, display_name = $? from (select id, name, mail, status, is_admin from users where id = $? for update) as before where users.id = before.id returning users.*, before.name as before_name, before.mail as before_mail, before.status as before_status, before.is_admin as before_is_admin"
 
 ["api_token_create.user.post"]
 queries = 3
@@ -763,9 +763,9 @@ sql = "commit"
 count = 1
 sql = "select id, label from category_tag where id = any($?)"
 
-["feed.anonymous.cold".statements."select:item:e98f7758"]
+["feed.anonymous.cold".statements."select:item:076749da"]
 count = 1
-sql = "select i.id, i.changed, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
+sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
 
 ["feed.anonymous.cold".statements."select:role_permissions:fd553152"]
 count = 1
@@ -821,9 +821,9 @@ sql = "commit"
 count = 1
 sql = "select id, label from category_tag where id = any($?)"
 
-["feed.anonymous.warm".statements."select:item:e98f7758"]
+["feed.anonymous.warm".statements."select:item:076749da"]
 count = 1
-sql = "select i.id, i.changed, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
+sql = "select i.id, i.changed, nullif(btrim(u.display_name), ?) as display_name, u.name from item i left join users u on u.id = i.author_id where i.id = any($?)"
 
 ["feed.anonymous.warm".statements."select:select:0e348cbb"]
 count = 1
@@ -1437,9 +1437,9 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)"
 
-["registration_form.anonymous.post".statements."insert:users:de951367"]
+["registration_form.anonymous.post".statements."insert:users:34960b78"]
 count = 1
-sql = "insert into users (id, name, pass, mail, is_admin, status) values ($?) returning *"
+sql = "insert into users (id, name, pass, mail, is_admin, status, display_name) values ($?) returning *"
 
 ["registration_form.anonymous.post".statements."select:access_rule:f9b8c6cf"]
 count = 3
@@ -1663,9 +1663,9 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)"
 
-["signup.anonymous.post".statements."insert:users:de951367"]
+["signup.anonymous.post".statements."insert:users:34960b78"]
 count = 1
-sql = "insert into users (id, name, pass, mail, is_admin, status) values ($?) returning *"
+sql = "insert into users (id, name, pass, mail, is_admin, status, display_name) values ($?) returning *"
 
 ["signup.anonymous.post".statements."select:access_rule:f9b8c6cf"]
 count = 3

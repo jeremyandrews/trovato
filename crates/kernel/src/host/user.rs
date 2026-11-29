@@ -40,6 +40,9 @@ pub const MAX_PREFIX_RESULTS: i64 = 10;
 struct PublicUser {
     id: uuid::Uuid,
     name: String,
+    /// Shown to readers in place of `name`, when set. Never `name` itself:
+    /// a plugin that needs the account's identifier still reads `name`.
+    display_name: String,
     #[sqlx(try_from = "i16")]
     #[serde(serialize_with = "serialize_status")]
     status: Status,
@@ -99,7 +102,7 @@ pub async fn load_users_json<'e>(
         .map_err(|_| host_errors::ERR_USER_IDS_INVALID)?;
 
     let users = sqlx::query_as::<_, PublicUser>(
-        "SELECT id, name, status, timezone, language, created \
+        "SELECT id, name, display_name, status, timezone, language, created \
          FROM users WHERE id = ANY($1)",
     )
     .bind(&ids)
@@ -160,7 +163,7 @@ pub async fn find_user_by_name_json<'e>(
     }
 
     let user = sqlx::query_as::<_, PublicUser>(
-        "SELECT id, name, status, timezone, language, created \
+        "SELECT id, name, display_name, status, timezone, language, created \
          FROM users WHERE LOWER(name) = LOWER($1)",
     )
     .bind(name)
@@ -197,7 +200,7 @@ pub async fn find_users_by_name_prefix_json<'e>(
     let pattern = format!("{}%", escape_like_prefix(prefix));
 
     let users = sqlx::query_as::<_, PublicUser>(
-        "SELECT id, name, status, timezone, language, created \
+        "SELECT id, name, display_name, status, timezone, language, created \
          FROM users WHERE LOWER(name) LIKE LOWER($1) ESCAPE '\\' \
          ORDER BY LOWER(name) LIMIT $2",
     )

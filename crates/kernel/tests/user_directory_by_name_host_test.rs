@@ -147,9 +147,17 @@ async fn no_private_field_is_ever_returned() {
         .collect();
     assert_eq!(
         keys,
-        ["created", "id", "language", "name", "status", "timezone"]
-            .into_iter()
-            .collect(),
+        [
+            "created",
+            "display_name",
+            "id",
+            "language",
+            "name",
+            "status",
+            "timezone"
+        ]
+        .into_iter()
+        .collect(),
         "{exact}"
     );
 }

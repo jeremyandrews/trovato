@@ -74,6 +74,9 @@
   - text: Username (required)
   - paragraph: The unique username for this account.
   - textbox "Username (required)"
+  - text: Display name
+  - paragraph: Shown to readers in place of the username (item bylines, comments, feeds). Leave blank to show the username.
+  - textbox "Display name"
   - text: Email
   - paragraph: Without an address this account cannot reset its password by email.
   - textbox "Email"

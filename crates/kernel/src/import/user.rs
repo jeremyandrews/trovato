@@ -3,7 +3,9 @@
 //! Checked as the admin "Add user" form and `trovato user create` check an
 //! account (`routes::admin_user::new_account_problems`): a name is required,
 //! an email address is not, and whichever of them is given may not belong to
-//! another account, ignoring case. A password arrives only as a hash, and
+//! another account, ignoring case. `display_name` is optional and never
+//! unique: it names nobody, it only shows a reader a name in place of
+//! `name`. A password arrives only as a hash, and
 //! only as an Argon2 PHC string, the one format
 //! `User::verify_password` accepts; anything else is refused, never stored,
 //! and never echoed. No `tap_user_register`: a migrated account gets no
@@ -43,6 +45,7 @@ fn is_verifiable_hash(hash: &str) -> bool {
 struct StoredUser {
     name: String,
     mail: String,
+    display_name: String,
     status: i16,
     created: i64,
     pass: String,
@@ -66,11 +69,15 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     require_id(r.id, "id")?;
     let name = r.name.trim().to_string();
     let mail = r.mail.trim().to_string();
+    let display_name = r.display_name.trim().to_string();
     if name.is_empty() {
         anyhow::bail!("Username is required.");
     }
     if name.chars().count() > MAX_LENGTH || mail.chars().count() > MAX_LENGTH {
         anyhow::bail!("name and mail are at most {MAX_LENGTH} characters");
+    }
+    if let Err(msg) = crate::routes::helpers::validate_display_name(&display_name) {
+        anyhow::bail!("{msg}");
     }
     let status = r.status.unwrap_or(1);
     super::require_flag(status, "status")?;
@@ -86,8 +93,8 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     }
 
     let stored: Option<StoredUser> = sqlx::query_as(
-        "SELECT name, mail, status, extract(epoch FROM created)::bigint AS created, pass \
-         FROM users WHERE id = $1 FOR UPDATE",
+        "SELECT name, mail, display_name, status, extract(epoch FROM created)::bigint AS created, \
+         pass FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(r.id)
     .fetch_optional(&mut *run.tx)
@@ -143,6 +150,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     let wanted = StoredUser {
         name,
         mail,
+        display_name,
         status,
         created: r.created,
         pass,
@@ -163,7 +171,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     if stored.is_some() {
         sqlx::query(
             "UPDATE users SET name = $2, mail = $3, status = $4, created = to_timestamp($5), \
-             pass = $6 WHERE id = $1",
+             pass = $6, display_name = $7 WHERE id = $1",
         )
         .bind(r.id)
         .bind(&wanted.name)
@@ -171,13 +179,14 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .bind(wanted.status)
         .bind(wanted.created as f64)
         .bind(&wanted.pass)
+        .bind(&wanted.display_name)
         .execute(&mut *run.tx)
         .await
         .context("failed to update the user")?;
     } else {
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
-             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6))",
+            "INSERT INTO users (id, name, pass, mail, is_admin, status, created, display_name) \
+             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6), $7)",
         )
         .bind(r.id)
         .bind(&wanted.name)
@@ -185,6 +194,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .bind(&wanted.mail)
         .bind(wanted.status)
         .bind(wanted.created as f64)
+        .bind(&wanted.display_name)
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the user")?;
