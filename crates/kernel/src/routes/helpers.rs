@@ -994,6 +994,22 @@ pub fn validate_username(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validate an account's display name: `name` trimmed, as it is stored.
+///
+/// Empty is always valid (it means "not set"); otherwise at most 255
+/// characters and no control characters, the same shape a username's own
+/// check gives a theme to rely on. The limit counts characters, not bytes,
+/// matching `VARCHAR(255)`, which Postgres also counts in characters.
+pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
+    if name.chars().count() > 255 {
+        return Err("Display name must be 255 characters or fewer.");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("Display name may not contain control characters.");
+    }
+    Ok(())
+}
+
 /// Require an authenticated, active **admin** user for JSON API endpoints.
 ///
 /// `401` when nobody is signed in, `403` when the signed-in user is not an
@@ -1545,6 +1561,17 @@ mod tests {
             html_escape("<script>alert('xss')</script>"),
             "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn display_name_length_counts_characters_not_bytes() {
+        // 128 copies of 'e' with an acute accent: 256 UTF-8 bytes but 128
+        // characters, well under the 255 character limit `VARCHAR(255)`
+        // itself counts in.
+        let name: String = std::iter::repeat_n('\u{e9}', 128).collect();
+        assert_eq!(validate_display_name(&name), Ok(()));
+        let too_long: String = std::iter::repeat_n('\u{e9}', 256).collect();
+        assert!(validate_display_name(&too_long).is_err());
     }
 
     fn headers_with_content_type(value: &str) -> axum::http::HeaderMap {

@@ -89,7 +89,7 @@ async fn resolve_author(state: &AppState, author_id: Uuid) -> Option<AuthorRespo
         .remove(&author_id)
         .map(|user| AuthorResponse {
             id: user.id,
-            name: user.name,
+            name: user.shown_name().to_string(),
         })
 }
 
@@ -2620,7 +2620,7 @@ async fn list_items_api(
                     author_id,
                     AuthorResponse {
                         id: user.id,
-                        name: user.name,
+                        name: user.shown_name().to_string(),
                     },
                 );
             }

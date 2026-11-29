@@ -344,7 +344,7 @@ async fn list_item_comments(
             } else if let Ok(Some(user)) = state.users().find_by_id(comment.author_id).await {
                 let info = AuthorInfo {
                     id: user.id,
-                    name: user.name.clone(),
+                    name: user.shown_name().to_string(),
                 };
                 author_cache.insert(comment.author_id, info.clone());
                 Some(info)
@@ -722,7 +722,7 @@ async fn create_comment_inner(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     // Notify the content author, but only if this comment is visible. A comment
@@ -832,7 +832,7 @@ async fn get_comment(
             .flatten()
             .map(|u| AuthorInfo {
                 id: u.id,
-                name: u.name,
+                name: u.shown_name().to_string(),
             })
     } else {
         None
@@ -948,7 +948,7 @@ async fn update_comment(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     let body_html = render_comment_body(&comment);
@@ -1155,7 +1155,7 @@ pub(crate) async fn render_thread(
             if may_read_profiles && user.is_active() && !user.is_anonymous() {
                 linked.insert(user.id);
             }
-            names.insert(comment.author_id, user.name);
+            names.insert(comment.author_id, user.shown_name().to_string());
         }
     }
 
@@ -1302,7 +1302,7 @@ async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Va
         .await
         .ok()
         .flatten()
-        .map(|u| u.name);
+        .map(|u| u.shown_name().to_string());
     serde_json::json!({
         "id": comment.id,
         "created": comment.created,
