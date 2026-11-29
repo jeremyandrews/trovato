@@ -239,6 +239,18 @@ access-checked URL ever reach either template: no mail address, no other
 `User` field, and no distinction between a login name and a display name (the
 kernel has one name, not two).
 
+### Every Item Row and Search Result Carries `url`
+
+Every item row a gather returns, and every row `templates/search.html` lists,
+carries `url`: its URL alias when it has one, `/item/{id}` otherwise, already
+prefixed for the page's language. Both are resolved by the same helper,
+[`UrlAlias::canonical_urls_for_ids`], once for the whole page of rows or
+results, never one lookup per row. A theme must link `row.url` or
+`result.url` and never build `/item/{id}` itself: that address works, but it
+throws away the friendly one the site actually wants shown, and it leaves the
+language prefix for the template to get wrong. `id` stays on the row too, for
+a theme that needs it for something other than the link.
+
 ### Plugin Output on the Item Template
 
 An item template gets two strings of rendered HTML:

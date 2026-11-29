@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use tower_sessions::Session;
 
+use crate::models::UrlAlias;
 use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{read_stages, session_stage};
 use crate::state::AppState;
@@ -63,9 +64,10 @@ pub const SEARCH_FORM_ID: &str = "search_form";
 /// saves nothing.
 pub fn search_form(field: crate::form::FormElement) -> crate::form::Form {
     use crate::form::{Form, FormElement};
+    let action = format!("{}/search", crate::i18n::request_language_prefix());
     Form::new(SEARCH_FORM_ID)
         .method("get")
-        .action("/search")
+        .action(action)
         .element("q", field.weight(0))
         .element("op", FormElement::submit("Search").weight(1))
 }
@@ -150,6 +152,21 @@ pub struct SearchResultJson {
     pub url: String,
 }
 
+/// A search result as the HTML page's template sees it: [`crate::search::SearchResult`]
+/// plus `url`, the item's canonical address — its alias when it has one,
+/// `/item/{id}` otherwise, both prefixed for the page's language — resolved
+/// once for the whole page of results
+/// ([`UrlAlias::canonical_urls_for_ids`]), never one lookup per result.
+#[derive(Debug, Serialize)]
+struct SearchResultView {
+    id: Uuid,
+    item_type: String,
+    title: String,
+    rank: f32,
+    snippet: Option<String>,
+    url: String,
+}
+
 /// HTML search page.
 async fn search_html(
     State(state): State<AppState>,
@@ -199,6 +216,32 @@ async fn search_html(
     // Calculate pagination
     let total_pages = (results.total + limit - 1) / limit;
 
+    // Each result's address: its alias when it has one, `/item/{id}`
+    // otherwise, one query for the whole page of results (never one per
+    // result), the same resolver `resolve_row_urls` already uses for a
+    // gather row.
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let ids: Vec<String> = results.results.iter().map(|r| r.id.to_string()).collect();
+    let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &stage_ids, &language).await;
+    let result_views: Vec<SearchResultView> = results
+        .results
+        .into_iter()
+        .map(|r| {
+            let url = urls
+                .get(&r.id.to_string())
+                .cloned()
+                .unwrap_or_else(|| format!("/item/{}", r.id));
+            SearchResultView {
+                id: r.id,
+                item_type: r.item_type,
+                title: r.title,
+                rank: r.rank,
+                snippet: r.snippet,
+                url,
+            }
+        })
+        .collect();
+
     // The search box again, through the form pipeline.
     let form = search_form(
         crate::form::FormElement::input("search")
@@ -219,7 +262,7 @@ async fn search_html(
     context.insert("query", &query);
     // Each snippet is already HTML, escaped exactly once by
     // `crate::search::snippet::render`; the template prints it `| safe`.
-    context.insert("results", &results.results);
+    context.insert("results", &result_views);
     let total = results.total;
     context.insert("total", &total);
     // A query with no word left to search for (`a`, `it's`, `&`): the page
