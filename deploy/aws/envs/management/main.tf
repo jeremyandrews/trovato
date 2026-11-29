@@ -155,7 +155,7 @@ resource "aws_identitystore_user" "admin" {
   }
 }
 
-# Admin in the workload accounts, four-hour sessions.
+# Admin in the management and workload accounts, four-hour sessions.
 resource "aws_ssoadmin_permission_set" "admin" {
   name             = "TrovatoAdmin"
   instance_arn     = local.sso_instance_arn
@@ -182,13 +182,17 @@ resource "aws_ssoadmin_managed_policy_attachment" "auditor" {
 }
 
 locals {
-  workload_accounts = merge(
+  # The admins are admins here too: envs/management and envs/log-archive are
+  # applied from a session in this account (README, step 5), so that after
+  # the bootstrap user is deleted no one needs root for routine changes.
+  admin_accounts = merge(
+    { management = data.aws_caller_identity.current.account_id },
     { prod_eu = aws_organizations_account.prod_eu.id },
     var.account_emails.scratch == "" ? {} : { scratch = aws_organizations_account.scratch[0].id },
   )
   admin_assignments = {
-    for pair in setproduct(keys(var.admins), keys(local.workload_accounts)) :
-    "${pair[0]}-${pair[1]}" => { user = pair[0], account = local.workload_accounts[pair[1]] }
+    for pair in setproduct(keys(var.admins), keys(local.admin_accounts)) :
+    "${pair[0]}-${pair[1]}" => { user = pair[0], account = local.admin_accounts[pair[1]] }
   }
 }
 

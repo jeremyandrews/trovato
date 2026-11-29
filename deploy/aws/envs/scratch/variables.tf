@@ -57,3 +57,9 @@ variable "morning_emails" {
   type    = list(string)
   default = []
 }
+
+variable "kubernetes_version" {
+  description = "The cluster's minor version: raised one minor at a time, scratch first (README, Upgrading Kubernetes)."
+  type        = string
+  default     = "1.35"
+}

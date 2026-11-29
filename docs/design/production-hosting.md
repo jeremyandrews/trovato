@@ -486,10 +486,10 @@ store.
      so every such call pages (`smtp-key-used-on-an-api`, in the home region
      and in us-east-1 for IAM and sign-in). Bounce and complaint rates are
      morning items (part 3).
-  3. *Rotated.* Every 90 days, and at once after any page in (2): README,
-     Rotating the SMTP key, has the literal commands (a second key, the
-     derived password into `trovato/shared/mail`, a rollout of every site,
-     the old key deleted). The `CreateAccessKey` by an admin is a morning
+  3. *Rotated.* Every 90 days, and at once after any page in (2), by
+     `deploy/aws/scripts/rotate-smtp-key.sh` (README, Rotating the SMTP
+     key): a second key, the derived password into `trovato/shared/mail`,
+     each site synced and rolled, then the old key deleted. The `CreateAccessKey` by an admin is a morning
      item, as any IAM change by an operator is.
 - **Rotation in one command with no downtime** (`deploy/aws/scripts/rotate-secrets.sh`,
   part 3), every secret in turn:

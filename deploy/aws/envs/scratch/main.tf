@@ -64,5 +64,6 @@ module "install" {
   cloudflare_ipv6      = var.cloudflare_ipv6
   origin_checker_cidrs = var.origin_checker_cidrs
   page_emails          = var.page_emails
+  kubernetes_version   = var.kubernetes_version
   morning_emails       = var.morning_emails
 }
