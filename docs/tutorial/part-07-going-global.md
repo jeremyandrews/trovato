@@ -138,15 +138,10 @@ to it, so type the address:
 Each row has the conference's start date, stage, language, a **Translate into
 it** link and an AI draft column. The list holds upcoming conferences, ordered
 by start date, 50 to a page, so EuroRust 2027, in October, is near the bottom.
-Go straight to its translate screen instead. You found its id in Part 6:
-
-```bash
-docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
-  "select id from item where type = 'conference' and title = 'EuroRust 2027'"
-```
-
-Open `http://localhost:3000/admin/content/<that id>/translate/it`. **Translation
-(it): EuroRust 2027** has one box per text field of the conference, each with
+Go straight to its translate screen instead. You found its id in Part 6, from
+`/admin/content`'s edit link; open
+`http://localhost:3000/admin/content/<that id>/translate/it`.
+**Translation (it): EuroRust 2027** has one box per text field of the conference, each with
 its English under it as "Original: ..." (or "The original is empty."). Fill
 in four:
 
