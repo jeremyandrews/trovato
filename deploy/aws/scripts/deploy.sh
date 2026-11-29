@@ -7,6 +7,7 @@
 # Needs kubectl and a kubeconfig for the cluster, nothing else: no AWS CLI,
 # no console, no provider API (decision 8). Works with the break-glass
 # kubeconfig too.
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need kubectl awk
 

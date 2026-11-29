@@ -1,4 +1,4 @@
-# Settings that are not secret.
+# Settings that are not secret (the SMTP credentials are in the Secret).
 apiVersion: v1
 kind: ConfigMap
 metadata:

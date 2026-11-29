@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+#
+# The infrastructure checks (BG16; CI: the Infrastructure job), runnable on a
+# laptop with tofu, kubeconform, shellcheck and Docker:
+#
+#   1. tofu fmt -check over deploy/aws;
+#   2. tofu validate in every environment and in bootstrap (no backend, no
+#      credentials: nothing is planned or applied);
+#   3. tflint with the AWS ruleset over every environment and module;
+#   4. trivy config over deploy/aws: zero findings of any severity; an
+#      accepted one is ignored in place with its reason (#trivy:ignore);
+#   5. one site's manifests rendered from a fixture of `tofu output` and the
+#      platform manifests, through kubeconform;
+#   6. shellcheck over deploy/aws/scripts;
+#   7. no static AWS key in a workflow, every base image pinned by digest.
+#
+#   ./scripts/ci-infra-check.sh
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+AWS="$ROOT/deploy/aws"
+TOFU="${TOFU:-tofu}"
+KUBECONFORM="${KUBECONFORM:-kubeconform}"
+TFLINT_IMAGE="ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc"
+TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+step() { echo; echo "== $*"; }
+
+step "tofu fmt -check"
+"$TOFU" -chdir="$AWS" fmt -check -recursive -diff
+
+for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
+    step "tofu validate $dir"
+    "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
+    "$TOFU" -chdir="$AWS/$dir" validate
+done
+
+step "tflint"
+cat >"$WORK/tflint.sh" <<'SH'
+set -e
+tflint --init --config /data/.tflint.hcl >/dev/null
+status=0
+for d in bootstrap envs/* modules/*; do
+    echo "-- $d"
+    tflint --chdir="$d" --config /data/.tflint.hcl || status=1
+done
+exit $status
+SH
+docker run --rm -e GITHUB_TOKEN="${GITHUB_TOKEN:-}" -v "$AWS":/data -v "$WORK/tflint.sh":/run.sh:ro \
+    -w /data --entrypoint /bin/sh "$TFLINT_IMAGE" /run.sh
+
+step "trivy config (zero findings)"
+docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
+    --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' .
+
+step "kubeconform: one rendered site and the platform"
+INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
+    bash "$AWS/scripts/render-site.sh" trovato-rs \
+    "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))"
+# The CRDs (ExternalSecret, NodePool, NodeClass, IngressClassParams) have no
+# published schema in kubeconform's default location; they are skipped and
+# counted, the core kinds are checked strictly.
+"$KUBECONFORM" -strict -summary -ignore-missing-schemas \
+    "$WORK"/sites/trovato-rs/*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml
+
+step "shellcheck deploy/aws/scripts"
+shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh
+
+step "no static AWS key, pinned base images"
+"$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+"$ROOT/scripts/ci-check-pinned-images.sh"
+
+echo
+echo "infrastructure checks passed"

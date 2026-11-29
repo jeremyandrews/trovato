@@ -28,6 +28,8 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
+        # Always repository@sha256:digest (deploy.sh); no CPU limit, the Job runs
+        # minutes per release (deploy/aws/.trivyignore.yaml).
         - name: migrate
           image: ${IMAGE}
           command: ["./trovato", "migrate", "--lock-timeout", "10"]

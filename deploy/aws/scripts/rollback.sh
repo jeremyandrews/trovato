@@ -7,6 +7,7 @@
 #   deploy/aws/scripts/rollback.sh <site> <image@sha256:digest> # a named image
 #
 # kubectl and a kubeconfig only (decision 8).
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need kubectl
 

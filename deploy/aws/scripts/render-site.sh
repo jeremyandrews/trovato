@@ -7,6 +7,7 @@
 # (README, Adding a site). The output is committed; it holds no secret.
 # Needs tofu and AWS credentials (it reads the state). deploy.sh and
 # rollback.sh do not: they use the committed files.
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu jq awk
 

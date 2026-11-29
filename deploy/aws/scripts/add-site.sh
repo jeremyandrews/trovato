@@ -8,6 +8,7 @@
 # Safe to run again: secrets with a value are kept, the database step
 # creates only what is missing, manifests are applied, and the release is
 # deployed by deploy.sh. Needs tofu, aws, kubectl, jq, openssl and curl.
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu aws kubectl jq openssl curl awk
 

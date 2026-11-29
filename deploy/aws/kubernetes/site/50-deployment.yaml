@@ -45,6 +45,10 @@ spec:
               app.kubernetes.io/name: trovato
               app.kubernetes.io/component: server
       containers:
+        # Always repository@sha256:digest (render-site.sh and deploy.sh refuse a
+        # tag). No CPU limit, deliberately: a limit throttles a pod that could use
+        # an idle core; requests size the nodes and the autoscaler adds pods.
+        # (deploy/aws/.trivyignore.yaml)
         - name: trovato
           image: ${IMAGE}
           ports:

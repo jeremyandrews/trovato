@@ -9,6 +9,7 @@
 # the profile), applies in two steps so the database fails over once and is
 # never rebooted as a single instance, then sets every site's replica range.
 # No data is touched. Needs tofu, aws, kubectl and jq.
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu aws kubectl jq
 

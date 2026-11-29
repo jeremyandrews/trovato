@@ -6,6 +6,7 @@
 # rotation script (decision 6).
 #
 #   deploy/aws/scripts/init-secrets.sh
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu aws jq openssl
 

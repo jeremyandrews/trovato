@@ -6,6 +6,7 @@
 #   deploy/aws/scripts/platform.sh
 #
 # Safe to run again. Needs tofu, aws, kubectl, helm and curl.
+# shellcheck source=lib.sh
 source "$(dirname "$0")/lib.sh"
 need tofu aws kubectl helm jq curl awk
 
