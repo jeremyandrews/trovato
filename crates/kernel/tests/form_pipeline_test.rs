@@ -2407,18 +2407,28 @@ fn a_signed_in_page_view_saves_no_log_out_state() {
     run(|app| async move {
         let (_, cookies) = admin(app, "logout_no_state").await;
         let ip = common::test_ip_for("logout_no_state");
+        // Counted before and after, so rows an older build left in a reused
+        // database do not count against this one.
+        let saved = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM form_state_cache \
+                 WHERE form_id IN ('site_logout_form', 'dashboard_logout_form')",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        let before = saved().await;
         let (_, html) = visit(app, &cookies, "/user/profile", &ip).await;
+        let (_, dashboard) = visit(app, &cookies, "/admin", &ip).await;
         let form = common::form_in(&html, "site_logout_form").expect("the header's log out form");
         assert!(common::input_value_in(form, "_token").is_some(), "{form}");
         assert!(!form.contains("_form_build_id"), "{form}");
-        let saved: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM form_state_cache \
-             WHERE form_id IN ('site_logout_form', 'dashboard_logout_form')",
-        )
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
-        assert_eq!(saved, 0, "no log out form saves state");
+        assert!(
+            common::form_in(&dashboard, "dashboard_logout_form").is_some(),
+            "the dashboard's log out form"
+        );
+        assert_eq!(saved().await, before, "no log out form saves state");
     });
 }
 
