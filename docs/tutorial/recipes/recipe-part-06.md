@@ -1,8 +1,8 @@
-# Recipe: Part 6 — Community & Plugin Communication
+# Recipe: Part 6: Community
 
 > **Synced with:** `docs/tutorial/part-06-community.md`
-> **Sync hash:** 2947e7e2
-> **Last verified:** 2026-03-15
+> **Sync hash:** 81f21688
+> **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
 
@@ -10,352 +10,209 @@
 
 ## Prerequisites
 
-- Parts 1–5 must be completed (forms, block editor, ritrovo_access plugins).
-- Check `TOOLS.md` for server start commands, database connection, admin credentials, plugin build commands.
-- Database backup recommended:
+- Parts 1 to 5 finished. `admin` / `ritrovo-tutorial-pw` and `viewer_carol` / `ritrovo-viewer-demo` exist.
+- Kernel `ghcr.io/jeremyandrews/trovato:nightly-f3daf40`; Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`.
+- A browser that can create a passkey.
+- Keep `admin` signed in in the normal window. Use a private window for the attendee and the others.
+- Registration allows 3 attempts an hour from one address; a failed validation counts as one.
 
-```bash
-$(brew --prefix libpq)/bin/pg_dump \
-  postgres://trovato:trovato@localhost:5432/trovato \
-  -Fc -f backups/pre-part-06-$(date +%Y%m%d).dump
+---
+
+## Step 1: Choose who may register
+
+`[UI]` As `admin`, open **Configuration > Site settings** (`/admin/config/site`). In **User registration**, select **Visitors, but administrator approval is required** and click **Save settings**. Leave **Notify admin when new users register** off.
+
+**Verify:** **Open** was selected before the change. The message is:
+
+```text
+Done: Settings saved successfully.
 ```
 
 ---
 
-## Step 1: Threaded Comments
+## Step 2: Register as an attendee
 
-### 1.1 Understand Comment Model
+`[UI]` In the private window, open <http://localhost:3000/user/register>. Under **Create new account**:
 
-`[REFERENCE]` Key concepts:
-- Comments are items with type `comment` (same table, same access control, same revisions)
-- Three fields: `field_body` (TextValue, `filtered_html`), `field_conference` (RecordReference to parent), `field_parent` (RecordReference to self, nullable for top-level)
-- Threading via recursive CTE query on `field_parent` self-reference
-- `sort_path` array in CTE ensures chronological ordering within thread branches
-- `depth` column controls indentation in template
+| Field | Value |
+| :- | :- |
+| Username | `attendee_dan` |
+| Email address | `dan@attendee.example` |
+| Password | `dan-attendee-pw-2026` |
+| Confirm password | `dan-attendee-pw-2026` |
 
-### 1.2 Verify Comment Type Exists
+Click **Create new account**.
 
-`[CLI]`
+**Verify:**
 
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM item WHERE type = 'comment';"
-# 0 (no comments yet — will be created by users)
-```
+> Thank you for applying for an account. Your account is currently pending approval by the site administrator.
 
-### 1.3 Verify Comment Permissions
+`[UI]` Try to sign in as `attendee_dan` at `/user/login`.
 
-`[CLI]`
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT DISTINCT permission FROM role_permissions WHERE permission LIKE '%comment%' ORDER BY permission;"
-```
-
-**Verify:** `edit any comments`, `edit own comments`, `post comments` present (declared by `ritrovo_access` plugin from Part 5).
-
-### 1.4 Test Comment Posting
-
-`[UI-ONLY]` Navigate to a conference detail page as editor_alice:
-1. Scroll to the comment section below the conference content
-2. Enter a comment in the body field
-3. Submit with CSRF token
-4. Verify the comment appears threaded under the conference
-
-### 1.5 Test Comment Reply
-
-`[UI-ONLY]` On a conference with an existing comment:
-1. Click "Reply" on the comment
-2. Enter reply text
-3. Submit
-4. Verify the reply appears indented under the parent comment
+**Verify:** "Invalid username or password".
 
 ---
 
-## Step 2: Comment Moderation
+## Step 3: Approve the account
 
-### 2.1 Understand Moderation Queue
+`[UI]` In the admin window, open **People > Users** (`/admin/people`). Click **Edit** on `attendee_dan`. Under **Status and permissions**, tick **Active** and click **Save changes**. Leave the roles alone.
 
-`[REFERENCE]` Key concepts:
-- Moderation queue at `/admin/comments` shows recent comments with conference, author, date, body preview
-- Actions: Approve (set status=1), Delete (cascade removes replies)
-- Requires `edit any comments` permission
-- Filterable by date range and conference
-- CSRF-protected POST for all actions
+**Verify:** Before the change `attendee_dan` shows **Blocked**; after it, you are back on the list and Dan is Active.
 
-### 2.2 Verify Moderation Access
+`[UI]` In the private window, sign in as `attendee_dan` / `dan-attendee-pw-2026`.
 
-`[CLI]`
-
-```bash
-# Admin can access moderation queue
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/comments
-# Expect: 200
-
-# editor_alice with edit any comments permission
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/comments
-# Expect: depends on whether moderation UI checks is_admin or permission
-```
-
-### 2.3 Test Moderation Actions
-
-`[UI-ONLY]` As admin:
-1. Navigate to `/admin/comments`
-2. Find a comment and click "Approve" or "Delete"
-3. Verify flash message confirms the action
-4. Verify the comment's status changed (or it was removed)
+**Verify:** Sign-in works.
 
 ---
 
-## Step 3: User Subscriptions
+## Step 4: The attendee's pages
 
-### 3.1 Verify Subscription Table
+`[UI]` As Dan, click **Account** (`/user/profile`), then **Your profile** (`/user/bio`). In **About you**, type:
 
-> **Not yet implemented.** The `user_subscriptions` table does not exist yet. Steps 3.1–3.5 will fail until the migration is created.
-
-`[CLI]`
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "\d user_subscriptions"
+```text
+Rust developer in Lyon. First EuroRust this year.
 ```
 
-**Verify:** Table exists with user_id (uuid), item_id (uuid), created (bigint), composite PK.
+Click **Save profile**.
 
-### 3.2 Test Subscribe via SQL
-
-`[CLI]` Create a test subscription:
-
-```bash
-ID=$($(brew --prefix libpq)/bin/psql -tA postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT id FROM item WHERE type = 'conference' LIMIT 1;")
-
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "INSERT INTO user_subscriptions (user_id, item_id, created)
-      SELECT u.id, '$ID'::uuid, EXTRACT(EPOCH FROM NOW())::bigint
-      FROM users u WHERE u.name = 'editor_alice'
-      ON CONFLICT DO NOTHING;"
-```
-
-### 3.3 Verify Subscription
-
-`[CLI]`
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT u.name, i.title FROM user_subscriptions us
-      JOIN users u ON us.user_id = u.id
-      JOIN item i ON us.item_id = i.id;"
-```
-
-**Verify:** editor_alice subscribed to the test conference.
-
-### 3.4 Test Subscriptions Page
-
-`[CLI]`
-
-```bash
-# Get editor_alice's user ID
-ALICE_UID=$($(brew --prefix libpq)/bin/psql -tA postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT id FROM users WHERE name = 'editor_alice';")
-
-# My Subscriptions page
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/user/$ALICE_UID/subscriptions"
-# Expect: 200
-```
-
-### 3.5 Test Subscription Privacy
-
-`[CLI]`
-
-```bash
-# viewer_carol should not see editor_alice's subscriptions
-curl -s -b /tmp/trovato-carol.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/user/$ALICE_UID/subscriptions"
-# Expect: 403
-```
-
-Record subscription testing commands in `TOOLS.md -> Subscriptions`.
+**Verify:** **Account** shows username, email address and timezone, a password change, **Download my data (JSON)**, API tokens and **Delete my account**. After saving the bio, the page says "Your profile has been saved." and shows the text under **How it will read**.
 
 ---
 
-## Step 4: The `ritrovo_notify` Plugin
+## Step 5: Sign in with a passkey
 
-### 4.1 Review Plugin Design
+### 5.1 Register a passkey
 
-`[REFERENCE]` Key taps and behaviors:
-- `tap_menu`: registers `/user/{uid}/subscriptions`
-- `tap_item_view`: injects Subscribe/Unsubscribe toggle on conference pages
-- `tap_item_update`: queues notifications for subscribers when conference changes
-- `tap_queue_info`: declares `ritrovo_notifications` queue
-- `tap_queue_worker`: processes notification events (email or digest)
-- `tap_cron`: daily digest aggregation
-- Email: logged but not sent when no SMTP configured; configure `SMTP_HOST`, `SMTP_PORT`, etc. for production
+`[UI]` As Dan, type the address <http://localhost:3000/user/passkeys>. Under **Name this device (optional)**, type `laptop` and click **Register a passkey**. Confirm in the browser or password manager.
 
-### 4.2 Build the Plugin
+**Verify:** The passkey appears under **Your passkeys**. If you mapped a host port other than 3000 in Part 1, the passkey is refused unless `SITE_URL` matches the browser's address.
 
-> **Not yet implemented.** The `ritrovo_notify` plugin source does not exist yet. Skip steps 4.2–4.6 until it is written.
+### 5.2 Sign in with it
 
-`[CLI]`
+`[UI]` Click **Logout**, open `/user/login`, type `attendee_dan` in **Username or e-mail address**, and click **Sign in with a passkey**. Confirm on your device. Leave Dan's password in place.
 
-```bash
-cd plugins/ritrovo_notify
-cargo build --target wasm32-wasip1 --release
-cp target/wasm32-wasip1/release/ritrovo_notify.wasm ../../plugin-dist/
-```
+**Verify:** You are signed in as Dan with no password typed.
 
-**Verify:** `plugin-dist/ritrovo_notify.wasm` exists.
+### 5.3 Sessions
 
-### 4.3 Install the Plugin
+`[UI]` Open `/user/sessions`.
 
-`[CLI]`
-
-```bash
-cargo run --release --bin trovato -- plugin install ritrovo_notify
-```
-
-### 4.4 Verify Plugin Installation
-
-`[CLI]`
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT name, status FROM plugins WHERE name = 'ritrovo_notify';"
-```
-
-**Verify:** ritrovo_notify, status 1 (enabled).
-
-### 4.5 Test Subscribe Toggle
-
-`[UI-ONLY]` Navigate to a conference detail page as editor_alice:
-1. Verify the Subscribe/Unsubscribe button appears
-2. Click to toggle subscription state
-3. Verify the button label changes
-
-### 4.6 Test Notification Queue
-
-`[CLI]`
-
-```bash
-# Check notification queue
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT queue_name, data->>'event_type', status FROM plugin_queue WHERE queue_name = 'ritrovo_notifications' ORDER BY created DESC LIMIT 5;"
-```
-
-Record plugin commands in `TOOLS.md -> Plugins`.
+**Verify:** **Active sessions** lists each signed-in device with its IP address, sign-in time and last activity, and marks this browser "(this device)". **Rename** and **Sign out everywhere else** are offered.
 
 ---
 
-## Step 5: Plugin-to-Plugin Communication
+## Step 6: Set how comments work
 
-### 5.1 Review Architecture
+`[UI]` As `admin`, open **Structure > Content types**, edit **Conference** (`/admin/structure/types/conference/edit`), and read **Comment settings**. Leave them.
 
-`[REFERENCE]` Key concepts:
-- `ritrovo_cfp` writes `cfp_closing_soon` events to `ritrovo_notifications` queue
-- `ritrovo_notify` reads from `ritrovo_notifications` queue, processes events
-- Neither plugin imports or depends on the other — queue name is the only coupling
-- Can install either plugin independently
-- Queue message format: `{ "event_type": "...", "item_id": "...", "metadata": {...} }`
+**Verify:** Comments Open, Display mode Threaded, Display order Oldest first, Comments per page 50.
 
-### 5.2 Test Full Event Flow
+`[UI]` Open <http://localhost:3000/> signed out.
 
-`[CLI]` Set a conference's CFP end date to near-future, trigger cron, verify notification queued:
+**Verify:** Under the welcome text: "Comments", "No comments yet. Be the first to comment!"
 
-```bash
-# Set CFP end date to 5 days from now
-FUTURE=$(date -v+5d +%Y-%m-%d)
-ID=$($(brew --prefix libpq)/bin/psql -tA postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT id FROM item WHERE type = 'conference' LIMIT 1;")
+`[UI]` Edit the page type (`/admin/structure/types/page/edit`), set **Comments** to **Hidden: not shown, no new comments**, and click **Save content type**.
 
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "UPDATE item SET fields = jsonb_set(fields, '{field_cfp_end_date}', '\"$FUTURE\"')
-      WHERE id = '$ID';"
+**Verify:** The front page loses its empty thread.
 
-# Ensure editor_alice is subscribed
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "INSERT INTO user_subscriptions (user_id, item_id, created)
-      SELECT u.id, '$ID'::uuid, EXTRACT(EPOCH FROM NOW())::bigint
-      FROM users u WHERE u.name = 'editor_alice'
-      ON CONFLICT DO NOTHING;"
+---
 
-# Trigger cron
-cargo run --release --bin trovato -- cron
+## Step 7: Post, reply and edit
 
-# Check notification queue
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT queue_name, data->>'event_type', status FROM plugin_queue WHERE queue_name = 'ritrovo_notifications' ORDER BY created DESC LIMIT 5;"
+### 7.1 Dan posts
+
+`[UI]` As Dan, open <http://localhost:3000/conferences/eurorust-2027>. Under **Add a Comment**, in **Your comment**, type:
+
+```text
+Is anyone else coming from Lyon? Happy to share a train.
 ```
 
-**Verify:** `cfp_closing_soon` event in the `ritrovo_notifications` queue.
+Leave **Subject (optional)** empty. Click **Post Comment**.
 
-### 5.3 Verify All Three Plugins
+**Verify:** The page reloads at the comment, says "Your comment was posted." and the heading reads **Comments (1)**.
+
+### 7.2 Carol replies
+
+`[UI]` Sign out, sign in as `viewer_carol` / `ritrovo-viewer-demo`, open the same page, and click **Reply** under Dan's comment. Type:
+
+```text
+Yes! Train from Lyon Part-Dieu on the first morning. See you there.
+```
+
+Click **Post Comment**.
+
+**Verify:** The form said "Replying to comment …" with a **Cancel** button. The reply sits under Dan's comment, indented, and the heading reads **Comments (2)**.
+
+### 7.3 Dan edits
+
+`[UI]` Sign back in as Dan. Click **Edit** on his comment. In **Edit comment** (`/comment/{id}/edit`), change the text to:
+
+```text
+Is anyone else coming from Lyon? Happy to share a train, either day.
+```
+
+Click **Save**.
+
+**Verify:** Dan's comment has **Reply** and **Edit** and no **Delete**. Back on the conference: "Your comment has been updated." Within 30 seconds both comments appear in the **Recent Comments** tile.
+
+---
+
+## Step 8: Moderate
+
+`[UI]` As `admin`, open **Content > Comments** (`/admin/content/comments`). Click **Unpublish** on Carol's reply and reload the conference in Dan's window. Then click **Approve** on her row. Leave **Comment settings** below the list as it is (**New comments**: Publish immediately).
+
+**Verify:** The list shows each comment's author, item, status and time, with **Unpublish**, **Mark as spam**, **Edit** and **Delete** per row. After Unpublish the reply is gone from the page; after Approve it is back.
+
+---
+
+## Step 9: Follow a conference
 
 `[CLI]`
 
 ```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT name, status FROM plugins WHERE name IN ('ritrovo_cfp', 'ritrovo_access', 'ritrovo_notify') ORDER BY name;"
+docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
+  "select id from item where title = 'EuroRust 2027'"
 ```
 
-**Verify:** Three rows, all status 1 (enabled).
+`[UI]` As Dan, open **Your profile** (`/user/bio`) and click **Your subscriptions**.
+
+**Verify:** The address is `/user/{Dan's id}/subscriptions` and the page says "You are not following any conferences yet."
+
+`[UI]` Open that address with `?conference=` and the EuroRust id added:
+
+```text
+http://localhost:3000/user/<Dan's id>/subscriptions?conference=<EuroRust's id>
+```
+
+Click **Subscribe** next to **EuroRust 2027**.
+
+**Verify:**
+
+> You are now subscribed to EuroRust 2027.
+
+EuroRust 2027 is listed with **Unsubscribe** beside it.
 
 ---
 
-## Step 6: Comment Notifications
+## Step 10: Mail
 
-### 6.1 Understand Comment Notification Flow
+`[UI]` As `admin`, open **Configuration > Site settings**, scroll to **Email delivery**, and click **Send test email**.
 
-`[REFERENCE]` Key concepts:
-- `ritrovo_notify.tap_item_insert` checks if new item is type `comment`
-- Reads `field_conference` to find parent conference
-- Queries `user_subscriptions` for subscribers
-- Skips self-notification (comment author is excluded)
-- Notifications sent only for published comments (status=1)
-- Digest aggregation: multiple comments → "3 new comments on RustConf 2026"
+**Verify:** **SMTP host** reads "not configured: mail is not sent". The test answers:
 
-### 6.2 Test Comment Notification
-
-`[UI-ONLY]` As publisher_bob:
-1. Navigate to a conference that editor_alice is subscribed to
-2. Post a comment
-3. Check the notification queue for a new event
+```text
+Error: Email service is not configured. Set the SMTP_HOST environment variable and restart the server.
+```
 
 `[CLI]`
 
 ```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT data->>'event_type' FROM plugin_queue WHERE queue_name = 'ritrovo_notifications' AND data->>'event_type' = 'new_comment' ORDER BY created DESC LIMIT 3;"
+docker exec ritrovo-postgres psql -U trovato ritrovo -Atc \
+  "select count(*) from mail_outbox"
 ```
 
----
+**Verify:**
 
-## Completion Checklist
-
-```bash
-echo "=== Part 6 Completion Checklist ==="
-echo -n "1. Comment type available: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM content_type WHERE machine_name = 'comment') THEN 'yes' ELSE 'no' END;" | tr -d ' '
-echo -n "2. Comment permissions: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT COUNT(DISTINCT permission) FROM role_permissions WHERE permission LIKE '%comment%';" | tr -d ' '
-echo -n "3. Subscription table: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT CASE WHEN EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'user_subscriptions') THEN 'yes' ELSE 'no' END;" | tr -d ' '
-echo -n "4. ritrovo_notify: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT COALESCE((SELECT status::text FROM plugins WHERE name = 'ritrovo_notify'), 'not installed');" | tr -d ' '
-echo -n "5. All plugins enabled: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT COUNT(*) FROM plugins WHERE name IN ('ritrovo_cfp', 'ritrovo_access', 'ritrovo_notify') AND status = 1;" | tr -d ' '
-echo ""
+```text
+0
 ```
-
-Expected output:
-```
-1. Comment type available: yes
-2. Comment permissions: >= 3
-3. Subscription table: yes (or "no" if migration not yet created)
-4. ritrovo_notify: 1 (or "not installed" if plugin not yet written)
-5. All plugins enabled: 3 (or fewer if plugins not yet written)
-```
-
-Create a database backup:
-```bash
-$(brew --prefix libpq)/bin/pg_dump \
-  postgres://trovato:trovato@localhost:5432/trovato \
-  -Fc -f backups/tutorial-part-06-$(date +%Y%m%d).dump
-```
-
-Record backup in `TOOLS.md -> Backups`.
-
-All discoveries should be recorded in `TOOLS.md`.
