@@ -133,6 +133,201 @@ pub struct SearchResults {
     pub no_terms: bool,
 }
 
+/// One lexeme, or a phrase of them: what a search word or a `"quoted
+/// phrase"` builds into before it is rendered as `to_tsquery` syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Term {
+    /// A bare word: matches as a prefix.
+    Word(String),
+    /// Words from inside a `"quoted phrase"`, in order: matches only as that
+    /// exact phrase, never as a prefix.
+    Phrase(Vec<String>),
+}
+
+/// A word or phrase, with whether a leading `-` excluded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unit {
+    negate: bool,
+    term: Term,
+}
+
+/// One piece of the query as `websearch_to_tsquery` would read it: a word or
+/// phrase (possibly negated), or the `or` keyword joining the group before it
+/// to the one after.
+enum Token {
+    Unit(Unit),
+    Or,
+}
+
+/// Split cleaned query text into the units `websearch_to_tsquery` understands:
+/// bare words, `"quoted phrases"`, the `or` keyword, and a leading `-` that
+/// excludes the word or phrase it is attached to (with or without a space:
+/// `-word` and `- word` both exclude `word`, as `websearch_to_tsquery` reads
+/// them). A unit built of punctuation alone (`&`, a lone `-`, `""`) holds no
+/// letter or digit and is dropped here, before it ever reaches SQL.
+fn tokenize_query(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        let mut negate = false;
+        if chars[i] == '-' {
+            i += 1;
+            while i < len && chars[i].is_whitespace() {
+                i += 1;
+            }
+            negate = true;
+            if i >= len {
+                break;
+            }
+        }
+
+        if chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < len && chars[i] != '"' {
+                i += 1;
+            }
+            let inner: String = chars[start..i].iter().collect();
+            if i < len {
+                i += 1; // the closing quote; an unterminated phrase runs to the end
+            }
+            let words: Vec<String> = inner
+                .split_whitespace()
+                .filter(|w| w.chars().any(char::is_alphanumeric))
+                .map(str::to_string)
+                .collect();
+            if !words.is_empty() {
+                tokens.push(Token::Unit(Unit {
+                    negate,
+                    term: Term::Phrase(words),
+                }));
+            }
+            continue;
+        }
+
+        let start = i;
+        while i < len && !chars[i].is_whitespace() && chars[i] != '"' {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        if !negate && word.eq_ignore_ascii_case("or") {
+            tokens.push(Token::Or);
+        } else if word.chars().any(char::is_alphanumeric) {
+            tokens.push(Token::Unit(Unit {
+                negate,
+                term: Term::Word(word),
+            }));
+        }
+    }
+
+    tokens
+}
+
+/// Quote a lexeme as a `to_tsquery` string literal: wrapped in single quotes,
+/// with every single quote and backslash in it doubled, so the text inside
+/// is never read as tsquery syntax, whatever punctuation, markup or quoting
+/// the visitor typed. `to_tsquery` still runs the quoted text through the
+/// `english` configuration's own tokenizer and dictionary (the same
+/// stemming and stop word handling `websearch_to_tsquery` uses), so
+/// `'foo''s'` normalizes to `foo` exactly as it would unquoted.
+fn quote_lexeme(word: &str) -> String {
+    let escaped = word.replace('\\', "\\\\").replace('\'', "''");
+    format!("'{escaped}'")
+}
+
+/// Render one unit as `to_tsquery` syntax: a bare word quoted with `:*`
+/// appended for a prefix match, or a phrase's words quoted and joined with
+/// `<->` for an exact match with no prefix, each negated with `!` if a
+/// leading `-` excluded it (a negated multi-word phrase is parenthesized:
+/// `!` binds tighter than `<->`, so `!'a' <-> 'b'` would only negate `a`).
+fn render_unit(unit: &Unit) -> String {
+    match &unit.term {
+        Term::Word(word) => {
+            let lexeme = format!("{}:*", quote_lexeme(word));
+            if unit.negate {
+                format!("!{lexeme}")
+            } else {
+                lexeme
+            }
+        }
+        Term::Phrase(words) => {
+            let phrase = words
+                .iter()
+                .map(|w| quote_lexeme(w))
+                .collect::<Vec<_>>()
+                .join(" <-> ");
+            if unit.negate {
+                if words.len() > 1 {
+                    format!("!({phrase})")
+                } else {
+                    format!("!{phrase}")
+                }
+            } else {
+                phrase
+            }
+        }
+    }
+}
+
+/// Turn cleaned query text (HTML already stripped, entities already decoded)
+/// into a `to_tsquery` argument that matches a typed word as a prefix.
+///
+/// `websearch_to_tsquery` (B160) reads a visitor's query as Drupal's search
+/// syntax without ever failing to parse, but it has no prefix operator, so
+/// `kernel` stopped finding `kerneltrap`. This builds the same syntax by
+/// hand instead: [`tokenize_query`] splits the text into words, phrases,
+/// `or` and `-exclusions`; [`render_unit`] renders each as `to_tsquery`
+/// syntax with every lexeme [`quote_lexeme`]-quoted, so no character the
+/// visitor typed is ever read as tsquery syntax, only as the text inside a
+/// quoted literal. A bare word gets `:*` appended for the prefix match; a
+/// quoted phrase does not, so it still matches only as that phrase.
+///
+/// Units are ANDed together within a group, groups split on `or` are ORed:
+/// `a b or c` builds `a & b | c`, which `&` binding tighter than `|` reads as
+/// `(a & b) | c`, the grouping `websearch_to_tsquery` gives it. An empty
+/// group (consecutive `or`, one at the start or end) is dropped; an input
+/// with no unit at all (only punctuation, or empty) builds the empty string,
+/// which `to_tsquery('english', '')` accepts as the query with no terms,
+/// same as today.
+fn build_prefix_tsquery(text: &str) -> String {
+    let tokens = tokenize_query(text);
+
+    let mut groups: Vec<Vec<Unit>> = vec![Vec::new()];
+    for token in tokens {
+        match token {
+            Token::Or => groups.push(Vec::new()),
+            Token::Unit(unit) => {
+                if let Some(group) = groups.last_mut() {
+                    group.push(unit);
+                }
+            }
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|units| !units.is_empty())
+        .map(|units| {
+            units
+                .iter()
+                .map(render_unit)
+                .collect::<Vec<_>>()
+                .join(" & ")
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// Search service for full-text content search.
 #[derive(Clone)]
 pub struct SearchService {
@@ -236,21 +431,30 @@ impl SearchService {
             });
         }
 
-        // The visitor's words go to Postgres as they were typed, parsed by
-        // `websearch_to_tsquery`: every word must match, "a quoted phrase"
-        // matches as a phrase, `or` between words matches either and a leading
-        // `-` excludes a word, which is the syntax Drupal's search taught
-        // visitors. It never fails to parse: `&`, `<b>`, quotes and
-        // apostrophes are read as punctuation, where the hand-built
-        // `to_tsquery` text this replaced (each word with `:*` appended) was
-        // tsquery syntax, so `noank & mystic` answered 500 (B160).
+        // The visitor's words are parsed the way `websearch_to_tsquery` reads
+        // them: every word must match, "a quoted phrase" matches as a phrase,
+        // `or` between words matches either and a leading `-` excludes a
+        // word, which is the syntax Drupal's search taught visitors. Parsing
+        // never fails: `&`, `<b>`, quotes and apostrophes read as punctuation,
+        // where the hand-built `to_tsquery` text this replaced before B160
+        // (each word with `:*` appended, pasted straight into tsquery syntax)
+        // answered 500 on `noank & mystic`.
         //
         // Markup in the query is read as the indexed text is: the document
-        // parser skips a tag, but `websearch_to_tsquery` would read `<b>` as
-        // the word `b` and require it next to the one after, so the query's
-        // text is taken first, with the extractor the snippet uses.
+        // parser skips a tag, but reading the query as `websearch_to_tsquery`
+        // syntax would read `<b>` as the word `b` and require it next to the
+        // one after, so the query's text is taken first, with the extractor
+        // the snippet uses.
+        //
+        // [`build_prefix_tsquery`] then turns that text into `to_tsquery`
+        // syntax itself, every lexeme quoted as a tsquery literal rather than
+        // parsed as syntax, with `:*` appended to a bare word: the one piece
+        // `websearch_to_tsquery` cannot do, a typed word matching as a prefix
+        // (`kernel` finds `kerneltrap`), which is what Drupal's search did
+        // before this file used `websearch_to_tsquery` at all (B307).
         let query_text = crate::content::page_meta::text_of(query_clean);
-        let ts_query = query_text.as_str();
+        let built_query = build_prefix_tsquery(&query_text);
+        let ts_query = built_query.as_str();
 
         debug!(query = %query_clean, ts_query = %ts_query, "executing search");
 
@@ -260,9 +464,9 @@ impl SearchService {
         let (total, terms): (i64, i32) = if let Some(uid) = user_id {
             sqlx::query_as(
                 r#"
-                SELECT COUNT(*), numnode(websearch_to_tsquery('english', $1))
+                SELECT COUNT(*), numnode(to_tsquery('english', $1))
                 FROM item
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
+                WHERE search_vector @@ to_tsquery('english', $1)
                   AND (status = 1 OR author_id = $2)
                   AND stage_id = ANY($3)
                 "#,
@@ -276,9 +480,9 @@ impl SearchService {
         } else {
             sqlx::query_as(
                 r#"
-                SELECT COUNT(*), numnode(websearch_to_tsquery('english', $1))
+                SELECT COUNT(*), numnode(to_tsquery('english', $1))
                 FROM item
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
+                WHERE search_vector @@ to_tsquery('english', $1)
                   AND status = 1
                   AND stage_id = ANY($2)
                 "#,
@@ -302,20 +506,20 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank(search_vector, websearch_to_tsquery('english', $1))
+                    ts_rank(search_vector, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
                         -- B123: tags stripped from the source before
                         -- highlighting; see crate::search::snippet.
                         {source},
-                        websearch_to_tsquery('english', $1),
+                        to_tsquery('english', $1),
                         '{options}'
                     ) as snippet
                 FROM item
                 LEFT JOIN unnest($6::text[], $7::real[]) AS boost(item_type, factor)
                     ON boost.item_type = item.type
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
+                WHERE search_vector @@ to_tsquery('english', $1)
                   AND (status = 1 OR author_id = $2)
                   AND stage_id = ANY($3)
                 ORDER BY rank DESC, created DESC
@@ -344,20 +548,20 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank(search_vector, websearch_to_tsquery('english', $1))
+                    ts_rank(search_vector, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
                         -- B123: tags stripped from the source before
                         -- highlighting; see crate::search::snippet.
                         {source},
-                        websearch_to_tsquery('english', $1),
+                        to_tsquery('english', $1),
                         '{options}'
                     ) as snippet
                 FROM item
                 LEFT JOIN unnest($5::text[], $6::real[]) AS boost(item_type, factor)
                     ON boost.item_type = item.type
-                WHERE search_vector @@ websearch_to_tsquery('english', $1)
+                WHERE search_vector @@ to_tsquery('english', $1)
                   AND status = 1
                   AND stage_id = ANY($2)
                 ORDER BY rank DESC, created DESC
@@ -604,5 +808,144 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("body"));
         assert!(json.contains("B"));
+    }
+
+    // build_prefix_tsquery: one unit test per kind of unit it builds.
+
+    #[test]
+    fn a_bare_word_gets_a_prefix_operator() {
+        assert_eq!(build_prefix_tsquery("kernel"), "'kernel':*");
+    }
+
+    #[test]
+    fn two_bare_words_are_anded() {
+        assert_eq!(
+            build_prefix_tsquery("kernel panic"),
+            "'kernel':* & 'panic':*"
+        );
+    }
+
+    #[test]
+    fn a_quoted_phrase_has_no_prefix_operator_and_is_joined_by_followed_by() {
+        assert_eq!(
+            build_prefix_tsquery("\"mystic harbour\""),
+            "'mystic' <-> 'harbour'"
+        );
+    }
+
+    #[test]
+    fn a_single_word_phrase_is_just_the_quoted_word() {
+        assert_eq!(build_prefix_tsquery("\"kernel\""), "'kernel'");
+    }
+
+    #[test]
+    fn an_unterminated_phrase_runs_to_the_end() {
+        assert_eq!(
+            build_prefix_tsquery("\"mystic harbour"),
+            "'mystic' <-> 'harbour'"
+        );
+    }
+
+    #[test]
+    fn empty_quotes_hold_no_phrase() {
+        assert_eq!(build_prefix_tsquery("\"\""), "");
+    }
+
+    #[test]
+    fn a_leading_dash_negates_a_word() {
+        assert_eq!(build_prefix_tsquery("-spam"), "!'spam':*");
+    }
+
+    #[test]
+    fn a_dash_with_a_space_still_negates_the_next_word() {
+        assert_eq!(build_prefix_tsquery("- spam"), "!'spam':*");
+    }
+
+    #[test]
+    fn a_dash_negates_a_quoted_phrase_with_parens() {
+        assert_eq!(
+            build_prefix_tsquery("-\"mystic harbour\""),
+            "!('mystic' <-> 'harbour')"
+        );
+    }
+
+    #[test]
+    fn a_dash_negates_a_one_word_phrase_without_parens() {
+        assert_eq!(build_prefix_tsquery("-\"kernel\""), "!'kernel'");
+    }
+
+    #[test]
+    fn a_lone_dash_excludes_nothing() {
+        assert_eq!(build_prefix_tsquery("-"), "");
+    }
+
+    #[test]
+    fn or_between_words_builds_ored_groups_that_and_bind_their_own_words() {
+        assert_eq!(
+            build_prefix_tsquery("kernel trap or panic oops"),
+            "'kernel':* & 'trap':* | 'panic':* & 'oops':*"
+        );
+    }
+
+    #[test]
+    fn or_is_case_insensitive() {
+        assert_eq!(build_prefix_tsquery("a OR b"), "'a':* | 'b':*");
+    }
+
+    #[test]
+    fn a_leading_or_trailing_or_has_no_empty_side() {
+        assert_eq!(build_prefix_tsquery("or kernel"), "'kernel':*");
+        assert_eq!(build_prefix_tsquery("kernel or"), "'kernel':*");
+    }
+
+    #[test]
+    fn a_word_that_is_only_punctuation_is_dropped() {
+        assert_eq!(build_prefix_tsquery("&"), "");
+        assert_eq!(
+            build_prefix_tsquery("noank & mystic"),
+            "'noank':* & 'mystic':*"
+        );
+    }
+
+    #[test]
+    fn every_punctuation_character_from_b160_parses_without_panicking() {
+        for query in [
+            "noank & mystic",
+            "<b>x</b>",
+            "\"",
+            "'",
+            "kernel:*",
+            "kernel!",
+            "(kernel)",
+            "kernel's",
+            "!@#$%^&*()",
+        ] {
+            // Must not panic; the exact string is not the point here.
+            let _ = build_prefix_tsquery(query);
+        }
+    }
+
+    #[test]
+    fn a_unicode_word_is_kept_whole() {
+        assert_eq!(build_prefix_tsquery("café"), "'café':*");
+        assert_eq!(build_prefix_tsquery("北京"), "'北京':*");
+    }
+
+    #[test]
+    fn a_single_quote_in_a_word_is_escaped_not_syntax() {
+        assert_eq!(build_prefix_tsquery("o'brien"), "'o''brien':*");
+    }
+
+    #[test]
+    fn an_empty_query_builds_an_empty_string() {
+        assert_eq!(build_prefix_tsquery(""), "");
+        assert_eq!(build_prefix_tsquery("   "), "");
+    }
+
+    #[test]
+    fn a_very_long_query_does_not_panic() {
+        let long = "kernel ".repeat(super::MAX_QUERY_LENGTH);
+        let built = build_prefix_tsquery(&long);
+        assert!(built.starts_with("'kernel':*"));
     }
 }

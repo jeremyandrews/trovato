@@ -210,7 +210,7 @@ it.
 
 | Feature | Kind | Code | Ritrovo uses it | Taught |
 | :- | :- | :- | :- | :- |
-| Server-side full-text search page (Postgres tsvector, websearch syntax) | user | `crates/kernel/src/routes/search.rs` | yes: scripts/verify-demo.sh:150 | P9.1 |
+| Server-side full-text search page (Postgres tsvector, websearch-style syntax: a bare word matches as a prefix, a "quoted phrase" matches exactly) | user | `crates/kernel/src/routes/search.rs` | yes: scripts/verify-demo.sh:150 | P9.1 |
 | Search field weights per type (`search_field_config`) | admin | `crates/kernel/src/routes/admin_search.rs` | yes: demo/config/search_field_config.*.yml | P9.1 |
 | Per-type search switches (include type, include comments) | admin | `crates/kernel/src/routes/admin_search.rs` | no | P9.1 |
 | Search settings screen (ranking, boosts, AI stages) | admin | `crates/kernel/src/search/settings.rs` | yes: demo/config/variable.search.yml | P9.1 |
