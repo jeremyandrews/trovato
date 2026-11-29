@@ -488,7 +488,7 @@ async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
 
 /// A `search_form` tile (B343): a site search box without writing any HTML,
 /// built through the same forms pipeline the search page's own box is
-/// (`routes::search::search_form`, posted through `admin_form::render_as`) —
+/// (`routes::search::search_form`, posted through `admin_form::render_as`),
 /// a GET form that needs no `_token` and saves nothing, so it can be dropped
 /// anywhere a page is rendered. `label` and `placeholder` in its config
 /// become the field's title (its visible `<label>`) and placeholder text,
@@ -498,9 +498,12 @@ async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
 ///
 /// `None` on the search page itself (`render_login_tile`'s rule for
 /// `/user/login`, here for `/search`): that page already shows the same form,
-/// and a second copy of it, same id and all, would help nobody.
+/// and a second copy of it, same id and all, would help nobody. An exact
+/// match, not a prefix: the search route takes no path segments of its own,
+/// so an ordinary page whose address merely starts with "search" (an alias
+/// such as `/search-engine-optimization-tips`) is not mistaken for it.
 async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
-    if render.current_path.starts_with("/search") {
+    if render.current_path == "/search" {
         return None;
     }
     let label = tile
