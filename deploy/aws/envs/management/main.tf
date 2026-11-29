@@ -296,6 +296,12 @@ data "aws_iam_policy_document" "guardrails" {
       "guardduty:UpdateDetector",
       "guardduty:CreateFilter",
       "guardduty:UpdateFilter",
+      # A trusted list suppresses every finding about what it names
+      # (https://docs.aws.amazon.com/guardduty/latest/ug/guardduty_upload-lists.html).
+      "guardduty:CreateIPSet",
+      "guardduty:UpdateIPSet",
+      "guardduty:CreateTrustedEntitySet",
+      "guardduty:UpdateTrustedEntitySet",
       "ec2:DeleteFlowLogs",
     ]
     resources = ["*"]
@@ -304,6 +310,16 @@ data "aws_iam_policy_document" "guardrails" {
       variable = "aws:PrincipalArn"
       values   = local.operator_role_arns
     }
+  }
+  # The alerts tell an operator by the session's ARN, which carries the role's
+  # name but not its path: a role made at another path and named like the
+  # admins' Identity Center role would pass for it. Identity Center makes the
+  # real ones through its service-linked role, which no SCP binds.
+  statement {
+    sid       = "NoLookalikeAdminRoles"
+    effect    = "Deny"
+    actions   = ["iam:CreateRole"]
+    resources = ["arn:${local.partition}:iam::*:role/*AWSReservedSSO_*"]
   }
 }
 

@@ -237,8 +237,10 @@ management account: IAM, Root access management, "Take privileged action".
 
 ### Step 6. The log archive
 
-Edit `deploy/aws/envs/log-archive/terraform.tfvars` with the three ids from
-step 4 (`github_enterprise` stays empty until step 10), then:
+Edit `deploy/aws/envs/log-archive/terraform.tfvars`: the three ids from
+step 4, and `page_emails` and `morning_emails` as in step 4 (tofu refuses
+empty lists: with none, the log archive's alerts would go to no one).
+`github_enterprise` stays empty until step 10. Then:
 
 ```sh
 export AWS_PROFILE=trovato-management
@@ -836,7 +838,8 @@ If the normal way in does not work:
 |---|---|
 | Your Identity Center session (lost key) | The second admin |
 | Identity Center itself | The management account's root (password and hardware key in the password manager), then IAM, Root access management, "Take privileged action" on the member account |
-| A bucket or key policy locks everyone out | As above: a root session in the member account, for that one task |
+| A bucket policy locks everyone out | As above: a root session in the member account, for that one task ("Unlock an S3 bucket policy", https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user-privileged-task.html) |
+| A KMS key policy no longer names the account | A root session cannot change a key policy; only AWS Support can restore access (https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html). Every key policy here keeps the account statement; the guardrails keep the protected ones from being re-policied at all |
 | AWS's control plane in the region | Nothing to do but wait; Cloudflare keeps serving readers. Note it on the status page. |
 
 Every root sign-in pages both admins, which is expected here: say so in the

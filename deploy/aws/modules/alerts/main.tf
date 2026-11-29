@@ -75,8 +75,8 @@ locals {
     }
     audit-or-backup = {
       scope       = "regional"
-      description = "CloudTrail, a backup vault, a KMS key or a bucket's policy changed"
-      sources     = ["cloudtrail.amazonaws.com", "backup.amazonaws.com", "kms.amazonaws.com", "s3.amazonaws.com"]
+      description = "CloudTrail, a backup vault, a KMS key, a bucket's policy, a log group or the database's protection changed"
+      sources     = ["cloudtrail.amazonaws.com", "backup.amazonaws.com", "kms.amazonaws.com", "s3.amazonaws.com", "logs.amazonaws.com", "rds.amazonaws.com"]
       events      = local.tamper_events
     }
     alerting = {
@@ -88,6 +88,7 @@ locals {
         "DeleteTopic", "SetTopicAttributes", "SetSubscriptionAttributes", "AddPermission", "RemovePermission", "Unsubscribe",
         "DisableKey", "ScheduleKeyDeletion", "PutKeyPolicy", "TagResource", "UntagResource",
         "UpdateDetector", "DeleteDetector", "CreateFilter", "UpdateFilter", "DeleteMembers",
+        "CreateIPSet", "UpdateIPSet", "CreateTrustedEntitySet", "UpdateTrustedEntitySet",
         "DisassociateFromAdministratorAccount", "DeleteFlowLogs",
       ]
     }
@@ -215,7 +216,8 @@ locals {
     "ScheduleKeyDeletion", "DisableKey", "PutKeyPolicy", "TagResource", "UntagResource",
     "DeleteBucketPolicy", "PutBucketPolicy", "DeleteBucketPublicAccessBlock", "PutBucketPublicAccessBlock",
     "PutBucketAcl", "PutObjectAcl", "PutBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication",
-    "PutBucketVersioning",
+    "PutBucketVersioning", "PutObjectLockConfiguration", "PutAccountPublicAccessBlock", "DeleteAccountPublicAccessBlock",
+    "DeleteLogGroup", "PutRetentionPolicy", "DeleteDBInstance", "DeleteDBSnapshot", "DeleteDBClusterSnapshot",
   ]
 }
 

@@ -62,8 +62,14 @@ json="$(tofu -chdir="$ENV_DIR" output -var-file="$STATE_VARS" -json install)"
 min="$(jq -r .web_replicas.min <<<"$json")"
 max="$(jq -r .web_replicas.max <<<"$json")"
 for site in $(jq -r '.sites | keys[]' <<<"$json"); do
+    if ! site_has "$site" hpa; then
+        echo "$(stamp) $site: not added yet, skipped: add-site.sh renders it at $min to $max"
+        continue
+    fi
     echo "$(stamp) $site: $min to $max servers"
     kubectl -n "$site" patch hpa trovato --type merge -p "{\"spec\":{\"minReplicas\":$min,\"maxReplicas\":$max}}"
-    sed -i.bak -E "s/^(  minReplicas: ).*/\1$min/; s/^(  maxReplicas: ).*/\1$max/" "$SITES_DIR/$site/80-scaling.yaml" && rm -f "$SITES_DIR/$site/80-scaling.yaml.bak"
+    if [[ -f "$SITES_DIR/$site/80-scaling.yaml" ]]; then
+        sed -i.bak -E "s/^(  minReplicas: ).*/\1$min/; s/^(  maxReplicas: ).*/\1$max/" "$SITES_DIR/$site/80-scaling.yaml" && rm -f "$SITES_DIR/$site/80-scaling.yaml.bak"
+    fi
 done
 echo "$(stamp) the platform is at $target; commit $ENV_DIR/profile.auto.tfvars and $SITES_DIR"

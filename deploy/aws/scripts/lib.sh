@@ -118,10 +118,28 @@ put_secret() {
     rm -f "$file"
 }
 
-# Whether a secret has a value yet (tofu creates them empty).
+# Whether a secret has a value yet (tofu creates them empty). An AWS error
+# ends the script: taken for "no value", it would make the caller write a
+# new value over the one in use.
 has_value() {
+    local versions
     # shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
-    aws secretsmanager describe-secret --secret-id "$1" --query 'length(VersionIdsToStages || `{}`)' --output text | grep -qv '^0$'
+    versions="$(aws secretsmanager describe-secret --secret-id "$1" --query 'length(VersionIdsToStages || `{}`)' --output text)" ||
+        die "could not read $1 (no value is written over it)"
+    [[ "$versions" != "0" ]]
+}
+
+# Whether a site has an object yet (add-site.sh makes them): 0 when it has,
+# 1 when Kubernetes says it is not there. Any other error (the cluster
+# unreachable, a wrong context, an expired session) ends the script, so it is
+# never taken for "not added yet".
+site_has() {
+    local ns="$1" kind="$2" out
+    if out="$(kubectl -n "$ns" get "$kind" trovato -o name 2>&1)"; then
+        return 0
+    fi
+    [[ "$out" == *NotFound* ]] || die "could not ask the cluster about $ns: $out"
+    return 1
 }
 
 # A random value safe in a URL, a header and JSON.

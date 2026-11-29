@@ -14,6 +14,9 @@ if [ "$#" = 0 ]; then
 fi
 status=0
 for file in "$@"; do
+    # A missing or unreadable file must fail, not read as "nothing unpinned".
+    [ -f "$file" ] && [ -r "$file" ] || { echo "cannot read $file" >&2; exit 2; }
+    grep -qiE '^[[:space:]]*FROM[[:space:]]' "$file" || { echo "$file has no FROM line" >&2; exit 2; }
     stages=" "
     while IFS= read -r line; do
         # FROM [--platform=...] <image> [AS <name>]

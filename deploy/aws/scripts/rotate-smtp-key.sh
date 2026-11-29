@@ -69,6 +69,12 @@ case "${#held[@]}" in
 esac
 
 for site in $(jq -r '.sites | keys[]' <<<"$json"); do
+    # A site applied but not yet through add-site.sh has no servers; its
+    # secret, if add-site made it, takes the new key at its next hourly sync.
+    if ! site_has "$site" deployment; then
+        echo "$site: not added yet (no servers), skipped"
+        continue
+    fi
     echo "$site: syncing the secret and restarting"
     kubectl -n "$site" annotate externalsecret trovato "force-sync=$(date +%s)" --overwrite >/dev/null
     for _ in $(seq 60); do

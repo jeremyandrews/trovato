@@ -39,11 +39,19 @@ variable "billing_emails" {
 variable "page_emails" {
   type    = list(string)
   default = []
+  validation {
+    condition     = length(var.page_emails) > 0
+    error_message = "At least one address: with none, the alerts of this account go to no one (README, step 4)."
+  }
 }
 
 variable "morning_emails" {
   type    = list(string)
   default = []
+  validation {
+    condition     = length(var.morning_emails) > 0
+    error_message = "At least one address: with none, the alerts of this account go to no one (README, step 4)."
+  }
 }
 
 variable "trail_region" {

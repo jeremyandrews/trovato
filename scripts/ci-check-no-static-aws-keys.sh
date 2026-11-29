@@ -40,16 +40,22 @@ report() {
 }
 
 q="[\"']?"
+# grep -rnE, without the lines that are only a comment: a `#` later on a line
+# (a URL fragment, a shell comment after a command) hides nothing.
+find_hits() {
+    grep -rnE "$@" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#'
+}
+# A key ID is a leak even in a comment.
 if hits=$(grep -rnE '(AKIA|ASIA)[A-Z0-9]{16}' "$@"); then
     report "an AWS access key ID is in a workflow:" "$hits"
 fi
-if hits=$(grep -rnE "^[^#]*${q}aws-(access-key-id|secret-access-key)${q}[[:space:]]*:" "$@"); then
+if hits=$(find_hits "${q}aws-(access-key-id|secret-access-key)${q}[[:space:]]*:" "$@"); then
     report "a workflow passes a static key to an action (use role-to-assume with OIDC):" "$hits"
 fi
-if hits=$(grep -rnE "^[^#]*${q}AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)${q}[[:space:]]*[:=]" "$@"); then
+if hits=$(find_hits "${q}AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)${q}[[:space:]]*[:=]" "$@"); then
     report "a workflow sets an AWS credential (use OIDC and role-to-assume):" "$hits"
 fi
-if hits=$(grep -rniE '^[^#]*aws_(access_key_id|secret_access_key|session_token)' "$@"); then
+if hits=$(find_hits -i 'aws_(access_key_id|secret_access_key|session_token)' "$@"); then
     report "a workflow writes an AWS credential setting (aws configure, a credentials file; use OIDC and role-to-assume):" "$hits"
 fi
 

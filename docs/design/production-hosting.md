@@ -310,7 +310,9 @@ directory, so single server and self hosted installs work exactly as before.
   owner enforced), and a bucket policy that denies any request without TLS
   (`aws:SecureTransport = false`) and denies every principal whose
   `aws:PrincipalArn` is not on a named list: the web role, the replication
-  role, the drill role and the break-glass admin role. The bucket (or prefix)
+  role, the drill role and the break-glass admin role (as built in part 2:
+  the web role, the replication role, the admins' Identity Center role and
+  the management account's access role; one bucket per site). The bucket (or prefix)
   holds only Trovato's files: an object with no `file_managed` row is served as
   an unmanaged file to anyone the route allows, so nothing else may be put
   there. One bucket per install: the web role can list the whole bucket
@@ -939,8 +941,14 @@ by the management account (consolidated billing).
   `TrovatoProtected`. No principal in a member account may delete, disable,
   re-tag or re-policy them, admins included. Only a session arriving from
   the management account (`OrganizationAccountAccessRole`) may. Object Lock
-  and Vault Lock keep the objects, but a deleted key would make them
-  unreadable. That role is itself kept as it is (`KeepTheAccessRole`):
+  (the logs) and Vault Lock (the backups) keep the objects, but a deleted
+  key would make them unreadable. The file replicas have no such lock: an
+  admin-level breach of production could rewrite the replica bucket's
+  policy and delete its versions (it pages). What a breach cannot delete is
+  the database's copies in the Frankfurt vault; files are kept against
+  mistakes (versioning, the replica), not against a stolen admin session.
+  Object Lock on the replica bucket would close that, at the price of
+  never deleting a file before its retention ends; it is Jeremy's call. That role is itself kept as it is (`KeepTheAccessRole`):
   nobody in a member account may change whom it trusts, its policies or its
   tags, or delete it, or an admin of production could make it trust
   production and borrow the exemption; any change to it pages, whoever
@@ -948,8 +956,14 @@ by the management account (consolidated billing).
   (`KeepTheAlarms`): only the admins' role and the access role may change or
   remove them or their subscriptions. So are the topics' KMS keys (tagged
   `TrovatoAlerts`, `KeepTheAlarmKeys`: a disabled key would silence both
-  topics and could not page about itself), GuardDuty's detector and filters
-  and the VPC flow logs (`KeepTheWatchers`). Every change to a rule, a
+  topics and could not page about itself), GuardDuty's detector, filters and
+  trusted lists (a trusted list suppresses every finding about what it
+  names) and the VPC flow logs (`KeepTheWatchers`). No one may make a role
+  named like the admins' Identity Center role (`NoLookalikeAdminRoles`):
+  the alerts tell an operator by a session ARN, which has the role's name
+  and not its path. Deleting a log group, turning off a bucket's Object
+  Lock default or the account's public access block, and deleting the
+  database or a snapshot are watched too. Every change to a rule, a
   topic, a topic key, GuardDuty or the flow logs is watched in every region
   (decision 11). Site names that are the platform's own (`trovato-dba`,
   `shared`, `kube-*` and the like) are refused by tofu and the scripts.
@@ -1077,8 +1091,11 @@ argument is worth rechecking then.
 - The only new trust is the S3 client crate, a maintained Apache project, and
   the credential sources it reads, which are AWS's standard chain.
 - A breach of the production account cannot delete its audit trail (Object
-  Lock in another account), its backups (Vault Lock in compliance mode) or
-  hide new keys (paged). A breach of the repository or CI cannot reach AWS
+  Lock in another account) or its backups (Vault Lock in compliance mode).
+  A new key or role made by anyone but an operator pages. A stolen
+  operator session (an admin's Identity Center role) is the limit: its
+  changes are morning items, and it may change the alarms; the guardrails
+  above still hold for it. A breach of the repository or CI cannot reach AWS
   beyond a one-hour role limited to deploying images.
 - (Part 2) New trust: the External Secrets Operator (chart 2.15.0, pinned)
   and its controller role, which can only assume the per-site
@@ -1088,7 +1105,8 @@ argument is worth rechecking then.
 - (Part 2) What a compromised site's pod can reach: its own bucket prefix,
   its own database (as its owner, decision 3: it can change its own schema,
   never another site's), its own Redis database (others' too, with the
-  shared token: decision 4), and the internet through the NAT. It cannot
+  shared token: decision 4), mail (the SMTP key is shared, so it can send
+  as any site's verified domain), and the internet through the NAT. It cannot
   reach another site's pods (network policy), secrets or bucket (IAM and the
   bucket policy's principal list). Nor the shared EFS file system: an
   access point gives each site its own directory, but a pod speaking NFS
@@ -1275,20 +1293,27 @@ the pull request.
   never-stored key and rotates again; the rerun after a stored key finishes
   and never deletes it; neither key in the secret stops; a site whose
   secret never takes the new key keeps the old key and restarts nothing;
-  25 checks, of which round 1's script fails 4: it deleted the new key and
-  kept the old). `deploy.sh` with `rollback.sh` against a stand-in
+  a site with no servers yet is skipped and every other site restarted;
+  a cluster it cannot reach ends the run with no key deleted; two sites,
+  both restarted before the delete; the stored password is the one derived
+  from the new key; 33 checks, of which round 1's script fails 7: it
+  deleted the new key and kept the old, and stopped at a site not added). `deploy.sh` with `rollback.sh` against a stand-in
   `kubectl` that keeps each migrate Job by name and the Deployment's
   revisions (the migration runs before the Deployment is applied or its
   image set; a failed migration exits 1 and leaves the image and the
   manifest; a retry deletes the failed Job and runs it again; after a real
   restart, rollback goes to the release before, where `rollout undo` would
-  stay on the same image; a named release; a tag is refused; 27 checks, of
-  which round 1's scripts fail 8). Removing the migration from `deploy.sh`
+  stay on the same image; a named release; a rollback whose rollout times
+  out, run again, is refused rather than rolling forward; a tag is refused;
+  32 checks, of which round 1's scripts fail 11). Removing the migration from `deploy.sh`
   fails 7 of them; ignoring its failure fails 4. `check_site` at its
-  boundaries and the reserved names (12), the SMTP password of a made-up
-  key against a value computed separately with Perl's Digest::SHA (1), and
-  the static key check against `aws configure set` with a profile, a
-  credentials file written by a step and a missing directory (3).
+  boundaries and the reserved names (17); `has_value`, where an AWS error
+  ends the script rather than reading as an empty secret (4); the SMTP
+  password of a made-up key against a value computed separately with
+  Perl's Digest::SHA (1); the static key check against `aws configure set`
+  with a profile, a credentials file written by a step, a `#` earlier on
+  the line, a comment line and a missing directory (5); the pin check
+  against a missing Dockerfile (1).
 - The Infrastructure job (`scripts/ci-infra-check.sh`): every tofu root
   validates, tflint and trivy report nothing, a site rendered from a fixture
   of the install's outputs passes kubeconform, shellcheck passes, and every
@@ -1310,7 +1335,8 @@ the pull request.
   does: each login's own works, a wrong one is refused, a rerun sets a new
   one), and no role reaches another site, each refusal checked for its
   reason (decision 3). 25 checks. The first version of the SQL fails it;
-  without the app's membership in the owner 11 checks fail; without the
+  without the app's membership in the owner 19 checks fail (its CONNECT
+  comes through the membership); without the
   PASSWORD clauses most fail. Review round 2 found four checks that could
   not fail and round 3 found that passwords were never checked (the image
   trusts 127.0.0.1); both fixed.
@@ -1324,5 +1350,6 @@ the pull request.
   check's limit would start anyway), and one that echoes the projected token
   in its error (asked, its 400 reported, the token not printed).
 - Checked by hand, not in CI: the 0.105.0 image running read-only as user 10001; the recovery after a
-  Postgres outage (decision 14); the SES SMTP password derivation against an
-  independent implementation.
+  Postgres outage (decision 14); the create-site roles against the real
+  image (decision 3). The SES SMTP password derivation, checked by hand in
+  round 1, is now in CI.

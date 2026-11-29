@@ -28,8 +28,10 @@ db="${site//-/_}"
 for shared in redis mail; do
     has_value "$(jq -r --arg k "$shared" '.shared_secret_names[$k]' <<<"$json")" || die "the shared $shared secret is empty: run deploy/aws/scripts/init-secrets.sh first"
 done
-auth="$(aws elasticache describe-replication-groups --replication-group-id "$(jq -r .cache_replication_group_id <<<"$json")" --query 'ReplicationGroups[0].AuthTokenEnabled' --output text)"
-[[ "$auth" == "True" ]] || die "Valkey has no AUTH token yet: run deploy/aws/scripts/init-secrets.sh first"
+# AuthTokenEnabled is true while the token is still optional (after ROTATE);
+# init-secrets.sh records "required" in the secret once SET is done.
+required="$(aws secretsmanager get-secret-value --secret-id "$(jq -r .shared_secret_names.redis <<<"$json")" --query SecretString --output text | jq -r '.required // false')"
+[[ "$required" == "true" ]] || die "Valkey does not require its AUTH token yet: run deploy/aws/scripts/init-secrets.sh first"
 
 # 1. The certificate must be issued before the load balancer can use it.
 status="$(aws acm describe-certificate --certificate-arn "$cert" --region "$region" --query Certificate.Status --output text)"

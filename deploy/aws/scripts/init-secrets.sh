@@ -28,29 +28,46 @@ set_token() {
         "$group" "$token" "$strategy" >"$file"
     if ! aws elasticache modify-replication-group --cli-input-yaml "file://$file" >/dev/null; then
         rm -f "$file"
-        die "could not set the AUTH token on $group ($strategy); run this again"
+        die "could not set the AUTH token on $group ($strategy); run this again. (AWS refuses SET once the token is required: if a SET succeeded and only recording it in $redis_secret failed, set \"required\": true there by hand.)"
     fi
     rm -f "$file"
     aws elasticache wait replication-group-available --replication-group-id "$group"
 }
+# The secret records how far the token got: `{"token": ..., "required":
+# true}` once SET has made it required. AWS accepts SET only while the token
+# is optional (after ROTATE) or there are two
+# (https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/auth.html), so a
+# finished SET must never be sent again, and AuthTokenEnabled alone cannot
+# tell "optional" from "required".
+store_token() {
+    put_secret "$redis_secret" "$(T="$token" R="$1" jq -nc '{token: env.T, required: (env.R == "true")}')"
+}
+required=false
 if has_value "$redis_secret"; then
-    token="$(aws secretsmanager get-secret-value --secret-id "$redis_secret" --query SecretString --output text | jq -r .token)"
+    stored="$(aws secretsmanager get-secret-value --secret-id "$redis_secret" --query SecretString --output text)"
+    token="$(jq -r .token <<<"$stored")"
+    required="$(jq -r '.required // false' <<<"$stored")"
+    unset stored
 else
     token="$(random_hex 32)"
-    put_secret "$redis_secret" "$(T="$token" jq -nc '{token: env.T}')"
+    store_token false
 fi
-enabled="$(aws elasticache describe-replication-groups --replication-group-id "$group" --query 'ReplicationGroups[0].AuthTokenEnabled' --output text)"
-if [[ "$enabled" != "True" ]]; then
-    # No token yet: ROTATE accepts connections with and without it, then SET
-    # requires it.
-    echo "setting the Valkey AUTH token on $group (ROTATE, then SET)"
-    set_token ROTATE
+if [[ "$required" == "true" ]]; then
+    echo "Valkey already requires the AUTH token in $redis_secret"
+else
+    enabled="$(aws elasticache describe-replication-groups --replication-group-id "$group" --query 'ReplicationGroups[0].AuthTokenEnabled' --output text)"
+    if [[ "$enabled" != "True" ]]; then
+        # No token yet: ROTATE accepts connections with and without it, then
+        # SET requires it.
+        echo "setting the Valkey AUTH token on $group (ROTATE, then SET)"
+        set_token ROTATE
+    fi
+    # After ROTATE (this run's or a stopped run's) the token is optional.
+    set_token SET
+    store_token true
+    echo "Valkey requires the AUTH token in $redis_secret"
 fi
-# SET with the token already set changes nothing, and finishes a run that
-# stopped between ROTATE and SET.
-set_token SET
 unset token
-echo "Valkey requires the AUTH token in $redis_secret"
 
 if has_value "$mail_secret"; then
     echo "$mail_secret already has a value"

@@ -264,6 +264,9 @@ pinned() { printf '%s\n' "$1" > "$WORK/Dockerfile"; "$ROOT/scripts/ci-check-pinn
 expect "keys: aws configure set with a profile fails" 1 keys '        run: aws configure set profile.ci.aws_access_key_id ${{ secrets.K }}'
 expect "keys: a credentials file written by a step fails" 1 keys '        run: printf "aws_secret_access_key=%s\n" "${{ secrets.K }}" >> ~/.aws/credentials'
 expect "keys: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/no-such-directory"
+expect "keys: a # earlier on the line hides nothing" 1 keys '        run: curl https://example.com/#a && aws configure set aws_access_key_id $K'
+expect "keys: a comment line is not a hit" 0 keys '      # never set aws_access_key_id here: OIDC only'
+expect "pinned: a missing Dockerfile fails" 1 "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/no-such-Dockerfile"
 expect "pinned: the repository's Dockerfile passes" 0 "$ROOT/scripts/ci-check-pinned-images.sh"
 expect "pinned: digests and stage names pass" 0 pinned 'ARG BASE_REGISTRY=docker.io/library
 FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
@@ -305,16 +308,21 @@ STUB
 cat > "$WORK/rot/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
 # kubectl --context <c> -n <ns> <verb> ...
-case "$5" in
-  get) if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
-  annotate) ;;
-  rollout) echo "$6 $4" >> "$ROT_STATE/log" ;;
+case "$5 $6" in
+  "get deployment")
+    if [ -e "$ROT_STATE/unreachable" ]; then echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1; fi
+    if [ -e "$ROT_STATE/no-servers" ] && [ "$4" = second ]; then echo "Error from server (NotFound): deployments.apps \"trovato\" not found" >&2; exit 1; fi ;;
+  get*) if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
+  annotate*) ;;
+  rollout*) echo "$6 $4" >> "$ROT_STATE/log" ;;
   *) echo "unexpected kubectl $*" >&2; exit 1 ;;
 esac
 STUB
 printf '#!/bin/sh\n' > "$WORK/rot/bin/sleep"
 chmod +x "$WORK/rot/bin/aws" "$WORK/rot/bin/kubectl" "$WORK/rot/bin/sleep"
 
+# smtp <key> <region>: lib.sh's smtp_password.
+smtp() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && smtp_password "$1" "$2" ); }
 # before <file> <first> <second>: both lines are there, the first earlier.
 before() {
   awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
@@ -329,7 +337,7 @@ rotate() {
   : > "$WORK/rot/state/log"
   [ -z "${3:-}" ] || touch "$WORK/rot/state/$3"
   PATH="$WORK/rot/bin:$PATH" ROT_STATE="$WORK/rot/state" TMPDIR="$WORK" \
-    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    INSTALL_JSON="$(jq '.sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
     "$ROOT/deploy/aws/scripts/rotate-smtp-key.sh"
 }
 rot_state() { # rot_state <name>: keys, the key in the secret, what was deleted
@@ -345,6 +353,10 @@ has "rotate: only the new key is left" "$WORK/rot/one" "keys: NEWKEY"
 has "rotate: the old key is deleted" "$WORK/rot/one" "log: deleted OLDKEY"
 expect "rotate: every site restarts on the new key before the old is deleted" 0 before "$WORK/rot/one" "log: status trovato-rs" "log: deleted OLDKEY"
 expect "rotate: the restart comes before its wait" 0 before "$WORK/rot/one" "log: restart trovato-rs" "log: status trovato-rs"
+expect "rotate: the second site restarts before the old key is deleted too" 0 before "$WORK/rot/one" "log: status second" "log: deleted OLDKEY"
+smtp made-up-secret eu-south-1 > "$WORK/rot/password"; echo >> "$WORK/rot/password"
+jq -r .smtp_password "$WORK/rot/state/secret" > "$WORK/rot/stored"
+expect "rotate: the secret holds the password derived from the new key" 0 cmp -s "$WORK/rot/password" "$WORK/rot/stored"
 
 expect "rotate: a run that could not store the new key fails" 1 rotate "OLDKEY" "OLDKEY" put-fails
 rot_state failed
@@ -371,6 +383,14 @@ expect "rotate: two keys, neither in the secret, fails" 1 rotate "AKEY BKEY" "CK
 rot_state neither
 expect "rotate: and deletes nothing" 1 grep -q deleted "$WORK/rot/neither"
 expect "rotate: one key that is not in the secret fails" 1 rotate "AKEY" "CKEY"
+expect "rotate: a site not added yet is skipped" 0 rotate "OLDKEY" "OLDKEY" no-servers
+rot_state skipped
+has "rotate: the key is still rotated" "$WORK/rot/skipped" "log: deleted OLDKEY"
+expect "rotate: the site with servers is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/skipped"
+expect "rotate: the site without servers is not restarted" 1 grep -q "restart second" "$WORK/rot/skipped"
+expect "rotate: a cluster it cannot reach fails" 1 rotate "OLDKEY" "OLDKEY" unreachable
+rot_state unreachable
+expect "rotate: and deletes no key" 1 grep -q deleted "$WORK/rot/unreachable"
 expect "rotate: a site whose secret never takes the new key fails" 1 rotate "OLDKEY" "OLDKEY" stale
 rot_state stale
 has "rotate: then the old key is kept" "$WORK/rot/stale" "keys:OLDKEY NEWKEY"
@@ -420,7 +440,7 @@ case "$1 $2" in
     case "$3" in trovato.io/previous-image=*) echo "${3#*=}" > "$s/previous" ;; esac ;;
   "rollout restart") revision; log "restarted" ;;
   "rollout undo") tail -n 2 "$s/revisions" | head -n 1 > "$s/image"; revision; log "undo" ;;
-  "rollout status") ;;
+  "rollout status") [ ! -e "$s/stuck" ] ;;
   *) echo "unexpected kubectl $*" >&2; exit 1 ;;
 esac
 STUB
@@ -478,6 +498,16 @@ expect "deploy: rollback to a named release" 0 dep rollback.sh blog "$V1"
 dep_state named
 has "deploy: the named release runs" "$WORK/dep/named" "image: $V1"
 expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh blog "$V1"
+# A rollback whose rollout times out, then run again: it must not go
+# forward to the release it was leaving.
+expect "deploy: a release to roll back from" 0 dep deploy.sh blog "$V3"
+touch "$WORK/dep/state/stuck"
+expect "deploy: a rollback that times out fails" 1 dep rollback.sh blog
+rm "$WORK/dep/state/stuck"
+expect "deploy: running it again is refused, not a roll forward" 1 dep rollback.sh blog
+dep_state stuck
+has "deploy: the stuck rollback still names the release before" "$WORK/dep/stuck" "image: $V1"
+has "deploy: and the release it left is not recorded as the way back" "$WORK/dep/stuck" "previous: $V1"
 expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
 expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
 
@@ -495,15 +525,39 @@ expect "site: the dba namespace is refused" 1 site_name trovato-dba
 expect "site: the shared secrets' name is refused" 1 site_name shared
 expect "site: a kube- namespace is refused" 1 site_name kube-system
 expect "site: external-secrets is refused" 1 site_name external-secrets
+expect "site: default is refused" 1 site_name default
+expect "site: dba is refused" 1 site_name dba
+expect "site: an aws- name is refused" 1 site_name aws-blog
+expect "site: an eks- name is refused" 1 site_name eks-blog
+expect "site: an amazon- name is refused" 1 site_name amazon-blog
 
 # ── deploy/aws/scripts/lib.sh smtp_password (BG16b) ─────────────────────────
 # AWS's derivation (https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html)
 # of a made-up key; the expected value was computed separately with Perl's
 # Digest::SHA. A wrong password here would have rotation delete the key that
 # works.
-smtp() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && smtp_password "$1" "$2" ); }
 smtp "made-up-secret-for-the-derivation-test" eu-south-1 > "$WORK/smtp"; echo >> "$WORK/smtp"
 has "smtp: the derived password matches an independent implementation" "$WORK/smtp" "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+
+# ── deploy/aws/scripts/lib.sh has_value (BG16b) ─────────────────────────────
+# An AWS error must end the script, not read as "no value": the callers
+# write a new value over an empty secret.
+mkdir -p "$WORK/hv"
+cat > "$WORK/hv/aws" <<'STUB'
+#!/usr/bin/env bash
+case "$HV" in
+  empty) echo 0 ;;
+  set) echo 1 ;;
+  error) echo "An error occurred (ExpiredTokenException)" >&2; exit 254 ;;
+esac
+STUB
+chmod +x "$WORK/hv/aws"
+has_value_of() { ( export HV="$1" PATH="$WORK/hv:$PATH" TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && if has_value s; then echo has; else echo empty; fi ); }
+has_value_of set > "$WORK/hv/set" 2>&1; has "secret: a secret with a version has a value" "$WORK/hv/set" "has"
+has_value_of empty > "$WORK/hv/empty" 2>&1; has "secret: a secret with no version is empty" "$WORK/hv/empty" "empty"
+expect "secret: an AWS error ends the script" 1 has_value_of error
+has_value_of error > "$WORK/hv/error" 2>&1 || true
+expect "secret: and is never taken for empty" 1 grep -qx empty "$WORK/hv/error"
 
 echo
 if [ "$FAILS" -ne 0 ]; then
