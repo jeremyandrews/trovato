@@ -42,6 +42,7 @@ mod recovery;
 mod redis_conn;
 mod routes;
 mod search;
+mod secret_box;
 mod services;
 mod session;
 mod stage;
@@ -852,6 +853,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::admin::router())
         .merge(routes::password_reset::router())
         .merge(routes::webauthn::router())
+        .merge(routes::two_factor::router())
         .merge(routes::sessions::router())
         .merge(routes::recovery::router())
         .merge(routes::health::router())

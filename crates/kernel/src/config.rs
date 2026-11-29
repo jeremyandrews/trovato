@@ -1720,9 +1720,16 @@ mod config_tests {
     /// silently disabled feature.
     #[test]
     fn a_malformed_encryption_key_is_a_startup_error() {
-        for bad in ["too-short", "11".repeat(31).as_str(), "not valid base64 at all!!"] {
-            let err = config_from(&[("DATABASE_URL", "postgres://localhost/x"), ("ENCRYPTION_KEY", bad)])
-                .expect_err("a malformed ENCRYPTION_KEY must be a startup error");
+        for bad in [
+            "too-short",
+            "11".repeat(31).as_str(),
+            "not valid base64 at all!!",
+        ] {
+            let err = config_from(&[
+                ("DATABASE_URL", "postgres://localhost/x"),
+                ("ENCRYPTION_KEY", bad),
+            ])
+            .expect_err("a malformed ENCRYPTION_KEY must be a startup error");
             assert!(err.to_string().contains("ENCRYPTION_KEY"), "got: {err}");
         }
     }

@@ -42,6 +42,12 @@
     </section>
     {% endif %}
 
+    <h2 style="margin-top: 2.5rem;">{{ t(s="Signing in") }}</h2>
+    <p>{{ t(s="A passkey lets you sign in with your device instead of a password.") }}
+    <a href="{{ language_prefix }}/user/passkeys">{{ t(s="Manage your passkeys") }}</a></p>
+    <p>{{ t(s="Two-factor authentication adds a one-time code, checked alongside your password.") }}
+    <a href="{{ language_prefix }}/user/two-factor">{{ t(s="Manage two-factor authentication") }}</a></p>
+
     <h2 style="margin-top: 2.5rem;">{{ t(s="API tokens") }}</h2>
     <p>{{ t(s="A token lets a program use the site's API as you.") }}
     <a href="{{ language_prefix }}/user/tokens">{{ t(s="Manage your API tokens") }}</a></p>

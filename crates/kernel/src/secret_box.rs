@@ -58,6 +58,7 @@ impl SecretBox {
     pub(crate) fn derive_key(&self, purpose: &str) -> [u8; 32] {
         let hk = Hkdf::<Sha256>::new(None, &self.master_key);
         let mut key = [0u8; 32];
+        #[allow(clippy::expect_used)] // 32 bytes is always a valid HKDF-SHA256 output length.
         hk.expand(purpose.as_bytes(), &mut key)
             .expect("32 bytes is a valid HKDF-SHA256 output length");
         key
@@ -71,13 +72,18 @@ impl SecretBox {
     /// [`Self::open`] unchanged.
     pub fn seal(&self, purpose: &str, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
         let key = self.derive_key(purpose);
+        #[allow(clippy::expect_used)] // `derive_key` always returns exactly 32 bytes.
         let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte key");
 
         let mut nonce_bytes = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let payload = aes_gcm::aead::Payload { msg: plaintext, aad };
+        let payload = aes_gcm::aead::Payload {
+            msg: plaintext,
+            aad,
+        };
+        #[allow(clippy::expect_used)] // Encryption under a freshly generated nonce cannot fail.
         let ciphertext = cipher
             .encrypt(nonce, payload)
             .expect("encryption under a freshly generated nonce cannot fail");
@@ -98,14 +104,19 @@ impl SecretBox {
         }
         let (nonce_bytes, ciphertext) = sealed.split_at(NONCE_LEN);
         let key = self.derive_key(purpose);
+        #[allow(clippy::expect_used)] // `derive_key` always returns exactly 32 bytes.
         let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte key");
         let nonce = Nonce::from_slice(nonce_bytes);
-        let payload = aes_gcm::aead::Payload { msg: ciphertext, aad };
+        let payload = aes_gcm::aead::Payload {
+            msg: ciphertext,
+            aad,
+        };
         cipher.decrypt(nonce, payload).map_err(|_| OpenError)
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

@@ -32,12 +32,10 @@ pub struct UserTotp {
 impl UserTotp {
     /// The row for `user_id`, confirmed or not.
     pub async fn find(pool: &PgPool, user_id: Uuid) -> Result<Option<Self>> {
-        Ok(
-            sqlx::query_as("SELECT * FROM user_totp WHERE user_id = $1")
-                .bind(user_id)
-                .fetch_optional(pool)
-                .await?,
-        )
+        Ok(sqlx::query_as("SELECT * FROM user_totp WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?)
     }
 
     /// The confirmed factor for `user_id` — `None` for no factor and for an

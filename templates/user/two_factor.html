@@ -1,0 +1,75 @@
+{% extends "page.html" %}
+
+{% block title %}{{ t(s="Two-factor authentication") }}{% endblock %}
+
+{% block content %}
+<div style="max-width: 640px; margin: 60px auto; padding: 2rem;">
+    <h1 style="margin-bottom: 0.5rem;">{{ t(s="Two-factor authentication") }}</h1>
+
+    {% if not available %}
+    <p style="color: #555; margin-bottom: 1.5rem;">
+        {{ t(s="A one-time code from an authenticator app, checked alongside your password.") }}
+    </p>
+    <div style="background: #ffd; border: 1px solid #cc0; padding: 1rem; border-radius: 4px;">
+        {{ t(s="Two-factor authentication isn't available on this site.") }}
+    </div>
+    {% else %}
+
+    {% if recovery_codes %}
+    {# ── Just confirmed: show the recovery codes once ────────────────────── #}
+    <div style="background: #efe; border: 1px solid #0a0; padding: 1rem; border-radius: 4px; margin-bottom: 1.5rem;">
+        {{ t(s="Two-factor authentication is on.") }}
+    </div>
+    <h2>{{ t(s="Your recovery codes") }}</h2>
+    <p style="color: #a00;">
+        {{ t(s="Save these somewhere safe. Each works once, in place of a code from your app, if you lose access to it.") }}
+        {{ t(s="They are shown only this once.") }}
+    </p>
+    <ul style="font-family: monospace; font-size: 1.1rem; line-height: 1.8; list-style: none; padding: 1rem; background: #f7f7f7; border-radius: 4px;">
+    {% for code in recovery_codes %}
+        <li>{{ code }}</li>
+    {% endfor %}
+    </ul>
+    <p><a href="{{ language_prefix }}/user/two-factor">{{ t(s="Done") }}</a></p>
+
+    {% elif confirmed %}
+    {# ── Enabled ───────────────────────────────────────────────────────────── #}
+    <div style="background: #efe; border: 1px solid #0a0; padding: 1rem; border-radius: 4px; margin-bottom: 1.5rem;">
+        {{ t(s="Two-factor authentication is on for your account.") }}
+    </div>
+    <p style="color: #555;">
+        {% if recovery_codes_left == 1 %}
+        {{ t(s="You have 1 recovery code left.") }}
+        {% else %}
+        {{ t(s="You have {count} recovery codes left.", count=recovery_codes_left) }}
+        {% endif %}
+    </p>
+
+    <h2 style="margin-top: 2rem;">{{ t(s="Turn it off") }}</h2>
+    <p style="color: #555;">{{ t(s="Enter a current code from your authenticator app to remove two-factor authentication.") }}</p>
+    {{ remove_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+
+    {% elif setup_form %}
+    {# ── No factor yet ────────────────────────────────────────────────────── #}
+    <p style="color: #555; margin-bottom: 1.5rem;">
+        {{ t(s="A one-time code from an authenticator app (like Google Authenticator or Authy), checked alongside your password.") }}
+    </p>
+    {{ setup_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+
+    {% else %}
+    {# ── Setup started, not yet confirmed ─────────────────────────────────── #}
+    <p style="color: #555;">{{ t(s="Scan this with your authenticator app, or enter the secret manually, then confirm with the code it shows.") }}</p>
+    {% if qr_svg %}
+    <div style="margin: 1rem 0; max-width: 240px;">{{ qr_svg | safe }} {# SAFE: server-generated SVG markup, no user input #}</div>
+    {% endif %}
+    {% if manual_secret %}
+    <p>{{ t(s="Manual entry secret:") }} <code style="font-size: 1.1rem;">{{ manual_secret }}</code></p>
+    {% endif %}
+    {{ confirm_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+    {% endif %}
+
+    {% endif %}
+
+    <p style="margin-top: 2rem;"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
+</div>
+{% endblock %}

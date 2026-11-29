@@ -162,6 +162,7 @@ fn normalize_recovery_code(code: &str) -> String {
 /// bound to `user_id` — never the code itself.
 pub fn hash_recovery_code(secret_box: &SecretBox, user_id: Uuid, code: &str) -> Vec<u8> {
     let key = secret_box.derive_key(RECOVERY_CODE_PURPOSE);
+    #[allow(clippy::expect_used)] // HMAC-SHA256 accepts a key of any length.
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("HMAC accepts any key length");
     mac.update(user_id.as_bytes());
     mac.update(normalize_recovery_code(code).as_bytes());
@@ -169,12 +170,18 @@ pub fn hash_recovery_code(secret_box: &SecretBox, user_id: Uuid, code: &str) -> 
 }
 
 /// Constant-time: does `hash` match the HMAC of `code` for `user_id`?
-pub fn recovery_code_matches(secret_box: &SecretBox, user_id: Uuid, code: &str, hash: &[u8]) -> bool {
+pub fn recovery_code_matches(
+    secret_box: &SecretBox,
+    user_id: Uuid,
+    code: &str,
+    hash: &[u8],
+) -> bool {
     let expected = hash_recovery_code(secret_box, user_id, code);
     expected.ct_eq(hash).into()
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
