@@ -4,7 +4,9 @@
 // blocks into the hidden input, then submits again. It used to submit again
 // with form.submit(), which sends no submit button, so the server could not
 // tell Preview from Save: Preview on a content form with a Blocks field saved
-// and published the item. These tests run the real handler against a fake
+// and published the item. Its first replacement called requestSubmit() in the
+// promise callback, which can run while the first submission is still being
+// dispatched; the browser drops that call, so the first Save did nothing. These tests run the real handler against a fake
 // form and check what the second submission carries.
 //
 // Run with Node's own test runner, no packages: `node --test static/js/test/`.
@@ -47,6 +49,7 @@ function load({ requestSubmit = true, failSave = false } = {}) {
     form.requestSubmit = (submitter) => calls.push({ via: 'requestSubmit', submitter });
   }
   const context = {
+    setTimeout,
     console: { error() {}, log() {} },
     window: {},
     document: {
@@ -69,7 +72,8 @@ function load({ requestSubmit = true, failSave = false } = {}) {
   return { fire, release, calls, hidden };
 }
 
-const settle = () => new Promise((resolve) => setImmediate(resolve));
+// Past the resubmit, which runs in a task of its own.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 test('the second submission carries the button that was pressed', async () => {
   const { fire, release, calls, hidden } = load();
@@ -119,4 +123,21 @@ test('a browser without requestSubmit falls back to submit()', async () => {
   await settle();
 
   assert.deepEqual(calls, [{ via: 'submit' }]);
+});
+
+test('the resubmission waits for a task of its own, not a microtask', async () => {
+  // A browser drops requestSubmit() made while the first submission is still
+  // being dispatched, and an editor whose save has already settled resolves
+  // in a microtask inside that dispatch. So the resubmission must not happen
+  // until the microtasks queued by the first submission have all run.
+  const { fire, release, calls } = load();
+  const save = { name: 'op', value: 'Save' };
+
+  release();
+  fire(save);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.deepEqual(calls, [], 'nothing resubmits during the first dispatch');
+
+  await settle();
+  assert.deepEqual(calls, [{ via: 'requestSubmit', submitter: save }]);
 });
