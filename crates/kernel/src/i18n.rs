@@ -28,9 +28,21 @@
 //! - **Context** (`ctx`) separates the same English word used for different
 //!   things ("Default" stage, "Default" format), as gettext's `msgctxt` does.
 //!
-//! The language is the one the response is rendered in, set for the
-//! duration of a render by [`scope`]: a Tera function cannot see the template
-//! context, so it cannot read `active_language` itself.
+//! The language is the one the response is rendered in: a Tera function
+//! cannot see the template context, so it cannot read `active_language`
+//! itself. Two places say which it is, one per request and one per render:
+//!
+//! - every request runs inside [`scope_request`] (`middleware::scope_theme`),
+//!   and language negotiation records the request's active language there
+//!   ([`set_request_language`]): the `/it/...` prefix, the language switcher's
+//!   choice, the browser's `Accept-Language`, else the site default. Every
+//!   front-end render, and every outer layer's (the error page), reads it.
+//! - the admin shell renders inside [`scope`], with the viewer's admin
+//!   language, which wins over the request's for that render.
+//!
+//! A string with no translation in that language falls back to the site's
+//! default language ([`LocaleService::set_default_language`]), then to the
+//! English source.
 //!
 //! # Pseudo locales
 //!
@@ -49,6 +61,8 @@
 //! any visible text is outside both is text that did not pass through `t`:
 //! [`untranslated_text`] finds it. The markers are private use characters, so
 //! they cannot occur in real content.
+
+pub mod po;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -127,9 +141,43 @@ pub fn scope<R>(lang: &str, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The language of the render in progress, if [`scope`] set one.
+/// The language of the render in progress: the one [`scope`] set around it,
+/// else the request's ([`set_request_language`]), else `None` (a background
+/// task, a test), which `t` reads as the source.
 pub fn current_language() -> Option<String> {
+    render_scope_language().or_else(request_language)
+}
+
+/// The language [`scope`] set around the render in progress, if any: only
+/// the admin shell sets one, so this is how a template tells an admin render
+/// from a front-end one (`admin_render()`).
+pub fn render_scope_language() -> Option<String> {
     RENDER_LANG.with(|l| l.borrow().clone())
+}
+
+tokio::task_local! {
+    /// The request's active language, once language negotiation has chosen
+    /// it. A cell, because the layer that scopes the request
+    /// (`middleware::scope_theme`) runs before the one that negotiates.
+    static REQUEST_LANG: RefCell<Option<String>>;
+}
+
+/// Run `f`, one request, with a place for its active language, which
+/// [`set_request_language`] fills in once negotiated.
+pub async fn scope_request<F: std::future::Future>(f: F) -> F::Output {
+    REQUEST_LANG.scope(RefCell::new(None), f).await
+}
+
+/// Record the active language of the request in progress: every render it
+/// makes after this translates into `lang`. Outside [`scope_request`] it does
+/// nothing.
+pub fn set_request_language(lang: &str) {
+    let _ = REQUEST_LANG.try_with(|l| *l.borrow_mut() = Some(lang.to_string()));
+}
+
+/// The active language of the request in progress, once negotiated.
+pub fn request_language() -> Option<String> {
+    REQUEST_LANG.try_with(|l| l.borrow().clone()).ok().flatten()
 }
 
 /// What a `t` call asks for.
@@ -186,24 +234,15 @@ pub fn translate(
         _ => message.source,
     };
 
+    // In `lang`, else in the site's default language, else the source.
     let translated: Option<String> = if is_pseudo(lang) {
         None
     } else {
-        locale.and_then(|service| match message.plural {
-            Some(plural) => {
-                let key = plural_source_key(message.source, plural);
-                let forms = service.lookup_translation(&key, message.context, lang)?;
-                let forms: Vec<&str> = forms.split(PLURAL_SEPARATOR).collect();
-                let categories = plural_categories(lang);
-                let wanted = plural_category(lang, count.unwrap_or(0));
-                categories
-                    .iter()
-                    .position(|c| *c == wanted)
-                    .and_then(|i| forms.get(i))
-                    .or_else(|| forms.last())
-                    .map(|s| (*s).to_string())
-            }
-            None => service.lookup_translation(message.source, message.context, lang),
+        locale.and_then(|service| {
+            let fallback = service.default_language();
+            std::iter::once(lang)
+                .chain((fallback != lang).then_some(fallback.as_str()))
+                .find_map(|lang| lookup(service, lang, message))
         })
     };
 
@@ -226,6 +265,27 @@ pub fn translate(
         format!("{MARK_T_OPEN}{filled}{MARK_T_CLOSE}")
     } else {
         filled
+    }
+}
+
+/// `message`'s translation into `lang` from `service`, its plural form
+/// picked by `lang`'s rules, or `None` when there is none.
+fn lookup(service: &LocaleService, lang: &str, message: &Message<'_>) -> Option<String> {
+    match message.plural {
+        Some(plural) => {
+            let key = plural_source_key(message.source, plural);
+            let forms = service.lookup_translation(&key, message.context, lang)?;
+            let forms: Vec<&str> = forms.split(PLURAL_SEPARATOR).collect();
+            let categories = plural_categories(lang);
+            let wanted = plural_category(lang, message.count.unwrap_or(0));
+            categories
+                .iter()
+                .position(|c| *c == wanted)
+                .and_then(|i| forms.get(i))
+                .or_else(|| forms.last())
+                .map(|s| (*s).to_string())
+        }
+        None => service.lookup_translation(message.source, message.context, lang),
     }
 }
 
@@ -860,6 +920,33 @@ mod tests {
         ctx.insert("name", "Ada <b>");
         let out = scope("en", || tera.render("x.html", &ctx)).unwrap();
         assert_eq!(out, "3 files|Hi Ada &lt;b&gt;|Default");
+    }
+
+    /// A request's language is what a render reads when no render scope is
+    /// set; the admin shell's scope wins over it.
+    #[test]
+    fn the_request_language_is_read_unless_a_render_scope_overrides_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(scope_request(async {
+            assert_eq!(current_language(), None, "not negotiated yet");
+            set_request_language("it");
+            assert_eq!(current_language().as_deref(), Some("it"));
+            assert_eq!(render_scope_language(), None);
+            scope("de", || {
+                assert_eq!(current_language().as_deref(), Some("de"));
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(current_language().as_deref(), Some("it"));
+        }));
+        assert_eq!(request_language(), None, "outside a request");
+        set_request_language("fr");
+        assert_eq!(
+            request_language(),
+            None,
+            "set outside a request does nothing"
+        );
     }
 
     #[test]

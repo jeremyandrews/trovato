@@ -106,6 +106,11 @@ enum Commands {
         #[command(subcommand)]
         action: CacheAction,
     },
+    /// Interface translation commands.
+    Locale {
+        #[command(subcommand)]
+        action: LocaleAction,
+    },
     /// Static search index commands.
     Search {
         #[command(subcommand)]
@@ -278,6 +283,21 @@ enum SearchAction {
 }
 
 #[derive(Subcommand)]
+enum LocaleAction {
+    /// Import a gettext `.po` file's translations of the interface into one
+    /// language: every translated entry, added or replacing the one stored.
+    /// Needs `trovato_locale` installed (its table holds them). Running
+    /// servers read them on the next request.
+    Import {
+        /// The language the file translates into (`it`, `es`, ...).
+        #[arg(long)]
+        language: String,
+        /// The `.po` file.
+        file: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum CacheAction {
     /// Tell every running server to drop its in-memory caches, so a change
     /// written straight to the database is served on the next request.
@@ -414,6 +434,7 @@ async fn main() -> Result<()> {
         Some(Commands::Config { action }) => run_config_command(action).await,
         Some(Commands::User { action }) => run_user_command(action).await,
         Some(Commands::Cache { action }) => run_cache_command(action).await,
+        Some(Commands::Locale { action }) => run_locale_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
@@ -1777,6 +1798,32 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
                 "A full search index rebuild will run at the next cron run \
                  (if the trovato_search plugin is installed)."
             );
+        }
+    }
+    Ok(())
+}
+
+async fn run_locale_command(action: LocaleAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        LocaleAction::Import { language, file } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            let rows =
+                i18n::po::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let pool = db::create_pool(&config)
+                .await
+                .context("failed to create database pool")?;
+            let locale = services::locale::LocaleService::new(
+                pool,
+                std::sync::Arc::new(metrics::Metrics::new()),
+            );
+            let count = locale
+                .import_translations(&language, &rows)
+                .await
+                .context("failed to store the translations (is trovato_locale installed?)")?;
+            println!("Imported {count} translations into '{language}'.");
+            println!("{}", bump_from_cli(&config, &[CacheKind::Locale]).await);
         }
     }
     Ok(())

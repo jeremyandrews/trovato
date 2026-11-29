@@ -1,6 +1,6 @@
-# Translating the administration
+# Translating the interface
 
-Every word the administration shows goes through one function, `t`. It is
+Every word the administration and the front end show goes through one function, `t`. It is
 registered on every theme engine, whether or not the `trovato_locale` plugin
 is enabled, so a template can use it unconditionally: with no translation, or
 no locale service, it returns the English source with its placeholders
@@ -65,8 +65,8 @@ in the same session key still works.
 
 Other words a handler writes into HTML (a button in a form built in Rust) use
 `routes::admin_nav::AdminText`: `AdminText::for_page(state, viewer, path)`
-gives the viewer's admin language on an `/admin` page and the English source
-anywhere else, `text.html("Preview", &[])` the escaped, translated string, and
+gives the viewer's admin language on an `/admin` page and the request's active
+language anywhere else, `text.html("Preview", &[])` the escaped, translated string, and
 `text.scope(|| render)` runs a form render so the form templates' own `t`
 calls translate too.
 
@@ -78,17 +78,49 @@ a choice it is the site's default language. It sets `lang` and `dir` on
 (the stylesheet uses logical properties only; a test enforces it).
 
 The language is held for the length of a render by `i18n::scope`, because a
-Tera function cannot see the template's context. Outside a scope `t` uses
-English, which is what keeps front end output unchanged for the form
-templates the front end shares with the admin.
+Tera function cannot see the template's context.
 
-Translations come from the locale service (`trovato_locale`): import a `.po`
-file as for any interface string. Plural forms are stored under the singular
+## The front end's language
+
+A front-end page translates into the request's active language: the one
+language negotiation chose (`middleware::language`: the visitor's choice in
+the language switcher, the `/it/...` prefix, the browser's
+`Accept-Language`, else the site default). Every request runs inside
+`i18n::scope_request` (`middleware::scope_theme`), negotiation records the
+language there, and every render the request makes reads it: the page, its
+forms, the error page, a flash message (`t_message`), and `format_date`,
+which writes the date the language's way. The admin shell's `i18n::scope`
+wins over it for an admin render. `<html lang>` says the same language.
+
+A string with no translation in that language is shown in the site's
+default language, if that has one, and otherwise as its English source.
+
+## Adding a translation
+
+Translations live in the locale service (`trovato_locale`, enabled by
+default), one row per string in `locale_string`. A site adds them from a
+gettext `.po` file, the format every translation tool writes:
+
+```sh
+trovato locale import --language it it.po
+```
+
+Each `msgid` is the English source exactly as the template or Rust code
+writes it, placeholders included; `msgctxt` is the `ctx`. Entries marked
+`#, fuzzy` and entries with an empty `msgstr` are skipped. Running servers
+read the new strings on the next request. `config export` writes the rows
+as YAML with the rest of the site's configuration (`locale_string.*.yml`),
+so they travel with it.
+
+Plural forms are stored under the singular
 and plural joined by the ASCII unit separator, U+001F
 (`i18n::plural_source_key`), and its translation is the language's forms joined
 the same way, one per CLDR category in the order zero, one, two, few, many,
 other. Not the NUL a compiled gettext catalogue uses: PostgreSQL text cannot
-hold one.
+hold one. A `.po` file's `msgstr[0]`, `msgstr[1]`, ... are read in that order;
+for a language whose file has fewer forms than its CLDR categories (Italian,
+Spanish, French: "one" and "other" in gettext, one, many and other in CLDR)
+the last form serves the rest.
 
 ## Pseudo locales
 
