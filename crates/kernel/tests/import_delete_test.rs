@@ -271,6 +271,12 @@ fn a_deleted_item_removes_its_revisions_comments_alias_and_search_entry() {
              regardless of whether the delete queues anything at all"
         );
 
+        // The delete bumped the item cache's generation from a background
+        // task; a server (this one included) only drops its cached copy on
+        // its next 250 ms poll, so the request right after the delete has to
+        // let that land first, the same as every other test that measures a
+        // write through a request immediately after making it.
+        common::settle_cache_generations().await;
         let (status, _) = request(app, &format!("/item/{item}")).await;
         assert_eq!(
             status,
