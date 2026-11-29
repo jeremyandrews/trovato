@@ -414,6 +414,45 @@ fn form_builder_words_are_translated_on_admin_forms_and_caught_where_not() {
     }
 }
 
+/// A select whose labels are the site's data (category, tag, stage or field
+/// names) prints them as data, not through the translation function, which
+/// would show a catalog's word in place of a label that happens to match an
+/// English source string. Other selects still translate their labels.
+#[test]
+fn data_option_labels_are_printed_as_data_not_translated() {
+    markers_on();
+    use trovato_kernel::form::{Form, FormElement};
+    let engine = trovato_kernel::theme::ThemeEngine::new(
+        &[common::project_root().join("templates")],
+        None,
+        std::sync::Arc::new(trovato_kernel::metrics::Metrics::new()),
+    )
+    .unwrap();
+    let form = Form::new("data_options")
+        .action("/admin/data-options")
+        .element(
+            "category",
+            FormElement::select(vec![("c1".into(), "Page".into())])
+                .data_options()
+                .title("Category"),
+        )
+        .element(
+            "status",
+            FormElement::select(vec![("1".into(), "Published".into())]).title("Status"),
+        );
+    let html = i18n::scope("en", || engine.render_form(&form).unwrap());
+    let (t_open, t_close) = (i18n::MARK_T_OPEN, i18n::MARK_T_CLOSE);
+    assert!(
+        !html.contains(&format!("{t_open}Page{t_close}")),
+        "a data label is not translated: {html}"
+    );
+    assert!(
+        html.contains(&format!("{t_open}Published{t_close}")),
+        "a Rust label still is: {html}"
+    );
+    assert_eq!(untranslated(&html), Vec::<String>::new(), "{html}");
+}
+
 /// The form for a moderated type says its current state through the
 /// translation function too, not as English written in Rust.
 #[test]
@@ -458,5 +497,59 @@ fn the_moderation_state_on_an_item_form_is_translated() {
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("moderation-current"), "{html}");
         assert_eq!(untranslated(&html), Vec::<String>::new());
+    });
+}
+
+/// A message the people screens build with a value in it ("Username '{name}'
+/// is already taken.") is translated before the value goes in, since a
+/// catalog holds the sentence with its placeholder, never with one particular
+/// name. In marker mode that shows on the page as the name printed as data
+/// inside the translated sentence, where a sentence filled in first would be
+/// one translated string with the name inside it.
+#[test]
+fn a_taken_username_is_refused_in_words_translated_before_the_name_goes_in() {
+    markers_on();
+    run_test(async {
+        let app = shared_app().await;
+        let admin = common::username("b199i18ntaken");
+        let cookies = app
+            .create_and_login_admin(
+                &admin,
+                "correct-horse-battery-staple",
+                &format!("{admin}@test.local"),
+            )
+            .await;
+        let (status, _, html) = get(app, &cookies, "/admin/people/add").await;
+        assert_eq!(status, StatusCode::OK);
+        let fields = common::form_fields(&i18n::strip_markers(&html), "user_form");
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/people/add")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", test_ip_for("b199i18n"))
+                    .body(Body::from(format!(
+                        "{fields}&name={admin}&mail={}&password=correct-horse-battery-staple",
+                        urlencoding::encode(&format!("other-{admin}@test.local"))
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes).into_owned();
+        forget(app, "b199i18ntaken").await;
+        assert_eq!(status, StatusCode::OK, "the form again: {html}");
+        let name_as_data = format!("{}{admin}{}", i18n::MARK_DATA_OPEN, i18n::MARK_DATA_CLOSE);
+        let refusal = html
+            .split(i18n::MARK_T_OPEN)
+            .find(|part| part.contains("is already taken."))
+            .unwrap_or_else(|| panic!("the refusal is on the page: {html}"));
+        assert!(
+            refusal.contains(&name_as_data),
+            "the name goes into the translated sentence as data: {refusal:?}"
+        );
     });
 }

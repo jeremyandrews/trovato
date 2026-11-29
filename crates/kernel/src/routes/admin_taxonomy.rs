@@ -649,9 +649,7 @@ async fn delete_category(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -1080,6 +1078,7 @@ fn term_form(
         form = form.element(
             "parent_id",
             FormElement::select(parents)
+                .data_options()
                 .title("Parent tag")
                 .description("Select a parent tag to create a hierarchy.")
                 .default_value(values.parent_id.clone())
@@ -1431,9 +1430,7 @@ pub(crate) async fn term_delete(
         match admin_form::check(state, session, user, posted, TAG_DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
     let response = delete_term_now(state, tag, urls).await;

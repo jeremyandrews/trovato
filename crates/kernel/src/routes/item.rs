@@ -2261,9 +2261,7 @@ async fn check_revision_form(
 ) -> Result<crate::form::FormState, Response> {
     match super::admin_form::check_as(state, session, user, posted, form_id, Vec::new()).await {
         Ok(form_state) => Ok(form_state),
-        Err(Ok(_)) => Err(super::helpers::render_error(
-            "The form has expired. Reload the page and try again.",
-        )),
+        Err(Ok(errors)) => Err(super::admin_form::refused(&errors)),
         Err(Err(response)) => Err(response),
     }
 }

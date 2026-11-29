@@ -1440,7 +1440,9 @@ impl ThemeEngine {
 
     /// The element as its template sees it: in marker mode, its title,
     /// description, placeholder, button text and option labels carry
-    /// [`crate::i18n::MARK_BUILT`] (see [`Self::marked_form`]).
+    /// [`crate::i18n::MARK_BUILT`] (see [`Self::marked_form`]). Option labels
+    /// an element says are site data (`data_options`) are left unmarked: the
+    /// templates print them as they are.
     fn marked_element(
         element: &crate::form::FormElement,
     ) -> std::borrow::Cow<'_, crate::form::FormElement> {
@@ -1465,7 +1467,9 @@ impl ThemeEngine {
             ElementType::Submit { value } => *value = mark(value),
             ElementType::Select { options, .. }
             | ElementType::Checkboxes { options }
-            | ElementType::Radio { options } => {
+            | ElementType::Radio { options }
+                if !element.data_options =>
+            {
                 for (_, label) in options.iter_mut() {
                     *label = mark(label);
                 }

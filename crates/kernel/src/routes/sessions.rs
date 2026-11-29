@@ -361,11 +361,7 @@ async fn admin_revoke_session(
         .await
         {
             Ok(checked) => form_state = Some(checked),
-            Err(Ok(_)) => {
-                return crate::routes::helpers::render_error(
-                    "The form has expired. Reload the page and try again.",
-                );
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(refusal)) => return refusal,
         }
         admin

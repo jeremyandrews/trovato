@@ -507,11 +507,7 @@ async fn row_action(
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, form_id, Vec::new()).await {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return super::helpers::render_error(
-                    "The form has expired. Reload the page and try again.",
-                );
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
     match state

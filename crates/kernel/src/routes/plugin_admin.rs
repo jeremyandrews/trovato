@@ -192,11 +192,7 @@ async fn toggle_plugin(
         match admin_form::check(&state, &session, &user, &posted, TOGGLE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return super::helpers::render_error(
-                    "The form has expired. Reload the page and try again.",
-                );
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
     let (plugin_name, action) = toggle_request(&posted);

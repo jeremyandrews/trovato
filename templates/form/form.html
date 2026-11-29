@@ -3,7 +3,7 @@
     {#- `data-form-pipeline` marks a form FormService built; a GET form carries no token and no build id. #}
     {%- if form.method | lower != "get" %}
     <input type="hidden" name="_token" value="{{ form.token }}">
-    <input type="hidden" name="_form_build_id" value="{{ form.form_build_id }}">
+    {% if form.form_build_id %}<input type="hidden" name="_form_build_id" value="{{ form.form_build_id }}">{% endif %}
     {%- endif %}
     {% if form.ajax_token %}<input type="hidden" name="_ajax_token" value="{{ form.ajax_token }}">{% endif %}
 

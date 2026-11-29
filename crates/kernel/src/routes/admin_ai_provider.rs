@@ -23,7 +23,7 @@ use crate::state::AppState;
 use super::admin_form;
 use super::admin_nav::AdminText;
 use super::helpers::{
-    render_admin_template, render_error, render_not_found, render_server_error, require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
     require_permission_json, user_context_for,
 };
 
@@ -536,9 +536,7 @@ async fn save_defaults(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -828,9 +826,7 @@ async fn delete_provider(
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
 
