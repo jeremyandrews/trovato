@@ -32,6 +32,11 @@
 //! `gen_admin`, the account `trovato generate` always writes) with
 //! `TROVATO_ADMIN_PASSWORD` (no silent default beyond the one documented in
 //! `docs/performance/MEASURING.md` for a site this repo generated itself).
+//!
+//! Goose's own latency numbers are time to first byte (its `client.execute()`
+//! returns once the response headers arrive, before the body is read), not
+//! full response time; `scripts/bench.sh`'s numbers, which time the whole
+//! body, are not directly comparable to these.
 
 use goose::goose::GooseResponse;
 use goose::prelude::*;
@@ -555,51 +560,5 @@ mod tests {
         assert!(!save_succeeded(false, &list_with_new_title, title));
         // Both: a real save.
         assert!(save_succeeded(true, &list_with_new_title, title));
-    }
-
-    /// The revert check (TP6 step 5): a save check that accepts any `200`
-    /// status, with no redirect and no title check, is exactly the bug
-    /// `save_succeeded` exists to avoid. Demonstrated here against the same
-    /// stale-form-token fixture as `save_succeeded_rejects_a_stale_form_token_page`,
-    /// with the failing-then-passing output quoted in the PR.
-    #[test]
-    fn revert_check_a_bare_200_would_wrongly_accept_the_stale_form_page() {
-        fn naive_status_only_check(status_is_success: bool) -> bool {
-            status_is_success
-        }
-
-        let title = "TP6 load test save 3-123456";
-        let stale_form_page = format!(
-            r#"<p>This form has expired. Reload the page and submit again.</p>
-               <input type="hidden" name="title" value="{title}">"#
-        );
-        // The stale-form page is still answered with a 200 status.
-        let naive_result = naive_status_only_check(true);
-        println!(
-            "revert check: naive status-only save check on a stale-form-token 200 -> {}",
-            if naive_result {
-                "WRONGLY ACCEPTED (this is the bug)"
-            } else {
-                "rejected"
-            }
-        );
-        assert!(
-            naive_result,
-            "the naive check (status.is_success() alone) wrongly treats this 200 as a save"
-        );
-
-        let real_result = save_succeeded(false, &stale_form_page, title);
-        println!(
-            "revert check: save_succeeded on the same stale-form-token page -> {}",
-            if real_result {
-                "WRONGLY ACCEPTED"
-            } else {
-                "correctly rejected"
-            }
-        );
-        assert!(
-            !real_result,
-            "save_succeeded must reject a stale-form-token page that never redirected"
-        );
     }
 }

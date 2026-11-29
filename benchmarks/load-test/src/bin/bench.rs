@@ -126,8 +126,10 @@ struct Args {
     #[arg(long, default_value = "target/release/trovato cache clear")]
     clear_command: String,
 
-    /// The Redis `--cold` also empties directly (see "Why a direct Redis
-    /// wipe" below). Defaults to `REDIS_URL`, then the kernel's own default.
+    /// The Redis `--cold` also empties directly, queued background jobs
+    /// included: point this only at a generated benchmark site's Redis,
+    /// never a live site's. Defaults to `REDIS_URL`, then the kernel's own
+    /// default.
     #[arg(long)]
     redis_url: Option<String>,
 
@@ -294,6 +296,11 @@ fn redis_keys(redis_url: &str) -> Vec<String> {
 /// except `cache:gen`, `user_sessions:*` and the session itself. This
 /// function does exactly that, so a `--cold` run here is cold the same way
 /// the performance tests' cold visits are.
+///
+/// This also empties whatever else is in that Redis, queued background jobs
+/// included (`crate::cron::queue`'s own keys are not on the keep list): fine
+/// against a generated benchmark site with nothing queued, but `--cold`
+/// should never run against a live site's Redis.
 ///
 /// `redis_url` is `None` only in this tool's own test of the clear-command
 /// invocation and timing behavior, which has no real Redis to wipe; the CLI
