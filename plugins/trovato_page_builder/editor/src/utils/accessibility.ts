@@ -7,8 +7,6 @@
  * Primary Input" foundational principle.
  */
 
-import { tr } from "../i18n";
-
 // ---------------------------------------------------------------------------
 // Screen reader announcements via aria-live region
 // ---------------------------------------------------------------------------
@@ -95,16 +93,16 @@ export function handleComponentKeyDown(
   if (e.altKey && e.key === "ArrowUp" && index > 0) {
     e.preventDefault();
     actions.moveUp(index);
-    announce(tr("Component moved up to position {position}", { position: index }));
+    announce(`Component moved up to position ${index}`);
     // Focus will be set by the caller after state update
   } else if (e.altKey && e.key === "ArrowDown" && index < totalComponents - 1) {
     e.preventDefault();
     actions.moveDown(index);
-    announce(tr("Component moved down to position {position}", { position: index + 2 }));
+    announce(`Component moved down to position ${index + 2}`);
   } else if (e.key === "Delete" || e.key === "Backspace") {
     e.preventDefault();
     actions.remove(index);
-    announce(tr("Component removed"));
+    announce("Component removed");
   } else if (e.key === "Enter" && !e.altKey && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
     actions.openSettings(index);
@@ -115,16 +113,13 @@ export function handleComponentKeyDown(
 // Keyboard shortcut reference
 // ---------------------------------------------------------------------------
 
-/** The shortcut reference, in the viewer's language (built when shown). */
-export function keyboardShortcuts() {
-  return [
-    { keys: "Tab / Shift+Tab", action: tr("Navigate between components") },
-    { keys: "Enter", action: tr("Open component settings") },
-    { keys: "Escape", action: tr("Close settings / deselect") },
-    { keys: "Alt+\u2191", action: tr("Move component up") },
-    { keys: "Alt+\u2193", action: tr("Move component down") },
-    { keys: "Delete", action: tr("Remove component") },
-    { keys: "Ctrl+S / Cmd+S", action: tr("Save page") },
-    { keys: tr("{first} or {second}", { first: "?", second: "F1" }), action: tr("Show keyboard shortcuts") },
-  ] as const;
-}
+export const KEYBOARD_SHORTCUTS = [
+  { keys: "Tab / Shift+Tab", action: "Navigate between components" },
+  { keys: "Enter", action: "Open component settings" },
+  { keys: "Escape", action: "Close settings / deselect" },
+  { keys: "Alt+\u2191", action: "Move component up" },
+  { keys: "Alt+\u2193", action: "Move component down" },
+  { keys: "Delete", action: "Remove component" },
+  { keys: "Ctrl+S / Cmd+S", action: "Save page" },
+  { keys: "? or F1", action: "Show keyboard shortcuts" },
+] as const;

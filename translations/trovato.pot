@@ -1240,10 +1240,6 @@ msgstr ""
 msgid "Close"
 msgstr ""
 
-#: templates/script-text.html:61
-msgid "Close settings / deselect"
-msgstr ""
-
 #: templates/user/profile.html:50
 msgid "Closing your account deletes it, your password and passkeys, your API tokens and every signed-in session."
 msgstr ""
@@ -1339,18 +1335,6 @@ msgstr ""
 
 #: templates/admin/revision-preview.html:26
 msgid "Compare with current"
-msgstr ""
-
-#: templates/script-text.html:62
-msgid "Component moved down to position {position}"
-msgstr ""
-
-#: templates/script-text.html:63
-msgid "Component moved up to position {position}"
-msgstr ""
-
-#: templates/script-text.html:64
-msgid "Component removed"
 msgstr ""
 
 #: crates/kernel/src/routes/tile_admin.rs:464
@@ -1602,7 +1586,7 @@ msgstr ""
 msgid "Decorative"
 msgstr ""
 
-#: templates/script-text.html:65
+#: templates/script-text.html:61
 msgid "Decorative (no alt text)"
 msgstr ""
 
@@ -1881,7 +1865,7 @@ msgstr ""
 msgid "Discover speakers from top tech companies — their expertise, talks, and conference history."
 msgstr ""
 
-#: templates/script-text.html:66
+#: templates/script-text.html:62
 msgid "Dismiss"
 msgstr ""
 
@@ -1925,7 +1909,7 @@ msgstr ""
 msgid "Download my data (JSON)"
 msgstr ""
 
-#: templates/script-text.html:67
+#: templates/script-text.html:63
 msgid "Drag files here or click to upload"
 msgstr ""
 
@@ -2096,7 +2080,7 @@ msgstr ""
 msgid "Editable here"
 msgstr ""
 
-#: templates/script-text.html:68
+#: templates/script-text.html:64
 msgid "Editor.js not loaded. Falling back to JSON editor."
 msgstr ""
 
@@ -2154,7 +2138,7 @@ msgstr ""
 msgid "Enabled"
 msgstr ""
 
-#: templates/script-text.html:69
+#: templates/script-text.html:65
 msgid "English"
 msgstr ""
 
@@ -2199,7 +2183,7 @@ msgstr ""
 msgid "Error: the last cron run, at {time} UTC, failed."
 msgstr ""
 
-#: templates/script-text.html:70
+#: templates/script-text.html:66
 msgid "Error: {message}"
 msgstr ""
 
@@ -2267,7 +2251,7 @@ msgstr ""
 msgid "Example output"
 msgstr ""
 
-#: templates/script-text.html:71
+#: templates/script-text.html:67
 msgid "Expand"
 msgstr ""
 
@@ -2287,7 +2271,7 @@ msgstr ""
 msgid "Failed"
 msgstr ""
 
-#: templates/script-text.html:72
+#: templates/script-text.html:68
 msgid "Failed to load media."
 msgstr ""
 
@@ -2308,7 +2292,7 @@ msgstr ""
 msgid "Field"
 msgstr ""
 
-#: templates/script-text.html:73
+#: templates/script-text.html:69
 msgid "Field is empty — nothing to transform."
 msgstr ""
 
@@ -2342,7 +2326,7 @@ msgstr ""
 msgid "File attached"
 msgstr ""
 
-#: templates/script-text.html:74
+#: templates/script-text.html:70
 msgid "File too large (max 10 MB)"
 msgstr ""
 
@@ -2418,11 +2402,11 @@ msgstr ""
 msgid "Flat"
 msgstr ""
 
-#: templates/script-text.html:75
+#: templates/script-text.html:71
 msgid "Follow-up limit reached."
 msgstr ""
 
-#: templates/script-text.html:76
+#: templates/script-text.html:72
 msgid "Follow-up limit reached. Start a new search to ask more questions."
 msgstr ""
 
@@ -2430,7 +2414,7 @@ msgstr ""
 msgid "Follow-up sentiment"
 msgstr ""
 
-#: templates/script-text.html:77
+#: templates/script-text.html:73
 msgid "Follow-up unavailable. Please try again."
 msgstr ""
 
@@ -2473,7 +2457,7 @@ msgstr[1] ""
 msgid "Four-digit year from the item's created date"
 msgstr ""
 
-#: templates/script-text.html:78
+#: templates/script-text.html:74
 msgid "French"
 msgstr ""
 
@@ -2505,11 +2489,11 @@ msgstr ""
 msgid "General"
 msgstr ""
 
-#: templates/script-text.html:79
+#: templates/script-text.html:75
 msgid "Generating…"
 msgstr ""
 
-#: templates/script-text.html:80
+#: templates/script-text.html:76
 msgid "German"
 msgstr ""
 
@@ -2550,7 +2534,7 @@ msgstr ""
 msgid "Hidden"
 msgstr ""
 
-#: templates/script-text.html:81
+#: templates/script-text.html:77
 msgid "Hide preview"
 msgstr ""
 
@@ -2654,7 +2638,7 @@ msgstr ""
 msgid "Images, documents, and media"
 msgstr ""
 
-#: templates/script-text.html:82
+#: templates/script-text.html:78
 msgid "Improve clarity and flow"
 msgstr ""
 
@@ -2738,11 +2722,11 @@ msgstr ""
 msgid "It's reached by IP address, and browsers only allow passkeys on a secure address (HTTPS or a hostname)."
 msgstr ""
 
-#: templates/script-text.html:83
+#: templates/script-text.html:79
 msgid "Italian"
 msgstr ""
 
-#: templates/script-text.html:84
+#: templates/script-text.html:80
 msgid "Item id"
 msgstr ""
 
@@ -2750,7 +2734,7 @@ msgstr ""
 msgid "Item title, lowercased and hyphenated"
 msgstr ""
 
-#: templates/script-text.html:85
+#: templates/script-text.html:81
 msgid "Item {n}"
 msgstr ""
 
@@ -2763,7 +2747,7 @@ msgstr ""
 msgid "Items per page"
 msgstr ""
 
-#: templates/script-text.html:86
+#: templates/script-text.html:82
 msgid "Japanese"
 msgstr ""
 
@@ -2797,7 +2781,7 @@ msgstr ""
 msgid "Know a conference we are missing? Let us know."
 msgstr ""
 
-#: templates/script-text.html:87
+#: templates/script-text.html:83
 msgid "Korean"
 msgstr ""
 
@@ -2881,7 +2865,7 @@ msgstr ""
 
 #: templates/pb/card-grid.html:21
 #: templates/pb/content-feature.html:12
-#: templates/script-text.html:89
+#: templates/script-text.html:85
 msgid "Learn more"
 msgstr ""
 
@@ -2956,15 +2940,15 @@ msgstr ""
 msgid "Load users"
 msgstr ""
 
-#: templates/script-text.html:90
+#: templates/script-text.html:86
 msgid "Loading preview..."
 msgstr ""
 
-#: templates/script-text.html:91
+#: templates/script-text.html:87
 msgid "Loading the page builder…"
 msgstr ""
 
-#: templates/script-text.html:92
+#: templates/script-text.html:88
 msgid "Loading..."
 msgstr ""
 
@@ -3109,11 +3093,11 @@ msgstr ""
 msgid "Mark {name} as spam"
 msgstr ""
 
-#: templates/script-text.html:93
+#: templates/script-text.html:89
 msgid "Markdown"
 msgstr ""
 
-#: templates/script-text.html:94
+#: templates/script-text.html:90
 msgid "Markdown · {count}/{max}"
 msgstr ""
 
@@ -3223,14 +3207,6 @@ msgstr ""
 msgid "Most searched queries in this period"
 msgstr ""
 
-#: templates/script-text.html:95
-msgid "Move component down"
-msgstr ""
-
-#: templates/script-text.html:96
-msgid "Move component up"
-msgstr ""
-
 #: templates/script-text.html:36
 msgid "Move down"
 msgstr ""
@@ -3281,10 +3257,6 @@ msgstr ""
 msgid "Name this device (optional)"
 msgstr ""
 
-#: templates/script-text.html:97
-msgid "Navigate between components"
-msgstr ""
-
 #: templates/admin/menus.html:61
 msgid "Navigation entries registered by plugins"
 msgstr ""
@@ -3321,7 +3293,7 @@ msgstr ""
 #: templates/admin/menus.html:38
 #: templates/admin/stages.html:35
 #: templates/admin/users.html:49
-#: templates/script-text.html:98
+#: templates/script-text.html:91
 msgid "No"
 msgstr ""
 
@@ -3410,7 +3382,7 @@ msgstr ""
 msgid "No content yet."
 msgstr ""
 
-#: templates/script-text.html:99
+#: templates/script-text.html:92
 msgid "No content."
 msgstr ""
 
@@ -3514,13 +3486,13 @@ msgstr ""
 msgid "No redirects yet."
 msgstr ""
 
-#: templates/script-text.html:100
+#: templates/script-text.html:93
 msgid "No response available."
 msgstr ""
 
 #: templates/gather/query--list.html:13
 #: templates/gather/query--table.html:28
-#: templates/script-text.html:101
+#: templates/script-text.html:94
 #: templates/search.html:52
 msgid "No results found."
 msgstr ""
@@ -3725,11 +3697,7 @@ msgstr ""
 msgid "Open Source"
 msgstr ""
 
-#: templates/script-text.html:102
-msgid "Open component settings"
-msgstr ""
-
-#: templates/script-text.html:103
+#: templates/script-text.html:95
 msgid "Open in a new tab"
 msgstr ""
 
@@ -3824,7 +3792,7 @@ msgstr ""
 msgid "Page"
 msgstr ""
 
-#: templates/script-text.html:104
+#: templates/script-text.html:96
 msgid "Page builder"
 msgstr ""
 
@@ -4018,7 +3986,7 @@ msgstr ""
 msgid "Place a page"
 msgstr ""
 
-#: templates/script-text.html:105
+#: templates/script-text.html:97
 msgid "Please log in to use the chat."
 msgstr ""
 
@@ -4052,7 +4020,7 @@ msgstr ""
 msgid "Plugins"
 msgstr ""
 
-#: templates/script-text.html:106
+#: templates/script-text.html:98
 msgid "Portuguese"
 msgstr ""
 
@@ -4074,7 +4042,7 @@ msgstr ""
 #: crates/kernel/src/routes/item_form.rs:84
 #: crates/kernel/src/routes/item_form.rs:174
 #: templates/admin/gather-builder.html:96
-#: templates/script-text.html:107
+#: templates/script-text.html:99
 msgid "Preview"
 msgstr ""
 
@@ -4086,11 +4054,11 @@ msgstr ""
 msgid "Preview comment"
 msgstr ""
 
-#: templates/script-text.html:108
+#: templates/script-text.html:100
 msgid "Preview failed: {message}"
 msgstr ""
 
-#: templates/script-text.html:109
+#: templates/script-text.html:101
 msgid "Preview unavailable."
 msgstr ""
 
@@ -4268,7 +4236,7 @@ msgstr ""
 msgid "Redirects, {count} in all"
 msgstr ""
 
-#: templates/script-text.html:110
+#: templates/script-text.html:102
 msgid "Reduce to key points"
 msgstr ""
 
@@ -4312,7 +4280,7 @@ msgstr ""
 msgid "Reindex content"
 msgstr ""
 
-#: templates/script-text.html:111
+#: templates/script-text.html:103
 msgid "Reject"
 msgstr ""
 
@@ -4331,7 +4299,7 @@ msgstr ""
 #: templates/admin/ai-provider-form.html:18
 #: templates/admin/ai-provider-models.html:16
 #: templates/form/widget--file.html:13
-#: templates/script-text.html:112
+#: templates/script-text.html:104
 #: templates/user/passkeys.html:68
 msgid "Remove"
 msgstr ""
@@ -4339,10 +4307,6 @@ msgstr ""
 #: plugins/trovato_book/src/lib.rs:116
 #: plugins/trovato_book/src/lib.rs:119
 msgid "Remove a page"
-msgstr ""
-
-#: templates/script-text.html:113
-msgid "Remove component"
 msgstr ""
 
 #: templates/form/file-upload.html:71
@@ -4538,7 +4502,7 @@ msgstr ""
 msgid "Revoking tokens needs JavaScript."
 msgstr ""
 
-#: templates/script-text.html:114
+#: templates/script-text.html:105
 msgid "Rewrite"
 msgstr ""
 
@@ -4665,10 +4629,6 @@ msgstr ""
 msgid "Save overrides"
 msgstr ""
 
-#: templates/script-text.html:115
-msgid "Save page"
-msgstr ""
-
 #: templates/admin/pathauto.html:16
 msgid "Save patterns before regenerating."
 msgstr ""
@@ -4726,7 +4686,7 @@ msgstr ""
 msgid "Saved recovery codes"
 msgstr ""
 
-#: templates/script-text.html:116
+#: templates/script-text.html:106
 msgid "Saved with the form"
 msgstr ""
 
@@ -4757,7 +4717,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/admin_shell.rs:464
 #: crates/kernel/src/routes/search.rs:70
-#: templates/script-text.html:117
+#: templates/script-text.html:107
 #: templates/search.html:3
 #: templates/search.html:7
 msgid "Search"
@@ -4775,7 +4735,7 @@ msgstr ""
 msgid "Search again"
 msgstr ""
 
-#: templates/script-text.html:118
+#: templates/script-text.html:108
 msgid "Search by title…"
 msgstr ""
 
@@ -4791,7 +4751,7 @@ msgstr ""
 msgid "Search files"
 msgstr ""
 
-#: templates/script-text.html:119
+#: templates/script-text.html:109
 msgid "Search files..."
 msgstr ""
 
@@ -4833,7 +4793,7 @@ msgstr ""
 
 #: crates/kernel/src/routes/search.rs:206
 #: templates/form/widget--record_reference.html:16
-#: templates/script-text.html:120
+#: templates/script-text.html:110
 msgid "Search..."
 msgstr ""
 
@@ -4851,7 +4811,7 @@ msgstr ""
 msgid "Searches that found nothing"
 msgstr ""
 
-#: templates/script-text.html:121
+#: templates/script-text.html:111
 msgid "Searching..."
 msgstr ""
 
@@ -4875,7 +4835,7 @@ msgstr ""
 msgid "See {document}."
 msgstr ""
 
-#: templates/script-text.html:122
+#: templates/script-text.html:112
 msgid "Select Media"
 msgstr ""
 
@@ -4891,11 +4851,11 @@ msgstr ""
 msgid "Select all items"
 msgstr ""
 
-#: templates/script-text.html:123
+#: templates/script-text.html:113
 msgid "Select language:"
 msgstr ""
 
-#: templates/script-text.html:124
+#: templates/script-text.html:114
 msgid "Select tone:"
 msgstr ""
 
@@ -4999,7 +4959,7 @@ msgstr ""
 msgid "Setting on {page}"
 msgstr ""
 
-#: templates/script-text.html:125
+#: templates/script-text.html:115
 msgid "Shorten"
 msgstr ""
 
@@ -5007,11 +4967,7 @@ msgstr ""
 msgid "Shortest repeat interval: {n} seconds"
 msgstr ""
 
-#: templates/script-text.html:126
-msgid "Show keyboard shortcuts"
-msgstr ""
-
-#: templates/script-text.html:127
+#: templates/script-text.html:116
 msgid "Show more results"
 msgstr ""
 
@@ -5027,7 +4983,7 @@ msgstr ""
 msgid "Showing the most recently changed records only."
 msgstr ""
 
-#: templates/script-text.html:128
+#: templates/script-text.html:117
 msgid "Showing {count}"
 msgstr ""
 
@@ -5089,7 +5045,7 @@ msgstr ""
 msgid "Single parent"
 msgstr ""
 
-#: templates/script-text.html:129
+#: templates/script-text.html:118
 msgid "Site"
 msgstr ""
 
@@ -5169,7 +5125,7 @@ msgstr ""
 msgid "Source path"
 msgstr ""
 
-#: templates/script-text.html:130
+#: templates/script-text.html:119
 msgid "Spanish"
 msgstr ""
 
@@ -5189,7 +5145,7 @@ msgstr ""
 msgid "Start over to keep going."
 msgstr ""
 
-#: templates/script-text.html:131
+#: templates/script-text.html:120
 msgid "Start writing or click + to add a block..."
 msgstr ""
 
@@ -5251,7 +5207,7 @@ msgstr ""
 msgid "Summary"
 msgstr ""
 
-#: templates/script-text.html:132
+#: templates/script-text.html:121
 msgid "Summary unavailable. Results shown below."
 msgstr ""
 
@@ -5458,7 +5414,7 @@ msgstr ""
 msgid "The original is empty."
 msgstr ""
 
-#: templates/script-text.html:133
+#: templates/script-text.html:122
 msgid "The page builder could not load its components ({error})."
 msgstr ""
 
@@ -5789,11 +5745,11 @@ msgid_plural "Totals, last {count} days"
 msgstr[0] ""
 msgstr[1] ""
 
-#: templates/script-text.html:135
+#: templates/script-text.html:124
 msgid "Translate"
 msgstr ""
 
-#: templates/script-text.html:136
+#: templates/script-text.html:125
 msgid "Translate to another language"
 msgstr ""
 
@@ -5830,7 +5786,7 @@ msgstr ""
 msgid "Try a different search term."
 msgstr ""
 
-#: templates/script-text.html:137
+#: templates/script-text.html:126
 msgid "Try different keywords or clear your site filters."
 msgstr ""
 
@@ -5867,7 +5823,7 @@ msgstr ""
 msgid "URI"
 msgstr ""
 
-#: templates/script-text.html:138
+#: templates/script-text.html:127
 msgid "URL"
 msgstr ""
 
@@ -5935,7 +5891,7 @@ msgstr ""
 msgid "Unsubscribed"
 msgstr ""
 
-#: templates/script-text.html:139
+#: templates/script-text.html:128
 msgid "Untitled"
 msgstr ""
 
@@ -5948,7 +5904,7 @@ msgstr ""
 msgid "Updated"
 msgstr ""
 
-#: templates/script-text.html:140
+#: templates/script-text.html:129
 msgid "Upload New"
 msgstr ""
 
@@ -5960,7 +5916,7 @@ msgstr ""
 msgid "Upload and echo, no save"
 msgstr ""
 
-#: templates/script-text.html:141
+#: templates/script-text.html:130
 msgid "Upload failed"
 msgstr ""
 
@@ -5987,7 +5943,7 @@ msgid "Uploaded. Choose it from the list."
 msgstr ""
 
 #: templates/form/file-upload.html:46
-#: templates/script-text.html:142
+#: templates/script-text.html:131
 msgid "Uploading..."
 msgstr ""
 
@@ -6068,7 +6024,7 @@ msgid "Version"
 msgstr ""
 
 #: templates/pb/you-tube-embed.html:5
-#: templates/script-text.html:143
+#: templates/script-text.html:132
 msgid "Video"
 msgstr ""
 
@@ -6091,7 +6047,7 @@ msgid "View the revision of {date}"
 msgstr ""
 
 #: templates/pb/you-tube-embed.html:13
-#: templates/script-text.html:144
+#: templates/script-text.html:133
 msgid "View transcript"
 msgstr ""
 
@@ -6270,7 +6226,7 @@ msgstr ""
 #: templates/admin/menus.html:38
 #: templates/admin/stages.html:35
 #: templates/admin/users.html:49
-#: templates/script-text.html:145
+#: templates/script-text.html:134
 msgid "Yes"
 msgstr ""
 
@@ -6414,7 +6370,7 @@ msgstr ""
 msgid "a test that finds interface text left untranslated."
 msgstr ""
 
-#: templates/script-text.html:146
+#: templates/script-text.html:135
 msgid "academic"
 msgstr ""
 
@@ -6449,7 +6405,7 @@ msgstr ""
 msgid "by {name}"
 msgstr ""
 
-#: templates/script-text.html:147
+#: templates/script-text.html:136
 msgid "casual"
 msgstr ""
 
@@ -6506,11 +6462,11 @@ msgid_plural "every {count} seconds"
 msgstr[0] ""
 msgstr[1] ""
 
-#: templates/script-text.html:148
+#: templates/script-text.html:137
 msgid "formal"
 msgstr ""
 
-#: templates/script-text.html:149
+#: templates/script-text.html:138
 msgid "friendly"
 msgstr ""
 
@@ -6570,7 +6526,7 @@ msgstr[1] ""
 msgid "never"
 msgstr ""
 
-#: templates/script-text.html:150
+#: templates/script-text.html:139
 msgid "no exact matches found, showing partial matches"
 msgstr ""
 
@@ -6602,7 +6558,7 @@ msgstr ""
 msgid "or drag and drop"
 msgstr ""
 
-#: templates/script-text.html:151
+#: templates/script-text.html:140
 msgid "professional"
 msgstr ""
 
@@ -6619,7 +6575,7 @@ msgstr ""
 msgid "removed"
 msgstr ""
 
-#: templates/script-text.html:152
+#: templates/script-text.html:141
 msgid "technical"
 msgstr ""
 
@@ -6705,11 +6661,11 @@ msgstr[1] ""
 msgid "{count} files shown."
 msgstr ""
 
-#: templates/script-text.html:153
+#: templates/script-text.html:142
 msgid "{count} follow-up remaining"
 msgstr ""
 
-#: templates/script-text.html:154
+#: templates/script-text.html:143
 msgid "{count} follow-ups remaining"
 msgstr ""
 
@@ -6770,11 +6726,11 @@ msgid_plural "{count} results"
 msgstr[0] ""
 msgstr[1] ""
 
-#: templates/script-text.html:155
+#: templates/script-text.html:144
 msgid "{count} result for \"{query}\""
 msgstr ""
 
-#: templates/script-text.html:156
+#: templates/script-text.html:145
 msgid "{count} result for \"{query}\" in {sites}"
 msgstr ""
 
@@ -6784,11 +6740,11 @@ msgid_plural "{count} results, page {page} of {pages}"
 msgstr[0] ""
 msgstr[1] ""
 
-#: templates/script-text.html:157
+#: templates/script-text.html:146
 msgid "{count} results for \"{query}\""
 msgstr ""
 
-#: templates/script-text.html:158
+#: templates/script-text.html:147
 msgid "{count} results for \"{query}\" in {sites}"
 msgstr ""
 
@@ -6830,12 +6786,8 @@ msgstr ""
 msgid "{env} (set)"
 msgstr ""
 
-#: templates/script-text.html:159
+#: templates/script-text.html:148
 msgid "{field}: {message}"
-msgstr ""
-
-#: templates/script-text.html:160
-msgid "{first} or {second}"
 msgstr ""
 
 #: templates/admin/ai-assistant-scopes.html:26
@@ -6846,19 +6798,19 @@ msgstr ""
 msgid "{label} must be a number."
 msgstr ""
 
-#: templates/script-text.html:161
+#: templates/script-text.html:149
 msgid "{label}: alt text"
 msgstr ""
 
-#: templates/script-text.html:162
+#: templates/script-text.html:150
 msgid "{label}: image URL"
 msgstr ""
 
-#: templates/script-text.html:163
+#: templates/script-text.html:151
 msgid "{label}: item id"
 msgstr ""
 
-#: templates/script-text.html:164
+#: templates/script-text.html:152
 msgid "{label}: search by title"
 msgstr ""
 
@@ -7000,7 +6952,7 @@ msgid "© {site}. Powered by Trovato."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_ai_provider.rs:328
-#: templates/script-text.html:165
+#: templates/script-text.html:153
 msgid "— None —"
 msgstr ""
 
