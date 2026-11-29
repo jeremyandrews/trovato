@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Put one site on the platform, after it is in envs/<env>/terraform.tfvars and
+# applied (README, Adding a site): its secrets, its database and roles, its
+# rendered manifests, its namespace, and its first release.
+#
+#   deploy/aws/scripts/add-site.sh <site> <image@sha256:digest>
+#
+# Safe to run again: secrets with a value are kept, the database step
+# creates only what is missing, manifests are applied, and the release is
+# deployed by deploy.sh. Needs tofu, aws, kubectl, jq, openssl and curl.
+source "$(dirname "$0")/lib.sh"
+need tofu aws kubectl jq openssl curl awk
+
+site="${1:-}"
+image="${2:-}"
+[[ -n "$site" && -n "$image" ]] || die "usage: $0 <site> <image@sha256:digest>"
+check_site "$site"
+
+json="$(install_json)"
+s="$(jq -e --arg s "$site" '.sites[$s]' <<<"$json")" || die "no site '$site' in envs/$TROVATO_ENV/terraform.tfvars: add it and apply first"
+cert="$(jq -r .certificate_arn <<<"$s")"
+region="$(jq -r .region <<<"$json")"
+db="${site//-/_}"
+
+# 1. The certificate must be issued before the load balancer can use it.
+status="$(aws acm describe-certificate --certificate-arn "$cert" --region "$region" --query Certificate.Status --output text)"
+if [[ "$status" != "ISSUED" ]]; then
+    echo "The certificate for $site is $status. Add these DNS-only CNAME records in Cloudflare, then run this again:"
+    jq -r '.certificate_validation[] | "  \(.name)  CNAME  \(.value)"' <<<"$s"
+    exit 1
+fi
+
+# 2. Secrets (only those still empty).
+secret() { jq -r --arg k "$1" '.secret_names[$k]' <<<"$s"; }
+if ! has_value "$(secret db-migrate)"; then
+    P="$(random_hex 32)" U="${db}_owner" export P U
+    put_secret "$(secret db-migrate)" "$(jq -nc '{username: env.U, password: env.P}')"
+fi
+if ! has_value "$(secret db-app)"; then
+    # _a: rotation alternates between _a and _b (decision 6).
+    P="$(random_hex 32)" U="${db}_app_a" export P U
+    put_secret "$(secret db-app)" "$(jq -nc '{username: env.U, password: env.P}')"
+fi
+if ! has_value "$(secret app-keys)"; then
+    JWT="$(random_hex 32)" CRON="$(random_hex 24)" METRICS="$(random_hex 24)" HEALTH="$(random_hex 24)" export JWT CRON METRICS HEALTH
+    put_secret "$(secret app-keys)" "$(jq -nc '{JWT_SECRET: env.JWT, CRON_KEY: env.CRON, METRICS_TOKEN: env.METRICS, HEALTH_TOKEN: env.HEALTH}')"
+fi
+for empty in stripe cloudflare; do
+    has_value "$(secret "$empty")" || put_secret "$(secret "$empty")" '{}'
+done
+unset P U JWT CRON METRICS HEALTH
+
+# 3. Manifests, rendered from tofu's outputs and committed.
+"$AWS_DIR/scripts/render-site.sh" "$site" "$image"
+dir="$SITES_DIR/$site"
+
+# 4. Namespace, RDS certificate authorities, settings and secrets.
+kubectl apply -f "$dir/00-namespace.yaml" -f "$dir/10-serviceaccount.yaml"
+rds_ca_configmap "$site"
+kubectl apply -f "$dir/20-secrets.yaml" -f "$dir/30-config.yaml"
+
+# 5. The database and roles, as the RDS master user.
+SITE="$site"
+SECRET_PREFIX="$(jq -r .name <<<"$json")/$site"
+DB_HOST="$(jq -r .database_address <<<"$json")"
+DB_NAME="$db"
+RUN="$(date +%Y%m%d%H%M%S)"
+export SITE SECRET_PREFIX DB_HOST DB_NAME RUN
+render "$AWS_DIR/kubernetes/dba/create-site-job.yaml" | kubectl apply -f -
+wait_job trovato-dba "create-site-$site-$RUN" 600 || die "the database step failed (kubectl -n trovato-dba logs job/create-site-$site-$RUN)"
+
+# 6. Everything else, then the first release through deploy.sh.
+kubectl -n "$site" wait --for=condition=Ready externalsecret/trovato externalsecret/trovato-migrate --timeout=5m
+kubectl apply -f "$dir/"
+"$AWS_DIR/scripts/deploy.sh" "$site" "$image"
+
+alb="$(kubectl -n "$site" get ingress trovato -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+echo
+echo "$site is up behind $alb. In Cloudflare, point each host name at it (CNAME, proxied, SSL Full (strict)):"
+jq -r '.hostnames[]' <<<"$s" | sed "s#^#  #; s#\$#  CNAME  $alb#"
+echo "Then commit $dir."

@@ -1,0 +1,17 @@
+# Only the load balancer (from the VPC) reaches the servers; nothing reaches
+# the migrate Job. Auto Mode enforces NetworkPolicy once the cluster's
+# network policy is enabled (deploy/aws/scripts/platform.sh).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trovato
+  namespace: ${SITE}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: ${VPC_CIDR}
+      ports:
+        - port: 3000

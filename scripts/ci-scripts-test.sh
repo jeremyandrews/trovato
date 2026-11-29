@@ -3,8 +3,11 @@
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
 # and target took), scripts/ci-slow-tests.sh (the 30 s budget) and the target
 # checks in scripts/ci-test-shard.sh, and the plugin build parity guard
-# (scripts/ci-check-plugin-build-parity.sh). Fed made-up cargo output, reports
-# and workflows, so it needs no database and builds nothing; it runs in a second.
+# (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
+# checks (scripts/ci-check-no-static-aws-keys.sh and
+# scripts/ci-check-pinned-images.sh). Fed made-up cargo output, reports,
+# workflows and Dockerfiles, so it needs no database and builds nothing; it
+# runs in a second.
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
@@ -224,6 +227,41 @@ cat >> "$WORK/from-file.yml" <<'YML'
           for p in $PLUGINS; do cp "target/wasm32-wasip1/release/$p.wasm" "plugins/$p/"; done
 YML
 expect "parity: a build whose list is read from a file passes" 0 parity "$WORK/from-file.yml"
+
+# ── ci-check-no-static-aws-keys.sh (BG16) ────────────────────────────────────
+
+keys() { # keys <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/wf" && mkdir "$WORK/wf" && printf '%s\n' "$1" > "$WORK/wf/w.yml"
+  "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/wf"
+}
+expect "keys: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+expect "keys: an OIDC role passes" 0 keys '      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/trovato-ci
+          aws-region: eu-south-1'
+expect "keys: an access key ID fails" 1 keys '        run: echo AKIAIOSFODNN7EXAMPLE'
+expect "keys: a session key ID fails" 1 keys '        run: echo ASIAIOSFODNN7EXAMPLE'
+expect "keys: aws-access-key-id given to an action fails" 1 keys '        with:
+          aws-access-key-id: ${{ secrets.AWS_KEY }}'
+expect "keys: aws-secret-access-key given to an action fails" 1 keys '        with:
+          aws-secret-access-key: ${{ secrets.AWS_SECRET }}'
+expect "keys: AWS_SECRET_ACCESS_KEY from a repository secret fails" 1 keys '    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET }}'
+expect "keys: AWS_ACCESS_KEY_ID set in a run step fails" 1 keys '        run: AWS_ACCESS_KEY_ID=minio ./x.sh'
+expect "keys: a commented-out key setting passes" 0 keys '      # AWS_SECRET_ACCESS_KEY: is never set here'
+
+# ── ci-check-pinned-images.sh (BG16) ─────────────────────────────────────────
+
+pinned() { printf '%s\n' "$1" > "$WORK/Dockerfile"; "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/Dockerfile"; }
+expect "pinned: the repository's Dockerfile passes" 0 "$ROOT/scripts/ci-check-pinned-images.sh"
+expect "pinned: digests and stage names pass" 0 pinned 'ARG BASE_REGISTRY=docker.io/library
+FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
+FROM chef AS cook
+FROM --platform=linux/arm64 debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
+expect "pinned: a tag alone fails" 1 pinned 'FROM debian:bookworm-slim'
+expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
+expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
+FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
 
 echo
 if [ "$FAILS" -ne 0 ]; then

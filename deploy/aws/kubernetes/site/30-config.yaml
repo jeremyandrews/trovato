@@ -1,0 +1,27 @@
+# Settings that are not secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trovato
+  namespace: ${SITE}
+data:
+  SITE_URL: "${SITE_URL}"
+  FILE_STORAGE: "s3"
+  S3_BUCKET: "${BUCKET}"
+  S3_REGION: "${AWS_REGION}"
+  # Only keys under files/ are ever served; the web role can write nowhere else.
+  S3_PREFIX: "files"
+  UPLOADS_DIR: "/tmp/uploads"
+  PAGEFIND_OUTPUT_DIR: "/shared/pagefind"
+  MIGRATE_ON_START: "false"
+  SHUTDOWN_DRAIN_SECS: "5"
+  SHUTDOWN_TIMEOUT_SECS: "30"
+  # Six pods at most times ten is 60 connections (decision 3).
+  DATABASE_MAX_CONNECTIONS: "10"
+  # The load balancer is in the VPC, and Cloudflare is in front of it.
+  TRUSTED_PROXIES: "${TRUSTED_PROXIES}"
+  COOKIE_SECURE: "true"
+  SMTP_HOST: "email-smtp.${AWS_REGION}.amazonaws.com"
+  SMTP_PORT: "587"
+  SMTP_ENCRYPTION: "starttls"
+  SMTP_FROM_EMAIL: "${MAIL_FROM}"

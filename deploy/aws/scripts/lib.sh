@@ -1,0 +1,117 @@
+# Shared by the scripts in deploy/aws/scripts. Sourced, not run.
+# shellcheck disable=SC2034 # the variables are for the scripts that source this
+#
+# TROVATO_ENV names the environment directory (default eu-south-1-prod);
+# every script works on deploy/aws/envs/$TROVATO_ENV and deploy/aws/sites/.
+
+set -euo pipefail
+
+AWS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TROVATO_ENV="${TROVATO_ENV:-eu-south-1-prod}"
+ENV_DIR="$AWS_DIR/envs/$TROVATO_ENV"
+SITES_DIR="${SITES_DIR:-$AWS_DIR/sites}"
+STATE_VARS="$AWS_DIR/state.tfvars"
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+need() {
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null 2>&1 || die "$tool is needed (README, Before you start)"
+    done
+}
+
+# A site's machine name, checked the way modules/site checks it.
+check_site() {
+    [[ "$1" =~ ^[a-z][a-z0-9-]{1,18}[a-z0-9]$ ]] || die "'$1' is not a site name: 3 to 20 of a-z, 0-9 and -, starting with a letter"
+}
+
+# `tofu output -json install` once per run (reads the state: needs AWS).
+install_json() {
+    if [[ -z "${INSTALL_JSON:-}" ]]; then
+        INSTALL_JSON="$(tofu -chdir="$ENV_DIR" output -json install)"
+    fi
+    printf '%s' "$INSTALL_JSON"
+}
+
+# Fill ${NAME} in a template from the environment; nothing else is touched.
+render() {
+    awk '{
+        out = ""
+        rest = $0
+        while (match(rest, /\$\{[A-Z_]+\}/)) {
+            name = substr(rest, RSTART + 2, RLENGTH - 3)
+            if (!(name in ENVIRON)) { print "unset: " name > "/dev/stderr"; exit 1 }
+            out = out substr(rest, 1, RSTART - 1) ENVIRON[name]
+            rest = substr(rest, RSTART + RLENGTH)
+        }
+        print out rest
+    }' "$1"
+}
+
+# Wait for a Job to finish: 0 when it completed, 1 when it failed.
+wait_job() {
+    local ns="$1" job="$2" limit="${3:-900}" waited=0 state
+    while (( waited < limit )); do
+        state="$(kubectl -n "$ns" get job "$job" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type} {end}')"
+        case "$state" in
+            *Complete*) return 0 ;;
+            *Failed*) kubectl -n "$ns" logs "job/$job" --tail=50 >&2 || true; return 1 ;;
+        esac
+        sleep 5
+        waited=$((waited + 5))
+    done
+    echo "job $job did not finish in ${limit}s" >&2
+    return 1
+}
+
+# The RDS certificate authorities for this region, as ConfigMap rds-ca in
+# namespace $1, so Postgres connections verify the server (sslmode=verify-full).
+rds_ca_configmap() {
+    local ns="$1" region pem
+    region="$(install_json | jq -r .region)"
+    pem="$(mktemp "${TMPDIR:-/tmp}/rds-ca.XXXXXX")"
+    curl -fsS "https://truststore.pki.rds.amazonaws.com/$region/$region-bundle.pem" -o "$pem"
+    grep -q "BEGIN CERTIFICATE" "$pem" || die "the RDS CA bundle for $region did not download"
+    kubectl -n "$ns" create configmap rds-ca --from-file=ca.pem="$pem" --dry-run=client -o yaml | kubectl apply -f -
+    rm -f "$pem"
+}
+
+# Write a JSON value to a Secrets Manager secret through a file only this
+# user can read, so it never appears in a process list or shell history.
+put_secret() {
+    local name="$1" value="$2" file
+    file="$(umask 077 && mktemp "${TMPDIR:-/tmp}/secret.XXXXXX")"
+    printf '%s' "$value" >"$file"
+    aws secretsmanager put-secret-value --secret-id "$name" --secret-string "file://$file" >/dev/null
+    rm -f "$file"
+}
+
+# Whether a secret has a value yet (tofu creates them empty).
+has_value() {
+    # shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
+    aws secretsmanager describe-secret --secret-id "$1" --query 'length(VersionIdsToStages || `{}`)' --output text | grep -qv '^0$'
+}
+
+# A random value safe in a URL, a header and JSON.
+random_hex() {
+    openssl rand -hex "${1:-32}"
+}
+
+# The SES SMTP password for a secret access key in a region: AWS's
+# documented derivation (HMAC-SHA256 chain, version byte 4, base64).
+# https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html
+# The key passes through openssl's arguments for a moment on the operator's
+# own machine; only the derived password is stored.
+smtp_password() {
+    local key="$1" region="$2" sig
+    hmac() { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -binary | xxd -p -c 256; }
+    sig="$(printf '%s' "11111111" | openssl dgst -sha256 -mac HMAC -macopt "key:AWS4$key" -binary | xxd -p -c 256)"
+    sig="$(hmac "$sig" "$region")"
+    sig="$(hmac "$sig" "ses")"
+    sig="$(hmac "$sig" "aws4_request")"
+    sig="$(hmac "$sig" "SendRawEmail")"
+    { printf '\x04'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A
+}
