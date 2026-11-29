@@ -23,6 +23,7 @@ cluster = { max-threads = 1 }
 ai-send-path = { max-threads = 1 }
 cron-scheduler = { max-threads = 1 }
 timer-plugin = { max-threads = 1 }
+cli-cache-clear = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(cluster_test)"
@@ -51,3 +52,19 @@ test-group = "cron-scheduler"
 [[profile.default.overrides]]
 filter = "binary(timer_plugin_test)"
 test-group = "timer-plugin"
+
+# These CLI tests each tell a real running server (through the shared Redis
+# every test uses) to drop its cache, or run an import that commits a change
+# and so bumps every cache kind the same way: two running at once could see
+# the other's bump land in the window one of them measures as staleness. A
+# static CLEARING mutex in zz_operator_cli_test.rs serializes them under
+# libtest only; under nextest it has to be here.
+[[profile.default.overrides]]
+filter = '''
+binary(zz_operator_cli_test) and (
+  test(cache_clear_makes_a_running_server_serve_a_direct_write)
+  or test(cache_clear_drops_the_shared_search_settings)
+  or test(import_delete_refuses_the_site_s_last_active_superuser)
+)
+'''
+test-group = "cli-cache-clear"
