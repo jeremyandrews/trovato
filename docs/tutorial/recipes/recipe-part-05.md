@@ -22,7 +22,7 @@
 
 `[UI]` Sign in as `viewer_carol`. On the second header row, click **Submit a Conference** (`/conferences/submit`). Click **Continue** with every field empty.
 
-**Verify:** The step comes back with:
+**Verify:** The browser stops the form at **Conference name** and sends nothing. A request sent past the browser's check comes back with:
 
 ```text
 Give the conference a name.

@@ -207,9 +207,10 @@ unless you configure it; and a configured field gets its weight
 (`SearchService::configure_field` in `crates/kernel/src/search/mod.rs`,
 `item_search_vector` in
 `crates/kernel/migrations/20261128000001_comment_subject.sql`). A Blocks field
-is in neither search whatever its weight: the server vector and the browser
-index both read only text values (`item_search_vector`; `field_plain_text` in
-`crates/kernel/src/cron/pagefind.rs`), and a Blocks field is a list of blocks.
+saved as blocks is in neither search whatever its weight: the server vector and
+the browser index both read only text values (`item_search_vector`;
+`field_plain_text` in `crates/kernel/src/cron/pagefind.rs`), and a list of
+blocks is not one. A value a form saves as a plain string is searched.
 Ritrovo weights the city, the country and `field_topic_names` (the topic names
 its importer writes into each conference) C, and the description B, which on
 this kernel changes nothing (`search_field_config.*.yml`,

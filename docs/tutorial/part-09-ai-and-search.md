@@ -87,9 +87,11 @@ Each text field (Text or TextLong) has a weight, from A (highest) to D. The
 title is always A. Ritrovo sets **Description** (a Blocks field) to B and
 **City** and **Country** to C, in its `search_field_config.*.yml` files. The
 screen shows B for the description, but the server search reads only plain text
-values, and a Blocks field is a list of blocks, so its words are not in the
-search at all. The browser layer reads text values the same way, so neither
-layer finds a word that appears only in a description. One more file weights `field_topic_names` at C: the importer's
+values. A description saved in the block editor is a list of blocks, so its
+words are not in the search at all, and the browser layer reads text values the
+same way. Part 5's submission form saves the description as plain text instead,
+so Trieste Rust Day 2027's description is searched: `paragraph` finds it. One
+more file weights `field_topic_names` at C: the importer's
 cron writes the names of a conference's topics under that key, and since it is
 not a declared field, the table does not show it. Every other text field is
 searched at D, the default, and that includes **Editor Notes** and **Source ID**. Dates,

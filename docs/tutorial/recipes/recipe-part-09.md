@@ -1,7 +1,7 @@
 # Recipe: Part 9: Search and AI
 
 > **Synced with:** `docs/tutorial/part-09-ai-and-search.md`
-> **Sync hash:** 66b1f286
+> **Sync hash:** ff2c59ca
 > **Last verified:** 2026-11-29
 >
 > Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.

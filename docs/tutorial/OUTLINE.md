@@ -428,8 +428,8 @@ common:
   Ritrovo's is `ritrovo` and the demo publishes no Postgres port.
 - Every form POST made with `curl` lacked `_form_build_id`, which the form
   pipeline has required since B83b, so each was refused as expired.
-- A signed-out request for a protected page answers 401 with a sign-in form,
-  not a redirect.
+- A signed-out browser asking for a protected page gets 403 "Access denied"
+  with a sign-in form, not a redirect (a JSON caller gets 401).
 - Every screenshot predated the B199 admin redesign.
 
 Counts of wrong statements found per part (a statement wrong in two ways counts

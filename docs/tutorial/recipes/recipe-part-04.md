@@ -161,7 +161,7 @@ Reloading the private window opens the conference page for the visitor. It is no
 
 `[UI]` As Bob, open **Content > Moderated content** (`/admin/content/moderated`). Click **Revisions of RustConf 2027** and **Compare selected**. Back on **Moderated content**, click **Edit RustConf 2027**. Set **Moderation state** to **Published**, leave **Move to stage** on **Stay on Live**, type a log message, and click **Save**.
 
-**Verify:** Moderated content lists RustConf 2027 as Draft, ahead of the published version. The top revision row is marked **Draft**. The edit form opens on the draft, "Current state: Draft", offering **Draft** and **Published**. After the save, the private window shows `Portland, Oregon`, and the history shows Alice's draft and Bob's publish, each with author and log message.
+**Verify:** Moderated content lists RustConf 2027 as Draft, ahead of the published version. The top revision row is marked **Draft**. The edit form opens on the draft. Its **Moderation state** box says "Current state: Draft" and offers **Draft** and **Published**. After the save, the private window shows `Portland, Oregon`, and the history shows Alice's draft and Bob's publish, each with author and log message.
 
 ---
 
