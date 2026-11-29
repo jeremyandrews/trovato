@@ -360,9 +360,9 @@ Ordered by how many ordinary sites hit it, broken first:
 ## 7. What this series fixes, in order
 
 1. **B331** (rank 1, done in Part 2): widen `check_base_table`, behind each
-   table's admin permission, reading an unstaged table whole. Fixes `core.url_aliases`, `core.comment_list`,
-   `comment_admin_list`, `category_admin_list`, `redirect_admin_list`,
-   `audit_log_admin`.
+   table's admin permission, reading an unstaged table whole. Fixes
+   `core.url_aliases`, `core.comment_list`, `comment_admin_list`,
+   `category_admin_list`, `redirect_admin_list`, `audit_log_admin`.
 2. **Row 7/17** (rank 2): `resolve_row_files`, the batched image/file
    enrichment.
 3. **Last pull request**: document every works-but-undocumented row (§2) in

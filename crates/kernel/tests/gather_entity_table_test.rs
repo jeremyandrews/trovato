@@ -198,8 +198,7 @@ fn core_url_aliases_answers_for_an_administrator() {
 /// Every plugin-seeded admin listing runs, as its migrations leave it, for an
 /// administrator. The seeds leave `stage_aware` unset, so it is true, on
 /// tables with no `stage_id`; the kernel reads such a table whole, so they
-/// need no correction. Each is counted in SQL, as a plugin's own table is,
-/// rather than by the item access pass.
+/// need no correction. Each count covers at least its page.
 #[test]
 fn every_seeded_admin_listing_runs_for_an_administrator() {
     run_test(async {

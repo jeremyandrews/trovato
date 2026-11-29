@@ -1305,12 +1305,17 @@ mod tests {
 
     #[test]
     fn an_entity_table_gather_requires_its_admin_permission() {
-        let q = gather(serde_json::json!({"base_table": "comment"}));
-        assert_eq!(q.required_permission(), Some("administer comments"));
-        let q = gather(serde_json::json!({"base_table": "url_alias"}));
-        assert_eq!(q.required_permission(), Some("administer site"));
-        let q = gather(serde_json::json!({"base_table": "audit_log"}));
-        assert_eq!(q.required_permission(), Some("view audit log"));
+        for (table, permission) in [
+            ("comment", "administer comments"),
+            ("url_alias", "administer site"),
+            ("category", "administer categories"),
+            ("redirect", "administer redirects"),
+            ("audit_log", "view audit log"),
+        ] {
+            let q = gather(serde_json::json!({"base_table": table}));
+            assert_eq!(q.required_permission(), Some(permission), "{table}");
+        }
+        assert_eq!(GATHER_ENTITY_TABLES.len(), 5);
         // A declared one is what the page asks for; the table's own is
         // enforced again when the gather runs.
         let q = gather(serde_json::json!({
