@@ -522,10 +522,15 @@ async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) ->
             .placeholder(placeholder),
     )
     .action(action);
-    let html =
-        crate::routes::admin_form::render_as(render.state, render.session, render.viewer, form, &[])
-            .await
-            .ok()?;
+    let html = crate::routes::admin_form::render_as(
+        render.state,
+        render.session,
+        render.viewer,
+        form,
+        &[],
+    )
+    .await
+    .ok()?;
     let mut context = tera::Context::new();
     context.insert("tile", tile);
     context.insert("search_form", &html);

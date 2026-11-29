@@ -423,7 +423,14 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
             .add_tag_attribute_values("form", "method", ["get"])
             .add_tag_attributes(
                 "input",
-                ["name", "value", "placeholder", "size", "maxlength", "aria-label"],
+                [
+                    "name",
+                    "value",
+                    "placeholder",
+                    "size",
+                    "maxlength",
+                    "aria-label",
+                ],
             )
             .add_tag_attribute_values(
                 "input",
@@ -1375,9 +1382,18 @@ mod tests {
         let output = filter.process(input);
         assert!(output.contains(r#"action="/search""#), "{output}");
         assert!(output.contains(r#"method="get""#), "{output}");
-        assert!(output.contains("<label for=\"edit-keys\">Search</label>"), "{output}");
-        assert!(output.contains(r#"<input type="text" name="keys" id="edit-keys">"#), "{output}");
-        assert!(output.contains(r#"<button type="submit">Search</button>"#), "{output}");
+        assert!(
+            output.contains("<label for=\"edit-keys\">Search</label>"),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<input type="text" name="keys" id="edit-keys">"#),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<button type="submit">Search</button>"#),
+            "{output}"
+        );
     }
 
     // B343: a POST form keeps its fields but loses `method`, so a browser
@@ -1385,7 +1401,9 @@ mod tests {
     #[test]
     fn trusted_html_strips_method_post_from_a_form() {
         let filter = TrustedHtmlFilter;
-        let output = filter.process(r#"<form action="/search" method="post"><input type="text" name="keys"></form>"#);
+        let output = filter.process(
+            r#"<form action="/search" method="post"><input type="text" name="keys"></form>"#,
+        );
         assert!(!output.contains("post"), "{output}");
         assert!(output.contains(r#"action="/search""#), "{output}");
     }

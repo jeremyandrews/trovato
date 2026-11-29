@@ -186,8 +186,7 @@ fn full_html_strips_method_post_from_a_form() {
         let app = shared_app().await;
         let page = sidebar_page(app).await;
         let machine = format!("b343_getonly_{}", stamp());
-        let body =
-            r#"<form action="/search" method="post"><input type="text" name="keys"></form>"#;
+        let body = r#"<form action="/search" method="post"><input type="text" name="keys"></form>"#;
         custom_html_tile(app, &machine, body, "full_html").await;
 
         let html = get(app, &page).await;

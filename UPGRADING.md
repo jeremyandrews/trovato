@@ -97,6 +97,41 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### A `custom_html` tile is sanitized by its text format; `full_html` keeps a plain search form
+
+**Who is affected:** a site with a `custom_html` tile whose body is a form,
+in particular a sidebar search box migrated from another site.
+
+**What changed.** Since the sanitizer was folded onto one pipeline
+(`FilterPipeline`, B85b), every `custom_html` tile body is cleaned by its text
+format exactly like any other stored HTML, and every format's allowlist,
+`full_html` included, stripped `<form>`, `<input>`, `<button>`, `<label>` and
+`<select>`. A tile body that held a plain HTML search form, such as a Drupal
+site's "search" block carried over by an import, rendered with no form at
+all, and the only way around it was a per-tile template override
+(`elements/tile--custom_html--{machine_name}`), which a migrated site has no
+reason to know exists.
+
+`full_html`'s allowlist now keeps a simple GET search form: `form`, `input`,
+`button`, `label`, `select`, `option`, `fieldset` and `legend`, each with a
+narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
+`crates/kernel/src/content/filter.rs`). A `method="post"` form, one whose
+`action` is not a same-site relative path, an event handler, or an `input` of
+a type other than `text`, `search`, `submit`, `checkbox` or `radio`, still
+loses that attribute, the same as before. Every other format is unchanged: a
+form pasted into `filtered_html` or `plain_text` still disappears entirely.
+Which roles may use `full_html` is unchanged.
+
+A site whose search box is a hand-written form in a `custom_html` tile should
+replace it with the new built-in "Search form" tile instead (`tile_type:
+search_form`), which needs no text format and no HTML at all: a label and a
+placeholder are its only settings.
+
+**How to find out.** `SELECT machine_name, config->>'body' FROM tile WHERE
+tile_type = 'custom_html' AND config->>'format' != 'full_html' AND config->>
+'body' ILIKE '%<form%'` finds a tile whose form is still being stripped in a
+less permissive format.
+
 ### Accounts gain a `display_name` column
 
 **Who is affected:** nobody who does not use it. No action needed.
