@@ -2058,10 +2058,9 @@ pub fn heading_text(html: &str) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
-/// Interface text a handler builds in Rust for an admin page (a form's
-/// button, a line of markup in a form): the viewer's admin language on an
-/// `/admin` page, and the English source anywhere else, so a form shared
-/// with the front end reads there exactly as before.
+/// Interface text a handler builds in Rust for a page (a form's button, a
+/// line of markup in a form): the viewer's admin language on an `/admin`
+/// page, and the request's active language anywhere else (`crate::i18n`).
 pub struct AdminText {
     locale: Option<std::sync::Arc<crate::services::locale::LocaleService>>,
     /// The language `t` translates into, for [`crate::i18n::scope`] around a
@@ -2080,7 +2079,7 @@ impl AdminText {
             let prefs = Preferences::load(state.db(), viewer.id).await;
             admin_language(state, &prefs)
         } else {
-            "en".to_string()
+            crate::i18n::request_language().unwrap_or_else(|| state.default_language())
         };
         let locale = state.locale().cloned();
         if let Some(locale) = &locale {
