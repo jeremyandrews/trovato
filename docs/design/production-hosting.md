@@ -1092,7 +1092,8 @@ argument is worth rechecking then.
   the credential sources it reads, which are AWS's standard chain.
 - A breach of the production account cannot delete its audit trail (Object
   Lock in another account) or its backups (Vault Lock in compliance mode).
-  A new key or role made by anyone but an operator pages. A stolen
+  A new IAM user, role or access key made by anyone but an operator pages
+  (a new KMS key does not: it can only encrypt what its maker writes). A stolen
   operator session (an admin's Identity Center role) is the limit: its
   changes are morning items, and it may change the alarms; the guardrails
   above still hold for it. A breach of the repository or CI cannot reach AWS
@@ -1146,13 +1147,14 @@ argument is worth rechecking then.
     Only the admins can create SecretStores. An admission policy pinning
     each namespace's store to its own role is part 3.
   - `create-site.sql` sends the two roles' passwords as plain `PASSWORD`
-    literals. If that statement failed, Postgres would log it, and the
+    literals. If that statement failed, or took over a second (waiting on a
+    lock: `log_min_duration_statement = 1000`), Postgres would log it, and the
     `postgresql` log goes to CloudWatch in the same account. Computing a
     SCRAM verifier in the Job needs a client-side tool the Postgres image
     lacks; the statements fail only on a broken database, and the
     passwords are rotated by re-running add-site with `_b`.
-  - The GitHub OIDC trust names the repository by name and the
-    `production` environment. It is as strong as that environment's
+  - The GitHub OIDC trust names the repository by name, with `main`,
+    `v*` tags and the `production` environment. It is as strong as that environment's
     protection rules and the tag ruleset (README, Adding a site, which sets
     both); a repository deleted and recreated under the same name would
     match. Pushing an image never deploys it (`deploy.sh` takes a digest
@@ -1313,12 +1315,16 @@ the pull request.
   Perl's Digest::SHA (1); the static key check against `aws configure set`
   with a profile, a credentials file written by a step, a `#` earlier on
   the line, a comment line and a missing directory (5); the pin check
-  against a missing Dockerfile (1).
+  against a missing Dockerfile, and `COPY --from=` and `RUN --mount=...,from=`
+  naming an earlier stage (passes) or an unpinned image (fails) (4).
 - The Infrastructure job (`scripts/ci-infra-check.sh`): every tofu root
   validates, tflint and trivy report nothing, a site rendered from a fixture
   of the install's outputs passes kubeconform, shellcheck passes, and every
   tofu call in the scripts names the state variables (round 3 found that
-  `tofu output` fails without them).
+  `tofu output` fails without them), and the alert topics' key lets EventBridge
+  in with no condition (round 5 found that the `aws:SourceAccount` condition
+  added in round 3 would have stopped every alert; AWS does not support it
+  there).
 - Removed: the unit tests of the deleted `ImageStyleService` disk helpers
   (`cache_path_construction`, `cache_path_traversal_detected`,
   `normalize_path_resolves_parent_components`,

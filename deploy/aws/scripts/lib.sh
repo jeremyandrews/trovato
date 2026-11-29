@@ -160,5 +160,10 @@ smtp_password() {
     sig="$(hmac "$sig" "ses")"
     sig="$(hmac "$sig" "aws4_request")"
     sig="$(hmac "$sig" "SendRawEmail")"
-    { printf '\x04'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A
+    local out
+    out="$({ printf '\x04'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A)"
+    # A failed openssl or xxd inside $(...) does not stop the script; a wrong
+    # password stored would fail mail silently. 33 bytes are 44 characters.
+    [[ ${#sig} -eq 64 && "$out" =~ ^[A-Za-z0-9+/]{44}$ ]] || die "could not derive the SMTP password (openssl and xxd are needed)"
+    printf '%s' "$out"
 }

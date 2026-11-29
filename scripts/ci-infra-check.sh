@@ -86,6 +86,12 @@ bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
 
 step "shellcheck deploy/aws/scripts"
 shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh
+# The alert topics' key must let EventBridge in with no condition: AWS does
+# not support aws:Source* conditions there, and one would stop every alert.
+if awk '/Sid += "EventBridge"/ { inside = 1 } inside && /Condition/ { found = 1 } inside && /^      },?$/ { inside = 0 } END { exit !found }' "$AWS"/modules/alerts/main.tf; then
+    echo "modules/alerts: the EventBridge statement of the topic key has a Condition" >&2
+    exit 1
+fi
 # Every tofu call on an environment names the state variables: the backend
 # is configured from them, and OpenTofu evaluates them on every command.
 if grep -nE 'tofu -chdir' "$AWS"/scripts/*.sh | grep -v -- '-var-file="$STATE_VARS"'; then

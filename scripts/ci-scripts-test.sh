@@ -267,6 +267,12 @@ expect "keys: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-static-aws
 expect "keys: a # earlier on the line hides nothing" 1 keys '        run: curl https://example.com/#a && aws configure set aws_access_key_id $K'
 expect "keys: a comment line is not a hit" 0 keys '      # never set aws_access_key_id here: OIDC only'
 expect "pinned: a missing Dockerfile fails" 1 "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/no-such-Dockerfile"
+expect "pinned: COPY --from an earlier stage passes" 0 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
+COPY --from=base /a /b'
+expect "pinned: COPY --from an unpinned image fails" 1 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+COPY --from=busybox:latest /bin/sh /sh'
+expect "pinned: RUN --mount from an unpinned image fails" 1 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN --mount=type=bind,from=alpine,target=/x true'
 expect "pinned: the repository's Dockerfile passes" 0 "$ROOT/scripts/ci-check-pinned-images.sh"
 expect "pinned: digests and stage names pass" 0 pinned 'ARG BASE_REGISTRY=docker.io/library
 FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
@@ -538,6 +544,8 @@ expect "site: an amazon- name is refused" 1 site_name amazon-blog
 # works.
 smtp "made-up-secret-for-the-derivation-test" eu-south-1 > "$WORK/smtp"; echo >> "$WORK/smtp"
 has "smtp: the derived password matches an independent implementation" "$WORK/smtp" "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+mkdir -p "$WORK/noxxd" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noxxd/xxd" && chmod +x "$WORK/noxxd/xxd"
+expect "smtp: a failing xxd is an error, not a wrong password" 1 env PATH="$WORK/noxxd:$PATH" bash -c 'cd "$1" && export TMPDIR="$2" && source deploy/aws/scripts/lib.sh && P="$(smtp_password k eu-south-1)" && echo "$P"' _ "$ROOT" "$WORK"
 
 # ── deploy/aws/scripts/lib.sh has_value (BG16b) ─────────────────────────────
 # An AWS error must end the script, not read as "no value": the callers

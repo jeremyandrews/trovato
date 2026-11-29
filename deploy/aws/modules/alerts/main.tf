@@ -217,7 +217,7 @@ locals {
     "DeleteBucketPolicy", "PutBucketPolicy", "DeleteBucketPublicAccessBlock", "PutBucketPublicAccessBlock",
     "PutBucketAcl", "PutObjectAcl", "PutBucketLifecycle", "PutBucketReplication", "DeleteBucketReplication",
     "PutBucketVersioning", "PutObjectLockConfiguration", "PutAccountPublicAccessBlock", "DeleteAccountPublicAccessBlock",
-    "DeleteLogGroup", "PutRetentionPolicy", "DeleteDBInstance", "DeleteDBSnapshot", "DeleteDBClusterSnapshot",
+    "DeleteLogGroup", "PutRetentionPolicy", "DeleteDBInstance",
   ]
 }
 
@@ -245,8 +245,11 @@ resource "aws_kms_key" "topics" {
         Principal = { Service = "events.amazonaws.com" }
         Action    = ["kms:GenerateDataKey*", "kms:Decrypt"]
         Resource  = "*"
-        # Only this account's rules (https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html#compatibility-with-aws-services).
-        Condition = { StringEquals = { "aws:SourceAccount" = var.account_id } }
+        # No aws:SourceAccount or aws:SourceArn condition here: AWS does not
+        # support them for EventBridge publishing to an encrypted topic, and
+        # with one no alert would be delivered
+        # (https://docs.aws.amazon.com/sns/latest/dg/sns-key-management.html).
+        # The topic policy below keeps sns:Publish to this account's rules.
       },
     ]
   })

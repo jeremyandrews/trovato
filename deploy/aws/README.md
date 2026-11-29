@@ -116,7 +116,7 @@ tofu output -raw state_tfvars > ../state.tfvars
 cp backend.tf.after-first-apply backend.tf
 tofu init -migrate-state -var-file=../state.tfvars
 # "Do you want to copy existing state to the new backend?" yes
-rm terraform.tfstate terraform.tfstate.backup
+rm -f terraform.tfstate terraform.tfstate.backup
 cd ../../..
 ```
 
@@ -334,7 +334,8 @@ cluster's nodes can reach it), and `add-site.sh` refuses to start a site.
 Safe to run again: it finishes a run that stopped partway.
 
 Then the first site, with an image already in its ECR repository (CI pushes
-it, section 3):
+it, section 3: do its steps 3 and 4 first, the CI push role and the
+repository's branch and tag rules, then push a release):
 
 ```sh
 deploy/aws/scripts/add-site.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
@@ -598,8 +599,9 @@ bucket policy.
 - **The Valkey replica.** If the one node fails, Redis comes back empty:
   everyone signed in is signed out, caches are cold, rate limits reset. Nothing
   else is lost (decision 4).
-- **Spare servers.** With one server per site, a node replacement or a deploy
-  moves the only pod: seconds to a minute without writes.
+- **Spare servers.** With one server per site, a node replacement moves the
+  only pod: seconds to a minute without writes. A deploy does not (the new
+  pod starts before the old one stops).
 - **GuardDuty's S3, EKS, RDS login and runtime protections.** The detector
   still reads CloudTrail, VPC flow logs and DNS.
 - **GitHub git event streaming**, if the enterprise plan was stopped.
@@ -740,10 +742,10 @@ date in the comment, apply, render each site again (they hold
 
 ```sh
 tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars
-for site in $(ls deploy/aws/sites); do
-  deploy/aws/scripts/render-site.sh "$site" "$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  kubectl apply -f "deploy/aws/sites/$site/30-config.yaml"
-  kubectl -n "$site" rollout restart deployment/trovato
+for site in $(tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.sites | keys[]'); do
+  deploy/aws/scripts/render-site.sh "$site" "$(kubectl --context trovato -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  kubectl --context trovato apply -f "deploy/aws/sites/$site/30-config.yaml"
+  kubectl --context trovato -n "$site" rollout restart deployment/trovato
 done
 ```
 
@@ -777,9 +779,21 @@ tofu -chdir=deploy/aws/envs/scratch apply -var-file=../../state.tfvars
 kubectl --context trovato-scratch get nodes   # Auto Mode replaces every node
 ```
 
+EKS does not upgrade add-ons with the cluster. Move the two that `platform.sh`
+made to the default version for the new release:
+
+```sh
+for addon in metrics-server aws-efs-csi-driver; do
+  v="$(aws eks describe-addon-versions --addon-name "$addon" --kubernetes-version 1.36 --query 'addons[0].addonVersions[?compatibilities[?defaultVersion]].addonVersion | [0]' --output text)"
+  aws eks update-addon --cluster-name trovato-scratch --addon-name "$addon" --addon-version "$v"
+  aws eks wait addon-active --cluster-name trovato-scratch --addon-name "$addon"
+done
+```
+
 Then the same for `envs/eu-south-1-prod`. The control plane upgrade takes
 about 15 minutes with no downtime; Auto Mode then replaces the nodes, one at
-a time, within the PodDisruptionBudget.
+a time, within the PodDisruptionBudget. (with
+`--cluster-name trovato` and `AWS_PROFILE=trovato-prod`).
 
 ## 11. Making the API private
 
@@ -804,11 +818,17 @@ that would refuse the destroy (GuardDuty, protected keys) do not apply. Use it f
 export AWS_PROFILE=trovato-management
 tofu -chdir=deploy/aws/envs/scratch init -var-file=../../state.tfvars
 tofu -chdir=deploy/aws/envs/scratch apply -var-file=../../state.tfvars -var assume_role_arn=arn:aws:iam::SCRATCH_ACCOUNT_ID:role/OrganizationAccountAccessRole
+aws sso login --profile trovato-scratch
 export AWS_PROFILE=trovato-scratch TROVATO_ENV=scratch
 deploy/aws/scripts/platform.sh
 deploy/aws/scripts/init-secrets.sh
 deploy/aws/scripts/add-site.sh scratch 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato-scratch/scratch@sha256:...
 ```
+
+The image must be in scratch's own repository (its URL is in
+`tofu -chdir=deploy/aws/envs/scratch output -var-file=../../state.tfvars -json install`):
+set up scratch's CI push role as in section 3, steps 3 and 4, with scratch's
+outputs, and push a release to it.
 
 It starts at the sleep profile (`envs/scratch/profile.auto.tfvars`), about
 $285 a month while it exists. Destroy it when done. If it was woken, put it
