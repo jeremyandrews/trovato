@@ -702,6 +702,13 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
                     widget: Default::default(),
                 },
             ],
+            // The assertion below compares two rows in order; without a sort
+            // the order is the plan's, and CI has seen it swap.
+            sorts: vec![QuerySort {
+                field: "created".to_string(),
+                direction: SortDirection::Asc,
+                nulls: None,
+            }],
             stage_aware: true,
             ..Default::default()
         };

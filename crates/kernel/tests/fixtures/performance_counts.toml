@@ -468,8 +468,8 @@ count = 1
 sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at) values ($?) returning *"
 
 ["category.anonymous.cold"]
-queries = 19
-cache_gets = 21
+queries = 20
+cache_gets = 22
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -496,6 +496,10 @@ sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, sta
 ["category.anonymous.cold".statements."select:role_permissions:fd553152"]
 count = 1
 sql = "select permission from role_permissions where role_id = $?"
+
+["category.anonymous.cold".statements."select:select:0cafc436"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.anonymous.cold".statements."select:select:289b112e"]
 count = 1
@@ -534,8 +538,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.anonymous.warm"]
-queries = 15
-cache_gets = 21
+queries = 16
+cache_gets = 22
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -550,6 +554,10 @@ sql = "commit"
 ["category.anonymous.warm".statements."select:category_tag:5f11b90e"]
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
+
+["category.anonymous.warm".statements."select:select:0cafc436"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.anonymous.warm".statements."select:select:289b112e"]
 count = 1
@@ -584,8 +592,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
-queries = 21
-cache_gets = 22
+queries = 22
+cache_gets = 23
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -620,6 +628,10 @@ sql = "select permission from role_permissions where role_id = $?"
 ["category.user.cold".statements."select:roles:e4ee5500"]
 count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
+
+["category.user.cold".statements."select:select:0cafc436"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.user.cold".statements."select:select:3f9064ec"]
 count = 1
@@ -658,8 +670,8 @@ count = 1
 sql = "set local statement_timeout = ?"
 
 ["category.user.warm"]
-queries = 15
-cache_gets = 22
+queries = 16
+cache_gets = 23
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -674,6 +686,10 @@ sql = "commit"
 ["category.user.warm".statements."select:category_tag:5f11b90e"]
 count = 1
 sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
+
+["category.user.warm".statements."select:select:0cafc436"]
+count = 1
+sql = "select a.alias as page_alias, a.source as page_source, i.id, i.current_revision_id, i.type, i.title as title, i.author_id, i.status, i.created, i.changed, i.promote, i.sticky, ?::jsonb as fields, i.stage_id, i.language, i.item_group_id, i.retention_days from ( select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, array_position($?, stage_id), case when language = $? then ? when language = ? then ? else ? end, created desc, id desc ) a left join item i on i.id = case when a.source ~ ? then substring(a.source from ?)::uuid end"
 
 ["category.user.warm".statements."select:select:3f9064ec"]
 count = 1
@@ -1083,7 +1099,7 @@ sql = "set local statement_timeout = ?"
 
 ["item.anonymous.cold"]
 queries = 22
-cache_gets = 17
+cache_gets = 16
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -1141,7 +1157,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["item.anonymous.warm"]
 queries = 14
-cache_gets = 17
+cache_gets = 16
 cache_misses = 2
 cache_sets = 0
 plugin_calls = 0
@@ -1191,7 +1207,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["item.user.cold"]
 queries = 24
-cache_gets = 18
+cache_gets = 17
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -1257,7 +1273,7 @@ sql = 'with recursive comment_tree as ( select id, item_id, parent_id, author_id
 
 ["item.user.warm"]
 queries = 14
-cache_gets = 18
+cache_gets = 17
 cache_misses = 2
 cache_sets = 0
 plugin_calls = 0
@@ -1474,7 +1490,7 @@ count = 1
 sql = "select * from users where lower(mail) = lower($?)"
 
 ["search.anonymous.cold"]
-queries = 14
+queries = 15
 cache_gets = 9
 cache_misses = 7
 cache_sets = 1
@@ -1515,12 +1531,16 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
 
+["search.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
 ["search.anonymous.cold".statements."select:users:37216782"]
 count = 2
 sql = "select * from users where id = $?"
 
 ["search.anonymous.warm"]
-queries = 10
+queries = 11
 cache_gets = 9
 cache_misses = 0
 cache_sets = 0
@@ -1549,12 +1569,16 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
 
+["search.anonymous.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
 ["search.anonymous.warm".statements."select:users:37216782"]
 count = 2
 sql = "select * from users where id = $?"
 
 ["search.user.cold"]
-queries = 16
+queries = 17
 cache_gets = 10
 cache_misses = 7
 cache_sets = 1
@@ -1563,17 +1587,17 @@ host_calls = 0
 gathers = 0
 renders = 0
 
+["search.user.cold".statements."select:item:1c96c2a4"]
+count = 1
+sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)"
+
 ["search.user.cold".statements."select:item:39a39bd6"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days from item where id = $?"
 
-["search.user.cold".statements."select:item:695d560d"]
+["search.user.cold".statements."select:item:c79e8656"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and (status = ? or author_id = $?) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
-
-["search.user.cold".statements."select:item:7e4027fb"]
-count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and (status = ? or author_id = $?) and stage_id = any($?)"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
 
 ["search.user.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1603,12 +1627,16 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
 
+["search.user.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
 ["search.user.cold".statements."select:users:37216782"]
 count = 2
 sql = "select * from users where id = $?"
 
 ["search.user.warm"]
-queries = 10
+queries = 11
 cache_gets = 10
 cache_misses = 0
 cache_sets = 0
@@ -1617,13 +1645,13 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.user.warm".statements."select:item:695d560d"]
+["search.user.warm".statements."select:item:1c96c2a4"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and (status = ? or author_id = $?) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)"
 
-["search.user.warm".statements."select:item:7e4027fb"]
+["search.user.warm".statements."select:item:c79e8656"]
 count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and (status = ? or author_id = $?) and stage_id = any($?)"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
 
 ["search.user.warm".statements."select:site_config:51f89970"]
 count = 1
@@ -1636,6 +1664,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["search.user.warm".statements."select:tile:cc3dd263"]
 count = 4
 sql = "select * from tile where region = $? and stage_id = $? and status = ? order by weight asc, label asc"
+
+["search.user.warm".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
 
 ["search.user.warm".statements."select:users:37216782"]
 count = 2

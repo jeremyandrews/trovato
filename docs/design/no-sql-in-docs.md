@@ -40,11 +40,12 @@ capability can be added, and the doc fixed alongside it.
 
 | # | File : line(s) | Key / table | Why no UI/CLI exists | Recommended fix |
 | - | - | - | - | - |
-| G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | Deliberately excluded from `config import` (`RUNTIME_STATE_KEYS`, `config_storage/mod.rs:57-62`): it is per-process runtime state (whether *this* deployment runs the resident queue runner), not portable site configuration, so a settings-form or YAML path would be the wrong shape for it | A `trovato config set queue_runner <value>` or dedicated `trovato queue-runner enable/disable [--poll-interval-secs N]` CLI command, operator-only by design, named in the task as a Part 2 gap |
-| G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | Has no runtime-state exclusion, but `admin_embed.rs` today is a JSON-only API (`GET /admin/embed/status`, `POST /admin/embed/backfill`) with no form to read or write policy | An HTML settings section on the existing embed admin surface, through the normal form pipeline, named in the task as a Part 2 gap |
-| G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | No admin UI or CLI writes it; only read by `mail_worker.rs` | Not named in the task's Part 2 list; flagged here as a follow-up, not scheduled in this series |
-| G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | Same: no admin UI or CLI; the doc already says why ("the bounce webhook ... arrives in the second part of BG18; until then, suppress an address by hand") | Same: flagged, not scheduled here |
+| G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | **Done in Part 2.** Kept out of `config import` on purpose (`RUNTIME_STATE_KEYS`): whether a deployment runs a resident runner belongs to that deployment, not to a config set copied between sites. That is no reason to keep it from the admin, so it has both | **Reports > Cron** (`/admin/reports/cron`) gained a **Resident queue runner** form (`administer site`, checked on save: a cycle from 1 to 3600 seconds), and `trovato queue-runner enable [--poll-interval-secs N] / disable / show` saves through the same `cron::save_queue_runner_config` and writes the same site log entry. Cron now hands draining over only to a runner running in its own process, so switching it on from the admin before a restart no longer leaves the queue undrained. `plugin-queue.md` lost its SQL |
+| G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | **Done in Part 3.** It was already importable as `variable.embed_policy.yml` (not a runtime key), but had no form | **Configuration > Search settings** (`/admin/config/search`) gained an **Embedding** form, one **Embed when saved** box per content type, saved by `POST /admin/config/search/embedding` in `admin_embed.rs` through the form pipeline (`administer site`; a type the site does not have is refused) and `EmbedPolicy::save`. `plugin-queue.md` lost its SQL and names the admin path, then the YAML file |
+| G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | **Done in Part 4.** A network setting with no tenant admin UI to put it in: per blog limits are the network operator's, not a blog administrator's, so the scripted path is the whole surface | `trovato mail limits <blog> [--hourly N] [--daily N] [--transactional-hourly N] [--clear]`, through `mail_worker::set_blog_mail_limits` (keeps the rest of `tenant.data`), written to the site log; `mail.md` lost its SQL |
+| G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | **Done in Part 4.** Network wide, same reasoning as G3, and the bounce webhook that fills it automatically is still to come (BG18) | `trovato mail suppress <address> [--detail note]` and `trovato mail unsuppress <address>`, through `mail_worker::suppress_address` / `unsuppress_address` (address checked and lower cased as the workers compare it), written to the site log; `mail.md` lost its SQL |
 | G5 | `part-06-community.md:356-358` (before this part's fix) | `mail_outbox` count | No admin screen reports outbox size; the doc already says so in the surrounding prose | Same: flagged, not scheduled here; the tutorial passage was simplified to drop the query rather than invent one |
+| G6 | `UPGRADING.md:32`, `docs/deployment/upgrades.md:65` (found by Part 5's guard) | An INVALID index left by a kernel migration's failed concurrent build | Recovery from a failed upgrade step, not a setting; the fix (`DROP INDEX CONCURRENTLY <name>;`, then rerun the migration) belongs to the migration runner, which this series does not change | A `trovato migrate` option that drops the INVALID index it finds and retries. Allowed in `scripts/docs-no-sql-allowlist.txt` until then |
 
 G1 through G3 confirm the three settings named in the task description
 (`queue_runner`, the per-type sync-embed setting, search field configuration),
@@ -58,26 +59,34 @@ blocks once the replacement exists.
 
 | File : line(s) | What it has | Why it stays |
 | - | - | - |
-| `UPGRADING.md:16-58`, `:760-763` | `ALTER TABLE`, `TRUNCATE`, `UPDATE`/`DELETE` examples in "Expand, then contract" and a migration-rollback note | Describes the kernel's own migration contract and how to reverse one of its migrations. The kernel's own migrations are out of scope for this task, and this is documentation of their shape, not an instruction for a site builder to run |
+| `UPGRADING.md:16-58` | `ALTER TABLE`, `TRUNCATE`, `UPDATE`/`DELETE` and `CREATE`/`DROP INDEX` examples in "Expand, then contract" | Describes the kernel's own migration contract (the rollback note once at `:773-775` was rewritten in Part 5). The kernel's own migrations are out of scope for this task, and this is documentation of their shape, not an instruction for a site builder to run |
 | `docs/design/upgrades-and-probes.md:101,168,186` | Same contract, cross-referenced from `UPGRADING.md` | Under `docs/design/`, out of scope by the task |
 | `INSTALL.md:34-35` | `psql -c "CREATE USER ..."`, `CREATE DATABASE` | One-time OS/Postgres-admin setup before Trovato exists at all; there is no Trovato-side alternative, because Trovato has nothing to connect to yet |
 | `docs/docker-development.md:106-108` | `psql $DATABASE_URL` to open a shell | A contributor's local dev environment doc (ad hoc inspection while hacking on the kernel), not a site builder or operator doc |
 | `docs/tutorial/OUTLINE.md:326,428` | Mentions of `psql` and `trovato cache clear` in a feature-coverage table and a migration note | The tutorial's own internal planning document ("the plan the tutorial is written to"), read by whoever maintains the tutorial, not by a site builder following it |
-| `part-08-production-ready.md:204-206`, `part-10-best-practices.md:198-199` | Prose: "a row changed with `psql` bumps no counter" | Warns against hand SQL; does not instruct it. Reinforces this task's point rather than working against it |
+| `part-08-production-ready.md:204-206` | Prose: "a row changed with `psql` bumps no counter" | Warns against hand SQL; does not instruct it. Reinforces this task's point rather than working against it |
 | `docs/deployment/mail.md:123-127` | A read-only `SELECT` to watch what is queued, failing or held | Read-only, and not one of the cases named in the task; left as the operator's monitoring query, same as `docs/design/*`'s diagnostic SQL throughout the design corpus |
 | `plugin-development.md:1653-1659,1673-1679,1689` | `host::execute_raw("UPDATE ...")` inside ```` ```rust ```` examples, under "Raw SQL (Requires `raw_sql`)" | Teaches a plugin *author* the host API for issuing SQL from their own compiled plugin code; not an instruction for a site builder or operator to run SQL against the live database by hand |
 | `docs/design/*`, `CHANGELOG.md` | Everything else the grep found | Out of scope by the task |
 
+Reviewing Part 5 found two more lines that read as a hand write, and Part 5
+rewrote them rather than allow them: `UPGRADING.md:773-775` suggested a
+`DELETE FROM file_reference` to reverse a backfill migration that needs no
+reversal, and `part-10-best-practices.md:198-199` made clearing the cache after
+a `psql` write a best practice heading.
+
 ## What Part 2+ of this series does with this list
 
-1. G1 (`queue_runner`): a `trovato` CLI command, operator-only by design, then
-   `plugin-queue.md` loses its SQL.
-2. G2 (`embed_policy`): a settings section on the embed admin page, then
-   `plugin-queue.md` loses its other SQL block.
-3. A guard in `./scripts/pre-commit-check.sh` (or the docs lint it calls)
-   that fails on a writing SQL statement or a `psql` command in user facing
-   Markdown, with an allow list (this document's "Reviewed, left alone"
-   table, machine-readable) for the cases above that are staying.
+1. G1 (`queue_runner`): done in Part 2, on the cron report and as
+   `trovato queue-runner`; `plugin-queue.md` lost its SQL.
+2. G2 (`embed_policy`): done in Part 3, on the search settings page;
+   `plugin-queue.md` lost its other SQL block.
+3. A guard: done in Part 5. `./scripts/pre-commit-check.sh` runs
+   `scripts/docs-no-sql-check.sh`, which fails on a writing SQL statement or
+   a `psql` command in user facing Markdown. The lines that stay (this
+   document's "Reviewed, left alone" table) are in
+   `scripts/docs-no-sql-allowlist.txt`, each with its reason.
 
-G3 through G5 are not scheduled in this series; they are recorded here so the
-next person who finds them does not have to re-derive that no path exists.
+G3 and G4 were done in Part 4 as `trovato mail` commands. G5 stays a note:
+the tutorial no longer asks for the outbox count, so no doc points at SQL
+for it.

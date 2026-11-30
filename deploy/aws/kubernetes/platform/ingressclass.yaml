@@ -1,0 +1,33 @@
+# One internet-facing Application Load Balancer for every site
+# (group.name trovato), made by Auto Mode's load balancer controller. Its
+# security group (from tofu) accepts Cloudflare's ranges and the external
+# checker only; each site's Ingress adds its host names and certificate.
+apiVersion: eks.amazonaws.com/v1
+kind: IngressClassParams
+metadata:
+  name: trovato
+spec:
+  scheme: internet-facing
+  group:
+    name: trovato
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: trovato
+spec:
+  controller: eks.amazonaws.com/alb
+  parameters:
+    apiGroup: eks.amazonaws.com
+    kind: IngressClassParams
+    name: trovato
+---
+# Auto Mode enforces NetworkPolicy (each site's 90-network-policy.yaml)
+# once this is set.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amazon-vpc-cni
+  namespace: kube-system
+data:
+  enable-network-policy-controller: "true"

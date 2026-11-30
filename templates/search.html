@@ -27,7 +27,10 @@
                 <div class="search-results">
                     {% for result in results %}
                     <article class="search-result">
-                        <h2><a href="{{ language_prefix | default(value="") }}/item/{{ result.id }}">{{ result.title }}</a></h2>
+                        {# `result.url` is the item's URL alias when it has one, `/item/{id}`
+                           otherwise, resolved once for the whole page of results and already
+                           carrying the language prefix. #}
+                        <h2><a href="{{ result.url }}">{{ result.title }}</a></h2>
                         <div class="result-meta">{{ result.item_type }}</div>
                         {% if result.snippet %}
                             {# SAFE: the one place a search snippet is printed unescaped. crate::search::snippet::render built it: tags stripped from the source before highlighting, the text escaped exactly once, then only its own markers turned into <mark>. Do not escape it again. #}

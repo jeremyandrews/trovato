@@ -618,3 +618,38 @@ fn a_plugin_entry_keeps_the_language_of_the_page() {
         );
     });
 }
+
+/// A plugin's page route with no parameters is a breadcrumb parent, titled as
+/// the plugin titled it, for a viewer who may open it, and no crumb for one
+/// who may not (B336).
+#[test]
+fn a_plugin_page_route_is_a_breadcrumb_for_a_viewer_who_may_open_it() {
+    run_test(async {
+        let app = app();
+        let s = stamp();
+        let title = format!("B336 under a plugin page {s}");
+        page_at(app, &format!("/test-menu-entries/extra/{s}"), &title).await;
+        let path = format!("/test-menu-entries/extra/{s}");
+        let crumb = "<a href=\"/test-menu-entries/extra\">Test menu extra</a>";
+
+        let (_, holder) = member(app, &[PERM_EXTRA]).await;
+        let html = get(app, &path, &holder).await;
+        assert!(
+            html.contains(crumb),
+            "the route is a crumb for a viewer holding its permission:\n{html}"
+        );
+
+        let (_, plain) = member(app, &[]).await;
+        let html = get(app, &path, &plain).await;
+        assert!(html.contains(&title), "{html}");
+        let nav = html
+            .find("<nav class=\"breadcrumb\"")
+            .map(|at| &html[at..])
+            .and_then(|nav| nav.find("</nav>").map(|end| &nav[..end]))
+            .unwrap_or_else(|| panic!("the page has a breadcrumb:\n{html}"));
+        assert!(
+            !nav.contains("Test menu extra"),
+            "no crumb names a page the viewer may not open:\n{nav}"
+        );
+    });
+}

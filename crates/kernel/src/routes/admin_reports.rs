@@ -5,7 +5,9 @@
 //! running cron by hand; it takes `administer site`.
 //! `/admin/reports/cron` shows the last cron run (when, on which server, how
 //! long, what it did) and runs cron now, in this process, from a button; it
-//! takes `run cron` or `administer site`.
+//! takes `run cron` or `administer site`. Its two settings, the built-in
+//! scheduler's interval and the resident queue runner (B341), are saved from
+//! forms on the same page and take `administer site` alone.
 //! `/admin/reports/log` pages through `system_log`, filtered by message text,
 //! level and type, and sorted by time, level or type. It takes
 //! `administer site`, as `/cron/status` does, and also opens to
@@ -23,7 +25,10 @@ use serde::Serialize;
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::cron::{CRON_INTERVAL_CONFIG_KEY, CronIntervalSource, CronResult};
+use crate::cron::{
+    CRON_INTERVAL_CONFIG_KEY, CronIntervalSource, CronResult, QueueRunnerConfig,
+    save_queue_runner_config,
+};
 use crate::form::{FormElement, FormState, ProcessError, ValidationError};
 use crate::models::SiteConfig;
 use crate::state::AppState;
@@ -53,6 +58,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/reports/cron/scheduler",
             axum::routing::post(save_scheduler_settings),
+        )
+        .route(
+            "/admin/reports/cron/queue-runner",
+            axum::routing::post(save_queue_runner_settings),
         )
         .route("/admin/reports/status", get(status_report))
         .route("/admin/reports/log", get(log_report))
@@ -106,6 +115,45 @@ fn scheduler_settings_form(interval_secs: u64) -> crate::form::Form {
         .element(
             "op",
             FormElement::submit("Save scheduler setting").weight(10),
+        )
+}
+
+/// The queue runner settings form's id and address.
+const QUEUE_RUNNER_FORM_ID: &str = "cron_queue_runner_settings_form";
+const QUEUE_RUNNER_PATH: &str = "/admin/reports/cron/queue-runner";
+
+/// The resident queue runner's two settings, through the forms pipeline.
+fn queue_runner_settings_form(config: &QueueRunnerConfig) -> crate::form::Form {
+    crate::form::Form::new(QUEUE_RUNNER_FORM_ID)
+        .action(QUEUE_RUNNER_PATH)
+        .element(
+            "enabled",
+            FormElement::checkbox()
+                .title("Run the resident queue runner")
+                .description(
+                    "Drains queued jobs on its own short cycle instead of at each cron run. \
+                     Turning it on takes effect when each server next starts, and cron keeps \
+                     draining until then; turning it off, or changing the cycle, takes effect \
+                     at the runner's next pass.",
+                )
+                .default_value(config.enabled)
+                .weight(0),
+        )
+        .element(
+            "poll_interval_secs",
+            FormElement::textfield()
+                .title("Queue runner cycle (seconds)")
+                .description(
+                    "How long the runner waits between passes. From 1 to 3600; the default is 5.",
+                )
+                .default_value(config.poll_interval_secs.to_string())
+                .attribute("inputmode", "numeric")
+                .required()
+                .weight(1),
+        )
+        .element(
+            "op",
+            FormElement::submit("Save queue runner setting").weight(10),
         )
 }
 
@@ -187,7 +235,41 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
         None
     };
 
+    // The queue runner's form, on the same terms as the scheduler's: shown
+    // to whoever may save it, the setting alone to a viewer with `run cron`.
+    let queue_runner = state.cron().queue_runner_config().await;
+    let queue_runner_form_html = if viewer.can(PERMISSION) {
+        let mut queue_runner_form_state = FormState::new(QUEUE_RUNNER_FORM_ID, "");
+        queue_runner_form_state.user_id = Some(user.id);
+        match state
+            .forms()
+            .build(
+                queue_runner_settings_form(&queue_runner),
+                &session,
+                &super::item_form::tap_state(&state, &viewer),
+                queue_runner_form_state,
+            )
+            .await
+            .and_then(|form| text.scope(|| state.theme().render_form(&form)))
+        {
+            Ok(html) => Some(html),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to build the queue runner settings form");
+                return render_server_error("The cron report could not be displayed.");
+            }
+        }
+    } else {
+        None
+    };
+
     let mut context = tera::Context::new();
+    context.insert("queue_runner_enabled", &queue_runner.enabled);
+    context.insert(
+        "queue_runner_interval_secs",
+        &queue_runner.poll_interval_secs,
+    );
+    context.insert("queue_runner_running", &state.cron().queue_runner_running());
+    context.insert("queue_runner_form", &queue_runner_form_html);
     context.insert("last_run", &last_run);
     context.insert("run_now_form", &form_html);
     context.insert("scheduler_enabled", &scheduler_config.enabled());
@@ -325,6 +407,89 @@ async fn save_scheduler_settings(
         "Built-in cron scheduler turned off.".to_string()
     } else {
         format!("Built-in cron scheduler set to run every {interval_secs} seconds.")
+    };
+    flash::set(&session, flash::Level::Status, message).await;
+    Redirect::to("/admin/reports/cron").into_response()
+}
+
+/// POST /admin/reports/cron/queue-runner: save the resident queue runner's
+/// setting (B341), then back to the report.
+async fn save_queue_runner_settings(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let (form_state, config) = match state
+        .forms()
+        .process(
+            posted.get("_form_build_id").unwrap_or_default(),
+            &posted,
+            &session,
+            &super::item_form::tap_state(&state, &viewer),
+            |form_state| {
+                if form_state.form_id != QUEUE_RUNNER_FORM_ID {
+                    return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
+                }
+                let refused = || {
+                    vec![ValidationError::field(
+                        "poll_interval_secs",
+                        crate::cron::QUEUE_RUNNER_POLL_ERROR,
+                    )]
+                };
+                let poll_interval_secs = posted
+                    .get("poll_interval_secs")
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| refused())?;
+                let config = QueueRunnerConfig {
+                    // An unticked checkbox is not submitted at all.
+                    enabled: posted.get("enabled").is_some(),
+                    poll_interval_secs,
+                };
+                config.validate().map_err(|_| refused())?;
+                Ok(config)
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(ProcessError::Csrf) => {
+            return render_error("Invalid or expired form token. Please try again.");
+        }
+        Err(ProcessError::Invalid(errors)) => match errors.iter().find(|e| e.field.is_some()) {
+            Some(error) => {
+                flash::set(&session, flash::Level::Error, error.message.clone()).await;
+                return Redirect::to("/admin/reports/cron").into_response();
+            }
+            None => return super::admin_form::refused(&errors),
+        },
+    };
+
+    if let Err(e) = save_queue_runner_config(state.db(), &config).await {
+        tracing::error!(error = %e, "failed to save the queue runner setting");
+        return render_server_error("The queue runner setting could not be saved.");
+    }
+
+    tracing::info!(
+        log_type = "config",
+        user_id = %user.id,
+        enabled = config.enabled,
+        poll_interval_secs = config.poll_interval_secs,
+        "queue runner setting saved"
+    );
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
+    let message = if config.enabled && !state.cron().queue_runner_running() {
+        "Queue runner setting saved. Restart each server to start its runner; cron keeps \
+         draining queued jobs until then."
+    } else {
+        "Queue runner setting saved."
     };
     flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
