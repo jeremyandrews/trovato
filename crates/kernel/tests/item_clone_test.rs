@@ -256,6 +256,7 @@ fn clone_records_one_audit_row_naming_the_source() {
 fn with_translations_copies_every_translation_prefixed() {
     run_test(async {
         let app = shared_app().await;
+        common::ensure_translation_table(app);
         let item_type = fresh_type(app).await;
         let (source_author, _) = user_holding(app, "b306translauthor", &[]).await;
         let (actor_id, _) = user_holding(app, "b306translactor", &["administer content"]).await;
