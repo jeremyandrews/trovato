@@ -46,6 +46,9 @@ const PAGE_TYPES = {
   // A report with settings forms of its own: the built-in scheduler and the
   // resident queue runner (B341).
   'cron-report': '/admin/reports/cron',
+  // A settings page with a second form of its own: which content types
+  // embed when saved (B341).
+  'search-settings': '/admin/config/search',
   confirm: async (page) => {
     // A row's Delete opens its own page; a bulk delete still asks here.
     await page.goto('/admin/content');
