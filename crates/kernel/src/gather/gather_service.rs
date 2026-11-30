@@ -1690,7 +1690,7 @@ impl GatherService {
 
         // Each row's item, and the file ids each of its File fields names.
         let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
-        let mut wanted: Vec<(usize, Uuid, Vec<(String, Vec<Uuid>)>)> = Vec::new();
+        let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
         for (index, row) in rows.iter().enumerate() {
             let Some(item_id) = row
                 .get("id")
@@ -3664,6 +3664,9 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
 /// The `author_id` of a gather row, when it carries one and it parses as a
 /// `Uuid`. A gather may project an explicit field list that omits it, same as
 /// [`row_id`] for `id`.
+/// Each File field of a row that names files, with the file ids it names.
+type NamedFiles = Vec<(String, Vec<Uuid>)>;
+
 fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
     row.get("author_id")?.as_str()?.parse().ok()
 }
