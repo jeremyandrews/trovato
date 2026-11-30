@@ -252,6 +252,36 @@ throws away the friendly one the site actually wants shown, and it leaves the
 language prefix for the template to get wrong. `id` stays on the row too, for
 a theme that needs it for something other than the link.
 
+### Gather Rows Carry Their Files
+
+Every item row a gather returns carries `files`, shaped like the item page's
+`referenced_files`: `{field_name: [{id, url, filename, mime, alt}]}` for each
+`File` field of the row's type, so a teaser list prints an image and its
+alternative text with nothing but a template. The whole page of rows costs
+one query, however many rows and files it holds. A file is given to a row
+only when that row's item references it (the row already passed item access,
+so this is the rule `/files/{path}` serves the file by), and to an
+administrator. A row with no such file has no `files` key, and a gather that
+defines its own `files` (a column or an include of that name) keeps it. The
+bare file id stays in `row.fields.<field>`.
+
+```jinja
+{% for row in rows %}
+  <article class="teaser">
+    {% set photo = row.files.field_photo | default(value=[]) | first %}
+    {% if photo %}
+      <img src="{{ photo.url }}" alt="{{ photo.alt | default(value='') }}">
+    {% endif %}
+    <h2><a href="{{ row.url }}">{{ row.title }}</a></h2>
+  </article>
+{% endfor %}
+```
+
+The field is read from `row.fields.<field>` when the gather selects the
+whole item (no `fields` list, the usual case), or from `row.<field>` when it
+projects `fields.<field>` on its own, unlabelled. A row's type is its `type`
+column, else the gather's `item_type`.
+
 ### Breadcrumbs
 
 An item page and a gather page get `breadcrumbs`, a list of `{path, title}`

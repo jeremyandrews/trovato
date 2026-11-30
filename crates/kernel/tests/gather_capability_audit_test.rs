@@ -454,64 +454,11 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
 // text.
 // ---------------------------------------------------------------------------
 
-/// Rows 7 (a teaser list with images) and 17 (an image field's file URL and
-/// alt text): **missing**. The item page resolves a File field into
-/// `{id, url, filename, mime, alt}` (`ItemService::referenced_files`,
-/// `item_service.rs`), but Gather's row pipeline has no equivalent: a gather's
-/// row still carries only the bare `file_managed` id it was stored with, for
-/// every row in the page, so a teaser list cannot render an `<img>` without a
-/// hand-rolled relationship and a URL the template has no filter to build from
-/// `file_managed.uri` (`local://...`, not a servable path).
-#[test]
-fn a_gather_row_carries_only_the_bare_file_id_no_url_or_alt() {
-    run_test(async {
-        let app = shared_app().await;
-        let marker = format!("imggap{}", Uuid::now_v7().simple());
+// Fixed in Part 3 of the series: a row now carries `files.<field>`, proven in
+// `gather_row_files_test.rs`. What remains here is the relationship gap, which
+// that enrichment makes unnecessary for this row but does not close.
 
-        let files = app.state.files();
-        let photo = files
-            .upload(Uuid::nil(), "stage.png", "image/png", &png_bytes())
-            .await
-            .expect("upload");
-        files
-            .set_alt_text(photo.id, Some("A worked example, so it isn't missed"))
-            .await
-            .expect("set alt text");
-
-        create_item(
-            app,
-            &marker,
-            "illustrated",
-            serde_json::json!({ "field_photo": photo.id.to_string() }),
-        )
-        .await;
-
-        let definition = QueryDefinition {
-            base_table: "item".to_string(),
-            item_type: Some(ITEM_TYPE.to_string()),
-            filters: vec![marker_filter(&marker)],
-            stage_aware: true,
-            ..Default::default()
-        };
-        let result = run(app, definition, &display(), 1).await;
-        assert_eq!(result.items.len(), 1);
-        let row = &result.items[0];
-        let photo_value = &row["fields"]["field_photo"];
-        assert_eq!(
-            photo_value.as_str(),
-            Some(photo.id.to_string().as_str()),
-            "the row carries the bare file id, got {photo_value:?}"
-        );
-        assert!(
-            row.get("field_photo_url").is_none()
-                && !format!("{row}").contains("stage.png")
-                && !format!("{row}").contains("A worked example"),
-            "no automatic enrichment resolves the id to a URL or alt text: {row:?}"
-        );
-    });
-}
-
-/// Row 7/17 continued: a hand-written `relationship` cannot reach
+/// Rows 7/17: a hand-written `relationship` cannot reach
 /// `file_managed` at all when the local side is a File field, because
 /// `QueryRelationship.local_field` joins on a literal base-table *column*
 /// (`add_joins`, `query_builder.rs`) — the same `field_expr`/JSONB-extraction

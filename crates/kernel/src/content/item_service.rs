@@ -533,6 +533,19 @@ struct ManagedFileRefs {
     item_ids: Vec<Uuid>,
 }
 
+impl ManagedFileRefs {
+    /// The file as a template reads it: `{id, url, filename, mime, alt}`.
+    fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "url": public_url(&self.uri),
+            "filename": self.filename,
+            "mime": self.filemime,
+            "alt": self.alt_text,
+        })
+    }
+}
+
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
 const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, \
@@ -2180,18 +2193,31 @@ impl ItemService {
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| by_id.get(id))
-                    .map(|f| {
-                        serde_json::json!({
-                            "id": f.id,
-                            "url": public_url(&f.uri),
-                            "filename": f.filename,
-                            "mime": f.filemime,
-                            "alt": f.alt_text,
-                        })
-                    })
+                    .map(|f| f.entry(&public_url))
                     .collect();
                 (!entries.is_empty()).then(|| (name.to_string(), entries))
             })
+            .collect())
+    }
+
+    /// The managed files `ids` name, for a gather's rows: each as
+    /// [`Self::referenced_files`] gives it, with the items that reference it.
+    /// One query, however many rows and files. Which rows may show which file
+    /// is the caller's to decide, from the items each row already passed
+    /// access for.
+    pub async fn files_for_rows(
+        &self,
+        ids: &[Uuid],
+        public_url: impl Fn(&str) -> String,
+    ) -> Result<HashMap<Uuid, (Vec<Uuid>, serde_json::Value)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .managed_file_refs(&[], ids)
+            .await?
+            .into_iter()
+            .map(|f| (f.id, (f.item_ids.clone(), f.entry(&public_url))))
             .collect())
     }
 

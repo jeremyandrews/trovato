@@ -19,6 +19,7 @@ use super::types::{
 };
 use crate::cache::generation::{CacheKind, bump};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
+use crate::file::FileService;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
@@ -131,6 +132,10 @@ pub struct GatherService {
     /// unset (a narrow test harness), rows get no `author` key at all, same as
     /// an unwired `item_access` skips the access pass rather than failing.
     users: OnceLock<Arc<UserService>>,
+    /// The file service (B337), late-bound like [`Self::users`]: it turns a
+    /// File field's stored file into the URL it is served at. When unset (a
+    /// narrow test harness), rows get no `files` key.
+    files: OnceLock<Arc<FileService>>,
     /// The content types (B207), late-bound like [`Self::item_access`]: a
     /// gather on an item type reads each field through the reader its kind
     /// calls for ([`FieldKind`]), the expression that field's index covers.
@@ -278,6 +283,7 @@ impl GatherService {
             site_page_size: parking_lot::RwLock::new(None),
             record_types: OnceLock::new(),
             users: OnceLock::new(),
+            files: OnceLock::new(),
             content_types: OnceLock::new(),
             served: std::sync::RwLock::new(HashMap::new()),
             metrics,
@@ -339,6 +345,12 @@ impl GatherService {
     /// `UserService` is constructed. Idempotent (first wins).
     pub fn set_user_service(&self, users: Arc<UserService>) {
         let _ = self.users.set(users);
+    }
+
+    /// Late-bind the file service (B337), so a row's File fields are given the
+    /// URLs their files are served at. Idempotent (first wins).
+    pub fn set_file_service(&self, files: Arc<FileService>) {
+        let _ = self.files.set(files);
     }
 
     /// Whether every late binding `AppState` makes after construction is in
@@ -1547,6 +1559,8 @@ impl GatherService {
         if record_ctx.is_none() && !plain_rows {
             self.resolve_row_urls(&mut rows, stage_ids, context).await;
             self.resolve_row_authors(&mut rows, &viewer).await;
+            self.resolve_row_files(&mut rows, definition.item_type.as_deref(), &viewer)
+                .await;
         }
 
         let total = visible_total.or(sql_total).unwrap_or(0);
@@ -1640,6 +1654,129 @@ impl GatherService {
                     "author".to_string(),
                     serde_json::to_value(view).unwrap_or(serde_json::Value::Null),
                 );
+            }
+        }
+    }
+
+    /// Give each row its File fields' files under `files.<field>`, each
+    /// `{id, url, filename, mime, alt}`: what the item page gives a template as
+    /// `referenced_files`, so a teaser list prints an image and its alt text.
+    ///
+    /// **One query for the whole result set**, for every file every row names.
+    /// A row's File fields are its type's (the row's `type`, else the gather's
+    /// `item_type`), read from `fields.<name>`, or from `<name>` when the
+    /// gather projected the field on its own. A file is given to a row only
+    /// when that row's item references it, or to an administrator: the row
+    /// already passed item access, so this is the any-referencing-item rule
+    /// `/files/{path}` serves a file by, never a way round it. A row with no
+    /// such file gets no `files` key, and a gather's own `files` (a column or
+    /// an include of that name) is never replaced.
+    ///
+    /// A failed lookup is not fatal: the row keeps its bare file ids, which is
+    /// what it carried before.
+    async fn resolve_row_files(
+        &self,
+        rows: &mut [serde_json::Value],
+        item_type: Option<&str>,
+        viewer: &UserContext,
+    ) {
+        let (Some(items), Some(files), Some(types)) = (
+            self.item_access.get(),
+            self.files.get(),
+            self.content_types.get(),
+        ) else {
+            return;
+        };
+
+        // Each row's item, and the file ids each of its File fields names.
+        let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
+        let mut wanted: Vec<(usize, Uuid, Vec<(String, Vec<Uuid>)>)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(item_id) = row
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| id.parse::<Uuid>().ok())
+            else {
+                continue;
+            };
+            let Some(row_type) = row
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .or(item_type)
+            else {
+                continue;
+            };
+            if !file_fields.contains_key(row_type) {
+                let names = types
+                    .get_async(row_type)
+                    .await
+                    .map(|def| {
+                        def.fields
+                            .iter()
+                            .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::File))
+                            .map(|f| f.field_name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                file_fields.insert(row_type.to_string(), names);
+            }
+            let named: Vec<(String, Vec<Uuid>)> = file_fields[row_type]
+                .iter()
+                .filter_map(|name| {
+                    let value = row
+                        .get("fields")
+                        .and_then(|fields| fields.get(name))
+                        .or_else(|| row.get(name));
+                    let ids = crate::content::file_refs::file_field_ids(value);
+                    (!ids.is_empty()).then(|| (name.clone(), ids))
+                })
+                .collect();
+            if !named.is_empty() {
+                wanted.push((index, item_id, named));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+
+        let mut ids: Vec<Uuid> = wanted
+            .iter()
+            .flat_map(|(_, _, named)| named.iter().flat_map(|(_, ids)| ids.iter().copied()))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let storage = files.storage();
+        let found = match items
+            .files_for_rows(&ids, |uri| storage.public_url(uri))
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "resolving gather row files failed");
+                return;
+            }
+        };
+
+        for (index, item_id, named) in wanted {
+            let mut by_field = serde_json::Map::new();
+            for (name, ids) in named {
+                let entries: Vec<serde_json::Value> = ids
+                    .iter()
+                    .filter_map(|id| found.get(id))
+                    .filter(|(referenced_by, _)| {
+                        viewer.is_admin() || referenced_by.contains(&item_id)
+                    })
+                    .map(|(_, entry)| entry.clone())
+                    .collect();
+                if !entries.is_empty() {
+                    by_field.insert(name, serde_json::Value::Array(entries));
+                }
+            }
+            if !by_field.is_empty()
+                && let Some(object) = rows[index].as_object_mut()
+                && !object.contains_key("files")
+            {
+                object.insert("files".to_string(), serde_json::Value::Object(by_field));
             }
         }
     }
