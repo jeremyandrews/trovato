@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! B282 — the AI search endpoints build their own context.
+//! B282: the AI search endpoints build their own context.
 //!
 //! `summarize` and `followup` used to format whatever text the browser sent
 //! straight into the prompt: `context`, `excerpts`, a `history` array, every
@@ -301,7 +301,7 @@ fn followup_refuses_the_old_query_and_history_shape() {
 
 /// An unpublished item's URL resolves, but `check_access` refuses it:
 /// `build_results_context` drops it, the context is empty, and `summarize`
-/// answers with an empty summary — never spending a provider call on it.
+/// answers with an empty summary, never spending a provider call on it.
 #[test]
 fn summarize_drops_an_unpublished_item_and_never_calls_the_provider() {
     run_test(async {
@@ -336,7 +336,7 @@ fn summarize_drops_an_unpublished_item_and_never_calls_the_provider() {
 /// context, while a field they may still does.
 ///
 /// `shared_app` loads no plugin at all (its plugin directory does not resolve
-/// from the test binary's working directory — see
+/// from the test binary's working directory, see
 /// `common::item_service_with_ref_plugin`'s own docs), so every field-access
 /// tap fails open on the real HTTP route; this is the same reason
 /// `search_access_test.rs`'s analogous RAG-context test
@@ -464,7 +464,7 @@ fn an_oversized_body_is_refused_with_413() {
 
 /// With no `ai_token_budgets` site config at all, an anonymous visitor who has
 /// already spent `DEFAULT_ANONYMOUS_TOKEN_LIMIT` tokens against the resolved
-/// provider is refused the next call — on `main` this caller was unlimited.
+/// provider is refused the next call: on `main` this caller was unlimited.
 #[test]
 fn an_anonymous_caller_is_capped_once_the_default_budget_is_spent() {
     run_test(async {
@@ -541,5 +541,56 @@ fn expand_refuses_a_query_over_the_length_limit() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    });
+}
+
+#[test]
+fn followup_refuses_a_query_over_the_length_limit() {
+    run_test(async {
+        let app = shared_app().await;
+        let long_query = "a".repeat(1001);
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({"messages": [{"role": "user", "content": long_query}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    });
+}
+
+// =============================================================================
+// Bonus coverage: the body size limit shared by all three routes (only
+// `summarize` is itemized above; `expand` and `followup` carry the identical
+// layer, and a route-specific regression would not show up testing one alone).
+// =============================================================================
+
+#[test]
+fn expand_oversized_body_is_refused_with_413() {
+    run_test(async {
+        let app = shared_app().await;
+        let padding = "a".repeat(100 * 1024);
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/expand",
+            serde_json::json!({"query": padding}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    });
+}
+
+#[test]
+fn followup_oversized_body_is_refused_with_413() {
+    run_test(async {
+        let app = shared_app().await;
+        let padding = "a".repeat(100 * 1024);
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({"messages": [{"role": "user", "content": padding}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
     });
 }

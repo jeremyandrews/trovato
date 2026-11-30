@@ -536,7 +536,7 @@ applies to you.
 
 **What changed.** `POST /api/v1/search/expand`, `/summarize` and `/followup`
 ask for the `use ai` permission, which a default install grants to every role
-that may search — the anonymous role included. An anonymous visitor's calls
+that may search, the anonymous role included. An anonymous visitor's calls
 were metered against the `anonymous user` role's configured limit for the
 provider, and a site that had never configured one got unlimited: `0` and
 "no entry at all" meant the same thing. They no longer do. An unconfigured

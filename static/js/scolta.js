@@ -15,7 +15,7 @@
  *   pagefindPath: '/pagefind/pagefind.js'  — Path to Pagefind JS
  *   siteName: 'My Site'                    — Display name for the site
  *   container: '#scolta-search'            — CSS selector for the search container
- *   allowedLinkDomains: []                 — Domains allowed for http(s) links in a summary
+ *   allowedLinkDomains: []                 : domains allowed for http(s) links in a summary
  *                                            (empty = allow any domain). A same-site path
  *                                            always renders; a javascript:/data:/other-origin
  *                                            protocol-relative URL never does, regardless of
@@ -466,7 +466,7 @@
 
   // What the server actually needs to build its own context: the result
   // URLs, nothing else. The server resolves each one to the item it names,
-  // checks the viewer may see it, and reads the item's own text — none of the
+  // checks the viewer may see it, and reads the item's own text; none of the
   // content or excerpt this script has locally travels to the endpoint.
   function toResultRefs(results) {
     return results
@@ -500,14 +500,26 @@
     return html;
   }
 
+  // A fixed placeholder origin used only to ask the WHATWG URL parser how it
+  // would resolve a same-site-looking path, without needing a real
+  // window.location (this file also runs under plain Node for its tests).
+  const SAME_SITE_PROBE_ORIGIN = 'https://scolta-same-site.invalid';
+
   // Apply inline formatting: **bold** and [text](url) links.
   //
   // A link renders only when its URL is `http:`/`https:` (parsed with `new
   // URL`, so `javascript:`, `data:` and the like never reach an `href`) or a
-  // same-site path: one leading `/` and not two (`//host/...` is a
-  // protocol-relative URL to another origin, not a path). Anything else
-  // renders as plain text — AI output can be steered by what it reads, and a
-  // planted `[click here](javascript:...)` must not become a clickable one.
+  // same-site path. "Same-site path" is decided by resolving the URL against
+  // a fixed placeholder origin with `new URL` and checking the result is
+  // still on that origin: a plain string check such as "starts with one `/`,
+  // not two" is not enough, because browsers treat a backslash the same as a
+  // forward slash for http(s) URLs, so `/\evil.example` or a stray control
+  // character before a second slash (`/\t/evil.example`) resolves to another
+  // origin exactly like `//evil.example` does, even though neither literally
+  // starts with `//`. Anything that is not http(s) or same-site renders as
+  // plain text: AI output can be steered by what it reads, and a planted
+  // `[click here](javascript:...)` or `[click here](/\evil.example)` must not
+  // become a clickable link off this site.
   // An `http:`/`https:` link is further checked against allowedLinkDomains
   // (empty list = allow all); a same-site path has no domain to check.
   function formatInline(text) {
@@ -515,26 +527,46 @@
     return text
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
       .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, linkText, url) => {
-        if (url.startsWith('/') && !url.startsWith('//')) {
-          return `<a href="${url}" target="_blank" rel="noopener">${linkText}</a>`;
-        }
-        let parsed;
+        let absolute;
         try {
-          parsed = new URL(url);
+          absolute = new URL(url);
         } catch {
-          return linkText;
+          absolute = null;
         }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        if (!absolute) {
+          // Require a single leading `/` on the literal text first (so
+          // "evil.example" or "//evil.example" never reach the parser as a
+          // path at all), then confirm with the parser that resolving it
+          // against the placeholder origin really stays on that origin: a
+          // literal check alone would still accept a backslash or control
+          // character right after the slash that a browser's URL parser
+          // treats as a second slash.
+          if (!url.startsWith('/') || url.startsWith('//')) {
+            return linkText;
+          }
+          let sameSite;
+          try {
+            sameSite = new URL(url, SAME_SITE_PROBE_ORIGIN);
+          } catch {
+            return linkText;
+          }
+          if (sameSite.origin !== SAME_SITE_PROBE_ORIGIN) {
+            return linkText;
+          }
+          const path = sameSite.pathname + sameSite.search + sameSite.hash;
+          return `<a href="${path}" target="_blank" rel="noopener">${linkText}</a>`;
+        }
+        if (absolute.protocol !== 'http:' && absolute.protocol !== 'https:') {
           return linkText;
         }
         if (allowedDomains.length === 0) {
           return `<a href="${url}" target="_blank" rel="noopener">${linkText}</a>`;
         }
-        const host = parsed.hostname.replace(/^www\./, '');
+        const host = absolute.hostname.replace(/^www\./, '');
         if (allowedDomains.some(d => host === d || host.endsWith('.' + d))) {
           return `<a href="${url}" target="_blank" rel="noopener">${linkText}</a>`;
         }
-        // Non-allowed URL — show text only, no link
+        // Non-allowed URL: show text only, no link.
         return linkText;
       });
   }
