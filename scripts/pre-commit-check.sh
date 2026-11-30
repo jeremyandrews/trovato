@@ -75,6 +75,13 @@ run_check "Migration compatibility rule" cargo test --all --lib migration_rule
 run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 # The version and changelog gates (mirrors CI: the Version Step job).
 run_check "Release gate scripts" ./scripts/release-scripts-test.sh
+# deploy/aws (mirrors CI: the Infrastructure job). Needs tofu, kubeconform,
+# shellcheck and Docker; said and skipped without them.
+if command -v tofu >/dev/null && command -v kubeconform >/dev/null && command -v shellcheck >/dev/null && docker info >/dev/null 2>&1; then
+    run_check "Infrastructure (deploy/aws)" ./scripts/ci-infra-check.sh
+else
+    echo "Skipping the infrastructure checks: tofu, kubeconform, shellcheck and Docker are needed (CI runs them)."
+fi
 
 # SQL custom-expr guard (PF-5 durable convention, mirrors CI: SQL Custom-Expr
 # Guard job). Ratchets bare `Expr::cust(` sites; a new one must be confirmed
