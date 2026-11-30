@@ -715,6 +715,12 @@ async fn edit_content_type_form(
     {
         values[key] = value;
     }
+    values[crate::content::moderation::WORKFLOW_SETTING] = serde_json::Value::from(
+        db_type
+            .as_ref()
+            .map(|it| crate::content::moderation::workflow_of(&it.settings))
+            .unwrap_or_else(|| crate::content::moderation::EDITORIAL.to_string()),
+    );
 
     render_content_type_form(&state, &session, &user, Some(&type_name), &values, &[]).await
 }
