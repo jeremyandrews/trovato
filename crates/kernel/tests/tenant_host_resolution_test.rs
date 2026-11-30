@@ -16,7 +16,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test};
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::{Tenant, TenantDomain};
+use trovato_kernel::models::{SiteConfig, Tenant, TenantDomain};
 
 const NETWORK_HOST: &str = "network.tenant-host-test.invalid";
 const BASE_DOMAIN: &str = "tenant-host-test.invalid";
@@ -153,6 +153,53 @@ fn removing_a_domain_and_bumping_the_generation_closes_it_again() {
         assert_eq!(
             metrics_status(app, Some(&hostname)).await,
             StatusCode::NOT_FOUND
+        );
+    });
+}
+
+/// A blog's own setting that happens to start with `env:` is returned
+/// literally, never resolved against the process environment: a per-blog
+/// value is data an unprivileged blog owner typed in, not a network secret
+/// reference, so `get_resolved_for_tenant` must not let it read anything
+/// `OPENAI_API_KEY`-shaped out of the host process (`SiteConfig::
+/// get_resolved_for_tenant`'s doc comment, BG4 part a).
+#[test]
+fn a_blogs_env_prefixed_setting_is_returned_literally() {
+    run_test(async {
+        let app = host_app();
+        let hostname = seed_blog(app, "env-setting").await;
+        let tenant_id: uuid::Uuid = sqlx::query_scalar(
+            "SELECT t.id FROM tenant t JOIN tenant_domain td ON td.tenant_id = t.id \
+             WHERE td.hostname = $1",
+        )
+        .bind(&hostname)
+        .fetch_one(&app.db)
+        .await
+        .expect("tenant id for the seeded hostname");
+
+        const KEY: &str = "bg4-part-a-env-prefixed-test-key";
+        let literal_value = serde_json::json!("env:BG4_PART_A_SHOULD_NOT_RESOLVE");
+
+        SiteConfig::set_for_tenant(&app.db, KEY, literal_value.clone(), tenant_id)
+            .await
+            .expect("set the blog's own setting");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM site_config WHERE tenant_id = $1 AND key = $2")
+                .bind(tenant_id)
+                .bind(KEY)
+                .execute(&db)
+                .await;
+        });
+
+        let resolved = SiteConfig::get_resolved_for_tenant(&app.db, KEY, tenant_id)
+            .await
+            .expect("resolve the blog's own setting")
+            .expect("the setting is present");
+
+        assert_eq!(
+            resolved, literal_value,
+            "a blog's own env:-prefixed value must come back unresolved"
         );
     });
 }
