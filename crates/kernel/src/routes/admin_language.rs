@@ -14,6 +14,7 @@
 //! is added. Every route takes `administer languages`; every form goes
 //! through the forms pipeline.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -40,7 +41,6 @@ const BASE: &str = "/admin/config/languages";
 const SETTINGS_FORM_ID: &str = "language_settings_form";
 const LANGUAGE_FORM_ID: &str = "language_form";
 const DELETE_FORM_ID: &str = "language_delete_form";
-const FLASH_KEY: &str = "languages_flash";
 
 /// The value of the add form's language choice that asks for a code of the
 /// site's own.
@@ -177,13 +177,11 @@ async fn render_list(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
     let viewer = super::helpers::user_context_for(state, user).await;
 
     let mut context = tera::Context::new();
     context.insert("languages", &rows);
     context.insert("settings_form", &form_html);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
     render_admin_template(state, &viewer, "admin/languages.html", context).await
 }
@@ -222,9 +220,12 @@ async fn save_settings(
     tracing::info!(log_type = "config", user_id = %user.id, prefix_default = on, "language settings saved");
     languages_changed(&state).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session
-        .insert(FLASH_KEY, "The configuration options have been saved.")
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "The configuration options have been saved.",
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -506,9 +507,12 @@ async fn add_submit(
     tracing::info!(log_type = "config", user_id = %user.id, language = %code, "language added");
     languages_changed(&state).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session
-        .insert(FLASH_KEY, format!("The language {label} has been created."))
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The language {label} has been created."),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -624,12 +628,12 @@ async fn edit_submit(
     tracing::info!(log_type = "config", user_id = %user.id, language = %code, "language saved");
     languages_changed(&state).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session
-        .insert(
-            FLASH_KEY,
-            format!("The language {} has been saved.", values[0]),
-        )
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The language {} has been saved.", values[0]),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -717,11 +721,11 @@ async fn delete_submit(
     tracing::info!(log_type = "config", user_id = %user.id, language = %code, "language deleted");
     languages_changed(&state).await;
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session
-        .insert(
-            FLASH_KEY,
-            format!("The language {} has been removed.", language.label),
-        )
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The language {} has been removed.", language.label),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }

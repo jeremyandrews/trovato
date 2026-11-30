@@ -33,6 +33,7 @@
 //! blocked one, and is rate-limited per-IP before it looks anything up. What the
 //! method chooser reveals, it reveals only *after* the kernel's own gate.
 
+use super::flash;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -1053,15 +1054,10 @@ async fn admin_recovery_page(State(state): State<AppState>, session: Session) ->
         "csrf_token",
         &crate::form::csrf::generate_csrf_token(&session).await,
     );
-    let flash: Option<String> = session.remove(RECOVERY_FLASH).await.ok().flatten();
-    context.insert("flash", &flash);
     context.insert("path", "/admin/recovery");
     crate::routes::helpers::render_admin_template(&state, &viewer, "admin/recovery.html", context)
         .await
 }
-
-/// Session key for the saved message.
-const RECOVERY_FLASH: &str = "admin_recovery_flash";
 
 /// `POST /admin/recovery` — save the recovery configuration: an ordinary
 /// form post from the page (JavaScript off or on), answered with a redirect
@@ -1131,11 +1127,7 @@ async fn admin_recovery_save_form(state: &AppState, session: &Session, body: &[u
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return crate::routes::helpers::render_error(
-                "The form has expired. Reload the page and try again.",
-            );
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(refusal)) => return refusal,
     };
     if save_recovery_config(
@@ -1149,12 +1141,12 @@ async fn admin_recovery_save_form(state: &AppState, session: &Session, body: &[u
         return render_server_error("Could not save the recovery settings.");
     }
     super::admin_form::submitted(state, &user, &form_state, &posted).await;
-    if let Err(e) = session
-        .insert(RECOVERY_FLASH, "The recovery settings were saved.")
-        .await
-    {
-        warn!(error = %e, "failed to set the recovery settings message");
-    }
+    flash::set(
+        session,
+        flash::Level::Status,
+        "The recovery settings were saved.",
+    )
+    .await;
     axum::response::Redirect::to("/admin/recovery").into_response()
 }
 
@@ -1177,9 +1169,10 @@ async fn save_recovery_config(state: &AppState, email: bool, codes: bool) -> Res
 /// The CSRF gate on the four steps of the flow.
 ///
 /// `GET /user/recover` mints a token and the page posts each step with it in
-/// `X-CSRF-Token`. Tokens are single use, so every answer past the gate, a
-/// refusal included, carries the next one in the same header, and the page
-/// takes it for its next step (the pattern `/admin/ajax` uses).
+/// `X-CSRF-Token`. Tokens are single use: every answer past the gate, a
+/// refusal included, carries the next one in the same header (the shared
+/// check does it, `form::csrf::scope_request`), and the page takes it for its
+/// next step.
 async fn recovery_csrf(
     session: Session,
     request: axum::extract::Request,
@@ -1188,12 +1181,7 @@ async fn recovery_csrf(
     if let Err(refusal) = require_csrf_header(&session, request.headers()).await {
         return refusal.into_response();
     }
-    let mut response = next.run(request).await;
-    let token = crate::form::csrf::generate_csrf_token(&session).await;
-    if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
-        response.headers_mut().insert("X-CSRF-Token", value);
-    }
-    response
+    next.run(request).await
 }
 
 /// The recovery router.

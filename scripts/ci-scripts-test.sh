@@ -3,8 +3,11 @@
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
 # and target took), scripts/ci-slow-tests.sh (the 30 s budget) and the target
 # checks in scripts/ci-test-shard.sh, and the plugin build parity guard
-# (scripts/ci-check-plugin-build-parity.sh). Fed made-up cargo output, reports
-# and workflows, so it needs no database and builds nothing; it runs in a second.
+# (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
+# checks (scripts/ci-check-no-static-aws-keys.sh and
+# scripts/ci-check-pinned-images.sh). Fed made-up cargo output, reports,
+# workflows and Dockerfiles, so it needs no database and builds nothing; it
+# runs in a second.
 #
 #   ./scripts/ci-scripts-test.sh
 set -euo pipefail
@@ -224,6 +227,525 @@ cat >> "$WORK/from-file.yml" <<'YML'
           for p in $PLUGINS; do cp "target/wasm32-wasip1/release/$p.wasm" "plugins/$p/"; done
 YML
 expect "parity: a build whose list is read from a file passes" 0 parity "$WORK/from-file.yml"
+
+# ── ci-check-no-static-aws-keys.sh (BG16) ────────────────────────────────────
+
+keys() { # keys <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/wf" && mkdir "$WORK/wf" && printf '%s\n' "$1" > "$WORK/wf/w.yml"
+  "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/wf"
+}
+expect "keys: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+expect "keys: an OIDC role passes" 0 keys '      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/trovato-ci
+          aws-region: eu-south-1'
+expect "keys: an access key ID fails" 1 keys '        run: echo AKIAIOSFODNN7EXAMPLE'
+expect "keys: a session key ID fails" 1 keys '        run: echo ASIAIOSFODNN7EXAMPLE'
+expect "keys: aws-access-key-id given to an action fails" 1 keys '        with:
+          aws-access-key-id: ${{ secrets.AWS_KEY }}'
+expect "keys: aws-secret-access-key given to an action fails" 1 keys '        with:
+          aws-secret-access-key: ${{ secrets.AWS_SECRET }}'
+expect "keys: AWS_SECRET_ACCESS_KEY from a repository secret fails" 1 keys '    env:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET }}'
+expect "keys: AWS_ACCESS_KEY_ID set in a run step fails" 1 keys '        run: AWS_ACCESS_KEY_ID=minio ./x.sh'
+expect "keys: a commented-out key setting passes" 0 keys '      # AWS_SECRET_ACCESS_KEY: is never set here'
+expect "keys: a quoted AWS_ACCESS_KEY_ID fails" 1 keys '    env:
+      "AWS_ACCESS_KEY_ID": ${{ secrets.K }}'
+expect "keys: a quoted aws-access-key-id input fails" 1 keys '        with:
+          '"'"'aws-access-key-id'"'"': ${{ secrets.K }}'
+expect "keys: AWS_SESSION_TOKEN set fails" 1 keys '    env:
+      AWS_SESSION_TOKEN: ${{ secrets.T }}'
+expect "keys: aws configure set of a key fails" 1 keys '        run: aws configure set aws_secret_access_key "$S"'
+expect "keys: a local action is checked too" 1 bash -c 'd=$(mktemp -d) && printf "runs:\n  env:\n    AWS_ACCESS_KEY_ID: x\n" > "$d/action.yml" && "$0" "$d"' "$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+
+# ── ci-check-pinned-images.sh (BG16) ─────────────────────────────────────────
+
+pinned() { printf '%s\n' "$1" > "$WORK/Dockerfile"; "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/Dockerfile"; }
+expect "keys: aws configure set with a profile fails" 1 keys '        run: aws configure set profile.ci.aws_access_key_id ${{ secrets.K }}'
+expect "keys: a credentials file written by a step fails" 1 keys '        run: printf "aws_secret_access_key=%s\n" "${{ secrets.K }}" >> ~/.aws/credentials'
+expect "keys: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/no-such-directory"
+expect "keys: a # earlier on the line hides nothing" 1 keys '        run: curl https://example.com/#a && aws configure set aws_access_key_id $K'
+expect "keys: a comment line is not a hit" 0 keys '      # never set aws_access_key_id here: OIDC only'
+expect "keys: a setting in upper case fails" 1 keys '        run: aws configure set AWS_SECRET_ACCESS_KEY "$S"'
+mkdir -p "$WORK/tree/scripts" "$WORK/tree/.github/workflows" "$WORK/tree/.github/actions/a"
+cp "$ROOT/scripts/ci-check-no-static-aws-keys.sh" "$WORK/tree/scripts/"
+printf 'on: push\n' > "$WORK/tree/.github/workflows/ok.yml"
+printf 'runs:\n  steps:\n    - run: echo AKIAIOSFODNN7EXAMPLE\n' > "$WORK/tree/.github/actions/a/action.yml"
+expect "keys: with no argument, .github/actions is checked too" 1 "$WORK/tree/scripts/ci-check-no-static-aws-keys.sh"
+expect "pinned: a missing Dockerfile fails" 1 "$ROOT/scripts/ci-check-pinned-images.sh" "$WORK/no-such-Dockerfile"
+expect "pinned: COPY --from an earlier stage passes" 0 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS base
+COPY --from=base /a /b'
+expect "pinned: COPY --from an unpinned image fails" 1 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+COPY --from=busybox:latest /bin/sh /sh'
+expect "pinned: RUN --mount from an unpinned image fails" 1 pinned 'FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN --mount=type=bind,from=alpine,target=/x true'
+expect "pinned: the repository's Dockerfile passes" 0 "$ROOT/scripts/ci-check-pinned-images.sh"
+expect "pinned: digests and stage names pass" 0 pinned 'ARG BASE_REGISTRY=docker.io/library
+FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
+FROM chef AS cook
+FROM --platform=linux/arm64 debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
+expect "pinned: a tag alone fails" 1 pinned 'FROM debian:bookworm-slim'
+expect "pinned: an empty digest fails" 1 pinned 'FROM debian:bookworm-slim@sha256:'
+expect "pinned: a short digest fails" 1 pinned 'FROM debian@sha256:e67eeead'
+expect "pinned: a tag after --platform fails" 1 pinned 'FROM --platform=linux/amd64 rust:1-bookworm AS chef'
+expect "pinned: a stage used before it is defined fails" 1 pinned 'FROM later
+FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS later'
+
+# ── deploy/aws/scripts/rotate-smtp-key.sh (BG16b) ───────────────────────────
+# Run against stand-ins for aws and kubectl that keep the SMTP user's keys
+# (oldest first) and the mail secret in files, and log what was deleted.
+
+mkdir -p "$WORK/rot/bin"
+cat > "$WORK/rot/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+s="$ROT_STATE"
+arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+case "$1 $2" in
+  "iam list-access-keys")
+    # The file holds the keys oldest first; without the sort the script asks
+    # for, they come newest first.
+    case "$*" in
+      *"sort_by(AccessKeyMetadata, &CreateDate)"*) cat "$s/keys" ;;
+      *) read -r -a k < "$s/keys" || true; for ((i = ${#k[@]} - 1; i >= 0; i--)); do printf '%s ' "${k[$i]}"; done ;;
+    esac ;;
+  "iam create-access-key")
+    printf ' NEWKEY' >> "$s/keys"
+    echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
+  "iam delete-access-key")
+    id=$(arg --access-key-id "$@"); echo "deleted $id" >> "$s/log"
+    read -r -a k < "$s/keys" || true; out=""; for x in "${k[@]}"; do [ "$x" = "$id" ] || out="$out $x"; done
+    printf '%s' "$out" > "$s/keys" ;;
+  "secretsmanager get-secret-value") cat "$s/secret" ;;
+  "secretsmanager put-secret-value")
+    if [ -e "$s/put-fails" ]; then exit 1; fi
+    f=$(arg --secret-string "$@"); cat "${f#file://}" > "$s/secret" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+cat > "$WORK/rot/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# kubectl --context <c> -n <ns> <verb> ...
+case "$5 $6" in
+  "get deployment")
+    if [ -e "$ROT_STATE/unreachable" ]; then echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1; fi
+    if [ -e "$ROT_STATE/no-servers" ] && [ "$4" = second ]; then echo "Error from server (NotFound): deployments.apps \"trovato\" not found" >&2; exit 1; fi ;;
+  get*) if [ -e "$ROT_STATE/stale" ]; then printf OLDKEY; else jq -r .smtp_username "$ROT_STATE/secret" | tr -d '\n'; fi | openssl base64 -A ;;
+  annotate*) ;;
+  rollout*) echo "$6 $4" >> "$ROT_STATE/log" ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+printf '#!/bin/sh\n' > "$WORK/rot/bin/sleep"
+chmod +x "$WORK/rot/bin/aws" "$WORK/rot/bin/kubectl" "$WORK/rot/bin/sleep"
+
+# smtp <key> <region>: lib.sh's smtp_password.
+smtp() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && smtp_password "$1" "$2" ); }
+# before <file> <first> <second>: both lines are there, the first earlier.
+before() {
+  awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
+}
+
+# rotate <keys oldest first> <key in the secret>: one run; the state is left
+# in $WORK/rot/state (keys, secret, log).
+rotate() {
+  rm -rf "$WORK/rot/state" && mkdir "$WORK/rot/state"
+  printf '%s' "$1" > "$WORK/rot/state/keys"
+  printf '{"smtp_username":"%s","smtp_password":"p"}' "$2" > "$WORK/rot/state/secret"
+  : > "$WORK/rot/state/log"
+  [ -z "${3:-}" ] || touch "$WORK/rot/state/$3"
+  PATH="$WORK/rot/bin:$PATH" ROT_STATE="$WORK/rot/state" TMPDIR="$WORK" \
+    INSTALL_JSON="$(jq '.sites.second = .sites["trovato-rs"]' "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/rotate-smtp-key.sh"
+}
+rot_state() { # rot_state <name>: keys, the key in the secret, what was deleted
+  { printf 'keys:%s\n' "$(cat "$WORK/rot/state/keys")"
+    printf 'secret: %s\n' "$(jq -r .smtp_username "$WORK/rot/state/secret")"
+    sed 's/^/log: /' "$WORK/rot/state/log"; } > "$WORK/rot/$1"
+}
+
+expect "rotate: one key is replaced by a new one" 0 rotate "OLDKEY" "OLDKEY"
+rot_state one
+has "rotate: the secret holds the new key" "$WORK/rot/one" "secret: NEWKEY"
+has "rotate: only the new key is left" "$WORK/rot/one" "keys: NEWKEY"
+has "rotate: the old key is deleted" "$WORK/rot/one" "log: deleted OLDKEY"
+expect "rotate: every site restarts on the new key before the old is deleted" 0 before "$WORK/rot/one" "log: status trovato-rs" "log: deleted OLDKEY"
+expect "rotate: the restart comes before its wait" 0 before "$WORK/rot/one" "log: restart trovato-rs" "log: status trovato-rs"
+expect "rotate: the second site restarts before the old key is deleted too" 0 before "$WORK/rot/one" "log: status second" "log: deleted OLDKEY"
+smtp made-up-secret eu-south-1 > "$WORK/rot/password"; echo >> "$WORK/rot/password"
+jq -r .smtp_password "$WORK/rot/state/secret" > "$WORK/rot/stored"
+expect "rotate: the secret holds the password derived from the new key" 0 cmp -s "$WORK/rot/password" "$WORK/rot/stored"
+
+expect "rotate: a run that could not store the new key fails" 1 rotate "OLDKEY" "OLDKEY" put-fails
+rot_state failed
+has "rotate: after a failed store the secret keeps the old key" "$WORK/rot/failed" "secret: OLDKEY"
+expect "rotate: a failed store deletes no key" 1 grep -q deleted "$WORK/rot/failed"
+
+# The rerun after that failure: two keys, the secret on the older.
+expect "rotate: a rerun after a failed store finishes" 0 rotate "OLDKEY STRAYKEY" "OLDKEY"
+rot_state stray
+has "rotate: the rerun stores a fresh key" "$WORK/rot/stray" "secret: NEWKEY"
+has "rotate: the rerun leaves only the fresh key" "$WORK/rot/stray" "keys: NEWKEY"
+has "rotate: the rerun deletes the key that was never stored" "$WORK/rot/stray" "log: deleted STRAYKEY"
+has "rotate: the rerun deletes the old key" "$WORK/rot/stray" "log: deleted OLDKEY"
+expect "rotate: the rerun restarts the sites before deleting the old key" 0 before "$WORK/rot/stray" "log: status trovato-rs" "log: deleted OLDKEY"
+
+# The rerun after a stop between storing and deleting: the secret on the newer.
+expect "rotate: a rerun after storing finishes" 0 rotate "OLDKEY STOREDKEY" "STOREDKEY"
+rot_state stored
+has "rotate: the stored key stays in the secret" "$WORK/rot/stored" "secret: STOREDKEY"
+has "rotate: only the stored key is left" "$WORK/rot/stored" "keys: STOREDKEY"
+expect "rotate: the stored key is never deleted" 1 grep -q "deleted STOREDKEY" "$WORK/rot/stored"
+
+expect "rotate: two keys, neither in the secret, fails" 1 rotate "AKEY BKEY" "CKEY"
+rot_state neither
+expect "rotate: and deletes nothing" 1 grep -q deleted "$WORK/rot/neither"
+expect "rotate: one key that is not in the secret fails" 1 rotate "AKEY" "CKEY"
+expect "rotate: a site not added yet is skipped" 0 rotate "OLDKEY" "OLDKEY" no-servers
+rot_state skipped
+has "rotate: the key is still rotated" "$WORK/rot/skipped" "log: deleted OLDKEY"
+expect "rotate: the site with servers is restarted" 0 grep -q "restart trovato-rs" "$WORK/rot/skipped"
+expect "rotate: the site without servers is not restarted" 1 grep -q "restart second" "$WORK/rot/skipped"
+expect "rotate: a cluster it cannot reach fails" 1 rotate "OLDKEY" "OLDKEY" unreachable
+rot_state unreachable
+expect "rotate: and deletes no key" 1 grep -q deleted "$WORK/rot/unreachable"
+expect "rotate: a site whose secret never takes the new key fails" 1 rotate "OLDKEY" "OLDKEY" stale
+rot_state stale
+has "rotate: then the old key is kept" "$WORK/rot/stale" "keys:OLDKEY NEWKEY"
+expect "rotate: then no site is restarted" 1 grep -q restart "$WORK/rot/stale"
+
+# ── deploy/aws/scripts/deploy.sh and rollback.sh (BG16b) ────────────────────
+# A stand-in kubectl keeps one site's Deployment in files: its image, its
+# revisions (one image a line, as `rollout undo` would see them) and the
+# previous-image annotation; and each migrate Job by name, which completes
+# unless $DEP_STATE/fail is there. Every apply, delete and restart is logged
+# in order.
+
+mkdir -p "$WORK/dep/bin"
+cat > "$WORK/dep/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+s="$DEP_STATE"
+shift 2 # --context <c>
+[ "$1" != -n ] || shift 2
+log() { echo "$*" >> "$s/log"; }
+revision() { cat "$s/image" >> "$s/revisions"; }
+case "$1 $2" in
+  "get job")
+    [ -e "$s/job-$3" ] || exit 1
+    state=$(cat "$s/job-$3")
+    case "$*" in
+      *'?(@.type=="Failed")'*) [ "$state" = Failed ] && echo True ;;
+      *jsonpath*) echo "$state " ;;
+    esac ;;
+  "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
+  "logs job/"*) echo "migration error" ;;
+  "apply -f")
+    if [ "$3" = - ]; then
+      name=$(sed -nE 's/^  name: //p' | head -n 1)
+      if [ -e "$s/fail" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
+      log "applied job $name"
+    else
+      sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
+    fi ;;
+  "get deployment")
+    case "$*" in *"-o name"*) [ ! -e "$s/unreachable" ] || { echo "Unable to connect to the server" >&2; exit 1; } ;; esac
+    [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
+    case "$*" in
+      *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
+      *jsonpath*) cat "$s/image" ;;
+    esac ;;
+  "set image") echo "${4#trovato=}" > "$s/image"; revision; log "set image ${4#trovato=}" ;;
+  "annotate deployment/trovato")
+    for a in "${@:3}"; do
+      case "$a" in
+        trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
+        trovato.io/rolling-back-from-) rm -f "$s/from" ;;
+      esac
+    done ;;
+  "rollout restart") revision; log "restarted" ;;
+  "rollout undo") tail -n 2 "$s/revisions" | head -n 1 > "$s/image"; revision; log "undo" ;;
+  "rollout status") [ ! -e "$s/stuck" ] ;;
+  *) echo "unexpected kubectl $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/dep/bin/kubectl"
+# No real waits: a Job that never finishes fails in a moment, not 15 minutes.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
+mkdir -p "$WORK/dep/sites/blog" "$WORK/dep/state"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/blog/migrate-job.yaml.template"
+printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/blog/50-deployment.yaml"
+V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+V3="registry.example/trovato@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+dep() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/$1" "${@:2}"; }
+restart() { PATH="$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" kubectl --context trovato -n blog rollout restart deployment/trovato; }
+dep_state() { # dep_state <name>: the image, the recorded previous image, the log
+  { printf 'image: %s\n' "$(cat "$WORK/dep/state/image" 2>/dev/null || true)"
+    printf 'previous: %s\n' "$(cat "$WORK/dep/state/previous" 2>/dev/null || true)"
+    sed 's/^/log: /' "$WORK/dep/state/log" 2>/dev/null || true; } > "$WORK/dep/$1"
+  : > "$WORK/dep/state/log"
+}
+
+expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh blog
+expect "deploy: the first release of a site" 0 dep deploy.sh blog "$V1"
+dep_state first
+expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
+has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
+has "deploy: the manifest names the image" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh blog
+expect "deploy: a second release" 0 dep deploy.sh blog "$V2"
+dep_state second
+expect "deploy: the second release migrates, then sets the image" 0 before "$WORK/dep/second" "log: applied job migrate-222222222222" "log: set image $V2"
+has "deploy: the second release runs its image" "$WORK/dep/second" "image: $V2"
+has "deploy: the release it replaced is recorded" "$WORK/dep/second" "previous: $V1"
+
+touch "$WORK/dep/state/fail"
+expect "deploy: a release whose migration fails fails" 1 dep deploy.sh blog "$V3"
+dep_state failed
+has "deploy: a failed migration leaves the running image" "$WORK/dep/failed" "image: $V2"
+expect "deploy: a failed migration sets no image" 1 grep -q "set image" "$WORK/dep/failed"
+has "deploy: a failed migration leaves the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
+rm "$WORK/dep/state/fail"
+expect "deploy: the same release again, once the migration is fixed" 0 dep deploy.sh blog "$V3"
+dep_state retried
+expect "deploy: the retry deletes the failed Job and runs it again" 0 before "$WORK/dep/retried" "log: deleted job migrate-333333333333" "log: applied job migrate-333333333333"
+has "deploy: the retry runs its image" "$WORK/dep/retried" "image: $V3"
+expect "deploy: the running release again" 0 dep deploy.sh blog "$V3"
+dep_state same
+has "deploy: keeps the release before as the way back" "$WORK/dep/same" "previous: $V2"
+touch "$WORK/dep/state/unreachable"
+expect "deploy: a cluster it cannot ask fails" 1 dep deploy.sh blog "$V2"
+dep_state unreachable
+has "deploy: and leaves the running image" "$WORK/dep/unreachable" "image: $V3"
+has "deploy: and the way back" "$WORK/dep/unreachable" "previous: $V2"
+expect "deploy: and applies nothing" 1 grep -q "applied deployment" "$WORK/dep/unreachable"
+rm "$WORK/dep/state/unreachable"
+touch "$WORK/dep/state/stuck"
+expect "deploy: a rollout that does not finish fails" 1 dep deploy.sh blog "$V3"
+rm "$WORK/dep/state/stuck"
+
+# add-site.sh run again on a site with servers: another image is refused
+# before anything is touched (tofu and aws stand-ins log any call).
+mkdir -p "$WORK/add/bin"
+for c in tofu aws; do printf '#!/usr/bin/env bash\necho "%s $*" >> "$DEP_STATE/log"\nexit 1\n' "$c" > "$WORK/add/bin/$c"; chmod +x "$WORK/add/bin/$c"; done
+add_site() { PATH="$WORK/add/bin:$WORK/dep/bin:$PATH" DEP_STATE="$WORK/dep/state" SITES_DIR="$WORK/dep/sites" TMPDIR="$WORK" "$ROOT/deploy/aws/scripts/add-site.sh" "$@"; }
+: > "$WORK/dep/state/log"
+expect "add-site: again with another image fails" 1 add_site blog "$V1"
+dep_state add
+has "add-site: and the site keeps its release" "$WORK/dep/add" "image: $V3"
+expect "add-site: and nothing else is called" 1 grep -qE "log: (tofu|aws|applied|set image)" "$WORK/dep/add"
+
+# A restart (a new SMTP key) makes a revision with the same image, so the
+# revision before is the same release: rollback must go to the release
+# before, which `rollout undo` would not.
+expect "deploy: a restart" 0 restart
+expect "deploy: rollback after a restart" 0 dep rollback.sh blog
+dep_state back
+has "deploy: rollback runs the release before" "$WORK/dep/back" "image: $V2"
+has "deploy: rollback records the release it left" "$WORK/dep/back" "previous: $V3"
+has "deploy: rollback updates the manifest" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V2"
+expect "deploy: rollback to a named release" 0 dep rollback.sh blog "$V1"
+dep_state named
+has "deploy: the named release runs" "$WORK/dep/named" "image: $V1"
+expect "deploy: a rollback to the running release is refused" 1 dep rollback.sh blog "$V1"
+# A rollback whose rollout times out, then run again: it finishes that
+# rollback (the release it left becomes the way back, the manifest follows)
+# and never goes forward to the release it was leaving.
+expect "deploy: a release to roll back from" 0 dep deploy.sh blog "$V3"
+touch "$WORK/dep/state/stuck"
+expect "deploy: a rollback that times out fails" 1 dep rollback.sh blog
+dep_state stuck
+has "deploy: until it is up, the release it left is not the way back" "$WORK/dep/stuck" "previous: $V1"
+has "deploy: and the manifest still names the release it left" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V3"
+rm "$WORK/dep/state/stuck"
+expect "deploy: running it again finishes the rollback" 0 dep rollback.sh blog
+dep_state finished
+has "deploy: still on the release before, not a roll forward" "$WORK/dep/finished" "image: $V1"
+expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
+has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
+has "deploy: and the manifest follows" "$WORK/dep/sites/blog/50-deployment.yaml" "        image: $V1"
+expect "deploy: a third run is refused" 1 dep rollback.sh blog "$V1"
+touch "$WORK/dep/state/stuck"
+dep rollback.sh blog >/dev/null 2>&1 || true
+rm "$WORK/dep/state/stuck"
+has "deploy: a stopped rollback is marked" "$WORK/dep/state/from" "$V1"
+expect "deploy: a deploy after it" 0 dep deploy.sh blog "$V2"
+expect "deploy: ends that rollback" 1 test -e "$WORK/dep/state/from"
+expect "deploy: a tag instead of a digest is refused" 1 dep deploy.sh blog registry.example/trovato:latest
+expect "deploy: a rollback to a tag is refused" 1 dep rollback.sh blog registry.example/trovato:latest
+
+# ── deploy/aws/scripts/lib.sh check_site (BG16b) ────────────────────────────
+site_name() { ( TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
+scratch_site() { ( export TROVATO_ENV=scratch TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && check_site "$1" ); }
+expect "site: scratch takes the site scratch" 0 scratch_site scratch
+expect "site: scratch refuses a production name" 1 scratch_site trovato-rs
+expect "site: production refuses the name scratch" 1 site_name scratch
+expect "site: three characters pass" 0 site_name abc
+expect "site: twenty characters pass" 0 site_name abcdefghij0123456789
+expect "site: a hyphen inside passes" 0 site_name trovato-rs
+expect "site: two characters fail" 1 site_name ab
+expect "site: twenty-one characters fail" 1 site_name abcdefghij0123456789x
+expect "site: a trailing hyphen fails" 1 site_name trovato-
+expect "site: a leading digit fails" 1 site_name 1blog
+expect "site: upper case fails" 1 site_name Blog
+expect "site: the dba namespace is refused" 1 site_name trovato-dba
+expect "site: the shared secrets' name is refused" 1 site_name shared
+expect "site: a kube- namespace is refused" 1 site_name kube-system
+expect "site: external-secrets is refused" 1 site_name external-secrets
+expect "site: default is refused" 1 site_name default
+expect "site: dba is refused" 1 site_name dba
+expect "site: an aws- name is refused" 1 site_name aws-blog
+expect "site: an eks- name is refused" 1 site_name eks-blog
+expect "site: an amazon- name is refused" 1 site_name amazon-blog
+expect "site: postgres is refused" 1 site_name postgres
+expect "site: template1 is refused" 1 site_name template1
+expect "site: rdsadmin is refused" 1 site_name rdsadmin
+
+# ── deploy/aws/scripts/lib.sh smtp_password (BG16b) ─────────────────────────
+# AWS's derivation (https://docs.aws.amazon.com/ses/latest/dg/smtp-credentials.html)
+# of a made-up key; the expected value was computed separately (and is
+# computed again below with openssl). A wrong password here would have
+# rotation delete the key that works.
+smtp "made-up-secret-for-the-derivation-test" eu-south-1 > "$WORK/smtp"; echo >> "$WORK/smtp"
+has "smtp: the derived password matches an independent implementation" "$WORK/smtp" "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+smtp_openssl() { # the same chain with openssl, key on the command line
+  local sig h; sig=$(printf 11111111 | openssl dgst -sha256 -mac HMAC -macopt "key:AWS4$1" -binary | xxd -p -c 256)
+  for h in "$2" ses aws4_request SendRawEmail; do sig=$(printf '%s' "$h" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$sig" -binary | xxd -p -c 256); done
+  { printf '\004'; printf '%s' "$sig" | xxd -r -p; } | openssl base64 -A
+}
+expect "smtp: openssl computes the same password" 0 test "$(smtp_openssl made-up-secret-for-the-derivation-test eu-south-1)" = "BGXtxB+NOqkE25G/MblHfqhOxzrtR3qtiPY2rZXIHKX6"
+# Every program it runs is logged with its arguments: the key is in none.
+mkdir -p "$WORK/argv"
+for c in perl openssl xxd; do
+  real=$(command -v "$c" || true); [ -n "$real" ] || continue
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/log"\nexec "%s" "$@"\n' "$WORK/argv" "$real" > "$WORK/argv/$c"; chmod +x "$WORK/argv/$c"
+done
+: > "$WORK/argv/log"
+PATH="$WORK/argv:$PATH" smtp "made-up-secret-for-the-derivation-test" eu-south-1 > /dev/null
+expect "smtp: something ran" 0 test -s "$WORK/argv/log"
+expect "smtp: the key is on no command line" 1 grep -q made-up-secret "$WORK/argv/log"
+mkdir -p "$WORK/noperl" && printf '#!/bin/sh\nexit 1\n' > "$WORK/noperl/perl" && chmod +x "$WORK/noperl/perl"
+expect "smtp: a failing perl is an error, not a wrong password" 1 env PATH="$WORK/noperl:$PATH" bash -c 'cd "$1" && export TMPDIR="$2" && source deploy/aws/scripts/lib.sh && P="$(smtp_password k eu-south-1)" && echo "$P"' _ "$ROOT" "$WORK"
+
+# ── deploy/aws/scripts/lib.sh has_value (BG16b) ─────────────────────────────
+# An AWS error must end the script, not read as "no value": the callers
+# write a new value over an empty secret.
+mkdir -p "$WORK/hv"
+cat > "$WORK/hv/aws" <<'STUB'
+#!/usr/bin/env bash
+# The query decides "empty": anything but the one has_value sends is refused.
+printf '%s\n' "$@" | grep -qxF -- 'length(VersionIdsToStages || `{}`)' || { echo "unexpected query" >&2; exit 2; }
+case "$HV" in
+  empty) echo 0 ;;
+  set) echo 1 ;;
+  error) echo "An error occurred (ExpiredTokenException)" >&2; exit 254 ;;
+esac
+STUB
+chmod +x "$WORK/hv/aws"
+has_value_of() { ( export HV="$1" PATH="$WORK/hv:$PATH" TMPDIR="$WORK" && source "$ROOT/deploy/aws/scripts/lib.sh" && if has_value s; then echo has; else echo empty; fi ); }
+has_value_of set > "$WORK/hv/set" 2>&1 || true; has "secret: a secret with a version has a value" "$WORK/hv/set" "has"
+has_value_of empty > "$WORK/hv/empty" 2>&1 || true; has "secret: a secret with no version is empty" "$WORK/hv/empty" "empty"
+expect "secret: an AWS error ends the script" 1 has_value_of error
+has_value_of error > "$WORK/hv/error" 2>&1 || true
+expect "secret: and is never taken for empty" 1 grep -qx empty "$WORK/hv/error"
+
+# ── deploy/aws/scripts/init-secrets.sh (BG16b) ──────────────────────────────
+# A stand-in aws keeps the two shared secrets (a file each, absent while
+# empty), the cache's token state (none, optional after ROTATE, required
+# after SET; SET is refused once it is required, as AWS does) and the SMTP
+# user's keys, and logs every change in order.
+mkdir -p "$WORK/init/bin"
+cat > "$WORK/init/bin/aws" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+s="$INIT_STATE"
+arg() { local want=$1; shift; while [ $# -gt 0 ]; do [ "$1" = "$want" ] && { echo "$2"; return; }; shift; done; }
+file() { echo "$s/secret-$(arg --secret-id "$@" | tr / _)"; }
+case "$1 $2" in
+  "secretsmanager describe-secret")
+    [ "$(arg --query "$@")" = 'length(VersionIdsToStages || `{}`)' ] || { echo "unexpected query" >&2; exit 2; }
+    if [ -e "$(file "$@")" ]; then echo 1; else echo 0; fi ;;
+  "secretsmanager get-secret-value") cat "$(file "$@")" ;;
+  "secretsmanager put-secret-value")
+    f=$(arg --secret-string "$@"); cat "${f#file://}" > "$(file "$@")"; echo "put $(arg --secret-id "$@")" >> "$s/log" ;;
+  "elasticache describe-replication-groups")
+    if [ "$(cat "$s/auth")" = none ]; then echo False; else echo True; fi ;;
+  "elasticache modify-replication-group")
+    f=$(arg --cli-input-yaml "$@"); strategy=$(sed -nE 's/^AuthTokenUpdateStrategy: //p' "${f#file://}")
+    echo "modify $strategy" >> "$s/log"
+    echo "sent $strategy $(sed -nE 's/^AuthToken: "?([^"]*)"?$/\1/p' "${f#file://}")" >> "$s/log"
+    case "$strategy $(cat "$s/auth")" in
+      "ROTATE "*) echo optional > "$s/auth" ;;
+      "SET optional") echo required > "$s/auth" ;;
+      *) echo "InvalidParameterCombination" >&2; exit 254 ;;
+    esac ;;
+  "elasticache wait") ;;
+  "iam list-access-keys") cat "$s/keys" ;;
+  "iam create-access-key")
+    printf ' NEWKEY' >> "$s/keys"; echo "create key" >> "$s/log"
+    echo '{"AccessKey":{"AccessKeyId":"NEWKEY","SecretAccessKey":"made-up-secret"}}' ;;
+  "iam delete-access-key")
+    id=$(arg --access-key-id "$@"); echo "deleted $id" >> "$s/log"
+    read -r -a k < "$s/keys" || true; out=""; for x in "${k[@]}"; do [ "$x" = "$id" ] || out="$out $x"; done
+    printf '%s' "$out" > "$s/keys" ;;
+  *) echo "unexpected aws $*" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$WORK/init/bin/aws"
+# init <auth: none|optional|required> <redis secret JSON or ""> <keys> [mail]:
+# one run from that state; "mail" means the mail secret has a value.
+init() {
+  local st="$WORK/init/state"
+  rm -rf "$st" && mkdir "$st" && : > "$st/log"
+  echo "$1" > "$st/auth"
+  [ -z "$2" ] || printf '%s' "$2" > "$st/secret-trovato_shared_redis"
+  printf '%s' "$3" > "$st/keys"
+  [ -z "${4:-}" ] || printf '{"smtp_username":"OLDKEY","smtp_password":"p"}' > "$st/secret-trovato_shared_mail"
+  PATH="$WORK/init/bin:$PATH" INIT_STATE="$st" TMPDIR="$WORK" \
+    INSTALL_JSON="$(cat "$ROOT/deploy/aws/scripts/testdata/install-output.json")" \
+    "$ROOT/deploy/aws/scripts/init-secrets.sh"
+}
+# sent_is_stored <file> <n>: n tokens went to the cluster, each the stored one.
+sent_is_stored() {
+  local stored sent
+  stored=$(sed -n 's/^token: //p' "$1")
+  sent=$(sed -n 's/^log: sent [A-Z]* //p' "$1")
+  [ -n "$stored" ] && [ "$(printf '%s\n' "$sent" | grep -c .)" -eq "$2" ] && [ -z "$(printf '%s\n' "$sent" | grep -vxF "$stored")" ]
+}
+init_state() { # init_state <name>: the log and the redis secret's fields
+  { sed 's/^/log: /' "$WORK/init/state/log"
+    jq -r '"required: \(.required)", "token: \(.token)"' "$WORK/init/state/secret-trovato_shared_redis" 2>/dev/null || true; } > "$WORK/init/$1"
+}
+
+expect "init: a new install" 0 init none "" ""
+init_state new
+expect "init: the token is made optional, then required" 0 before "$WORK/init/new" "log: modify ROTATE" "log: modify SET"
+expect "init: the token is stored before the cluster is touched" 0 before "$WORK/init/new" "log: put trovato/shared/redis" "log: modify ROTATE"
+has "init: the secret records that the token is required" "$WORK/init/new" "required: true"
+has "init: an SMTP key is made" "$WORK/init/new" "log: create key"
+expect "init: the cluster gets the stored token, at ROTATE and at SET" 0 sent_is_stored "$WORK/init/new" 2
+expect "init: a run again changes nothing" 0 init required "{\"token\":\"T1\",\"required\":true}" "OLDKEY" mail
+init_state again
+expect "init: and sends no SET to a token already required" 1 grep -q modify "$WORK/init/again"
+expect "init: and makes no key" 1 grep -q "create key" "$WORK/init/again"
+has "init: and keeps the token" "$WORK/init/again" "token: T1"
+expect "init: a run that stopped after ROTATE finishes" 0 init optional "{\"token\":\"T1\",\"required\":false}" ""
+init_state rotated
+has "init: with SET only" "$WORK/init/rotated" "log: modify SET"
+expect "init: and no second ROTATE" 1 grep -q "modify ROTATE" "$WORK/init/rotated"
+has "init: with the same token" "$WORK/init/rotated" "token: T1"
+has "init: then records it required" "$WORK/init/rotated" "required: true"
+has "init: and SET sends the stored token" "$WORK/init/rotated" "log: sent SET T1"
+expect "init: a run that stopped before ROTATE, token stored" 0 init none "{\"token\":\"T1\",\"required\":false}" ""
+init_state stored
+has "init: rotates in the stored token, not a new one" "$WORK/init/stored" "token: T1"
+has "init: ROTATE sends the stored token" "$WORK/init/stored" "log: sent ROTATE T1"
+has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
+expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
+init_state stray
+expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

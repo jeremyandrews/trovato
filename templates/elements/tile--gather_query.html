@@ -21,4 +21,4 @@
 {% elif empty_text %}
 <p class="tile-gather__empty">{{ empty_text }}</p>
 {% endif %}
-{% if more_url %}<p class="tile-gather__more"><a href="{{ more_url }}">More</a></p>{% endif %}
+{% if more_url %}<p class="tile-gather__more"><a href="{{ more_url }}">{{ t(s="More") }}</a></p>{% endif %}

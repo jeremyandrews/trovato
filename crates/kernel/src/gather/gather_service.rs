@@ -609,6 +609,28 @@ impl GatherService {
         })
     }
 
+    /// The registered gather the kernel serves at exactly `path`: its
+    /// `/gather/{query_id}`, or one of its `display.routes` that takes no
+    /// parameters. Not its `canonical_url`: that address is served only
+    /// through a URL alias to `/gather/{query_id}`, which the caller resolves
+    /// first, and without one it answers 404. Unlike [`Self::query_for_path`],
+    /// a route with parameters or a feed never matches, so another gather's
+    /// parameterised route cannot hide it.
+    pub fn page_query_at(&self, path: &str) -> Option<GatherQuery> {
+        if let Some(query_id) = path.strip_prefix("/gather/")
+            && let Some(query) = self.get_query(query_id)
+        {
+            return Some(query);
+        }
+        self.queries.iter().map(|(_k, v)| v).find(|query| {
+            query
+                .display
+                .routes
+                .iter()
+                .any(|route| route.params.is_empty() && route.path == path)
+        })
+    }
+
     /// The URL of the page that lists items tagged `slug` in `category`: the
     /// path of a gather route whose one parameter maps its path segment through
     /// `tag_category = category` (`/topics/{slug}`), with the slug in place of
@@ -1548,34 +1570,19 @@ impl GatherService {
             return;
         }
 
-        let sources: Vec<String> = rows
-            .iter()
-            .filter_map(row_id)
-            .map(|id| format!("/item/{id}"))
-            .collect();
-        if sources.is_empty() {
+        let ids: Vec<String> = rows.iter().filter_map(row_id).collect();
+        if ids.is_empty() {
             return;
         }
 
         let language = context.language.as_deref().unwrap_or("en");
-        let aliases = UrlAlias::canonical_aliases_for_stages(
-            &self.pool,
-            &sources,
-            stage_ids,
-            language,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to resolve gather row URLs, falling back to /item/{{id}}");
-            HashMap::new()
-        });
+        let urls = UrlAlias::canonical_urls_for_ids(&self.pool, &ids, stage_ids, language).await;
 
         for row in rows.iter_mut() {
             let Some(id) = row_id(row) else { continue };
-            let source = format!("/item/{id}");
-            let url = aliases.get(&source).cloned().unwrap_or(source);
+            let Some(url) = urls.get(&id) else { continue };
             if let Some(object) = row.as_object_mut() {
-                object.insert("url".to_string(), serde_json::Value::String(url));
+                object.insert("url".to_string(), serde_json::Value::String(url.clone()));
             }
         }
     }

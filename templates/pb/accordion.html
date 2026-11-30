@@ -1,5 +1,5 @@
 {% import "pb/macros.html" as a11y %}
-<div class="pb-accordion" role="region" aria-label="Accordion"{{ a11y::lang_attr(lang=lang | default(value="")) }}>
+<div class="pb-accordion" role="region" aria-label="{{ t(s="Accordion") }}"{{ a11y::lang_attr(lang=lang | default(value="")) }}>
   {% if items %}
     {% for item in items %}
     <details class="pb-accordion__item"

@@ -1,0 +1,218 @@
+# One region install (decision 1): its network, cluster, database, cache,
+# shared resources, sites, backups, mail, CI roles and alerts. Applied by an
+# environment (envs/eu-south-1-prod, envs/scratch); a second region is
+# another environment calling this module with other variables.
+
+data "aws_caller_identity" "current" {}
+data "aws_region" "current" {}
+data "aws_partition" "current" {}
+
+locals {
+  account_id = data.aws_caller_identity.current.account_id
+  region     = data.aws_region.current.region
+  partition  = data.aws_partition.current.partition
+  # Who may operate: the admins' Identity Center role, and the role the
+  # management account bootstraps through. Their sessions are expected to
+  # change IAM (morning items, not pages) and they are on every bucket's
+  # allow list so an apply can read what it manages.
+  operator_role_arn_patterns = [
+    "arn:${local.partition}:iam::${local.account_id}:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_${var.admin_permission_set}_*",
+    "arn:${local.partition}:iam::${local.account_id}:role/OrganizationAccountAccessRole",
+  ]
+  operator_session_patterns = [
+    "arn:${local.partition}:sts::${local.account_id}:assumed-role/AWSReservedSSO_${var.admin_permission_set}_*/*",
+    "arn:${local.partition}:sts::${local.account_id}:assumed-role/OrganizationAccountAccessRole/*",
+    # Identity Center provisioning the admins' role.
+    "arn:${local.partition}:sts::${local.account_id}:assumed-role/AWSServiceRoleForSSO/*",
+  ]
+}
+
+# The admins' Identity Center role in this account, for cluster access. It
+# exists once envs/management has assigned the permission set.
+data "aws_iam_roles" "admins" {
+  name_regex  = "AWSReservedSSO_${var.admin_permission_set}_.*"
+  path_prefix = "/aws-reserved/sso.amazonaws.com/"
+}
+
+module "network" {
+  source           = "../network"
+  name             = var.name
+  region           = local.region
+  account_id       = local.account_id
+  cidr             = var.vpc_cidr
+  logs_kms_key_arn = module.shared.logs_kms_key_arn
+}
+
+module "eks" {
+  source              = "../eks"
+  name                = var.name
+  account_id          = local.account_id
+  kubernetes_version  = var.kubernetes_version
+  subnet_ids          = module.network.private_subnet_ids
+  public_access_cidrs = var.admin_cidrs
+  # The role's own ARN, path included: an access entry's role ARN "can
+  # include a path" (unlike the old aws-auth ConfigMap), and without it the
+  # ARN names no role
+  # (https://docs.aws.amazon.com/eks/latest/userguide/creating-access-entries.html).
+  admin_role_arns  = sort(data.aws_iam_roles.admins.arns)
+  logs_kms_key_arn = module.shared.logs_kms_key_arn
+}
+
+module "database" {
+  source                   = "../database"
+  name                     = var.name
+  vpc_id                   = module.network.vpc_id
+  subnet_ids               = module.network.private_subnet_ids
+  client_security_group_id = module.eks.cluster_security_group_id
+  instance_class           = local.size.db_instance_class
+  multi_az                 = local.size.db_multi_az
+  deletion_protection      = !var.scratch
+}
+
+module "cache" {
+  source                   = "../cache"
+  name                     = var.name
+  vpc_id                   = module.network.vpc_id
+  subnet_ids               = module.network.private_subnet_ids
+  client_security_group_id = module.eks.cluster_security_group_id
+  node_type                = local.size.cache_node_type
+  nodes                    = local.size.cache_nodes
+}
+
+module "shared" {
+  source = "../shared"
+  providers = {
+    aws      = aws
+    aws.copy = aws.copy
+  }
+  name                      = var.name
+  region                    = local.region
+  account_id                = local.account_id
+  vpc_id                    = module.network.vpc_id
+  private_subnet_ids        = module.network.private_subnet_ids
+  cluster_name              = module.eks.name
+  cluster_security_group_id = module.eks.cluster_security_group_id
+  pod_identity_trust_policy = module.eks.pod_identity_trust_policy
+  db_master_secret_arn      = module.database.master_secret_arn
+  db_kms_key_arn            = module.database.kms_key_arn
+  cloudflare_ipv4           = var.cloudflare_ipv4
+  cloudflare_ipv6           = var.cloudflare_ipv6
+  origin_checker_cidrs      = var.origin_checker_cidrs
+  scratch                   = var.scratch
+}
+
+module "site" {
+  source   = "../site"
+  for_each = var.sites
+  providers = {
+    aws      = aws
+    aws.copy = aws.copy
+  }
+  name                        = var.name
+  site                        = each.key
+  hostnames                   = each.value.hostnames
+  region                      = local.region
+  account_id                  = local.account_id
+  cluster_name                = module.eks.name
+  pod_identity_trust_policy   = module.eks.pod_identity_trust_policy
+  files_kms_key_arn           = module.shared.files_kms_key_arn
+  files_copy_kms_key_arn      = module.shared.files_copy_kms_key_arn
+  secrets_kms_key_arn         = module.shared.secrets_kms_key_arn
+  external_secrets_role_arn   = module.shared.external_secrets_role_arn
+  shared_secret_arns          = [for n in values(module.shared.shared_secret_names) : "arn:${local.partition}:secretsmanager:${local.region}:${local.account_id}:secret:${n}-*"]
+  efs_id                      = module.shared.efs_id
+  extra_bucket_principal_arns = local.operator_role_arn_patterns
+  scratch                     = var.scratch
+}
+
+module "backup" {
+  source = "../backup"
+  providers = {
+    aws      = aws
+    aws.copy = aws.copy
+  }
+  name          = var.name
+  resource_arns = [module.database.arn]
+  scratch       = var.scratch
+}
+
+module "mail" {
+  source          = "../mail"
+  name            = var.name
+  sending_domains = distinct([for s in values(var.sites) : s.mail_domain])
+  nat_public_ip   = module.network.nat_public_ip
+  smtp_user_name  = "${var.name}-ses-smtp"
+  scratch         = var.scratch
+}
+
+module "github_oidc" {
+  source = "../github-oidc"
+  name   = var.name
+  push_access = {
+    for repo in distinct([for s in values(var.sites) : s.github_repository]) :
+    repo => [for k, s in var.sites : module.site[k].repository_arn if s.github_repository == repo]
+  }
+}
+
+# GuardDuty: the detector stays on in both profiles (CloudTrail, VPC flow and
+# DNS analysis); the per-service protections are launch-only extras.
+resource "aws_guardduty_detector" "this" {
+  enable                       = true
+  finding_publishing_frequency = "FIFTEEN_MINUTES"
+}
+
+resource "aws_guardduty_detector_feature" "protection" {
+  for_each    = toset(["S3_DATA_EVENTS", "EKS_AUDIT_LOGS", "RDS_LOGIN_EVENTS", "RUNTIME_MONITORING"])
+  detector_id = aws_guardduty_detector.this.id
+  name        = each.value
+  status      = local.size.guardduty_protected ? "ENABLED" : "DISABLED"
+  dynamic "additional_configuration" {
+    for_each = each.value == "RUNTIME_MONITORING" ? ["EKS_ADDON_MANAGEMENT"] : []
+    content {
+      name   = additional_configuration.value
+      status = local.size.guardduty_protected ? "ENABLED" : "DISABLED"
+    }
+  }
+}
+
+module "alerts_home" {
+  source                 = "../alerts"
+  name                   = var.name
+  account_id             = local.account_id
+  global                 = false
+  guardduty              = true
+  operator_role_patterns = local.operator_session_patterns
+  smtp_user_name         = module.mail.smtp_user_name
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
+}
+
+module "alerts_global" {
+  source = "../alerts"
+  providers = {
+    aws = aws.global
+  }
+  name                   = var.name
+  account_id             = local.account_id
+  global                 = true
+  operator_role_patterns = local.operator_session_patterns
+  smtp_user_name         = module.mail.smtp_user_name
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
+}
+
+# The copy region holds the locked backup copies, the file replicas and
+# their keys: their changes are watched there.
+module "alerts_copy" {
+  source = "../alerts"
+  providers = {
+    aws = aws.copy
+  }
+  name                   = var.name
+  account_id             = local.account_id
+  global                 = false
+  operator_role_patterns = local.operator_session_patterns
+  smtp_user_name         = module.mail.smtp_user_name
+  page_emails            = var.page_emails
+  morning_emails         = var.morning_emails
+}

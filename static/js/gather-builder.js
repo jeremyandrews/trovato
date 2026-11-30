@@ -142,6 +142,15 @@
         bindFormSubmit();
     }
 
+    /** Copy each key of `stored` that `state` does not have onto `state`. */
+    function carryUnedited(stored, state) {
+        Object.keys(stored).forEach(function (key) {
+            if (!Object.prototype.hasOwnProperty.call(state, key)) {
+                state[key] = stored[key];
+            }
+        });
+    }
+
     function hydrateState() {
         try {
             var defVal = definitionInput.value;
@@ -163,6 +172,10 @@
                 ['filter_groups', 'group_by', 'aggregates', 'having', 'distinct'].forEach(function (key) {
                     if (parsed[key] !== undefined) { definition[key] = parsed[key]; }
                 });
+                // Every other stored key this form does not edit (B58: a
+                // record type), carried as it is: the definition is saved
+                // whole, so a key left out here would be erased.
+                carryUnedited(parsed, definition);
             }
         } catch (e) {
             // Keep defaults on parse error
@@ -187,6 +200,9 @@
                 if (parsed.feed) {
                     display.feed = parsed.feed;
                 }
+                // Routes, header and footer, and anything newer: not edited
+                // here, kept as stored (B58), so the preview shows them too.
+                carryUnedited(parsed, display);
             }
         } catch (e) {
             // Keep defaults on parse error
@@ -279,13 +295,31 @@
             if (data.operator === op.value) opt.selected = true;
             opSelect.appendChild(opt);
         });
+        // An operator the builder does not list (`has_tag`, say) is kept as
+        // it is, not replaced by the first one listed when the gather is saved.
+        if (data.operator && !OPERATORS.some(function (op) { return op.value === data.operator; })) {
+            var kept = document.createElement('option');
+            kept.value = data.operator;
+            kept.textContent = data.operator;
+            kept.selected = true;
+            opSelect.appendChild(kept);
+        }
 
         // Value
         var valueInput = document.createElement('input');
         valueInput.type = 'text';
         valueInput.className = 'form-text';
         valueInput.placeholder = I18N.strings.value;
-        valueInput.value = data.value !== undefined && data.value !== null ? data.value : '';
+        // A value the builder cannot edit as text (a contextual value such as
+        // {"url_arg": "author"}) is shown as JSON, read only, and saved as it
+        // was stored. Written back from the text box it became "[object Object]".
+        if (data.value !== null && typeof data.value === 'object') {
+            valueInput.value = JSON.stringify(data.value);
+            valueInput.readOnly = true;
+            valueInput.storedValue = data.value;
+        } else {
+            valueInput.value = data.value !== undefined && data.value !== null ? data.value : '';
+        }
         valueInput.setAttribute('aria-label', I18N.strings.filter_value);
         valueInput.dataset.role = 'value';
 
@@ -339,7 +373,8 @@
         rows.forEach(function (row) {
             var field    = row.querySelector('[data-role="field-name"]').value.trim();
             var operator = row.querySelector('select').value;
-            var value    = row.querySelector('[data-role="value"]').value;
+            var valueInput = row.querySelector('[data-role="value"]');
+            var value    = valueInput.storedValue !== undefined ? valueInput.storedValue : valueInput.value;
             var filter   = { field: field, operator: operator };
             if (operator !== 'is_null' && operator !== 'is_not_null') {
                 filter.value = value;
@@ -861,45 +896,24 @@
         loadingMsg.className = 'gather-preview__loading';
         previewResults.appendChild(loadingMsg);
 
-        var payload = JSON.stringify({
-            definition: definition,
-            display: display
-        });
-
-        var xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/v1/gather/query', true);
-        xhr.setRequestHeader('Content-Type', 'application/json');
-
-        xhr.addEventListener('load', function () {
-            previewBtn.disabled = false;
-            previewBtn.textContent = I18N.strings.load_preview;
-            previewResults.innerHTML = '';
-
-            if (xhr.status === 200) {
-                try {
-                    var response = JSON.parse(xhr.responseText);
-                    renderPreviewResults(response);
-                } catch (e) {
-                    showPreviewError(I18N.strings.invalid_response);
-                }
-            } else {
-                try {
-                    var errResponse = JSON.parse(xhr.responseText);
-                    showPreviewError(errResponse.message || fillTemplate(I18N.strings.preview_failed, { status: xhr.status }));
-                } catch (e) {
-                    showPreviewError(fillTemplate(I18N.strings.preview_failed, { status: xhr.status }));
-                }
-            }
-        });
-
-        xhr.addEventListener('error', function () {
-            previewBtn.disabled = false;
-            previewBtn.textContent = I18N.strings.load_preview;
-            previewResults.innerHTML = '';
-            showPreviewError(I18N.strings.network_error);
-        });
-
-        xhr.send(payload);
+        Trovato.fetchJson('/api/v1/gather/query', {
+            method: 'POST',
+            json: { definition: definition, display: display }
+        })
+            .then(function (response) {
+                previewBtn.disabled = false;
+                previewBtn.textContent = I18N.strings.load_preview;
+                previewResults.innerHTML = '';
+                renderPreviewResults(response || {});
+            })
+            .catch(function (err) {
+                previewBtn.disabled = false;
+                previewBtn.textContent = I18N.strings.load_preview;
+                previewResults.innerHTML = '';
+                showPreviewError(err.status
+                    ? (err.body && err.body.message) || fillTemplate(I18N.strings.preview_failed, { status: err.status })
+                    : I18N.strings.network_error);
+            });
     }
 
     function renderPreviewResults(response) {

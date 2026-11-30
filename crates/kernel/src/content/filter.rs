@@ -7,6 +7,12 @@
 //! - filtered_html: Allows safe tags, strips dangerous ones
 //! - full_html: Trusted rich HTML, cleaned by [`TrustedHtmlFilter`] (a fixed,
 //!   permissive ammonia allowlist). Never raw: see [`TrustedHtmlFilter`].
+//!
+//! It is also the kernel's one HTML sanitizer (B85b). Every ammonia allowlist
+//! the kernel cleans with is a named [`Policy`] here, applied with
+//! [`FilterPipeline::sanitize`], and [`strip_html`] is the one way to reduce
+//! markup to its text. Nothing else in the kernel builds an ammonia cleaner:
+//! a new caller picks a policy, or adds one here beside the others.
 
 /// Trait for text filters in the pipeline.
 pub trait TextFilter: Send + Sync {
@@ -191,24 +197,7 @@ impl TextFilter for FilteredHtmlFilter {
     }
 
     fn process(&self, input: &str) -> String {
-        use std::collections::{HashMap, HashSet};
-
-        let tags: HashSet<&str> = Self::ALLOWED_TAGS.iter().copied().collect();
-
-        let mut tag_attributes: HashMap<&str, HashSet<&str>> = HashMap::new();
-        for &tag in Self::ALLOWED_TAGS {
-            let attrs = Self::allowed_attributes(tag);
-            if !attrs.is_empty() {
-                tag_attributes.insert(tag, attrs.iter().copied().collect());
-            }
-        }
-
-        ammonia::Builder::default()
-            .tags(tags)
-            .tag_attributes(tag_attributes)
-            .link_rel(Some("noopener noreferrer"))
-            .clean(input)
-            .to_string()
+        FilterPipeline::sanitize(Policy::FilteredHtml, input)
     }
 }
 
@@ -279,9 +268,12 @@ impl TextFilter for ConfiguredHtmlFilter {
 
 /// CSS properties kept in a `style` attribute on `full_html` content: enough
 /// to reproduce legacy presentational markup (text color and weight, table
-/// and cell layout, spacing) without anything that can reach outside the
-/// element's box or load or execute remote content (no `position`,
-/// `behavior`, `-moz-binding` or `background-image`). Passed to ammonia's
+/// and cell layout, spacing) without positioning or anything that can load
+/// or execute remote content (no `position`, `behavior`, `-moz-binding` or
+/// `background-image`). Box layout is allowed, so a negative `margin`, a
+/// `float` or a large `width` can still move an element over its
+/// neighbours: this list is for markup an author trusted with `full_html`
+/// wrote, not for confining it. Passed to ammonia's
 /// `filter_style_properties`, which filters by property name only; value
 /// safety is handled separately, see [`strip_dangerous_style_values`].
 const TRUSTED_STYLE_PROPERTIES: &[&str] = &[
@@ -331,13 +323,22 @@ const DANGEROUS_STYLE_VALUE_PATTERNS: &[&str] = &["url(", "expression(", "javasc
 /// `expression(...)`, a `javascript:` scheme, a backslash escape or a `/*`
 /// comment, so a declaration containing one is dropped outright rather than
 /// repaired.
+///
+/// Each kept declaration's property name is lowercased. CSS property names
+/// are case-insensitive, but ammonia's `filter_style_properties`, which runs
+/// on this function's output, matches them exactly, so `COLOR: red` from an
+/// older editor would otherwise lose its color.
 fn strip_dangerous_style_values(value: &str) -> String {
     value
         .split(';')
         .map(str::trim)
         .filter(|decl| !decl.is_empty())
+        .map(|decl| match decl.split_once(':') {
+            Some((property, rest)) => format!("{}:{rest}", property.to_ascii_lowercase()),
+            None => decl.to_string(),
+        })
         .filter(|decl| {
-            let value_part = decl.split_once(':').map_or(*decl, |(_, v)| v);
+            let value_part = decl.split_once(':').map_or(decl.as_str(), |(_, v)| v);
             let normalized: String = value_part
                 .chars()
                 .filter(|c| !c.is_whitespace())
@@ -412,9 +413,207 @@ impl TextFilter for TrustedHtmlFilter {
     }
 
     fn process(&self, input: &str) -> String {
-        TRUSTED_HTML_BUILDER.clean(input).to_string()
+        FilterPipeline::sanitize(Policy::TrustedHtml, input)
     }
 }
+
+// =============================================================================
+// Sanitizer policies (B85b)
+// =============================================================================
+
+/// The kernel's HTML sanitizer policies, by name.
+///
+/// Each is one ammonia allowlist, built once. Before B85b five of them were
+/// built where they were used (the page builder, the Markdown filter, the
+/// block editor, block rendering, `responsive_image`) and two copies of the
+/// tag stripper lived in different services; their allowlists are unchanged
+/// here, and `sanitizer_policies.txt` beside this file records each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// ammonia's defaults: ordinary article markup (headings, lists, tables,
+    /// images, links) with `title` and `lang`, and no `class`, `id` or
+    /// `style`. The block editor's text fields and a block's rich text.
+    Basic,
+    /// `filtered_html`'s seeded allowlist: `FilteredHtmlFilter`'s tags and
+    /// their attributes.
+    FilteredHtml,
+    /// `full_html`: [`TrustedHtmlFilter`]'s rich allowlist.
+    TrustedHtml,
+    /// A page builder component's rendered HTML: [`Policy::Basic`] with
+    /// `class`, the semantic tags components use, and a YouTube embed's
+    /// `iframe`. No `style`.
+    PageBuilder,
+    /// The `markdown` filter's output: [`Policy::Basic`] with a code block's
+    /// language and highlighter classes, table cell alignment classes,
+    /// footnote ids and disabled task list checkboxes.
+    Markdown,
+}
+
+impl Policy {
+    fn builder(self) -> &'static ammonia::Builder<'static> {
+        match self {
+            Self::Basic => &BASIC_BUILDER,
+            Self::FilteredHtml => &FILTERED_HTML_BUILDER,
+            Self::TrustedHtml => &TRUSTED_HTML_BUILDER,
+            Self::PageBuilder => &PAGE_BUILDER_BUILDER,
+            Self::Markdown => &MARKDOWN_BUILDER,
+        }
+    }
+}
+
+impl FilterPipeline {
+    /// Clean `html` with `policy`: whatever it does not allow is removed, and
+    /// a `<script>`, an event handler or a `javascript:` URL never survives any
+    /// of them.
+    pub fn sanitize(policy: Policy, html: &str) -> String {
+        policy.builder().clean(html).to_string()
+    }
+}
+
+/// The text of `html`, every tag removed (with the content of `<script>` and
+/// `<style>`). Unclosed tags, comments and self-closing tags are handled as a
+/// browser would, which a hand-written stripper gets wrong.
+///
+/// The result is still HTML-escaped (`&` comes back as `&amp;`), as it is
+/// written out by a serializer: a caller that escapes again decodes it first,
+/// as `content::page_meta::text_of` does.
+pub fn strip_html(html: &str) -> String {
+    TEXT_ONLY_BUILDER.clean(html).to_string()
+}
+
+/// [`strip_html`]'s cleaner: no tag allowed.
+static TEXT_ONLY_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder.tags(std::collections::HashSet::new());
+        builder
+    });
+
+/// [`Policy::Basic`]: ammonia's defaults, as `ammonia::clean` uses them.
+static BASIC_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(ammonia::Builder::default);
+
+/// [`Policy::FilteredHtml`].
+///
+/// Note: "rel" on `<a>` is managed by ammonia's `link_rel()` and must not be
+/// in [`FilteredHtmlFilter::allowed_attributes`]: ammonia panics if both are
+/// set.
+static FILTERED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder
+            .tags(FilteredHtmlFilter::ALLOWED_TAGS.iter().copied().collect())
+            .tag_attributes(
+                FilteredHtmlFilter::ALLOWED_TAGS
+                    .iter()
+                    .map(|&tag| (tag, FilteredHtmlFilter::allowed_attributes(tag)))
+                    .filter(|(_, attrs)| !attrs.is_empty())
+                    .map(|(tag, attrs)| (tag, attrs.iter().copied().collect()))
+                    .collect(),
+            )
+            .link_rel(Some("noopener noreferrer"));
+        builder
+    });
+
+/// [`Policy::PageBuilder`].
+///
+/// `class` everywhere (components style themselves with their own and their
+/// declared variant classes), the semantic tags components use, and standard
+/// formatting. No `style`: inline CSS from a prop is how a page builder
+/// becomes a CSS injection surface (BL-67), so it is not allowed at all.
+static PAGE_BUILDER_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        let mut builder = ammonia::Builder::default();
+        builder.add_generic_attributes(["class"]);
+        builder.add_tags([
+            "section",
+            "aside",
+            "details",
+            "summary",
+            "article",
+            "figure",
+            "figcaption",
+            "nav",
+            "iframe",
+        ]);
+        // A YouTube embed's attributes.
+        builder.add_tag_attributes(
+            "iframe",
+            [
+                "src",
+                "title",
+                "frameborder",
+                "allow",
+                "allowfullscreen",
+                "loading",
+            ],
+        );
+        builder.add_tag_attributes("img", ["loading"]);
+        // `name` on details, for an accordion where one opens at a time.
+        builder.add_tag_attributes("details", ["name"]);
+        // A link field may open in a new tab; `_blank` is the one value
+        // allowed, and the default rel="noopener noreferrer" goes with it.
+        builder.add_tag_attribute_values("a", "target", ["_blank"]);
+        builder.add_generic_attributes(["aria-label", "role", "lang"]);
+        builder
+    });
+
+/// [`Policy::Markdown`].
+///
+/// ammonia's defaults strip every `class`, which is what made a highlighted
+/// code block impossible: `pulldown_cmark` renders a fenced ```` ```rust ````
+/// block as `<code class="language-rust">`, the class was removed, and no
+/// highlighter could then tell what language the block was.
+///
+/// `class` is allowed back on `code`, `pre` and `span` only, and only for the
+/// values [`crate::theme::is_allowed_markdown_class`] accepts. Everything else
+/// is unchanged from ammonia's defaults, so a `class` on a `div`, a `style`
+/// attribute, an `onclick` and a `<script>` are all still removed.
+///
+/// The Markdown extensions the renderer turns on add exactly what they write
+/// and nothing more. Tables, `<del>` and `<sup>` are in ammonia's defaults
+/// already. Column alignment is a class on `th` and `td`, never an inline
+/// `style`. Footnotes keep their classes and their `fn-<n>` / `fnref-<n>` ids.
+/// A task list marker is an `<input>`, and every `<input>` that leaves here is
+/// disabled, whatever the source said: `disabled` is forced rather than read,
+/// `type` is kept only when it is `checkbox`, and `checked` is the one other
+/// attribute allowed.
+static MARKDOWN_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
+    std::sync::LazyLock::new(|| {
+        use crate::theme::{is_allowed_markdown_class, is_allowed_markdown_id};
+        let mut builder = ammonia::Builder::default();
+        for tag in ["code", "pre", "span", "th", "td", "sup"] {
+            builder.add_tag_attributes(tag, ["class"]);
+        }
+        builder.add_tag_attributes("div", ["class", "id"]);
+        builder.add_tag_attributes("a", ["id"]);
+        // `disabled` is the one forced attribute. ammonia keeps forced
+        // attributes in a HashMap and writes them in its iteration order,
+        // which changes from process to process, so forcing `type` as well
+        // would make the same Markdown render as different bytes on
+        // different runs.
+        builder.add_tags(["input"]);
+        builder.add_tag_attributes("input", ["checked"]);
+        builder.add_tag_attribute_values("input", "type", ["checkbox"]);
+        builder.set_tag_attribute_value("input", "disabled", "");
+        builder.attribute_filter(|element, attribute, value| match attribute {
+            "class" => {
+                let kept: Vec<&str> = value
+                    .split_whitespace()
+                    .filter(|class| is_allowed_markdown_class(element, class))
+                    .collect();
+                // No surviving class means no attribute, rather than `class=""`.
+                if kept.is_empty() {
+                    None
+                } else {
+                    Some(kept.join(" ").into())
+                }
+            }
+            "id" => is_allowed_markdown_id(element, value).then(|| value.into()),
+            _ => Some(value.into()),
+        });
+        builder
+    });
 
 /// Filter that converts URLs to clickable links.
 pub struct UrlFilter;
@@ -1034,6 +1233,18 @@ mod tests {
         assert!(table.contains("text-align:center"));
     }
 
+    // CSS property names are case-insensitive: an uppercase one is kept
+    #[test]
+    fn trusted_html_keeps_a_property_written_in_capitals() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(r#"<p style="COLOR: red; Text-Align: center">Text</p>"#);
+        assert!(output.contains("color:red"), "{output}");
+        assert!(output.contains("text-align:center"), "{output}");
+        let output = filter.process(r#"<p style="POSITION: fixed; Width: URL(x)">Text</p>"#);
+        assert!(!output.contains("position"), "{output}");
+        assert!(!output.contains("url"), "{output}");
+    }
+
     // B308: an empty style attribute is harmless and does not panic
     #[test]
     fn trusted_html_keeps_empty_style_attribute() {
@@ -1133,5 +1344,293 @@ mod tests {
     #[test]
     fn trusted_html_name() {
         assert_eq!(TrustedHtmlFilter.name(), "trusted_html");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod sanitizer_probe {
+    /// Tags probed: ammonia's defaults and the extras any policy adds or must refuse.
+    pub(crate) const PROBE_TAGS: &[&str] = &[
+        "a",
+        "abbr",
+        "acronym",
+        "area",
+        "article",
+        "aside",
+        "audio",
+        "b",
+        "bdi",
+        "bdo",
+        "blockquote",
+        "br",
+        "button",
+        "caption",
+        "center",
+        "cite",
+        "code",
+        "col",
+        "colgroup",
+        "data",
+        "dd",
+        "del",
+        "details",
+        "dfn",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "font",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hgroup",
+        "hr",
+        "i",
+        "iframe",
+        "img",
+        "input",
+        "ins",
+        "kbd",
+        "label",
+        "li",
+        "map",
+        "mark",
+        "nav",
+        "object",
+        "ol",
+        "p",
+        "picture",
+        "pre",
+        "q",
+        "rp",
+        "rt",
+        "rtc",
+        "ruby",
+        "s",
+        "samp",
+        "script",
+        "section",
+        "select",
+        "small",
+        "source",
+        "span",
+        "strike",
+        "strong",
+        "style",
+        "sub",
+        "summary",
+        "sup",
+        "svg",
+        "table",
+        "tbody",
+        "td",
+        "textarea",
+        "tfoot",
+        "th",
+        "thead",
+        "time",
+        "tr",
+        "tt",
+        "u",
+        "ul",
+        "var",
+        "video",
+        "wbr",
+    ];
+    /// Attributes probed on every tag.
+    pub(crate) const PROBE_ATTRS: &[(&str, &str)] = &[
+        ("align", "left"),
+        ("allow", "autoplay"),
+        ("allowfullscreen", ""),
+        ("alt", "a"),
+        ("aria-label", "a"),
+        ("bgcolor", "red"),
+        ("border", "1"),
+        ("cellpadding", "1"),
+        ("cellspacing", "1"),
+        ("checked", ""),
+        ("cite", "/c"),
+        ("class", "c language-rust align-left footnote-reference"),
+        ("color", "red"),
+        ("colspan", "2"),
+        ("face", "x"),
+        ("frameborder", "0"),
+        ("height", "1"),
+        ("href", "/x"),
+        ("hspace", "1"),
+        ("id", "fn-1"),
+        ("lang", "en"),
+        ("loading", "lazy"),
+        ("name", "n"),
+        ("nowrap", ""),
+        ("onclick", "x()"),
+        ("role", "note"),
+        ("rowspan", "2"),
+        ("size", "2"),
+        ("src", "/y.png"),
+        ("style", "color: red"),
+        ("target", "_blank"),
+        ("title", "t"),
+        ("type", "checkbox"),
+        ("valign", "top"),
+        ("vspace", "1"),
+        ("width", "1"),
+    ];
+
+    /// What `clean` keeps of every probe tag carrying every probe attribute:
+    /// one line per kept tag, `tag: attr attr …` (attributes as written out,
+    /// sorted). A tag it removes has no line.
+    pub(crate) fn fingerprint(clean: impl Fn(&str) -> String) -> String {
+        let attrs: String = PROBE_ATTRS
+            .iter()
+            .map(|(name, value)| format!(" {name}=\"{value}\""))
+            .collect();
+        let mut lines = Vec::new();
+        for tag in PROBE_TAGS {
+            let element = format!("<{tag}{attrs}>x</{tag}>");
+            // A table part parses as one only inside a table.
+            let probe = match *tag {
+                "td" | "th" => format!("<table><tbody><tr>{element}</tr></tbody></table>"),
+                "tr" => format!("<table><tbody>{element}</tbody></table>"),
+                "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => {
+                    format!("<table>{element}</table>")
+                }
+                "col" => format!("<table><colgroup><col{attrs}></colgroup></table>"),
+                "li" => format!("<ul>{element}</ul>"),
+                "dd" | "dt" => format!("<dl>{element}</dl>"),
+                _ => element,
+            };
+            let out = clean(&probe);
+            let open = format!("<{tag}");
+            let Some(start) = out.find(&open) else {
+                continue;
+            };
+            let rest = &out[start + open.len()..];
+            if !(rest.starts_with(' ') || rest.starts_with('>') || rest.starts_with('/')) {
+                continue;
+            }
+            let end = rest.find('>').unwrap_or(rest.len());
+            let mut kept: Vec<String> = Vec::new();
+            let mut s = &rest[..end];
+            while let Some(eq_or_space) = s.trim_start().chars().next() {
+                let _ = eq_or_space;
+                s = s.trim_start();
+                let name_end = s.find(['=', ' ', '/']).unwrap_or(s.len());
+                let name = &s[..name_end];
+                if name.is_empty() {
+                    break;
+                }
+                let mut after = &s[name_end..];
+                let mut value = String::new();
+                if let Some(v) = after.strip_prefix("=\"") {
+                    let close = v.find('"').unwrap_or(v.len());
+                    value = v[..close].to_string();
+                    after = &v[(close + 1).min(v.len())..];
+                }
+                kept.push(
+                    if name == "class"
+                        || name == "style"
+                        || name == "rel"
+                        || name == "id"
+                        || name == "type"
+                    {
+                        format!("{name}={value}")
+                    } else {
+                        name.to_string()
+                    },
+                );
+                s = after;
+            }
+            kept.sort();
+            lines.push(format!("{tag}: {}", kept.join(" ")));
+        }
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod policy_tests {
+    use super::sanitizer_probe::fingerprint;
+    use super::*;
+
+    /// What each caller kept before B85b, by caller.
+    fn recorded(caller: &str) -> String {
+        let fixture = include_str!("sanitizer_policies.txt");
+        let start = fixture
+            .find(&format!("=== {caller}\n"))
+            .unwrap_or_else(|| panic!("no section for {caller}"));
+        let body = &fixture[start + caller.len() + 5..];
+        let end = body.find("=== ").unwrap_or(body.len());
+        body[..end].trim_end().to_string()
+    }
+
+    /// **B85b.** Folding the sanitizers onto named policies changed no
+    /// caller's allowlist: every tag and attribute each kept, it keeps.
+    #[test]
+    fn every_caller_keeps_what_it_kept() {
+        let callers: [(&str, String); 8] = [
+            (
+                "filtered_html",
+                fingerprint(|s| FilteredHtmlFilter.process(s)),
+            ),
+            (
+                "trusted_html",
+                fingerprint(|s| TrustedHtmlFilter.process(s)),
+            ),
+            (
+                "page_builder",
+                fingerprint(|s| FilterPipeline::sanitize(Policy::PageBuilder, s)),
+            ),
+            (
+                "markdown",
+                fingerprint(|s| FilterPipeline::sanitize(Policy::Markdown, s)),
+            ),
+            (
+                "block_render",
+                fingerprint(|s| FilterPipeline::sanitize(Policy::Basic, s)),
+            ),
+            (
+                "block_types",
+                fingerprint(crate::content::block_types::sanitize_html),
+            ),
+            ("strip_html", fingerprint(strip_html)),
+            ("ai_chat", fingerprint(strip_html)),
+        ];
+        for (caller, now) in callers {
+            assert_eq!(now, recorded(caller), "{caller} keeps something different");
+        }
+    }
+
+    /// The policies themselves: none keeps a script, a handler or a
+    /// `javascript:` link.
+    #[test]
+    fn no_policy_keeps_a_script_a_handler_or_a_javascript_link() {
+        let input =
+            r#"<p onclick="x()">a<script>alert(1)</script><a href="javascript:alert(1)">b</a></p>"#;
+        for policy in [
+            Policy::Basic,
+            Policy::FilteredHtml,
+            Policy::TrustedHtml,
+            Policy::PageBuilder,
+            Policy::Markdown,
+        ] {
+            let out = FilterPipeline::sanitize(policy, input);
+            assert!(!out.contains("script"), "{policy:?}: {out}");
+            assert!(!out.contains("onclick"), "{policy:?}: {out}");
+            assert!(!out.contains("javascript"), "{policy:?}: {out}");
+            assert!(out.contains('a') && out.contains('b'), "{policy:?}: {out}");
+        }
+        assert_eq!(strip_html(input), "ab");
     }
 }

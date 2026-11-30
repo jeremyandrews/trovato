@@ -957,6 +957,7 @@ impl AppState {
         // Initialize locale service (before theme engine so trans filter is available)
         let locale = if enabled_set.contains("trovato_locale") {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
+            locale_service.set_default_language(&default_language);
             if let Err(e) = locale_service.load_language(&default_language).await {
                 tracing::warn!(error = %e, "failed to pre-load locale translations");
             }
@@ -964,6 +965,7 @@ impl AppState {
         } else {
             None
         };
+        crate::i18n::set_locale(locale.clone());
 
         // Create theme engine. The search path is a `Config` field, resolved at
         // startup, so an embedder points the engine at its own templates by
@@ -1281,7 +1283,6 @@ impl AppState {
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
-                std::path::Path::new(&config.uploads_dir),
             )))
         } else {
             None
@@ -1853,6 +1854,11 @@ impl AppState {
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
+        // The default may have changed: it is the translations' fallback.
+        if let Some(locale) = self.locale() {
+            locale.set_default_language(set.default_language());
+            locale.ensure_loaded(set.default_language()).await;
+        }
         *self.inner.languages.write() = Arc::new(set);
         Ok(())
     }

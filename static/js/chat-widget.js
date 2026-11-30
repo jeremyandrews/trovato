@@ -5,10 +5,16 @@
  * from data attributes:
  *   data-machine-name: widget identifier for DOM element IDs
  *
- * CSRF token is read from a meta tag or hidden form input.
+ * Requests go through Trovato.fetch, which sends the page's CSRF token and
+ * takes the next one from each answer, so every message, not only the first,
+ * is accepted.
  */
 (function () {
   'use strict';
+
+  var tr = function (source, args) {
+    return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
+  };
 
   function initWidget(widget) {
     var wid = widget.getAttribute('data-machine-name');
@@ -19,18 +25,10 @@
     var messages = document.getElementById('chat-messages-' + wid);
     if (!form || !input || !messages) return;
 
-    var csrfToken = '';
-    var csrfMeta = document.querySelector('meta[name="csrf-token"]');
-    if (csrfMeta) csrfToken = csrfMeta.content;
-    if (!csrfToken) {
-      var csrfInput = document.querySelector('input[name="_token"]');
-      if (csrfInput) csrfToken = csrfInput.value;
-    }
-
-    if (!csrfToken) {
+    if (!Trovato.csrfToken()) {
       var notice = document.createElement('p');
       notice.className = 'chat-login-notice';
-      notice.textContent = 'Please log in to use the chat.';
+      notice.textContent = tr('Please log in to use the chat.');
       form.style.display = 'none';
       messages.parentNode.insertBefore(notice, messages);
       return;
@@ -74,23 +72,10 @@
       var assistantText = '';
 
       try {
-        var response = await fetch('/api/v1/chat', {
+        var response = await Trovato.fetch('/api/v1/chat', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRF-Token': csrfToken
-          },
-          body: JSON.stringify({ message: text })
+          json: { message: text }
         });
-
-        if (!response.ok) {
-          var err = await response.json().catch(function () {
-            return { message: 'Request failed' };
-          });
-          assistantDiv.textContent = 'Error: ' + (err.message || 'Unknown error');
-          assistantDiv.classList.add('chat-message--error');
-          return;
-        }
 
         var reader = response.body.getReader();
         var decoder = new TextDecoder();
@@ -112,7 +97,7 @@
                   assistantDiv.innerHTML = formatChat(assistantText);
                   messages.scrollTop = messages.scrollHeight;
                 } else if (data.type === 'error') {
-                  assistantDiv.textContent = 'Error: ' + data.message;
+                  assistantDiv.textContent = tr('Error: {message}', { message: data.message });
                   assistantDiv.classList.add('chat-message--error');
                 }
               } catch (parseErr) {
@@ -122,7 +107,7 @@
           }
         }
       } catch (fetchErr) {
-        assistantDiv.textContent = 'Connection error. Please try again.';
+        assistantDiv.textContent = tr('Error: {message}', { message: fetchErr.message });
         assistantDiv.classList.add('chat-message--error');
       }
     });

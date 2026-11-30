@@ -11,6 +11,7 @@
 //! `administer site`, as `/cron/status` does, and also opens to
 //! `access site reports`, as Drupal's recent log messages do.
 
+use super::flash;
 use crate::redis_conn::BoundedRedis;
 use std::collections::HashMap;
 
@@ -39,9 +40,6 @@ const PERMISSION: &str = "administer site";
 
 /// The site log's own permission, Drupal's: it opens the log and nothing else.
 pub const LOG_PERMISSION: &str = "access site reports";
-
-/// Session key for the cron report's message after Run now.
-const CRON_FLASH_KEY: &str = "cron_report_flash";
 
 /// Either runs cron by hand. `administer site` is what ran it before B161.
 const CRON_PERMISSIONS: &[&str] = &["run cron", PERMISSION];
@@ -189,8 +187,6 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
         None
     };
 
-    let flash: Option<serde_json::Value> = session.remove(CRON_FLASH_KEY).await.ok().flatten();
-
     let mut context = tera::Context::new();
     context.insert("last_run", &last_run);
     context.insert("run_now_form", &form_html);
@@ -202,7 +198,6 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
     );
     context.insert("scheduler_form", &scheduler_form_html);
     context.insert("may_configure_scheduler", &may_configure_scheduler);
-    context.insert("flash", &flash);
     context.insert("path", "/admin/reports/cron");
     render_admin_template(&state, &viewer, "admin/reports/cron.html", context).await
 }
@@ -219,34 +214,20 @@ async fn run_cron_now(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let viewer = super::helpers::user_context_for(&state, &user).await;
-    match state
-        .forms()
-        .process(
-            posted.get("_form_build_id").unwrap_or_default(),
-            &posted,
-            &session,
-            &super::item_form::tap_state(&state, &viewer),
-            |form_state| {
-                if form_state.form_id == "cron_run_now_form" {
-                    Ok(())
-                } else {
-                    Err(vec![crate::form::ValidationError::form(
-                        crate::form::FORM_EXPIRED,
-                    )])
-                }
-            },
-        )
-        .await
+    let form_state = match super::admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        "cron_run_now_form",
+        Vec::new(),
+    )
+    .await
     {
-        Ok(_) => {}
-        Err(ProcessError::Csrf) => {
-            return render_error("Invalid or expired form token. Please try again.");
-        }
-        Err(ProcessError::Invalid(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
-    }
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
 
     tracing::info!(user_id = %user.id, "cron run from the admin report");
     // On its own task, as `POST /cron/{key}` runs it: a client that leaves
@@ -263,7 +244,8 @@ async fn run_cron_now(
         CronResult::Skipped => "Cron is already running on another server.".to_string(),
         CronResult::Failed(error) => format!("Cron failed: {error}"),
     };
-    let _ = session.insert(CRON_FLASH_KEY, message).await;
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
 }
 
@@ -280,7 +262,7 @@ async fn save_scheduler_settings(
         Err(refusal) => return refusal,
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
-    let interval_secs = match state
+    let (form_state, interval_secs) = match state
         .forms()
         .process(
             posted.get("_form_build_id").unwrap_or_default(),
@@ -307,24 +289,19 @@ async fn save_scheduler_settings(
         )
         .await
     {
-        Ok((_, interval_secs)) => interval_secs,
+        Ok(checked) => checked,
         Err(ProcessError::Csrf) => {
             return render_error("Invalid or expired form token. Please try again.");
         }
         // A value that is not a whole number: say so on the report, where the
         // form is, rather than calling the form expired.
-        Err(ProcessError::Invalid(errors)) => {
-            match errors.into_iter().find(|e| e.field.is_some()) {
-                Some(error) => {
-                    let flash = serde_json::json!({ "kind": "error", "message": error.message });
-                    let _ = session.insert(CRON_FLASH_KEY, flash).await;
-                    return Redirect::to("/admin/reports/cron").into_response();
-                }
-                None => {
-                    return render_error("The form has expired. Reload the page and try again.");
-                }
+        Err(ProcessError::Invalid(errors)) => match errors.iter().find(|e| e.field.is_some()) {
+            Some(error) => {
+                flash::set(&session, flash::Level::Error, error.message.clone()).await;
+                return Redirect::to("/admin/reports/cron").into_response();
             }
-        }
+            None => return super::admin_form::refused(&errors),
+        },
     };
 
     if let Err(e) = SiteConfig::set(
@@ -343,12 +320,13 @@ async fn save_scheduler_settings(
         interval_secs,
         "built-in cron scheduler setting changed"
     );
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
     let message = if interval_secs == 0 {
         "Built-in cron scheduler turned off.".to_string()
     } else {
         format!("Built-in cron scheduler set to run every {interval_secs} seconds.")
     };
-    let _ = session.insert(CRON_FLASH_KEY, message).await;
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
 }
 

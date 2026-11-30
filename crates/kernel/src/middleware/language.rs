@@ -404,6 +404,7 @@ pub async fn negotiate_language(
     //   the language for those routes.
     // - path_alias skips them because they never need alias-to-source rewriting.
     if !is_served_per_language(path) {
+        crate::i18n::set_request_language(default_language, "");
         request
             .extensions_mut()
             .insert(ResolvedLanguage(default_language.to_string()));
@@ -486,6 +487,13 @@ pub async fn negotiate_language(
         default_language,
     );
 
+    // The language every render of this request translates its interface
+    // text into (`crate::i18n`), with its strings loaded: only the default
+    // language's are loaded at start.
+    if let Some(locale) = state.locale() {
+        locale.ensure_loaded(&language).await;
+    }
+    crate::i18n::set_request_language(&language, &languages.prefix(&language));
     request.extensions_mut().insert(ResolvedLanguage(language));
     request
         .extensions_mut()

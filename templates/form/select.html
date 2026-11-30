@@ -1,7 +1,7 @@
 <div class="form-item form-item--select">
     {% if element.title %}
     <label for="{{ name }}" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
-        {{ element.title }}
+        {{ t(s=element.title) }}
     </label>
     {% endif %}
 
@@ -22,17 +22,17 @@
         <option value="">{% if element.placeholder %}{{ t(s=element.placeholder) }}{% else %}{{ t(s="- Select -") }}{% endif %}</option>
         {% endif %}
         {% for option in element.options %}
-        <option value="{{ option.0 }}"{% if element.default_value is defined and element.default_value == option.0 %} selected{% endif %}>{{ option.1 }}</option>
+        <option value="{{ option.0 }}"{% if element.default_value is defined and element.default_value == option.0 %} selected{% endif %}>{% if element.data_options is defined and element.data_options %}{{ option.1 }}{% else %}{{ t(s=option.1) }}{% endif %}</option>
         {% endfor %}
     </select>
 
     {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
 
     {% if field_error %}
-    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ field_error }}</div>
+    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>
     {% endif %}
 
     {% if element.description %}
-    <p class="form-item__description">{{ element.description }}</p>
+    <p class="form-item__description">{{ t(s=element.description) }}</p>
     {% endif %}
 </div>

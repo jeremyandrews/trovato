@@ -153,8 +153,10 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "timeout", "compression-gzip", "cors"] }
 tower-sessions = "0.14"
 tower-sessions-redis-store = "0.16"
-fred = { version = "10", features = ["subscriber-client"] }
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "json", "chrono", "uuid"] }
+# TLS (rustls with ring, already in the tree for mail and S3): managed Redis
+# and Postgres take only encrypted connections (BG16, docs/design/production-hosting.md).
+fred = { version = "10", features = ["subscriber-client", "enable-rustls-ring"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "json", "chrono", "uuid"] }
 sea-query = { version = "0.32", features = ["backend-postgres", "with-uuid"] }
 wasmtime = "49"
 argon2 = "0.5"
@@ -174,7 +176,7 @@ serde_json = "1"
 serde_yml = "=0.0.12"
 toml = "0.8"
 moka = { version = "0.12", features = ["future", "sync"] }
-redis = { version = "0.27", features = ["tokio-comp", "cluster-async"] }
+redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async"] }
 dashmap = "6"
 tera = "1"
 tracing = "0.1"

@@ -11,6 +11,7 @@
 //! Both take `clear caches` or `administer site`; the POST goes through the
 //! forms pipeline, so it needs the page's single use token.
 
+use super::flash;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -32,12 +33,6 @@ pub const PATH: &str = "/admin/config/performance";
 
 /// Either opens the page and runs the clear.
 pub const PERMISSIONS: &[&str] = &["clear caches", "administer site"];
-
-/// Session key for the message after a clear or a purge: one key, since only
-/// one of the page's two forms is ever submitted at a time, and the base
-/// admin template already renders either a plain string or `{kind: "error",
-/// message}` from it (see `page--admin.html`).
-const FLASH_KEY: &str = "performance_flash";
 
 /// What the page says after a clear that worked.
 pub const CLEARED: &str = "Caches cleared.";
@@ -156,14 +151,12 @@ async fn performance_page(State(state): State<AppState>, session: Session) -> Re
         }
     };
 
-    let flash: Option<serde_json::Value> = session.remove(FLASH_KEY).await.ok().flatten();
     let kinds: Vec<&str> = CacheKind::ALL.iter().map(|k| k.as_str()).collect();
 
     let mut context = tera::Context::new();
     context.insert("clear_form", &form_html);
     context.insert("purge_form", &purge_form_html);
     context.insert("kinds", &kinds);
-    context.insert("flash", &flash);
     context.insert("path", PATH);
     render_admin_template(&state, &viewer, "admin/config/performance.html", context).await
 }
@@ -196,7 +189,7 @@ async fn handle_post(
         )
         .await;
 
-    let flash = match outcome {
+    let (level, message) = match outcome {
         Ok((_, PostOutcome::ClearCaches)) => {
             tracing::info!(user_id = %user.id, "all caches cleared from the admin");
             // The command line's one path: bump every kind (each server, this
@@ -204,14 +197,16 @@ async fn handle_post(
             // and wait for the bump to settle, so the page the browser is
             // sent back to is already read from the database.
             match crate::cache::clear_everywhere(state.redis(), &CacheKind::ALL).await {
-                Ok(()) => serde_json::json!(CLEARED),
+                Ok(()) => (flash::Level::Status, CLEARED.to_string()),
                 Err(e) => {
                     tracing::error!(error = %e, "cache clear from the admin failed");
                     // This server's own copies can still go.
                     state.clear_local_caches().await;
-                    serde_json::json!(
+                    (
+                        flash::Level::Status,
                         "Only this server's caches were cleared: the cache server (Redis) could \
                          not be reached, so other servers keep their copies until they expire."
+                            .to_string(),
                     )
                 }
             }
@@ -222,23 +217,24 @@ async fn handle_post(
                 PurgeRequest::Tags(tags) => crate::edge_cache::purge(tags.clone()),
             }
             tracing::info!(user_id = %user.id, "a CDN purge was requested from the admin");
-            serde_json::json!(purge_flash_message(
-                crate::edge_cache::drain_now(&state).await
-            ))
+            (
+                flash::Level::Status,
+                purge_flash_message(crate::edge_cache::drain_now(&state).await),
+            )
         }
         Err(ProcessError::Csrf) => {
             return render_error("Invalid or expired form token. Please try again.");
         }
         Err(ProcessError::Invalid(errors)) => {
             match errors.into_iter().find(|e| e.field.is_some()) {
-                Some(error) => serde_json::json!({ "kind": "error", "message": error.message }),
+                Some(error) => (flash::Level::Error, error.message),
                 None => {
                     return render_error("The form has expired. Reload the page and try again.");
                 }
             }
         }
     };
-    let _ = session.insert(FLASH_KEY, flash).await;
+    flash::set(&session, level, message).await;
     Redirect::to(PATH).into_response()
 }
 

@@ -249,6 +249,17 @@ async fn submit_tile_form(
     machine_name: &str,
     audience: &str,
 ) -> axum::response::Response {
+    submit_labelled_tile_form(app, cookies, machine_name, audience, "Audience form tile").await
+}
+
+/// [`submit_tile_form`] with the tile labelled `label`.
+async fn submit_labelled_tile_form(
+    app: &TestApp,
+    cookies: &str,
+    machine_name: &str,
+    audience: &str,
+    label: &str,
+) -> axum::response::Response {
     let form_page = app
         .request_with_cookies(
             Request::get("/admin/structure/tiles/add")
@@ -261,7 +272,7 @@ async fn submit_tile_form(
     let pipeline = common::form_fields(&body_text(form_page).await, TILE_FORM_ID);
     let fields = [
         ("machine_name", machine_name),
-        ("label", "Audience form tile"),
+        ("label", label),
         ("region", "sidebar"),
         ("tile_type", "custom_html"),
         ("body", "body"),
@@ -352,6 +363,35 @@ fn the_tile_form_stores_and_redisplays_the_chosen_audience() {
                 .await
                 .expect("tile saved");
         assert!(visibility.get("audience").is_none(), "{visibility}");
+    });
+}
+
+/// The label is required on the server, not only marked so: the admin form
+/// renders `novalidate`, so a blank one reaches the handler.
+#[test]
+fn the_tile_form_refuses_a_blank_label() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_session(app).await;
+        let machine = format!("tile_blank_label_{}", stamp());
+        forget_tile(app, &machine);
+
+        let response = submit_labelled_tile_form(app, &cookies, &machine, "", "   ").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the form again, not a redirect"
+        );
+        let html = body_text(response).await;
+        let form = common::form_in(&html, TILE_FORM_ID).expect("the tile form again");
+        assert!(form.contains("Label is required."), "{form}");
+        let stored: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
+                .bind(&machine)
+                .fetch_optional(&app.db)
+                .await
+                .expect("query");
+        assert!(stored.is_none(), "a blank label must write nothing");
     });
 }
 

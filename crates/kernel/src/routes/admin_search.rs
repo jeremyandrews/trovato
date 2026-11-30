@@ -7,6 +7,7 @@
 //! which this one links to rather than duplicates. The form is built and
 //! checked through `FormService`.
 
+use super::flash;
 use std::collections::BTreeMap;
 
 use axum::extract::State;
@@ -25,9 +26,6 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{render_admin_template, render_server_error, require_permission};
-
-/// Session key for the saved message.
-const FLASH_KEY: &str = "search_settings_flash";
 
 /// The screen's path.
 const PATH: &str = "/admin/config/search";
@@ -574,13 +572,6 @@ async fn render(
     values: FormValues,
     errors: &[ValidationError],
 ) -> Response {
-    let flash: Option<String> = session.get(FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<String>(FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear search settings flash message");
-    }
-
     let mut types: Vec<TypeRow> = state
         .content_types()
         .list_all()
@@ -613,7 +604,6 @@ async fn render(
 
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
-    context.insert("flash", &flash);
     context.insert("path", PATH);
 
     render_admin_template(
@@ -673,7 +663,7 @@ async fn save_form(
     }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session.insert(FLASH_KEY, "Search settings saved.").await;
+    flash::set(&session, flash::Level::Status, "Search settings saved.").await;
     tracing::info!("search settings updated");
     Redirect::to(PATH).into_response()
 }

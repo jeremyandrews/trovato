@@ -750,10 +750,12 @@ async fn browse_topics(
     let mut context = tera::Context::new();
     inject_site_context(&state, &session, &mut context, "/topics").await;
 
-    match state
-        .theme()
-        .render_page("/topics", "Topics", &content, &mut context)
-    {
+    match state.theme().render_page(
+        "/topics",
+        &crate::i18n::text("Topics", &[]),
+        &content,
+        &mut context,
+    ) {
         Ok(html) => axum::response::IntoResponse::into_response(Html(html)),
         Err(e) => {
             tracing::error!(error = %e, "failed to render the topics page");

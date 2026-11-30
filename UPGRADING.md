@@ -125,6 +125,17 @@ Cloudflare (or another CDN) to respect these headers and accept a purge.
 not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
 anonymous page exactly as it rendered before.
 
+### Accounts gain a `display_name` column
+
+**Who is affected:** nobody who does not use it. No action needed.
+
+**What changed.** `users` gains `display_name VARCHAR(255) NOT NULL DEFAULT ''`,
+an expand migration: every existing account's `display_name` is empty, which
+means "not set", so every page renders exactly as before until an account or
+an administrator sets one. A set display name is shown to readers in place of
+the login name (item bylines, comments, feeds, "Logged in as"); the login name
+itself never changes and stays what signs an account in.
+
 ### `full_html` renders more markup than before
 
 **Who is affected:** a site with stored `full_html` content, in particular
@@ -136,8 +147,9 @@ markup it used to strip: the `font` tag with `color`, `face` and `size`;
 attributes (`border`, `cellpadding`, `cellspacing`, `width`, `bgcolor`,
 `valign`, `height`, `nowrap`; `align` was already kept); and a `style`
 attribute, limited to a small allowlist of properties (color, font and text
-styling, box layout and spacing, not `position` or anything that can reach
-outside the element). This is presentational only: nothing that was
+styling, box layout and spacing, not `position`). A `margin`, `float` or
+`width` can still make an element overlap the content around it. This is
+presentational only: nothing that was
 dangerous before is allowed now, a `style` declaration whose value contains
 `url(`, `expression(`, a `javascript:` scheme, a backslash escape or a `/*`
 comment is still dropped regardless of its property. A site that relied on
@@ -709,7 +721,7 @@ browser ranking stays as it was until the index is rebuilt.
 **What to do.** Request a rebuild and let cron run it:
 
 ```sh
-psql "$DATABASE_URL" -c "UPDATE pagefind_index_status SET rebuild_requested = true WHERE id = 1"
+trovato search rebuild
 curl -X POST http://localhost:3000/cron/<your cron key>
 ```
 

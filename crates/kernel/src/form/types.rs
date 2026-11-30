@@ -58,6 +58,14 @@ pub struct Form {
     /// one in its `X-CSRF-Token` header. Empty when the form has no AJAX.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ajax_token: String,
+
+    /// Inputs the page draws outside the form's own elements that submit
+    /// with it: controls in a table that join the form through their `form`
+    /// attribute (a permission grid, a listing's row checkboxes), or fields
+    /// carried back as markup. They are part of [`Self::rendered_inputs`], so
+    /// plugins see their values; the kernel sets this, a plugin cannot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associated_inputs: Vec<String>,
 }
 
 impl Form {
@@ -76,7 +84,15 @@ impl Form {
             dirty: false,
             libraries: Vec::new(),
             ajax_token: String::new(),
+            associated_inputs: Vec::new(),
         }
+    }
+
+    /// Declare an input named `name` that the page draws outside this form's
+    /// elements but submits with it (see [`Self::associated_inputs`]).
+    pub fn associated_input(mut self, name: impl Into<String>) -> Self {
+        self.associated_inputs.push(name.into());
+        self
     }
 
     /// Set the form action URL.
@@ -142,6 +158,7 @@ impl Form {
     /// stored and a field the form shows disabled is never cleared.
     /// A password input is left out: the route that renders one checks it
     /// itself, nothing stores it, and it is never handed to a plugin.
+    /// [`Self::associated_inputs`] are added as they are.
     pub fn rendered_inputs(&self) -> Vec<String> {
         fn walk(elements: &BTreeMap<String, FormElement>, out: &mut Vec<String>) {
             for (name, element) in elements {
@@ -160,6 +177,11 @@ impl Form {
         }
         let mut out = Vec::new();
         walk(&self.elements, &mut out);
+        out.extend(
+            self.associated_inputs
+                .iter()
+                .map(|name| name.split('[').next().unwrap_or(name).to_string()),
+        );
         out.sort();
         out.dedup();
         out
@@ -252,6 +274,12 @@ pub struct FormElement {
     /// AJAX callback configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ajax: Option<AjaxConfig>,
+
+    /// The option labels are site data (category, tag, stage or field
+    /// names), shown as they are, not English words from Rust that the
+    /// templates translate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_options: bool,
 }
 
 impl FormElement {
@@ -392,7 +420,15 @@ impl FormElement {
             prefix: None,
             suffix: None,
             ajax: None,
+            data_options: false,
         }
+    }
+
+    /// Show the option labels as they are: they are site data, not English
+    /// words for the templates to translate (the `data_options` field).
+    pub fn data_options(mut self) -> Self {
+        self.data_options = true;
+        self
     }
 
     /// Set the element title.

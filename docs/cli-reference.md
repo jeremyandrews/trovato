@@ -18,6 +18,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato import <file> [--dry-run]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates. |
@@ -149,6 +150,23 @@ kinds they may have written.
 
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
+
+## `trovato locale import`
+
+```
+trovato locale import --language <lang> <file.po>
+```
+
+Reads a gettext `.po` file and stores each translated entry as the
+translation of its `msgid` into `<lang>`, adding it or replacing the one
+stored (`locale_string`, the `trovato_locale` plugin's table, so the plugin
+must be installed). `msgctxt` is the string's context; a plural entry's
+`msgstr[n]` forms are stored in order. The header, entries marked
+`#, fuzzy` and untranslated entries are skipped. A line that is not `.po`
+stops the command before anything is written, naming the line. It ends with
+the `locale` cache clear, so running servers show the new strings on the
+next request. How the strings are used:
+[Translating the interface](admin/translation.md#adding-a-translation).
 
 ## `trovato generate`
 

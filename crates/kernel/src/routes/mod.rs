@@ -53,6 +53,7 @@ pub mod comment;
 pub mod cron;
 pub mod feed;
 pub mod file;
+pub mod flash;
 pub mod front;
 pub mod gather;
 pub mod gather_admin;
@@ -77,6 +78,8 @@ pub mod search;
 pub mod sessions;
 pub mod sitemap;
 pub mod static_files;
+#[cfg(test)]
+mod template_script_tests;
 pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;

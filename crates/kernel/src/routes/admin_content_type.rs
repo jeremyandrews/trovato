@@ -5,6 +5,7 @@
 //! add-field form on the field list, the field edit form, the field delete
 //! confirmation, and the search settings page's forms.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -19,7 +20,7 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
+    MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template,
     render_not_found, render_server_error, require_permission,
 };
 
@@ -824,6 +825,7 @@ fn field_add_form(
         .element(
             "category",
             FormElement::select(category_options)
+                .data_options()
                 .title("Category")
                 .description(
                     "Required for a category reference: the field holds tags of this category.",
@@ -1263,6 +1265,7 @@ fn field_edit_form(
         form = form.element(
             "category",
             FormElement::select(category_options)
+                .data_options()
                 .title("Category")
                 .description(
                     "The field holds tags of this category. Values already saved are not \
@@ -1620,9 +1623,7 @@ async fn delete_field_submit(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -1731,6 +1732,7 @@ fn search_weight_form(
         .element(
             "field_name",
             FormElement::select(unweighted)
+                .data_options()
                 .title("Field")
                 .default_value(field_name.to_string())
                 .required()
@@ -1871,7 +1873,6 @@ async fn render_search_config(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(SEARCH_SWITCHES_FLASH).await.ok().flatten();
 
     // Get current search configs
     let search_configs = match state.search().list_field_configs(type_name).await {
@@ -1945,14 +1946,10 @@ async fn render_search_config(
     context.insert("switches_form", &switches_form);
     context.insert("weight_form", &weight_form);
     context.insert("reindex_form", &reindex_form);
-    context.insert("flash", &flash);
     context.insert("path", &path);
 
     render_admin_template(state, &viewer, "admin/search-config.html", context).await
 }
-
-/// Where the save confirmation waits for the redirect.
-const SEARCH_SWITCHES_FLASH: &str = "search_switches_flash";
 
 /// Save a content type's two search switches.
 ///
@@ -2032,12 +2029,12 @@ async fn save_search_switches(
         comments = wanted.comments,
         "search switches changed"
     );
-    let _ = session
-        .insert(
-            SEARCH_SWITCHES_FLASH,
-            "The search settings were saved. The search index is rebuilt at the next cron run.",
-        )
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "The search settings were saved. The search index is rebuilt at the next cron run.",
+    )
+    .await;
     Redirect::to(&format!("/admin/structure/types/{type_name}/search")).into_response()
 }
 
@@ -2188,9 +2185,7 @@ async fn remove_search_config(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -2245,9 +2240,7 @@ async fn reindex_content_type(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -2277,34 +2270,36 @@ async fn reindex_content_type(
 // =============================================================================
 
 /// Handle AJAX add_field trigger for manage_fields forms.
+///
+/// The same submission as the form's own post (`add_field`), so it is checked
+/// the same way: the state must be this user's and a field form's, plugins'
+/// `tap_form_validate` may refuse it, and `tap_form_submit` hears of it once
+/// the field is added.
 pub(crate) async fn handle_ajax_add_field(
     state: &AppState,
+    user: &crate::models::User,
     request: &crate::form::AjaxRequest,
     lang: &str,
 ) -> Response {
     use crate::form::{AjaxCommand, AjaxResponse};
 
-    // Load form state to get the content type name
-    let form_state = match state.forms().load_state(&request.form_build_id).await {
-        Ok(Some(fs)) => fs,
-        Ok(None) => {
-            return Json(
-                AjaxResponse::new().alert("Form session expired. Please reload the page."),
-            )
+    // The state this user's field screen saved, and the content type it is for.
+    let Some(form_state) = state
+        .forms()
+        .recall(&request.form_build_id, user.id)
+        .await
+        .filter(|fs| fs.form_id.starts_with("manage_fields_"))
+    else {
+        return Json(AjaxResponse::new().alert("Form session expired. Please reload the page."))
             .into_response();
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to load form state");
-            return Json(AjaxResponse::new().alert("An error occurred. Please try again."))
-                .into_response();
-        }
     };
-
-    // Extract content type name from form_id (format: "manage_fields_{type}")
     let type_name = form_state
         .form_id
         .strip_prefix("manage_fields_")
-        .unwrap_or(&form_state.form_id);
+        .unwrap_or_default();
+    let values = crate::form::values_of_rendered(&request.values, &form_state.rendered_fields);
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let tap_state = super::item_form::tap_state(state, &viewer);
 
     // Get field values from request
     let label = request
@@ -2340,6 +2335,18 @@ pub(crate) async fn handle_ajax_add_field(
     if field_type.is_empty() {
         return Json(AjaxResponse::new().alert("Field type is required.")).into_response();
     }
+    let refused = state
+        .forms()
+        .validate_values(&form_state, values.clone(), &tap_state)
+        .await;
+    if !refused.is_empty() {
+        let message = refused
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Json(AjaxResponse::new().alert(message)).into_response();
+    }
 
     // Add the field
     match state
@@ -2365,6 +2372,10 @@ pub(crate) async fn handle_ajax_add_field(
     }
 
     tracing::info!(content_type = %type_name, field = %name, "field added via AJAX");
+    state
+        .forms()
+        .submitted_values(&form_state, values, None, &tap_state)
+        .await;
 
     // The new row, as `admin/field-list.html` draws one, in the viewer's
     // admin language. Strings are stripped of i18n markers: this HTML never

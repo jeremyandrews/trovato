@@ -19,6 +19,9 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
+/// The name of a listing filter form's submit button.
+const FILTER_SUBMIT: &str = "op";
+
 /// Rows per page on a paged admin listing.
 pub const PER_PAGE: i64 = 50;
 
@@ -54,9 +57,12 @@ impl ListQuery {
             .and_then(|p| p.parse::<i64>().ok())
             .filter(|p| *p >= 1)
             .unwrap_or(1);
+        // The filter form's own button (`op`, see `render_forms`) is not a
+        // filter: pressing it with nothing set is an unfiltered listing, and
+        // links need not carry it on.
         let mut params: Vec<(String, String)> = params
             .iter()
-            .filter(|(_, v)| !v.is_empty())
+            .filter(|(k, v)| !v.is_empty() && k.as_str() != FILTER_SUBMIT)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         params.sort();
@@ -309,7 +315,7 @@ pub async fn render_forms(
         );
     }
     let filter = filter.element(
-        "op",
+        FILTER_SUBMIT,
         FormElement::submit("Filter")
             .attribute("class", "button--secondary")
             .suffix(clear)
@@ -399,6 +405,21 @@ mod tests {
         assert_eq!(view.pages, 3);
         assert_eq!(view.page, 3);
         assert!(view.filtered);
+    }
+
+    #[test]
+    fn the_filter_button_alone_is_not_a_filter() {
+        let s = q(&[("q", ""), ("op", "Filter")]);
+        let view = s.view(0, 0, None);
+        assert!(
+            !view.filtered,
+            "an empty filter press is an unfiltered list"
+        );
+        assert_eq!(view.query, "");
+        let s = q(&[("q", "news"), ("op", "Filter")]);
+        let view = s.view(1, 1, None);
+        assert!(view.filtered);
+        assert_eq!(view.query, "q=news");
     }
 
     #[test]
