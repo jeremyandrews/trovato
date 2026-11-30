@@ -733,8 +733,13 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             )
             .await
             .expect("the filter executes; it is simply useless, not an error");
+        // The definition carries no sort, so the two rows can come back in
+        // either order; it is the set that matters here, not which one is
+        // first (unlike the tests above that name their own row order).
+        let mut got = titles(&result.items);
+        got.sort();
         assert_eq!(
-            titles(&result.items),
+            got,
             vec![format!("{marker} in-2020"), format!("{marker} in-2021")],
             "`created >= 2020` (the year number, not an epoch second) matches \
              both fixture years — the definition grammar has no way to turn a \
