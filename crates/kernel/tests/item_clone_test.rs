@@ -1,0 +1,508 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Clone an item into a new unpublished draft (B306).
+//!
+//! `ItemService::clone_item` loads the source, then creates the copy through
+//! `create_moderated` with the acting user, so every write gate the ordinary
+//! create path runs applies here too: nothing is written if a gate refuses.
+//! The copy deep-copies the source's fields (including a file reference,
+//! which is pointed at rather than duplicated), prefixes its title with
+//! "Copy of ", is unpublished, and records one extra audit row. The admin
+//! route gates on a `clone {type} content` permission (or `administer
+//! content`) plus view access to the source, and offers a confirmation form
+//! whose "Also copy translations" checkbox only shows when the source has
+//! translations.
+//!
+//! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, run_test, shared_app, user_holding};
+use trovato_kernel::models::CreateItem;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::tap::UserContext;
+use trovato_sdk::types::{FieldDefinition, FieldType};
+use uuid::Uuid;
+
+fn admin(id: Uuid) -> UserContext {
+    UserContext::administrator(id, vec!["administer site".to_string()])
+}
+
+/// A fresh type of this test's own: a body field and a single-value File
+/// field, so a clone test can prove a file reference is pointed at and not
+/// duplicated.
+async fn fresh_type(app: &TestApp) -> String {
+    let name = format!("b306clone_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let fields = vec![
+        FieldDefinition::new("field_body", FieldType::TextLong).label("Body"),
+        FieldDefinition::new("field_file", FieldType::File).label("File"),
+    ];
+    app.state
+        .content_types()
+        .create(
+            &name,
+            "Clone probe",
+            Some("item clone fixture"),
+            serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+        )
+        .await
+        .expect("create the fixture type");
+
+    let pool = app.db.clone();
+    let registry = std::sync::Arc::clone(app.state.content_types());
+    let machine_name = name.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&machine_name)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&machine_name)
+            .execute(&pool)
+            .await;
+        registry.invalidate(&machine_name);
+    });
+    name
+}
+
+/// A fresh `file_managed` row, owned by `owner`.
+async fn managed_file(app: &TestApp, owner: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed) \
+         VALUES ($1, $2, 'probe.png', $3, 'image/png', 4, 1, 1, 1)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(format!("local://b306clone/{}.png", id.simple()))
+    .execute(&app.db)
+    .await
+    .unwrap();
+    common::defer_cleanup({
+        let pool = app.db.clone();
+        move || async move {
+            let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+    });
+    id
+}
+
+/// A published source item of `item_type`, authored by `author`, with a body
+/// and a file reference.
+async fn source_item(app: &TestApp, item_type: &str, author: Uuid, file_id: Uuid) -> Uuid {
+    app.state
+        .items()
+        .create(
+            CreateItem {
+                item_type: item_type.to_string(),
+                title: "Original title".to_string(),
+                author_id: author,
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(serde_json::json!({
+                    "field_body": { "value": "Original body" },
+                    "field_file": file_id.to_string(),
+                })),
+                stage_id: Some(LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: Some("clone fixture".to_string()),
+            },
+            &admin(author),
+        )
+        .await
+        .expect("create source item")
+        .id
+}
+
+async fn file_ids_of(app: &TestApp, item_id: Uuid) -> Vec<Uuid> {
+    sqlx::query_scalar::<_, Uuid>("SELECT file_id FROM file_reference WHERE item_id = $1 ORDER BY file_id")
+        .bind(item_id)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+/// Cloning copies the type, fields and file reference, prefixes the title,
+/// and lands as an unpublished draft authored by the acting user, not the
+/// source's author.
+#[test]
+fn clone_copies_fields_and_file_reference_as_an_unpublished_draft() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let (source_author, _) = user_holding(app, "b306cloneauthor", &[]).await;
+        let (actor_id, _) = user_holding(app, "b306cloneactor", &["administer content"]).await;
+        let file_id = managed_file(app, source_author).await;
+        let source_id = source_item(app, &item_type, source_author, file_id).await;
+
+        let actor = admin(actor_id);
+        let clone = app
+            .state
+            .items()
+            .clone_item(source_id, &actor, false)
+            .await
+            .expect("clone the item");
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(clone.id)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+
+        assert_eq!(clone.title, "Copy of Original title");
+        assert_eq!(clone.item_type, item_type);
+        assert_eq!(clone.author_id, actor_id);
+        assert_eq!(clone.language, "en");
+        assert_eq!(clone.stage_id, LIVE_STAGE_ID);
+        assert!(!clone.is_published(), "a clone lands as a draft");
+        assert_eq!(
+            clone.fields.get("field_body"),
+            Some(&serde_json::json!({ "value": "Original body" })),
+            "fields are deep-copied"
+        );
+
+        // The clone points at the same file, which is not duplicated.
+        let clone_files = file_ids_of(app, clone.id).await;
+        assert_eq!(clone_files, vec![file_id]);
+        let managed_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM file_managed WHERE id = $1")
+                .bind(file_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(managed_count, 1, "no new file_managed row is created");
+
+        // No alias is copied from the source.
+        let source_alias: Option<String> =
+            sqlx::query_scalar("SELECT alias FROM url_alias WHERE source = $1")
+                .bind(format!("/item/{source_id}"))
+                .fetch_optional(&app.db)
+                .await
+                .unwrap();
+        if let Some(source_alias) = source_alias {
+            let clone_has_same_alias: Option<String> =
+                sqlx::query_scalar("SELECT alias FROM url_alias WHERE alias = $1 AND source = $2")
+                    .bind(&source_alias)
+                    .bind(format!("/item/{}", clone.id))
+                    .fetch_optional(&app.db)
+                    .await
+                    .unwrap();
+            assert!(
+                clone_has_same_alias.is_none(),
+                "the clone does not inherit the source's alias"
+            );
+        }
+    });
+}
+
+/// Cloning records one audit row, action `clone`, with the source id in its
+/// details.
+#[test]
+fn clone_records_one_audit_row_naming_the_source() {
+    run_test(async {
+        let app = shared_app().await;
+        common::ensure_plugin_tables(app, "trovato_audit_log");
+        app.ensure_plugin_enabled("trovato_audit_log").await;
+        let item_type = fresh_type(app).await;
+        let (source_author, _) = user_holding(app, "b306auditauthor", &[]).await;
+        let (actor_id, _) = user_holding(app, "b306auditactor", &["administer content"]).await;
+        let file_id = managed_file(app, source_author).await;
+        let source_id = source_item(app, &item_type, source_author, file_id).await;
+
+        let actor = admin(actor_id);
+        let clone = app
+            .state
+            .items()
+            .clone_item(source_id, &actor, false)
+            .await
+            .expect("clone the item");
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(clone.id)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT action, details FROM audit_log WHERE entity_type = 'item' AND entity_id = $1 \
+             AND action = 'clone' ORDER BY created",
+        )
+        .bind(clone.id.to_string())
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "exactly one clone audit row");
+        assert_eq!(
+            rows[0].1.get("source_id").and_then(|v| v.as_str()),
+            Some(source_id.to_string()).as_deref()
+        );
+    });
+}
+
+/// With `with_translations`, every translation of the source is copied onto
+/// the clone with its own title prefixed; without it, none are.
+#[test]
+fn with_translations_copies_every_translation_prefixed() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let (source_author, _) = user_holding(app, "b306translauthor", &[]).await;
+        let (actor_id, _) = user_holding(app, "b306translactor", &["administer content"]).await;
+        let file_id = managed_file(app, source_author).await;
+        let source_id = source_item(app, &item_type, source_author, file_id).await;
+
+        app.state
+            .items()
+            .save_translation(
+                source_id,
+                "it",
+                "Titolo originale",
+                &serde_json::json!({ "field_body": { "value": "Corpo originale" } }),
+                &admin(source_author),
+            )
+            .await
+            .expect("save a translation");
+
+        let actor = admin(actor_id);
+
+        // Without with_translations: none copied.
+        let bare_clone = app
+            .state
+            .items()
+            .clone_item(source_id, &actor, false)
+            .await
+            .expect("clone without translations");
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(bare_clone.id)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+        let bare_translations = app
+            .state
+            .items()
+            .list_translations(bare_clone.id)
+            .await
+            .unwrap();
+        assert!(bare_translations.is_empty());
+
+        // With with_translations: the "it" translation is copied, title
+        // prefixed in its own language.
+        let full_clone = app
+            .state
+            .items()
+            .clone_item(source_id, &actor, true)
+            .await
+            .expect("clone with translations");
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(full_clone.id)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+        let translations = app
+            .state
+            .items()
+            .list_translations(full_clone.id)
+            .await
+            .unwrap();
+        assert_eq!(translations.len(), 1);
+        assert_eq!(translations[0].0, "it");
+        assert_eq!(translations[0].1, "Copy of Titolo originale");
+    });
+}
+
+/// Cloning refuses, and writes nothing, when the acting user lacks view
+/// access to the source: the clone permission alone is not enough.
+#[test]
+fn clone_refuses_without_view_access_to_the_source_and_writes_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let (source_author, _) = user_holding(app, "b306denyauthor", &[]).await;
+        let file_id = managed_file(app, source_author).await;
+        // An unpublished item: "view" falls through to role permissions,
+        // which the acting user below holds none of.
+        let source_id = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: item_type.clone(),
+                    title: "Hidden source".to_string(),
+                    author_id: source_author,
+                    status: Some(0),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({
+                        "field_body": { "value": "Hidden body" },
+                        "field_file": file_id.to_string(),
+                    })),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(source_author),
+            )
+            .await
+            .expect("create hidden source")
+            .id;
+
+        let (actor_id, _) = user_holding(
+            app,
+            "b306denyactor",
+            &[&format!("clone {item_type} content")],
+        )
+        .await;
+        let actor = UserContext::authenticated(
+            actor_id,
+            vec![format!("clone {item_type} content")],
+        );
+
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE type = $1")
+            .bind(&item_type)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+
+        let result = app.state.items().clone_item(source_id, &actor, false).await;
+        assert!(result.is_err(), "clone must refuse without view access");
+
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE type = $1")
+            .bind(&item_type)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "a refused clone writes nothing");
+    });
+}
+
+async fn body_string(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    String::from_utf8_lossy(&bytes).replace("&#x2F;", "/")
+}
+
+fn input_value(html: &str, name: &str) -> Option<String> {
+    let needle = format!(r#"name="{name}""#);
+    let at = html.find(&needle)?;
+    let start = html[..at].rfind('<')?;
+    let end = at + html[at..].find('>')?;
+    let tag = &html[start..end];
+    let vat = tag.find(r#"value=""#)? + 7;
+    let vend = tag[vat..].find('"')? + vat;
+    Some(tag[vat..vend].to_string())
+}
+
+/// The route GET /admin/content/{id}/clone shows the confirmation form, with
+/// the translations checkbox only when the source has a translation, and
+/// POST creates the draft and redirects to its edit form. A viewer with
+/// neither `clone {type} content` nor `administer content` is forbidden.
+#[test]
+fn the_clone_route_confirms_then_redirects_to_the_new_drafts_edit_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let (source_author, _) = user_holding(app, "b306routeauthor", &[]).await;
+        let file_id = managed_file(app, source_author).await;
+        let source_id = source_item(app, &item_type, source_author, file_id).await;
+
+        let (_, admin_cookies) = user_holding(
+            app,
+            "b306routeadmin",
+            &["administer content", "access content"],
+        )
+        .await;
+
+        let get_response = app
+            .request_with_cookies(
+                Request::get(format!("/admin/content/{source_id}/clone"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &admin_cookies,
+            )
+            .await;
+        assert_eq!(get_response.status(), StatusCode::OK);
+        let html = body_string(get_response).await;
+        assert!(
+            !html.contains("with_translations"),
+            "no checkbox when the source has no translation: {html}"
+        );
+        let token = input_value(&html, "_token").expect("a csrf token");
+        let build_id = input_value(&html, "_form_build_id").expect("a form build id");
+
+        let post_body = format!(
+            "_token={}&_form_build_id={}&op=Clone",
+            urlencoding::encode(&token),
+            urlencoding::encode(&build_id),
+        );
+        let post_response = app
+            .request_with_cookies(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/content/{source_id}/clone"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(post_body))
+                    .unwrap(),
+                &admin_cookies,
+            )
+            .await;
+        assert!(
+            post_response.status().is_redirection(),
+            "{}",
+            post_response.status()
+        );
+        let location = post_response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            location.contains("/edit"),
+            "redirects to the new draft's edit form: {location}"
+        );
+        let new_id_str = location
+            .trim_start_matches("/admin/content/")
+            .trim_end_matches("/edit");
+        let new_id: Uuid = new_id_str.parse().expect("a uuid in the redirect");
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(new_id)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+
+        let (_, no_perm_cookies) = user_holding(app, "b306routedenied", &[]).await;
+        let refused = app
+            .request_with_cookies(
+                Request::get(format!("/admin/content/{source_id}/clone"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &no_perm_cookies,
+            )
+            .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    });
+}
