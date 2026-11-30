@@ -117,7 +117,7 @@ pub struct UpdateCommentRequest {
 ///   `tap_form_validate`), and the response is a redirect rather than JSON,
 ///   because the caller is a browser following a form submission. A site form
 ///   written before B83 posts its token in `_csrf` instead, which is accepted
-///   until 0.107.0 ([`LEGACY_CSRF_FIELD`]).
+///   until 0.107.0 (`LEGACY_CSRF_FIELD`).
 #[derive(Debug, Default)]
 pub struct CommentSubmission {
     /// Comment text.
