@@ -651,8 +651,10 @@ Each is a follow up; none is part of B458.
   the addresses it had.
 - **No content moderation transition.** An imported item's `status` is
   stored as given; on a moderated type its revisions carry no moderation
-  state, which reads as published or draft from the status, as for content
-  saved before the type was moderated.
+  state, which reads as the type's workflow's default state or its first
+  published state (`published` or `draft`, for the shipped `editorial`
+  workflow) from the status, as for content saved before the type was
+  moderated.
 - **No AI embeddings** are queued; the kernel's embed job runs on the next
   save of each item.
 - **No implicit deletes.** Records absent from the file are left as they are;

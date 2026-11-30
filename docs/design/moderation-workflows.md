@@ -1,0 +1,253 @@
+# Moderation workflows: configurable states and transitions
+
+Status: decided (B301). Builds on content moderation (B158).
+
+A moderated content type's items moved between exactly three states, Draft,
+Published and Archived, by exactly five transitions, all three compiled into
+the kernel (`content/moderation.rs`'s old `STATES` and `TRANSITIONS` tables)
+and enforced by a database check constraint on
+`item_revision.moderation_state`. A site that wanted a review step before
+publication, or a legal sign-off stage, could not add one without forking the
+kernel. This note decides where a workflow lives, what a state and a
+transition are, how a type is assigned one, what a save that names no state
+does, and what `config import` refuses.
+
+## 1. Where a workflow lives
+
+**Decision.** One site configuration variable, `moderation.workflows`, holds
+every workflow a site has defined:
+
+```yaml
+key: moderation.workflows
+value:
+  workflows:
+    - id: review
+      label: Review
+      default_state: draft
+      states:
+        - {id: draft, label: Draft, published: false, default_revision: false}
+        - {id: in_review, label: In review, published: false, default_revision: false}
+        - {id: approved, label: Approved, published: false, default_revision: false}
+        - {id: published, label: Published, published: true, default_revision: true}
+        - {id: archived, label: Archived, published: false, default_revision: true}
+      transitions:
+        - {id: submit, label: Submit, from: [draft], to: in_review}
+        - {id: approve, label: Approve, from: [in_review], to: approved}
+        - {id: publish, label: Publish, from: [approved], to: published}
+        - {id: archive, label: Archive, from: [published], to: archived}
+```
+
+The kernel parses it into a typed `ModerationWorkflow` (`content/moderation.rs`,
+beside the free functions it replaces): an id, a label, a `default_state`, an
+ordered list of `State` and a list of `Transition`. It is loaded through
+`ItemService`, read from Postgres on each use and not cached, exactly as the
+stage workflow is (`docs/design/stage-workflow.md`): a change to the variable
+is seen at once by every server, with no hook in the config storage,
+including a `config import` from another process. This is a second,
+independent variable from `workflow.editorial` (the stage workflow); see
+[section 6](#6-how-this-differs-from-the-stage-workflow) for why the two are
+not the same thing.
+
+A content type names which workflow its items use in its own settings:
+
+```yaml
+type: article
+settings:
+  moderation: true
+  moderation_workflow: review
+```
+
+`moderation` (a boolean) is unchanged from B158: it is what turns moderation
+on for a type at all, and is still what `ItemService::is_moderated` reads, so
+a previous release rolled back onto this data still reads every moderated
+type as moderated. `moderation_workflow` is new, and names a workflow by id;
+absent, it is `editorial`, the shipped workflow's id. A type names no workflow
+means `editorial`, not "no workflow": `moderation: true` alone is still
+`editorial`, the Draft/Published/Archived graph B158 shipped.
+
+`ItemService::moderation_workflow(item_type)` is the one place that resolves
+both: `None` when the type is not moderated; otherwise the workflow its
+settings name, read from `moderation.workflows`. A type naming a workflow
+that does not exist at run time uses `editorial` and logs a warning, the same
+as an unreadable variable does — both are `ModerationWorkflow::resolve`'s job,
+mirroring `Workflow::resolve` for the stage workflow: an operator finds out by
+the log, not by every write on that type failing.
+
+## 2. States and transitions
+
+A `State` is an id (at most 32 characters, matching `^[a-z][a-z0-9_]*$`), a
+label, and two flags:
+
+- **`published`**: whether an item in this state is shown to a holder of
+  `access content`. Exactly what `status = 1` meant before; `status` is now
+  derived from the state (`ModerationWorkflow::status_of`), not named
+  directly by a save.
+- **`default_revision`**: whether a save that reaches this state replaces the
+  item row — the one visitors see, what `item.current_revision_id` points
+  at — or, when the item is currently published, becomes a **forward
+  revision** instead: recorded as a new `item_revision`, left beside the
+  published one, with the item row and everything that reads it (the alias,
+  the search index, `tap_item_update`) untouched. This is exactly what Draft
+  meant in the shipped workflow (a save into Draft over a Published item
+  never touched the item row) generalized to any non-default-revision state:
+  `in_review` and `approved` in the example above are forward-revision states
+  too, so an editor's work in progress on a live item never goes live by
+  itself.
+
+  A forward revision is possible only when the *current* item is published:
+  saving a brand-new item, or editing one that is itself at a
+  non-default-revision state, is an ordinary save of the current revision.
+  Archived, in the shipped workflow, is `published: false, default_revision:
+  true`: archiving an item unpublishes it and still replaces the item row,
+  because there is nothing left published to protect.
+
+  A published state must also be a default-revision one:
+  `content::moderation::problems` refuses a state that claims to be visible
+  to visitors and also not what the item row holds, since those two claims
+  contradict each other.
+
+A `Transition` is an id (its permission's second-to-last word), a label, the
+states it leaves from (a list, since more than one state can reach the same
+target the same way — Draft and Published both reach Draft in the shipped
+workflow, Create New Draft), and the one state it arrives at. There is no
+"stay" transition implied by anything: a save that asks to remain on the
+state it is already on still needs a transition whose `from` and `to` are
+both that state, exactly as `docs/design/stage-workflow.md` decided for stage
+moves. The shipped `editorial` workflow's `create_new_draft` (`from: [draft,
+published], to: draft`) and `publish` (`from: [draft, published], to:
+published`) are what let an author keep saving a draft, or an editor keep
+publishing, without a bespoke "stay" rule.
+
+## 3. Permissions: derived, like a text format's
+
+**Decision.** A transition's permission is `use <workflow id> transition
+<transition id>`, derived from the stored workflows rather than listed in
+`KERNEL_PERMISSIONS` — the same pattern a stored text format's `use <format>`
+permission already follows (`routes::admin_user::grid_permissions`,
+`config_storage::yaml::known_permissions`). The shipped `editorial` workflow's
+five transition ids (`create_new_draft`, `publish`, `archive`,
+`archived_draft`, `archived_published`) are exactly Drupal's Editorial
+workflow's, so `use editorial transition publish` and the rest are unchanged
+for a migrated site; only where they live changed, from a compiled-in list to
+a value every transition of every stored workflow derives.
+
+`view latest version` (read access to a draft ahead of the published
+revision, and the moderated content list) stays in `KERNEL_PERMISSIONS`: every
+workflow needs it, whatever states and transitions it defines, so it is not
+workflow-specific the way a transition permission is.
+
+The permission grid (`/admin/people/permissions`) lists a derived permission
+under the provider "Moderation workflows", with a description naming the
+workflow and the transition by their labels. `config import`'s role
+validation (`validate_role_permissions`) accepts a derived permission the
+same way it accepts a plugin's declared one or a stored text format's; a role
+file and a new `moderation.workflows` variable may arrive in the same import,
+so a site does not have to import the workflow first and the role naming its
+permissions second.
+
+## 4. The write path
+
+`ItemService::create_moderated` and `update_moderated` resolve the type's
+workflow once and ask it, rather than naming Draft, Published or Archived:
+
+- **Create.** A new item starts at `default_state`. An explicit
+  `moderation_state` (or `status: 1`, mapped as below) names the transition's
+  target from `default_state`; `gate_transition` decides it, as before.
+- **Update.** The state of the item's latest revision (a draft ahead of the
+  published one, if there is one) is `from`. An explicit `moderation_state`
+  names `to` directly. A bare `status` change (what a plain publish/unpublish
+  toggle, or scheduled publishing's save, sends) maps to a target by the
+  current state and the status asked for:
+  - `status: 1` maps to the first published state, in workflow order, that
+    has a transition from `from`; if none is reachable, to the first
+    published state regardless, so the refusal names the pair actually
+    asked for (`from` to that state) rather than silently approving a
+    same-state transition the workflow happens to have for an unrelated
+    reason (a "create" self-transition, say).
+  - `status: 0` from a published state maps to the first non-published,
+    default-revision state (an "archive"-shaped one) reachable the same way,
+    or the first such state regardless if none is reachable.
+  - `status: 0` from anywhere else, or no `status` or `moderation_state` at
+    all, maps to `default_state`, or — naming nothing at all — the current
+    state if the user may stay there, the first they may reach if not.
+
+  Whatever the target, `gate_transition` decides it: the workflow must have a
+  transition from `from` to it, and the user (or the kernel's background
+  principal, which the permission check never applies to) must hold its
+  permission. A forward revision over a stage move is refused outright
+  (`WriteDenied::ForwardWithMove`): the stage move has no item row to land on
+  until the draft is published, where before it was silently accepted and
+  dropped.
+
+Scheduled publishing (`plugins/trovato_scheduled_publishing`) sends exactly
+`{"id", "status": 1}` through `save-item`, with no `moderation_state`; it is
+the bare `status: 1` case above, unchanged in shape, generalized in what it
+resolves to. An item sitting in a state the workflow has no path to publish
+from (nothing reaches a published state) is refused, the same as any other
+save a workflow's graph does not allow.
+
+## 5. `config import`
+
+A `moderation.workflows` value is checked twice, as the stage workflow's
+value is:
+
+- **`content::moderation::problems`**, the value's own rules: a transition
+  naming a state the workflow does not have; a workflow with no published
+  state; a `default_state` that is not one of its states; a state id longer
+  than 32 characters or not matching `^[a-z][a-z0-9_]*$`; a published state
+  that is not also a default-revision state; the same state id meaning
+  something different (a different `published` or `default_revision`) in two
+  workflows of the same value, since the moderated list and the dashboard
+  resolve a row's label by id alone, with no workflow attached.
+- **`config_storage::yaml::validate_moderation_workflows`**, what needs the
+  database and the rest of the import set: a content type, stored or
+  arriving in the same import, naming a workflow that is in neither the
+  incoming value nor already stored; and a workflow change that drops a state
+  some stored `item_revision` of a type using that workflow still holds — one
+  count query per removed state, scoped to the types using it, since nothing
+  in this feature rewrites a stored revision (`UPGRADING.md`).
+
+Either failure fails the whole import; nothing is written, as for every other
+`config import` rule.
+
+## 6. How this differs from the stage workflow
+
+A moderation workflow and the stage workflow (`docs/design/stage-workflow.md`)
+look similar — both are a configuration variable, resolved on read, validated
+at import, each move gated by a permission — and are deliberately kept
+separate:
+
+- **What moves.** The stage workflow moves `item.stage_id`, which internal
+  stage an item is on; a moderation workflow moves
+  `item_revision.moderation_state`, whether a revision is published, a draft
+  ahead of it, or something in between. An item has exactly one stage at a
+  time and independently one moderation state; the two combine (an item can
+  be on an internal stage and also Published, visible to anyone who may read
+  that stage) rather than one implying the other.
+- **States are strings, not rows.** A stage is a `category_tag` row with its
+  own id; a moderation state is a string inside the workflow value itself,
+  with no row of its own. A moderation workflow does not need one: unlike
+  stages, nothing else in the kernel references a moderation state by foreign
+  key, and a state's only properties (published, default-revision) live with
+  it in the same value a transition does.
+- **One stage workflow, many moderation workflows.** `workflow.editorial`
+  names the one graph every stage move checks, site-wide. `moderation.workflows`
+  holds every moderation workflow the site has, and a content type picks one
+  by id; two types can use different ones.
+- **No "no workflow" state.** With no `workflow.editorial` configured, only an
+  administrator moves a stage. A moderated type always has a workflow: the
+  type's own `moderation_workflow` setting, or `editorial` if it names none,
+  which exists because the migration seeds it.
+
+## 7. Contract
+
+- The `moderation.workflows` variable, `ModerationWorkflow` and its derived
+  permissions, the content type form's workflow select, and
+  `WriteDenied::ForwardWithMove`: additive.
+- Dropping `item_revision_moderation_state_check`: a contract change, carrying
+  the marker naming the release whose code stopped relying on the database
+  refusing a value outside `draft`/`published`/`archived` — every write path
+  only ever stores one of the resolved workflow's own states, so nothing
+  already written needed to change, and nothing after this release relies on
+  the constraint to catch a bug.
+- Permission names: unchanged for a site that keeps `editorial`.
