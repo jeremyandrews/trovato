@@ -74,10 +74,11 @@ blocks once the replacement exists.
    `trovato queue-runner`; `plugin-queue.md` lost its SQL.
 2. G2 (`embed_policy`): done in Part 3, on the search settings page;
    `plugin-queue.md` lost its other SQL block.
-3. A guard in `./scripts/pre-commit-check.sh` (or the docs lint it calls)
-   that fails on a writing SQL statement or a `psql` command in user facing
-   Markdown, with an allow list (this document's "Reviewed, left alone"
-   table, machine-readable) for the cases above that are staying.
+3. A guard: done in Part 5. `./scripts/pre-commit-check.sh` runs
+   `scripts/docs-no-sql-check.sh`, which fails on a writing SQL statement or
+   a `psql` command in user facing Markdown. The lines that stay (this
+   document's "Reviewed, left alone" table) are in
+   `scripts/docs-no-sql-allowlist.txt`, each with its reason.
 
 G3 and G4 were done in Part 4 as `trovato mail` commands. G5 stays a note:
 the tutorial no longer asks for the outbox count, so no doc points at SQL
