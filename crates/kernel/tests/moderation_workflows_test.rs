@@ -175,6 +175,33 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
     });
 }
 
+/// Hold the same advisory lock `merge_workflow` uses, for the duration of
+/// `work`: a read-then-overwrite of `moderation.workflows` that goes through
+/// `config import` rather than `merge_workflow` (a hand-built value that
+/// embeds whatever is currently stored) still needs the lock, or a
+/// concurrently running test's own merge or import can be read past and then
+/// overwritten away. A session-level lock, not a transaction-scoped one,
+/// since the read and `import_config`'s write are separate statements (and
+/// `import_config` opens its own connections), so there is no one
+/// transaction to scope an `xact_lock` to.
+async fn with_workflows_lock<T>(pool: &PgPool, work: impl std::future::Future<Output = T>) -> T {
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("acquire a connection for the workflows lock");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(WORKFLOWS_MERGE_LOCK)
+        .execute(&mut *conn)
+        .await
+        .expect("take the workflows lock");
+    let result = work.await;
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(WORKFLOWS_MERGE_LOCK)
+        .execute(&mut *conn)
+        .await;
+    result
+}
+
 /// A moderated content type named `type_name`, assigned to workflow
 /// `workflow_id`, removed (with its items) when the test ends.
 async fn make_type(app: &TestApp, type_name: &str, workflow_id: &str) {
@@ -458,24 +485,27 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
         });
 
         let dir = TempConfigDir::new("import_ok");
-        let existing = current_workflows(&app.db).await;
-        dir.write(
-            &format!("variable.moderation_workflows_{suffix}.yml"),
-            &workflows_yaml(&workflow_id, &existing),
-        );
-        dir.write(
-            &format!("item_type.{type_name}.yml"),
-            &item_type_yaml(&type_name, &workflow_id),
-        );
+        with_workflows_lock(&app.db, async {
+            let existing = current_workflows(&app.db).await;
+            dir.write(
+                &format!("variable.moderation_workflows_{suffix}.yml"),
+                &workflows_yaml(&workflow_id, &existing),
+            );
+            dir.write(
+                &format!("item_type.{type_name}.yml"),
+                &item_type_yaml(&type_name, &workflow_id),
+            );
 
-        trovato_kernel::config_storage::yaml::import_config(
-            app.config_storage().as_ref(),
-            &app.db,
-            dir.path(),
-            false,
-        )
-        .await
-        .expect("importing a valid workflow and type must succeed");
+            trovato_kernel::config_storage::yaml::import_config(
+                app.config_storage().as_ref(),
+                &app.db,
+                dir.path(),
+                false,
+            )
+            .await
+            .expect("importing a valid workflow and type must succeed");
+        })
+        .await;
 
         let author = real(app, "b301imp", &[perm(&workflow_id, "create_draft")]).await;
         let item = create(app, &type_name, "Fresh import item", &author, None)
@@ -692,7 +722,13 @@ async fn get(app: &TestApp, cookies: &str, uri: &str, ip: &str) -> (StatusCode, 
 
 /// The `option` labels of the `moderation_state` select on `html`.
 fn moderation_option_labels(html: &str) -> Vec<String> {
-    let Some(at) = html.find(r#"name="moderation_state""#) else {
+    select_option_labels(html, "moderation_state")
+}
+
+/// The `option` labels of the select named `select_name` on `html`.
+fn select_option_labels(html: &str, select_name: &str) -> Vec<String> {
+    let needle = format!(r#"name="{select_name}""#);
+    let Some(at) = html.find(&needle) else {
         return Vec::new();
     };
     let end = at + html[at..].find("</select>").unwrap();
@@ -820,13 +856,18 @@ fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
 
         let (status, html) = get(app, &reviewer_cookies, "/admin/content/moderated", &ip).await;
         assert_eq!(status, StatusCode::OK);
+        // More than one workflow is in use on this shared database (editorial
+        // always is, from other fixtures), so the filter must label each
+        // option "Workflow: State" rather than the bare state label, which
+        // the two workflows could otherwise mean differently.
+        let state_filter_labels = select_option_labels(&html, "state");
         assert!(
-            html.contains("In review"),
-            "the unfiltered filter offers In review"
+            state_filter_labels.iter().any(|l| l == "Review: In review"),
+            "the unfiltered filter offers 'Review: In review', got {state_filter_labels:?}"
         );
         assert!(
-            html.contains("Approved"),
-            "the unfiltered filter offers Approved"
+            state_filter_labels.iter().any(|l| l == "Review: Approved"),
+            "the unfiltered filter offers 'Review: Approved', got {state_filter_labels:?}"
         );
 
         let revisions_path = format!("/item/{}/revisions", item.id);
@@ -1128,35 +1169,39 @@ fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
 
         // Replace the workflow, keeping every other stored workflow intact,
         // with a version that has dropped the `approved` state.
-        let mut workflows = current_workflows(&app.db).await;
-        for w in &mut workflows {
-            if w.get("id").and_then(|v| v.as_str()) == Some(wf.as_str())
-                && let Some(states) = w.get_mut("states").and_then(|s| s.as_array_mut())
-            {
-                states.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some("approved"));
-            }
-            if w.get("id").and_then(|v| v.as_str()) == Some(wf.as_str())
-                && let Some(transitions) = w.get_mut("transitions").and_then(|t| t.as_array_mut())
-            {
-                transitions.retain(|t| {
-                    t.get("to").and_then(|v| v.as_str()) != Some("approved")
-                        && !t
-                            .get("from")
-                            .and_then(|f| f.as_array())
-                            .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("approved")))
-                });
-            }
-        }
         let dir = TempConfigDir::new("orphan");
-        dir.write(
-            "variable.orphan.yml",
-            &serde_yml::to_string(&json!({
-                "key": moderation::WORKFLOWS_KEY,
-                "value": { "workflows": workflows },
-            }))
-            .unwrap(),
-        );
-        let message = import_fails(app, &dir).await;
+        let message = with_workflows_lock(&app.db, async {
+            let mut workflows = current_workflows(&app.db).await;
+            for w in &mut workflows {
+                if w.get("id").and_then(|v| v.as_str()) == Some(wf.as_str())
+                    && let Some(states) = w.get_mut("states").and_then(|s| s.as_array_mut())
+                {
+                    states.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some("approved"));
+                }
+                if w.get("id").and_then(|v| v.as_str()) == Some(wf.as_str())
+                    && let Some(transitions) =
+                        w.get_mut("transitions").and_then(|t| t.as_array_mut())
+                {
+                    transitions.retain(|t| {
+                        t.get("to").and_then(|v| v.as_str()) != Some("approved")
+                            && !t
+                                .get("from")
+                                .and_then(|f| f.as_array())
+                                .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("approved")))
+                    });
+                }
+            }
+            dir.write(
+                "variable.orphan.yml",
+                &serde_yml::to_string(&json!({
+                    "key": moderation::WORKFLOWS_KEY,
+                    "value": { "workflows": workflows },
+                }))
+                .unwrap(),
+            );
+            import_fails(app, &dir).await
+        })
+        .await;
         assert!(
             message.contains("approved") && message.contains("stored revision"),
             "{message}"
