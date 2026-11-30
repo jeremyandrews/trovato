@@ -50,6 +50,16 @@ Content-Type: application/json
 The `Set-Cookie` header contains the session ID. Include `credentials: "include"`
 in fetch requests to send it cross-origin (requires specific CORS origins).
 
+### CSRF Tokens
+
+A request signed in by session cookie that changes something (any method but
+`GET` and `HEAD`) carries a CSRF token in an `X-CSRF-Token` header. A page gives
+its scripts one in `<meta name="csrf-token">`. Tokens are single use, so every
+answer to a request whose header token was accepted, an error answer included,
+carries the next one in its own `X-CSRF-Token` header; send that one next.
+`Trovato.fetch` in `static/js/trovato.js` does both. A request authenticated by
+a bearer token needs no CSRF token.
+
 ### Bearer Tokens
 
 For external frontends, Bearer tokens avoid cookie/CORS complexity.
@@ -319,6 +329,9 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 
 The one JSON search: `/api/search` is its deprecated alias. An empty `q`
 answers an empty page.
+
+Needs `search content` and `access content`; what it returns and counts is in
+[admin-permissions.md](admin-permissions.md#search).
 
 **Response (200):**
 ```json

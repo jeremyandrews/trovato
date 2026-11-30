@@ -87,8 +87,7 @@
       '&limit=10';
     if (targetType === 'category_term') url += context(input);
 
-    fetch(url, { credentials: 'same-origin' })
-      .then(function (r) { return r.json(); })
+    Trovato.fetchJson(url)
       .then(function (page) {
         callback(Array.isArray(page) ? page : ((page && page.data) || []));
       })

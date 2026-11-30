@@ -1,301 +1,172 @@
-# Part 4: The Editorial Engine
+# Part 4: The editorial engine
 
-Part 3 gave Ritrovo its visual identity. Part 4 gives it editorial discipline.
+At the end of Part 2 thousands of conferences sat on Incoming, where no visitor
+can see them. Now you give the site people with different jobs: an editor who
+checks a conference and moves it on, and a publisher who decides
+what goes public. You move a conference from Incoming to Live by those two
+people, and you set the site up so an editor's fix to a public conference waits
+as a draft until the publisher has read it. Every change leaves a revision you
+can compare and revert, and an entry in the audit log.
 
-With 5,000+ conferences flowing in from the importer, someone needs to review them before they go live. You need users who can log in, roles that control who can do what, stages that separate incoming content from published content, workflows that enforce review steps, and revision history so no edit is ever lost.
+| | |
+| :- | :- |
+| You need | Part 2 finished (Part 3 is not needed for this part) |
+| Kernel | `ghcr.io/jeremyandrews/trovato:nightly-cad74d6` |
+| Ritrovo | `jeremyandrews/ritrovo` at `f48b9a10ea42b81746d2665500c578d8345ec7a1` |
+| Time | about 40 minutes |
 
-By the end of this part, Ritrovo will have multi-user authentication, five roles from anonymous to admin, three editorial stages with enforced transitions, full revision tracking, and an admin interface with filters and bulk operations.
+You switch between four accounts in this part. Sign-in is limited to five
+attempts a minute from one address, so a sixth quick sign-in answers "Too many
+requests" and asks you to wait 60 seconds. Use a separate browser profile (or
+a different browser) for each account, and keep one private window, signed in
+as nobody, for the visitor.
 
-**Start state:** Single admin user, everything on Live stage, no access control.
-**End state:** Multiple users, role-based permissions, three-stage editorial workflow, revision history, and efficient admin content management.
+## Step 1: People and roles
 
-> **Where this configuration lives now.** The `conference` and `speaker` types,
-> the topic category and its terms, the Gather queries, the roles, the stages, the
-> tiles, the menu links and the aliases are Ritrovo's content model, and they moved
-> to the Ritrovo repository in
-> [jeremyandrews/ritrovo#11](https://github.com/jeremyandrews/ritrovo/pull/11),
-> merged as `3322075`. The set lives there at `demo/config/`, and that copy is the
-> one being developed against the design brief.
->
-> The copy under `docs/tutorial/config/` stays, is still shipped in the released
-> image, and is still what the commands in this part import, so everything below
-> works as written. The two copies have already diverged, and this one is not the
-> one that will be corrected. This part will be rewritten against the Ritrovo set;
-> until it is, treat `docs/tutorial/config/` as a frozen snapshot rather than a
-> model to copy.
+Sign in as `admin` and open **People > Users** (`/admin/people`), then **Add
+user** (`/admin/people/add`). Create the first account:
 
----
+| Field | Value |
+| :- | :- |
+| Username | `editor_alice` |
+| Email | `editor_alice@ritrovo.example` |
+| Password | `ritrovo-editor-demo` |
+| Active | ticked |
+| Roles | `editor` |
 
-## Step 1: Users & Authentication
+Click **Create user**. The users list opens with the new row, status Active.
+There is no confirmation message. The kernel creates the account active even if
+you leave **Active** unticked, so to block an account, edit it after you create
+it.
 
-Trovato already has a user system -- you created an admin account during the installer in Part 1. This step explores the full authentication architecture and creates test users for the editorial workflow.
+![The add-user form, with one checkbox per role](images/part-04/people-add.png)
 
-### The User Model
+The passwords are the ones Ritrovo's `scripts/demo-users.sh` gives its demo
+accounts. Create `publisher_bob` (`ritrovo-publisher-demo`) and `viewer_carol`
+(`ritrovo-viewer-demo`) the same way, with no role ticked. Then give each a role
+two other ways, so you have seen all three.
 
-Users in Trovato are stored in the `users` table with:
+For Bob, use the account's edit form: click **Edit publisher_bob** in the list,
+tick **publisher**, and click **Save changes**.
 
-- **UUID** identifier (UUIDv7, time-sortable like items)
-- **Name** (`name` column) -- unique username, used for login
-- **Email** (`mail` column) -- unique, used for account recovery
-- **Password hash** (`pass` column) -- Argon2id with RFC 9106 parameters (m=65536 KiB, t=3 iterations, p=4 parallelism)
-- **Admin flag** (`is_admin`) -- superuser bypass for all permission checks
-- **Status** -- 1=active, 0=blocked
-- **Roles** -- assigned via `user_roles` join table (many-to-many with `roles`)
-- **Consent tracking** -- `consent_given`, `consent_date`, `consent_version`, `data_retention_days` for GDPR compliance (nullable -- consent collection is plugin territory; the kernel stores the result)
-- **Data** -- JSONB extension field for profile information
+For Carol, use the command line:
 
-### Session Architecture
+```bash
+docker exec ritrovo-kernel ./trovato user role-add viewer_carol viewer
+```
 
-When a user logs in:
+```text
+User 'viewer_carol' now has role 'viewer'.
+Running servers have dropped their cached copies; the next request reads the database.
+```
 
-1. The kernel verifies the password against the Argon2id hash.
-2. A new session is created in Redis with an HttpOnly, Secure cookie.
-3. The session ID is **cycled** (regenerated) to prevent session fixation attacks -- if an attacker obtained a session cookie before login, it becomes invalid.
-4. The user's ID is stored in the session (`SESSION_USER_ID`).
+`./trovato user roles viewer_carol` lists a user's roles. All three ways write
+the same row, and the audit log records each (Step 6).
 
-Sessions expire after inactivity (configurable via `SESSION_TTL`). Logout is always a POST request (never GET) with CSRF protection, preventing logout CSRF attacks.
+![The users list with the three new accounts, all Active, and attendee_dan, who signs up in Part 6](images/part-04/people-list.png)
 
-### Password Requirements
+The roles came from Ritrovo's configuration in Part 2, one file per role in
+`demo/config/`. **People > Roles** (`/admin/people/roles`) lists them with a
+count of permissions and members: `editor` 13, `publisher` 17, `viewer` 2.
 
-- Minimum 12 characters (do not reduce this -- it is a security baseline)
-- Argon2id with RFC 9106 recommended parameters
-- No maximum length (within reason -- the hash function normalizes input)
+![The roles page as it ends up once Step 4 and later parts add permissions: each role's permission and member counts](images/part-04/roles.png)
 
-### Enabling Registration
-
-By default, Trovato disables user registration. The tutorial config at `docs/tutorial/config/variable.allow_user_registration.yml` enables it:
+The editor role holds `edit any content` but not
+`publish content`. The publisher role adds the permissions that make something
+public or remove it:
 
 ```yaml
-key: allow_user_registration
-value: true
+id: 0193a5a0-0002-7000-8000-000000000003
+name: publisher
+created: "2026-01-01T00:00:00Z"
+permissions:
+- access administration pages
+- administer comments
+- access content
+- search content
+- create content
+- edit own content
+- edit any content
+- delete any content
+- publish content
+- access files
+- administer files
+- administer categories
+- use filtered_html
+- use ai assistant
+- view ai usage
+- use full_html
+- view own profile
 ```
 
-Import it:
+The viewer holds `access content` and `search content`, the same as a visitor.
 
-```bash
-cargo run --release --bin trovato -- config import docs/tutorial/config
-```
+**People > Permissions** (`/admin/people/permissions`) is the whole grid: one
+row per permission, one column per role. The **Declared by** column says where
+each permission comes from: "Kernel", or the plugin that declares it in its
+`tap_perm`, such as `ritrovo_access` or `trovato_content_locking`. Saving the
+grid changes only the rows it shows.
 
-### Creating Test Users
+![The top of the permission grid as it is after Step 4: the Declared by column and one column per role, editor, publisher and viewer among them](images/part-04/permissions.png)
 
-For the editorial workflow demonstration, create three test users with different roles. Register via the form at `/user/register` or via curl:
+The comments at the top of Ritrovo's `editor`, `publisher` and `viewer` role
+files say no role can hold a plugin's permission, because the kernel does not
+dispatch `tap_perm`. That is out of date: the grid lists them, and a role can be
+granted any of them.
 
-```bash
-# Get the registration form and extract CSRF token
-rm -f /tmp/trovato-register.txt
-REG_PAGE=$(curl -s -c /tmp/trovato-register.txt http://localhost:3000/user/register)
-CSRF=$(echo "$REG_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
+For someone who may change permissions, such as `admin`, every admin page has a
+**Who can do this?** link at the foot. It names the
+permission the page needs and the roles that hold it. For the permission grid
+it says that the page needs "administer users" and that no role holds it, so
+only site administrators may open it.
 
-# Register editor_alice
-curl -s -b /tmp/trovato-register.txt -c /tmp/trovato-register.txt \
-  -X POST http://localhost:3000/user/register \
-  -d "username=editor_alice&mail=alice@example.com&password=tutorial-editor1&confirm_password=tutorial-editor1&_token=$CSRF" \
-  | grep -o 'Registration successful'
-# Expect: Registration successful
-```
+![Who can do this? for the permission grid](images/part-04/who-can.png)
 
-Repeat for `publisher_bob` and `viewer_carol`, fetching a fresh CSRF token each time. Note: the registration endpoint has a rate limit of 3 per hour per IP — clear the Redis key `rate:register:unknown` between registrations if needed.
+None of these roles can create a conference with the kernel's own add form.
+That needs `create conference content`, a permission `ritrovo_importer`
+declares and no Ritrovo role holds, so only the administrator can. People send
+conferences in through Ritrovo's submission form instead, in Part 5.
 
-[<img src="images/part-04/registration-page.png" width="600" alt="The user registration form with username, email, and password fields">](images/part-04/registration-page.png)
+## Step 2: Stages
 
-Users are created in **inactive** status pending email verification. Since there is no mail server in the tutorial, activate them via SQL:
+Open **Configuration > Stages** (`/admin/structure/stages`):
 
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "UPDATE users SET status = 1 WHERE name IN ('editor_alice', 'publisher_bob', 'viewer_carol');"
-```
+![The four stages, with the number of items on each](images/part-04/stages.png)
 
-### Login and Logout
+| Label | Visibility | Weight | In use by |
+| :- | :- | :- | :- |
+| Incoming | internal | 0 | about 5,650 items |
+| Curated | internal | 5 | 6 items |
+| Legal Review | internal | 7 | nothing |
+| Live | public | 10 | the rest, plus aliases, menu links and tiles |
 
-Login via `POST /user/login` establishes a session:
+A stage is where an item sits in the editorial flow. Live is the one public
+stage. An internal stage is visible only to signed-in people the site lets in.
 
-```bash
-rm -f /tmp/trovato-alice.txt
-LOGIN_PAGE=$(curl -s -c /tmp/trovato-alice.txt http://localhost:3000/user/login)
-CSRF=$(echo "$LOGIN_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
+Try it. On `/admin/content`, type `Garden City RubyConf` in **Title contains**,
+click **Filter**, and click its title. The title opens the edit form; click the
+form's **View** tab. It is an imported conference from 2015, on Incoming. Copy
+the address, now `/item/` and an id, and open it in a private window: "Page not
+found". The kernel answers 404 rather than 403, so a visitor cannot tell an
+unpublished conference from one that was never there.
 
-curl -s -b /tmp/trovato-alice.txt -c /tmp/trovato-alice.txt \
-  -X POST http://localhost:3000/user/login \
-  -d "username=editor_alice&password=tutorial-editor1&_token=$CSRF" \
-  -o /dev/null -w "%{http_code}"
-# Expect: 303 (redirect to homepage or dashboard)
-```
+Open the same address as `viewer_carol`: also not found. As `editor_alice` or
+`publisher_bob` it opens. The kernel decides in this order:
 
-The page template's user menu now shows the username, "My Account", and a "Logout" button (which submits a POST form with CSRF token).
+1. An administrator sees everything.
+2. A visitor who is not signed in never sees an item on an internal stage.
+3. A published item on Live is visible to anyone with `access content`.
+4. Otherwise the plugins have their say. Ritrovo's `ritrovo_access` lets
+   anyone holding `edit any content` see Incoming and Curated, and refuses
+   everyone else.
 
-[<img src="images/part-04/login-page.png" width="600" alt="The Trovato login page with username and password fields">](images/part-04/login-page.png)
+An item's published flag and its stage are separate. Every imported conference
+is published; the stage is what keeps Incoming private.
 
-### User Profile
+## Step 3: The workflow
 
-Logged-in users can manage their account at `/user/profile`. This page shows the profile edit form (name, email, timezone) and a password change form. It requires authentication -- unauthenticated requests redirect to `/user/login`.
-
-### Verify
-
-```bash
-# Confirm users exist
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT name, mail FROM users WHERE name IN ('editor_alice', 'publisher_bob', 'viewer_carol');"
-# Expect: three rows
-```
-
-<details>
-<summary>Under the Hood: Rate Limiting and Account Security</summary>
-
-The login endpoint implements rate limiting to prevent brute-force password attacks. After too many failed attempts from the same IP or for the same account, the endpoint returns temporary lockout responses.
-
-The kernel also:
-- Never reveals whether a username exists (login errors say "Invalid username or password" for both cases)
-- Stores only the Argon2id hash, never the plaintext password
-- Cycles the session ID after every authentication state change (login, logout, role change)
-- Uses `HttpOnly` and `SameSite=Lax` cookie attributes to prevent XSS-based session theft
-
-</details>
-
----
-
-## Step 2: Roles & Permissions
-
-With users in place, the next step is controlling what each user can do. Trovato uses a role-based permission system where roles are assigned to users and permissions are assigned to roles.
-
-### Built-in Roles
-
-Every Trovato installation has three implicit roles:
-
-| Role | Assigned To | Key Permissions |
-|---|---|---|
-| **anonymous** | All unauthenticated visitors | `access content` (view Live items) |
-| **authenticated** | All logged-in users | `access content` |
-| **administrator** | Users with the admin flag | All permissions (superuser) |
-
-These roles exist automatically -- you don't need to create them.
-
-### Custom Roles
-
-For the editorial workflow, Ritrovo needs three additional roles:
-
-| Role | Purpose | Key Permissions |
-|---|---|---|
-| **viewer** | Can view content on all editorial stages | `access content`, `view incoming conferences`, `view curated conferences` |
-| **editor** | Reviews and curates content | Viewer permissions + `create content`, `edit own content`, `edit any content`, `access files`, `use filtered_html`, `edit conferences` |
-| **publisher** | Publishes content to Live | Editor permissions + `publish content`, `delete any content`, `administer files`, `use full_html`, `publish conferences` |
-
-The role definitions live in `docs/tutorial/config/`, one `role.{uuid}.yml` file each; `docs/tutorial/config/README.md` maps the UUIDs to `viewer`, `editor` and `publisher`. `config import` creates the roles **and grants their permissions**: each file declares a `permissions` list, and the import applies exactly that set. The one exception is a permission a plugin declares, such as `ritrovo_access`'s `view incoming conferences` in Part 5: the kernel cannot enumerate a plugin's permissions, so those are granted at `/admin/people/permissions` once the plugin is enabled. Each role file names which of its permissions are in that position.
-
-[<img src="images/part-04/roles-admin.png" width="600" alt="The roles administration page showing the list of defined roles">](images/part-04/roles-admin.png)
-
-Note that the `view incoming conferences`, `view curated conferences`, `edit conferences`, and `publish conferences` permissions are declared by the `ritrovo_access` plugin (installed in Part 5). They must be added to role permissions after that plugin is installed. The role YAML files document the final intended state including these permissions.
-
-### Assigning Roles to Test Users
-
-There is no admin UI for assigning roles to users — the `/admin/people` list does not have an Edit action with role checkboxes. Instead, assign roles directly via SQL:
-
-```sql
--- Assign editor role to editor_alice
-INSERT INTO user_roles (user_id, role_id)
-SELECT u.id, r.id FROM users u, roles r
-WHERE u.name = 'editor_alice' AND r.name = 'editor';
-
--- Assign publisher role to publisher_bob
-INSERT INTO user_roles (user_id, role_id)
-SELECT u.id, r.id FROM users u, roles r
-WHERE u.name = 'publisher_bob' AND r.name = 'publisher';
-
--- Assign viewer role to viewer_carol
-INSERT INTO user_roles (user_id, role_id)
-SELECT u.id, r.id FROM users u, roles r
-WHERE u.name = 'viewer_carol' AND r.name = 'viewer';
-```
-
-> **Note:** At this point the viewer role only has `access content` — functionally identical to bare `authenticated`. The viewer role becomes meaningful in Part 5 when the `ritrovo_access` plugin is installed and `view incoming conferences` / `view curated conferences` are assigned. Creating the role now ensures viewer_carol has the right role binding before those permissions are added.
-
-### Permission Model
-
-Permissions in Trovato are strings like `"access content"`, `"edit any content"`, `"use filtered_html"`. Plugins declare permissions via the `tap_perm` tap. The kernel aggregates permissions from all enabled plugins and maps them to roles.
-
-[<img src="images/part-04/permissions-matrix.png" width="600" alt="The permissions matrix showing roles across columns and permissions down rows">](images/part-04/permissions-matrix.png)
-
-When the kernel checks whether a user can perform an action:
-
-1. It loads the user's roles (implicit + assigned).
-2. For each role, it checks whether the role has the required permission.
-3. If any role grants the permission, the user can proceed.
-
-For items specifically, the access check is layered:
-
-1. **Admin bypass:** `is_admin` users always have access.
-2. **Stage visibility:** If the item is on an internal stage (Incoming or Curated), anonymous users are denied immediately. The "published view" shortcut (step 3) is skipped for internal stages.
-3. **Published view:** For items on public stages, anyone with `"access content"` can view published items.
-4. **Plugin hook:** `tap_item_access` lets plugins return **Grant**, **Deny**, or **Neutral**. The kernel passes the user's permissions, authentication status, and the item's stage info to plugins so they can make informed decisions. Any Deny = denied. Any Grant with no Deny = allowed.
-5. **Role-based fallback:** The kernel checks both generic and type-specific permission patterns: `"edit any content"`, `"edit any conference"`, `"edit own content"` (for the item's author), and `"edit conference content"`. Any match grants access.
-
-> **Note:** Admin pages (`/admin/*`) require `is_admin` — they are not accessible through role permissions. Editors and publishers use the item routes (`/item/{id}/edit`, `/item/{id}/revisions`) directly, not the admin UI.
-
-### Verify
-
-Log in as each user and confirm different access levels:
-
-```bash
-# As anonymous (no cookie jar) -- should see /conferences
-curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/conferences
-# 200
-
-# As admin -- should see /admin/content
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# 200
-
-# As editor_alice -- can edit items but not access admin pages
-# (log in as alice first, store cookie jar at /tmp/trovato-alice.txt)
-ID=$(psql -tA -c "SELECT id FROM item WHERE type = 'conference' LIMIT 1;")
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" http://localhost:3000/item/$ID/edit
-# 200
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# 403
-
-# As viewer_carol -- can view but not edit
-curl -s -b /tmp/trovato-carol.txt -o /dev/null -w "%{http_code}" http://localhost:3000/item/$ID/edit
-# 403
-```
-
----
-
-## Step 3: Stages & the Editorial Workflow
-
-Every item in Trovato has a `stage_id` that determines its visibility. Until now, all content has been on the **Live** stage (the well-known UUID `0193a5a0-0000-7000-8000-000000000001`), which means everything is publicly visible. The editorial workflow introduces two additional stages.
-
-### Three Stages
-
-| Stage | Visibility | Purpose |
-|---|---|---|
-| **Incoming** | Internal | New imports land here, invisible to the public |
-| **Curated** | Internal | Editor-reviewed content, ready for publisher approval |
-| **Live** | Public | Published content, visible to all visitors |
-
-"Internal" means only authenticated users with the right permissions can see items on that stage. The kernel denies anonymous users on internal stages before dispatching to any plugins. The `ritrovo_access` plugin (installed in Part 5) then checks whether authenticated users have the `view incoming conferences` or `view curated conferences` permissions.
-
-### How Stages Work
-
-Stages are stored as the `stage_id` column on the `item` table -- a foreign key to a stage definition. The kernel's Gather engine wraps every query with a stage visibility filter:
-
-- **Anonymous users** see only items where `stage_id` points to a Public stage.
-- **Viewers** (with `view incoming conferences` + `view curated conferences`) see items on all three tutorial stages.
-- **Editors** and **Publishers** inherit viewer permissions and also see all three stages, plus have additional editing/publishing capabilities.
-
-This filtering happens transparently in the SQL -- the Gather definition doesn't need to specify stage logic explicitly. The `stage_aware: true` flag in the Gather's definition JSON enables this behavior.
-
-### The Workflow Transition Graph
-
-Not all stage changes are valid. The editorial workflow defines which transitions are allowed:
-
-```
-incoming → curated     (requires: "edit any content")
-curated  → live        (requires: "publish content")
-live     → curated     (requires: "publish content")
-curated  → incoming    (requires: "edit any content")
-```
-
-An editor (who has `edit any content`) can move content between Incoming and Curated. A publisher (who has `publish content`) can promote content to Live or unpublish it. Invalid transitions (like Incoming → Live) are rejected by the kernel: a move is allowed only when a transition names exactly that pair and the user holds its permission, and with no workflow configured only an administrator moves items. `config import` refuses a transition that names a stage or a permission it cannot find, which is why the publish steps use the kernel's `publish content` rather than Part 5's `publish conferences`.
-
-The workflow is configured in `docs/tutorial/config/variable.workflow.editorial.yml`:
+One variable sets which stage an item may move to, and who may move it:
+`demo/config/variable.workflow.editorial.yml`:
 
 ```yaml
 key: workflow.editorial
@@ -319,304 +190,264 @@ value:
       label: "Demote to Incoming"
 ```
 
-### Import Pipeline and Stages
+The kernel enforces it. A user may move an item only along a transition whose
+permission they hold, and an administrator may move anything anywhere. Nothing
+goes from Incoming straight to Live, and no transition reaches Legal Review, so
+only the administrator can put an item there.
 
-When the `ritrovo_importer` plugin imports conferences from confs.tech, it creates items on the configured default stage. In a production setup, you would configure it to target the **Incoming** stage so that imported conferences are not publicly visible until an editor reviews and promotes them.
+### Alice promotes
 
-### Walking Through the Workflow
+Sign in as `editor_alice` and open **Content > Content** (`/admin/content`).
+Filter on `Garden City RubyConf` again and tick its row. Alice's **Bulk action**
+list offers one action, **Move selected to stage**. Choose it, choose
+**Curated** as the target stage, and click **Apply**:
 
-Here is the editorial lifecycle for a newly imported conference:
-
-1. **Importer creates conference** on the Incoming stage. It appears in `/admin/content` filtered by Incoming but is invisible on `/conferences`.
-
-2. **Editor reviews** -- `editor_alice` logs in, filters the content list by Incoming, opens a conference, reviews the data (title, dates, location, description), and promotes it to Curated.
-
-3. **Publisher approves** -- `publisher_bob` filters by Curated, verifies the conference meets quality standards, and promotes it to Live.
-
-4. **Public sees it** -- The conference now appears on `/conferences`, in search results, and at its pathauto alias.
-
-### Stage-Aware Gathers
-
-The five Gather queries from Part 2 all have `stage_aware: true`. Demonstrate the effect:
-
-```bash
-# Anonymous sees only Live conferences
-curl -s http://localhost:3000/api/v1/query/ritrovo.upcoming_conferences/execute | jq '.total'
-
-# An editor would see more results (Incoming + Curated + Live)
-# depending on their session and permissions
+```text
+Done: 1 item moved.
 ```
 
-### Stage-Aware Search
+![Alice's content list: the only bulk action she has is Move selected to stage](images/part-04/content-move-alice.png)
 
-Search is also stage-aware. An anonymous search for "rust" returns only Live conferences. An authenticated editor's search returns matches from all stages they can access.
+After a bulk action the list forgets its filter. Try a move she may not make:
+filter on `Garden City RubyConf` again, tick it and move it to **Live**.
 
-### Extensibility Demo: Adding a New Stage
-
-One of Trovato's strengths is that stages are configuration, not code. You can add a new stage without writing any Rust.
-
-To add a "Legal Review" stage between Curated and Live, you would:
-
-1. Create the stage. The tutorial's config set already contains one: the `legal_review` stage file listed in `docs/tutorial/config/README.md`, which `config import` applies as a `category_tag` row in the `stages` category plus a `stage_config` row with `visibility: internal`.
-2. Update `variable.workflow.editorial.yml` to replace the `curated → live` transition with `curated → legal_review` and `legal_review → live`, then re-import.
-
-No code changes, no plugin rebuild. The new workflow path works as soon as the config is imported and the stage exists in the database.
-
-Stages are imported via `config import` using `stage.{uuid}.yml` files, where the UUID is the stage's identity and the machine name lives in the file. The workflow variable is also importable.
-
-### Verify
-
-```bash
-# Check stages exist
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT ct.id, ct.label, sc.machine_name, sc.visibility
-      FROM stage_config sc
-      JOIN category_tag ct ON sc.tag_id = ct.id
-      ORDER BY ct.weight;"
+```text
+Error: 0 items moved. Failed: 1.
 ```
 
-<details>
-<summary>Under the Hood: Stage Visibility SQL</summary>
+The message does not say why: Curated to Live needs `publish content`, and Alice
+does not hold it.
 
-When a stage-aware Gather runs, the kernel wraps the query with a CTE that filters items by stage visibility:
+### Bob publishes
 
-```sql
-WITH visible_stages AS (
-    SELECT ct.id FROM category_tag ct
-    JOIN stage_config sc ON ct.id = sc.tag_id
-    WHERE sc.visibility = 'public'
-    -- For authenticated users with permissions, this also includes 'internal' stages
-)
-SELECT i.*
-FROM item i
-JOIN visible_stages vs ON i.stage_id = vs.id
-WHERE i.type = 'conference' AND i.status = 1
-ORDER BY i.fields->>'field_start_date' ASC
+An open edit form locks its item for three minutes (Step 5), so close a form you
+do not save before another account opens the same item.
+
+Sign in as `publisher_bob`, find the conference, and click **Edit Garden City
+RubyConf**. Near the foot of the form, **Move to stage** offers what Bob may do
+from Curated: **Stay on Curated**, **Incoming** or **Live**. Choose **Live** and
+click **Save**.
+
+![Move to stage on Bob's edit form for a Curated conference: Stay on Curated, Incoming and Live](images/part-04/edit-move-bob.png)
+
+```text
+Done: Conference Garden City RubyConf has been updated.
 ```
 
-The `visible_stages` CTE adapts based on the requesting user's permissions. Anonymous users see only Public stages. Editors see Internal and Public. This is the same mechanism that powers `load_for_view()` in the item handler -- the permission check is centralized.
+Reload the private window: the conference page now opens for a visitor. It does
+not appear on `/conferences`, because that list shows upcoming conferences and
+this one was in 2015.
 
-</details>
+Alice's form differs. On a Curated conference she sees **Stay on Curated** and
+**Incoming**; on a Live one there is no **Move to stage** at all, because no
+transition out of Live is hers. The edit form and the bulk action make the same
+check, and each move writes a revision and an audit entry like any other save.
 
----
+### Ritrovo's editorial screen
 
-## Step 4: Revision History
+Ritrovo has a screen of its own for this, at `/admin/content/editorial`. Open
+it as Bob and click the **Curated** tab:
 
-Every edit to an item creates a new row in the `item_revision` table. No data is ever overwritten -- you can always see what changed and when, and revert to any previous version.
+![Ritrovo's editorial queue as Bob, on the Curated tab](images/part-04/editorial-bob.png)
 
-### How Revisions Work
+It is a plain page with tabs per stage, a checkbox per conference and one button
+per move the viewer may make. It is not linked from the admin menu. You will
+not use it, because of what it leaves out:
 
-When an item is saved:
+- It lists the first 50 conferences on a stage, oldest start date first, with
+  no pager and no search. On Incoming that is always the same 2015 conferences,
+  so anything newer cannot be reached from it.
+- It changes the stage with a direct `UPDATE` on the item table, so a move there
+  writes no revision and no audit entry, and never changes the published flag.
+  A conference that is not published (Part 5's submissions) stays invisible
+  after "Publish to Live".
 
-1. The kernel snapshots the current state (title, fields, status, stage) into a new `item_revision` row.
-2. The `item.current_revision_id` pointer is updated to the new revision.
-3. The previous revision remains in the database, untouched.
+Its footnote about the kernel not dispatching `tap_perm` is out of date too.
+The bulk action and the edit form you used above reach every conference and
+write a revision and an audit entry for each move.
 
-Each revision records:
-- **Timestamp** -- When the edit was made
-- **Author** -- Who made the edit
-- **Log message** -- An optional description of the change (e.g., "Updated via admin UI", "Imported by ritrovo_importer")
-- **Change summary** and **AI-generated flag** -- Two columns reserved for a structured summary of what changed and for marking AI involvement. Nothing writes them yet: the change summary is empty and the flag holds its default on every revision. The compare page below works out what changed from the field snapshots instead.
-- **Full field snapshot** -- The complete `fields` JSONB at that point in time
-- **Retention days** -- Optional data lifecycle period; when set, a retention plugin can clean up expired content
+Ritrovo's `docker-compose.demo.yml` sets `CACHE_TTL_ITEMS=10` so that a move on
+this screen shows at once, a reason that no longer holds: at this kernel a
+plugin's SQL write to the item table makes every server drop its cached items
+within a quarter of a second.
 
-Revisions are immutable at the database level -- a PostgreSQL trigger prevents UPDATE operations on the `item_revision` table. Restoring a previous version creates a *new* revision with the old content, preserving the full audit trail.
+## Step 4: Fix a typo safely
 
-### Viewing Revision History
+### Every save is live
 
-The revision history page is at `/item/{id}/revisions`. You need to be logged in, to be able to view the item, and to be able to edit it: an editor holding `view any content` and `edit any content` reads it without being an administrator. Anyone who cannot view the item is told it does not exist; anyone who can view it but not edit it is refused. The page shows a table with:
+Sign in as Alice, find `RustConf 2027` on `/admin/content` (one of your three
+conferences from Part 1) and click **Edit RustConf 2027**. Change **City** from
+`Portland` to `Portland, Oregno`, with the typo. In **Revision log message**
+type `City: add the state`, then click **Save**.
 
-- Date and time of each revision, with a "current" badge on the latest
-- **Author** -- who saved it. A deleted account's revisions show the anonymous author, which is what account deletion reassigns them to
-- Title at that revision and its log message
-- A **Preview** link, and a **Revert** button on older revisions
-- Two columns of radio buttons, **From** and **To**, and a **Compare selected** button
+Load `/conferences/rustconf-2027` in the private window: the typo is already
+public. On this site, an editor's save goes straight to visitors.
 
-Reach it from the **Revisions** tab on the item's edit form, or the **Revisions** link in the admin content list.
+### Compare and revert
 
-[<img src="images/part-04/revision-history.png" width="600" alt="The revision history page showing a table of revisions with timestamps, titles, and revert buttons">](images/part-04/revision-history.png)
+Open the conference's **Revisions** tab (`/item/{id}/revisions`):
 
-### Preview
+![The revision history as it ends up after this part: every save of it, newest first, the Part 1 save at the bottom](images/part-04/revisions.png)
 
-**Preview** opens `/item/{id}/revisions/{revision}`: the revision's title and fields, rendered the way the item page renders them, with a note saying when and by whom it was saved and that it is not the current version, and links back to the history and to a compare with the current version. A preview changes nothing and runs no plugin view hooks.
+Each row is one save, newest first, with its date, author, title and log
+message. Alice's reads "City: add the state". If you did Part 3, its two saves
+(the speaker and the logo) are under hers, and the Part 1 save, "Created via
+admin UI", is at the bottom. The two radio columns pick two revisions; click
+**Compare selected**:
 
-### Compare
+![Compare revisions: the City row, Portland removed and the new value added](images/part-04/compare.png)
 
-Pick a **From** and a **To** revision and press **Compare selected**, or follow **Compare with current** from a preview. The compare page, `/item/{id}/revisions/compare?from=...&to=...`, lists the title and every field that was added, removed or changed between the two, older on the left whichever way round you picked them. Changed text is marked word by word (line by line for text over several lines); other values are shown as JSON, marked the same way. Fields that did not change are counted, not listed.
+The comparison shows each field that changed, the old value marked removed and
+the new one added, and counts the fields that did not change.
 
-The compare is worked out from the two revisions' field snapshots each time it is shown. It is held to the same access as the history page, and both the preview and the compare leave out any field you are not allowed to see, so a hidden field does not even show up as removed.
+Go back to the history and click **Revert to the revision of …** on the row
+under Alice's, the last save before the typo. It acts at once, with no
+confirmation and no message. A new row appears on
+top whose log reads `Reverted to revision` and the id of the one you picked,
+and the private window shows `Portland` again. A revert is a new save: the
+history keeps the typo, the fix and the revert.
 
-### Revert
+Imported conferences have no first revision, because the importer writes them
+with SQL. The first edit of one leaves nothing to revert to, so the
+history cannot bring back its original values.
 
-**Revert** creates a **new** revision with the content of the one you picked; it never deletes old revisions. It is held to the same edit access as saving the item: changing the published state needs `publish content`, and a revert that would change a field you may not edit is refused. After a revert, the revision history shows:
+### Turn on content moderation
 
-1. Original version
-2. Bad edit
-3. Revert (contains original version's data, with the log message "Reverted to revision ...")
+The kernel can keep an edit to a public item away from visitors until someone
+publishes it. This is content moderation, and you switch it on per content
+type.
 
-This means the "bad edit" is still in the history for auditing purposes. The `current_revision_id` simply points to the revert revision.
+As `admin`, open **Structure > Content types**, edit **Conference**, and in
+**Publishing options** tick **Moderate content of this type**:
 
-### Five Revision Scenarios
+> Items move between Draft, Published and Archived by transitions each role is
+> granted (use editorial transition …). A draft saved over a published item
+> waits beside it: visitors keep seeing the published version until the draft
+> is published.
 
-The Trovato design spec defines five key revision scenarios:
+Click **Save content type**. No Ritrovo role holds a moderation permission yet,
+and without one an editor cannot save a conference at all. Open **People >
+Permissions** and tick these boxes, then click **Save permissions**:
 
-1. **Basic revision** -- Edit a Live conference (change the description). The revision table gets a new row, and `current_revision_id` updates.
+| Permission | editor | publisher |
+| :- | :- | :- |
+| `use editorial transition create_new_draft` | ✓ | ✓ |
+| `use editorial transition publish` | | ✓ |
+| `view latest version` | ✓ | ✓ |
 
-2. **Revert** -- Make a bad edit (change title to "WRONG"), then revert to the previous revision. The title is restored, and the history shows three entries.
+`create_new_draft` lets a role save a draft, `publish` lets it make a draft the
+version visitors see, and `view latest version` lets it read a draft that is
+ahead of the published version.
 
-3. **Draft-while-live** -- A Live conference has a published version visible to the public. An editor creates a Curated draft with significant changes. The public still sees the Live version. Publishing the draft replaces the Live version.
+Moderation and stages are separate. A stage says where a conference is in the
+flow; moderation says which saved version of it visitors see.
 
-4. **Cross-stage field updates** -- The importer updates structured fields (dates, location) on a Live conference that also has a Curated draft. The kernel writes one revision, and the `tap_item_save` context includes `other_stage_revisions` so plugins are aware of the draft.
+### Alice saves a draft
 
-5. **Emergency unpublish** -- Set `active = false` on a Live conference's revision. The item immediately disappears from public Gathers and search without going through a stage transition. This is a safety valve for urgent content removal.
+As Alice, edit `RustConf 2027` again. The form has a new **Moderation state**
+box: "Current state: Published", and **Change to** offers only **Draft**. Set
+**City** to `Portland, Oregon`, type `City: add the state` as the log message,
+and click **Save**.
 
-### Verify
+The private window still shows `Portland`. The kernel saves Alice's change
+beside the published version, not over it. She can read it at
+`/item/{id}/latest`:
 
-```bash
-# Pick a conference that has revisions (plugin-imported items don't get revision rows —
-# only items created or edited via the kernel API have revision history)
-ID=$($(brew --prefix libpq)/bin/psql -tA postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT id FROM item WHERE type = 'conference' AND current_revision_id IS NOT NULL LIMIT 1;")
+![The latest version: a draft ahead of the published one](images/part-04/latest.png)
 
-# Check revision count
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM item_revision WHERE item_id = '$ID';"
-# At least 1
+> This draft is ahead of the published version of RustConf 2027, which
+> visitors see.
 
-# View the revision history page (requires auth)
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/item/$ID/revisions
-# 200
+### Bob publishes it
+
+As Bob, open **Content > Moderated content** (`/admin/content/moderated`). It
+lists every item with a newer version waiting:
+
+![Moderated content: RustConf 2027, Draft (ahead of the published version)](images/part-04/moderated.png)
+
+Click **Revisions of RustConf 2027**. The top row is Alice's draft, marked
+**Draft**; **Compare selected** shows her change against what visitors see.
+Then go back to **Moderated content** and click **Edit RustConf 2027**. The form
+opens on the draft, with the new city. Its
+**Moderation state** box says "Current state: Draft" and offers **Draft** and
+**Published**. Choose **Published**, leave **Move to stage** on **Stay on
+Live**, type a log message, and click **Save**.
+
+The private window now shows `Portland, Oregon`. The history shows all of it:
+Alice's draft, Bob's publish, each with its author and log message.
+
+Under moderation a revert is a save like any other. When Alice reverts, the
+revert becomes a draft that waits for Bob; when Bob reverts, it is public at
+once.
+
+### What moderation changes for moves
+
+Every imported conference is published. Once conferences are moderated, the
+kernel saves Alice's move of a published conference as a draft, and the
+conference stays on its stage, though the message still says "Done: 1 item
+moved." The move you made in Step 3 came before moderation. From here on, Bob
+moves published conferences. Alice's moves of an unpublished conference, such
+as a submission in Part 5, still work.
+
+## Step 5: Keep editors from colliding
+
+### Content locking
+
+The kernel's `trovato_content_locking` plugin is on by default. Open a
+conference's edit form as Alice, and then, while hers is still open, the same
+form as Bob. Bob sees:
+
+```text
+Warning: editor_alice is editing this item. A save made now is refused until they finish, or until their lock lapses at 00:50 UTC if they stop editing.
 ```
 
----
+The time is when Alice's lock runs out, so yours differs.
 
-## Step 5: Admin Content Management
+![Bob's edit form while Alice holds the lock](images/part-04/lock-bob.png)
 
-With thousands of conferences and an editorial workflow, administrators need efficient tools for managing content. The admin content list at `/admin/content` provides filtering, bulk operations, and quick actions.
+If Bob saves anyway, the form comes back with "Another editor is editing this
+item. Your changes were not saved; try again when they have finished, or break
+their lock." A lock lasts three minutes and the open form renews it while it
+stays open. Alice's save releases it. Breaking a lock needs `break content
+lock`, which no Ritrovo role holds. An editor who opens a form and walks away
+blocks everyone else for three minutes, so close a form you are not going to
+save.
 
-### Content List with Filters
+### Scheduled publishing
 
-The content list supports filtering by:
+The kernel's `trovato_scheduled_publishing` plugin is on too, but it does not
+fit Ritrovo. It publishes an item whose fields hold `field_publish_on` as a Unix
+timestamp, and no form offers that field. It changes the published flag, not the
+stage, and Ritrovo publishes by stage. The plugin registers a **Scheduled**
+entry, which **Structure > Menus** lists under "Plugin-registered navigation",
+and its address, `/admin/content/scheduled`, answers "Page not found". To use it
+on your own type, add an Integer field named `field_publish_on` and keep the
+items on Live unpublished until then.
 
-- **Content type** -- Conference, Speaker, or all types
-- **Publishing status** -- Published, Unpublished, or all
+## Step 6: Who did what
 
-Filter controls appear above the content table. Selecting a filter and clicking **Filter** reloads the list with the matching items.
+As `admin`, open **Reports > Audit log** (`/admin/reports/audit`). Only an
+administrator can: the page needs `view audit log`, which no Ritrovo role
+holds.
 
-[<img src="images/part-04/admin-content-list.png" width="600" alt="The admin content list with type and status filter controls">](images/part-04/admin-content-list.png)
+![This part's rows in the audit log: Bob's publish and Alice's draft with moderation_state=draft on top, then the moderation permissions, the saves and moves, and the three accounts with their roles](images/part-04/audit.png)
 
-### Content Table
+Each row has a time, a user, an action, a type and id, the address it came
+from and details. You find the three accounts and their roles from Step 1,
+Alice's and Bob's saves, the bulk moves, and Alice's draft with
+`moderation_state=draft` in its details.
 
-Each row in the content table shows:
+The log records a stage move as action `update` on type `item`, with the title,
+type and status in its details but not the stage. It records nothing a plugin
+writes with SQL: the importer, a move on Ritrovo's editorial screen, and a
+submission from Part 5's form. A plugin's own warnings go to **Reports > Recent
+log messages** (`/admin/reports/log`, headed "Site log") instead.
 
-| Column | Content |
-|---|---|
-| Checkbox | For bulk selection |
-| Title | Item title (linked to edit form) |
-| Type | Content type label |
-| Author | Username of the item's creator |
-| Status | Published / Unpublished badge |
-| Updated | Last modification timestamp |
-| Operations | Edit, Revisions, Delete links |
+> **Do it this way.** Split promoting from publishing across two roles, and move
+> items by workflow transitions with the kernel's tools, which write a revision
+> and an audit entry ([Part 10: stages](part-10-best-practices.md#stages),
+> [roles](part-10-best-practices.md#roles)). Moderate a public type, so an
+> editor's change waits for a publisher.
 
-### Bulk Operations
-
-Select multiple items via checkboxes (or "Select all" to check the entire page), choose an action from the dropdown, and click **Apply**:
-
-| Action | Effect |
-|---|---|
-| **Publish** | Sets `status = 1` on selected items |
-| **Unpublish** | Sets `status = 0` on selected items |
-| **Delete** | Permanently removes selected items (with confirmation) |
-
-Bulk operations report results: "5 item(s) published." or "3 item(s) published. 2 item(s) failed." if some items couldn't be processed.
-
-The delete action prompts for JavaScript confirmation before submitting to prevent accidental data loss.
-
-### Bulk Operation Security
-
-- **Authentication required** -- Only administrators can access `/admin/content`.
-- **CSRF protection** -- The bulk action form includes a CSRF token.
-- **Action validation** -- The server validates the action string against an allowlist (`publish`, `unpublish`, `delete`). Unknown actions are rejected.
-- **Per-item error handling** -- If an individual item update fails (e.g., permission denied), the error is logged and counted without aborting the entire batch.
-
-### Quick Actions
-
-The operations column provides per-item quick actions:
-
-- **Edit** -- Opens the content edit form.
-- **Revisions** -- Opens the revision history page.
-- **Delete** -- Submits a CSRF-protected POST to delete the single item.
-
-### Flash Messages
-
-After bulk operations or single-item actions, a flash message appears at the top of the content list confirming the result. Flash messages are stored in the session and cleared after display.
-
-### Verify
-
-```bash
-# Content list loads with all items
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# 200
-
-# Filter by type
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/admin/content?type=conference"
-# 200
-
-# Check for bulk action form
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/admin/content | grep -c 'name="action"'
-# 1 (the bulk action dropdown)
-
-# Check for checkboxes
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/admin/content | grep -c 'name="ids\[\]"'
-# Should be > 0 (one per item row)
-```
-
----
-
-## What You've Built
-
-By the end of Part 4, you have:
-
-- **Multi-user authentication** with Argon2id password hashing, Redis sessions, and session fixation protection.
-- **Six roles** -- anonymous, authenticated, viewer, editor, publisher, and administrator -- with permission-based access control.
-- **Three editorial stages** -- Incoming (internal), Curated (internal), and Live (public) -- with enforced workflow transitions.
-- **Revision history** on items created or edited through the kernel API, with revert capability and audit trail.
-- **Admin content management** with type and status filters, bulk operations (publish/unpublish/delete), and per-item quick actions.
-- **Stage-aware content visibility** in Gathers and search -- anonymous users see only Live content.
-
-You also now understand:
-
-- How Trovato's session system prevents fixation attacks and enforces CSRF protection.
-- How the role → permission → access check chain controls what each user can do.
-- How stages separate editorial workflows from public content delivery.
-- How revisions create an append-only audit trail where no edit is ever lost.
-- How the kernel aggregates Grant/Deny/Neutral access decisions from plugins.
-
-Ritrovo is now a full editorial CMS: conferences flow in from the importer, editors review and curate them, publishers promote them to Live, and visitors browse a polished, searchable directory. Every edit is tracked, every action is authorized, and the workflow is enforced by the kernel.
-
----
-
-## What's Deferred
-
-| Feature | Deferred To | Reason |
-|---|---|---|
-| WYSIWYG editor | Part 5 | Rich text editing is a form enhancement |
-| AJAX form interactions | Part 5 | Progressive enhancement |
-| Comments | Part 6 | Depends on full user system being stable |
-| User notifications | Part 6 | Depends on comments |
-| Internationalization | Part 7 | Separate concern |
-| REST API authentication (tokens) | Part 5+ | API auth is separate from session auth |
-| Content scheduling | Future | Time-based stage transitions |
-| Config import for roles/stages | Done | ConfigStorage supports role and stage entity types |
-| ritrovo_access WASM plugin | Part 5 | Stage-based access control and field-level visibility |
-
----
-
-## Related
-
-- [Part 1: Hello, Trovato](part-01-hello-trovato.md)
-- [Part 2: The Ritrovo Importer Plugin](part-02-ritrovo-importer.md)
-- [Part 3: Look & Feel](part-03-look-and-feel.md)
-- [Content Model Design](../design/Design-Content-Model.md)
-- [Security Audit](../security-audit.md)
+[Part 5](part-05-forms-and-input.md) lets organisers send in their own
+conferences, which arrive on Incoming and go through this same flow.

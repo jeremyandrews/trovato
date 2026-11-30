@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {% block page_title %}{{ t(s="Moderated content") }}{% endblock page_title %}
@@ -7,14 +6,7 @@
 
 {% block content %}
 <div class="admin-card">
-    <form class="filter-form" method="get" action="/admin/content/moderated">
-        <div class="filter-row">
-            {{ form::select(name="state", label=t(s="Moderation state"), options=state_options, value=state_filter, empty=t(s="- Any not published -"), translate_options=true, wrapper="filter-item") }}
-            <div class="filter-item">
-                <button type="submit" class="button button--secondary">{{ t(s="Filter") }}</button>
-            </div>
-        </div>
-    </form>
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_content::list_moderated); every value is escaped by the form templates #}
 </div>
 
 {% if items %}
@@ -46,7 +38,7 @@
                 <td>{% if item.ahead %}{{ t(s="{state} (ahead of the published version)", state=t(s=item.state)) }}{% else %}{{ t(s=item.state) }}{% endif %}</td>
                 <td>{{ item.changed }}</td>
                 <td class="operations">
-                    <a href="/item/{{ item.id }}/edit">{{ t(s="Edit {title}", title=item.title) }}</a>
+                    <a href="/admin/content/{{ item.id }}/edit">{{ t(s="Edit {title}", title=item.title) }}</a>
                     <a href="/item/{{ item.id }}/revisions">{{ t(s="Revisions of {title}", title=item.title) }}</a>
                 </td>
             </tr>

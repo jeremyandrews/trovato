@@ -6,6 +6,7 @@
 //! on every other server through the `Themes` cache generation: no restart.
 //! Every route takes `administer themes`; the form goes through `FormService`.
 
+use super::flash;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
@@ -31,7 +32,6 @@ pub const PERMISSION: &str = "administer themes";
 
 const BASE: &str = "/admin/appearance";
 const FORM_ID: &str = "appearance_form";
-const FLASH_KEY: &str = "appearance_flash";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -136,12 +136,10 @@ async fn render(
             Ok(html) => html,
             Err(response) => return response,
         };
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
     let viewer = super::helpers::user_context_for(state, user).await;
     let mut context = tera::Context::new();
     context.insert("themes", &cards);
     context.insert("form", &form_html);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
     render_admin_template(state, &viewer, "admin/appearance.html", context).await
 }
@@ -195,15 +193,17 @@ async fn appearance_submit(
             ));
         }
     }
-    match admin_form::check(&state, &session, &user, &posted, FORM_ID, errors).await {
-        Ok(()) => {}
-        Err(Ok(errors)) => return render(&state, &session, &user, &wanted, &errors).await,
-        Err(Err(response)) => return response,
-    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return render(&state, &session, &user, &wanted, &errors).await,
+            Err(Err(response)) => return response,
+        };
     if let Err(e) = registry::save_active(state.db(), state.theme(), &wanted).await {
         tracing::error!(error = %e, "failed to save the theme setting");
         return render_server_error("The appearance settings could not be saved.");
     }
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
     tracing::info!(
         log_type = "config",
         user_id = %user.id,
@@ -211,9 +211,12 @@ async fn appearance_submit(
         admin_theme = %wanted.admin,
         "themes changed"
     );
-    let _ = session
-        .insert(FLASH_KEY, "The appearance settings were saved.")
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "The appearance settings were saved.",
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 

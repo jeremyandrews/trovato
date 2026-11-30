@@ -17,7 +17,15 @@
 # 45316035626). That job caches the `cook` stage below on each push to main
 # and reads it on pull requests, so a branch that does not change dependencies
 # starts from the cooked layer.
-FROM rust:1-bookworm AS chef
+# Base images are pinned by digest (BG16, decision 9) and moved only by a pull
+# request; CI refuses an unpinned FROM (scripts/ci-check-pinned-images.sh).
+# BASE_REGISTRY changes where they come from, never what they are: Docker
+# Hub by default, or the same digests through the account's ECR pull-through
+# cache of ECR Public when Docker Hub is down (deploy/aws/README.md,
+# Building when an upstream is down).
+ARG BASE_REGISTRY=docker.io/library
+
+FROM ${BASE_REGISTRY}/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS chef
 
 WORKDIR /usr/src/trovato
 
@@ -67,7 +75,7 @@ RUN cargo build --target wasm32-wasip1 --release \
     -p goose
 
 # ---- Runtime stage ----
-FROM debian:bookworm-slim
+FROM ${BASE_REGISTRY}/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3 curl \
@@ -100,7 +108,6 @@ RUN for wasm in /tmp/wasm/*.wasm; do \
 
 COPY templates/ templates/
 COPY static/ static/
-COPY docs/tutorial/config/ docs/tutorial/config/
 
 EXPOSE 3000
 

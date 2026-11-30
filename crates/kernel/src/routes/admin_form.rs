@@ -4,7 +4,9 @@
 //! owned vocabularies all do the same two things: build a [`Form`] for the
 //! signed-in user (CSRF token, `tap_form_alter`, saved state) and render it,
 //! and on submission verify the token and that the saved state is this form's.
-//! These two helpers are that, once.
+//! These two helpers are that, once. [`render_as`] and [`check_as`] are the
+//! same two for a form outside the admin pages, whose viewer may be nobody
+//! signed in: the login, registration and account forms (B83b).
 
 use axum::response::Response;
 use tower_sessions::Session;
@@ -13,6 +15,7 @@ use crate::content::submission::PostedForm;
 use crate::form::{Form, FormState, ProcessError, ValidationError};
 use crate::models::User;
 use crate::state::AppState;
+use crate::tap::UserContext;
 
 use super::helpers::{render_error, render_server_error};
 use crate::i18n::UiMessage;
@@ -63,22 +66,83 @@ pub async fn render(
     // another") in the viewer's admin language: every form here is an
     // admin form.
     let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
+    render_in(state, session, &viewer, &text, form, errors).await
+}
+
+/// [`render`] for a caller that already holds the viewer and the page's
+/// admin text, so several forms on one page look them up once.
+pub async fn render_in(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    text: &super::admin_nav::AdminText,
+    form: Form,
+    errors: &[ValidationError],
+) -> Result<String, Response> {
+    let form = build_for(state, session, viewer, form).await?;
+    text.scope(|| state.theme().render_form_with_errors(&form, errors))
+        .map_err(display_failed)
+}
+
+/// Build `form` for `viewer`, who may be anonymous, and render it with
+/// `errors`: [`render`] for a form outside the admin pages, in the site's
+/// language rather than an admin language.
+///
+/// The saved state names `viewer.id` (the nil id for nobody signed in), so
+/// only a submission from the same viewer finds it.
+pub async fn render_as(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+    errors: &[ValidationError],
+) -> Result<String, Response> {
+    let form = build_for(state, session, viewer, form).await?;
+    state
+        .theme()
+        .render_form_with_errors(&form, errors)
+        .map_err(display_failed)
+}
+
+/// Render a Log out form (`/user/logout`) carrying `token` and nothing else
+/// the endpoint would ignore.
+///
+/// Log out checks only its CSRF token: it has nothing for a plugin to
+/// validate, and `tap_user_logout` is how a plugin hears of it. So this form
+/// is drawn by the one form renderer but not built through `FormService`,
+/// and saves no form state that nothing would read: a signed-in page view
+/// would otherwise write a row for the header's Log out button every time.
+pub fn render_logout(state: &AppState, mut form: Form, token: String) -> anyhow::Result<String> {
+    form.token = token;
+    form.form_build_id.clear();
+    state.theme().render_form(&form)
+}
+
+/// `form` through `FormService::build` for `viewer`.
+async fn build_for(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    form: Form,
+) -> Result<Form, Response> {
     let mut form_state = FormState::new(form.form_id.clone(), "");
-    form_state.user_id = Some(user.id);
+    form_state.user_id = Some(viewer.id);
     state
         .forms()
         .build(
             form,
             session,
-            &super::item_form::tap_state(state, &viewer),
+            &super::item_form::tap_state(state, viewer),
             form_state,
         )
         .await
-        .and_then(|form| text.scope(|| state.theme().render_form_with_errors(&form, errors)))
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to build an admin form");
-            render_server_error("The form could not be displayed.")
-        })
+        .map_err(display_failed)
+}
+
+/// The page a form that could not be built or rendered gets.
+fn display_failed(e: anyhow::Error) -> Response {
+    tracing::error!(error = %e, "failed to build a form");
+    render_server_error("The form could not be displayed.")
 }
 
 /// Check a submission of the form `form_id`: its CSRF token, and that the
@@ -86,6 +150,8 @@ pub async fn render(
 /// (the caller's own validation) are returned with any a plugin adds through
 /// `tap_form_validate`.
 ///
+/// On success it returns the saved form state, which the caller hands to
+/// [`submitted`] once the submission is saved.
 /// `Err(Ok(errors))` is a submission to show again with its errors;
 /// `Err(Err(response))` is a refusal to send as is.
 pub async fn check(
@@ -95,15 +161,66 @@ pub async fn check(
     posted: &PostedForm,
     form_id: &str,
     extra: Vec<ValidationError>,
-) -> Result<(), Result<Vec<ValidationError>, Response>> {
+) -> Result<FormState, Result<Vec<ValidationError>, Response>> {
     let viewer = super::helpers::user_context_for(state, user).await;
+    check_as(state, session, &viewer, posted, form_id, extra).await
+}
+
+/// Tell plugins `user`'s submission of the form [`check`] passed was saved:
+/// `tap_form_submit`, once, after the save, so a plugin never hears of a
+/// submission the save refused.
+pub async fn submitted(state: &AppState, user: &User, form_state: &FormState, posted: &PostedForm) {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    state
+        .forms()
+        .submitted(
+            form_state,
+            posted,
+            None,
+            &super::item_form::tap_state(state, &viewer),
+        )
+        .await;
+}
+
+/// The answer to a submission [`check`] refused with errors, for a form with
+/// no fields to show them beside (a delete, clone or row action button):
+/// a page saying what was wrong. The errors can only be a plugin's
+/// `tap_form_validate` refusal or an expired form, and the first must reach
+/// the admin as written, not as "expired", which a reload would not mend.
+pub fn refused(errors: &[ValidationError]) -> Response {
+    if errors.is_empty()
+        || errors
+            .iter()
+            .any(|e| e.field.is_none() && e.message == crate::form::FORM_EXPIRED)
+    {
+        return render_error("The form has expired. Reload the page and try again.");
+    }
+    let message = errors
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    render_error(&message)
+}
+
+/// [`check`] for a submission from `viewer`, who may be anonymous, as
+/// [`render_as`] built it. On success it returns the saved form state, which
+/// the caller hands to `FormService::submitted` once the submission is saved.
+pub async fn check_as(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    posted: &PostedForm,
+    form_id: &str,
+    extra: Vec<ValidationError>,
+) -> Result<FormState, Result<Vec<ValidationError>, Response>> {
     let result = state
         .forms()
         .process(
             posted.get("_form_build_id").unwrap_or_default(),
             posted,
             session,
-            &super::item_form::tap_state(state, &viewer),
+            &super::item_form::tap_state(state, viewer),
             |form_state| {
                 if form_state.form_id != form_id {
                     Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)])
@@ -116,7 +233,7 @@ pub async fn check(
         )
         .await;
     match result {
-        Ok(_) => Ok(()),
+        Ok((form_state, ())) => Ok(form_state),
         Err(ProcessError::Csrf) => Err(Err(render_error(
             "Invalid or expired form token. Please try again.",
         ))),

@@ -15,42 +15,29 @@
 // (/api/v1/lock/break) and reloads the form, which then takes the lock for
 // them.
 //
-// CSRF tokens are single use: the first request sends the page's token, and
-// each answer carries the token for the next. `navigator.sendBeacon` cannot
+// CSRF tokens are single use: Trovato.fetch sends the page's token and takes
+// the next one from each answer. `navigator.sendBeacon` cannot
 // set a custom header, so the release beacon carries its token in a
 // form-urlencoded `_token` field instead of the `X-CSRF-Token` header the
 // other two requests use; the server accepts either.
 (function () {
   "use strict";
 
-  var meta = document.querySelector('meta[name="csrf-token"]');
-  var csrf = meta ? meta.getAttribute("content") : "";
-
   function post(path, el) {
-    return window
-      .fetch(path, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
-        body: JSON.stringify({
-          entity_type: el.dataset.entityType,
-          entity_id: el.dataset.entityId,
-        }),
-      })
-      .then(function (r) {
-        return r.json().then(function (body) {
-          if (body && body.csrf_token) csrf = body.csrf_token;
-          return { ok: r.ok, body: body };
-        });
-      });
+    return Trovato.fetchJson(path, {
+      method: "POST",
+      json: { entity_type: el.dataset.entityType, entity_id: el.dataset.entityId },
+    });
   }
 
   var held = document.querySelector("[data-content-lock]");
   if (held) {
     function heartbeat() {
-      post("/api/v1/lock/heartbeat", held).then(function (answer) {
-        if (!answer.ok) window.clearInterval(timer);
-      }).catch(function () {});
+      post("/api/v1/lock/heartbeat", held).catch(function (err) {
+        // A refusal (the lock was broken or lapsed) ends the heartbeat; a
+        // network failure tries again at the next tick.
+        if (err.status) window.clearInterval(timer);
+      });
     }
 
     var timer = window.setInterval(heartbeat, 60000);
@@ -62,7 +49,7 @@
     window.addEventListener("pagehide", function () {
       var body = "entity_type=" + encodeURIComponent(held.dataset.entityType) +
         "&entity_id=" + encodeURIComponent(held.dataset.entityId) +
-        "&_token=" + encodeURIComponent(csrf);
+        "&_token=" + encodeURIComponent(Trovato.csrfToken());
       navigator.sendBeacon(
         "/api/v1/lock/release",
         new Blob([body], { type: "application/x-www-form-urlencoded" })
@@ -75,14 +62,12 @@
   if (button) {
     button.addEventListener("click", function () {
       button.disabled = true;
-      post("/api/v1/lock/break", other).then(function (answer) {
-        if (answer.ok) {
-          window.location.reload();
-        } else {
-          button.disabled = false;
-          window.alert((answer.body && answer.body.message) || "The lock could not be broken.");
-        }
-      }).catch(function () { button.disabled = false; });
+      post("/api/v1/lock/break", other).then(function () {
+        window.location.reload();
+      }).catch(function (err) {
+        button.disabled = false;
+        Trovato.showError(err);
+      });
     });
   }
 })();

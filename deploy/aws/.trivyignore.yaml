@@ -1,0 +1,28 @@
+# Findings trivy reports that are accepted, each with its reason
+# (docs/design/production-hosting.md, decision 13). Terraform findings are
+# accepted in place with #trivy:ignore beside their reason; trivy does not
+# read those comments in Kubernetes YAML, so the templates' are here, each
+# limited to the file it is about.
+misconfigurations:
+  - id: KSV-0013
+    paths:
+      - kubernetes/site/50-deployment.yaml
+      - kubernetes/site/migrate-job.yaml
+    statement: >-
+      The image is the ${IMAGE} placeholder, which render-site.sh and deploy.sh
+      fill only with repository@sha256:digest (they refuse a tag): pinned harder
+      than any tag.
+  - id: KSV-0011
+    paths:
+      - kubernetes/site/50-deployment.yaml
+      - kubernetes/site/migrate-job.yaml
+    statement: >-
+      No CPU limit, deliberately: a limit throttles a pod that could use an idle
+      core. CPU requests size the nodes and the autoscaler adds pods; memory has
+      a limit.
+  - id: KSV-01010
+    paths:
+      - kubernetes/site/30-config.yaml
+    statement: >-
+      Matched on the key names SMTP_PORT and SMTP_FROM_EMAIL: a port number and
+      a public sender address. The SMTP credentials are in the Secret.

@@ -27,6 +27,10 @@ pub enum CreateAdminError {
     UsernameTaken,
     /// Another account already holds this email.
     EmailTaken,
+    /// An administrator already exists, or another submission is creating
+    /// one right now: the admin step is done, and the caller goes on to the
+    /// site step.
+    AdminExists,
     /// The insert itself failed.
     Failed(anyhow::Error),
 }
@@ -45,8 +49,18 @@ pub async fn admin_count(pool: &sqlx::PgPool) -> Result<i64> {
 }
 
 /// Create the first administrator: the work `install_admin_submit` does once
-/// its form has matching passwords, now shared with the CLI, which has no
-/// confirmation field to check.
+/// its form has passed its own checks (the token, matching passwords), shared
+/// with the CLI, which has no confirmation field to check.
+///
+/// Two callers at once (two browser submissions, or a browser and a container
+/// start running `trovato install`) would both count no administrator and both
+/// create one, since hashing the password leaves a wide gap between the count
+/// and the insert. Only the caller holding a transaction advisory lock may
+/// count and create; one that finds it taken gets
+/// [`CreateAdminError::AdminExists`], as it would once the other's account
+/// exists. The lock is tried rather than waited for, so no caller holds a
+/// connection while it waits for one the holder needs to write the account.
+/// Dropping the transaction on any early return releases it.
 ///
 /// `path` names where the account came from (`installer` or `cli`), passed
 /// straight through to [`crate::services::user::UserService::create`] for its
@@ -67,6 +81,27 @@ pub async fn create_admin(
     }
     validate_password(&password).map_err(CreateAdminError::Password)?;
 
+    let mut lock = state
+        .db()
+        .begin()
+        .await
+        .map_err(|e| CreateAdminError::Failed(e.into()))?;
+    let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtext($1))")
+        .bind("trovato_install_admin")
+        .fetch_one(&mut *lock)
+        .await
+        .map_err(|e| CreateAdminError::Failed(e.into()))?;
+    if !locked {
+        return Err(CreateAdminError::AdminExists);
+    }
+    if admin_count(state.db())
+        .await
+        .map_err(CreateAdminError::Failed)?
+        > 0
+    {
+        return Err(CreateAdminError::AdminExists);
+    }
+
     if let Ok(Some(_)) = state.users().find_by_name(username).await {
         return Err(CreateAdminError::UsernameTaken);
     }
@@ -79,15 +114,17 @@ pub async fn create_admin(
         password,
         mail: email.to_string(),
         is_admin: true,
+        display_name: String::new(),
     };
 
     // Anonymous context: no user exists yet to act as.
     let anon = UserContext::anonymous();
-    state
-        .users()
-        .create(input, &anon, path)
-        .await
-        .map_err(CreateAdminError::Failed)
+    let created = state.users().create(input, &anon, path).await;
+    // The account is written (or not): the next caller may count.
+    if let Err(e) = lock.commit().await {
+        tracing::warn!(error = %e, "failed to release the installer's admin lock");
+    }
+    created.map_err(CreateAdminError::Failed)
 }
 
 /// Why [`finish_site_setup`] could not complete the site step.
