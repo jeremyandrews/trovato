@@ -1,0 +1,32 @@
+# The Pagefind index (decision 5): this site's directory on the shared EFS
+# file system, through its own access point.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ${SITE}-pagefind
+spec:
+  capacity:
+    storage: 5Gi
+  volumeMode: Filesystem
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: "${EFS_ID}::${EFS_ACCESS_POINT}"
+  claimRef:
+    namespace: ${SITE}
+    name: pagefind
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pagefind
+  namespace: ${SITE}
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  volumeName: ${SITE}-pagefind
+  resources:
+    requests:
+      storage: 5Gi
