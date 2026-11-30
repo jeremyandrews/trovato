@@ -26,11 +26,14 @@ DECLARE
     field_value TEXT;
     comment_text TEXT;
     switches JSONB;
+    item_comment_mode TEXT;
 BEGIN
     SELECT settings->'search' INTO switches FROM item_type WHERE type = p_type;
     IF jsonb_typeof(switches) = 'object' AND switches->'include' = 'false'::jsonb THEN
         RETURN ''::tsvector;
     END IF;
+
+    SELECT comment_mode INTO item_comment_mode FROM item WHERE id = p_id;
 
     vector := setweight(to_tsvector('english', COALESCE(p_title, '')), 'A');
 
@@ -127,6 +130,13 @@ BEGIN
     END LOOP;
 
     IF jsonb_typeof(switches) = 'object' AND switches->'comments' = 'false'::jsonb THEN
+        RETURN vector;
+    END IF;
+
+    -- An item whose own comment setting is hidden is searched without its
+    -- comments (B239, 20261214000001_item_comment_mode.sql), kept here since
+    -- this migration replaces the function after it.
+    IF item_comment_mode = 'hidden' THEN
         RETURN vector;
     END IF;
 
