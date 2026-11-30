@@ -146,9 +146,8 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
 
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
-        let mut tx = match pool.begin().await {
-            Ok(tx) => tx,
-            Err(_) => return,
+        let Ok(mut tx) = pool.begin().await else {
+            return;
         };
         let _ = sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(WORKFLOWS_MERGE_LOCK)
@@ -432,9 +431,8 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
         let pool = app.db.clone();
         let id_for_cleanup = workflow_id.clone();
         common::defer_cleanup(move || async move {
-            let mut tx = match pool.begin().await {
-                Ok(tx) => tx,
-                Err(_) => return,
+            let Ok(mut tx) = pool.begin().await else {
+                return;
             };
             let current: Option<serde_json::Value> =
                 sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
@@ -707,6 +705,47 @@ fn moderation_option_labels(html: &str) -> Vec<String> {
             Some(o[gt..gt + close].trim().to_string())
         })
         .collect()
+}
+
+/// The value of the `<option selected>` of the select named `select_name` on
+/// `html`.
+fn selected_option(html: &str, select_name: &str) -> Option<String> {
+    let needle = format!(r#"name="{select_name}""#);
+    let start = html.find(&needle)?;
+    let end = start + html[start..].find("</select>")?;
+    let scope = &html[start..end];
+    let at = scope.find(" selected>")?;
+    let tag_start = scope[..at].rfind("<option value=\"")? + "<option value=\"".len();
+    let tag_end = tag_start + scope[tag_start..].find('"')?;
+    Some(scope[tag_start..tag_end].to_string())
+}
+
+/// The content type form's workflow select shows the type's stored
+/// `moderation_workflow`, not always the first option (`editorial`): the edit
+/// handler must read it from the type's settings, the same way it already
+/// reads every other switch and setting.
+#[test]
+fn the_content_type_form_shows_the_stored_workflow_selected() {
+    run_test(async {
+        let app = shared_app().await;
+        let (ty, wf) = setup(app, "cttype").await;
+        let ip = test_ip_for("b301cttype");
+        let (_, admin_cookies) = common::user_holding(app, "b301cttypeadmin", &["administer site"]).await;
+
+        let (status, html) = get(
+            app,
+            &admin_cookies,
+            &format!("/admin/structure/types/{ty}/edit"),
+            &ip,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(
+            selected_option(&html, "moderation_workflow").as_deref(),
+            Some(wf.as_str()),
+            "the edit form must show the type's own workflow selected, not editorial's default"
+        );
+    });
 }
 
 #[test]
