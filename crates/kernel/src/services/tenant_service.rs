@@ -1,0 +1,164 @@
+//! Creating a blog (BG4 part a).
+//!
+//! One function, called from both `trovato blog create` (the CLI) and the
+//! admin screen a later part adds: it is the one code path that inserts the
+//! `tenant` row, its `tenant_domain` row(s), and the `user_tenant` row for
+//! the owner, and bumps `CacheKind::TenantDomains` so a host-mode server
+//! serves the new blog at once, with no restart.
+
+use anyhow::{Context, Result, bail};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::models::tenant::{Tenant, is_reserved_domain, normalize_host};
+
+/// A blog just created: enough for a caller to report it or link to it.
+#[derive(Debug, Clone)]
+pub struct CreatedBlog {
+    pub tenant: Tenant,
+    pub primary_domain: Option<String>,
+}
+
+/// Create a blog: a tenant, its domain row(s), and the owner's membership.
+///
+/// `machine_name` must be a lowercase ASCII slug (letters, digits, `-`, `_`),
+/// matching the constraint every other machine-name field in the kernel
+/// already enforces. When `base_domain` is configured, the blog's primary
+/// domain is `{machine_name}.{base_domain}`; `custom_domain`, if given, is
+/// added as a second, non-primary row after the same reserved-host check the
+/// admin screen and the CLI both call through here for.
+pub async fn create_blog(
+    pool: &PgPool,
+    name: &str,
+    machine_name: &str,
+    owner_user_id: Uuid,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+    custom_domain: Option<&str>,
+) -> Result<CreatedBlog> {
+    if !is_valid_machine_name(machine_name) {
+        bail!(
+            "machine_name must be lowercase letters, digits, `-` or `_` \
+             (got {machine_name:?})"
+        );
+    }
+
+    if crate::models::User::find_by_id(pool, owner_user_id)
+        .await?
+        .is_none()
+    {
+        bail!("no such user: {owner_user_id}");
+    }
+
+    let custom_domain = custom_domain
+        .map(|d| {
+            let normalized =
+                normalize_host(d).with_context(|| format!("{d} is not a valid hostname"))?;
+            if let Some(base) = base_domain
+                && is_reserved_domain(&normalized, base, network_host)
+            {
+                bail!("{normalized} cannot be used as a custom domain");
+            }
+            Ok::<_, anyhow::Error>(normalized)
+        })
+        .transpose()?;
+
+    let mut tx = pool.begin().await?;
+
+    let tenant = sqlx::query_as::<_, Tenant>(
+        r#"
+        INSERT INTO tenant (id, name, machine_name, status, created)
+        VALUES (gen_random_uuid(), $1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
+        RETURNING id, name, machine_name, status, created, data
+        "#,
+    )
+    .bind(name)
+    .bind(machine_name)
+    .fetch_one(&mut *tx)
+    .await
+    .context("failed to create tenant (machine_name already taken?)")?;
+
+    let primary_domain = base_domain.map(|base| format!("{machine_name}.{base}"));
+    if let Some(hostname) = &primary_domain {
+        sqlx::query(
+            r#"
+            INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created)
+            VALUES (gen_random_uuid(), $1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
+            "#,
+        )
+        .bind(tenant.id)
+        .bind(hostname)
+        .execute(&mut *tx)
+        .await
+        .context("failed to create the blog's primary domain (hostname already routed?)")?;
+    }
+    if let Some(hostname) = &custom_domain {
+        sqlx::query(
+            r#"
+            INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created)
+            VALUES (gen_random_uuid(), $1, $2, FALSE, EXTRACT(EPOCH FROM NOW())::BIGINT)
+            "#,
+        )
+        .bind(tenant.id)
+        .bind(hostname)
+        .execute(&mut *tx)
+        .await
+        .context("failed to add the custom domain (already routed elsewhere?)")?;
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO user_tenant (user_id, tenant_id, is_active, created)
+        VALUES ($1, $2, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
+        ON CONFLICT (user_id, tenant_id) DO UPDATE SET is_active = TRUE
+        "#,
+    )
+    .bind(owner_user_id)
+    .bind(tenant.id)
+    .execute(&mut *tx)
+    .await
+    .context("failed to add the owner's membership")?;
+
+    tx.commit().await?;
+
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
+
+    Ok(CreatedBlog {
+        tenant,
+        primary_domain,
+    })
+}
+
+/// A machine name safe to use in a hostname label and as a `tenant.machine_name`.
+fn is_valid_machine_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_names_are_a_plain_lowercase_slug() {
+        for ok in ["jibnotes", "my-blog", "blog_2"] {
+            assert!(is_valid_machine_name(ok), "{ok} should be valid");
+        }
+        for bad in [
+            "",
+            "My-Blog",
+            "-leading",
+            "trailing-",
+            "has space",
+            "únïcode",
+        ] {
+            assert!(!is_valid_machine_name(bad), "{bad} should be invalid");
+        }
+    }
+}

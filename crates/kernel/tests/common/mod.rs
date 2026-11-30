@@ -455,6 +455,7 @@ impl TestApp {
             .merge(trovato_kernel::routes::tile_admin::router())
             .merge(trovato_kernel::routes::static_files::router())
             .merge(trovato_kernel::routes::sitemap::router())
+            .merge(trovato_kernel::routes::tenant_domain::router())
             // Plugin-gated routes — runtime middleware returns 404 when disabled
             .merge(trovato_kernel::routes::gated_plugin_routes(&state))
             // RSS feeds declared by gather query display configs.
@@ -522,6 +523,14 @@ impl TestApp {
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 trovato_kernel::middleware::check_maintenance,
+            ))
+            // Tenant resolution, as in `main.rs`. A no-op for every existing
+            // test (`Default` mode, nothing reads the inserted context yet);
+            // the tenant isolation tests build their own app with
+            // `TENANT_RESOLUTION_METHOD=host` to exercise the other arm.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                trovato_kernel::middleware::resolve_tenant,
             ));
         // The per-user check, inside both authentication layers as in `main.rs`,
         // so it sees the user a token request authenticated as.

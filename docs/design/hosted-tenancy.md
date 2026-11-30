@@ -1,9 +1,10 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, partially built (see "What this run built" at the end).
+**Status:** Design, part (a) built (see "What this run built" at the end).
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
-"Problem statement recheck" below); informed by
-[bottega-needs.md](bottega-needs.md) rows BL-129 to BL-134.
+"Problem statement recheck" below) and re-confirmed still current at
+`44458dcd` by this run; informed by [bottega-needs.md](bottega-needs.md)
+rows BL-129 to BL-134.
 
 ## Goal
 
@@ -501,13 +502,96 @@ proceeds to the size-check split below rather than stopping to report.
 
 ## What this run built
 
-This run (BG4-2, a time-boxed cloud job) produced this design doc and the
-inventory above. Given the size of parts (a) through (c) — each touches
-migrations, the hot request path, caching, and needs the full isolation test
-suite plus Playwright/axe screenshots and a benchmark comparison against
-`main` to verify — none could be completed, tested end to end, and verified
-green within this run's time budget alongside a from-scratch cold compile of
-the whole workspace. Rather than land a partial, unverified slice of the hot
-request path, this run stops at the design and leaves parts (a), (b) and (c)
-for follow-up runs, each scoped exactly as split above so a follow-up can
-take one part at a time without re-deriving this document.
+The BG4-2 run above produced this design doc and the inventory, and built no
+code. This run (BG4b) re-verified every fact in "Problem statement recheck"
+against `origin/main` at `44458dcd` (`0833f5e` is an ancestor eight commits
+back on every tenancy-relevant path — `site_config.rs`, `middleware/tenant.rs`,
+`middleware/redirect.rs`, `tenant.rs`, and `plugins/trovato_redirects/` are
+otherwise unchanged since the recheck above, so it still holds without
+amendment) and then built part (a) — resolution, domains and per-blog
+settings — to the scope below. Parts (b) and (c) are not started; see
+"Left for a follow-up part" at the end.
+
+**Built, tested and passing:**
+
+- `TenantResolution::Host`, wired into both `main.rs`'s and the integration
+  test harness's middleware stack (it was exported but never layered on
+  either before this run). Host normalisation (lowercase, port and trailing
+  dot stripped, IDNA-folded) reuses `url::Host::parse` — already a
+  transitive dependency via the `url` crate's own use of `idna` — rather
+  than adding a new crate for IDNA, which the design's wording ("the `idna`
+  crate, the one new dependency this design needs") assumed was necessary
+  without checking; it was not, so this run adds no new dependency at all.
+- The `tenant_domain` table, its model, and an in-memory
+  `TenantDirectory` (`middleware::tenant`) read by host-mode resolution and
+  rebuilt on a `CacheKind::TenantDomains` bump — the design's `ArcSwap`
+  became a `parking_lot::RwLock<Arc<HashMap<..>>>` instead, for the same
+  reason as the IDNA crate: `arc-swap` is not a workspace dependency today
+  (only a transitive one), and a `parking_lot` read lock's uncontended path
+  costs the same in practice. Noted here as a implementation substitution,
+  not a design change — the read path is still lock-light and allocation-free.
+- `NETWORK_HOST`, `BASE_DOMAIN` and `DOMAIN_CHECK_SECRET` settings; the
+  `GET /_tenant/domain-allowed` certificate-authorization endpoint, gated by
+  `routes::health::is_operator` (loopback-or-bearer-token), reusing the same
+  gate `/metrics` already uses rather than inventing a new header scheme.
+- `site_config`'s composite `(tenant_id, key)` primary key, `SiteConfig::
+  set_for_tenant`/`get_resolved_for_tenant` (the latter never resolving
+  `env:`/`literal:` for a non-default tenant), and every other call site that
+  used to read or write the table unscoped (`config_storage/direct.rs`'s
+  variable load/save/delete/list, `SiteConfig::delete`/`all`) pinned
+  explicitly to the default tenant — a correctness fix the composite key
+  requires, since an unfiltered `WHERE key = $1` now matches every tenant's
+  row for that key, not just the network's.
+- `services::reserved_path::is_reserved_path`: an explicit reserved-prefix
+  list (`/user`, `/admin`, `/api`, `/static`, `/files`, `/file`, `/install`,
+  `/oauth`, `/health`, `/search`, `/cron`), language-prefix-stripped, wired
+  into `Redirect::create`/`update` and `UrlAliasService::create`/`update`.
+  This is a reduction from the design's "the full set of registered route
+  paths" — there is no index a plain function can query without a `Router`
+  reference, and building one is exactly the "Startup-only routers" work
+  named as its own line in the size check, not part (a)'s. The prefix list
+  is exactly `check_redirect`'s own skip list plus `/user` and `/search`, so
+  it refuses everything `check_redirect` already ignores. `/user` is also
+  added to `check_redirect`'s skip list itself, closing the named phishing
+  hole directly (a stored redirect source of `/user/login` can no longer win
+  over the real login route).
+- `services::tenant_service::create_blog`, and `trovato blog create
+  <machine_name> --owner <user> [--domain <host>]` calling it — live without
+  a restart, by reusing the existing cache-generation-bump mechanism
+  (`bump_from_cli`, the same pattern `user role-add` already uses).
+  `tenant_domain` is added to `db_policy::PROTECTED_TABLES`, alongside
+  `site_config` and `user_tenant`, so no plugin reaches it through raw SQL.
+- Tests: `crates/kernel/src/middleware/tenant.rs`'s own unit tests (strategy
+  parsing, path exemption, an empty directory), `services::reserved_path`'s
+  unit tests, `services::tenant_service`'s machine-name validation, and a new
+  integration suite, `crates/kernel/tests/tenant_host_resolution_test.rs`:
+  unknown host → 404 before the route runs, a missing `Host` header → 404,
+  the configured network host passes with no `tenant_domain` row at all, a
+  seeded blog hostname resolves (and survives uppercasing, a trailing dot,
+  and an explicit port), and removing a domain plus bumping the generation
+  closes it again. `/metrics` is the probe throughout: not exempt from host
+  resolution (unlike `/health`), and a deterministic `200` for a loopback
+  caller once past it, so whether a request reaches the route handler at all
+  is exactly what each case tests.
+
+**Left for a follow-up part**, named explicitly rather than silently dropped:
+
+- **The admin screen for blog creation**, Playwright/axe-core screenshots of
+  it, and the benchmark table comparing `main` against this branch. This run
+  budgeted its time toward a backend slice that stands alone, is tested, and
+  is genuinely safe to merge over a full admin UI with screenshots that a
+  `host`-mode isolation gap elsewhere (parts (b) and (c), not yet built)
+  would make premature to show as "working." The CLI is the only way to
+  create a blog today; the operator guide
+  (`docs/deployment/hosted-tenancy.md`) says so.
+- **Parts (b) and (c) in full**: content/alias/file/cache scoping by tenant,
+  the `user_tenant.role` column and blog-role permission checks, and the
+  disable-a-blog 503 gate. Until (b) lands, `host` mode correctly resolves a
+  request to a tenant and serves per-blog settings, but every other table
+  this design calls "per blog" is still shared across every tenant on one
+  install — the operator guide says this plainly, so `host` mode is not
+  mistaken for a finished multi-tenant isolation guarantee.
+- **`idna`/punycode round-trip edge cases** beyond `url::Host::parse`'s own
+  behaviour (deliberately not re-tested here: that crate's own test suite
+  covers IDNA normalisation; this run tests only that the kernel calls it and
+  acts on the result).

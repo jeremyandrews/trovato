@@ -283,6 +283,34 @@ Cloudflare (or another CDN) to respect these headers and accept a purge.
 not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
 anonymous page exactly as it rendered before.
 
+### `site_config`'s primary key widens to `(tenant_id, key)` — planned downtime
+
+**Who is affected:** anyone running more than one server (see
+[docs/deployment/multi-server.md](docs/deployment/multi-server.md)) or who
+upgrades by rolling image replacement rather than planned downtime. Nobody
+running a single server with brief downtime at each release needs to act.
+
+**What changed.** `20261216000002_incompatible_site_config_tenant_pk.sql`
+drops `site_config`'s `key`-only primary key and replaces it with
+`(tenant_id, key)`, so a second tenant (host-based tenancy,
+[docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) can hold its
+own row for a key the default tenant already set. The previous release's
+`SiteConfig::set`/`config_storage::direct::save_variable` both write
+`ON CONFLICT (key)`, which needs a unique constraint on `key` alone — this
+migration removes it, so a previous-release server still running against the
+new schema would fail every settings write with a constraint-violation error
+until it is replaced. This could not be staged as an expand-then-contract
+pair across releases within one change, so the migration is named
+`_incompatible_`: older binaries refuse to start against the new schema
+(`MIGRATE_ON_START=false`, to become ready) rather than corrupt writes.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Do not roll this migration out as a rolling,
+zero-downtime deploy. Rolling back after this migration has run means
+redeploying the previous binary on the *new* schema, which it cannot write
+to — restore from backup instead, as with any `_incompatible_` migration.
+
 ### Accounts gain a `display_name` column
 
 **Who is affected:** nobody who does not use it. No action needed.
