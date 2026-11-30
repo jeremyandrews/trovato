@@ -43,7 +43,10 @@ static CONTRACT: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 /// An app whose templates are the stock ones with the fixture directory
 /// `fixture` laid over them.
-fn app_with(cell: &'static std::sync::OnceLock<TestApp>, fixture: &'static str) -> &'static TestApp {
+fn app_with(
+    cell: &'static std::sync::OnceLock<TestApp>,
+    fixture: &'static str,
+) -> &'static TestApp {
     cell.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
@@ -371,7 +374,11 @@ fn the_old_csrf_field_is_refused_when_wrong_missing_or_spent() {
                 format!("_csrf={}&parent_id=", "0".repeat(token.len())),
                 "Refused: wrong token",
             ),
-            ("an empty token", "_csrf=&parent_id=".to_string(), "Refused: empty token"),
+            (
+                "an empty token",
+                "_csrf=&parent_id=".to_string(),
+                "Refused: empty token",
+            ),
             ("no token", "parent_id=".to_string(), "Refused: no token"),
         ] {
             let response = post_form(

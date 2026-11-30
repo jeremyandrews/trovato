@@ -11,6 +11,6 @@ mod viewer;
 pub use engine::{
     ActiveThemes, BrokenTemplate, TemplateParseError, ThemeEngine, render_markdown, scope_request,
 };
-pub(crate) use engine::{is_allowed_markdown_class, is_allowed_markdown_id};
+pub(crate) use engine::{is_allowed_markdown_class, is_allowed_markdown_id, tera_error_text};
 pub use render::RenderTreeConsumer;
 pub use viewer::Viewer;
