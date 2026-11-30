@@ -86,7 +86,7 @@ pub struct GatherService {
     ///
     /// Not time-to-live bounded: freshness comes from the periodic background
     /// reload (`AppState::new`'s spawned task, which calls
-    /// [`Self::reload_from_db`] every `GatherConfig::ttl`) and from the explicit
+    /// [`Self::reload_from_db`] every `CacheConfig::ttl_gather_queries`) and from the explicit
     /// insert/invalidate every write already does, not from expiring entries on
     /// a clock. A query is registered at startup and read on every request to
     /// its route; a cache that could momentarily forget it between two
@@ -245,7 +245,12 @@ fn item_path_id(path: &str) -> Option<Uuid> {
 /// struct replaces.
 #[derive(Debug, Clone, Copy)]
 pub struct GatherConfig {
-    /// Registered-query cache TTL.
+    /// The interval of the periodic registry reload (`CACHE_TTL_GATHER_QUERIES`).
+    ///
+    /// Not a lifetime for cached queries: [`GatherService`] never expires its
+    /// registered queries on a clock (B349). The background task in
+    /// `AppState::new` reloads the registry from the database at this interval,
+    /// reading the same value from `CacheConfig::ttl_gather_queries`.
     pub ttl: Duration,
     /// Maximum `per_page` a request may ask for (`GATHER_MAX_PAGE_SIZE`).
     pub max_page_size: u32,
