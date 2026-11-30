@@ -1540,12 +1540,16 @@ async fn clone_content_submit(
         return render_forbidden("You do not have permission to clone this content.");
     }
 
-    match super::admin_form::check(&state, &session, &user, &posted, CLONE_FORM_ID, Vec::new()).await
-    {
-        Ok(()) => {}
-        Err(Ok(errors)) => return render_clone_form(&state, &session, &user, &item, &errors).await,
-        Err(Err(response)) => return response,
-    }
+    let form_state =
+        match super::admin_form::check(&state, &session, &user, &posted, CLONE_FORM_ID, Vec::new())
+            .await
+        {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_clone_form(&state, &session, &user, &item, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
 
     let with_translations = posted.contains("with_translations");
     match state
@@ -1554,10 +1558,14 @@ async fn clone_content_submit(
         .await
     {
         Ok(new_item) => {
+            admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(source_id = %item_id, new_item_id = %new_item.id, "content cloned");
-            let _ = session
-                .insert(CONTENT_FLASH_KEY, "The item was cloned as a new draft.")
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Status,
+                "The item was cloned as a new draft.",
+            )
+            .await;
             Redirect::to(&format!("/admin/content/{}/edit", new_item.id)).into_response()
         }
         Err(e) => {
