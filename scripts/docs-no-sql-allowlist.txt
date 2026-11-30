@@ -4,6 +4,8 @@
 #   <path> | <text the line contains> | <why it stays>
 #
 # Every entry must still match a line, so a fixed doc takes its entry with it.
+# The text is a fixed substring and allows any flagged line in that file that
+# contains it, so keep it specific to the one line it is for.
 # The audit behind these: docs/design/no-sql-in-docs.md ("Reviewed, left alone").
 
 INSTALL.md | psql --version | Checks the PostgreSQL client is installed before Trovato exists; reads nothing
@@ -12,7 +14,11 @@ INSTALL.md | psql -c "CREATE DATABASE trovato | One time PostgreSQL setup before
 UPGRADING.md | ALTER TABLE item ADD COLUMN summary TEXT; | Example of the kernel's own expand then contract migration contract, not an instruction to run
 UPGRADING.md | UPDATE item SET summary = teaser | Same migration contract example
 UPGRADING.md | ALTER TABLE item DROP COLUMN teaser; | Same migration contract example
-UPGRADING.md | (`DELETE FROM file_reference` for the pairs it added) | Describes what reversing one of the kernel's own migrations does
+UPGRADING.md | a plain or unique `CREATE INDEX` on a table | Same migration contract: names what a kernel migration may do, not an instruction to run
+UPGRADING.md | `DROP INDEX CONCURRENTLY`, like a concurrent build | Same migration contract
+UPGRADING.md | the fix is `DROP INDEX CONCURRENTLY <name>;` by hand | Recovery from a kernel migration's failed concurrent index build, not a setting; there is no trovato command for it yet (audit G6)
+docs/cli-reference.md | that a `CREATE INDEX CONCURRENTLY` | Says why a command waits: names what a kernel migration runs, not an instruction
+docs/deployment/upgrades.md | until you run `DROP INDEX CONCURRENTLY <name>;` | Same failed index build recovery as UPGRADING.md (audit G6)
 docs/alignment/intentional-divergences.md | add fields without ALTER TABLE | Prose about the storage design; names SQL to say Trovato avoids it
 docs/docker-development.md | psql $DATABASE_URL | A contributor's local development shell, not a site builder or operator task
 docs/plugin-development.md | INSERT INTO gather_query (query_id, label | A plugin author's install migration (plugin.toml [migrations]), run by the migration runner, not by hand
@@ -25,4 +31,3 @@ docs/testing-ci.md | `CREATE TABLE IF NOT EXISTS` is not safe | Contributor note
 docs/tutorial/OUTLINE.md | `trovato cache clear` after `psql` | The tutorial's internal plan, read by its maintainers, not followed by a site builder
 docs/tutorial/OUTLINE.md | Every `psql` command named a database | Same internal plan, describing the tutorial's past
 docs/tutorial/part-08-production-ready.md | `psql` bumps no counter | Warns against hand SQL; does not instruct it
-docs/tutorial/part-10-best-practices.md | changed with `psql` bumps nothing | Warns against hand SQL; does not instruct it

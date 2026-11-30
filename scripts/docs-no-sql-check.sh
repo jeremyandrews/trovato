@@ -2,10 +2,11 @@
 #
 # No SQL in user facing docs (B341). Fails when a Markdown file a site
 # builder or operator reads holds a statement that writes to the database
-# (INSERT INTO, UPDATE ... SET, DELETE FROM, ALTER/CREATE/DROP TABLE,
-# TRUNCATE, COPY ... FROM) or a `psql` command. Every setting those docs ask
-# for has an admin page, a `trovato` command or a config YAML file; the audit
-# behind this is docs/design/no-sql-in-docs.md.
+# (INSERT INTO, UPDATE ... SET, DELETE FROM, ALTER/CREATE/DROP of a table,
+# index, database, role or extension, TRUNCATE, COPY ... FROM, GRANT) or a
+# `psql` command. Every setting those docs ask for has an admin page, a
+# `trovato` command or a config YAML file; the audit behind this is
+# docs/design/no-sql-in-docs.md.
 #
 # Checked: docs/ (not docs/design/), README.md, INSTALL.md, UPGRADING.md,
 # demo/ and every plugin's README.md. Not CHANGELOG.md, which is history.
@@ -43,7 +44,7 @@ while IFS= read -r f; do files+=("$f"); done < <(
 # Upper case keywords only: the prose "update the page, then set ..." is not
 # SQL. `UPDATE <table>` alone at the end of a line counts, for a statement
 # that puts SET on the next line.
-PATTERN='\b(INSERT[[:space:]]+INTO|DELETE[[:space:]]+FROM|ALTER[[:space:]]+TABLE|CREATE[[:space:]]+TABLE|DROP[[:space:]]+TABLE|TRUNCATE[[:space:]]+[a-z_]|COPY[[:space:]]+[a-z_]+[[:space:]]+FROM|UPDATE[[:space:]]+[a-z_][a-z_0-9.]*([[:space:]]+SET\b|[[:space:]]*$))|(^|[^a-z_-])psql([[:space:]]|`|$)'
+PATTERN='\b(INSERT[[:space:]]+INTO|DELETE[[:space:]]+FROM|ALTER[[:space:]]+(TABLE|INDEX|ROLE|USER|SYSTEM|DATABASE)|(CREATE|DROP)[[:space:]]+(TABLE|(UNIQUE[[:space:]]+)?INDEX|DATABASE|ROLE|USER|EXTENSION|SCHEMA)|TRUNCATE[[:space:]]+(TABLE[[:space:]]+)?[a-z_"]|COPY[[:space:]]+[a-z_"][a-z_0-9."]*[[:space:]]+FROM|GRANT[[:space:]]+(ALL|SELECT|INSERT|UPDATE|DELETE)\b|UPDATE[[:space:]]+[a-z_"][a-z_0-9."]*([[:space:]]+SET\b|[[:space:]]*$))|(^|[^a-z_-])psql([[:space:]]|`|$)'
 
 # The allow list, without comments and blank lines.
 allow_paths=()
@@ -55,8 +56,8 @@ if [[ -f "$ALLOW" ]]; then
         rest="${entry#* | }"
         text="${rest%% | *}"
         reason="${rest#* | }"
-        if [[ "$path" == "$entry" || "$text" == "$rest" || -z "${reason//[[:space:]]/}" || "$reason" == "$rest" ]]; then
-            echo "docs-no-sql: allow list entry needs '<path> | <text> | <reason>': $entry" >&2
+        if [[ "$path" == "$entry" || "$text" == "$rest" || -z "${text//[[:space:]]/}" || -z "${reason//[[:space:]]/}" || "$reason" == "$rest" ]]; then
+            echo "docs-no-sql: allow list entry needs '<path> | <text> | <reason>', none of them empty: $entry" >&2
             exit 2
         fi
         allow_paths+=("$path")
@@ -67,7 +68,7 @@ used=()
 for _ in "${allow_paths[@]+"${allow_paths[@]}"}"; do used+=(0); done
 
 found=0
-for f in "${files[@]}"; do
+for f in "${files[@]+"${files[@]}"}"; do
     while IFS= read -r hit; do
         line="${hit#*:}"
         allowed=0
@@ -88,6 +89,7 @@ stale=0
 for i in "${!allow_paths[@]}"; do
     if [[ "${used[$i]}" -eq 0 ]]; then
         echo "docs-no-sql: allow list entry matches no line any more: ${allow_paths[$i]} | ${allow_texts[$i]}" >&2
+        echo "  (the doc no longer needs it: remove it from scripts/docs-no-sql-allowlist.txt)" >&2
         stale=1
     fi
 done
@@ -95,8 +97,12 @@ done
 if [[ "$found" -ne 0 ]]; then
     echo "" >&2
     echo "docs-no-sql: the lines above tell a reader to write to the database by hand." >&2
-    echo "Point at the admin page, a trovato command or a config YAML file instead;" >&2
-    echo "if the line truly has to stay, add it to scripts/docs-no-sql-allowlist.txt with its reason." >&2
+    echo "Point at the admin page, a trovato command or a config YAML file instead." >&2
+    echo "If the setting has none of those, the setting is what is missing: add it (or" >&2
+    echo "record the gap in docs/design/no-sql-in-docs.md) rather than allow the SQL." >&2
+    echo "Only a line that is not a hand edit at all (a plugin migration, the kernel's own" >&2
+    echo "migration contract, setup before Trovato exists) belongs in" >&2
+    echo "scripts/docs-no-sql-allowlist.txt, with its reason. Rerun: ./scripts/docs-no-sql-check.sh" >&2
 fi
 if [[ "$found" -ne 0 || "$stale" -ne 0 ]]; then
     exit 1

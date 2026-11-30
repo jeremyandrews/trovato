@@ -770,9 +770,8 @@ the item API, a plugin or `config import`; a reverse proxy in front of uploads.
 records a `file_reference` row for every file id an existing item's File field
 holds (read from the item type's field definitions), then promotes every
 `Temporary` file that has a reference to `Permanent`. It is additive and safe to
-rerun. Reversing it means deleting the backfilled rows
-(`DELETE FROM file_reference` for the pairs it added); no data is lost either
-way, and promoted files simply stay.
+rerun, and nothing about it needs undoing by hand: no data is lost either way,
+and promoted files simply stay.
 
 Behaviour changes that follow: a file in a File field is now served to every
 viewer of a published item that references it (before, only to its uploader
