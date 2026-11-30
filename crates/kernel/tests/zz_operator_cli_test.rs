@@ -27,7 +27,11 @@ use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
 /// Held by every test that clears caches: a clear of every kind drops the
-/// shared search settings copy one of them watches.
+/// shared search settings copy one of them watches. Also held by a test that
+/// runs a command bumping cache generations, such as an import: the counters
+/// live in the one Redis every test shares, so a bump would make the running
+/// server in `cache_clear_makes_a_running_server_serve_a_direct_write` drop
+/// the cached item that test needs it to keep.
 static CLEARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A password long enough for the admin form's rule (12 to 128 characters).
@@ -1210,6 +1214,54 @@ async fn user_create_says_how_to_finish_a_failed_role_grant() {
     )
     .await;
     assert_eq!(finish.code, Some(0), "{}", finish.all());
+}
+
+// =============================================================================
+// trovato import: the last active superuser
+// =============================================================================
+
+/// Deliberately a scratch database of its own, not the suite's shared
+/// fixture: the refusal depends on how many active administrators the whole
+/// site has, and `account_deletion_test.rs`'s own last-administrator test
+/// already explains why a shared, concurrently used database cannot be made
+/// to hold that count still for a test.
+#[tokio::test]
+async fn import_delete_refuses_the_site_s_last_active_superuser() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("cli_import_last_admin").await;
+
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    for (id, name) in [(first, "cli_admin_one"), (second, "cli_admin_two")] {
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
+             VALUES ($1, $2, 'x', $3, true, 1, NOW())",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(format!("{name}@example.com"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    let delete_line =
+        |id: Uuid| format!("{{\"type\":\"delete\",\"kind\":\"user\",\"id\":\"{id}\"}}\n");
+
+    // One of two active superusers: the site can still administer itself
+    // afterward, so the import succeeds.
+    let ran = run(&db.url(), &["import", "-"], &delete_line(first)).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(account(db.pool(), "cli_admin_one").await.is_none());
+
+    // The other: now the site's only one.
+    let ran = run(&db.url(), &["import", "-"], &delete_line(second)).await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.all().contains("last active superuser"), "{}", ran.all());
+    assert!(
+        account(db.pool(), "cli_admin_two").await.is_some(),
+        "nothing was written"
+    );
 }
 
 /// A password typed at a terminal is not shown on it.

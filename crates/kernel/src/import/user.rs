@@ -16,18 +16,36 @@
 //! transaction), but with the same security events it writes, built by the
 //! same functions: `account.created` (path `import`), `user.name_changed`,
 //! `user.mail_changed`, `user.status_changed`, `password.set` or
-//! `password.changed` (via `import`), and `user.roles_changed` for each role
-//! granted. They are queued on the [`Run`] and written once the
-//! import commits, so a dry run or a run rolled back records nothing.
+//! `password.changed` (via `import`), `user.roles_changed` for each role
+//! granted, and `account.deleted` for a `delete` record. They are queued on
+//! the [`Run`] and written once the import commits, so a dry run or a run
+//! rolled back records nothing.
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::UserRecord;
 use super::{Outcome, Run, require_id};
+use crate::models::User;
 use crate::services::user::{
-    AccountFields, account_change_events, account_created_event, password_event,
+    AccountFields, account_change_events, account_created_event, account_deleted_event,
+    password_event,
 };
+
+/// Tables and columns a stored user's id may still sit in, with what to call
+/// it in the refusal. The same ones [`User::reattribute_content`] hands to the
+/// anonymous author, or clears, on every other delete path: an import
+/// `delete` refuses instead, on every one of them, so a migration never
+/// silently reattributes a site's content to "Anonymous", nor erases who did
+/// an administrative act, without being told.
+const USER_REFERENCES: &[(&str, &str, &str)] = &[
+    ("item", "author_id", "an item's author"),
+    ("item_revision", "author_id", "a revision's author"),
+    ("comment", "author_id", "a comment's author"),
+    ("file_managed", "owner_id", "a file's owner"),
+    ("config_revision", "author_id", "a config revision's author"),
+    ("stage_deletion", "deleted_by", "a stage deletion's actor"),
+];
 
 /// The column limit of `users.name` and `users.mail`.
 const MAX_LENGTH: usize = 255;
@@ -247,4 +265,60 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     } else {
         Outcome::Created
     })
+}
+
+/// Import one `delete` record naming a user: remove the account, unless
+/// something stored still points at it (an item, a revision, a comment, a
+/// file it owns, or one of the two administrative provenance columns
+/// `User::delete_in` otherwise clears silently) or it is the site's one
+/// remaining active superuser, in which case the import fails naming the
+/// record, and nothing is written (`docs/design/import.md`, "Delete"). Every
+/// other deletion path (`UserService::delete`, the admin delete button) hands
+/// referencing rows to the anonymous author instead of refusing; import does
+/// not, so a migration never reattributes content, or erases who did an
+/// administrative act, without the operator choosing to. The account's
+/// sessions are queued for revocation and its `account.deleted` event for
+/// writing, both after the import commits, the same as every other
+/// non-transactional consequence of a commit here (`Run::file_bytes_to_remove`,
+/// the cache clear). An id that is not a stored user is unchanged, so a rerun
+/// is idempotent.
+pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
+    require_id(id, "id")?;
+    let stored: Option<(bool, i16)> =
+        sqlx::query_as("SELECT is_admin, status FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the user")?;
+    let Some((is_admin, status)) = stored else {
+        return Ok(Outcome::Unchanged);
+    };
+    // The same guard the admin delete button applies
+    // (`routes::user_delete::blocks_last_admin`): a site with no active
+    // administrator cannot be administered back into having one. A count
+    // that cannot be read refuses, the same fail-closed choice that guard
+    // makes.
+    if is_admin && status == 1 {
+        let active_admins = run.state.users().active_admin_count().await.unwrap_or(0);
+        if crate::routes::user_delete::blocks_last_admin(true, active_admins) {
+            anyhow::bail!(
+                "user {id} is the site's last active superuser and cannot be deleted by import"
+            );
+        }
+    }
+    for (table, column, what) in USER_REFERENCES {
+        let sql = format!("SELECT 1 FROM {table} WHERE {column} = $1 LIMIT 1");
+        let referenced: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .with_context(|| format!("failed to check {table}.{column}"))?;
+        if referenced.is_some() {
+            anyhow::bail!("user {id} is still {what} and cannot be deleted by import");
+        }
+    }
+    User::delete_in(&mut run.tx, id).await?;
+    run.security_events.push(account_deleted_event(id));
+    run.users_to_revoke_sessions.push(id);
+    Ok(Outcome::Deleted)
 }
