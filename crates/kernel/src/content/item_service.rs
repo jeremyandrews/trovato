@@ -596,13 +596,14 @@ impl std::fmt::Display for WriteDenied {
                 let label = |s: &str| moderation::builtin_editorial().label(s);
                 let label = |s: &str| {
                     let l = label(s);
-                    if l == "Unknown" {
-                        s.to_string()
-                    } else {
-                        l
-                    }
+                    if l == "Unknown" { s.to_string() } else { l }
                 };
-                write!(f, "you may not move this item from {} to {}", label(from), label(to))
+                write!(
+                    f,
+                    "you may not move this item from {} to {}",
+                    label(from),
+                    label(to)
+                )
             }
             Self::ForwardWithMove => write!(
                 f,
@@ -1156,22 +1157,24 @@ impl ItemService {
         // The two write gates, on the client's own submission and before the
         // presave tap: a plugin's presave edits are trusted code, not user
         // input. Both return `WriteDenied`, which every caller maps to 403.
-        let moderated_state = if let Some(workflow) = self.moderation_workflow(&input.item_type).await {
-            let default_state = workflow.default_state.clone();
-            let requested = match (moderation_state, input.status) {
-                (Some(name), _) => name.to_string(),
-                (None, Some(1)) => workflow
-                    .first_published_target(&default_state)
-                    .unwrap_or_else(|| default_state.clone()),
-                (None, _) => default_state.clone(),
+        let moderated_state =
+            if let Some(workflow) = self.moderation_workflow(&input.item_type).await {
+                let default_state = workflow.default_state.clone();
+                let requested = match (moderation_state, input.status) {
+                    (Some(name), _) => name.to_string(),
+                    (None, Some(1)) => workflow
+                        .first_published_target(&default_state)
+                        .or_else(|| workflow.first_published_state())
+                        .unwrap_or_else(|| default_state.clone()),
+                    (None, _) => default_state.clone(),
+                };
+                let to = Self::gate_transition(&workflow, user, &default_state, &requested)?;
+                input.status = Some(workflow.status_of(&to));
+                Some(to)
+            } else {
+                input.status = Self::gate_publish(user, input.status, None)?;
+                None
             };
-            let to = Self::gate_transition(&workflow, user, &default_state, &requested)?;
-            input.status = Some(workflow.status_of(&to));
-            Some(to)
-        } else {
-            input.status = Self::gate_publish(user, input.status, None)?;
-            None
-        };
         Self::gate_promotion(user, input.promote, input.sticky, None)?;
         // A new item's author is its creator unless they hold the authority to
         // say otherwise, as is its authored on time.
@@ -2381,10 +2384,12 @@ impl ItemService {
                 (None, Some(status)) if status != existing.status => Some(if status == 1 {
                     workflow
                         .first_published_target(&from)
+                        .or_else(|| workflow.first_published_state())
                         .unwrap_or_else(|| workflow.default_state.clone())
                 } else if workflow.is_published(&from) {
                     workflow
                         .first_archival_target(&from)
+                        .or_else(|| workflow.first_archival_state())
                         .unwrap_or_else(|| workflow.default_state.clone())
                 } else {
                     workflow.default_state.clone()
@@ -2409,7 +2414,8 @@ impl ItemService {
                 }
                 draft_fields = Some(latest.fields.clone());
             }
-            forward = !workflow.state(&to).is_some_and(|s| s.default_revision) && existing.is_published();
+            forward =
+                !workflow.state(&to).is_some_and(|s| s.default_revision) && existing.is_published();
             if forward && input.stage_id.is_some() {
                 return Err(WriteDenied::ForwardWithMove.into());
             }

@@ -268,6 +268,33 @@ impl ModerationWorkflow {
             .map(|s| s.id.clone())
     }
 
+    /// The first published state, in workflow order, whether or not `from`
+    /// can reach it.
+    ///
+    /// The fallback a bare `status: 1` save names when
+    /// [`Self::first_published_target`] finds no reachable one: naming the
+    /// published state itself, rather than falling back to the state already
+    /// held, is what lets `gate_transition` refuse the save by the pair it
+    /// actually asked for (`from` -> the published state) instead of quietly
+    /// approving a no-op stay a workflow's unrelated self-transition (a
+    /// "create" permission, say) happens to allow.
+    pub fn first_published_state(&self) -> Option<String> {
+        self.states
+            .iter()
+            .find(|s| s.published)
+            .map(|s| s.id.clone())
+    }
+
+    /// The first non-published, default-revision state, in workflow order,
+    /// whether or not `from` can reach it: [`Self::first_published_state`]'s
+    /// counterpart for a bare `status: 0` save from a published state.
+    pub fn first_archival_state(&self) -> Option<String> {
+        self.states
+            .iter()
+            .find(|s| !s.published && s.default_revision)
+            .map(|s| s.id.clone())
+    }
+
     /// The state of a revision: what it stored, or for a revision saved
     /// before the type was moderated (or by a workflow that no longer names
     /// its stored state), Published-equivalent if it was published and the
@@ -382,10 +409,7 @@ pub fn derived_permissions(workflows: &[ModerationWorkflow]) -> Vec<DerivedPermi
         .flat_map(|w| {
             w.transitions.iter().map(move |t| DerivedPermission {
                 name: w.permission(&t.id),
-                description: format!(
-                    "Use the {} workflow's {} transition.",
-                    w.label, t.label
-                ),
+                description: format!("Use the {} workflow's {} transition.", w.label, t.label),
             })
         })
         .collect()
@@ -394,10 +418,7 @@ pub fn derived_permissions(workflows: &[ModerationWorkflow]) -> Vec<DerivedPermi
 /// A state id: at most 32 characters, matching `^[a-z][a-z0-9_]*$`.
 fn valid_state_id(id: &str) -> bool {
     id.len() <= 32
-        && id
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase())
+        && id.chars().next().is_some_and(|c| c.is_ascii_lowercase())
         && id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
@@ -454,7 +475,8 @@ pub fn problems(value: &serde_json::Value) -> Vec<String> {
                     ));
                 }
                 _ => {
-                    seen_state_flags.insert(state.id.clone(), (state.published, state.default_revision));
+                    seen_state_flags
+                        .insert(state.id.clone(), (state.published, state.default_revision));
                 }
             }
         }
@@ -516,7 +538,12 @@ mod tests {
                 "editor",
                 holding(
                     EDITORIAL,
-                    &["create_new_draft", "publish", "archive", "archived_published"],
+                    &[
+                        "create_new_draft",
+                        "publish",
+                        "archive",
+                        "archived_published",
+                    ],
                 ),
             ),
             ("admin", UserContext::administrator(Uuid::nil(), vec![])),
@@ -579,7 +606,10 @@ mod tests {
     fn the_form_offers_the_reachable_states_and_defaults_to_staying() {
         let workflow = builtin_editorial();
         let author = holding(EDITORIAL, &["create_new_draft"]);
-        assert_eq!(workflow.targets("draft", &author), vec!["draft".to_string()]);
+        assert_eq!(
+            workflow.targets("draft", &author),
+            vec!["draft".to_string()]
+        );
         assert_eq!(
             workflow.default_target("published", &author),
             Some("draft".to_string())
@@ -589,17 +619,29 @@ mod tests {
 
         let editor = holding(
             EDITORIAL,
-            &["create_new_draft", "publish", "archive", "archived_published"],
+            &[
+                "create_new_draft",
+                "publish",
+                "archive",
+                "archived_published",
+            ],
         );
         assert_eq!(
             workflow.targets("published", &editor),
-            vec!["draft".to_string(), "published".to_string(), "archived".to_string()]
+            vec![
+                "draft".to_string(),
+                "published".to_string(),
+                "archived".to_string()
+            ]
         );
         assert_eq!(
             workflow.default_target("published", &editor),
             Some("published".to_string())
         );
-        assert_eq!(workflow.targets("archived", &editor), vec!["published".to_string()]);
+        assert_eq!(
+            workflow.targets("archived", &editor),
+            vec!["published".to_string()]
+        );
     }
 
     #[test]

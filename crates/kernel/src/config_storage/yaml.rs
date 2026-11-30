@@ -1836,9 +1836,10 @@ async fn known_permissions(pool: &PgPool) -> std::result::Result<HashSet<String>
     );
     // `use <workflow> transition <id>` for every transition of every stored
     // moderation workflow (B301), the same dynamic-permission pattern.
-    let stored_workflows_value = crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY)
-        .await
-        .map_err(|e| format!("failed to read the moderation workflows: {e:#}"))?;
+    let stored_workflows_value =
+        crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY)
+            .await
+            .map_err(|e| format!("failed to read the moderation workflows: {e:#}"))?;
     let stored_workflows = crate::content::moderation::all_stored(stored_workflows_value.as_ref());
     known.extend(
         crate::content::moderation::derived_permissions(&stored_workflows)
@@ -1973,21 +1974,18 @@ async fn validate_moderation_workflows(
         }
     }
 
-    let stored_value = match crate::models::SiteConfig::get(
-        pool,
-        crate::content::moderation::WORKFLOWS_KEY,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err(e) => {
-            failures.push(ConfigImportFailure {
-                filename: "(moderation workflows)".to_string(),
-                error: format!("failed to read the stored moderation workflows: {e:#}"),
-            });
-            return;
-        }
-    };
+    let stored_value =
+        match crate::models::SiteConfig::get(pool, crate::content::moderation::WORKFLOWS_KEY).await
+        {
+            Ok(value) => value,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: "(moderation workflows)".to_string(),
+                    error: format!("failed to read the stored moderation workflows: {e:#}"),
+                });
+                return;
+            }
+        };
 
     // The workflows this import set can actually supply: the incoming value
     // if there is one, else what is already stored.
@@ -2006,8 +2004,10 @@ async fn validate_moderation_workflows(
         Ok(rows) => {
             for row in rows {
                 if crate::content::moderation::is_moderated(&row.settings) {
-                    type_workflow
-                        .insert(row.type_name, crate::content::moderation::workflow_of(&row.settings));
+                    type_workflow.insert(
+                        row.type_name,
+                        crate::content::moderation::workflow_of(&row.settings),
+                    );
                 }
             }
         }
@@ -2088,7 +2088,9 @@ async fn validate_moderation_workflows(
                 Err(e) => {
                     failures.push(ConfigImportFailure {
                         filename: pe.filename.clone(),
-                        error: format!("failed to check stored revisions in state '{state}': {e:#}"),
+                        error: format!(
+                            "failed to check stored revisions in state '{state}': {e:#}"
+                        ),
                     });
                     continue;
                 }
