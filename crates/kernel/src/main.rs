@@ -111,6 +111,19 @@ enum Commands {
         #[command(subcommand)]
         action: LocaleAction,
     },
+    /// Network mail settings: one blog's own sending limits, and the list
+    /// of addresses no blog may mail.
+    Mail {
+        #[command(subcommand)]
+        action: MailAction,
+    },
+    /// The resident queue runner: drain queued jobs on a short cycle of
+    /// their own instead of at each cron run. The same setting as the cron
+    /// report's (`/admin/reports/cron`), for scripted setups.
+    QueueRunner {
+        #[command(subcommand)]
+        action: QueueRunnerAction,
+    },
     /// Static search index commands.
     Search {
         #[command(subcommand)]
@@ -273,6 +286,65 @@ enum ConfigAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum MailAction {
+    /// Show one blog's sending limits, or set its own in place of the
+    /// network's `MAIL_BLOG_*_LIMIT` defaults. A limit not given keeps what
+    /// the blog has; 0 means no limit. With no blog named, list the blogs'
+    /// machine names.
+    Limits {
+        /// The blog's machine name.
+        blog: Option<String>,
+        /// Bulk mail per hour.
+        #[arg(long)]
+        hourly: Option<u32>,
+        /// Bulk mail per 24 hours.
+        #[arg(long)]
+        daily: Option<u32>,
+        /// Transactional mail per hour.
+        #[arg(long)]
+        transactional_hourly: Option<u32>,
+        /// Drop the blog's own limits, so the network defaults apply again.
+        #[arg(long, conflicts_with_all = ["hourly", "daily", "transactional_hourly"])]
+        clear: bool,
+    },
+    /// Stop all mail to an address from every blog, as a hard bounce does.
+    Suppress {
+        /// The address.
+        address: String,
+        /// A note kept with it: who asked, a ticket number.
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Say whether an address is on the suppression list, and why.
+    Suppressed {
+        /// The address.
+        address: String,
+    },
+    /// Take an address off the suppression list, whatever put it there.
+    Unsuppress {
+        /// The address.
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueRunnerAction {
+    /// Turn the runner on. Each server starts it when it next starts, unless
+    /// its runner is already running (switched off since it started).
+    Enable {
+        /// Seconds between passes, from 1 to 3600 (default: keep the saved
+        /// value, 5 when none is saved).
+        #[arg(long)]
+        poll_interval_secs: Option<u64>,
+    },
+    /// Turn the runner off. Running servers stop draining within one cycle,
+    /// and cron drains the queue again.
+    Disable,
+    /// Print the saved setting.
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -439,6 +511,8 @@ async fn main() -> Result<()> {
         Some(Commands::User { action }) => run_user_command(action).await,
         Some(Commands::Cache { action }) => run_cache_command(action).await,
         Some(Commands::Locale { action }) => run_locale_command(action).await,
+        Some(Commands::Mail { action }) => run_mail_command(action).await,
+        Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
@@ -1794,7 +1868,201 @@ async fn find_user_and_role(
 /// status waits for a restart; everything else an import writes does not.
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
-/// `trovato cache clear`.
+/// Run a `trovato queue-runner` command: the cron report's save path
+/// ([`crate::cron::save_queue_runner_config`]), and the same site log entry.
+async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    let mut setting = crate::cron::load_queue_runner_config(&pool).await;
+    let describe = |s: &crate::cron::QueueRunnerConfig| {
+        if s.enabled {
+            format!("on, every {} seconds", s.poll_interval_secs)
+        } else {
+            format!(
+                "off (cron drains the queue; the saved cycle is {} seconds)",
+                s.poll_interval_secs
+            )
+        }
+    };
+    match action {
+        QueueRunnerAction::Show => {
+            println!("Resident queue runner: {}.", describe(&setting));
+            return Ok(());
+        }
+        QueueRunnerAction::Enable { poll_interval_secs } => {
+            setting.enabled = true;
+            if let Some(secs) = poll_interval_secs {
+                setting.poll_interval_secs = secs;
+            }
+        }
+        QueueRunnerAction::Disable => setting.enabled = false,
+    }
+    crate::cron::save_queue_runner_config(&pool, &setting).await?;
+    let enabled = setting.enabled.to_string();
+    let secs = setting.poll_interval_secs.to_string();
+    system_log::record_info(
+        &pool,
+        "config",
+        "queue runner setting saved",
+        &[
+            ("enabled", &enabled),
+            ("poll_interval_secs", &secs),
+            ("source", "cli"),
+        ],
+    )
+    .await;
+    println!("Resident queue runner: {}.", describe(&setting));
+    if setting.enabled {
+        println!(
+            "A server whose runner is not already running starts it when it next starts: \
+             restart those servers. Their cron keeps draining the queue until then."
+        );
+    } else {
+        println!("Running servers stop draining within one cycle; cron drains the queue again.");
+    }
+    Ok(())
+}
+
+/// Run a `trovato mail` command, through the kernel's own write functions
+/// (`services::mail_worker`), each change written to the site log.
+async fn run_mail_command(action: MailAction) -> Result<()> {
+    use crate::services::mail_worker::{self, BlogMailLimits};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        MailAction::Limits {
+            blog,
+            hourly,
+            daily,
+            transactional_hourly,
+            clear,
+        } => {
+            let changing =
+                clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
+            let Some(blog) = blog else {
+                if changing {
+                    anyhow::bail!("name the blog whose limits to change");
+                }
+                let blogs: Vec<(String, String)> =
+                    sqlx::query_as("SELECT machine_name, name FROM tenant ORDER BY machine_name")
+                        .fetch_all(&pool)
+                        .await
+                        .context("failed to list the blogs")?;
+                println!("Blogs, by machine name:");
+                for (machine_name, name) in blogs {
+                    println!("  {machine_name}  ({name})");
+                }
+                return Ok(());
+            };
+            let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &blog)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
+            let mut limits = mail_worker::blog_mail_limits(&pool, tenant.id).await?;
+            if clear {
+                limits = BlogMailLimits::default();
+            }
+            limits.hourly = hourly.or(limits.hourly);
+            limits.daily = daily.or(limits.daily);
+            limits.transactional_hourly = transactional_hourly.or(limits.transactional_hourly);
+            if changing {
+                mail_worker::set_blog_mail_limits(&pool, tenant.id, &limits).await?;
+                let stored = serde_json::to_string(&limits)?;
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "blog mail limits saved",
+                    &[("blog", &blog), ("mail_limits", &stored), ("source", "cli")],
+                )
+                .await;
+            }
+            let shown = |own: Option<u32>, default: i64| match own {
+                Some(0) => "no limit (this blog's own)".to_string(),
+                Some(n) => format!("{n} (this blog's own)"),
+                None if default == 0 => "no limit (network default)".to_string(),
+                None => format!("{default} (network default)"),
+            };
+            println!(
+                "Mail limits for '{blog}' (network defaults as this shell's MAIL_BLOG_* settings give them):"
+            );
+            println!(
+                "  bulk per hour:          {}",
+                shown(limits.hourly, config.mail.blog_hourly_limit)
+            );
+            println!(
+                "  bulk per day:           {}",
+                shown(limits.daily, config.mail.blog_daily_limit)
+            );
+            println!(
+                "  transactional per hour: {}",
+                shown(
+                    limits.transactional_hourly,
+                    config.mail.blog_transactional_hourly_limit
+                )
+            );
+        }
+        MailAction::Suppress { address, detail } => {
+            let done = mail_worker::suppress_address(&pool, &address, detail.as_deref()).await?;
+            let address = mail_worker::suppression_address(&address)?;
+            if done == mail_worker::Suppressed::Already {
+                println!(
+                    "{address} already gets no mail (a hard bounce or an earlier suppress); \
+                     left as it was, without the note."
+                );
+            } else {
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "mail address suppressed",
+                    &[
+                        ("address", &mail_worker::masked_address(&address)),
+                        ("source", "cli"),
+                    ],
+                )
+                .await;
+                if done == mail_worker::Suppressed::Widened {
+                    println!(
+                        "{address} was suppressed for a complaint (bulk mail only); no blog \
+                         will send it any mail now."
+                    );
+                } else {
+                    println!("No blog will mail {address} any more.");
+                }
+            }
+        }
+        MailAction::Suppressed { address } => {
+            match mail_worker::suppression_reason(&pool, &address).await? {
+                Some(reason) => println!("{address} is suppressed: {reason}."),
+                None => println!("{address} is not suppressed."),
+            }
+        }
+        MailAction::Unsuppress { address } => {
+            let address = mail_worker::suppression_address(&address)?;
+            match mail_worker::unsuppress_address(&pool, &address).await? {
+                Some(reason) => {
+                    system_log::record_info(
+                        &pool,
+                        "config",
+                        "mail address unsuppressed",
+                        &[
+                            ("address", &mail_worker::masked_address(&address)),
+                            ("reason", &reason),
+                            ("source", "cli"),
+                        ],
+                    )
+                    .await;
+                    println!("{address} may be mailed again (it was suppressed for: {reason}).");
+                }
+                None => println!("{address} was not suppressed."),
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_search_command(action: SearchAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
@@ -1838,6 +2106,7 @@ async fn run_locale_command(action: LocaleAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato cache clear`.
 async fn run_cache_command(action: CacheAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {

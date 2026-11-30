@@ -77,6 +77,169 @@ impl std::fmt::Display for StoreUnreachable {
 
 impl std::error::Error for StoreUnreachable {}
 
+/// A failed request to an S3 store, with the response body reduced to S3's
+/// error `Code` and `Message`.
+///
+/// `object_store` puts the whole response body into its error text, and S3's
+/// bodies can carry the caller's own credentials: a `SignatureDoesNotMatch`
+/// body echoes the canonical request, `x-amz-security-token` header and all,
+/// and an `ExpiredToken` body echoes the token as `<Token-0>`. Every S3 error
+/// Trovato returns or logs is this type instead, so no session token reaches
+/// a log, a status page or an error message.
+#[derive(Debug)]
+pub struct S3RequestFailed {
+    message: String,
+    outage: bool,
+}
+
+impl S3RequestFailed {
+    /// Wrap `e`, keeping whether it was an outage and none of its body.
+    fn new(e: &(dyn std::error::Error + 'static)) -> Self {
+        let chain = std::iter::successors(Some(e), |cause| cause.source());
+        let mut text = String::new();
+        let mut outage = false;
+        for cause in chain {
+            outage |= is_outage(cause);
+            let part = cause.to_string();
+            if !text.contains(&part) {
+                if !text.is_empty() {
+                    text.push_str(": ");
+                }
+                text.push_str(&part);
+            }
+        }
+        Self {
+            message: redact_s3_text(&text),
+            outage,
+        }
+    }
+}
+
+impl std::fmt::Display for S3RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for S3RequestFailed {}
+
+/// The Code and Message of an S3 error are kept, but an S3-compatible server
+/// may write the caller's session token into its message ("invalid token
+/// …"). Tokens and keys are long unbroken runs of base64 or hex; S3's own
+/// words, bucket names and object keys are broken by spaces, `-`, `.` or `/`
+/// well before this length.
+const OPAQUE_RUN: usize = 24;
+
+fn redact_opaque_runs(text: &str) -> String {
+    let opaque = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '=' | '_');
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if opaque(c) {
+            run.push(c);
+            continue;
+        }
+        if run.len() >= OPAQUE_RUN {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        out.push(c);
+    }
+    out.pop();
+    out
+}
+
+/// `text` with every response body replaced by its S3 `Code` and `Message`,
+/// and any security token or signature that is left cut out.
+///
+/// A body is whatever follows a status line (`non-2xx status code: 403
+/// Forbidden: <body>` or `error response: <body>`); an XML `<Error>` keeps its
+/// `Code` and `Message`, anything else is dropped whole. Then any
+/// `x-amz-security-token`, `X-Amz-Signature` or `Signature=` value still in the
+/// text (a URL in a transport error) is replaced.
+/// The kept Code and Message also lose any long opaque run (`OPAQUE_RUN`).
+pub fn redact_s3_text(text: &str) -> String {
+    const MARKERS: [&str; 2] = ["non-2xx status code: ", "error response: "];
+    let mut out = text.to_string();
+    for marker in MARKERS {
+        let Some(at) = out.find(marker) else { continue };
+        let after = at + marker.len();
+        let (status, body) = match marker {
+            // `403 Forbidden: <body>`: keep the status, judge the body.
+            "non-2xx status code: " => match out[after..].find(": ") {
+                Some(colon) => (
+                    out[after..after + colon].to_string(),
+                    out[after + colon + 2..].to_string(),
+                ),
+                None => (out[after..].to_string(), String::new()),
+            },
+            _ => (String::new(), out[after..].to_string()),
+        };
+        let tag = |name: &str| {
+            let open = format!("<{name}>");
+            let close = format!("</{name}>");
+            let start = body.find(&open)? + open.len();
+            let end = body[start..].find(&close)? + start;
+            Some(body[start..end].trim().to_string())
+        };
+        let tag = |name: &str| tag(name).map(|text| redact_opaque_runs(&text));
+        let summary = match (tag("Code"), tag("Message")) {
+            (Some(code), Some(message)) => format!("{code}: {message}"),
+            (Some(code), None) => code,
+            _ if body.trim().is_empty() => String::new(),
+            _ => "(response body withheld)".to_string(),
+        };
+        let mut kept = out[..after].to_string();
+        kept.push_str(&status);
+        if !summary.is_empty() {
+            if !status.is_empty() {
+                kept.push_str(": ");
+            }
+            kept.push_str(&summary);
+        }
+        out = kept;
+    }
+    // Matched without regard to case (a header name, a query parameter); the
+    // value may follow `=`, `:` or `: `.
+    for secret in ["x-amz-security-token", "x-amz-signature", "signature"] {
+        let mut from = 0;
+        loop {
+            // ASCII lowering keeps every byte offset where it was.
+            let lower = out.to_ascii_lowercase();
+            let Some(found) = lower[from..].find(secret) else {
+                break;
+            };
+            let start = from + found + secret.len();
+            let Some(sep) = out[start..].chars().next() else {
+                break;
+            };
+            if sep != '=' && sep != ':' {
+                from = start;
+                continue;
+            }
+            let mut value_start = start + 1;
+            while out[value_start..].starts_with(' ') {
+                value_start += 1;
+            }
+            let value_end = out[value_start..]
+                .find(|c: char| c.is_whitespace() || matches!(c, '&' | ',' | '"' | '<' | ')'))
+                .map_or(out.len(), |i| value_start + i);
+            out.replace_range(value_start..value_end, "[redacted]");
+            from = value_start + "[redacted]".len();
+        }
+    }
+    out
+}
+
+/// How long the startup check waits for the store's credentials. A store
+/// with no credentials at all (an EKS pod with no Pod Identity association
+/// falls back to the instance metadata service, which a pod cannot reach)
+/// must fail the start: a timeout here refuses, where the store check's
+/// timeout ([`REMOTE_STARTUP_CHECK_LIMIT`]) starts anyway.
+pub const CREDENTIALS_CHECK_LIMIT: Duration = Duration::from_secs(5);
+
 /// Whether one cause in an S3 error chain says the store gave no definite
 /// answer: a transport failure (connect, send, time out, interrupted), or a
 /// 5xx, 408 or 429 status after the client's retries. A 3xx (the region's
@@ -85,6 +248,9 @@ impl std::error::Error for StoreUnreachable {}
 /// keeps the status type private, so the status is read from its message.
 fn is_outage(cause: &(dyn std::error::Error + 'static)) -> bool {
     use object_store::client::{HttpError, HttpErrorKind};
+    if let Some(failed) = cause.downcast_ref::<S3RequestFailed>() {
+        return failed.outage;
+    }
     if let Some(http) = cause.downcast_ref::<HttpError>() {
         return !matches!(http.kind(), HttpErrorKind::Decode);
     }
@@ -112,10 +278,17 @@ pub const REMOTE_STARTUP_CHECK_LIMIT: std::time::Duration = std::time::Duration:
 /// region) stops the start; one that cannot be reached, or does not answer
 /// within [`REMOTE_STARTUP_CHECK_LIMIT`], is logged and the server starts, so
 /// a pod restarted during the store's outage does not crash loop.
+///
+/// Before any of that, a remote store must have credentials
+/// ([`FileStorage::check_credentials`]): a missing role is a setting to fix,
+/// whatever the reason the credential source did not answer.
 pub async fn startup_check(store: &dyn FileStorage) -> Result<()> {
     if store.local_dir().is_some() {
         return store.check_usable().await;
     }
+    // No credentials is a definite answer, never an outage: a pod with no
+    // Pod Identity must fail its deploy, not start and fail every upload.
+    store.check_credentials().await?;
     match tokio::time::timeout(REMOTE_STARTUP_CHECK_LIMIT, store.check_usable()).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) if is_unreachable(&e) => {
@@ -169,6 +342,14 @@ pub trait FileStorage: Send + Sync {
     /// cannot use (a broken mount, a missing bucket, a role without the right
     /// permissions) fails the deploy, not the first upload.
     async fn check_usable(&self) -> Result<()>;
+
+    /// Prove this server holds credentials for the store, within
+    /// [`CREDENTIALS_CHECK_LIMIT`]. A store that needs none (a directory)
+    /// passes. Failing it is always a definite answer: the server must not
+    /// start.
+    async fn check_credentials(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Where files go, for messages: a directory, or a bucket and prefix.
     /// Never includes a credential.
@@ -341,7 +522,8 @@ impl S3FileStorage {
     fn map_err(uri: &str, e: object_store::Error, what: &str) -> anyhow::Error {
         match e {
             object_store::Error::NotFound { .. } => StorageNotFound(uri.to_string()).into(),
-            other => anyhow::Error::new(other).context(format!("failed to {what} {uri}")),
+            other => anyhow::Error::new(S3RequestFailed::new(&other))
+                .context(format!("failed to {what} {uri}")),
         }
     }
 }
@@ -402,8 +584,33 @@ impl FileStorage for S3FileStorage {
         "s3"
     }
 
+    async fn check_credentials(&self) -> Result<()> {
+        let refused = |why: String| {
+            anyhow::anyhow!(
+                "the file store {} is not usable: this server has no credentials for it ({why}). \
+                 On EKS, give the service account a Pod Identity association; elsewhere set \
+                 AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or run with an instance role.",
+                self.describe()
+            )
+        };
+        match tokio::time::timeout(
+            CREDENTIALS_CHECK_LIMIT,
+            self.store.credentials().get_credential(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(refused(S3RequestFailed::new(&e).to_string())),
+            Err(_) => Err(refused(format!(
+                "no credential source answered within {} seconds",
+                CREDENTIALS_CHECK_LIMIT.as_secs()
+            ))),
+        }
+    }
+
     async fn check_usable(&self) -> Result<()> {
         let uri = format!("local://.trovato-write-check-{}", uuid::Uuid::now_v7());
+        self.check_credentials().await?;
         let fail = |step: &str, e: &anyhow::Error| {
             let message = format!(
                 "the file store {} is not usable: could not {step} a test file ({e:#}). \
@@ -651,5 +858,103 @@ mod tests {
         assert!(message.contains(&dir.display().to_string()), "{message}");
         assert!(message.contains("UPLOADS_DIR"), "{message}");
         std::fs::remove_file(&file).unwrap();
+    }
+
+    // SECURITY REGRESSION TEST — BG16 part 2: no S3 response body and no
+    // session token or signature reaches a log.
+    const TOKEN: &str = "IQoJb3JpZ2luX2VjEXAMPLETOKEN";
+
+    #[test]
+    fn redact_keeps_the_code_and_message_of_an_s3_error_body() {
+        let text = format!(
+            "Error performing PUT https://b.s3.amazonaws.com/x: Server returned non-2xx status code: \
+             403 Forbidden: <?xml version=\"1.0\"?><Error><Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match</Message>\
+             <CanonicalRequest>PUT /x\nx-amz-security-token:{TOKEN}\n</CanonicalRequest></Error>"
+        );
+        let out = redact_s3_text(&text);
+        assert!(!out.contains(TOKEN), "{out}");
+        assert!(!out.contains("CanonicalRequest"), "{out}");
+        assert!(
+            out.ends_with(
+                "403 Forbidden: SignatureDoesNotMatch: The request signature we calculated does not match"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn redact_cuts_a_token_an_s3_compatible_server_puts_in_its_message() {
+        let token = "SESSIONTOKEN0192f3a4b5c6d7e8f9a0b1c2d3e4f5a6";
+        let out = redact_s3_text(&format!(
+            "Server returned non-2xx status code: 403 Forbidden: <Error><Code>InvalidToken</Code>\
+             <Message>invalid token {token}</Message></Error>"
+        ));
+        assert!(!out.contains(token), "{out}");
+        assert!(
+            out.ends_with("403 Forbidden: InvalidToken: invalid token [redacted]"),
+            "{out}"
+        );
+        // Ordinary messages, bucket names and keys stay whole.
+        let out = redact_s3_text(
+            "Server returned non-2xx status code: 404 Not Found: <Error><Code>NoSuchKey</Code>\
+             <Message>The specified key does not exist: files/2026/11/a-photo-of-the-lake.jpg \
+             in trovato-files-eu-south-1-prod</Message></Error>",
+        );
+        assert!(
+            out.ends_with(
+                "404 Not Found: NoSuchKey: The specified key does not exist: \
+                 files/2026/11/a-photo-of-the-lake.jpg in trovato-files-eu-south-1-prod"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn redact_withholds_a_body_that_is_not_an_s3_error() {
+        let out = redact_s3_text(&format!(
+            "Server returned non-2xx status code: 502 Bad Gateway: <html>proxy {TOKEN}</html>"
+        ));
+        assert_eq!(
+            out,
+            "Server returned non-2xx status code: 502 Bad Gateway: (response body withheld)"
+        );
+        let out =
+            redact_s3_text("Server returned non-2xx status code: 500 Internal Server Error: ");
+        assert_eq!(
+            out,
+            "Server returned non-2xx status code: 500 Internal Server Error"
+        );
+        let out = redact_s3_text(&format!(
+            "Got invalid error response: {{\"token\":\"{TOKEN}\"}}"
+        ));
+        assert_eq!(out, "Got invalid error response: (response body withheld)");
+    }
+
+    #[test]
+    fn redact_cuts_tokens_and_signatures_from_urls_and_headers() {
+        for text in [
+            format!("GET https://b/x?X-Amz-Security-Token={TOKEN}&X-Amz-Signature=abc123 failed"),
+            format!("header x-amz-security-token: {TOKEN} sent"),
+            format!("header X-AMZ-SECURITY-TOKEN:{TOKEN}"),
+            format!("Authorization: AWS4-HMAC-SHA256 Credential=A/x, Signature={TOKEN}"),
+        ] {
+            let out = redact_s3_text(&text);
+            assert!(!out.contains(TOKEN), "{text} -> {out}");
+            assert!(!out.contains("abc123"), "{text} -> {out}");
+            assert!(out.contains("[redacted]"), "{out}");
+        }
+    }
+
+    #[test]
+    fn redact_leaves_ordinary_text_alone() {
+        for text in [
+            "SignatureDoesNotMatch",
+            "bucket trovato-files in eu-south-1: connection refused",
+            "città: è già",
+            "",
+        ] {
+            assert_eq!(redact_s3_text(text), text);
+        }
     }
 }

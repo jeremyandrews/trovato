@@ -71,3 +71,14 @@ tests/admin-a11y/playwright-report/
 # Built by scripts/ci-build-plugins.sh from the public Ritrovo repository for
 # ritrovo_paired_consumer_test.rs; never committed.
 /plugins/ritrovo_importer/
+
+# OpenTofu working files (deploy/aws). State is never local after bootstrap.
+deploy/aws/**/.terraform/
+deploy/aws/**/*.tfstate
+deploy/aws/**/*.tfstate.*
+deploy/aws/**/*.tfplan
+deploy/aws/bootstrap/backend.tf
+deploy/aws/state.tfvars
+
+# Scratch's rendered manifests (deploy/aws/README.md, Scratch)
+deploy/aws/sites/scratch/

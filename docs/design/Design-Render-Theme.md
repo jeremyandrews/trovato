@@ -252,6 +252,20 @@ throws away the friendly one the site actually wants shown, and it leaves the
 language prefix for the template to get wrong. `id` stays on the row too, for
 a theme that needs it for something other than the link.
 
+### Breadcrumbs
+
+An item page and a gather page get `breadcrumbs`, a list of `{path, title}`
+built from the address the page was asked at (an item asked for at
+`/item/{uuid}` uses its alias): `Home`, then each parent segment of that
+address that is a page the viewer may open (an item alias, a gather page
+reached through its alias, a plugin's page route), titled as that page is,
+then the page itself, which
+also carries `current: true`. A segment that is no page, or one the viewer may
+not see, is left out, so `/blog/2026/post` under a `/blog` page is
+`Home › Blog › Post`; every path already has the language prefix, and the
+front page has no trail. The kernel's `page.html` links every crumb but the
+last and marks the last `aria-current="page"`.
+
 ### Plugin Output on the Item Template
 
 An item template gets two strings of rendered HTML:
