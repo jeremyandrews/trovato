@@ -169,6 +169,7 @@ impl ContentTypeFormData {
             comment_threading: get("comment_threading"),
             comment_order: get("comment_order"),
             comment_per_page: get("comment_per_page"),
+            has_page: get("has_page"),
         }
     }
 
@@ -292,6 +293,10 @@ fn content_type_form(
         .get(crate::content::comment_settings::PER_PAGE)
         .cloned()
         .unwrap_or_else(|| serde_json::Value::from(50));
+    let has_page = values
+        .get("has_page")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     crate::form::Form::new(CONTENT_TYPE_FORM_ID)
         .action(action)
         .element(
@@ -394,10 +399,29 @@ fn content_type_form(
                 ),
         )
         .element(
+            "visibility",
+            FormElement::fieldset()
+                .title("Visibility")
+                .weight(6)
+                .child(
+                    "has_page",
+                    FormElement::checkbox()
+                        .title("Items of this type have their own page")
+                        .description(
+                            "Unchecked, an item of this type answers 404 at its own address \
+                             (to an administrator, its page with a warning), is left out of \
+                             the sitemap, and is left out of search. It still appears where it \
+                             is embedded, referenced or listed.",
+                        )
+                        .default_value(has_page)
+                        .weight(0),
+                ),
+        )
+        .element(
             "publishing_options",
             FormElement::fieldset()
                 .title("Publishing options")
-                .weight(6)
+                .weight(7)
                 .child(
                     "published_default",
                     FormElement::checkbox()
