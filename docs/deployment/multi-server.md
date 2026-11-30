@@ -162,7 +162,7 @@ TROVATO_CLUSTER_URL=http://localhost:8095 \
 docker compose -f docker-compose.cluster.yml down -v
 ```
 
-The proxy listens on port 8095 and Postgres on 56432 (`CLUSTER_PROXY_PORT` and
+The proxy listens on port 8095 and Postgres on 25432 (`CLUSTER_PROXY_PORT` and
 `CLUSTER_PG_PORT` change them). A request with the header `X-Trovato-Node: a`
 or `b` goes to that server, and every response names the server that answered
 in `X-Trovato-Served-By`. Without `TROVATO_CLUSTER_URL` the cluster tests skip

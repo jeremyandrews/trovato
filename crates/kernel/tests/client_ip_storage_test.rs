@@ -35,17 +35,69 @@ const ITEM_TYPE: &str = "client_ip_storage_test";
 const TYPE_SEED_LOCK: i64 = 0x_B121_0000_0001;
 const PASSWORD: &str = "correct-horse-battery-staple";
 
-/// A random address in 198.18.0.0/15 (RFC 2544, never routed), so no other
-/// test's rows contain its /24 by accident. The host part is never 0, so the
-/// full address and its truncated form never coincide.
+/// Where each test's addresses come from, inside 198.18.0.0/15 (RFC 2544,
+/// never routed): the second octet and the range of third octets.
+///
+/// The `none` and `truncated` tests search every row of the shared database,
+/// and that includes rows the tests that keep addresses leave behind, from a
+/// test running alongside or from the shard's earlier pass on the same
+/// database. So a test that searches draws from a range no test that stores
+/// addresses ever uses: `none` and `truncated` each have their own part of
+/// 198.19.*, and every test whose addresses may be kept draws from 198.18.*.
+/// With one shared range of 250 networks, `none` found the `full` test's
+/// address about once in sixty second passes.
+type Space = (u8, std::ops::Range<u8>);
+const STORED_SPACE: Space = (18, 0..250);
+const NONE_SPACE: Space = (19, 0..125);
+const TRUNCATED_SPACE: Space = (19, 125..250);
+
+/// A random address that may end up stored, and its /24 prefix.
 fn fresh_ip() -> (String, String) {
+    fresh_ip_in(STORED_SPACE)
+}
+
+/// A random address in `space` and its /24 prefix, with the trailing dot so
+/// `198.19.12.` never matches `198.19.125.0`. The host part is never 0, so the
+/// full address and its truncated form never coincide.
+fn fresh_ip_in((second, thirds): Space) -> (String, String) {
     let n = Uuid::now_v7().as_u128();
-    let third = (n % 250) as u8;
+    let third = thirds.start + (n % u128::from(thirds.end - thirds.start)) as u8;
     let fourth = ((n >> 8) % 250) as u8 + 2;
     (
-        format!("198.18.{third}.{fourth}"),
-        format!("198.18.{third}."),
+        format!("198.{second}.{third}.{fourth}"),
+        format!("198.{second}.{third}."),
     )
+}
+
+/// No network the `none` test searches for is found in anything another test
+/// can store (a whole address, or a network ending in `.0`), and no address
+/// the `truncated` test searches for is found in what the tests that keep
+/// addresses store.
+#[test]
+fn the_searched_address_spaces_share_nothing_with_the_stored_ones() {
+    let networks = |(second, thirds): Space| {
+        thirds
+            .map(move |t| format!("198.{second}.{t}."))
+            .collect::<Vec<_>>()
+    };
+    let stored_elsewhere: Vec<String> = networks(STORED_SPACE)
+        .into_iter()
+        .chain(networks(TRUNCATED_SPACE))
+        .collect();
+    for searched in networks(NONE_SPACE) {
+        for other in &stored_elsewhere {
+            for host in ["0", "2", "251"] {
+                let stored = format!("{other}{host}");
+                assert!(!stored.contains(&searched), "{searched} in {stored}");
+            }
+        }
+    }
+    for searched in networks(TRUNCATED_SPACE) {
+        for other in networks(STORED_SPACE) {
+            let stored = format!("{other}251");
+            assert!(!stored.contains(&searched), "{searched} in {stored}");
+        }
+    }
 }
 
 /// The site log writer, once per binary: the lockout warning is one of the
@@ -326,7 +378,7 @@ async fn lockout_log_ip(db: &PgPool, user_id: Uuid) -> String {
 fn none_leaves_no_address_in_any_table_after_sign_ins_and_a_comment() {
     run_test(async {
         let app = TestApp::with_config(|c| storage(c, ClientIpStorage::None)).await;
-        let (ip, network) = fresh_ip();
+        let (ip, network) = fresh_ip_in(NONE_SPACE);
         let visit = visit(&app, &ip).await;
 
         // The places that used to hold it are there, and hold nothing.
@@ -357,7 +409,7 @@ fn none_leaves_no_address_in_any_table_after_sign_ins_and_a_comment() {
 fn truncated_stores_the_network_and_never_the_address() {
     run_test(async {
         let app = TestApp::with_config(|c| storage(c, ClientIpStorage::Truncated)).await;
-        let (ip, network) = fresh_ip();
+        let (ip, network) = fresh_ip_in(TRUNCATED_SPACE);
         let masked = format!("{network}0");
         let visit = visit(&app, &ip).await;
 

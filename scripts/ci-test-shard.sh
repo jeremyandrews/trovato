@@ -8,7 +8,12 @@
 # time and fails the second, and until the second run existed nothing in CI
 # could see it.
 #
-#   SHARD=1 TOTAL_SHARDS=3 ./scripts/ci-test-shard.sh
+#   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
+#
+# CARGO_TEST is the command that builds and runs them, `cargo test` unless
+# set: the Coverage job runs the same partition under `cargo llvm-cov
+# --no-report`, so each of its shards links only its own share of the
+# instrumented test binaries.
 #
 # Deliberately free of bash-4isms (no mapfile, no associative arrays) so it runs
 # on a developer machine, including macOS's bash 3.2. A CI script nobody can
@@ -165,16 +170,25 @@ export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 # It is set through a runner, so the test process gets it and the compiler does
 # not: build scripts read RUSTC_BOOTSTRAP to switch on nightly-only code, and
 # setting it for the build would change what is built and rebuild everything.
-RUNNER="target.'cfg(all())'.runner = ['env', 'RUSTC_BOOTSTRAP=1']"
+# The runner is given as the host target's CARGO_TARGET_<TRIPLE>_RUNNER rather
+# than `--config`, which `cargo llvm-cov` refuses.
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+if [ -z "$HOST" ]; then
+  echo "::error::could not read the host target from rustc -vV"
+  exit 1
+fi
+RUNNER_VAR="CARGO_TARGET_$(printf '%s' "$HOST" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
+export "$RUNNER_VAR=env RUSTC_BOOTSTRAP=1"
 
+CARGO_TEST="${CARGO_TEST:-cargo test}"
 PKGS=$(printf '%s\n' "$MINE" | awk '{print $1}' | sort -u | awk '{printf " -p %s", $1}')
 FLAGS=$(printf '%s\n' "$MINE" | awk '{printf " --test %s", $2}')
-echo "::group::cargo test$PKGS$FLAGS"
-# Unquoted on purpose: PKGS and FLAGS are built-up argument lists.
+echo "::group::$CARGO_TEST$PKGS$FLAGS"
+# Unquoted on purpose: CARGO_TEST, PKGS and FLAGS are built-up argument lists.
 # shellcheck disable=SC2086
 # MINE goes in through the environment: BSD awk refuses a newline in `-v`.
 # --no-fail-fast: one failing target must not hide the targets after it.
-cargo test --no-fail-fast --config "$RUNNER" $PKGS $FLAGS -- -Z unstable-options --report-time 2>&1 \
+$CARGO_TEST --no-fail-fast $PKGS $FLAGS -- -Z unstable-options --report-time 2>&1 \
   | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk"
 echo "::endgroup::"
 

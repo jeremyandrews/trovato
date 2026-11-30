@@ -2,7 +2,7 @@
 #
 #   docker compose -f docker-compose.cluster.yml up -d --build
 #   TROVATO_CLUSTER_URL=http://localhost:8095 \
-#   TROVATO_CLUSTER_DATABASE_URL=postgres://trovato:trovato@localhost:56432/trovato \
+#   TROVATO_CLUSTER_DATABASE_URL=postgres://trovato:trovato@localhost:25432/trovato \
 #     cargo test -p trovato-kernel --test cluster_test -- --test-threads=1
 #   docker compose -f docker-compose.cluster.yml down -v
 #
@@ -13,7 +13,11 @@
 # `X-Trovato-Node: a` or `b` is pinned to that node (docker/cluster/haproxy.cfg)
 # so a test can write on one node and read on the other.
 #
-# Ports are chosen so the harness can run beside the development compose file.
+# Ports are chosen so the harness can run beside the development compose file,
+# and below 32768: Linux hands out 32768 to 60999 as the local port of outgoing
+# connections, so a host port in that range can already be taken by one (the
+# CI runner's own, a build fetching crates) when Docker comes to bind it.
+# Postgres was on 56432 and failed to start that way in CI.
 
 name: trovato-cluster
 
@@ -65,7 +69,7 @@ services:
       POSTGRES_PASSWORD: trovato
       POSTGRES_DB: trovato
     ports:
-      - "${CLUSTER_PG_PORT:-56432}:5432"
+      - "${CLUSTER_PG_PORT:-25432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U trovato"]
       interval: 2s

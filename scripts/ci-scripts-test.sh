@@ -5,7 +5,8 @@
 # checks in scripts/ci-test-shard.sh, and the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
-# scripts/ci-check-pinned-images.sh). Fed made-up cargo output, reports,
+# scripts/ci-check-pinned-images.sh), and the compose host port check
+# (scripts/ci-check-host-ports.sh). Fed made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
 #
@@ -746,6 +747,19 @@ has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
 expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
 init_state stray
 expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
+
+# ── ci-check-host-ports.sh (B371) ───────────────────────────────────────────
+# A published host port in Linux's ephemeral range can be held by an outgoing
+# connection when Docker binds it; Postgres on 56432 failed the Cluster job so.
+
+ports() { printf 'services:\n  s:\n    ports:\n%s\n' "$1" > "$WORK/compose.yml"; "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/compose.yml"; }
+expect "ports: the repository's compose files pass" 0 "$ROOT/scripts/ci-check-host-ports.sh"
+expect "ports: a default in the ephemeral range fails" 1 ports '      - "${CLUSTER_PG_PORT:-56432}:5432"'
+expect "ports: a plain host port in the ephemeral range fails" 1 ports '      - "40000:80"'
+expect "ports: one bound to an address fails too" 1 ports '      - "127.0.0.1:33000:9000"'
+expect "ports: 32767 passes" 0 ports '      - "${P:-32767}:5432"'
+expect "ports: a plain low port passes" 0 ports '      - 8095:80'
+expect "ports: a missing file fails" 1 "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/no-such-compose.yml"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

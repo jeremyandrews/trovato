@@ -8,10 +8,12 @@ test lands, and the time budget that keeps a pull request's wait short.
 Every job starts at once, so the slowest job is how long a pull request waits.
 The test work is in three jobs.
 
-**Test**, three shards. Each shard is one runner with its own Postgres and
+**Test**, four shards. Each shard is one runner with its own Postgres and
 Redis. Every shard runs:
 
-1. One part of the unit and doc tests, chosen so the three come out even:
+1. One part of the unit and doc tests, chosen so the first three come out
+   even (shard 4 has none, and the partition gives it more integration
+   targets instead):
 
    | Shard | Runs | Runner |
    | --- | --- | --- |
@@ -28,8 +30,15 @@ Redis. Every shard runs:
 **Cluster** builds the release image and runs `cluster_test` against two
 kernels behind a proxy, under nextest.
 
-**Coverage** is report only, so it is not on the pull request path. It runs on
-every push to `main` and by hand (Actions, CI, "Run workflow").
+**Coverage**, four shards, on every pull request as on every push to `main`.
+The number it reports gates nothing, but the job runs every test again under
+instrumentation and can fail like any other. It ran only after a merge until
+B371, and so failed on every push to `main` for two days while every pull
+request showed green. Each shard runs the same part of the unit tests as the
+Test shard of its number (no doc tests) and the same integration targets,
+through `scripts/ci-test-shard.sh` with `CARGO_TEST="cargo llvm-cov
+--no-report"`, once. Sharded for disk as much as for time: one runner holding
+every instrumented test binary ran out of space.
 
 ### Unit tests under nextest, integration targets under libtest
 
@@ -131,6 +140,7 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | A Test shard | 30 minutes: expected 20, plus half | `timeout-minutes` on the Test job |
+| A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
@@ -178,9 +188,12 @@ need to be right relative to each other.
 The timeouts are budgets for a hang, not for a slow run: if the expected times
 move, move them too, to the new expected time plus half, and say so in their
 comments. A cold dependency cache (a new toolchain, a change to the dev
-profile) takes the Test shards close to their 30 minutes; if one is cancelled,
-raise the limit for that run so the cache can save, rather than retrying,
-because a cancelled job saves nothing and the next run is as cold.
+profile) adds about six minutes to a Test shard. Caches are saved on `main`
+only: the repository has 10 GB of cache storage, and when pull requests saved
+their own copies they pushed `main`'s out, so `main`'s next run started cold.
+Keep `main`'s caches together under 10 GB (the Actions caches page, or
+`gh api repos/{owner}/{repo}/actions/cache/usage`); a job that adds one should
+say what it costs.
 
 Locally, with Postgres and Redis up (`docker compose up -d postgres redis`):
 
@@ -190,7 +203,7 @@ export DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test
 export REDIS_URL=redis://127.0.0.1:6379
 
 # one shard, as CI runs it, with its timings
-time SHARD=1 TOTAL_SHARDS=3 TIMINGS_FILE=/tmp/shard1.txt ./scripts/ci-test-shard.sh
+time SHARD=1 TOTAL_SHARDS=4 TIMINGS_FILE=/tmp/shard1.txt ./scripts/ci-test-shard.sh
 ./scripts/ci-slow-tests.sh /tmp/shard1.txt
 
 # the unit tests, with the JUnit report the guard reads

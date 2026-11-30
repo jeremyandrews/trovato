@@ -674,6 +674,12 @@ pub struct ThemeEngine {
     refused: Vec<(super::registry::ThemeInfo, String)>,
     /// The default and admin themes in use.
     active: std::sync::RwLock<ActiveThemes>,
+    /// Held while the stored theme choice is read and applied
+    /// (`registry::load_active`) and while it is stored and applied
+    /// (`registry::save_active`). Without it a reload started by a `Themes`
+    /// generation bump could read the stored choice, lose the race to a save
+    /// on this server, and then apply the older choice over the saved one.
+    applying: tokio::sync::Mutex<()>,
     /// Cache mapping suggestion lists to resolved template names.
     suggestion_cache: DashMap<String, String>,
     /// Counts `suggestion_cache` hits and misses.
@@ -766,6 +772,7 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             active: std::sync::RwLock::new(ActiveThemes::default()),
+            applying: tokio::sync::Mutex::new(()),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -824,6 +831,7 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             active: std::sync::RwLock::new(ActiveThemes::default()),
+            applying: tokio::sync::Mutex::new(()),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -1156,6 +1164,12 @@ impl ThemeEngine {
             Ok(active) => active.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// The lock that orders reading or storing the theme choice with applying
+    /// it; see the `applying` field.
+    pub(crate) async fn lock_applying(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.applying.lock().await
     }
 
     /// Switch themes. A name that is not a loaded theme is the stock theme.

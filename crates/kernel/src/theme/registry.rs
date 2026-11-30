@@ -177,6 +177,7 @@ pub fn discover(themes_dirs: &[PathBuf]) -> Vec<ThemeInfo> {
 /// unreadable setting, or a theme that is no longer installed, is the stock
 /// theme.
 pub async fn load_active(pool: &sqlx::PgPool, engine: &super::ThemeEngine) {
+    let _applying = engine.lock_applying().await;
     let read = |key: &'static str| async move {
         match crate::models::SiteConfig::get(pool, key).await {
             Ok(Some(value)) => value.as_str().unwrap_or(STOCK).to_string(),
@@ -198,10 +199,16 @@ pub async fn save_active(
     engine: &super::ThemeEngine,
     active: &super::ActiveThemes,
 ) -> anyhow::Result<()> {
-    crate::models::SiteConfig::set(pool, DEFAULT_THEME_KEY, serde_json::json!(active.default))
-        .await?;
-    crate::models::SiteConfig::set(pool, ADMIN_THEME_KEY, serde_json::json!(active.admin)).await?;
-    engine.set_active(active.clone());
+    {
+        // A reload that read the previous choice must not apply it after this
+        // save has applied the new one (see `ThemeEngine::lock_applying`).
+        let _applying = engine.lock_applying().await;
+        crate::models::SiteConfig::set(pool, DEFAULT_THEME_KEY, serde_json::json!(active.default))
+            .await?;
+        crate::models::SiteConfig::set(pool, ADMIN_THEME_KEY, serde_json::json!(active.admin))
+            .await?;
+        engine.set_active(active.clone());
+    }
     crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     Ok(())
