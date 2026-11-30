@@ -114,7 +114,14 @@ fn delete_user_on_exit(app: &TestApp, name: &str) {
 }
 
 /// Open registration for the test, and put the settings back after.
+/// Held by every test that opens registration, from the open until its
+/// cleanup has put the saved mode back: each saves the mode it found and
+/// restores it on exit, so two at once could restore "administrators only"
+/// in the middle of the other's registration.
+static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn open_registration(app: &TestApp) {
+    common::hold_until_cleanup(REGISTRATION.lock().await);
     let mut saved = Vec::new();
     for key in ["user_registration", "allow_user_registration"] {
         saved.push((key, SiteConfig::get(&app.db, key).await.ok().flatten()));

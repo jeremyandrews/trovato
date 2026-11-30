@@ -987,6 +987,63 @@ ABI: a new function, `send-to-user`, in the existing `mail` interface and a
 new manifest capability, `mail_users` (B73, after 0.104.0). No existing
 signature changed.
 
+### Signing a JWT
+
+`host::crypto_sign_jwt_es256` signs a JWT with ES256, using a key the operator
+holds. The key material never crosses into WASM memory: the plugin names it by
+a short `key_ref`, never a raw environment variable or file path of its own
+choosing, and the host refuses a `key_ref` nothing maps for this plugin,
+parses and caches the key, signs, and returns the compact JWS. Needs
+`crypto-api` in `host_interfaces`; no manifest capability gates it, because
+what gates a plugin's use of a key is the operator's own mapping, below.
+
+```toml
+[capabilities]
+host_interfaces = ["crypto-api"]
+```
+
+The operator maps a plugin's `key_ref` to an environment variable or a file,
+each holding a PEM PKCS#8 P-256 private key (the `.p8` format Apple issues for
+APNs), in the `crypto_signing_keys` site config entry — a config set's
+`variable.crypto_signing_keys.yml`, imported with `config import` the way any
+other site variable is:
+
+```yaml
+key: crypto_signing_keys
+value:
+  - plugin: apns_bridge
+    key_name: apns_main
+    env_var: APNS_SIGNING_KEY
+```
+
+A plugin may use only the keys mapped for it: a `key_ref` nothing maps, and a
+`key_ref` mapped to a *different* plugin, both answer
+`ERR_CRYPTO_KEY_UNMAPPED` — the host never says which, so a refusal cannot be
+used to probe who a key belongs to.
+
+An APNs provider token names the key in the header's `kid` and the team and
+issue time in the claims:
+
+```rust
+let header = JwtHeader::with_kid("TEAM_KEY_ID");
+let claims = serde_json::json!({
+    "iss": "TEAM_ID",
+    "iat": now_unix_seconds(),
+});
+match host::crypto_sign_jwt_es256("apns_main", &header, &claims) {
+    Ok(jws) => { /* "bearer {jws}" in the APNs request's Authorization header */ }
+    Err(trovato_sdk::host_errors::ERR_CRYPTO_KEY_UNMAPPED) => { /* ask the operator to map it */ }
+    Err(code) => return Err(format!("sign-jwt-es256 failed: {code}")),
+}
+```
+
+`header` carries `typ`, `kid` and `cty` only: the host always signs with
+`alg: ES256` regardless, and a header built by hand (outside the SDK's typed
+wrapper) that names a different `alg` is refused rather than overridden.
+
+ABI: a new function, `sign-jwt-es256`, in the existing `crypto-api` interface;
+no existing signature changed (B273, after 0.106.0).
+
 ### Item Operations
 
 Declare `item-api` in `host_interfaces`. Every call acts as the user the plugin
@@ -1148,6 +1205,61 @@ output buffer. Filter with the format the text was written in, and when the
 author's format is not one the viewer's request may use, fall back to
 `plain_text`, which is always allowed and escapes everything.
 
+### Reaching private addresses from plugins
+
+A plugin's outbound HTTP (`request` and the streaming `http-open`) refuses a
+private or loopback destination by default: no plugin reaches `127.0.0.1`,
+`10.0.0.0/8`, `192.168.0.0/16`, `fd00::/8`, `169.254.0.0/16` (which includes
+the cloud-metadata address), a hostname ending `.local`, `.internal` or
+`.localhost`, or `localhost` itself, and a redirect to any of those is
+refused mid-chain even when the first hop was public. This is the kernel's
+SSRF fence; it exists because a plugin's URL is frequently built from
+something a visitor supplied, directly or indirectly, and a kernel that
+followed it anywhere could be turned into a proxy onto the site's own LAN.
+
+An operator can still let one named plugin reach one named destination,
+through the `PLUGIN_HTTP_PRIVATE_ALLOW` server setting (see
+[INSTALL.md](../INSTALL.md)): there is no manifest declaration or runtime
+call a plugin itself can make for this; it is an operator's decision, made
+outside the plugin entirely. The setting is a comma-separated list of
+
+```
+<plugin_machine_name>@<destination>:<port>
+```
+
+entries, where `<destination>` is an IPv4 literal, a bracketed IPv6 literal, a
+CIDR range, or a hostname, and `<port>` is required. For a purge plugin
+reaching a self-hosted Varnish cache:
+
+```
+PLUGIN_HTTP_PRIVATE_ALLOW=trovato_cdn_purge@10.0.0.5:6081
+```
+
+Only a request from `trovato_cdn_purge`, to `10.0.0.5`, on port `6081`,
+clears the fence this way. The match is exact and narrow on purpose: the
+calling plugin's machine name, an `http`/`https` scheme, the exact port, and
+the destination (literal equality, CIDR containment, or, for a hostname
+entry, case-insensitive name equality). A different plugin, a different
+port, or any other destination (including the same address on a different
+port) still meets the refusal every request meets by default. The grant
+covers the first request only: every redirect hop, even one back to the
+granted destination itself, meets the same refusal a redirect to any other
+private target always does. An entry is per plugin and per port
+because granting a destination more broadly than the one plugin and the one
+port that needs it is exactly the access an operator reaching for this
+setting is trying to avoid.
+
+Whatever an entry names, link-local (including the cloud-metadata address),
+multicast, broadcast and unspecified addresses can never be reached this way.
+A literal destination naming one refuses the server from starting at all, as
+does a CIDR whose own network address is one; a broader or misaligned CIDR
+that merely contains one (`169.0.0.0/8` contains `169.254.169.254`) starts
+fine and is instead refused per request, the same way a hostname entry that
+happens to resolve to one is refused at request time. A malformed entry, one
+missing its port, or one naming a plugin that parses but is not installed
+also gets attention at startup: the first two refuse to start, naming the bad
+entry; the last logs one warning and is otherwise inert, since the plugin may
+simply not be installed on this deployment yet.
 
 ### Timers
 
