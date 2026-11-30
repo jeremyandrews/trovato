@@ -2404,3 +2404,46 @@ pub fn router() -> Router<AppState> {
         )
         .merge(super::mail_preference::router())
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tower_sessions::session::{Id, Record};
+    use tower_sessions::session_store::{self, SessionStore};
+
+    /// A session store that is down: every read and write fails.
+    #[derive(Debug)]
+    struct DownStore;
+
+    #[async_trait::async_trait]
+    impl SessionStore for DownStore {
+        async fn save(&self, _: &Record) -> session_store::Result<()> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+        async fn load(&self, _: &Id) -> session_store::Result<Option<Record>> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+        async fn delete(&self, _: &Id) -> session_store::Result<()> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+    }
+
+    /// A sign in whose password change flag cannot be stored fails as a
+    /// server error rather than signing the account in unflagged.
+    #[tokio::test]
+    async fn a_flag_that_cannot_be_stored_fails_the_sign_in() {
+        let session = Session::new(Some(Id::default()), Arc::new(DownStore), None);
+        let result = require_password_change(&session, uuid::Uuid::nil()).await;
+        assert!(
+            matches!(result, Err(LoginError::Internal(_))),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(
+            result.unwrap_err().status_code(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}

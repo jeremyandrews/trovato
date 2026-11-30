@@ -214,6 +214,31 @@ mod tests {
         assert!(blocking_action(&actions, &[false, false], &Method::GET, "/").is_none());
     }
 
+    fn browser() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, "text/html".parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn only_the_api_namespace_is_refused_rather_than_redirected() {
+        let action = &REQUIRED_ACTIONS[0];
+        for page in ["/apiary", "/api-docs", "/apis"] {
+            assert_eq!(
+                refusal(page, &browser(), action).status(),
+                axum::http::StatusCode::SEE_OTHER,
+                "{page} is a page, not the API"
+            );
+        }
+        for api in ["/api", "/api/v1/items"] {
+            assert_eq!(
+                refusal(api, &browser(), action).status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "{api}"
+            );
+        }
+    }
+
     /// A session store that is down: every read and write fails.
     #[derive(Debug)]
     struct DownStore;

@@ -667,11 +667,11 @@ fn a_policy_that_cannot_be_read_refuses_rather_than_weakens() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("password policy"), "{body}");
 
-        let (status, _, _) = browser_login(app, &existing, PASSWORD, "/").await;
+        let (status, location, _) = browser_login(app, &existing, PASSWORD, "/").await;
         assert_eq!(
             status,
-            StatusCode::OK,
-            "the sign in is refused and the form shown again, not a redirect"
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the browser sign in fails as a server error, not a redirect: {location:?}"
         );
         let response = app
             .request(
@@ -689,11 +689,132 @@ fn a_policy_that_cannot_be_read_refuses_rather_than_weakens() {
     });
 }
 
-/// Every form that sets a password tells the browser the site's own
-/// minimum, so a site that allows 8 characters is not held to 12 by the
-/// browser.
+/// How many `<input>` elements in `html` are of `type="password"` named
+/// one of `names`, and how many of those carry `minlength="{min}"`.
+fn password_inputs_with_minimum(html: &str, names: &[&str], min: usize) -> (usize, usize) {
+    let wanted = format!(r#"minlength="{min}""#);
+    let mut found = 0;
+    let mut carrying = 0;
+    for tag in html.split("<input").skip(1) {
+        let tag = &tag[..tag.find('>').unwrap_or(tag.len())];
+        let named = names.iter().any(|name| {
+            tag.contains(&format!(r#"name="{name}""#)) || tag.contains(&format!(r#"id="{name}""#))
+        });
+        if named && tag.contains(r#"type="password""#) {
+            found += 1;
+            if tag.contains(&wanted) {
+                carrying += 1;
+            }
+        }
+    }
+    (found, carrying)
+}
+
+/// Every field that sets a new password tells the browser the site's own
+/// minimum, each one, so a site that allows 8 characters is not held to 12
+/// by the browser, and one that asks for 16 says so before the round trip.
 #[test]
 fn password_fields_carry_the_sites_minimum() {
+    run_test(async {
+        let app = shared_app().await;
+        begin(app).await;
+        RegistrationMode::Open
+            .save(&app.db)
+            .await
+            .expect("open registration");
+        PasswordPolicy::save(
+            &app.db,
+            PasswordPolicyInput {
+                min_length: 16,
+                ..default_policy()
+            },
+        )
+        .await
+        .expect("save policy");
+
+        let (_, admin_cookies) = admin_cookies(app, "b351minlen").await;
+        let member = common::username("b351minmember");
+        app.create_test_user(
+            &member,
+            "a-member-password-1",
+            &format!("{member}@test.local"),
+        )
+        .await;
+        forget_user(app, &member);
+        let member_id = common::user_id_of(app, &member).await;
+        let (_, token) =
+            trovato_kernel::models::password_reset::PasswordResetToken::create(&app.db, member_id)
+                .await
+                .expect("mint a reset token");
+
+        let pages: [(&str, String, &str, &[&str], usize); 6] = [
+            (
+                "registration",
+                "/user/register".into(),
+                "",
+                &["password", "confirm_password"],
+                2,
+            ),
+            (
+                "password change",
+                "/user/profile".into(),
+                &admin_cookies,
+                &["new_password", "confirm_password"],
+                2,
+            ),
+            (
+                "admin add user",
+                "/admin/people/add".into(),
+                &admin_cookies,
+                &["password"],
+                1,
+            ),
+            (
+                "admin edit user",
+                format!("/admin/people/{member_id}/edit"),
+                &admin_cookies,
+                &["password"],
+                1,
+            ),
+            (
+                "password reset",
+                format!("/user/password-reset/{token}"),
+                "",
+                &["password", "confirm_password"],
+                2,
+            ),
+            (
+                "account recovery",
+                "/user/recover".into(),
+                "",
+                &["new-password"],
+                1,
+            ),
+        ];
+        for (page, path, cookies, names, fields) in pages {
+            let (status, html) = get(app, cookies, &path, BROWSER).await;
+            assert_eq!(status, StatusCode::OK, "{page}: {html}");
+            let (found, carrying) = password_inputs_with_minimum(&html, names, 16);
+            assert_eq!(
+                found, fields,
+                "the {page} page's new password fields: {html}"
+            );
+            assert_eq!(
+                carrying, fields,
+                "every new password field on the {page} page carries the site's minimum: {html}"
+            );
+        }
+
+        // The reset page's own advice names the site's minimum, not a fixed one.
+        let (_, html) = get(app, "", &format!("/user/password-reset/{token}"), BROWSER).await;
+        assert!(html.contains("At least 16 characters."), "{html}");
+        assert!(!html.contains("At least 12 characters."), "{html}");
+    });
+}
+
+/// A site whose minimum is 8 accepts an 8 character password.
+#[test]
+fn a_minimum_of_eight_accepts_eight_characters() {
     run_test(async {
         let app = shared_app().await;
         begin(app).await;
@@ -710,32 +831,106 @@ fn password_fields_carry_the_sites_minimum() {
         )
         .await
         .expect("save policy");
-
-        let (_, register_html) = get(app, "", "/user/register", BROWSER).await;
-        let (_, admin_cookies) = admin_cookies(app, "b351minlen").await;
-        let (_, profile_html) = get(app, &admin_cookies, "/user/profile", BROWSER).await;
-        let (_, add_html) = get(app, &admin_cookies, "/admin/people/add", BROWSER).await;
-        for (page, html) in [
-            ("registration", &register_html),
-            ("password change", &profile_html),
-            ("admin add user", &add_html),
-        ] {
-            assert!(
-                html.contains(r#"minlength="8""#),
-                "the {page} form carries the site's minimum: {html}"
-            );
-            assert!(
-                !html.contains(r#"minlength="12""#),
-                "the {page} form carries no other minimum"
-            );
-        }
-
-        // An 8 character password goes through the registration form.
         let name = common::username("b351eight");
         forget_user(app, &name);
         let (status, body) =
             register_json(app, &name, &format!("{name}@test.local"), "eightchr").await;
         assert_eq!(status, StatusCode::OK, "{body}");
+    });
+}
+
+/// A reset (or any other path that sets a password) to the same password
+/// the account already has stores nothing new for its age: the expired
+/// password stays expired, and the next password sign in is still sent to
+/// change it.
+#[test]
+fn resetting_to_the_same_password_does_not_renew_it() {
+    run_test(async {
+        let app = shared_app().await;
+        begin(app).await;
+        const OLD_PASSWORD: &str = "the-original-password-16";
+        let name = expired_account(app, "b351resetsame", OLD_PASSWORD).await;
+        let before = pass_changed_of(app, &name).await;
+        let id = common::user_id_of(app, &name).await;
+        let (_, token) =
+            trovato_kernel::models::password_reset::PasswordResetToken::create(&app.db, id)
+                .await
+                .expect("mint a reset token");
+
+        let response = app
+            .request(
+                Request::post(format!("/user/password-reset/{token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", test_ip_for(&name))
+                    .body(Body::from(
+                        serde_json::json!({ "password": OLD_PASSWORD }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            pass_changed_of(app, &name).await,
+            before,
+            "the same password keeps its age"
+        );
+
+        let (_, location, _) = browser_login(app, &name, OLD_PASSWORD, "/").await;
+        assert_eq!(
+            location.as_deref(),
+            Some("/user/profile"),
+            "the next password sign in is still sent to change it"
+        );
+    });
+}
+
+/// The pages that clear the flag, and logging out, work under a language
+/// prefix too: the gate judges the path the language layer resolves.
+#[test]
+fn a_language_prefixed_change_and_logout_reach_their_handlers() {
+    run_test(async {
+        let app = shared_app().await;
+        begin(app).await;
+        const OLD_PASSWORD: &str = "the-original-password-16";
+        let name = expired_account(app, "b351lang", OLD_PASSWORD).await;
+
+        let (_, _, cookies) = browser_login(app, &name, OLD_PASSWORD, "/").await;
+        let (status, profile_html) = get(app, &cookies, "/it/user/profile", BROWSER).await;
+        assert_eq!(status, StatusCode::OK, "{profile_html}");
+        let logout_form = common::form_in(&profile_html, "site_logout_form")
+            .expect("the page carries a logout form");
+        let logout_token = common::input_value_in(logout_form, "_token")
+            .expect("the logout form carries a CSRF token");
+        let (status, location) = post_form_location(
+            app,
+            &cookies,
+            "/it/user/logout",
+            format!("_token={}", urlencoding::encode(&logout_token)),
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}");
+        assert_ne!(
+            location.as_deref(),
+            Some("/user/profile"),
+            "a prefixed logout reaches the logout handler"
+        );
+
+        let (_, _, cookies) = browser_login(app, &name, OLD_PASSWORD, "/").await;
+        let (_, profile_html) = get(app, &cookies, "/it/user/profile", BROWSER).await;
+        let mut body = common::form_fields(&profile_html, "user_password_change");
+        body.push_str(&format!(
+            "&current_password={OLD_PASSWORD}&new_password=a-brand-new-password-99\
+             &confirm_password=a-brand-new-password-99&op=Change+password"
+        ));
+        let (status, html) = post_form(app, &cookies, "/it/user/password", BROWSER, body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a prefixed change reaches its handler"
+        );
+        assert!(html.contains("Password changed"), "{html}");
+        let (status, _) = get(app, &cookies, "/", BROWSER).await;
+        assert_eq!(status, StatusCode::OK, "the change frees the session");
     });
 }
 

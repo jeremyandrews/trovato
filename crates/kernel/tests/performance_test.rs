@@ -441,6 +441,23 @@ fn generate_refuses_a_database_it_did_not_generate() {
     });
 }
 
+/// Every account the generator writes records when its password was set,
+/// as any other new account does, so a maximum age switched on later counts
+/// from that time.
+#[test]
+fn generated_accounts_record_when_their_password_was_set() {
+    run_test(async {
+        let site = shared_site();
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM users WHERE name LIKE 'gen\\_%' AND pass_changed IS NULL",
+        )
+        .fetch_one(&site.app.db)
+        .await
+        .unwrap();
+        assert_eq!(missing, 0, "generated accounts with no pass_changed");
+    });
+}
+
 /// Every account the generator writes, the administrator too, has exactly one
 /// `account.created` event, shaped as the other creation paths shape theirs:
 /// `path` `generate`, `by` `operator`, no actor, no address, a v7 id, and

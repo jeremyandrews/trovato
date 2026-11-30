@@ -325,6 +325,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_maximum_age_without_its_start_is_an_error() {
+        // On, but with nothing to measure an account with no `pass_changed`
+        // from: read as is, it would never expire those accounts.
+        let stored = serde_json::to_value(PasswordPolicy {
+            max_age_days: 90,
+            max_age_since: None,
+            ..PasswordPolicy::default()
+        })
+        .unwrap();
+        assert!(PasswordPolicy::from_stored(Some(stored)).is_err());
+        let mut absent = serde_json::to_value(PasswordPolicy {
+            max_age_days: 90,
+            ..PasswordPolicy::default()
+        })
+        .unwrap();
+        absent.as_object_mut().unwrap().remove("max_age_since");
+        assert!(PasswordPolicy::from_stored(Some(absent)).is_err());
+    }
+
+    #[test]
     fn a_stored_minimum_under_the_floor_is_raised_to_it() {
         let stored = serde_json::to_value(PasswordPolicy {
             min_length: 3,
