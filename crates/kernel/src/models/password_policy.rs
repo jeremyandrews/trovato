@@ -2,10 +2,16 @@
 //! classes it requires, and how long a password may stand before it must be
 //! changed.
 //!
-//! Stored as plain [`SiteConfig`] keys, read fresh on every check (as
-//! [`crate::models::site_config::RegistrationMode`] is): an administrator who
-//! tightens the rule on one server tightens it for every server at once, with
-//! nothing to restart.
+//! Stored as one JSON value under one [`SiteConfig`] key, activation time
+//! included, so it is read with one query and written with one statement, and
+//! a reader never sees half of one save and half of another. Read fresh on
+//! every check (as [`crate::models::site_config::RegistrationMode`] is): an
+//! administrator who tightens the rule on one server tightens it for every
+//! server at once, with nothing to restart.
+//!
+//! A policy that cannot be read is an error, never a weaker policy: every
+//! caller turns it into a refusal of the password or the sign in it was
+//! checking.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -26,22 +32,15 @@ pub const DEFAULT_MIN_LENGTH: usize = 12;
 /// what is worth hashing, unrelated to the site's minimum.
 pub const MAX_LENGTH: usize = 128;
 
-const MIN_LENGTH_KEY: &str = "password_min_length";
-const REQUIRE_LOWER_KEY: &str = "password_require_lowercase";
-const REQUIRE_UPPER_KEY: &str = "password_require_uppercase";
-const REQUIRE_DIGIT_KEY: &str = "password_require_digit";
-const REQUIRE_SYMBOL_KEY: &str = "password_require_symbol";
-const MAX_AGE_DAYS_KEY: &str = "password_max_age_days";
-const MAX_AGE_SINCE_KEY: &str = "password_max_age_since";
+/// The site setting holding the whole policy as one JSON object.
+pub const POLICY_KEY: &str = "password_policy";
 
-/// A boolean setting, off when unset or unreadable.
-async fn bool_setting(pool: &PgPool, key: &str) -> bool {
-    SiteConfig::get(pool, key)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+/// What one save changed: the policy as it stood when the save took its lock
+/// (`None` when what was stored could not be read), and as it was written.
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyChange {
+    pub before: Option<PasswordPolicy>,
+    pub after: PasswordPolicy,
 }
 
 /// The site's password policy, loaded from [`SiteConfig`].
@@ -83,107 +82,92 @@ impl Default for PasswordPolicy {
 }
 
 impl PasswordPolicy {
-    /// Load the effective policy.
-    pub async fn load(pool: &PgPool) -> Self {
-        let min_length = SiteConfig::get(pool, MIN_LENGTH_KEY)
+    /// Load the effective policy: the default when none is stored, an error
+    /// when the stored value cannot be read or does not decode. Never a
+    /// partial or weaker policy in place of one that failed to load.
+    pub async fn load(pool: &PgPool) -> Result<Self> {
+        let stored = SiteConfig::get(pool, POLICY_KEY)
             .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(DEFAULT_MIN_LENGTH)
-            .max(MIN_LENGTH_FLOOR);
-        let max_age_days = SiteConfig::get(pool, MAX_AGE_DAYS_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_u64())
-            .map(|n| n as u32)
-            .unwrap_or(0);
-        let max_age_since = SiteConfig::get(pool, MAX_AGE_SINCE_KEY)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        Self {
-            min_length,
-            require_lowercase: bool_setting(pool, REQUIRE_LOWER_KEY).await,
-            require_uppercase: bool_setting(pool, REQUIRE_UPPER_KEY).await,
-            require_digit: bool_setting(pool, REQUIRE_DIGIT_KEY).await,
-            require_symbol: bool_setting(pool, REQUIRE_SYMBOL_KEY).await,
-            max_age_days,
-            max_age_since,
+            .context("failed to read the password policy")?;
+        Self::from_stored(stored)
+    }
+
+    /// The policy a stored value holds, or the default for none.
+    fn from_stored(stored: Option<serde_json::Value>) -> Result<Self> {
+        let Some(value) = stored else {
+            return Ok(Self::default());
+        };
+        let policy: Self =
+            serde_json::from_value(value).context("the stored password policy does not decode")?;
+        Ok(Self {
+            min_length: policy.min_length.clamp(MIN_LENGTH_FLOOR, MAX_LENGTH),
+            ..policy
+        })
+    }
+
+    /// The minimum length to put in a password field's `minlength`: the
+    /// policy's, or the floor when the policy cannot be read. Only a hint to
+    /// the browser; the server's own check refuses when the policy cannot be
+    /// read.
+    pub async fn form_min_length(pool: &PgPool) -> usize {
+        match Self::load(pool).await {
+            Ok(policy) => policy.min_length,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to load the password policy for a form");
+                MIN_LENGTH_FLOOR
+            }
         }
     }
 
-    /// Save the policy: every field as its own [`SiteConfig`] key, with
-    /// [`resolve_since`] deciding `max_age_since` from what was stored
-    /// before, all in one transaction so the settings never land half
-    /// written.
-    pub async fn save(pool: &PgPool, new: PasswordPolicyInput) -> Result<()> {
-        let before = Self::load(pool).await;
-        let since = resolve_since(
-            before.max_age_days,
-            before.max_age_since,
-            new.max_age_days,
-            Utc::now(),
-        );
+    /// Save the policy as one value, with [`resolve_since`] deciding
+    /// `max_age_since` from what was stored before. The before value is read
+    /// in the same transaction, under a lock every save takes, so two
+    /// administrators saving at once each record what they actually replaced.
+    pub async fn save(pool: &PgPool, new: PasswordPolicyInput) -> Result<PolicyChange> {
         let mut tx = pool.begin().await?;
-        SiteConfig::set_in(&mut *tx, MIN_LENGTH_KEY, serde_json::json!(new.min_length)).await?;
-        SiteConfig::set_in(
-            &mut *tx,
-            REQUIRE_LOWER_KEY,
-            serde_json::json!(new.require_lowercase),
-        )
-        .await?;
-        SiteConfig::set_in(
-            &mut *tx,
-            REQUIRE_UPPER_KEY,
-            serde_json::json!(new.require_uppercase),
-        )
-        .await?;
-        SiteConfig::set_in(
-            &mut *tx,
-            REQUIRE_DIGIT_KEY,
-            serde_json::json!(new.require_digit),
-        )
-        .await?;
-        SiteConfig::set_in(
-            &mut *tx,
-            REQUIRE_SYMBOL_KEY,
-            serde_json::json!(new.require_symbol),
-        )
-        .await?;
-        SiteConfig::set_in(
-            &mut *tx,
-            MAX_AGE_DAYS_KEY,
-            serde_json::json!(new.max_age_days),
-        )
-        .await?;
-        match since {
-            Some(since) => {
-                SiteConfig::set_in(
-                    &mut *tx,
-                    MAX_AGE_SINCE_KEY,
-                    serde_json::json!(since.to_rfc3339()),
-                )
-                .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(POLICY_KEY)
+            .execute(&mut *tx)
+            .await
+            .context("failed to lock the password policy")?;
+        let stored: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+                .bind(POLICY_KEY)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("failed to read the password policy")?;
+        // A stored value that does not decode is replaced, not kept: saving
+        // the form is how an administrator repairs it.
+        let before = match Self::from_stored(stored) {
+            Ok(before) => Some(before),
+            Err(e) => {
+                tracing::warn!(error = %e, "replacing a password policy that does not decode");
+                None
             }
-            None => {
-                sqlx::query("DELETE FROM site_config WHERE key = $1")
-                    .bind(MAX_AGE_SINCE_KEY)
-                    .execute(&mut *tx)
-                    .await
-                    .context("failed to clear password_max_age_since")?;
-            }
-        }
+        };
+        let (old_days, old_since) = before.map_or((0, None), |b| (b.max_age_days, b.max_age_since));
+        let after = Self {
+            min_length: new.min_length.clamp(MIN_LENGTH_FLOOR, MAX_LENGTH),
+            require_lowercase: new.require_lowercase,
+            require_uppercase: new.require_uppercase,
+            require_digit: new.require_digit,
+            require_symbol: new.require_symbol,
+            max_age_days: new.max_age_days,
+            max_age_since: resolve_since(old_days, old_since, new.max_age_days, Utc::now()),
+        };
+        SiteConfig::set_in(
+            &mut *tx,
+            POLICY_KEY,
+            serde_json::to_value(after).context("failed to encode the password policy")?,
+        )
+        .await?;
         tx.commit().await?;
-        // Every server drops its in-memory site config, as a plain
-        // `SiteConfig::set` would for any one of these keys.
+        // Every server drops its in-memory site config, and cached pages
+        // carrying a password field's `minlength` go, as a plain
+        // `SiteConfig::set` would do.
         crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
-        Ok(())
+        super::site_config::purge_for_key(POLICY_KEY);
+        Ok(PolicyChange { before, after })
     }
 
     /// Check `password` against the policy. The first problem found, as the
@@ -194,7 +178,9 @@ impl PasswordPolicy {
         if password.is_empty() {
             return Err("Password is required.".to_string());
         }
-        let length = password.chars().count();
+        // Counting stops one past the maximum: that already decides both
+        // rules, whatever the length of what was sent.
+        let length = password.chars().take(MAX_LENGTH + 1).count();
         if length < self.min_length {
             return Err(format!(
                 "Password must be at least {} characters.",
@@ -304,11 +290,49 @@ mod tests {
             min_length: 12,
             ..PasswordPolicy::default()
         };
-        // Twelve multi-byte characters: 24 bytes, 12 characters.
-        let password = "\u{e9}".repeat(12);
-        assert_eq!(password.chars().count(), 12);
-        assert!(password.len() > 12);
-        assert!(policy.validate(&password).is_ok());
+        // Six two byte characters: 12 bytes, 6 characters. A byte count
+        // would let it through; a character count refuses it.
+        let short = "\u{e9}".repeat(6);
+        assert_eq!(short.len(), 12);
+        assert_eq!(
+            policy.validate(&short),
+            Err("Password must be at least 12 characters.".to_string())
+        );
+        // 128 two byte characters: 256 bytes, 128 characters. A byte count
+        // would refuse it as too long; a character count accepts it.
+        let long = "\u{e9}".repeat(MAX_LENGTH);
+        assert!(long.len() > MAX_LENGTH);
+        assert!(policy.validate(&long).is_ok());
+    }
+
+    #[test]
+    fn nothing_stored_is_the_default_policy() {
+        assert_eq!(
+            PasswordPolicy::from_stored(None).unwrap(),
+            PasswordPolicy::default()
+        );
+    }
+
+    #[test]
+    fn a_stored_policy_that_does_not_decode_is_an_error() {
+        assert!(PasswordPolicy::from_stored(Some(serde_json::json!("garbage"))).is_err());
+        // A value missing a field is not filled in with a weaker default.
+        assert!(
+            PasswordPolicy::from_stored(Some(serde_json::json!({ "min_length": 16 }))).is_err()
+        );
+    }
+
+    #[test]
+    fn a_stored_minimum_under_the_floor_is_raised_to_it() {
+        let stored = serde_json::to_value(PasswordPolicy {
+            min_length: 3,
+            ..PasswordPolicy::default()
+        })
+        .unwrap();
+        assert_eq!(
+            PasswordPolicy::from_stored(Some(stored)).unwrap().min_length,
+            MIN_LENGTH_FLOOR
+        );
     }
 
     #[test]

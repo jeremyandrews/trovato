@@ -631,7 +631,9 @@ async fn attempt_login(
 /// visitor landed on the change password form rather than where they asked
 /// to go.
 async fn flag_password_change_if_expired(state: &AppState, session: &Session, user: &User) {
-    let policy = crate::models::PasswordPolicy::load(state.db()).await;
+    let policy = crate::models::PasswordPolicy::load(state.db())
+        .await
+        .unwrap_or_default();
     if !policy.expired(user.pass_changed, chrono::Utc::now()) {
         return;
     }

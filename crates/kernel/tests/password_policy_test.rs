@@ -7,7 +7,8 @@
 //! Password policy settings are site-wide (`site_config`), as the
 //! registration mode `registration_mode_test.rs` tests is, so this file
 //! serializes its own tests with one mutex and restores every setting it
-//! touches, holding the lock until its cleanups have run.
+//! touches (`begin`), even when a test panics, holding the lock until its
+//! cleanups have run.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
@@ -16,20 +17,19 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, defer_cleanup, run_test, shared_app, test_ip_for};
-use trovato_kernel::models::{PasswordPolicy, PasswordPolicyInput, RegistrationMode, SiteConfig};
+use trovato_kernel::models::{
+    PasswordPolicy, PasswordPolicyInput, RegistrationMode, SiteConfig, password_policy,
+};
 
 /// Serializes every test in this file against the site-wide policy settings.
 static POLICY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Every site-config key the policy reads or writes.
-const POLICY_KEYS: &[&str] = &[
-    "password_min_length",
-    "password_require_lowercase",
-    "password_require_uppercase",
-    "password_require_digit",
-    "password_require_symbol",
-    "password_max_age_days",
-    "password_max_age_since",
+/// Every site setting a test in this file may change: the policy, and the
+/// registration mode the registration tests open.
+const TOUCHED_KEYS: &[&str] = &[
+    password_policy::POLICY_KEY,
+    "user_registration",
+    "allow_user_registration",
 ];
 
 /// The default policy: a 12 character minimum, no character class required,
@@ -45,24 +45,38 @@ fn default_policy() -> PasswordPolicyInput {
     }
 }
 
-async fn clear_policy(app: &TestApp) {
-    for key in POLICY_KEYS {
-        SiteConfig::delete(&app.db, key)
+/// Take this file's lock, remember every setting in [`TOUCHED_KEYS`] as it
+/// is now, and start from no stored policy. Whatever the test then does, and
+/// whether it passes or panics, every one of those settings is put back as
+/// it was when the test ends (by a deferred cleanup that runs before the lock
+/// is released).
+async fn begin(app: &'static TestApp) {
+    common::hold_until_cleanup(POLICY.lock().await);
+    let mut saved = Vec::new();
+    for key in TOUCHED_KEYS {
+        let value = SiteConfig::get(&app.db, key)
             .await
-            .expect("clear policy setting");
+            .expect("read a setting to restore");
+        saved.push((*key, value));
     }
-}
-
-/// Clears the registration mode too, back to its own default (closed): a
-/// test that opens registration to exercise it must not leave it open for
-/// whichever test runs against the same database next.
-async fn clear_policy_and_registration(app: &TestApp) {
-    clear_policy(app).await;
-    for key in ["user_registration", "allow_user_registration"] {
-        SiteConfig::delete(&app.db, key)
-            .await
-            .expect("clear registration setting");
-    }
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        for (key, value) in saved {
+            match value {
+                Some(value) => SiteConfig::set(&pool, key, value)
+                    .await
+                    .expect("restore a setting"),
+                None => {
+                    SiteConfig::delete(&pool, key)
+                        .await
+                        .expect("restore an unset setting");
+                }
+            }
+        }
+    });
+    SiteConfig::delete(&app.db, password_policy::POLICY_KEY)
+        .await
+        .expect("start from the default policy");
 }
 
 /// `GET uri`, returning the status, the body, and a redirect's `Location`.
@@ -191,8 +205,7 @@ async fn admin_cookies(app: &TestApp, prefix: &str) -> (String, String) {
 fn a_minimum_above_twelve_is_enforced_on_registration_change_and_admin_add() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(POLICY.lock().await);
-        clear_policy_and_registration(app).await;
+        begin(app).await;
         RegistrationMode::Open
             .save(&app.db)
             .await
@@ -265,8 +278,6 @@ fn a_minimum_above_twelve_is_enforced_on_registration_change_and_admin_add() {
             "the admin add user form must refuse a short password: {html}"
         );
         forget_user(app, &added_name);
-
-        clear_policy_and_registration(app).await;
     });
 }
 
@@ -276,8 +287,7 @@ fn a_minimum_above_twelve_is_enforced_on_registration_change_and_admin_add() {
 fn a_character_class_rule_is_enforced_when_switched_on() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(POLICY.lock().await);
-        clear_policy_and_registration(app).await;
+        begin(app).await;
         RegistrationMode::Open
             .save(&app.db)
             .await
@@ -306,8 +316,6 @@ fn a_character_class_rule_is_enforced_when_switched_on() {
             register_json(app, &name, &format!("{name}@test.local"), "has-a-symbol-12").await;
         assert_eq!(status, StatusCode::OK);
         forget_user(app, &name);
-
-        clear_policy_and_registration(app).await;
     });
 }
 
@@ -318,8 +326,7 @@ fn a_character_class_rule_is_enforced_when_switched_on() {
 fn length_counts_characters_not_bytes() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(POLICY.lock().await);
-        clear_policy_and_registration(app).await;
+        begin(app).await;
         RegistrationMode::Open
             .save(&app.db)
             .await
@@ -343,49 +350,164 @@ fn length_counts_characters_not_bytes() {
             "128 characters (even at more than 128 bytes) must be accepted: {body}"
         );
         forget_user(app, &name);
-
-        clear_policy_and_registration(app).await;
     });
 }
 
-/// An account whose password predates the maximum age, found by a password
-/// login, is flagged: every other page redirects to the change password
-/// form (a browser) or answers 403 (JSON, and every `/api` path whatever it
-/// sent as `Accept`); logging out still works; changing the password frees
-/// the session.
+/// Create `name` with `password`, its `pass_changed` backdated 100 days, and
+/// switch a 30 day maximum age on: the one account the policy finds expired.
+async fn expired_account(app: &TestApp, prefix: &str, password: &str) -> String {
+    let name = common::username(prefix);
+    app.create_test_user(&name, password, &format!("{name}@test.local"))
+        .await;
+    let id = common::user_id_of(app, &name).await;
+    forget_user(app, &name);
+    sqlx::query("UPDATE users SET pass_changed = NOW() - INTERVAL '100 days' WHERE id = $1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .expect("backdate pass_changed");
+    PasswordPolicy::save(
+        &app.db,
+        PasswordPolicyInput {
+            max_age_days: 30,
+            ..default_policy()
+        },
+    )
+    .await
+    .expect("save policy");
+    name
+}
+
+/// Sign `name` in through the browser login form, asking to land on
+/// `destination`. Returns the answer's status, its `Location`, and the
+/// signed-in session's cookies.
+async fn browser_login(
+    app: &TestApp,
+    name: &str,
+    password: &str,
+    destination: &str,
+) -> (StatusCode, Option<String>, String) {
+    let ip = test_ip_for(name);
+    let form = app
+        .request(
+            Request::get(format!(
+                "/user/login?destination={}",
+                urlencoding::encode(destination)
+            ))
+            .header(header::ACCEPT, BROWSER)
+            .header("x-forwarded-for", &ip)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await;
+    let form_cookies = common::extract_cookies(&form);
+    let bytes = axum::body::to_bytes(form.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let html = String::from_utf8_lossy(&bytes).into_owned();
+    let body = format!(
+        "{}&username={}&password={}&destination={}",
+        common::form_fields(&html, "user_login"),
+        urlencoding::encode(name),
+        urlencoding::encode(password),
+        urlencoding::encode(destination),
+    );
+    app.state.lockout().clear_all(name).await.ok();
+    app.state.rate_limiter().reset("login", &ip).await.ok();
+    let response = app
+        .request_with_cookies(
+            Request::post("/user/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ACCEPT, BROWSER)
+                .header("x-forwarded-for", &ip)
+                .body(Body::from(body))
+                .unwrap(),
+            &form_cookies,
+        )
+        .await;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .map(|v| v.to_str().expect("ascii header").to_string());
+    let cookies = common::extract_cookies(&response);
+    (status, location, cookies)
+}
+
+/// `POST uri` as a browser, returning the status and the `Location`.
+async fn post_form_location(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    body: String,
+) -> (StatusCode, Option<String>) {
+    let response = app
+        .request_with_cookies(
+            Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ACCEPT, BROWSER)
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .map(|v| v.to_str().expect("ascii header").to_string());
+    (response.status(), location)
+}
+
+/// The account's `pass_changed`.
+async fn pass_changed_of(app: &TestApp, name: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT pass_changed FROM users WHERE name = $1")
+        .bind(name)
+        .fetch_one(&app.db)
+        .await
+        .expect("read pass_changed")
+}
+
+/// An account whose password predates the maximum age, found by a browser
+/// password login, is flagged: the login itself lands on the change password
+/// form with a notice, whatever destination it asked for; every other page
+/// redirects there (a browser) or answers 403 (JSON, and every `/api` path
+/// whatever it sent as `Accept`); a page whose address merely begins like
+/// the static directory is gated too; logging out still works; changing the
+/// password frees the session.
 #[test]
 fn an_expired_password_forces_a_change_through_one_session_gate() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(POLICY.lock().await);
-        clear_policy(app).await;
-
-        let name = common::username("b351expired");
+        begin(app).await;
         const OLD_PASSWORD: &str = "the-original-password-16";
-        app.create_test_user(&name, OLD_PASSWORD, &format!("{name}@test.local"))
-            .await;
-        let id = common::user_id_of(app, &name).await;
-        forget_user(app, &name);
+        let name = expired_account(app, "b351expired", OLD_PASSWORD).await;
 
-        // Backdated well past any maximum age this test sets: the one
-        // account the policy must find expired.
-        sqlx::query("UPDATE users SET pass_changed = NOW() - INTERVAL '100 days' WHERE id = $1")
-            .bind(id)
-            .execute(&app.db)
-            .await
-            .expect("backdate pass_changed");
+        // The login itself goes to the change form, not to the `/api` path
+        // it asked for (which would only answer 403).
+        let (status, location, cookies) =
+            browser_login(app, &name, OLD_PASSWORD, "/api/v1/items").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            location.as_deref(),
+            Some("/user/profile"),
+            "an expired login lands on the change password form"
+        );
 
-        PasswordPolicy::save(
-            &app.db,
-            PasswordPolicyInput {
-                max_age_days: 30,
-                ..default_policy()
-            },
-        )
-        .await
-        .expect("save policy");
-
-        let cookies = app.login(&name, OLD_PASSWORD).await;
+        // The change form explains why the visitor is there.
+        let (status, profile_html) = get(app, &cookies, "/user/profile", BROWSER).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the page that clears the flag stays reachable"
+        );
+        assert!(
+            profile_html.contains("Your password has expired"),
+            "the change form carries the expiry notice: {profile_html}"
+        );
+        assert!(
+            profile_html.contains("user_password_change"),
+            "the password change form is on the page"
+        );
 
         // Any other page: a browser is redirected to the change password
         // form.
@@ -396,6 +518,14 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
             "an HTML caller is redirected"
         );
         assert_eq!(location.as_deref(), Some("/user/profile"));
+
+        // A page whose address only begins like the static directory is a
+        // page like any other; a real static asset stays reachable.
+        let (status, _, location) = get_full(app, &cookies, "/static-example", BROWSER).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(location.as_deref(), Some("/user/profile"));
+        let (status, _, location) = get_full(app, &cookies, "/static/css/admin.css", "*/*").await;
+        assert_eq!(status, StatusCode::OK, "{location:?}");
 
         // A JSON caller, and any `/api` caller whatever its `Accept`, gets a
         // refusal rather than a redirect.
@@ -408,31 +538,23 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
             "an /api path is refused even when the caller asks for HTML"
         );
 
-        // The change password form itself is reachable.
-        let (status, profile_html) = get(app, &cookies, "/user/profile", BROWSER).await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "the page that clears the flag stays reachable"
-        );
-        assert!(
-            profile_html.contains("user_password_change"),
-            "the password change form is on the page"
-        );
-
         // `/user/profile` is exempt for `GET` (the page above), not for
         // `POST`: that address is also the full profile editor, and letting
         // it through would let a flagged session go on changing its name,
         // mail and timezone without ever clearing the flag.
         let edit_body = common::form_fields(&profile_html, "user_profile_form");
-        let (status, _) = post_form(app, &cookies, "/user/profile", BROWSER, edit_body).await;
+        let (status, location) =
+            post_form_location(app, &cookies, "/user/profile", edit_body).await;
         assert_eq!(
             status,
             StatusCode::SEE_OTHER,
             "editing the profile itself must stay gated while a change is required"
         );
+        assert_eq!(location.as_deref(), Some("/user/profile"));
 
-        // Logging out still works.
+        // Logging out still works: it reaches the logout handler, which
+        // sends the browser to the login form, rather than the gate's own
+        // redirect to the change form.
         // The logout form carries no `_form_build_id` (it saves no state), so
         // `form_fields` (which requires one) does not fit it: just its token.
         let logout_form = common::form_in(&profile_html, "site_logout_form")
@@ -440,22 +562,32 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
         let logout_token = common::input_value_in(logout_form, "_token")
             .expect("the logout form carries a CSRF token");
         let logout_body = format!("_token={}", urlencoding::encode(&logout_token));
-        let (status, _) = post_form(app, &cookies, "/user/logout", BROWSER, logout_body).await;
-        assert!(
-            status.is_redirection(),
-            "logging out must still work while a change is required: {status}"
+        let (status, location) =
+            post_form_location(app, &cookies, "/user/logout", logout_body).await;
+        assert!(status.is_redirection(), "{status}");
+        assert_eq!(
+            location.as_deref(),
+            Some("/user/login"),
+            "logging out must still work while a change is required"
+        );
+        let (status, _, location) = get_full(app, &cookies, "/", BROWSER).await;
+        assert_ne!(
+            location.as_deref(),
+            Some("/user/profile"),
+            "a signed out session is not gated: {status}"
         );
 
         // Signed back in, changing the password frees the session.
-        let cookies = app.login(&name, OLD_PASSWORD).await;
+        let (_, _, cookies) = browser_login(app, &name, OLD_PASSWORD, "/").await;
         let (_, profile_html) = get(app, &cookies, "/user/profile", BROWSER).await;
         let mut body = common::form_fields(&profile_html, "user_password_change");
         body.push_str(&format!(
             "&current_password={OLD_PASSWORD}&new_password=a-brand-new-password-99\
              &confirm_password=a-brand-new-password-99&op=Change+password"
         ));
-        let (status, _) = post_form(app, &cookies, "/user/password", BROWSER, body).await;
+        let (status, html) = post_form(app, &cookies, "/user/password", BROWSER, body).await;
         assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Password changed successfully."), "{html}");
 
         let (status, _) = get(app, &cookies, "/", BROWSER).await;
         assert_eq!(
@@ -463,8 +595,178 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
             StatusCode::OK,
             "changing the password must free the session"
         );
+    });
+}
 
-        clear_policy(app).await;
+/// Submitting the expired password as the new one is refused: the same
+/// credential would stay valid, so its age, and the gate, must not reset.
+#[test]
+fn the_expired_password_cannot_be_chosen_again() {
+    run_test(async {
+        let app = shared_app().await;
+        begin(app).await;
+        const OLD_PASSWORD: &str = "the-original-password-16";
+        let name = expired_account(app, "b351reuse", OLD_PASSWORD).await;
+        let before = pass_changed_of(app, &name).await;
+
+        let (_, location, cookies) = browser_login(app, &name, OLD_PASSWORD, "/").await;
+        assert_eq!(location.as_deref(), Some("/user/profile"));
+        let (_, profile_html) = get(app, &cookies, "/user/profile", BROWSER).await;
+        let mut body = common::form_fields(&profile_html, "user_password_change");
+        body.push_str(&format!(
+            "&current_password={OLD_PASSWORD}&new_password={OLD_PASSWORD}\
+             &confirm_password={OLD_PASSWORD}&op=Change+password"
+        ));
+        let (status, html) = post_form(app, &cookies, "/user/password", BROWSER, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("The new password must be different from the current one."),
+            "{html}"
+        );
+        assert_eq!(
+            pass_changed_of(app, &name).await,
+            before,
+            "a refused change leaves the password's age alone"
+        );
+        let (status, _, location) = get_full(app, &cookies, "/", BROWSER).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "the gate stays shut");
+        assert_eq!(location.as_deref(), Some("/user/profile"));
+    });
+}
+
+/// A stored policy that cannot be read refuses what it was asked to check,
+/// a new password or a password sign in, rather than letting it through
+/// under a weaker rule.
+#[test]
+fn a_policy_that_cannot_be_read_refuses_rather_than_weakens() {
+    run_test(async {
+        let app = shared_app().await;
+        begin(app).await;
+        RegistrationMode::Open
+            .save(&app.db)
+            .await
+            .expect("open registration");
+        const PASSWORD: &str = "a-perfectly-fine-password";
+        let existing = common::username("b351unread");
+        app.create_test_user(&existing, PASSWORD, &format!("{existing}@test.local"))
+            .await;
+        forget_user(app, &existing);
+
+        SiteConfig::set(
+            &app.db,
+            password_policy::POLICY_KEY,
+            serde_json::json!("not a policy"),
+        )
+        .await
+        .expect("store an unreadable policy");
+
+        let name = common::username("b351unreadreg");
+        forget_user(app, &name);
+        let (status, body) =
+            register_json(app, &name, &format!("{name}@test.local"), PASSWORD).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("password policy"), "{body}");
+
+        let (status, _, _) = browser_login(app, &existing, PASSWORD, "/").await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the sign in is refused and the form shown again, not a redirect"
+        );
+        let response = app
+            .request(
+                Request::post("/user/login/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", test_ip_for(&existing))
+                    .body(Body::from(
+                        serde_json::json!({ "username": existing, "password": PASSWORD })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    });
+}
+
+/// Every form that sets a password tells the browser the site's own
+/// minimum, so a site that allows 8 characters is not held to 12 by the
+/// browser.
+#[test]
+fn password_fields_carry_the_sites_minimum() {
+    run_test(async {
+        let app = shared_app().await;
+        begin(app).await;
+        RegistrationMode::Open
+            .save(&app.db)
+            .await
+            .expect("open registration");
+        PasswordPolicy::save(
+            &app.db,
+            PasswordPolicyInput {
+                min_length: 8,
+                ..default_policy()
+            },
+        )
+        .await
+        .expect("save policy");
+
+        let (_, register_html) = get(app, "", "/user/register", BROWSER).await;
+        let (_, admin_cookies) = admin_cookies(app, "b351minlen").await;
+        let (_, profile_html) = get(app, &admin_cookies, "/user/profile", BROWSER).await;
+        let (_, add_html) = get(app, &admin_cookies, "/admin/people/add", BROWSER).await;
+        for (page, html) in [
+            ("registration", &register_html),
+            ("password change", &profile_html),
+            ("admin add user", &add_html),
+        ] {
+            assert!(
+                html.contains(r#"minlength="8""#),
+                "the {page} form carries the site's minimum: {html}"
+            );
+            assert!(
+                !html.contains(r#"minlength="12""#),
+                "the {page} form carries no other minimum"
+            );
+        }
+
+        // An 8 character password goes through the registration form.
+        let name = common::username("b351eight");
+        forget_user(app, &name);
+        let (status, body) =
+            register_json(app, &name, &format!("{name}@test.local"), "eightchr").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    });
+}
+
+/// A new account's `pass_changed` comes from the database's clock, as every
+/// later change does, not the application server's.
+#[test]
+fn a_new_accounts_pass_changed_is_the_databases_now() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b351dbnow");
+        forget_user(app, &name);
+        let mut tx = app.db.begin().await.expect("begin");
+        // `NOW()` is the transaction's start, the same for every statement in it.
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT NOW()")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read now");
+        let user = trovato_kernel::models::User::create(
+            &mut *tx,
+            trovato_kernel::models::CreateUser {
+                name: name.clone(),
+                password: "a-password-long-enough".to_string(),
+                mail: format!("{name}@test.local"),
+                is_admin: false,
+                display_name: String::new(),
+            },
+        )
+        .await
+        .expect("create user");
+        tx.commit().await.expect("commit");
+        assert_eq!(user.pass_changed, Some(now));
     });
 }
 
@@ -474,8 +776,7 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
 fn the_settings_page_needs_administer_site() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(POLICY.lock().await);
-        clear_policy(app).await;
+        begin(app).await;
 
         let (_, admin_cookies) = admin_cookies(app, "b351set").await;
         let (status, _) = get(
@@ -496,8 +797,6 @@ fn the_settings_page_needs_administer_site() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-
-        clear_policy(app).await;
     });
 }
 
@@ -508,8 +807,7 @@ fn the_settings_page_needs_administer_site() {
 fn saving_the_settings_page_validates_persists_and_is_audited() {
     run_test(async {
         let app = shared_app().await;
-        common::hold_until_cleanup(POLICY.lock().await);
-        clear_policy(app).await;
+        begin(app).await;
 
         let (admin_name, admin_cookies) = admin_cookies(app, "b351save").await;
         let (_, page_html) = get(
@@ -537,7 +835,7 @@ fn saving_the_settings_page_validates_persists_and_is_audited() {
             "names the floor rather than saving: {html}"
         );
         assert_eq!(
-            SiteConfig::get(&app.db, "password_min_length")
+            SiteConfig::get(&app.db, password_policy::POLICY_KEY)
                 .await
                 .expect("read min_length"),
             None,
@@ -560,7 +858,7 @@ fn saving_the_settings_page_validates_persists_and_is_audited() {
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER, "a valid save redirects");
 
-        let saved = PasswordPolicy::load(&app.db).await;
+        let saved = PasswordPolicy::load(&app.db).await.expect("load policy");
         assert_eq!(saved.min_length, 20);
         assert!(saved.require_digit);
         assert!(!saved.require_uppercase);
@@ -591,8 +889,6 @@ fn saving_the_settings_page_validates_persists_and_is_audited() {
         assert_eq!(actor_id, Some(common::user_id_of(app, &admin_name).await));
         assert_eq!(details["before"]["min_length"], 12);
         assert_eq!(details["after"]["min_length"], 20);
-
-        clear_policy(app).await;
     });
 }
 

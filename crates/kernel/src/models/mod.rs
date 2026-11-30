@@ -37,7 +37,7 @@ pub use item::{CreateItem, Item, ItemRevision, ModeratedItem, UpdateItem};
 pub use item_type::{CreateItemType, ItemType};
 pub use language::{CreateLanguage, Language};
 pub use menu_link::{CreateMenuLink, MenuLink, UpdateMenuLink};
-pub use password_policy::{PasswordPolicy, PasswordPolicyInput};
+pub use password_policy::{PasswordPolicy, PasswordPolicyInput, PolicyChange};
 pub use password_reset::PasswordResetToken;
 pub use role::Role;
 pub use site_config::{RegistrationMode, SiteConfig};

@@ -17,7 +17,7 @@ use super::flash;
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
-use crate::models::{PasswordPolicy, PasswordPolicyInput};
+use crate::models::{PasswordPolicy, PasswordPolicyInput, PolicyChange};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -231,8 +231,19 @@ async fn security_form(State(state): State<AppState>, session: Session) -> Respo
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let values = PasswordPolicy::load(state.db()).await.into();
-    render_page(&state, &session, &user, &values, &[]).await
+    match PasswordPolicy::load(state.db()).await {
+        Ok(policy) => render_page(&state, &session, &user, &policy.into(), &[]).await,
+        Err(e) => {
+            // Shown as the default with the failure named, so saving the form
+            // replaces a stored value that does not decode.
+            tracing::error!(error = %e, "failed to load the password policy");
+            let errors = [ValidationError::form(
+                "The saved password policy could not be read, so the defaults are shown. \
+                 Saving this form replaces it.",
+            )];
+            render_page(&state, &session, &user, &PasswordPolicy::default().into(), &errors).await
+        }
+    }
 }
 
 /// POST /admin/config/people/security
@@ -263,13 +274,16 @@ async fn security_submit(
         return render_server_error("Failed to save the password policy.");
     };
 
-    let pool = state.db();
-    let before = PasswordPolicy::load(pool).await;
-    if let Err(e) = PasswordPolicy::save(pool, input).await {
-        tracing::error!(error = %e, "failed to save the password policy");
-        return render_server_error("Failed to save the password policy.");
-    }
-    let after = PasswordPolicy::load(pool).await;
+    // The before value is the one the save itself replaced, read under its
+    // lock, so another administrator saving at the same moment cannot put
+    // their values in this record.
+    let PolicyChange { before, after } = match PasswordPolicy::save(state.db(), input).await {
+        Ok(change) => change,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to save the password policy");
+            return render_server_error("Failed to save the password policy.");
+        }
+    };
 
     let event = SecurityEvent::new(SecurityEventKind::PasswordPolicyChanged)
         .actor(user.id)

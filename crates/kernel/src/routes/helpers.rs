@@ -957,12 +957,31 @@ pub fn build_local_tasks(
 ///
 /// Loads the policy fresh from `state`, so every caller enforces whatever an
 /// administrator has configured at `/admin/config/people/security` with no
-/// cache to go stale. [`crate::generate`] keeps its own fixed rule rather than
-/// calling this: it runs before a site (and so a policy) exists.
+/// cache to go stale. A policy that cannot be read refuses the password: a
+/// failed read never lets one through under a weaker rule. [`crate::generate`]
+/// keeps its own fixed rule rather than calling this: it runs before a site
+/// (and so a policy) exists.
 pub async fn validate_password(state: &AppState, password: &str) -> Result<(), String> {
-    crate::models::PasswordPolicy::load(state.db())
+    match crate::models::PasswordPolicy::load(state.db()).await {
+        Ok(policy) => policy.validate(password),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the password policy");
+            Err(POLICY_UNAVAILABLE.to_string())
+        }
+    }
+}
+
+/// What a password check says when the site's password policy cannot be read.
+pub const POLICY_UNAVAILABLE: &str =
+    "The password could not be checked against the site's password policy. Try again later.";
+
+/// The `minlength` a password field carries: the site's minimum
+/// ([`crate::models::PasswordPolicy::form_min_length`]), as an attribute
+/// value.
+pub async fn password_minlength(state: &AppState) -> String {
+    crate::models::PasswordPolicy::form_min_length(state.db())
         .await
-        .validate(password)
+        .to_string()
 }
 
 /// Validate a username meets format requirements.

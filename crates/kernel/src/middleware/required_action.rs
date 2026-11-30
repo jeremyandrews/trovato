@@ -2,15 +2,21 @@
 //! (B351): today, changing an expired password.
 //!
 //! A route sets a flag in the session when it decides an action is owed
-//! (`routes::auth::flag_password_change_if_expired` for the one flag that
-//! exists); this layer refuses every other request until the page that
-//! clears it is visited. One flag today; a second (say, enrolling a second
-//! factor) is one more entry in `REQUIRED_ACTIONS` plus whatever sets it,
-//! with this layer unchanged.
+//! (`routes::auth::require_password_change` for the one flag that exists);
+//! this layer refuses every other request until the page that clears it is
+//! visited. A second action (say, enrolling a second factor) is one more
+//! entry in `REQUIRED_ACTIONS` plus whatever sets it, with this layer
+//! unchanged.
 //!
-//! Each action's own view and submit page are exempt only from that
-//! action's own check, so two actions flagged at once need one that clears
-//! before the other's pages open up; with one flag today that never arises.
+//! The entries are in order. A session holding several flags is sent to the
+//! first one it holds, and only that action's own pages are open to it;
+//! once that flag clears, the next one it holds takes over. Exempting every
+//! flagged action's pages from every other's check instead would send a
+//! session holding two from each clearing page to the other, forever.
+//!
+//! A flag that cannot be read (the session store failed, or the value does
+//! not decode) counts as set: the gate never opens because it could not
+//! tell whether it should be shut.
 //!
 //! Sits after the session layer and both authentication layers
 //! (`authenticate_bearer_token`, `authenticate_api_token`): a request a
@@ -57,9 +63,12 @@ const REQUIRED_ACTIONS: &[RequiredAction] = &[RequiredAction {
     message: "Your password has expired and must be changed before you can continue.",
 }];
 
-/// Requests no required action ever blocks: signing out, and static assets.
+/// Requests no required action ever blocks: signing out, and reading a
+/// static asset. The static router serves `GET /static/{*path}` (and so
+/// `HEAD`); nothing else under that prefix, and no other method, is an asset.
 fn always_exempt(path: &str, method: &Method) -> bool {
-    (method == Method::POST && path == "/user/logout") || path.starts_with("/static")
+    (method == Method::POST && path == "/user/logout")
+        || ((method == Method::GET || method == Method::HEAD) && path.starts_with("/static/"))
 }
 
 /// The middleware. See the module documentation for where it sits.
@@ -68,28 +77,50 @@ pub async fn enforce_required_actions(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let path = request.uri().path().to_string();
-    let method = request.method().clone();
-
-    if always_exempt(&path, &method) {
+    if always_exempt(request.uri().path(), request.method()) {
         return next.run(request).await;
     }
 
+    let mut flags = Vec::with_capacity(REQUIRED_ACTIONS.len());
     for action in REQUIRED_ACTIONS {
-        let set: bool = session
-            .get::<bool>(action.key)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-        let exempt = (method == Method::GET && path == action.view_page)
-            || (method == Method::POST && path == action.submit_page);
-        if set && !exempt {
-            return refusal(&path, request.headers(), action);
-        }
+        flags.push(flag_set(&session, action.key).await);
+    }
+    let path = request.uri().path();
+    if let Some(action) = blocking_action(REQUIRED_ACTIONS, &flags, request.method(), path) {
+        return refusal(path, request.headers(), action);
     }
 
     next.run(request).await
+}
+
+/// Whether the session carries the flag `key`. A read that fails counts as
+/// set (see the module documentation).
+async fn flag_set(session: &Session, key: &str) -> bool {
+    match session.get::<bool>(key).await {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(e) => {
+            tracing::error!(error = %e, key, "failed to read a required action flag");
+            true
+        }
+    }
+}
+
+/// The action that refuses this request: the first of `actions` whose flag
+/// in `flags` (one per action, in the same order) is set, unless the request
+/// is that action's own page. `None` lets the request through.
+fn blocking_action<'a>(
+    actions: &'a [RequiredAction],
+    flags: &[bool],
+    method: &Method,
+    path: &str,
+) -> Option<&'a RequiredAction> {
+    let action = actions
+        .iter()
+        .zip(flags)
+        .find_map(|(action, set)| set.then_some(action))?;
+    let own_page = (method == Method::GET && path == action.view_page)
+        || (method == Method::POST && path == action.submit_page);
+    (!own_page).then_some(action)
 }
 
 /// `303` to the page that would clear the action, for a browser; `403` for
@@ -112,14 +143,88 @@ fn wants_html(headers: &HeaderMap) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tower_sessions::session::{Id, Record};
+    use tower_sessions::session_store::{self, SessionStore};
 
     #[test]
     fn logging_out_and_static_assets_are_always_exempt() {
         assert!(always_exempt("/user/logout", &Method::POST));
         assert!(always_exempt("/static/css/admin.css", &Method::GET));
+        assert!(always_exempt("/static/css/admin.css", &Method::HEAD));
         assert!(!always_exempt("/user/logout", &Method::GET));
         assert!(!always_exempt("/admin", &Method::GET));
+    }
+
+    #[test]
+    fn only_reading_a_static_asset_is_exempt() {
+        // Paths that merely begin with the same letters are pages, not assets.
+        assert!(!always_exempt("/static-example", &Method::GET));
+        assert!(!always_exempt("/statistics", &Method::GET));
+        assert!(!always_exempt("/static", &Method::GET));
+        // The static router answers `GET` (and so `HEAD`) only.
+        assert!(!always_exempt("/static/css/admin.css", &Method::POST));
+        assert!(!always_exempt("/static/css/admin.css", &Method::DELETE));
+    }
+
+    const FIRST: RequiredAction = RequiredAction {
+        key: "first",
+        view_page: "/first",
+        submit_page: "/first/submit",
+        message: "first",
+    };
+    const SECOND: RequiredAction = RequiredAction {
+        key: "second",
+        view_page: "/second",
+        submit_page: "/second/submit",
+        message: "second",
+    };
+
+    #[test]
+    fn a_session_holding_two_flags_is_sent_to_the_first_and_can_clear_it() {
+        let actions = [FIRST, SECOND];
+        let both = [true, true];
+        // Anywhere else goes to the first action.
+        let blocking = blocking_action(&actions, &both, &Method::GET, "/");
+        assert_eq!(blocking.map(|a| a.key), Some("first"));
+        // The first action's own pages are open, so it can be cleared.
+        assert!(blocking_action(&actions, &both, &Method::GET, "/first").is_none());
+        assert!(blocking_action(&actions, &both, &Method::POST, "/first/submit").is_none());
+        // The second action's pages are not open until the first is cleared.
+        let blocking = blocking_action(&actions, &both, &Method::GET, "/second");
+        assert_eq!(blocking.map(|a| a.key), Some("first"));
+        // Once the first is cleared, the second takes over.
+        let second_only = [false, true];
+        let blocking = blocking_action(&actions, &second_only, &Method::GET, "/first");
+        assert_eq!(blocking.map(|a| a.key), Some("second"));
+        assert!(blocking_action(&actions, &second_only, &Method::GET, "/second").is_none());
+        // Neither flag: nothing blocks.
+        assert!(blocking_action(&actions, &[false, false], &Method::GET, "/").is_none());
+    }
+
+    /// A session store that is down: every read and write fails.
+    #[derive(Debug)]
+    struct DownStore;
+
+    #[async_trait::async_trait]
+    impl SessionStore for DownStore {
+        async fn save(&self, _: &Record) -> session_store::Result<()> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+        async fn load(&self, _: &Id) -> session_store::Result<Option<Record>> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+        async fn delete(&self, _: &Id) -> session_store::Result<()> {
+            Err(session_store::Error::Backend("down".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flag_that_cannot_be_read_counts_as_set() {
+        let session = Session::new(Some(Id::default()), Arc::new(DownStore), None);
+        assert!(flag_set(&session, SESSION_PASSWORD_CHANGE_REQUIRED).await);
     }
 }
