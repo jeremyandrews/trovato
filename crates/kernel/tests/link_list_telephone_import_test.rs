@@ -224,3 +224,108 @@ fn an_unknown_list_key_is_refused_with_its_line_number() {
         assert_eq!(count, 0, "nothing was written, the good line included");
     });
 }
+
+/// A config set directory, removed when dropped.
+struct ConfigSet(std::path::PathBuf);
+
+impl ConfigSet {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "trovato_b302_config_set_{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, body: &str) {
+        std::fs::write(self.0.join(name), body).unwrap();
+    }
+
+    async fn import(&self, app: &TestApp) -> anyhow::Result<()> {
+        trovato_kernel::config_storage::yaml::import_config(
+            app.config_storage().as_ref(),
+            &app.db,
+            &self.0,
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
+impl Drop for ConfigSet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A config import stores a Telephone and a Link in the canonical shape every
+/// other write path stores: a bare telephone string becomes its object with
+/// its `e164`, so the item page can show it, and a Link's empty title and
+/// false `new_tab` are dropped.
+#[test]
+fn a_config_import_stores_canonical_telephone_and_link_values() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let id = Uuid::now_v7();
+        forget_item(app, id);
+
+        let set = ConfigSet::new();
+        set.write(
+            &format!("item.{id}.yml"),
+            &format!(
+                "id: {id}\ntype: {item_type}\ntitle: B302 config import probe\nstatus: 1\n\
+                 fields:\n  field_tel: '+39 0583 123456'\n  field_link:\n    uri: /about\n\
+                 \x20   title: ''\n    new_tab: false\n"
+            ),
+        );
+        set.import(app).await.expect("the config item imports");
+
+        let fields = stored_fields(app, id).await;
+        assert_eq!(
+            fields["field_tel"],
+            json!({"value": "+39 0583 123456", "e164": "+390583123456"})
+        );
+        assert_eq!(fields["field_link"], json!({"uri": "/about"}));
+    });
+}
+
+/// A config import refuses a content type declaring a multi value Link, as
+/// the admin field form does: its form could not keep the values.
+#[test]
+fn a_config_import_refuses_a_multi_value_link_definition() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = format!(
+            "b302multilink_{}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+        let set = ConfigSet::new();
+        set.write(
+            &format!("item_type.{name}.yml"),
+            &format!(
+                "type: {name}\nlabel: Multi link\ndescription: null\nhas_title: true\n\
+                 title_label: Title\nplugin: core\nsettings:\n  fields:\n\
+                 \x20 - field_name: field_links\n    field_type: Link\n\
+                 \x20   label: Links\n    cardinality: -1\n"
+            ),
+        );
+        let err = set
+            .import(app)
+            .await
+            .expect_err("a multi value Link is refused");
+        assert!(
+            format!("{err:#}").contains("a Link field holds a single value"),
+            "{err:#}"
+        );
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT type FROM item_type WHERE type = $1")
+                .bind(&name)
+                .fetch_optional(&app.db)
+                .await
+                .unwrap();
+        assert!(stored.is_none(), "nothing was stored");
+    });
+}

@@ -548,8 +548,14 @@ async fn view_item(
         .unwrap_or_default();
 
     // Render fields through filter pipeline
-    let (mut children_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &user, &item.fields, &content_type_fields).await;
+    let (mut children_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &user,
+        &item.fields,
+        &content_type_fields,
+        &active_language,
+    )
+    .await;
 
     // Every plugin's `tap_item_view` output, collected once. It reaches the
     // template on its own as `plugin_output`, for a theme that lays out its own
@@ -923,12 +929,15 @@ async fn view_item(
 /// builder components in it declared, for the page head, and the first page
 /// builder field's root values (`page_root`, see
 /// `content::page_builder::page_root_values`), `None` when the item has no
-/// page builder content.
+/// page builder content. `language` is the language the page is rendered
+/// in: a Link to an item is shown at that language's alias when the target
+/// has one.
 pub(crate) async fn render_item_fields(
     state: &AppState,
     viewer: &UserContext,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    language: &str,
 ) -> (String, Vec<String>, Option<serde_json::Value>) {
     let mut children_html = String::new();
     let mut stylesheets: Vec<String> = Vec::new();
@@ -958,7 +967,7 @@ pub(crate) async fn render_item_fields(
             state.db(),
             &link_sources,
             crate::models::stage::LIVE_STAGE_ID,
-            "en",
+            language,
         )
         .await
         .unwrap_or_default()
@@ -1004,7 +1013,7 @@ pub(crate) async fn render_item_fields(
                             .filter_map(|v| v.as_str())
                             .map(|key| {
                                 crate::content::field_value::list_label_for(field_def, key)
-                                    .unwrap_or_else(|| key.to_string())
+                                    .unwrap_or(key)
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
@@ -1285,8 +1294,11 @@ fn render_link_value(
 }
 
 /// The HTML one stored Telephone value renders as: a `tel:` link to its
-/// `e164` form, or else the entered value stripped to digits with a leading
-/// `+` when it has none.
+/// `e164` form, or else, when it has none (a national number, entered with no
+/// country prefix), to the entered digits as they were dialled: a `+` is
+/// kept only when the entered value began with one, since prefixing a
+/// national number such as `0583 123456` with `+` would dial a different
+/// destination from the one shown.
 fn render_telephone_value(value: &serde_json::Value) -> Option<String> {
     let entered = value.get("value").and_then(|v| v.as_str())?;
     let href = value
@@ -1294,13 +1306,13 @@ fn render_telephone_value(value: &serde_json::Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            format!(
-                "+{}",
-                entered
-                    .chars()
-                    .filter(char::is_ascii_digit)
-                    .collect::<String>()
-            )
+            let plus = if entered.trim_start().starts_with('+') {
+                "+"
+            } else {
+                ""
+            };
+            let digits: String = entered.chars().filter(char::is_ascii_digit).collect();
+            format!("{plus}{digits}")
         });
     Some(format!(
         "<a href=\"tel:{}\">{}</a>",
@@ -2265,8 +2277,14 @@ async fn preview_revision(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &viewer,
+        &revision.fields,
+        &content_type_fields,
+        &item.language,
+    )
+    .await;
     let authors = revision_authors(&state, &revisions).await;
 
     let mut context = tera::Context::new();
@@ -2348,8 +2366,14 @@ async fn latest_version(
             .collect();
         fields.retain(|name, _| visible.contains(name));
     }
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &viewer,
+        &revision.fields,
+        &content_type_fields,
+        &item.language,
+    )
+    .await;
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
     let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
         revision.moderation_state.as_deref(),
@@ -2912,6 +2936,29 @@ mod api_gate_tests {
                 .into_response()
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_telephone_value;
+    use serde_json::json;
+
+    #[test]
+    fn a_telephone_dials_its_e164_form_when_it_has_one() {
+        assert_eq!(
+            render_telephone_value(&json!({"value": "+39 0583 123456", "e164": "+390583123456"}))
+                .as_deref(),
+            Some("<a href=\"tel:+390583123456\">+39 0583 123456</a>")
+        );
+    }
+
+    #[test]
+    fn a_national_telephone_dials_its_digits_without_a_country_prefix() {
+        assert_eq!(
+            render_telephone_value(&json!({"value": "0583 123456"})).as_deref(),
+            Some("<a href=\"tel:0583123456\">0583 123456</a>")
         );
     }
 }

@@ -136,9 +136,11 @@ a free text box.
 what it indexes; no reindex is needed, since no field could hold either kind
 before this release.
 
-**How to find out.** `grep -rn "match .*field_type" plugins/*/src` in an out of
-tree plugin finds an exhaustive match, if one still exists despite
-`#[non_exhaustive]` already having made it impossible to compile.
+**How to find out.** Nothing to look for: `FieldType` is `#[non_exhaustive]`,
+so every match on it outside the SDK already has a `_` arm and compiles
+unchanged. A plugin that wants to handle the three new kinds itself, rather
+than let them fall into that arm, finds its matches with
+`grep -rn "FieldType::" src` in its own source.
 
 ### An operator can let one plugin reach one private destination over HTTP
 

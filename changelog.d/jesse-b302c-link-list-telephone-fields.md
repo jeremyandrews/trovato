@@ -17,3 +17,16 @@ indexes its text part (a link's title, a list's label) in both search
 backends. A `List` field is also filterable in Gather, exposed as a select of
 its allowed values rather than a free text box, with the multi value case
 reusing the existing JSONB array containment condition.
+
+The three kinds keep their guarantees on every path. A config import now
+stores a Telephone or Link value in the same canonical shape as every other
+write path, so a bare telephone string no longer imports as a value the item
+page cannot show. A national telephone number with no country prefix dials its
+own digits rather than gaining a `+` that would reach another destination. A
+Telephone field is never read into a search result's description, location or
+date line, whatever its name. Renaming or removing a List label reindexes the
+type, so search stops finding items by the old label. A Link to an item is
+shown at the alias in the page's own language. A plugin or config import that
+declares a multi value Link is refused, as the admin form already refused it,
+since its form could not keep the values. The admin field edit saves in one
+write, so a failure partway changes nothing.
