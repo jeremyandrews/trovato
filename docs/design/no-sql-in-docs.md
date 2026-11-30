@@ -64,11 +64,16 @@ blocks once the replacement exists.
 | `INSTALL.md:34-35` | `psql -c "CREATE USER ..."`, `CREATE DATABASE` | One-time OS/Postgres-admin setup before Trovato exists at all; there is no Trovato-side alternative, because Trovato has nothing to connect to yet |
 | `docs/docker-development.md:106-108` | `psql $DATABASE_URL` to open a shell | A contributor's local dev environment doc (ad hoc inspection while hacking on the kernel), not a site builder or operator doc |
 | `docs/tutorial/OUTLINE.md:326,428` | Mentions of `psql` and `trovato cache clear` in a feature-coverage table and a migration note | The tutorial's own internal planning document ("the plan the tutorial is written to"), read by whoever maintains the tutorial, not by a site builder following it |
-| `part-08-production-ready.md:204-206`, `part-10-best-practices.md:198-199` | Prose: "a row changed with `psql` bumps no counter" | Warns against hand SQL; does not instruct it. Reinforces this task's point rather than working against it |
-| `UPGRADING.md:773-775`, `part-10-best-practices.md:198-199` (found while reviewing Part 5) | A `DELETE FROM` for reversing a backfill migration; "a row changed with `psql`" as a best practice heading | Not left alone: Part 5 rewrote both, since neither needs a hand write (the backfill loses no data either way; the tutorial now says to make every change through Trovato) |
+| `part-08-production-ready.md:204-206` | Prose: "a row changed with `psql` bumps no counter" | Warns against hand SQL; does not instruct it. Reinforces this task's point rather than working against it |
 | `docs/deployment/mail.md:123-127` | A read-only `SELECT` to watch what is queued, failing or held | Read-only, and not one of the cases named in the task; left as the operator's monitoring query, same as `docs/design/*`'s diagnostic SQL throughout the design corpus |
 | `plugin-development.md:1653-1659,1673-1679,1689` | `host::execute_raw("UPDATE ...")` inside ```` ```rust ```` examples, under "Raw SQL (Requires `raw_sql`)" | Teaches a plugin *author* the host API for issuing SQL from their own compiled plugin code; not an instruction for a site builder or operator to run SQL against the live database by hand |
 | `docs/design/*`, `CHANGELOG.md` | Everything else the grep found | Out of scope by the task |
+
+Reviewing Part 5 found two more lines that read as a hand write, and Part 5
+rewrote them rather than allow them: `UPGRADING.md:773-775` suggested a
+`DELETE FROM file_reference` to reverse a backfill migration that needs no
+reversal, and `part-10-best-practices.md:198-199` made clearing the cache after
+a `psql` write a best practice heading.
 
 ## What Part 2+ of this series does with this list
 
