@@ -15,9 +15,14 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart). |
 | `trovato config export [<dir>] [--clean]` | Export configuration to YAML. |
 | `trovato config import [<dir>] [--dry-run]` | Import configuration from YAML. |
+| `trovato install --admin-user <user> --admin-mail <address> --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the blogs, or show or set one blog's own sending limits. |
+| `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every blog, say whether it is stopped, or allow it again. |
+| `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
+| `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
 | `trovato import <file> [--dry-run]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates. |
@@ -79,6 +84,63 @@ afterwards not ready until `trovato migrate` runs. Run it right after the
 enable.
 
 See [docs/deployment/upgrades.md](deployment/upgrades.md).
+
+## `trovato install`
+
+```
+trovato install --admin-user <user> --admin-mail <address> --admin-password-stdin \
+  --site-name <name> [--site-mail <address>]
+```
+
+Takes a fresh database all the way to a working, installed site with no
+browser involved: it creates the first administrator and does the site step
+the web installer's second page does (site name, site mail, and marking the
+site installed), through the same service code both callers share. Meant to
+run once before `serve` in a container's start command, and safe to leave
+there on every start:
+
+- **Idempotent.** On a site that is already installed, it prints that and
+  exits 0, changing nothing. A site with an administrator but no site step
+  done yet (an interrupted earlier run, or the web installer's first step run
+  by hand) completes only the missing step; it never creates a second
+  administrator.
+- **Migrates first.** Like the other commands here, it runs pending kernel
+  migrations before touching anything else, or refuses with
+  `trovato migrate`'s own message when `MIGRATE_ON_START=false` and the schema
+  is behind.
+- **The password is never a command line argument.** Give
+  `--admin-password-stdin` and pipe it in, as `trovato user create` and
+  `trovato user reset-password` already ask for a password:
+
+  ```sh
+  printf '%s\n' "$ADMIN_PASSWORD" | trovato install \
+    --admin-user admin --admin-mail admin@example.com --admin-password-stdin \
+    --site-name "My Site"
+  ```
+
+  It must be 12 to 128 characters, the same rule the web form's password field
+  enforces.
+- **Every value also has an environment variable**, read when its flag is
+  left out (a flag wins over its variable): `TROVATO_INSTALL_ADMIN_USER`,
+  `TROVATO_INSTALL_ADMIN_MAIL`, `TROVATO_INSTALL_SITE_NAME`,
+  `TROVATO_INSTALL_SITE_MAIL`. The password has one too, but it names a file
+  rather than holding the password itself, so the password is still never
+  sitting in a bare environment variable: `TROVATO_INSTALL_ADMIN_PASSWORD_FILE`
+  points at a file whose contents are the password. Useful for a container
+  orchestrator that mounts a secret as a file:
+
+  ```yaml
+  command: ["sh", "-c", "trovato install && trovato serve"]
+  environment:
+    TROVATO_INSTALL_ADMIN_USER: admin
+    TROVATO_INSTALL_ADMIN_MAIL: admin@example.com
+    TROVATO_INSTALL_ADMIN_PASSWORD_FILE: /run/secrets/admin-password
+    TROVATO_INSTALL_SITE_NAME: My Site
+  ```
+
+The account is created through the same user service `trovato user create`
+uses, so an enabled plugin's `tap_user_register` and the audit trail see it
+exactly as they would see one the web installer created.
 
 ## `trovato user create`
 
@@ -149,6 +211,68 @@ kinds they may have written.
 
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
+
+## `trovato mail`
+
+```
+trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]
+trovato mail suppress <address> [--detail <note>]
+trovato mail suppressed <address>
+trovato mail unsuppress <address>
+```
+
+Network mail settings, for the network's operator
+([mail](deployment/mail.md)). There is no admin page for them: they are set
+for the whole network, not by any one blog's administrators.
+
+`limits` with no blog lists the blogs by machine name. With a blog, it shows
+the limits that apply and whether each is the blog's own or the network
+default (`MAIL_BLOG_HOURLY_LIMIT` and its neighbours, as the shell running the
+command has them). Given a limit, it sets the blog's own and keeps the ones
+not given. 0 means no limit. `--clear` drops the blog's own limits, so the
+defaults apply again.
+
+`suppress` puts an address on the suppression list (reason `manual`, with the
+note), so no blog mails it; an address there for a complaint is widened to
+all mail. `suppressed` says whether an address is on the list and why.
+`unsuppress` takes it off. A malformed address is refused. Each change is
+written to the site log, with the address masked.
+
+## `trovato queue-runner`
+
+```
+trovato queue-runner enable [--poll-interval-secs <n>]
+trovato queue-runner disable
+trovato queue-runner show
+```
+
+The resident queue runner's setting, for a scripted setup; in the admin it is
+the **Resident queue runner** form on **Reports > Cron**
+(`/admin/reports/cron`). Both save through the same code, which refuses a
+cycle outside 1 to 3600 seconds, and both write a `config` entry to the site
+log. `enable` without `--poll-interval-secs` keeps the saved cycle (5 seconds
+when none was saved). Each server starts the runner when it next starts
+(unless it is still running one it started with), and its cron keeps
+draining the queue until then; `disable` takes effect within
+one cycle with no restart. What the runner does:
+[Cadence: when does the queue drain?](plugin-queue.md#cadence-when-does-the-queue-drain).
+
+## `trovato locale import`
+
+```
+trovato locale import --language <lang> <file.po>
+```
+
+Reads a gettext `.po` file and stores each translated entry as the
+translation of its `msgid` into `<lang>`, adding it or replacing the one
+stored (`locale_string`, the `trovato_locale` plugin's table, so the plugin
+must be installed). `msgctxt` is the string's context; a plural entry's
+`msgstr[n]` forms are stored in order. The header, entries marked
+`#, fuzzy` and untranslated entries are skipped. A line that is not `.po`
+stops the command before anything is written, naming the line. It ends with
+the `locale` cache clear, so running servers show the new strings on the
+next request. How the strings are used:
+[Translating the interface](admin/translation.md#adding-a-translation).
 
 ## `trovato generate`
 

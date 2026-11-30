@@ -85,6 +85,7 @@ RUST_LOG=info,tower_http=debug,sqlx=warn
 | `COOKIE_SAME_SITE` | `strict` | Cookie SameSite policy (`strict`, `lax`, `none`) |
 | `COOKIE_SECURE` | `always` | Whether the session cookie is `Secure`: `always` or `never`. Leave it at `always` for any site reached over HTTPS. `never` is for a plain HTTP LAN or development site only. See "Serving over plain HTTP" below. |
 | `TRUSTED_PROXIES` | *(empty: trust none)* | Reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are believed, as comma-separated addresses and CIDR ranges. See "Behind a reverse proxy" below. |
+| `PLUGIN_HTTP_PRIVATE_ALLOW` | *(empty: no plugin reaches one)* | Lets one named plugin reach one named private or loopback destination and port over HTTP, for example a self-hosted Varnish cache: `<plugin>@<destination>:<port>` entries, comma-separated. See [docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins). |
 | `CLIENT_IP_STORAGE` | `full` | How much of a client address is stored: `full`, `truncated` or `none`. See "Client addresses and privacy" below. |
 | `CRON_KEY` | *(none)* | Shared secret in the cron URL, `POST /cron/<CRON_KEY>`. Change it before exposing the server. |
 | `CRON_INTERVAL_SECS` | *(none)* | Seconds between the built-in scheduler's cron runs, overriding the `cron_interval_secs` site setting (default 300). `0` turns the scheduler off. Unset leaves the site setting in charge; see [Cron](#cron). |
@@ -487,6 +488,33 @@ contact email.
 **Step 4 &mdash; Complete:** Installation is finished. Follow the links to
 visit your site or the admin dashboard.
 
+## 6b. Unattended Install (no browser)
+
+A container stack has nobody to open a browser at the web installer, so
+`serve` would sit behind a redirect to `/install` forever and cron would never
+run. `trovato install` does the same two steps the web installer does, from
+the command line, and is safe to run on every start: it exits 0 and changes
+nothing once the site is installed.
+
+```bash
+printf '%s\n' "$ADMIN_PASSWORD" | trovato install \
+  --admin-user admin --admin-mail admin@example.com --admin-password-stdin \
+  --site-name "My Site"
+```
+
+A container start command runs it before `serve`:
+
+```bash
+trovato install \
+  --admin-user admin --admin-mail admin@example.com --admin-password-stdin \
+  --site-name "My Site" < /run/secrets/admin-password \
+  && trovato serve
+```
+
+See [docs/cli-reference.md](docs/cli-reference.md#trovato-install) for every
+flag and the matching environment variables, and for passing the password
+through a file instead of stdin.
+
 ## 7. Verify
 
 After installation, confirm everything is running:
@@ -552,6 +580,14 @@ file store (a read-write volume for `UPLOADS_DIR`, or an S3 bucket with
 [docs/deployment/multi-server.md](docs/deployment/multi-server.md). On
 Kubernetes, migrations run as their own step; see
 [docs/deployment/upgrades.md](docs/deployment/upgrades.md).
+
+## Behind a CDN
+
+`EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` (both unset by default, so
+nothing changes on upgrade) let anonymous pages be marked
+`Cache-Control: public` for a CDN, with a tag header a purge plugin
+(`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
+CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
 
 ## Configuration Export/Import
 

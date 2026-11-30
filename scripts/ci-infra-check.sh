@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+#
+# The infrastructure checks (BG16; CI: the Infrastructure job), runnable on a
+# laptop with tofu, kubeconform, shellcheck and Docker:
+#
+#   1. tofu fmt -check over deploy/aws;
+#   2. tofu validate in every environment and in bootstrap (no backend, no
+#      credentials: nothing is planned or applied);
+#   3. tflint with the AWS ruleset over every environment and module;
+#   4. trivy config over deploy/aws: zero findings of any severity; an
+#      accepted one is ignored in place with its reason (#trivy:ignore);
+#   5. one site's manifests (and its migrate Job and the database step)
+#      rendered from a fixture of `tofu output`, and the platform manifests,
+#      through kubeconform; then create-site.sql against PostgreSQL 16;
+#   6. shellcheck over deploy/aws/scripts, and every tofu call there names
+#      the state variables;
+#   7. no static AWS key in a workflow, every base image pinned by digest.
+#
+#   ./scripts/ci-infra-check.sh
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+AWS="$ROOT/deploy/aws"
+TOFU="${TOFU:-tofu}"
+KUBECONFORM="${KUBECONFORM:-kubeconform}"
+TFLINT_IMAGE="ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc"
+TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+step() { echo; echo "== $*"; }
+
+step "tofu fmt -check"
+"$TOFU" -chdir="$AWS" fmt -check -recursive -diff
+
+for dir in bootstrap envs/management envs/log-archive envs/eu-south-1-prod envs/scratch; do
+    step "tofu validate $dir"
+    "$TOFU" -chdir="$AWS/$dir" init -backend=false -input=false -lockfile=readonly >/dev/null
+    "$TOFU" -chdir="$AWS/$dir" validate
+done
+
+step "tflint"
+cat >"$WORK/tflint.sh" <<'SH'
+set -e
+tflint --init --config /data/.tflint.hcl >/dev/null
+status=0
+for d in bootstrap envs/* modules/*; do
+    echo "-- $d"
+    tflint --chdir="$d" --config /data/.tflint.hcl || status=1
+done
+exit $status
+SH
+docker run --rm -e GITHUB_TOKEN="${GITHUB_TOKEN:-}" -v "$AWS":/data -v "$WORK/tflint.sh":/run.sh:ro \
+    -w /data --entrypoint /bin/sh "$TFLINT_IMAGE" /run.sh
+
+step "trivy config (zero findings)"
+docker run --rm -v "$AWS":/src:ro -w /src "$TRIVY_IMAGE" config --ignorefile .trivyignore.yaml \
+    --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 --skip-dirs '**/.terraform' .
+
+step "kubeconform: one rendered site, its migrate Job, the database step and the platform"
+INSTALL_JSON="$(cat "$AWS/scripts/testdata/install-output.json")" SITES_DIR="$WORK/sites" \
+    bash "$AWS/scripts/render-site.sh" trovato-rs \
+    "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))"
+site="$WORK/sites/trovato-rs"
+# What deploy.sh and add-site.sh fill in at run time, with fixture values.
+IMAGE="111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:$(printf '0%.0s' $(seq 64))" \
+    RELEASE=000000000000 bash -c "source '$AWS/scripts/lib.sh'; render '$site/migrate-job.yaml.template'" >"$site/migrate-job.yaml"
+export AWS_REGION=eu-south-1 DBA_READER_ROLE=arn:aws:iam::111122223333:role/trovato-dba-reader \
+    DB_HOST=trovato.abcdefghijkl.eu-south-1.rds.amazonaws.com DB_MASTER_SECRET_ARN=arn:aws:secretsmanager:eu-south-1:111122223333:secret:rds-db \
+    DB_NAME=trovato_rs RUN=20261129000000 SECRET_PREFIX=trovato/trovato-rs SITE=trovato-rs
+for f in 00-dba.yaml create-site-job.yaml; do
+    bash -c "source '$AWS/scripts/lib.sh'; render '$AWS/kubernetes/dba/$f'" >"$WORK/dba-$f"
+done
+# Nothing left unfilled anywhere.
+if grep -n '\${[A-Z_]*}' "$site"/*.yaml "$WORK"/dba-*.yaml; then
+    echo "a placeholder was left unfilled"; exit 1
+fi
+# The custom resources have no schema in kubeconform's default location: they
+# are skipped by kind, by name, so a core kind with a mistyped apiVersion
+# still fails instead of being skipped.
+"$KUBECONFORM" -strict -summary -skip ExternalSecret,SecretStore,NodePool,NodeClass,IngressClassParams \
+    "$site"/*.yaml "$WORK"/dba-*.yaml "$AWS"/kubernetes/platform/nodepool.yaml "$AWS"/kubernetes/platform/ingressclass.yaml "$AWS"/kubernetes/platform/nodeclass.yaml
+
+step "create-site.sql against PostgreSQL 16, as a master that is not a superuser"
+bash "$AWS/scripts/test-create-site.sh" | grep -v NOTICE
+
+step "shellcheck deploy/aws/scripts"
+shellcheck -x -P SCRIPTDIR -s bash "$AWS"/scripts/*.sh "$AWS"/scripts/lib.sh
+# The alert topics' key must let EventBridge in with no condition: AWS does
+# not support aws:Source* conditions there, and one would stop every alert.
+if ! grep -qE 'Sid += "EventBridge"' "$AWS"/modules/alerts/main.tf ||
+    awk '/Sid += "EventBridge"/ { inside = 1 } inside && /Condition/ { found = 1 } inside && /^      },?$/ { inside = 0 } END { exit !found }' "$AWS"/modules/alerts/main.tf; then
+    echo "modules/alerts: the topic key needs an EventBridge statement, with no Condition" >&2
+    exit 1
+fi
+# A data protection policy on an alert topic can refuse every publish, so
+# only an operator may set one (the guardrails) and setting one is watched.
+if ! awk '/sid += "KeepTheAlarms"/ { inside = 1 } inside && /"sns:PutDataProtectionPolicy"/ { found = 1 } inside && /^  }$/ { inside = 0 } END { exit !found }' "$AWS"/envs/management/main.tf ||
+    ! grep -q '"Unsubscribe", "PutDataProtectionPolicy"' "$AWS"/modules/alerts/main.tf; then
+    echo "sns:PutDataProtectionPolicy must be in KeepTheAlarms and in the alerting watch" >&2
+    exit 1
+fi
+# The servers of a site stand in three zones: the zone spread counts three
+# zones (minDomains) and refuses to place a server against it, or one zone
+# with nodes would take them all.
+if ! awk '/topologyKey: topology.kubernetes.io\/zone/ { z = 1 } /minDomains: 3$/ { m = 1 } /whenUnsatisfiable: DoNotSchedule$/ { d = 1 } END { exit !(z && m && d) }' "$AWS"/kubernetes/site/50-deployment.yaml; then
+    echo "kubernetes/site/50-deployment.yaml: the zone spread needs minDomains: 3 and DoNotSchedule" >&2
+    exit 1
+fi
+# The admins' access entries name their Identity Center role by its own ARN,
+# path included: a role ARN rebuilt without the path names no role.
+if ! grep -qE '^ +admin_role_arns += sort\(data\.aws_iam_roles\.admins\.arns\)$' "$AWS"/modules/install/main.tf; then
+    echo "modules/install: admin_role_arns must be the roles' own ARNs (data.aws_iam_roles.admins.arns)" >&2
+    exit 1
+fi
+# A known-good release keeps its v* tag: only a rule of its own, ahead of the
+# v* rule, keeps ECR from expiring it once 30 newer releases exist.
+if ! awk '/rulePriority/ { p = $3 } /tagPatternList = \["known-good-\*"\]/ { kg = p } /tagPatternList = \["v\*"\]/ { v = p } END { exit !(kg != "" && v != "" && kg + 0 < v + 0) }' "$AWS"/modules/site/main.tf; then
+    echo "modules/site: the ECR rule for known-good-* must come before the v* rule" >&2
+    exit 1
+fi
+# Every tofu call on an environment names the state variables: the backend
+# is configured from them, and OpenTofu evaluates them on every command.
+if grep -nE 'tofu -chdir' "$AWS"/scripts/*.sh | grep -v -- '-var-file="$STATE_VARS"'; then
+    echo "a tofu call above has no -var-file=\"\$STATE_VARS\"" >&2
+    exit 1
+fi
+
+step "no static AWS key, pinned base images"
+"$ROOT/scripts/ci-check-no-static-aws-keys.sh"
+"$ROOT/scripts/ci-check-pinned-images.sh"
+
+echo
+echo "infrastructure checks passed"

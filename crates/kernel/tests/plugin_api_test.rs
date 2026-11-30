@@ -1571,3 +1571,108 @@ fn a_non_multipart_post_is_unchanged_by_the_multipart_seam() {
         disable_plugin(app).await;
     });
 }
+
+/// The `notice` elements of a page: each status message's text, in order.
+fn notices(html: &str) -> Vec<String> {
+    html.match_indices("class=\"message message--")
+        .map(|(at, _)| {
+            let from = at + html[at..].find('>').unwrap() + 1;
+            let to = from + html[from..].find("</div>").unwrap();
+            html[from..to].trim().to_string()
+        })
+        .collect()
+}
+
+/// **A plugin sets a message, and the front end shows it once** (B85b). A
+/// state-changing plugin answer carrying `ApiResponse::messages` leaves them
+/// for the visitor's next page, which shows them in the theme's `messages`
+/// block, escaped and in order; the page after that shows none.
+#[test]
+fn a_plugin_message_shows_once_on_the_next_front_end_page() {
+    common::run_test(async {
+        let app = app();
+
+        // A session with a token, as a visitor arrives.
+        let response = app
+            .request(Request::get("/tpa/form").body(Body::empty()).unwrap())
+            .await;
+        let cookies = common::extract_cookies(&response);
+        let token = token_from_form(&text_body(response).await);
+
+        let response = app
+            .request_with_cookies(
+                Request::post("/tpa/message")
+                    .header("X-CSRF-Token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            text_body(response).await,
+            r#"{"ok":true}"#,
+            "the messages are not part of the body"
+        );
+
+        let response = app
+            .request_with_cookies(
+                Request::get("/tpa/themed").body(Body::empty()).unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = text_body(response).await;
+        assert_eq!(
+            notices(&html),
+            vec![
+                "The plugin did its work.".to_string(),
+                "Check the &lt;b&gt;{name}&lt;&#x2F;b&gt; list.".to_string(),
+            ],
+            "both messages, escaped, the brace kept as text: {html}"
+        );
+        assert!(html.contains("message--status") && html.contains("message--warning"));
+
+        let response = app
+            .request_with_cookies(
+                Request::get("/tpa/themed").body(Body::empty()).unwrap(),
+                &cookies,
+            )
+            .await;
+        let html = text_body(response).await;
+        assert!(
+            notices(&html).is_empty(),
+            "a message shows on one page only: {html}"
+        );
+
+        disable_plugin(app).await;
+    });
+}
+
+/// A themed plugin page shows the messages it carries on itself.
+#[test]
+fn a_themed_plugin_page_shows_its_own_message() {
+    common::run_test(async {
+        let app = app();
+        let response = app
+            .request(
+                Request::get("/tpa/themed-message")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = text_body(response).await;
+        assert_eq!(
+            notices(&html),
+            vec!["The plugin could not finish.".to_string()],
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"class="message message--error" role="alert""#),
+            "an error message interrupts: {html}"
+        );
+
+        disable_plugin(app).await;
+    });
+}

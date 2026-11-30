@@ -9,25 +9,40 @@
 (function () {
   'use strict';
 
+  var tr = function (source, args) {
+    return window.trovatoText ? window.trovatoText(source, args) : String(source).replace(/\{([a-z_]+)\}/g, function (m, k) { return args && Object.prototype.hasOwnProperty.call(args, k) ? String(args[k]) : m; });
+  };
+
+  // Labels are functions so each is translated when shown, not at load.
   var OPERATIONS = [
-    { id: 'rewrite',   label: 'Rewrite',   desc: 'Improve clarity and flow' },
-    { id: 'expand',    label: 'Expand',     desc: 'Add more detail' },
-    { id: 'shorten',   label: 'Shorten',    desc: 'Reduce to key points' },
-    { id: 'translate', label: 'Translate',  desc: 'Translate to another language' },
-    { id: 'tone',      label: 'Adjust Tone', desc: 'Change the writing tone' }
+    { id: 'rewrite',   label: function () { return tr('Rewrite'); },     desc: function () { return tr('Improve clarity and flow'); } },
+    { id: 'expand',    label: function () { return tr('Expand'); },      desc: function () { return tr('Add more detail'); } },
+    { id: 'shorten',   label: function () { return tr('Shorten'); },     desc: function () { return tr('Reduce to key points'); } },
+    { id: 'translate', label: function () { return tr('Translate'); },   desc: function () { return tr('Translate to another language'); } },
+    { id: 'tone',      label: function () { return tr('Adjust Tone'); }, desc: function () { return tr('Change the writing tone'); } }
   ];
 
-  var LANGUAGES = ['English', 'Spanish', 'French', 'German', 'Italian', 'Portuguese', 'Japanese', 'Chinese', 'Arabic', 'Korean'];
-  var TONES = ['formal', 'casual', 'technical', 'friendly', 'professional', 'academic'];
-
-  /** Get the CSRF token from the page meta tag or form. */
-  function getCsrfToken() {
-    var meta = document.querySelector('meta[name="csrf-token"]');
-    if (meta) return meta.getAttribute('content');
-    var input = document.querySelector('input[name="_token"]');
-    if (input) return input.value;
-    return '';
-  }
+  // `value` is sent to the server as is; `label` is what the button shows.
+  var LANGUAGES = [
+    { value: 'English',    label: function () { return tr('English'); } },
+    { value: 'Spanish',    label: function () { return tr('Spanish'); } },
+    { value: 'French',     label: function () { return tr('French'); } },
+    { value: 'German',     label: function () { return tr('German'); } },
+    { value: 'Italian',    label: function () { return tr('Italian'); } },
+    { value: 'Portuguese', label: function () { return tr('Portuguese'); } },
+    { value: 'Japanese',   label: function () { return tr('Japanese'); } },
+    { value: 'Chinese',    label: function () { return tr('Chinese'); } },
+    { value: 'Arabic',     label: function () { return tr('Arabic'); } },
+    { value: 'Korean',     label: function () { return tr('Korean'); } }
+  ];
+  var TONES = [
+    { value: 'formal',       label: function () { return tr('formal'); } },
+    { value: 'casual',       label: function () { return tr('casual'); } },
+    { value: 'technical',    label: function () { return tr('technical'); } },
+    { value: 'friendly',     label: function () { return tr('friendly'); } },
+    { value: 'professional', label: function () { return tr('professional'); } },
+    { value: 'academic',     label: function () { return tr('academic'); } }
+  ];
 
   /** Create the popover element for a given field. */
   function createPopover(fieldName) {
@@ -37,7 +52,7 @@
 
     var header = document.createElement('div');
     header.className = 'ai-assist-header';
-    header.textContent = 'AI Assist';
+    header.textContent = tr('AI Assist');
 
     var closeBtn = document.createElement('button');
     closeBtn.type = 'button';
@@ -54,7 +69,13 @@
       btn.type = 'button';
       btn.className = 'ai-assist-op';
       btn.setAttribute('data-op', op.id);
-      btn.innerHTML = '<strong>' + op.label + '</strong><br><small>' + op.desc + '</small>';
+      var strong = document.createElement('strong');
+      strong.textContent = op.label();
+      var small = document.createElement('small');
+      small.textContent = op.desc();
+      btn.appendChild(strong);
+      btn.appendChild(document.createElement('br'));
+      btn.appendChild(small);
       btn.addEventListener('click', function () {
         handleOperation(popover, fieldName, op.id);
       });
@@ -72,17 +93,17 @@
 
     var text = field.value;
     if (!text.trim()) {
-      showError(popover, 'Field is empty — nothing to transform.');
+      showError(popover, tr('Field is empty — nothing to transform.'));
       return;
     }
 
     // For translate and tone, show sub-options first
     if (operation === 'translate') {
-      showSubOptions(popover, fieldName, operation, LANGUAGES, 'Select language:');
+      showSubOptions(popover, fieldName, operation, LANGUAGES, tr('Select language:'));
       return;
     }
     if (operation === 'tone') {
-      showSubOptions(popover, fieldName, operation, TONES, 'Select tone:');
+      showSubOptions(popover, fieldName, operation, TONES, tr('Select tone:'));
       return;
     }
 
@@ -109,11 +130,11 @@
       var btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ai-assist-subopt';
-      btn.textContent = opt;
+      btn.textContent = opt.label();
       btn.addEventListener('click', function () {
         var extra = {};
-        if (operation === 'translate') extra.language = opt;
-        if (operation === 'tone') extra.tone = opt;
+        if (operation === 'translate') extra.language = opt.value;
+        if (operation === 'tone') extra.tone = opt.value;
         executeAssist(popover, fieldName, operation, extra);
       });
       container.appendChild(btn);
@@ -122,7 +143,7 @@
     var back = document.createElement('button');
     back.type = 'button';
     back.className = 'ai-assist-back';
-    back.textContent = '\u2190 Back';
+    back.textContent = '\u2190 ' + tr('Back');
     back.addEventListener('click', function () {
       container.remove();
       if (ops) ops.style.display = '';
@@ -146,27 +167,12 @@
     if (extra.language) body.language = extra.language;
     if (extra.tone) body.tone = extra.tone;
 
-    fetch('/api/v1/ai/assist', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-CSRF-Token': getCsrfToken()
-      },
-      body: JSON.stringify(body)
-    })
-      .then(function (resp) {
-        if (!resp.ok) {
-          return resp.json().then(function (err) {
-            throw new Error(err.message || 'Request failed');
-          });
-        }
-        return resp.json();
-      })
+    Trovato.fetchJson('/api/v1/ai/assist', { method: 'POST', json: body })
       .then(function (data) {
         showPreview(popover, fieldName, data.result, field.value);
       })
       .catch(function (err) {
-        showError(popover, err.message || 'AI request failed');
+        showError(popover, err.message || tr('AI request failed'));
       });
   }
 
@@ -175,7 +181,7 @@
     clearContent(popover);
     var loading = document.createElement('div');
     loading.className = 'ai-assist-loading';
-    loading.textContent = 'Generating\u2026';
+    loading.textContent = tr('Generating…');
     popover.appendChild(loading);
   }
 
@@ -197,7 +203,7 @@
     var accept = document.createElement('button');
     accept.type = 'button';
     accept.className = 'ai-assist-accept';
-    accept.textContent = 'Accept';
+    accept.textContent = tr('Accept');
     accept.addEventListener('click', function () {
       var field = document.querySelector('[name="' + fieldName + '"]');
       if (field) {
@@ -210,7 +216,7 @@
     var reject = document.createElement('button');
     reject.type = 'button';
     reject.className = 'ai-assist-reject';
-    reject.textContent = 'Reject';
+    reject.textContent = tr('Reject');
     reject.addEventListener('click', function () {
       popover.remove();
     });
@@ -231,7 +237,7 @@
     var dismiss = document.createElement('button');
     dismiss.type = 'button';
     dismiss.className = 'ai-assist-dismiss';
-    dismiss.textContent = 'Dismiss';
+    dismiss.textContent = tr('Dismiss');
     dismiss.addEventListener('click', function () { popover.remove(); });
 
     popover.appendChild(err);

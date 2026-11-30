@@ -21,7 +21,7 @@ use crate::state::AppState;
 use super::admin_form;
 use super::admin_list::{ListQuery, page_of, sort_rows};
 use super::helpers::{
-    render_admin_template, render_error, render_not_found, render_server_error, require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
 };
 
 /// The listing, and where every form here returns.
@@ -795,9 +795,7 @@ async fn clone_query(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -879,9 +877,7 @@ async fn delete_query(
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
 

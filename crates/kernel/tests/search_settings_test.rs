@@ -484,7 +484,12 @@ async fn make_item(app: &TestApp, item_type: &str, title: &str) -> Uuid {
 async fn ranked_ids(app: &TestApp, term: &str) -> Vec<Uuid> {
     app.state
         .search()
-        .search(term, &[LIVE_STAGE_ID], None, 10, 0)
+        .search(
+            term,
+            &trovato_kernel::search::SearchVisibility::public([LIVE_STAGE_ID]),
+            10,
+            0,
+        )
         .await
         .expect("search")
         .results
@@ -525,5 +530,152 @@ fn server_search_orders_equal_matches_by_type_boost() {
             vec![page, conference],
             "and the other way round when the page is boosted"
         );
+    });
+}
+
+// =============================================================================
+// Embedding policy (B341)
+// =============================================================================
+
+/// POST the embedding form on the search settings screen with `extra`, as an
+/// administrator. Returns the status and the body.
+async fn save_embedding(app: &TestApp, extra: &str) -> (StatusCode, String) {
+    let cookies = admin_session(app).await;
+    let response = get(app, &cookies, "/admin/config/search").await;
+    let refreshed = extract_cookies(&response);
+    let cookies = if refreshed.is_empty() {
+        cookies
+    } else {
+        refreshed
+    };
+    let html = body_text(response).await;
+    let body = format!(
+        "{}{extra}",
+        common::form_fields(&html, "search_embedding_form")
+    );
+    let response = app
+        .request_with_cookies(
+            Request::post("/admin/config/search/embedding")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            &cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_text(response).await)
+}
+
+/// Whether the kernel's item save embeds `item_type` from the queue: the
+/// question `ItemService` asks the stored policy on every save.
+async fn embeds_from_the_queue(app: &TestApp, item_type: &str) -> bool {
+    trovato_kernel::services::embed_index::EmbedPolicy::load(&app.db)
+        .await
+        .is_async(item_type)
+}
+
+/// B341: which types embed when saved is set on the search settings screen,
+/// through the forms pipeline, and the item save path's own policy read sees
+/// it. A type the site does not have is refused and changes nothing.
+///
+/// The type ticked is one this test makes and removes, with a name of its
+/// own: the setting is one row for the whole test database, and a type other
+/// binaries save items of (`page`, `conference`) would embed on their saves
+/// while it is ticked.
+#[test]
+fn the_embedding_policy_is_set_on_the_search_settings_screen() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(SETTINGS.lock().await);
+        let ty = format!("b341emb{}", &Uuid::now_v7().simple().to_string()[24..]);
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, '', true, 'Title', 'b341_test', '{}'::jsonb)",
+        )
+        .bind(&ty)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .content_types()
+            .replace(&ty, &ty, None, serde_json::json!({}))
+            .await
+            .ok();
+        app.cleanup_content_type_on_exit(&ty);
+        // Put back what was saved before, not merely delete it.
+        let before = SiteConfig::get(&app.db, "embed_policy").await.unwrap();
+        defer_cleanup(move || async move {
+            match before {
+                Some(value) => SiteConfig::set(&app.db, "embed_policy", value)
+                    .await
+                    .unwrap(),
+                None => {
+                    let _ = SiteConfig::delete(&app.db, "embed_policy").await;
+                }
+            }
+        });
+        assert!(embeds_from_the_queue(app, &ty).await, "the default");
+        let tick = format!("&sync_{ty}=1");
+
+        let (status, html) = save_embedding(app, &tick).await;
+        assert!(status.is_redirection(), "saved: {status}: {html}");
+        assert!(
+            !embeds_from_the_queue(app, &ty).await,
+            "a ticked type embeds when saved"
+        );
+        assert!(
+            embeds_from_the_queue(app, "page").await,
+            "an unticked type keeps the queue"
+        );
+
+        let cookies = admin_session(app).await;
+        let html = body_text(get(app, &cookies, "/admin/config/search").await).await;
+        let form = common::form_in(&html, "search_embedding_form").expect("the form");
+        let at = form.find(&format!(r#"name="sync_{ty}""#)).expect("the box");
+        let start = form[..at].rfind('<').unwrap();
+        let tag = &form[start..at + form[at..].find('>').unwrap()];
+        assert!(
+            tag.contains("checked"),
+            "the form shows the saved box ticked: {tag}"
+        );
+
+        let (status, html) = save_embedding(app, &format!("{tick}&sync_no_such_type=1")).await;
+        assert!(!status.is_redirection(), "refused: {status}");
+        assert!(html.contains("no longer exists"), "{html}");
+        assert!(
+            !embeds_from_the_queue(app, &ty).await,
+            "a refused save changes nothing"
+        );
+
+        let (status, _) = save_embedding(app, "").await;
+        assert!(status.is_redirection());
+        assert!(
+            embeds_from_the_queue(app, &ty).await,
+            "unticked, the type goes back to the queue"
+        );
+    });
+}
+
+/// Saving the embedding policy takes `administer site`, as the screen does.
+#[test]
+fn saving_the_embedding_policy_requires_the_permission() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, plain) = common::user_holding(app, "embedusr", &["access content"]).await;
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/config/search/embedding")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("sync_page=1"))
+                    .unwrap(),
+                &plain,
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "refused for the permission, before any token check"
+        );
+        assert!(embeds_from_the_queue(app, "page").await, "nothing saved");
     });
 }

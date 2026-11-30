@@ -292,6 +292,40 @@ fn front_page_set_to_an_item_renders_it() {
     });
 }
 
+/// The front page has no breadcrumb: "Home > Home" says nothing (B336). The
+/// same item at its own address still has one.
+#[test]
+fn the_front_page_has_no_breadcrumb() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        ensure_item_type(app).await;
+
+        let title = format!("Crumbless Front Page {}", Uuid::now_v7().simple());
+        let id = create_item(app, &title, 0, chrono::Utc::now().timestamp()).await;
+        set_front_page(app, &format!("/item/{id}")).await;
+
+        let front = body_text(get_front_page(app).await).await;
+        assert!(
+            front.contains(&title),
+            "the item is rendered at /:\n{front}"
+        );
+        assert!(
+            !front.contains("class=\"breadcrumb\""),
+            "the front page draws no breadcrumb:\n{front}"
+        );
+
+        let own = body_text(get(app, &format!("/item/{id}")).await).await;
+        assert!(
+            own.contains("class=\"breadcrumb\""),
+            "at its own address the item keeps its breadcrumb:\n{own}"
+        );
+
+        clear_front_page(app).await;
+        delete_items(app, &[id]).await;
+    });
+}
+
 /// A gather front page renders at `/`, and `/?page=2` is its second page.
 #[test]
 fn front_page_set_to_a_gather_renders_it_with_its_pager() {
@@ -872,6 +906,68 @@ fn a_promoted_teaser_shows_its_body_under_either_field_name() {
         }
 
         delete_items(app, &ids).await;
+    });
+}
+
+/// B336 Part 1: a promoted item's teaser links its alias, not `/item/{uuid}`,
+/// and the link carries the request's language prefix.
+///
+/// `render_promoted_listing` built every teaser's link by hand,
+/// `/item/{id}`, the same defect `resolve_row_urls` fixed for a gather row and
+/// `templates/search.html` for a search result, left open here: the stock
+/// front page is the one listing every site with no front page configured
+/// actually shows.
+#[test]
+fn a_promoted_teaser_links_its_alias_with_the_language_prefix() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        ensure_item_type(app).await;
+        clear_front_page(app).await;
+
+        let base = chrono::Utc::now().timestamp() + 86_400;
+        let tag = Uuid::now_v7().simple().to_string();
+        let aliased = create_item(app, &format!("Promoted Aliased {tag}"), 1, base).await;
+        let bare = create_item(app, &format!("Promoted Bare {tag}"), 1, base + 1).await;
+
+        let friendly = format!("/{tag}-front-teaser");
+        UrlAlias::create(
+            &app.db,
+            CreateUrlAlias {
+                source: format!("/item/{aliased}"),
+                alias: friendly.clone(),
+                language: Some("en".to_string()),
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        )
+        .await
+        .expect("create alias");
+
+        let body = body_text(get_front_page(app).await).await;
+        assert!(
+            body.contains(&format!("href=\"{friendly}\"")),
+            "an aliased promoted item must link its alias: {body}"
+        );
+        assert!(
+            !body.contains(&format!("/item/{aliased}")),
+            "a UUID link is the defect this fixes: {body}"
+        );
+        assert!(
+            body.contains(&format!("href=\"/item/{bare}\"")),
+            "an unaliased promoted item still falls back to /item/{{id}}: {body}"
+        );
+
+        let body = body_text(get(app, "/it/").await).await;
+        assert!(
+            body.contains(&format!("href=\"/it{friendly}\"")),
+            "under /it/, the alias link must carry the /it prefix: {body}"
+        );
+        assert!(
+            body.contains(&format!("href=\"/it/item/{bare}\"")),
+            "under /it/, the fallback link must carry the /it prefix too: {body}"
+        );
+
+        delete_items(app, &[aliased, bare]).await;
     });
 }
 

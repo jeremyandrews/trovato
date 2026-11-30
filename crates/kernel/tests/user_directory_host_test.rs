@@ -38,7 +38,7 @@ async fn seeded_user(conn: &mut sqlx::PgConnection) -> Uuid {
     id
 }
 
-/// The serialized answer names the six public fields and nothing else: no
+/// The serialized answer names the seven public fields and nothing else: no
 /// address, no password hash, no `data`, no credential.
 #[tokio::test]
 async fn the_answer_carries_public_fields_only() {
@@ -77,9 +77,17 @@ async fn the_answer_carries_public_fields_only() {
         .collect();
     assert_eq!(
         keys,
-        ["created", "id", "language", "name", "status", "timezone"]
-            .into_iter()
-            .collect(),
+        [
+            "created",
+            "display_name",
+            "id",
+            "language",
+            "name",
+            "status",
+            "timezone"
+        ]
+        .into_iter()
+        .collect(),
         "{json}"
     );
     assert_eq!(user["status"], "active");

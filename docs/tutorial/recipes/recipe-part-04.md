@@ -1,555 +1,186 @@
-# Recipe: Part 4 — The Editorial Engine
+# Recipe: Part 4: The editorial engine
 
 > **Synced with:** `docs/tutorial/part-04-editorial-engine.md`
-> **Sync hash:** b36dd8b7
-> **Last verified:** 2026-03-13
+> **Sync hash:** 0a3ef1f8
+> **Last verified:** 2026-11-29
 >
-> Run `docs/tutorial/recipes/sync-check.sh` before starting to verify this recipe matches the current tutorial.
+> Before you start, run `docs/tutorial/recipes/sync-check.sh` to check that this recipe matches the current tutorial.
 
 ---
 
 ## Prerequisites
 
-- Parts 1, 2, and 3 must be completed (conference/speaker types, templates, tiles, menus, search).
-- Check `TOOLS.md` for server start commands, database connection, admin credentials, config import, plugin build commands.
-- Database backup recommended:
-
-```bash
-$(brew --prefix libpq)/bin/pg_dump \
-  postgres://trovato:trovato@localhost:5432/trovato \
-  -Fc -f backups/pre-part-04-$(date +%Y%m%d).dump
-```
+- Part 2 finished (Part 3 is not needed): kernel `ghcr.io/jeremyandrews/trovato:nightly-cad74d6`, Ritrovo at `f48b9a10ea42b81746d2665500c578d8345ec7a1`, the import done.
+- Sign-in is limited to five attempts a minute from one address; a sixth answers "Too many requests" for 60 seconds. Use a separate browser profile for each of `admin`, `editor_alice` and `publisher_bob` (and `viewer_carol`), and one private window signed in as nobody for the visitor.
 
 ---
 
-## Step 1: Users & Authentication
+## Step 1: People and roles
 
-### 1.1 Understand User Architecture
+### 1.1 Create three accounts
 
-`[REFERENCE]` No action needed. Key concepts:
-- Users stored in `users` table with UUID, name (`name` column), email (`mail` column), Argon2id password hash (`pass` column)
-- Sessions stored in Redis with HttpOnly cookie
-- Session ID cycled after auth state changes (fixation protection)
-- Minimum password: 12 characters
-- Logout is POST (never GET) with CSRF protection
+`[UI]` Sign in as `admin` / `ritrovo-tutorial-pw`. Open **People > Users** (`/admin/people`), then **Add user** (`/admin/people/add`):
 
-### 1.2 Import Registration Config
+| Field | Value |
+| :- | :- |
+| Username | `editor_alice` |
+| Email | `editor_alice@ritrovo.example` |
+| Password | `ritrovo-editor-demo` |
+| Active | ticked |
+| Roles | `editor` |
 
-`[CLI]`
+Click **Create user**.
 
-```bash
-cargo run --release --bin trovato -- config import docs/tutorial/config
-```
+**Verify:** The users list opens with the new row, status Active. There is no confirmation message.
 
-**Verify:** Config imported (includes `variable.allow_user_registration.yml`).
+`[UI]` Create `publisher_bob` (password `ritrovo-publisher-demo`) and `viewer_carol` (password `ritrovo-viewer-demo`) the same way, with no role ticked.
 
-### 1.3 Register Test Users
+### 1.2 Give Bob a role on the edit form
 
-`[CLI]` Register three users for the editorial workflow demo. The registration endpoint returns 200 with a success message (not a redirect), and creates users in **inactive** status pending email verification. Since there is no mail server in the tutorial, we activate them via SQL after registration.
+`[UI]` Click **Edit publisher_bob** in the list, tick **publisher**, and click **Save changes**.
 
-**Important:** The `register` rate limit allows only 3 registrations per hour per IP. If you hit 429, clear the rate limit key: `docker exec trovato-redis-1 redis-cli DEL 'rate:register:unknown'` (on localhost without a reverse proxy the key uses `unknown`; behind a proxy, replace `unknown` with the client IP)
-
-```bash
-# editor_alice
-rm -f /tmp/trovato-register.txt
-REG_PAGE=$(curl -s -c /tmp/trovato-register.txt http://localhost:3000/user/register)
-CSRF=$(echo "$REG_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-register.txt -c /tmp/trovato-register.txt \
-  -X POST http://localhost:3000/user/register \
-  -d "username=editor_alice&mail=alice@example.com&password=tutorial-editor1&confirm_password=tutorial-editor1&_token=$CSRF" \
-  | grep -o 'Registration successful'
-# Expect: Registration successful
-
-# Clear rate limit between registrations
-docker exec trovato-redis-1 redis-cli DEL 'rate:register:unknown' > /dev/null
-
-# publisher_bob
-REG_PAGE=$(curl -s -c /tmp/trovato-register.txt http://localhost:3000/user/register)
-CSRF=$(echo "$REG_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-register.txt -c /tmp/trovato-register.txt \
-  -X POST http://localhost:3000/user/register \
-  -d "username=publisher_bob&mail=bob@example.com&password=tutorial-publish1&confirm_password=tutorial-publish1&_token=$CSRF" \
-  | grep -o 'Registration successful'
-# Expect: Registration successful
-
-docker exec trovato-redis-1 redis-cli DEL 'rate:register:unknown' > /dev/null
-
-# viewer_carol
-REG_PAGE=$(curl -s -c /tmp/trovato-register.txt http://localhost:3000/user/register)
-CSRF=$(echo "$REG_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-register.txt -c /tmp/trovato-register.txt \
-  -X POST http://localhost:3000/user/register \
-  -d "username=viewer_carol&mail=carol@example.com&password=tutorial-viewer1&confirm_password=tutorial-viewer1&_token=$CSRF" \
-  | grep -o 'Registration successful'
-# Expect: Registration successful
-```
-
-**Activate users** (no mail server = no email verification, so activate via SQL):
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "UPDATE users SET status = 1 WHERE name IN ('editor_alice', 'publisher_bob', 'viewer_carol');"
-# Expect: UPDATE 3
-```
-
-### 1.4 Verify Users Created
+### 1.3 Give Carol a role from the command line
 
 `[CLI]`
 
 ```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT name, mail FROM users WHERE name IN ('editor_alice', 'publisher_bob', 'viewer_carol');"
+docker exec ritrovo-kernel ./trovato user role-add viewer_carol viewer
 ```
 
-**Verify:** Three rows returned.
+**Verify:**
 
-### 1.5 Test Login Flow
-
-`[CLI]`
-
-```bash
-rm -f /tmp/trovato-alice.txt
-LOGIN_PAGE=$(curl -s -c /tmp/trovato-alice.txt http://localhost:3000/user/login)
-CSRF=$(echo "$LOGIN_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-alice.txt -c /tmp/trovato-alice.txt \
-  -X POST http://localhost:3000/user/login \
-  -d "username=editor_alice&password=tutorial-editor1&_token=$CSRF" \
-  -o /dev/null -w "%{http_code}"
-# Expect: 303
+```text
+User 'viewer_carol' now has role 'viewer'.
+Running servers have dropped their cached copies; the next request reads the database.
 ```
 
-**Verify:** Login succeeds (303 redirect). Session cookie set in cookie jar.
+`./trovato user roles viewer_carol` lists her roles.
 
-### 1.6 Test User Profile
+### 1.4 Roles and permissions
 
-`[CLI]` The profile page at `/user/profile` requires authentication — there is no `/user/{username}` public route:
+`[UI]` Open **People > Roles** (`/admin/people/roles`), then **People > Permissions** (`/admin/people/permissions`), then the **Who can do this?** link at the foot of the permission grid (shown to someone who may change permissions, such as `admin`).
 
-```bash
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" http://localhost:3000/user/profile
-# Expect: 200
-```
-
-Record user creation commands and credentials in `TOOLS.md -> Roles & Access`.
+**Verify:** The roles page shows permission counts `editor` 13, `publisher` 17, `viewer` 2. The grid has one row per permission, one column per role, and a **Declared by** column naming "Kernel" or a plugin. **Who can do this?** says the page needs "administer users" and that no role holds it.
 
 ---
 
-## Step 2: Roles & Permissions
+## Step 2: Stages
 
-### 2.1 Review Role Definitions
+`[UI]` Open **Configuration > Stages** (`/admin/structure/stages`).
 
-`[REFERENCE]` Review the role YAML configs. They are named by UUID, so glob them:
+**Verify:**
 
-```bash
-head -n 30 docs/tutorial/config/role.*.yml
-```
+| Label | Visibility | Weight | In use by |
+| :- | :- | :- | :- |
+| Incoming | internal | 0 | about 5,650 items |
+| Curated | internal | 5 | 6 items |
+| Legal Review | internal | 7 | nothing |
+| Live | public | 10 | the rest, plus aliases, menu links and tiles |
 
-Key permissions:
-- **viewer**: access content, view incoming conferences, view curated conferences
-- **editor**: viewer permissions + create/edit conferences and speakers, access files, use filtered_html, edit conferences
-- **publisher**: editor permissions + publish content, delete any, administer files, use full_html, publish conferences
+`[UI]` As `admin`, on `/admin/content`, type `Garden City RubyConf` in **Title contains**, click **Filter**, click its title, then the form's **View** tab. Copy the `/item/` address. Open it in the private window, then as `viewer_carol`, then as `editor_alice` and `publisher_bob`.
 
-> **Note:** The `view incoming conferences`, `view curated conferences`, `edit conferences`, and `publish conferences` permissions are declared by the `ritrovo_access` plugin (Part 5). They are included in the role YAML files to document the final intended state. At this point in the tutorial, only the base permissions are assigned; the ritrovo_access permissions are added in Part 5 after the plugin is installed.
-
-### 2.2 Note: Roles Import, Permissions Do Not
-
-`[REFERENCE]` `config import` creates the three roles: the `role` config entity carries the role's UUID and name, and Step 1.2's `config import` already applied them. What it does not carry is permissions, so those still have to be assigned — via `/admin/people/permissions` or the SQL in 2.5 below. There is also no admin UI for assigning roles to users; that is SQL too.
-
-> The `viewer` role is the one for viewer_carol. `docs/tutorial/config/README.md` maps each role UUID to its name.
-
-### 2.3 Log In as Admin
-
-`[CLI]` Role creation requires an admin session. Log in and store the cookie jar at `/tmp/trovato-cookies.txt`:
-
-```bash
-rm -f /tmp/trovato-cookies.txt
-LOGIN_PAGE=$(curl -s -c /tmp/trovato-cookies.txt http://localhost:3000/user/login)
-CSRF=$(echo "$LOGIN_PAGE" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-cookies.txt -c /tmp/trovato-cookies.txt \
-  -X POST http://localhost:3000/user/login \
-  -d "username=admin&password=trovato-admin1&_token=$CSRF" \
-  -o /dev/null -w "%{http_code}"
-# Expect: 303
-```
-
-### 2.4 Verify the Roles Landed
-
-`[CLI]` Step 1.2's `config import` created the three roles. Confirm they are rows,
-under the UUIDs their config files declare:
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT id, name FROM roles WHERE name IN ('viewer', 'editor', 'publisher') ORDER BY name;"
-```
-
-**Verify:** Three rows — `editor`, `publisher`, `viewer` — with the `0193a5a0-0002-…`
-UUIDs listed in `docs/tutorial/config/README.md`.
-
-`roles.name` is unique, so do not also create them at `/admin/people/roles/add`:
-that path is for roles you are adding by hand, and it will reject a name the
-import already took.
-
-### 2.5 Assign Roles to Users via SQL
-
-`[CLI]` Permissions arrived with `config import`: each role file in
-`docs/tutorial/config/` declares a `permissions` list and the import granted it.
-Confirm that rather than repeating it:
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT r.name, count(*) AS permissions
-      FROM roles r JOIN role_permissions rp ON rp.role_id = r.id
-      WHERE r.name IN ('viewer','editor','publisher')
-      GROUP BY r.name ORDER BY r.name;"
-```
-
-**Verify:** `editor` 6, `publisher` 9, `viewer` 1. Those are the kernel
-permissions the role files declare. The `ritrovo_access` permissions
-(`view incoming conferences` and friends) are not among them and cannot be: they
-belong to a plugin, and the kernel cannot enumerate a plugin's permissions, so
-`config import` refuses a permission string it has no evidence exists. Grant those
-at `/admin/people/permissions` in Part 5, once the plugin is enabled.
-
-What still needs SQL is user-role assignment, because there is no admin UI for it:
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato <<'SQL'
--- Assign viewer role to viewer_carol
-INSERT INTO user_roles (user_id, role_id)
-SELECT u.id, r.id FROM users u, roles r
-WHERE u.name = 'viewer_carol' AND r.name = 'viewer'
-ON CONFLICT DO NOTHING;
-
--- Assign editor role to editor_alice
-INSERT INTO user_roles (user_id, role_id)
-SELECT u.id, r.id FROM users u, roles r
-WHERE u.name = 'editor_alice' AND r.name = 'editor'
-ON CONFLICT DO NOTHING;
-
--- Assign publisher role to publisher_bob
-INSERT INTO user_roles (user_id, role_id)
-SELECT u.id, r.id FROM users u, roles r
-WHERE u.name = 'publisher_bob' AND r.name = 'publisher'
-ON CONFLICT DO NOTHING;
-SQL
-```
-
-### 2.6 Verify Role Assignment
-
-`[CLI]`
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT u.name, r.name AS role FROM users u LEFT JOIN user_roles ur ON u.id = ur.user_id LEFT JOIN roles r ON ur.role_id = r.id WHERE u.name IN ('editor_alice', 'publisher_bob', 'viewer_carol') ORDER BY u.name;"
-```
-
-**Verify:** editor_alice has editor role, publisher_bob has publisher role, viewer_carol has viewer role.
-
-### 2.7 Test Access Control
-
-`[CLI]` Test that admin pages require `is_admin` and that role-based permissions control item editing:
-
-```bash
-# Anonymous cannot access admin
-curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# Expect: 302 or 303 (redirect to login)
-
-# Authenticated admin can access admin pages
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# Expect: 200
-
-# Login as editor_alice
-rm -f /tmp/trovato-alice.txt
-LP=$(curl -s -c /tmp/trovato-alice.txt http://localhost:3000/user/login)
-CSRF=$(echo "$LP" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-alice.txt -c /tmp/trovato-alice.txt \
-  -X POST http://localhost:3000/user/login \
-  -d "username=editor_alice&password=tutorial-editor1&_token=$CSRF" \
-  -o /dev/null -w "%{http_code}"
-# Expect: 303
-
-# editor_alice can edit items (has "edit any content")
-ID=$($(brew --prefix libpq)/bin/psql -tA postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT id FROM item WHERE type = 'conference' LIMIT 1;")
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/item/$ID/edit"
-# Expect: 200
-
-# editor_alice cannot access admin pages (requires is_admin)
-curl -s -b /tmp/trovato-alice.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# Expect: 403
-
-# Login as viewer_carol
-rm -f /tmp/trovato-carol.txt
-LP=$(curl -s -c /tmp/trovato-carol.txt http://localhost:3000/user/login)
-CSRF=$(echo "$LP" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-carol.txt -c /tmp/trovato-carol.txt \
-  -X POST http://localhost:3000/user/login \
-  -d "username=viewer_carol&password=tutorial-viewer1&_token=$CSRF" \
-  -o /dev/null -w "%{http_code}"
-# Expect: 303
-
-# viewer_carol cannot edit items (no edit permissions)
-curl -s -b /tmp/trovato-carol.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/item/$ID/edit"
-# Expect: 403
-```
-
-Record role testing commands in `TOOLS.md -> Roles & Access`.
+**Verify:** The private window and Carol get "Page not found". Alice and Bob see the page.
 
 ---
 
-## Step 3: Stages & the Editorial Workflow
+## Step 3: The workflow
 
-### 3.1 Review Stage Definitions
+### 3.1 Alice promotes
 
-`[REFERENCE]` Review the stage YAML configs. They are named by UUID, so glob them;
-`docs/tutorial/config/README.md` maps each UUID to its machine name:
+`[UI]` Sign in as `editor_alice` / `ritrovo-editor-demo`. Open **Content > Content** (`/admin/content`), filter on `Garden City RubyConf`, and tick its row. In **Bulk action** choose **Move selected to stage**, target stage **Curated**, and click **Apply**.
 
-```bash
-cat docs/tutorial/config/stage.*.yml
+**Verify:** Alice's bulk list offers only **Move selected to stage**. The message is:
+
+```text
+Done: 1 item moved.
 ```
 
-### 3.2 Confirm Incoming, Curated and Legal Review Exist
+`[UI]` The list forgets its filter after a bulk action. Filter on `Garden City RubyConf` again, tick it, and move it to **Live**.
 
-`[CLI]` Stages are importable, and Step 1.2's `config import` already created them:
-a stage is a `category_tag` row in the `stages` category plus a `stage_config` row,
-and the config entity carries both halves. Live comes from the installer; importing
-its file updates the existing row rather than adding a second Live.
+**Verify:**
 
-Only one stage may be the default (`uq_stage_is_default`) and the installer gives
-that to Live, which is why every other stage file has `is_default: false`. A
-production editorial setup would move the default to Incoming so new imports land
-there.
-
-Verify them in 3.3.
-
-### 3.3 Verify Stages Exist
-
-`[CLI]`
-
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT ct.id, ct.label, sc.machine_name, sc.visibility, sc.is_default FROM stage_config sc JOIN category_tag ct ON sc.tag_id = ct.id ORDER BY ct.weight;"
+```text
+Error: 0 items moved. Failed: 1.
 ```
 
-**Verify:** Four rows — Incoming (internal), Curated (internal), Legal Review
-(internal), Live (public, and the default) — under the `0193a5a0-0000-…` UUIDs
-their config files declare.
+### 3.2 Bob publishes
 
-### 3.4 Review Workflow Configuration
+`[UI]` An open edit form locks its item for three minutes (Step 5), so close a form you do not save before another account opens the same item. Sign in as `publisher_bob` / `ritrovo-publisher-demo`, find the conference, and click **Edit Garden City RubyConf**. In **Move to stage**, choose **Live** and click **Save**.
 
-`[REFERENCE]`
+**Verify:** **Move to stage** offers **Stay on Curated**, **Incoming** and **Live**. The message is:
 
-```bash
-cat docs/tutorial/config/variable.workflow.editorial.yml
+```text
+Done: Conference Garden City RubyConf has been updated.
 ```
 
-The workflow defines four transitions:
-- `incoming → curated` (requires: `edit any content`)
-- `curated → live` (requires: `publish content`)
-- `live → curated` (requires: `publish content`)
-- `curated → incoming` (requires: `edit any content`)
+Reloading the private window opens the conference page for the visitor. It is not on `/conferences` (it was in 2015).
 
-### 3.5 Verify Stage-Aware Gathers
+### 3.3 Ritrovo's editorial screen
 
-`[CLI]` Gathers have `stage_aware: true`, so anonymous users see only Live content:
+`[UI]` As Bob, open `/admin/content/editorial` and click the **Curated** tab. Do not use it for moves.
 
-```bash
-# Anonymous query
-curl -s http://localhost:3000/api/v1/query/ritrovo.upcoming_conferences/execute | jq '.total'
-# Returns count of Live conferences
-```
-
-### 3.6 Verify Stage-Aware Search
-
-`[CLI]`
-
-```bash
-# Anonymous search — only Live results
-curl -s 'http://localhost:3000/api/v1/search?q=conference' | jq '.total'
-```
-
-### 3.7 Extensibility Demo: Legal Review Stage
-
-`[REFERENCE]` The Legal Review stage config demonstrates that stages are just configuration — the stage itself already imports, and taking it further means adding `curated → legal_review` and `legal_review → live` transitions to the workflow config. No code changes needed. The current `variable.workflow.editorial.yml` does NOT include these transitions — they are left as an exercise.
-
-Record stage and workflow details in `TOOLS.md -> Stages & Workflows`.
+**Verify:** A plain page with tabs per stage, a checkbox per conference and one button per move Bob may make.
 
 ---
 
-## Step 4: Revision History
+## Step 4: Fix a typo safely
 
-### 4.1 Verify Revisions Exist
+### 4.1 Every save is live
 
-`[CLI]` Items created via the kernel API (JSON POST) get an initial revision. Plugin-imported items (via `tap_queue_worker`) do not create revisions. The three hand-created conferences from Part 1 should each have at least 1 revision:
+`[UI]` As Alice, find `RustConf 2027` on `/admin/content` and click **Edit RustConf 2027**. Change **City** from `Portland` to `Portland, Oregno`. In **Revision log message** type `City: add the state`. Click **Save**. Load `/conferences/rustconf-2027` in the private window.
 
-```bash
-$(brew --prefix libpq)/bin/psql postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT i.title, COUNT(r.id) AS revisions FROM item i JOIN item_revision r ON i.id = r.item_id WHERE i.type = 'conference' GROUP BY i.title ORDER BY revisions DESC LIMIT 5;"
-```
+**Verify:** The typo is public.
 
-**Verify:** The three hand-created conferences (RustConf, EuroRust, WasmCon) each have at least 1 revision.
+### 4.2 Compare and revert
 
-### 4.2 View Revision History Page
+`[UI]` Open the conference's **Revisions** tab (`/item/{id}/revisions`). Pick Alice's revision and the one under it in the two radio columns and click **Compare selected**. Go back and click **Revert to the revision of …** on the row under Alice's.
 
-`[CLI]` The revision history page requires authentication:
+**Verify:** The history lists Alice's save on top with "City: add the state" and the Part 1 save "Created via admin UI" at the bottom (Part 3's two saves between, if you did Part 3). The comparison shows the City row with the old value removed and the new one added. The revert acts at once with no message; a new top row reads `Reverted to revision` and an id, and the private window shows `Portland`.
 
-```bash
-# Use a hand-created conference (has revisions), not an imported one
-ID=$($(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT i.id FROM item i WHERE i.current_revision_id IS NOT NULL AND i.type = 'conference' LIMIT 1;" | tr -d ' ')
+### 4.3 Turn on content moderation
 
-# Unauthenticated — should redirect to login
-curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/item/$ID/revisions
-# Expect: 302 or 303
+`[UI]` As `admin`, open **Structure > Content types**, edit **Conference**, tick **Moderate content of this type** in **Publishing options**, and click **Save content type**.
 
-# Authenticated
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/item/$ID/revisions
-# Expect: 200
-```
+`[UI]` Open **People > Permissions**, tick these boxes, and click **Save permissions**:
 
-### 4.3 Verify Revision History Content
+| Permission | editor | publisher |
+| :- | :- | :- |
+| `use editorial transition create_new_draft` | ✓ | ✓ |
+| `use editorial transition publish` | | ✓ |
+| `view latest version` | ✓ | ✓ |
 
-`[CLI]`
+### 4.4 Alice saves a draft
 
-```bash
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/item/$ID/revisions | grep -c 'class="admin-table"'
-# Expect: 1 (revisions table rendered)
-```
+`[UI]` As Alice, edit `RustConf 2027`. Set **City** to `Portland, Oregon`, type `City: add the state` as the log message, and click **Save**. Then open `/item/{id}/latest`.
 
-### 4.4 Test Revert Functionality
+**Verify:** The form's **Moderation state** box says "Current state: Published" and **Change to** offers only **Draft**. The private window still shows `Portland`. The latest page says:
 
-`[UI-ONLY]` Navigate to a conference's revision history. If there are multiple revisions, click **Revert** on an older one. Verify:
-- A new revision is created (not a delete)
-- The item's content matches the reverted-to version
-- The revision history shows the new "revert" entry
+> This draft is ahead of the published version of RustConf 2027, which visitors see.
 
-### 4.5 Scenario: Basic Revision
+### 4.5 Bob publishes it
 
-`[CLI]` Edit a conference to create a new revision, then verify:
+`[UI]` As Bob, open **Content > Moderated content** (`/admin/content/moderated`). Click **Revisions of RustConf 2027** and **Compare selected**. Back on **Moderated content**, click **Edit RustConf 2027**. Set **Moderation state** to **Published**, leave **Move to stage** on **Stay on Live**, type a log message, and click **Save**.
 
-```bash
-# Count revisions before
-BEFORE=$($(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM item_revision WHERE item_id = '$ID';" | tr -d ' ')
-
-# Edit via admin UI or API... then:
-
-AFTER=$($(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato \
-  -c "SELECT COUNT(*) FROM item_revision WHERE item_id = '$ID';" | tr -d ' ')
-
-echo "Revisions: $BEFORE -> $AFTER"
-```
-
-**Verify:** AFTER > BEFORE (new revision created).
-
-Record revision inspection commands in `TOOLS.md -> Revisions`.
+**Verify:** Moderated content lists RustConf 2027 as Draft, ahead of the published version. The top revision row is marked **Draft**. The edit form opens on the draft. Its **Moderation state** box says "Current state: Draft" and offers **Draft** and **Published**. After the save, the private window shows `Portland, Oregon`, and the history shows Alice's draft and Bob's publish, each with author and log message.
 
 ---
 
-## Step 5: Admin Content Management
+## Step 5: Keep editors from colliding
 
-### 5.1 Verify Content List
+`[UI]` As Alice, open a conference's edit form. While it is open, open the same form as Bob.
 
-`[CLI]`
+**Verify:** Bob sees (your time differs):
 
-```bash
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-# Expect: 200
+```text
+Warning: editor_alice is editing this item. A save made now is refused until they finish, or until their lock lapses at 00:50 UTC if they stop editing.
 ```
 
-### 5.2 Verify Type Filter
-
-`[CLI]`
-
-```bash
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/admin/content?type=conference"
-# Expect: 200
-
-curl -s -b /tmp/trovato-cookies.txt -o /dev/null -w "%{http_code}" "http://localhost:3000/admin/content?type=speaker"
-# Expect: 200
-```
-
-### 5.3 Verify Bulk Action Form
-
-`[CLI]`
-
-```bash
-# Check for bulk action dropdown
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/admin/content | grep -c 'name="action"'
-# Expect: 1
-
-# Check for item checkboxes
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/admin/content | grep -c 'name="ids\[\]"'
-# Expect: > 0
-```
-
-### 5.4 Verify Revisions Link in Operations
-
-`[CLI]`
-
-```bash
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/admin/content | grep -c 'Revisions'
-# Expect: > 0 (one per item row)
-```
-
-### 5.5 Test Bulk Operation (Optional)
-
-`[UI-ONLY]` On the content list:
-1. Select 2-3 items via checkboxes
-2. Choose "Unpublish" from the action dropdown
-3. Click **Apply**
-4. Verify flash message: "X item(s) unpublished."
-5. Re-select and "Publish" to restore
-
-### 5.6 Verify Flash Messages
-
-`[CLI]` After a bulk operation, the content list page shows a flash message:
-
-```bash
-curl -s -b /tmp/trovato-cookies.txt http://localhost:3000/admin/content | grep -o 'class="messages[^"]*"'
-```
-
-**Verify:** Flash message container present after operations.
+If Bob saves, the form comes back with "Another editor is editing this item. Your changes were not saved; try again when they have finished, or break their lock." Close the form you are not going to save.
 
 ---
 
-## Completion Checklist
+## Step 6: Who did what
 
-```bash
-echo "=== Part 4 Completion Checklist ==="
-echo -n "1. Users created: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT COUNT(*) FROM users WHERE name IN ('editor_alice', 'publisher_bob', 'viewer_carol');" | tr -d ' '
-echo -n "2. Login works: "
-rm -f /tmp/trovato-test.txt
-LP=$(curl -s -c /tmp/trovato-test.txt http://localhost:3000/user/login)
-TC=$(echo "$LP" | grep -oE 'name="_token" value="[a-f0-9]+"' | grep -oE '[a-f0-9]{64}')
-curl -s -b /tmp/trovato-test.txt -c /tmp/trovato-test.txt -X POST http://localhost:3000/user/login \
-  -d "username=admin&password=trovato-admin1&_token=$TC" -o /dev/null -w "%{http_code}"
-echo ""
-echo -n "3. Profile page: "; curl -s -b /tmp/trovato-test.txt -o /dev/null -w "%{http_code}" http://localhost:3000/user/profile
-echo -n "4. Stages exist: "; $(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT COUNT(*) FROM stage_config;" | tr -d ' '
-echo -n "5. Revisions page: "; ID=$($(brew --prefix libpq)/bin/psql -t postgres://trovato:trovato@localhost:5432/trovato -c "SELECT i.id FROM item i WHERE i.current_revision_id IS NOT NULL LIMIT 1;" | tr -d ' '); curl -s -b /tmp/trovato-test.txt -o /dev/null -w "%{http_code}" http://localhost:3000/item/$ID/revisions
-echo -n "6. Admin content: "; curl -s -b /tmp/trovato-test.txt -o /dev/null -w "%{http_code}" http://localhost:3000/admin/content
-echo -n "7. Bulk actions: "; curl -s -b /tmp/trovato-test.txt http://localhost:3000/admin/content | grep -c 'name="action"'
-echo ""
-```
+`[UI]` As `admin`, open **Reports > Audit log** (`/admin/reports/audit`).
 
-Expected output:
-```
-1. Users created: 3
-2. Login works: 303
-3. Profile page: 200
-4. Stages exist: 3
-5. Revisions page: 200
-6. Admin content: 200
-7. Bulk actions: >= 1
-```
-
-Create a database backup:
-```bash
-$(brew --prefix libpq)/bin/pg_dump \
-  postgres://trovato:trovato@localhost:5432/trovato \
-  -Fc -f backups/tutorial-part-04-$(date +%Y%m%d).dump
-```
-
-Record backup in `TOOLS.md -> Backups`.
-
-All discoveries should be recorded in `TOOLS.md`.
+**Verify:** Each row has a time, user, action, type and id, the address and details. The log lists the three accounts and their roles from Step 1, Alice's and Bob's saves, the bulk moves, and Alice's draft with `moderation_state=draft` in its details. A stage move shows as action `update` on type `item`, with the title, type and status in its details but not the stage.

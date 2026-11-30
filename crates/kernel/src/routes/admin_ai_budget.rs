@@ -4,6 +4,7 @@
 //! through `FormService` (B83c). Their grids of limits are drawn by a
 //! template into a markup element of the form, so the table stays a table.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -20,12 +21,9 @@ use crate::state::AppState;
 use super::admin_form;
 use super::admin_nav::AdminText;
 use super::helpers::{
-    render_admin_template, render_error, render_not_found, render_server_error, require_permission,
+    render_admin_template, render_not_found, render_server_error, require_permission,
     user_context_for,
 };
-
-/// Session key for flash messages on the budget page.
-const FLASH_KEY: &str = "ai_budget_flash";
 
 /// The budget page: usage and the configuration form.
 const BASE: &str = "/admin/system/ai-budgets";
@@ -241,12 +239,6 @@ async fn render_dashboard(
         }
     };
 
-    // Read and clear flash
-    let flash: Option<String> = session.get(FLASH_KEY).await.ok().flatten();
-    if flash.is_some() {
-        let _ = session.remove::<String>(FLASH_KEY).await;
-    }
-
     // Build provider entries for the template
     let provider_entries: Vec<serde_json::Value> = providers
         .iter()
@@ -370,7 +362,6 @@ async fn render_dashboard(
     context.insert("provider_usage", &provider_usage);
     context.insert("user_usage", &user_usage);
     context.insert("form", &form_html);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
 
     render_admin_template(state, &viewer, "admin/ai-budgets.html", context).await
@@ -452,9 +443,12 @@ async fn save_budget_config(
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
 
-    let _ = session
-        .insert(FLASH_KEY, "Budget configuration saved.")
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "Budget configuration saved.",
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -528,11 +522,6 @@ async fn user_budget_detail(
         }));
     }
 
-    let flash: Option<String> = session.get(FLASH_KEY).await.ok().flatten();
-    if flash.is_some() {
-        let _ = session.remove::<String>(FLASH_KEY).await;
-    }
-
     let path = format!("{BASE}/user/{user_id}");
     let viewer = user_context_for(&state, &admin).await;
     let text = AdminText::for_page(&state, &viewer, &path).await;
@@ -554,7 +543,6 @@ async fn user_budget_detail(
     context.insert("period_label", config.period.label());
     context.insert("provider_usage", &user_provider_usage);
     context.insert("form", &form_html);
-    context.insert("flash", &flash);
     context.insert("path", &path);
 
     render_admin_template(&state, &viewer, "admin/ai-budget-user.html", context).await
@@ -585,9 +573,7 @@ async fn save_user_override(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -635,8 +621,11 @@ async fn save_user_override(
     }
     admin_form::submitted(&state, &admin, &form_state, &posted).await;
 
-    let _ = session
-        .insert(FLASH_KEY, "User budget overrides saved.")
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "User budget overrides saved.",
+    )
+    .await;
     Redirect::to(&format!("{BASE}/user/{user_id}")).into_response()
 }

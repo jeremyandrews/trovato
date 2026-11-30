@@ -77,6 +77,15 @@ pub struct Item {
     /// language-specific behavior.
     #[serde(default)]
     pub language: Option<String>,
+
+    /// This item's own override of its content type's comment setting
+    /// (B239): `None` for `inherit` (use the type's own setting, what every
+    /// item holds before this), `Some("open" | "closed" | "hidden")` to win
+    /// over it for this item alone. Read from `get-item`; a `save-item` that
+    /// sets `"comment_mode"` applies it the same way the item routes do,
+    /// through `ItemService::set_comment_mode`, gated the same way.
+    #[serde(default)]
+    pub comment_mode: Option<String>,
 }
 
 impl Item {
@@ -1277,6 +1286,84 @@ pub struct ApiResponse {
     /// plugin built before it deserializes with it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<serde_json::Value>,
+    /// Status messages for the visitor, shown once on the next page the site
+    /// renders for them: this response itself when it is themed, otherwise
+    /// the page they go to next. The kernel shows them in the theme's
+    /// `messages` block, the same place its own "Saved." messages go, and
+    /// escapes them: they are plain text.
+    ///
+    /// ```ignore
+    /// ApiResponse::themed("Subscribed", "<p>Thanks.</p>")
+    ///     .with_message(StatusMessage::status("You are subscribed."))
+    /// ```
+    ///
+    /// Boxed so the response stays the size it was: a plugin returning
+    /// `Result<_, ApiResponse>` under clippy's `result_large_err` keeps
+    /// building. Read it with `messages()`.
+    ///
+    /// Added after 0.105.0 (B85b); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Box<Vec<StatusMessage>>>,
+}
+
+/// How a [`StatusMessage`] is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum MessageLevel {
+    /// Done, with something to look at.
+    Warning,
+    /// Something failed or nothing was done.
+    Error,
+    /// Something was done. Also what a level this SDK does not know reads as
+    /// (serde needs that variant last).
+    #[serde(other)]
+    Status,
+}
+
+/// One status message in [`ApiResponse::messages`].
+///
+/// `#[non_exhaustive]`: construct with [`Self::status`], [`Self::warning`] or
+/// [`Self::error`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StatusMessage {
+    /// How it is shown.
+    #[serde(default = "default_message_level")]
+    pub level: MessageLevel,
+    /// What it says, as plain text.
+    pub text: String,
+}
+
+fn default_message_level() -> MessageLevel {
+    MessageLevel::Status
+}
+
+impl StatusMessage {
+    /// A message saying something was done.
+    pub fn status(text: impl Into<String>) -> Self {
+        Self {
+            level: MessageLevel::Status,
+            text: text.into(),
+        }
+    }
+
+    /// A message saying something was done, with something to look at.
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self {
+            level: MessageLevel::Warning,
+            text: text.into(),
+        }
+    }
+
+    /// A message saying something failed.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            level: MessageLevel::Error,
+            text: text.into(),
+        }
+    }
 }
 
 fn default_api_content_type() -> String {
@@ -1296,6 +1383,7 @@ impl ApiResponse {
             theme: false,
             title: String::new(),
             form: None,
+            messages: None,
         })
     }
 
@@ -1308,6 +1396,7 @@ impl ApiResponse {
             theme: false,
             title: String::new(),
             form: None,
+            messages: None,
         }
     }
 
@@ -1320,6 +1409,7 @@ impl ApiResponse {
             theme: false,
             title: String::new(),
             form: None,
+            messages: None,
         }
     }
 
@@ -1340,6 +1430,7 @@ impl ApiResponse {
             theme: true,
             title: title.into(),
             form: None,
+            messages: None,
         }
     }
 
@@ -1367,6 +1458,17 @@ impl ApiResponse {
     pub fn with_form(mut self, form: serde_json::Value) -> Self {
         self.form = Some(form);
         self
+    }
+
+    /// Add a status message for the visitor; see the `messages` field.
+    pub fn with_message(mut self, message: StatusMessage) -> Self {
+        self.messages.get_or_insert_default().push(message);
+        self
+    }
+
+    /// The status messages this response carries; see the `messages` field.
+    pub fn messages(&self) -> &[StatusMessage] {
+        self.messages.as_deref().map_or(&[], Vec::as_slice)
     }
 }
 
@@ -1510,8 +1612,14 @@ pub struct TimerInput {
 pub struct UserSummary {
     /// The user's id (a UUID).
     pub id: String,
-    /// The user's name, as shown on the site.
+    /// The account's login name. Never changes meaning: use `display_name`
+    /// to show a person's name to a reader.
     pub name: String,
+    /// The name to show a reader in place of `name`, when the account set
+    /// one. Empty when not set; a plugin that needs a shown name falls back
+    /// to `name` itself, as the kernel's own reader-facing pages do.
+    #[serde(default)]
+    pub display_name: String,
     /// `"active"` or `"blocked"`.
     pub status: String,
     /// The user's timezone, if they set one.
@@ -2467,6 +2575,36 @@ impl VocabularyOwnerAccess {
         Self {
             owner_id: None,
             access: "neutral".to_string(),
+        }
+    }
+}
+
+/// The JWS header fields a plugin may set when calling
+/// [`crate::host::crypto_sign_jwt_es256`] (B273).
+///
+/// `alg` is not here: the host always sets it to `ES256` and refuses to sign
+/// if the raw header JSON names anything else.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JwtHeader {
+    /// The JWS type, e.g. `"JWT"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
+    /// Key id, naming which of the operator's keys signed this JWT to a
+    /// verifier — APNs requires this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// Content type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cty: Option<String>,
+}
+
+impl JwtHeader {
+    /// A header naming only `kid`, the common case (APNs and similar
+    /// provider tokens).
+    pub fn with_kid(kid: impl Into<String>) -> Self {
+        Self {
+            kid: Some(kid.into()),
+            ..Self::default()
         }
     }
 }

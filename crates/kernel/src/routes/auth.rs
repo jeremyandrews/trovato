@@ -174,9 +174,11 @@ pub fn build_login_form(destination: Option<&str>) -> crate::form::Form {
         )
         .element(
             "forgot",
-            FormElement::markup(
-                r#"<a href="/user/password-reset" class="login-form__forgot">Forgot password?</a>"#,
-            )
+            FormElement::markup(format!(
+                r#"<a href="{}/user/password-reset" class="login-form__forgot">{}</a>"#,
+                crate::i18n::request_language_prefix(),
+                crate::i18n::html("Forgot password?", &[])
+            ))
             .weight(3),
         )
         .element("op", FormElement::submit("Sign in").weight(100));
@@ -1115,6 +1117,7 @@ async fn do_register(
         password: password.to_string(),
         mail: mail.trim().to_string(),
         is_admin: false,
+        display_name: String::new(),
     };
 
     // Create user with status=0 (inactive, pending email verification)
@@ -1619,6 +1622,7 @@ async fn clear_pending_email(state: &AppState, user: &User) {
 struct ProfileFormRequest {
     name: String,
     mail: String,
+    display_name: String,
     timezone: String,
     current_password: String,
 }
@@ -1630,6 +1634,7 @@ impl ProfileFormRequest {
         Self {
             name: get("name"),
             mail: get("mail"),
+            display_name: get("display_name"),
             timezone: get("timezone"),
             current_password: get("current_password"),
         }
@@ -1646,8 +1651,10 @@ async fn get_current_user(state: &AppState, session: &Session) -> Result<User, R
 
 /// The profile form, `user_profile_form`, showing `values` (name, mail,
 /// timezone). It goes through `FormService::build` like every other form, so
-/// `tap_form_alter` reaches it.
-fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
+/// `tap_form_alter` reaches it. The email address is required only of an
+/// account that has one (`mail_required`): an account created without one
+/// can still save its name and timezone.
+fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let text = |key: &str| {
         values
@@ -1656,6 +1663,13 @@ fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
             .unwrap_or_default()
             .to_string()
     };
+    let mut mail = FormElement::input("email")
+        .title("Email address")
+        .default_value(text("mail"))
+        .weight(1);
+    if mail_required {
+        mail = mail.required();
+    }
     Form::new("user_profile_form")
         .action("/user/profile")
         .element(
@@ -1666,13 +1680,18 @@ fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
                 .default_value(text("name"))
                 .weight(0),
         )
+        .element("mail", mail)
         .element(
-            "mail",
-            FormElement::input("email")
-                .title("Email address")
-                .required()
-                .default_value(text("mail"))
-                .weight(1),
+            "display_name",
+            FormElement::textfield()
+                .title("Display name")
+                .description(
+                    "Shown to readers in place of your username (item bylines, comments, \
+                     feeds). Leave blank to show your username.",
+                )
+                .default_value(text("display_name"))
+                .attribute("maxlength", "255")
+                .weight(2),
         )
         .element(
             "timezone",
@@ -1680,7 +1699,7 @@ fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
                 .title("Timezone")
                 .placeholder("e.g., America/New_York")
                 .default_value(text("timezone"))
-                .weight(2),
+                .weight(3),
         )
         .element(
             "current_password",
@@ -1688,7 +1707,7 @@ fn build_profile_form(values: &serde_json::Value) -> crate::form::Form {
                 .title("Current password")
                 .placeholder("Required to change username or email")
                 .description("Required when changing your username or email address.")
-                .weight(3),
+                .weight(4),
         )
         .element("op", FormElement::submit("Save profile").weight(100))
 }
@@ -1762,13 +1781,17 @@ pub(crate) async fn render_profile(
     let stored = serde_json::json!({
         "name": user.name,
         "mail": user.mail,
+        "display_name": user.display_name,
         "timezone": user.timezone,
     });
     let user_ctx = super::helpers::user_context_for(state, user).await;
     let render =
         |form, errors| super::admin_form::render_as(state, session, &user_ctx, form, errors);
     let form = match render(
-        build_profile_form(page.values.as_ref().unwrap_or(&stored)),
+        build_profile_form(
+            page.values.as_ref().unwrap_or(&stored),
+            user.mail_address().is_some(),
+        ),
         &page.profile_errors,
     )
     .await
@@ -1877,6 +1900,7 @@ async fn profile_update(
 
     let name = form.name.trim();
     let mail = form.mail.trim();
+    let display_name = form.display_name.trim();
     let timezone = form.timezone.trim();
     let email_changing = !mail.eq_ignore_ascii_case(&user.mail);
     let name_changing = !name.eq_ignore_ascii_case(&user.name);
@@ -1885,6 +1909,7 @@ async fn profile_update(
     let form_values = serde_json::json!({
         "name": name,
         "mail": mail,
+        "display_name": display_name,
         "timezone": timezone,
     });
 
@@ -1892,8 +1917,16 @@ async fn profile_update(
         errors.push(msg.to_string());
     }
 
+    if let Err(msg) = super::helpers::validate_display_name(display_name) {
+        errors.push(msg.to_string());
+    }
+
     if mail.is_empty() {
-        errors.push("Email address is required.".to_string());
+        // An account created without an address may keep having none; one
+        // that has an address cannot clear it here.
+        if user.mail_address().is_some() {
+            errors.push("Email address is required.".to_string());
+        }
     } else if !is_valid_email(mail) || mail.parse::<lettre::Address>().is_err() {
         // The mail library's own parse too: the confirmation is queued to this
         // address, and one it cannot parse would never be sent (BG18).
@@ -1975,6 +2008,11 @@ async fn profile_update(
         },
         timezone: if timezone != user.timezone.as_deref().unwrap_or("") {
             Some(timezone.to_string())
+        } else {
+            None
+        },
+        display_name: if display_name != user.display_name {
+            Some(display_name.to_string())
         } else {
             None
         },

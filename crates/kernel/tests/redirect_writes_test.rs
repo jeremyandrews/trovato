@@ -443,3 +443,45 @@ fn the_redirect_forms_go_through_the_pipeline() {
         assert_eq!(count_with_source(app, &source).await, 0, "deleted");
     });
 }
+
+/// **B85b.** The redirects listing pages like every other admin listing: the
+/// shared pager, the shared page size, and a second page that says it is one.
+#[test]
+fn the_redirects_listing_uses_the_shared_pager() {
+    run_test(async {
+        let app = app().await;
+        let (_, cookies) = user_holding(
+            app,
+            "b85b-redirect-list",
+            &["access administration pages", "view redirects"],
+        )
+        .await;
+        let page_size = trovato_kernel::routes::admin_list::PER_PAGE;
+        for _ in 0..=page_size {
+            let source = unique("b85b-list");
+            let redirect = Redirect::create(&app.db, &source, "/elsewhere", 301, "")
+                .await
+                .unwrap();
+            forget(app, redirect.id);
+        }
+
+        let first = page(app, &cookies, "/admin/config/redirects").await;
+        assert!(
+            first.contains("aria-label=\"Pages of redirects\""),
+            "{first}"
+        );
+        assert!(
+            first.contains("redirects?page=2\" aria-label=\"Page 2\""),
+            "{first}"
+        );
+        let rows = first.matches("/delete\">").count();
+        assert_eq!(rows as i64, page_size, "one page of rows");
+
+        let second = page(app, &cookies, "/admin/config/redirects?page=2").await;
+        assert!(
+            second.contains("aria-current=\"page\" aria-label=\"Page 2\""),
+            "{second}"
+        );
+        assert!(second.contains("rel=\"prev\""), "{second}");
+    });
+}

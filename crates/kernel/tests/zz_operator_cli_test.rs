@@ -1,13 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! `trovato user create` and `trovato cache clear` (B165), through the real
-//! binary.
+//! `trovato user create`, `trovato cache clear` (B165) and `trovato install`
+//! (B272), through the real binary.
 //!
 //! An operator's account import and a direct database write both used to need
 //! more than the command line gave: the first a SQL `INSERT INTO users`, the
-//! second a server restart. Each test here runs `trovato` as a child process
-//! against a scratch database of its own, and the cache test runs a real
-//! `trovato serve` beside it, because what is under test is one process telling
-//! another.
+//! second a server restart. A fresh deployment used to need a third thing the
+//! command line could not do at all: the first administrator, which only the
+//! web installer could create, so a container stack with nobody to open a
+//! browser at it never finished installing and cron never ran. Each test here
+//! runs `trovato` as a child process against a scratch database of its own,
+//! and the cache and install tests run a real `trovato serve` beside it,
+//! because what is under test is one process telling another, or the
+//! installed state a running server actually reads.
 //!
 //! Named to sort after every other kernel test target, so adding it does not
 //! move any existing kernel target to a different CI shard
@@ -23,11 +27,16 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
+use trovato_kernel::models::{CreateUser, SiteConfig, User};
 use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
 /// Held by every test that clears caches: a clear of every kind drops the
-/// shared search settings copy one of them watches.
+/// shared search settings copy one of them watches. Also held by a test that
+/// runs a command bumping cache generations, such as an import: the counters
+/// live in the one Redis every test shares, so a bump would make the running
+/// server in `cache_clear_makes_a_running_server_serve_a_direct_write` drop
+/// the cached item that test needs it to keep.
 static CLEARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A password long enough for the admin form's rule (12 to 128 characters).
@@ -101,6 +110,32 @@ async fn run(database_url: &str, args: &[&str], stdin: &str) -> Ran {
     let work = TempDir::new("cli");
     let mut child = command(database_url, &work)
         .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn trovato");
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(stdin.as_bytes()).await.unwrap();
+    drop(input);
+    let out = child.wait_with_output().await.unwrap();
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    }
+}
+
+/// [`run`], with extra environment variables set on the child (for
+/// TROVATO_INSTALL_* in the install tests).
+async fn run_with_env(database_url: &str, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Ran {
+    let work = TempDir::new("cli-env");
+    let mut cmd = command(database_url, &work);
+    cmd.args(args);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -397,6 +432,276 @@ async fn user_create_refuses_what_the_admin_form_refuses() {
     assert_eq!(
         events_before, events_after,
         "a refused create writes no account.created event either"
+    );
+}
+
+// =============================================================================
+// trovato install
+// =============================================================================
+
+/// A password long enough for the install command's rule, distinct from
+/// [`PASSWORD`] so a test cannot pass by accident with the wrong one.
+const INSTALL_PASSWORD: &str = "unattended-install-password-1";
+
+async fn site_name(pool: &PgPool) -> String {
+    SiteConfig::site_name(pool).await.unwrap()
+}
+
+async fn installed(pool: &PgPool) -> bool {
+    SiteConfig::is_installed(pool).await.unwrap()
+}
+
+/// On a fresh database, `trovato install` leaves the site installed with one
+/// administrator who can log in, and a running server no longer redirects
+/// `POST /cron/{key}` to the installer (the defect this command fixes: cron
+/// never fired on a container stack nobody had opened a browser at).
+#[tokio::test]
+async fn install_creates_an_administrator_and_cron_runs() {
+    // `trovato install` bumps every cache kind on success, the same as `cache
+    // clear` with no `--kind`; serialize with the cache_clear tests below so
+    // neither sees the other's bump mid-assertion.
+    let _serial = CLEARING.lock().await;
+    let db = migrated("install_fresh").await;
+
+    let ran = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "install_admin",
+            "--admin-mail",
+            "admin@example.com",
+            "--admin-password-stdin",
+            "--site-name",
+            "Unattended Site",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        !ran.all().contains(INSTALL_PASSWORD),
+        "the password must never be printed:\n{}",
+        ran.all()
+    );
+
+    assert!(installed(db.pool()).await, "the site is marked installed");
+    assert_eq!(admin_count(db.pool()).await, 1);
+    assert_eq!(site_name(db.pool()).await, "Unattended Site");
+    assert!(
+        password_verifies(db.pool(), "install_admin", INSTALL_PASSWORD).await,
+        "the administrator the command created can log in"
+    );
+
+    // The defect itself: before an unattended install path existed, every
+    // path but /install, /health and /static redirected while the site was
+    // not installed, POST /cron/{key} included, so cron never fired on a
+    // fresh container with nobody to open the web installer.
+    let server = Server::start(&db.url()).await;
+    let response = http()
+        .post(format!("{}/cron/default-cron-key", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "cron must run, not redirect to /install, once `trovato install` has run"
+    );
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert!(
+        body["status"] == "completed" || body["status"] == "skipped",
+        "{body:?}"
+    );
+    server.stop().await;
+}
+
+/// A second run against an already-installed site changes nothing: so the
+/// command can sit before `serve` in a container start command on every
+/// start, not just the first.
+#[tokio::test]
+async fn install_a_second_time_is_a_no_op() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("install_twice").await;
+
+    let first = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "install_admin",
+            "--admin-mail",
+            "admin@example.com",
+            "--admin-password-stdin",
+            "--site-name",
+            "First Name",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(first.code, Some(0), "{}", first.all());
+
+    let second = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "someone_else",
+            "--admin-mail",
+            "someone@example.com",
+            "--admin-password-stdin",
+            "--site-name",
+            "Second Name",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(second.code, Some(0), "{}", second.all());
+    assert!(
+        second.stdout.contains("already installed"),
+        "{}",
+        second.all()
+    );
+
+    assert_eq!(
+        admin_count(db.pool()).await,
+        1,
+        "no second administrator from the second run"
+    );
+    assert_eq!(
+        site_name(db.pool()).await,
+        "First Name",
+        "the second run's site name must not overwrite the first"
+    );
+    assert!(account(db.pool(), "someone_else").await.is_none());
+}
+
+/// A site with an administrator already (the web installer's first step run,
+/// or a previous `trovato install` that was interrupted before the site
+/// step) completes only the missing step: no second administrator, and the
+/// site step runs.
+#[tokio::test]
+async fn install_completes_a_half_installed_site() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("install_half").await;
+    let existing = User::create(
+        db.pool(),
+        CreateUser {
+            name: "existing_admin".to_string(),
+            password: INSTALL_PASSWORD.to_string(),
+            mail: "existing@example.com".to_string(),
+            is_admin: true,
+            display_name: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!installed(db.pool()).await, "the site step has not run yet");
+
+    let ran = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "would_be_second_admin",
+            "--admin-mail",
+            "second@example.com",
+            "--admin-password-stdin",
+            "--site-name",
+            "Completed Site",
+        ],
+        &format!("{INSTALL_PASSWORD}\n"),
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("An administrator already exists"),
+        "{}",
+        ran.all()
+    );
+
+    assert!(installed(db.pool()).await, "the site step now completes");
+    assert_eq!(site_name(db.pool()).await, "Completed Site");
+    assert_eq!(
+        admin_count(db.pool()).await,
+        1,
+        "the existing administrator is kept, not duplicated"
+    );
+    assert!(account(db.pool(), "would_be_second_admin").await.is_none());
+    let still_there = account(db.pool(), "existing_admin").await.unwrap();
+    assert_eq!(still_there.id, existing.id);
+}
+
+/// The same minimum length the web form's password field enforces; refusing
+/// it writes nothing.
+#[tokio::test]
+async fn install_refuses_a_short_password() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("install_short_password").await;
+
+    let ran = run(
+        &db.url(),
+        &[
+            "install",
+            "--admin-user",
+            "install_admin",
+            "--admin-mail",
+            "admin@example.com",
+            "--admin-password-stdin",
+            "--site-name",
+            "Unattended Site",
+        ],
+        "short\n",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stderr
+            .contains("Password must be at least 12 characters."),
+        "{}",
+        ran.all()
+    );
+    assert!(!installed(db.pool()).await);
+    assert_eq!(admin_count(db.pool()).await, 0);
+}
+
+/// Every value the flags take also comes from its environment variable
+/// (TROVATO_INSTALL_ADMIN_PASSWORD_FILE for the password, since it is never
+/// a bare argument), and a flag that is also given wins over its variable.
+#[tokio::test]
+async fn install_reads_the_environment_and_flags_win() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("install_env").await;
+    let work = TempDir::new("install-env-password-file");
+    let password_path = work.0.join("admin-password");
+    std::fs::write(&password_path, format!("{INSTALL_PASSWORD}\n")).unwrap();
+
+    let ran = run_with_env(
+        &db.url(),
+        // --site-name on the command line must win over the environment
+        // variable set below.
+        &["install", "--site-name", "Flag Wins"],
+        "",
+        &[
+            ("TROVATO_INSTALL_ADMIN_USER", "env_admin"),
+            ("TROVATO_INSTALL_ADMIN_MAIL", "env_admin@example.com"),
+            (
+                "TROVATO_INSTALL_ADMIN_PASSWORD_FILE",
+                password_path.to_str().unwrap(),
+            ),
+            ("TROVATO_INSTALL_SITE_NAME", "Env Site"),
+            ("TROVATO_INSTALL_SITE_MAIL", "site@example.com"),
+        ],
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(!ran.all().contains(INSTALL_PASSWORD), "{}", ran.all());
+
+    assert!(installed(db.pool()).await);
+    assert_eq!(site_name(db.pool()).await, "Flag Wins");
+    assert!(
+        password_verifies(db.pool(), "env_admin", INSTALL_PASSWORD).await,
+        "the administrator named by the environment was created"
     );
 }
 
@@ -864,6 +1169,15 @@ async fn installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin() {
         page.contains(r#"id="password_confirm""#) && page.contains(r#"aria-invalid="true""#),
         "the confirmation field is marked invalid: {page}"
     );
+    assert!(
+        page.contains(r#"value="installer_csrf""#)
+            && page.contains(r#"value="installer_csrf@example.com""#),
+        "the name and address come back as typed: {page}"
+    );
+    assert!(
+        !page.contains("not-the-same-password"),
+        "a password is never shown again"
+    );
     assert!(account(db.pool(), "installer_csrf").await.is_none());
 
     // The browser that creates the administrator.
@@ -885,15 +1199,25 @@ async fn installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin() {
         page.contains("name=\"admin_name\""),
         "another session is asked for the administrator"
     );
-    let status = server
-        .submit(
+    let (status, page) = server
+        .submit_page(
             "/install/site",
             &stranger,
             &token,
-            &[("site_name", "Hijacked"), ("admin_name", "installer_csrf")],
+            &[
+                ("site_name", "Hijacked"),
+                ("site_slogan", "Kept slogan"),
+                ("admin_name", "installer_csrf"),
+            ],
         )
         .await;
     assert_eq!(status, 200, "the form is shown again with its error");
+    assert!(
+        page.contains(r#"value="Hijacked""#)
+            && page.contains(r#"value="Kept slogan""#)
+            && page.contains(r#"value="installer_csrf""#),
+        "the site fields come back as typed: {page}"
+    );
     assert!(
         !trovato_kernel::models::SiteConfig::is_installed(db.pool())
             .await
@@ -1193,6 +1517,54 @@ async fn user_create_says_how_to_finish_a_failed_role_grant() {
     assert_eq!(finish.code, Some(0), "{}", finish.all());
 }
 
+// =============================================================================
+// trovato import: the last active superuser
+// =============================================================================
+
+/// Deliberately a scratch database of its own, not the suite's shared
+/// fixture: the refusal depends on how many active administrators the whole
+/// site has, and `account_deletion_test.rs`'s own last-administrator test
+/// already explains why a shared, concurrently used database cannot be made
+/// to hold that count still for a test.
+#[tokio::test]
+async fn import_delete_refuses_the_site_s_last_active_superuser() {
+    let _serial = CLEARING.lock().await;
+    let db = migrated("cli_import_last_admin").await;
+
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    for (id, name) in [(first, "cli_admin_one"), (second, "cli_admin_two")] {
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
+             VALUES ($1, $2, 'x', $3, true, 1, NOW())",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(format!("{name}@example.com"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+
+    let delete_line =
+        |id: Uuid| format!("{{\"type\":\"delete\",\"kind\":\"user\",\"id\":\"{id}\"}}\n");
+
+    // One of two active superusers: the site can still administer itself
+    // afterward, so the import succeeds.
+    let ran = run(&db.url(), &["import", "-"], &delete_line(first)).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(account(db.pool(), "cli_admin_one").await.is_none());
+
+    // The other: now the site's only one.
+    let ran = run(&db.url(), &["import", "-"], &delete_line(second)).await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.all().contains("last active superuser"), "{}", ran.all());
+    assert!(
+        account(db.pool(), "cli_admin_two").await.is_some(),
+        "nothing was written"
+    );
+}
+
 /// A password typed at a terminal is not shown on it.
 ///
 /// The command runs on a pseudo-terminal with echo on, as a shell leaves it;
@@ -1486,4 +1858,392 @@ mod interrupted_password_prompt {
         )
         .await;
     }
+}
+
+// =============================================================================
+// trovato mail (B341)
+// =============================================================================
+
+/// `trovato mail limits` sets, merges and clears one blog's own limits in
+/// the place the mail workers read them, and leaves the rest of the blog's
+/// data alone; an unknown blog is refused.
+#[tokio::test]
+async fn mail_limits_set_merge_and_clear_a_blogs_own_limits() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_limits").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Blog', 'cli_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"theme": "kept"}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(
+        &db.url(),
+        &[
+            "mail", "limits", "cli_blog", "--hourly", "200", "--daily", "1000",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("200 (this blog's own)"),
+        "{}",
+        ran.all()
+    );
+    let want = BlogMailLimits {
+        hourly: Some(200),
+        daily: Some(1000),
+        transactional_hourly: None,
+    };
+    assert_eq!(blog_mail_limits(db.pool(), tenant).await.unwrap(), want);
+
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "cli_blog", "--transactional-hourly", "0"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            transactional_hourly: Some(0),
+            ..want
+        },
+        "a limit not given keeps what the blog had"
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message = 'blog mail limits saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 2);
+
+    let ran = run(&db.url(), &["mail", "limits", "cli_blog", "--clear"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("(network default)"), "{}", ran.all());
+    let data: serde_json::Value = sqlx::query_scalar("SELECT data FROM tenant WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"theme": "kept"}),
+        "only mail_limits went"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "no_such_blog", "--hourly", "1"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stderr.contains("no blog"), "{}", ran.all());
+}
+
+/// `trovato mail suppress` and `unsuppress` change the list the workers
+/// check before every send; a malformed address is refused.
+#[tokio::test]
+async fn mail_suppress_and_unsuppress_change_the_suppression_list() {
+    let db = migrated("cli_mail_suppress").await;
+    let reason = |pool: PgPool| async move {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT reason, detail FROM mail_suppression WHERE address = 'someone@example.com'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+
+    let ran = run(
+        &db.url(),
+        &[
+            "mail",
+            "suppress",
+            "Someone@Example.com",
+            "--detail",
+            "ticket 123",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        reason(db.pool().clone()).await,
+        Some(("manual".to_string(), Some("ticket 123".to_string()))),
+        "stored lower case, as the workers compare it"
+    );
+    let ran = run(&db.url(), &["mail", "suppress", "someone@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("already"), "{}", ran.all());
+
+    let ran = run(&db.url(), &["mail", "suppress", "not an address"], "").await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "unsuppress", "someone@example.com"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    assert_eq!(reason(db.pool().clone()).await, None);
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message LIKE 'mail address %suppressed'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 2, "one suppress and one unsuppress");
+}
+
+/// A complaint stops bulk mail only; `suppress` on such an address widens it
+/// to all mail, and `suppressed` says why an address is on the list. A note
+/// with a control character is refused. The site log keeps the address
+/// masked.
+#[tokio::test]
+async fn mail_suppress_widens_a_complaint_and_suppressed_reads_the_list() {
+    let db = migrated("cli_mail_widen").await;
+    sqlx::query(
+        "INSERT INTO mail_suppression (address, reason) VALUES ('fan@example.com', 'complaint')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("complaint"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppress", "FAN@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("any mail now"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "nobody@example.com"], "").await;
+    assert!(ran.stdout.contains("is not suppressed"), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "suppress", "x@example.com", "--detail", "a\u{7}b"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let logged: Vec<String> = sqlx::query_scalar(
+        "SELECT context::text FROM system_log WHERE message = 'mail address suppressed'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("F***@example.com"), "masked: {logged:?}");
+}
+
+/// Limits written by hand before B341 are read key by key, as the workers
+/// read them, so a merge keeps a good key beside a bad one; with no blog
+/// named, `limits` lists the blogs.
+#[tokio::test]
+async fn mail_limits_merge_keeps_a_hand_written_limit() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_legacy").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Old blog', 'old_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"mail_limits": {"hourly": 200, "daily": "1000"}}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "old_blog", "--transactional-hourly", "5"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            hourly: Some(200),
+            daily: None,
+            transactional_hourly: Some(5)
+        },
+        "the enforced hourly limit survives; the unreadable daily one was never enforced"
+    );
+    let ran = run(&db.url(), &["mail", "limits"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("old_blog  (Old blog)"), "{}", ran.all());
+}
+
+// =============================================================================
+// trovato queue-runner (B341)
+// =============================================================================
+
+/// The resident queue runner's setting, as the kernel reads it.
+async fn queue_runner_config(pool: &PgPool) -> trovato_kernel::cron::QueueRunnerConfig {
+    trovato_kernel::models::SiteConfig::get(pool, "queue_runner")
+        .await
+        .unwrap()
+        .map(|v| serde_json::from_value(v).unwrap())
+        .unwrap_or_default()
+}
+
+/// `trovato queue-runner enable` and `disable` change the setting the
+/// kernel reads at boot and on every cron run, with no SQL, and write the
+/// change to the site log as the cron report's form does. A value out of
+/// range is refused and changes nothing.
+#[tokio::test]
+async fn queue_runner_enable_and_disable_change_the_kernels_setting() {
+    let db = migrated("cli_queue_runner").await;
+    assert!(
+        !queue_runner_config(db.pool()).await.enabled,
+        "off by default"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "2"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(config.enabled, "{}", ran.all());
+    assert_eq!(config.poll_interval_secs, 2);
+    assert!(
+        ran.stdout.contains("restart"),
+        "says a restart starts it: {}",
+        ran.all()
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' \
+         AND message = 'queue runner setting saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 1, "the change is in the site log");
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "0"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "0 is refused: {}", ran.all());
+    assert!(ran.stderr.contains("1 to 3600"), "{}", ran.all());
+    assert_eq!(queue_runner_config(db.pool()).await.poll_interval_secs, 2);
+
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(config.poll_interval_secs, 2, "disable keeps the interval");
+
+    let ran = run(&db.url(), &["queue-runner", "show"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("off"), "{}", ran.all());
+}
+
+/// One cron run on `cron`, waiting out a run another test holds the shared
+/// cron lock for.
+async fn cron_tasks(cron: &trovato_kernel::cron::CronService) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match cron.run().await {
+            trovato_kernel::cron::CronResult::Completed { tasks_run, .. } => return tasks_run,
+            other if Instant::now() > deadline => panic!("cron never ran: {other:?}"),
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// B341: with the setting on, cron hands draining over only once a runner is
+/// running in its own process. Switched on and not yet started, which is
+/// every server between the save and its restart, cron keeps draining.
+#[tokio::test]
+async fn cron_drains_until_its_own_runner_is_running() {
+    use std::sync::Arc;
+    use trovato_kernel::cron::{CronService, QUEUE_DRAIN_LEFT_TO_RUNNER, QueueRunnerConfig};
+
+    let db = migrated("cron_runner_handoff").await;
+    let cron = Arc::new(CronService::new(
+        redis::Client::open(trovato_test_utils::env::redis_url()).unwrap(),
+        db.pool().clone(),
+    ));
+    trovato_kernel::cron::save_queue_runner_config(
+        db.pool(),
+        &QueueRunnerConfig {
+            enabled: true,
+            poll_interval_secs: 1,
+        },
+    )
+    .await
+    .unwrap();
+
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        !tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "switched on but no runner started: cron must still drain: {tasks:?}"
+    );
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(cron.clone().run_queue_runner(token.clone()));
+    let started = Instant::now();
+    while !cron.queue_runner_running() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the runner never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "with this process's runner running, cron leaves draining to it: {tasks:?}"
+    );
+
+    token.cancel();
+    runner.await.unwrap();
+    assert!(
+        !cron.queue_runner_running(),
+        "a stopped runner hands draining back"
+    );
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        !tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "{tasks:?}"
+    );
+}
+
+/// A cycle stored before B341 outside today's range (0 was taken, and ran as
+/// 1) still loads, so `disable` is not refused for it.
+#[tokio::test]
+async fn queue_runner_disable_works_with_a_legacy_cycle() {
+    let db = migrated("cli_queue_runner_legacy").await;
+    trovato_kernel::models::SiteConfig::set(
+        db.pool(),
+        "queue_runner",
+        serde_json::json!({"enabled": true, "poll_interval_secs": 0}),
+    )
+    .await
+    .unwrap();
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(
+        config.poll_interval_secs, 1,
+        "read as the nearest allowed cycle"
+    );
 }

@@ -17,8 +17,11 @@ use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
 use crate::form::ValidationError;
-use crate::models::{CreateUser, SiteConfig};
+use crate::models::SiteConfig;
 use crate::routes::helpers::{html_escape, is_valid_email, validate_password, validate_username};
+use crate::services::install::{
+    CreateAdminError, FinishSiteSetupError, create_admin, finish_site_setup,
+};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -333,8 +336,19 @@ async fn render_form_page(
     }
 }
 
-/// The administrator account form.
-fn admin_form() -> crate::form::Form {
+/// What `posted` (a submission being shown again) holds for `name`: the
+/// field's value, so a form refused for one mistake comes back with the rest
+/// as typed. Empty when the form is shown for the first time.
+fn typed(posted: Option<&PostedForm>, name: &str) -> String {
+    posted
+        .and_then(|p| p.get(name))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The administrator account form, with what `posted` holds for its
+/// non-password fields. The passwords are never shown again.
+fn admin_form(posted: Option<&PostedForm>) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     Form::new(ADMIN_FORM_ID)
         .action("/install/admin")
@@ -342,6 +356,7 @@ fn admin_form() -> crate::form::Form {
             "username",
             FormElement::textfield()
                 .title("Username")
+                .default_value(typed(posted, "username"))
                 .required()
                 .attribute("autocomplete", "username")
                 .weight(0),
@@ -350,6 +365,7 @@ fn admin_form() -> crate::form::Form {
             "email",
             FormElement::input("email")
                 .title("Email Address")
+                .default_value(typed(posted, "email"))
                 .required()
                 .attribute("autocomplete", "email")
                 .weight(1),
@@ -375,10 +391,12 @@ fn admin_form() -> crate::form::Form {
         .element("op", FormElement::submit("Create Admin Account").weight(10))
 }
 
-/// Render the administrator form, with `errors` when there are some.
+/// Render the administrator form, with `errors` when there are some and the
+/// submission they are about (`posted`).
 async fn render_admin_form(
     state: &AppState,
     session: &Session,
+    posted: Option<&PostedForm>,
     errors: &[ValidationError],
 ) -> Response {
     render_form_page(
@@ -386,7 +404,7 @@ async fn render_admin_form(
         session,
         ("Create Admin Account", 2),
         "Create the administrator account for your site.",
-        admin_form(),
+        admin_form(posted),
         errors,
     )
     .await
@@ -405,7 +423,7 @@ async fn install_admin_form(State(state): State<AppState>, session: Session) -> 
         return Redirect::to("/install/site").into_response();
     }
 
-    render_admin_form(&state, &session, &[]).await
+    render_admin_form(&state, &session, None, &[]).await
 }
 
 /// What is wrong with a submitted administrator form, field by field.
@@ -463,81 +481,20 @@ async fn install_admin_submit(
 
     let form_state = match checked {
         Ok(form_state) => form_state,
-        Err(Ok(errors)) => return render_admin_form(&state, &session, &errors).await,
+        Err(Ok(errors)) => {
+            return render_admin_form(&state, &session, Some(&posted), &errors).await;
+        }
         Err(Err(refusal)) => return refusal,
     };
     let failed = || [ValidationError::form("Failed to create admin account")];
-    let username = posted.get("username").unwrap_or_default().trim();
-    let email = posted.get("email").unwrap_or_default().trim();
+    let username = posted.get("username").unwrap_or_default();
+    let email = posted.get("email").unwrap_or_default();
+    let password = posted.get("password").unwrap_or_default().to_string();
 
-    // Two submissions at once would both count no administrator and both
-    // create one, since hashing the password leaves a wide gap between the
-    // count and the insert. Only the submission holding a transaction
-    // advisory lock may count and create; one that finds it taken goes on to
-    // the site step, as it would once the other's account exists. The lock is
-    // tried rather than waited for, so no submission holds a connection while
-    // it waits for one the holder needs to write the account. Dropping the
-    // transaction on any early return releases it.
-    let mut lock = match state.db().begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to begin the installer's admin lock");
-            return render_admin_form(&state, &session, &failed()).await;
-        }
-    };
-    match sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtext($1))")
-        .bind("trovato_install_admin")
-        .fetch_one(&mut *lock)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => return Redirect::to("/install/site").into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to take the installer's admin lock");
-            return render_admin_form(&state, &session, &failed()).await;
-        }
-    }
-    if count_admin_users(&state).await > 0 {
-        return Redirect::to("/install/site").into_response();
-    }
-
-    // Check if username already exists
-    if let Ok(Some(_)) = state
-        .users()
-        .find_by_name(posted.get("username").unwrap_or_default())
-        .await
-    {
-        let errors = [ValidationError::field(
-            "username",
-            "Username already exists",
-        )];
-        return render_admin_form(&state, &session, &errors).await;
-    }
-
-    // Check if email already exists
-    if let Ok(Some(_)) = state
-        .users()
-        .find_by_mail(posted.get("email").unwrap_or_default())
-        .await
-    {
-        let errors = [ValidationError::field("email", "Email already in use")];
-        return render_admin_form(&state, &session, &errors).await;
-    }
-
-    // Create admin user (anonymous context — no user exists yet)
-    let input = CreateUser {
-        name: username.to_string(),
-        password: posted.get("password").unwrap_or_default().to_string(),
-        mail: email.to_string(),
-        is_admin: true,
-    };
-
-    let created = state.users().create(input, &viewer, "installer").await;
-    // The account is written (or not): the next submission may count.
-    if let Err(e) = lock.commit().await {
-        tracing::warn!(error = %e, "failed to release the installer's admin lock");
-    }
-    match created {
+    // The shared step `trovato install` takes too: it holds the installer's
+    // advisory lock while it counts administrators and creates this one, so
+    // two submissions at once cannot both create one.
+    match create_admin(&state, username, email, password, "installer").await {
         Ok(admin) => {
             if let Err(e) = session.insert(SESSION_INSTALL_ADMIN, admin.id).await {
                 tracing::error!(error = %e, "failed to remember the installing administrator");
@@ -545,9 +502,33 @@ async fn install_admin_submit(
             submitted(&state, &form_state, &posted).await;
             Redirect::to("/install/site").into_response()
         }
-        Err(e) => {
+        Err(CreateAdminError::AdminExists) => Redirect::to("/install/site").into_response(),
+        Err(CreateAdminError::Username(msg)) => {
+            let errors = [ValidationError::field("username", msg)];
+            render_admin_form(&state, &session, Some(&posted), &errors).await
+        }
+        Err(CreateAdminError::Email(msg)) => {
+            let errors = [ValidationError::field("email", msg)];
+            render_admin_form(&state, &session, Some(&posted), &errors).await
+        }
+        Err(CreateAdminError::Password(msg)) => {
+            let errors = [ValidationError::field("password", msg)];
+            render_admin_form(&state, &session, Some(&posted), &errors).await
+        }
+        Err(CreateAdminError::UsernameTaken) => {
+            let errors = [ValidationError::field(
+                "username",
+                "Username already exists",
+            )];
+            render_admin_form(&state, &session, Some(&posted), &errors).await
+        }
+        Err(CreateAdminError::EmailTaken) => {
+            let errors = [ValidationError::field("email", "Email already in use")];
+            render_admin_form(&state, &session, Some(&posted), &errors).await
+        }
+        Err(CreateAdminError::Failed(e)) => {
             tracing::error!(error = %e, "failed to create admin user");
-            render_admin_form(&state, &session, &failed()).await
+            render_admin_form(&state, &session, Some(&posted), &failed()).await
         }
     }
 }
@@ -561,9 +542,10 @@ async fn installing_admin(state: &AppState, session: &Session) -> Option<Uuid> {
     }
 }
 
-/// The site form. A session that did not create the administrator
-/// (`ask_admin`) is also asked to sign in as one.
-fn site_form(ask_admin: bool) -> crate::form::Form {
+/// The site form, with what `posted` holds for its non-password fields. A
+/// session that did not create the administrator (`ask_admin`) is also asked
+/// to sign in as one.
+fn site_form(ask_admin: bool, posted: Option<&PostedForm>) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let mut form = Form::new(SITE_FORM_ID).action("/install/site");
     if ask_admin {
@@ -581,6 +563,7 @@ fn site_form(ask_admin: bool) -> crate::form::Form {
                 "admin_name",
                 FormElement::textfield()
                     .title("Administrator username")
+                    .default_value(typed(posted, "admin_name"))
                     .required()
                     .attribute("autocomplete", "username")
                     .weight(1),
@@ -598,7 +581,10 @@ fn site_form(ask_admin: bool) -> crate::form::Form {
         "site_name",
         FormElement::textfield()
             .title("Site Name")
-            .default_value("Trovato")
+            .default_value(match posted {
+                Some(_) => typed(posted, "site_name"),
+                None => "Trovato".to_string(),
+            })
             .required()
             .weight(3),
     )
@@ -606,6 +592,7 @@ fn site_form(ask_admin: bool) -> crate::form::Form {
         "site_slogan",
         FormElement::textfield()
             .title("Site Slogan")
+            .default_value(typed(posted, "site_slogan"))
             .placeholder("Optional tagline")
             .weight(4),
     )
@@ -613,6 +600,7 @@ fn site_form(ask_admin: bool) -> crate::form::Form {
         "site_mail",
         FormElement::input("email")
             .title("Site Email")
+            .default_value(typed(posted, "site_mail"))
             .description("Used for system notifications")
             .placeholder("admin@example.com")
             .weight(5),
@@ -620,10 +608,12 @@ fn site_form(ask_admin: bool) -> crate::form::Form {
     .element("op", FormElement::submit("Save and Continue").weight(10))
 }
 
-/// Render the site form, with `errors` when there are some.
+/// Render the site form, with `errors` when there are some and the
+/// submission they are about (`posted`).
 async fn render_site_form(
     state: &AppState,
     session: &Session,
+    posted: Option<&PostedForm>,
     errors: &[ValidationError],
 ) -> Response {
     let ask_admin = installing_admin(state, session).await.is_none();
@@ -632,7 +622,7 @@ async fn render_site_form(
         session,
         ("Site Configuration", 3),
         "Configure your site's basic information.",
-        site_form(ask_admin),
+        site_form(ask_admin, posted),
         errors,
     )
     .await
@@ -666,7 +656,7 @@ async fn install_site_form(State(state): State<AppState>, session: Session) -> R
         return Redirect::to("/install/admin").into_response();
     }
 
-    render_site_form(&state, &session, &[]).await
+    render_site_form(&state, &session, None, &[]).await
 }
 
 /// Site configuration submit.
@@ -701,7 +691,7 @@ async fn install_site_submit(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(errors)) => return render_site_form(&state, &session, &errors).await,
+        Err(Ok(errors)) => return render_site_form(&state, &session, Some(&posted), &errors).await,
         Err(Err(refusal)) => return refusal,
     };
     let refuse = |message: &str| [ValidationError::form(message)];
@@ -715,7 +705,7 @@ async fn install_site_submit(
         // password cannot be guessed here at a rate sign-in would refuse.
         if let Ok(true) = state.lockout().is_locked(name, &client_ip.0).await {
             let errors = refuse("Too many failed attempts. Try again in a few minutes.");
-            return render_site_form(&state, &session, &errors).await;
+            return render_site_form(&state, &session, Some(&posted), &errors).await;
         }
         let admin = match state.users().find_by_name(name).await {
             Ok(Some(user)) if user.is_admin => Some(user),
@@ -732,7 +722,7 @@ async fn install_site_submit(
                 tracing::warn!(error = %e, "failed to record a failed installer sign in");
             }
             let errors = refuse("Sign in as the site's administrator to finish the installation");
-            return render_site_form(&state, &session, &errors).await;
+            return render_site_form(&state, &session, Some(&posted), &errors).await;
         }
         if let Err(e) = state.lockout().clear_attempts(name, &client_ip.0).await {
             tracing::warn!(error = %e, "failed to clear installer sign in attempts");
@@ -744,30 +734,30 @@ async fn install_site_submit(
         }
     }
 
-    // Save configuration
-    if let Err(e) = SiteConfig::set_site_name(state.db(), site_name).await {
-        tracing::error!(error = %e, "failed to set site name");
-        let errors = refuse("Failed to save configuration");
-        return render_site_form(&state, &session, &errors).await;
-    }
-
-    if let Some(slogan) = posted.get("site_slogan")
-        && let Err(e) = SiteConfig::set_site_slogan(state.db(), slogan.trim()).await
+    // The shared step `trovato install` takes too.
+    match finish_site_setup(
+        state.db(),
+        site_name,
+        posted.get("site_slogan"),
+        posted.get("site_mail"),
+    )
+    .await
     {
-        tracing::error!(error = %e, "failed to set site slogan");
-    }
-
-    if let Some(mail) = posted.get("site_mail")
-        && let Err(e) = SiteConfig::set_site_mail(state.db(), mail.trim()).await
-    {
-        tracing::error!(error = %e, "failed to set site mail");
-    }
-
-    // Mark as installed
-    if let Err(e) = SiteConfig::mark_installed(state.db()).await {
-        tracing::error!(error = %e, "failed to mark site as installed");
-        let errors = refuse("Failed to complete installation");
-        return render_site_form(&state, &session, &errors).await;
+        Ok(()) => {}
+        Err(FinishSiteSetupError::SiteNameRequired) => {
+            let errors = [ValidationError::field("site_name", "Site name is required")];
+            return render_site_form(&state, &session, Some(&posted), &errors).await;
+        }
+        Err(FinishSiteSetupError::SiteNameSaveFailed(e)) => {
+            tracing::error!(error = %e, "failed to set site name");
+            let errors = refuse("Failed to save configuration");
+            return render_site_form(&state, &session, Some(&posted), &errors).await;
+        }
+        Err(FinishSiteSetupError::MarkInstalledFailed(e)) => {
+            tracing::error!(error = %e, "failed to mark site as installed");
+            let errors = refuse("Failed to complete installation");
+            return render_site_form(&state, &session, Some(&posted), &errors).await;
+        }
     }
 
     submitted(&state, &form_state, &posted).await;

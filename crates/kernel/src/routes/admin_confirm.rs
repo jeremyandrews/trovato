@@ -235,15 +235,17 @@ async fn confirm_page(State(state): State<AppState>, session: Session) -> Respon
         return Redirect::to("/admin").into_response();
     };
     let viewer = get_user_context(&session, &state).await;
-    let form_id = match field(&pending.fields, "_form_build_id") {
-        Some(build_id) => state
-            .forms()
-            .recall(build_id, user.id)
-            .await
-            .map(|form_state| form_state.form_id),
+    let original = match field(&pending.fields, "_form_build_id") {
+        Some(build_id) => state.forms().recall(build_id, user.id).await,
         None => None,
-    }
-    .unwrap_or_else(|| CONFIRM_FORM_ID.to_string());
+    };
+    // The inputs the original form rendered: carried back as markup below,
+    // they are declared again so the confirmed submission reaches plugins
+    // with the values the original would have, and no others.
+    let (form_id, original_inputs) = match original {
+        Some(form_state) => (form_state.form_id, form_state.rendered_fields),
+        None => (CONFIRM_FORM_ID.to_string(), Vec::new()),
+    };
     let text = super::admin_nav::AdminText::for_page(&state, &viewer, CONFIRM_PATH).await;
     let label = match &pending.label {
         Words::Text(s) => s.clone(),
@@ -263,7 +265,11 @@ async fn confirm_page(State(state): State<AppState>, session: Session) -> Respon
             )
         })
         .collect();
-    let form = crate::form::Form::new(form_id)
+    let mut form = crate::form::Form::new(form_id);
+    for name in original_inputs {
+        form = form.associated_input(name);
+    }
+    let form = form
         .action(pending.action.clone())
         .attribute("aria-describedby", "confirm-question")
         .element("_confirm_fields", FormElement::markup(hidden).weight(0))

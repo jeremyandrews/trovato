@@ -9,7 +9,7 @@
    streams a turn as it happens. #}
 <link rel="stylesheet" href="/static/css/assistant.css">
 
-<div class="assistant" data-conversation-id="{{ conversation_id }}" data-csrf-token="{{ csrf_token }}">
+<div class="assistant" data-conversation-id="{{ conversation_id }}">
 
     <header class="assistant__header">
         <h1 class="assistant__title">{{ title }}</h1>
@@ -17,7 +17,7 @@
         <p class="assistant__description">{{ scope_description }}</p>
         {% endif %}
         {% if links %}
-        <nav class="assistant__links" aria-label="Related">
+        <nav class="assistant__links" aria-label="{{ t(s="Related") }}">
             {% for link in links %}
             <a class="assistant__link" href="{{ link.url }}">{{ link.label }}</a>
             {% endfor %}
@@ -26,7 +26,7 @@
     </header>
 
     {% if read_only %}
-    <p class="assistant__notice" role="status">{{ read_only_reason }} Start over to keep going.</p>
+    <p class="assistant__notice" role="status">{{ read_only_reason }} {{ t(s="Start over to keep going.") }}</p>
     {% endif %}
 
     <ol class="assistant__transcript" id="assistant-transcript">
@@ -34,13 +34,13 @@
 
         {% if entry.kind == "user" %}
         <li class="assistant-entry assistant-entry--user">
-            <span class="assistant-entry__who">You</span>
+            <span class="assistant-entry__who">{{ t(s="You") }}</span>
             <div class="assistant-entry__text">{{ entry.text }}</div>
         </li>
 
         {% elif entry.kind == "assistant" %}
         <li class="assistant-entry assistant-entry--assistant">
-            <span class="assistant-entry__who">Assistant</span>
+            <span class="assistant-entry__who">{{ t(s="Assistant") }}</span>
             <div class="assistant-entry__text">{{ entry.text }}</div>
         </li>
 
@@ -61,16 +61,16 @@
                 <p class="assistant-proposal__description">{{ entry.description }}</p>
                 <p class="assistant-proposal__meta">
                     <code>{{ entry.tool }}</code>
-                    <span class="assistant-proposal__risk">{{ entry.risk }} risk</span>
-                    <span class="assistant-proposal__status">{{ entry.status | default(value="proposed") }}</span>
+                    {% set risk_word = t(s=entry.risk) %}<span class="assistant-proposal__risk">{{ t(s="{risk} risk", risk=risk_word) }}</span>
+                    <span class="assistant-proposal__status">{% if entry.status %}{{ t(s=entry.status) }}{% else %}{{ t(s="proposed") }}{% endif %}</span>
                 </p>
                 {% if entry.result %}
                 <p class="assistant-proposal__result">{{ entry.result }}</p>
                 {% endif %}
                 {% if entry.status is not defined or entry.status == "proposed" %}
                 <div class="assistant-proposal__actions">
-                    <button type="submit" form="{{ proposal_form_id }}" formaction="/api/v1/assistant/{{ conversation_id }}/proposals/{{ entry.proposal_id }}/apply" class="button button--primary">Apply</button>
-                    <button type="submit" form="{{ proposal_form_id }}" formaction="/api/v1/assistant/{{ conversation_id }}/proposals/{{ entry.proposal_id }}/discard" class="button">Discard</button>
+                    <button type="submit" form="{{ proposal_form_id }}" formaction="/api/v1/assistant/{{ conversation_id }}/proposals/{{ entry.proposal_id }}/apply" class="button button--primary">{{ t(s="Apply") }}</button>
+                    <button type="submit" form="{{ proposal_form_id }}" formaction="/api/v1/assistant/{{ conversation_id }}/proposals/{{ entry.proposal_id }}/discard" class="button">{{ t(s="Discard") }}</button>
                 </div>
                 {% endif %}
             </div>
@@ -97,7 +97,7 @@
 
     <footer class="assistant__footer">
         <p class="assistant__usage">
-            {{ message_count }} of {{ max_messages }} messages, {{ tokens_used }} of {{ max_tokens }} tokens.
+            {{ t(s="{used} of {max} messages, {tokens} of {max_tokens} tokens.", used=message_count, max=max_messages, tokens=tokens_used, max_tokens=max_tokens) }}
         </p>
         {{ reset_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     </footer>

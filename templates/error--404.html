@@ -9,5 +9,5 @@
   {% if not admin_path and search_form is defined %}
   {{ search_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
   {% endif %}
-  <p class="error-page__home"><a href="{{ home | safe }}">{{ home_label }}</a></p> {# SAFE: `home` is the constant "/" or "/admin", set by middleware::error_page, never user text #}
+  <p class="error-page__home"><a href="{% if not admin_path %}{{ language_prefix | default(value="") }}{% endif %}{{ home | safe }}">{{ home_label }}</a></p> {# SAFE: `home` is the constant "/" or "/admin", set by middleware::error_page, never user text #}
 </section>

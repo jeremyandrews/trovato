@@ -1,0 +1,61 @@
+# One per release, made by deploy.sh before the Deployment's image changes
+# (BG10: expand, then contract). Runs as the database owner role; its
+# service account has no AWS role.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-${RELEASE}
+  namespace: ${SITE}
+  labels:
+    app.kubernetes.io/name: trovato
+    app.kubernetes.io/component: migrate
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: trovato
+        app.kubernetes.io/component: migrate
+    spec:
+      serviceAccountName: trovato-migrate
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # Always repository@sha256:digest (deploy.sh); no CPU limit, the Job runs
+        # minutes per release (deploy/aws/.trivyignore.yaml).
+        - name: migrate
+          image: ${IMAGE}
+          command: ["./trovato", "migrate", "--lock-timeout", "10"]
+          envFrom:
+            - secretRef:
+                name: trovato-migrate
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: rds-ca
+          configMap:
+            name: rds-ca

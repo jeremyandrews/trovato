@@ -21,8 +21,8 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    is_valid_machine_name, render_admin_template, render_error, render_not_found,
-    render_server_error, require_permission,
+    is_valid_machine_name, render_admin_template, render_not_found, render_server_error,
+    require_permission,
 };
 
 /// The listing, and where every form here returns.
@@ -656,6 +656,11 @@ fn read_tile(
     new_tile: bool,
 ) -> Result<(serde_json::Value, serde_json::Value, i32), Vec<ValidationError>> {
     let mut errors = Vec::new();
+    // The admin form renders `novalidate`, so the label's `required` is only
+    // a mark for the reader: the check is here.
+    if form.label.trim().is_empty() {
+        errors.push(ValidationError::field("label", "Label is required."));
+    }
     if new_tile && !is_valid_machine_name(&form.machine_name) {
         errors.push(ValidationError::field(
             "machine_name",
@@ -876,9 +881,7 @@ async fn delete_tile(
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
 

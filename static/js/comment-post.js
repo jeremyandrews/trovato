@@ -15,17 +15,14 @@
     'use strict';
 
     var form = document.querySelector('[data-comment-form]');
-    if (!form || !window.fetch) {
+    if (!form || !window.Trovato) {
         return;
     }
 
     var status = form.querySelector('[data-comment-status]');
-    var meta = document.querySelector('meta[name="csrf-token"]');
-    var token = meta ? meta.getAttribute('content') : null;
-
-    // Without a token there is nothing to send in the header, so leave the plain
-    // form submission alone.
-    if (!token) {
+    // Without the page's token there is nothing to send in the header, so
+    // leave the plain form submission alone.
+    if (!Trovato.csrfToken()) {
         return;
     }
 
@@ -60,21 +57,7 @@
         }
         say('Posting…');
 
-        fetch(form.getAttribute('action'), {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRF-Token': token
-            },
-            body: JSON.stringify(payload),
-            credentials: 'same-origin'
-        })
-            .then(function (response) {
-                if (!response.ok) {
-                    throw new Error('request failed with ' + response.status);
-                }
-                return response.json();
-            })
+        Trovato.fetchJson(form.getAttribute('action'), { method: 'POST', json: payload })
             .then(function (comment) {
                 // 2 is CommentStatus::Pending — the comment is stored but held.
                 if (comment && comment.status === 2) {
