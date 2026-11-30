@@ -27,7 +27,11 @@ use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
 /// Held by every test that clears caches: a clear of every kind drops the
-/// shared search settings copy one of them watches.
+/// shared search settings copy one of them watches. Also held by a test that
+/// runs a command bumping cache generations, such as an import: the counters
+/// live in the one Redis every test shares, so a bump would make the running
+/// server in `cache_clear_makes_a_running_server_serve_a_direct_write` drop
+/// the cached item that test needs it to keep.
 static CLEARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A password long enough for the admin form's rule (12 to 128 characters).
@@ -1223,6 +1227,7 @@ async fn user_create_says_how_to_finish_a_failed_role_grant() {
 /// to hold that count still for a test.
 #[tokio::test]
 async fn import_delete_refuses_the_site_s_last_active_superuser() {
+    let _serial = CLEARING.lock().await;
     let db = migrated("cli_import_last_admin").await;
 
     let first = Uuid::now_v7();
