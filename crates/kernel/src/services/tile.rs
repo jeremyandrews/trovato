@@ -247,7 +247,7 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         state,
         query_id,
         ExecuteParams::new(1, String::new(), HashMap::new()),
-        query_language(render.language, &state.default_language()),
+        query_language(state, render.language),
         render.viewer.clone(),
         Some(items),
         render.current_item,

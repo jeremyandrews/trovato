@@ -69,3 +69,20 @@ front-end page. Both are now deleted when the test ends.
 listing without enabling the comments plugin, which owns that route. It worked
 only because a target that ran earlier in the same database had enabled the
 plugin. It now enables the plugin itself.
+
+`admin_search_test` (8a1a7338, B199) failed on a fresh database. Its search
+test reads a plugin's row off `/admin/plugins`, and the test app lists only
+the plugins its database knows, which on a fresh database is none. It passed
+only after an earlier target in the same database had installed one. Every
+test in the file now enables the comments plugin before its first request.
+
+A site with two languages and the content translation plugin off answered
+500 on every gather page outside the default language, and its menus there
+came back empty. The kernel read `item_translation`, a table that belongs to
+that plugin, whether or not the plugin was on: the gather's translation
+overlay since 2ff3a621 (0.99.0), and the menu labels' lookup since 0c0f5a2c
+(B74.2). `language_navigation_test`'s gather menu test, added in 81459e78
+(B187c), requested such a page, and passed only when another test or target
+had already created the table. Both reads now happen only while the plugin is
+enabled. `with_content_translation_off_nothing_is_translated` renders the
+same gather page with the plugin off and on, and fails without the change.
