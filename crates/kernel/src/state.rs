@@ -1,5 +1,6 @@
 //! Application state shared across all handlers.
 
+use crate::redis_conn::BoundedRedis;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -19,7 +20,7 @@ use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
 use crate::db;
-use crate::file::{FileService, LocalFileStorage};
+use crate::file::FileService;
 use crate::form::FormService;
 use crate::gather::{
     CategoryService, GatherExtensionDeclaration, GatherExtensionRegistry, GatherService,
@@ -186,6 +187,9 @@ struct AppStateInner {
 
     /// Cron service for scheduled operations.
     cron: Arc<CronService>,
+
+    /// Precise timers (B278): registration and the scheduler loop.
+    timers: Arc<crate::timer::TimerService>,
 
     /// Prometheus metrics.
     metrics: Arc<Metrics>,
@@ -392,7 +396,7 @@ impl AppState {
 
         // Test Redis connection
         let mut conn = redis
-            .get_multiplexed_async_connection()
+            .bounded_connection()
             .await
             .context("failed to connect to Redis")?;
 
@@ -404,10 +408,11 @@ impl AppState {
         // Create config storage
         // File service with local storage. Created here because config storage
         // stores the bytes of `file` config entities through it.
-        let file_storage = Arc::new(LocalFileStorage::new(
+        let file_storage = crate::file::build_storage(
+            &config.file_storage,
             &config.uploads_dir,
             &config.files_url,
-        ));
+        )?;
         let files = Arc::new(FileService::new(db.clone(), file_storage));
 
         let config_storage: Arc<dyn ConfigStorage> =
@@ -616,8 +621,12 @@ impl AppState {
             .context("failed to query pending tap_install")?;
         // The item service is built further down. The install task waits for
         // it, so `item-api` calls from `tap_install` are decided rather than
-        // refused for want of one.
-        let mut tap_install_items: Option<tokio::sync::oneshot::Sender<Arc<ItemService>>> = None;
+        // refused for want of one. The gather service travels with it, so
+        // `query` from `tap_install` runs rather than answering
+        // `ERR_NO_SERVICES`.
+        let mut tap_install_items: Option<
+            tokio::sync::oneshot::Sender<(Arc<ItemService>, Arc<GatherService>)>,
+        > = None;
         if !pending.is_empty() {
             let (items_tx, items_rx) = tokio::sync::oneshot::channel();
             tap_install_items = Some(items_tx);
@@ -632,7 +641,7 @@ impl AppState {
                 // stands even when its dispatch fails, so dispatching from a
                 // server that is not starting would spend each hook the next
                 // healthy start should run.
-                let Ok(items) = items_rx.await else {
+                let Ok((items, gather)) = items_rx.await else {
                     warn!(
                         pending = pending.len(),
                         "startup failed; tap_install left pending for the next start"
@@ -669,6 +678,7 @@ impl AppState {
                         install_services = install_services.with_email(email.clone());
                     }
                     install_services.set_item_service(&items);
+                    install_services.set_gather_service(&gather);
                     let install_state =
                         RequestState::new(UserContext::anonymous(), install_services);
                     // dispatch_to_plugin returns None when the plugin does not
@@ -947,6 +957,7 @@ impl AppState {
         // Initialize locale service (before theme engine so trans filter is available)
         let locale = if enabled_set.contains("trovato_locale") {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
+            locale_service.set_default_language(&default_language);
             if let Err(e) = locale_service.load_language(&default_language).await {
                 tracing::warn!(error = %e, "failed to pre-load locale translations");
             }
@@ -954,6 +965,7 @@ impl AppState {
         } else {
             None
         };
+        crate::i18n::set_locale(locale.clone());
 
         // Create theme engine. The search path is a `Config` field, resolved at
         // startup, so an embedder points the engine at its own templates by
@@ -1081,9 +1093,7 @@ impl AppState {
         // lines above sees this binding, and neither side keeps the other
         // alive.
         tap_services.set_item_service(&items);
-        if let Some(tx) = tap_install_items.take() {
-            let _ = tx.send(items.clone());
-        }
+
         // And the gather service, for the `query` host interface, by the same
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
@@ -1098,6 +1108,12 @@ impl AppState {
         // a gather naming a `record_type` resolves it to its table + field map.
         gather.set_record_types(record_types.clone());
 
+        // Late-bind the content types (B207), so a gather reads each field
+        // through the reader its kind calls for: the expression its index covers.
+        gather.set_content_types(content_types.clone());
+        // Which marked fields Gather reads from the copy column (B207).
+        gather.refresh_served().await;
+
         // Create cron service with file service for proper cleanup
         let mut cron = CronService::with_file_service(redis.clone(), db.clone(), files.clone());
 
@@ -1105,6 +1121,9 @@ impl AppState {
         // anonymous visitor who downloads it. The one `ItemService`, not a
         // second one: a second would carry its own field-access cache.
         cron.set_item_service(items.clone());
+        // And the gather service, so `query` from `tap_cron` and
+        // `tap_queue_worker` runs on the same one request dispatch binds above.
+        cron.set_gather_service(gather.clone());
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
@@ -1128,6 +1147,20 @@ impl AppState {
         // before UserService, so it holds a OnceLock this fills, same as the
         // item-access seam above.
         gather.set_user_service(users.clone());
+
+        // Only now is the install task handed both. This is the last of
+        // gather's late bindings (item access, record types, users), and the
+        // task runs on another worker the moment it is woken: handed gather any
+        // earlier, a `query` from `tap_install` could run with a seam still
+        // unset, its rows missing `author` or worse. The assertion keeps a
+        // later binding from landing below this line unnoticed.
+        if let Some(tx) = tap_install_items.take() {
+            debug_assert!(
+                gather.late_bindings_complete(),
+                "gather handed to tap_install before every late binding"
+            );
+            let _ = tx.send((items.clone(), gather.clone()));
+        }
 
         // Create role service (depends on permission service for cache invalidation)
         let roles = Arc::new(services::role::RoleService::new(
@@ -1250,7 +1283,6 @@ impl AppState {
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
-                std::path::Path::new(&config.uploads_dir),
             )))
         } else {
             None
@@ -1319,6 +1351,13 @@ impl AppState {
         // used to be read from the environment inside the tasks themselves.
         cron.apply_runtime_config(&config.runtime);
         let cron = Arc::new(cron);
+        // Precise timers beside cron (B278): plugin timers reach their plugin
+        // through cron's background dispatch, with the same services.
+        crate::timer::set_env_overrides(config.runtime.timer_overrides);
+        let timers = Arc::new(crate::timer::TimerService::new(
+            db.clone(),
+            Some(cron.clone()),
+        ));
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
@@ -1396,6 +1435,7 @@ impl AppState {
                 forms,
                 files,
                 cron,
+                timers,
                 metrics,
                 rate_limiter,
                 batch,
@@ -1467,12 +1507,16 @@ impl AppState {
                 if let Err(e) = self.content_types().reload_from_db().await {
                     warn!(error = %e, "failed to reload content types after a bump");
                 }
+                // A field marked or unmarked elsewhere (another server, a config
+                // import): bring its index in line (B207).
+                self.reconcile_field_indexes();
             }
             CacheKind::Categories => self.categories().clear_local(),
             CacheKind::Gather => {
                 if let Err(e) = self.gather().refresh_local().await {
                     warn!(error = %e, "failed to reload gather queries after a bump");
                 }
+                self.reconcile_field_indexes();
             }
             CacheKind::Redirects => {
                 if let Some(redirects) = self.redirect_cache() {
@@ -1662,6 +1706,17 @@ impl AppState {
         &self.inner.content_types
     }
 
+    /// Bring the item field indexes in line with what is marked, in the
+    /// background (B207): queue and build an index for each newly marked
+    /// field, drop the index of each unmarked or deleted one.
+    pub fn reconcile_field_indexes(&self) {
+        crate::gather::field_index::spawn_reconcile(
+            self.db().clone(),
+            self.content_types().clone(),
+            self.gather().clone(),
+        );
+    }
+
     /// Get the lightweight-record type registry (P11g / D-53, D-54).
     pub fn record_types(&self) -> &Arc<RecordTypeRegistry> {
         &self.inner.record_types
@@ -1752,6 +1807,11 @@ impl AppState {
         &self.inner.cron
     }
 
+    /// Get the timer service (B278).
+    pub fn timers(&self) -> &Arc<crate::timer::TimerService> {
+        &self.inner.timers
+    }
+
     /// Get the metrics registry.
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.inner.metrics
@@ -1794,6 +1854,11 @@ impl AppState {
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
+        // The default may have changed: it is the translations' fallback.
+        if let Some(locale) = self.locale() {
+            locale.set_default_language(set.default_language());
+            locale.ensure_loaded(set.default_language()).await;
+        }
         *self.inner.languages.write() = Arc::new(set);
         Ok(())
     }
@@ -1965,7 +2030,7 @@ impl AppState {
 
     /// Check if Redis is healthy.
     pub async fn redis_healthy(&self) -> bool {
-        let Ok(mut conn) = self.inner.redis.get_multiplexed_async_connection().await else {
+        let Ok(mut conn) = self.inner.redis.bounded_connection().await else {
             return false;
         };
 

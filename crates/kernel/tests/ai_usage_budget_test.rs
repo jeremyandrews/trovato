@@ -716,3 +716,58 @@ fn every_ai_breaker_is_on_the_gauge() {
         }
     });
 }
+
+/// **B85b.** Two chat messages in a row both succeed. The chat widget posts
+/// each message with the token the page gave it; tokens are single use, so the
+/// first answer has to carry the next one in `X-CSRF-Token`, and the second
+/// message is sent with it. Before B85b the chat answer carried none and the
+/// second message was refused with 403.
+#[test]
+fn two_chat_messages_in_a_row_both_succeed() {
+    run_test(async {
+        let app = shared_app().await;
+        let _serial = SERIAL.lock().await;
+        let (base_url, _hits) = stub().await;
+        let restore = configure(app, &base_url, SearchSettings::default(), None).await;
+
+        let admin = common::username("b85b_chat");
+        let cookies = app
+            .create_and_login_admin(&admin, "Password123!", &format!("{admin}@test.local"))
+            .await;
+        let ip = common::test_ip_for(&admin);
+        let mut token = csrf_token(app, &cookies).await;
+        for turn in ["first", "second"] {
+            let response = app
+                .request_with_cookies(
+                    Request::post("/api/v1/chat")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("x-forwarded-for", &ip)
+                        .header("x-csrf-token", &token)
+                        .body(Body::from(
+                            serde_json::json!({"message": format!("the {turn} message")})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                    &cookies,
+                )
+                .await;
+            let status = response.status();
+            let next = response
+                .headers()
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body = body_string(response).await;
+            assert_eq!(status, StatusCode::OK, "the {turn} message: {body}");
+            assert!(
+                body.contains("\"done\""),
+                "the {turn} answer finished: {body}"
+            );
+            token = next.unwrap_or_else(|| {
+                panic!("the answer to the {turn} message carries the next token")
+            });
+        }
+
+        restore.restore().await;
+    });
+}

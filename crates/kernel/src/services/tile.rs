@@ -24,6 +24,10 @@ use crate::tap::UserContext;
 pub struct TileRenderContext<'a> {
     /// The application, for the theme engine and the services tiles read.
     pub state: &'a AppState,
+    /// The request's session, for a tile that renders a form (`user_login`):
+    /// the form's CSRF token is issued into it only when such a tile is drawn,
+    /// so a page without one starts no session for an anonymous visitor.
+    pub session: &'a tower_sessions::Session,
     /// Who is looking.
     pub viewer: &'a UserContext,
     /// The language the page is rendered in.
@@ -46,6 +50,13 @@ pub struct TileRenderContext<'a> {
     /// tile to fall back to a language's front page, the same way a crawler
     /// is offered no `hreflang` alternate at all for a page with none.
     pub translations: Option<&'a [TranslationLink]>,
+    /// The item this page shows (B186): an item page sets this; every other
+    /// route leaves it `None`, since there is no single item in view. Read by
+    /// [`Tile::is_visible`]'s `item_types` rule and by a `gather_query` tile's
+    /// `CurrentItem`/`CurrentItemField` contextual values, so one tile
+    /// placed in a region can filter out, or filter by a field of, the item
+    /// it is rendered beside.
+    pub current_item: Option<&'a crate::models::Item>,
 }
 
 /// Service for loading and rendering tiles.
@@ -81,6 +92,7 @@ impl TileService {
     /// taps.
     pub async fn create(&self, input: CreateTile) -> Result<Tile> {
         let tile = Tile::create(&self.db, input).await?;
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.audit("create", &tile).await;
         Ok(tile)
     }
@@ -89,6 +101,7 @@ impl TileService {
     pub async fn update(&self, id: uuid::Uuid, input: UpdateTile) -> Result<Option<Tile>> {
         let tile = Tile::update(&self.db, id, input).await?;
         if let Some(tile) = &tile {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit("update", tile).await;
         }
         Ok(tile)
@@ -98,6 +111,7 @@ impl TileService {
     pub async fn delete(&self, id: uuid::Uuid) -> Result<bool> {
         let deleted = Tile::delete(&self.db, id).await?;
         if deleted {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit
                 .record("delete", "tile", id, None, serde_json::json!({}))
                 .await;
@@ -105,10 +119,12 @@ impl TileService {
         Ok(deleted)
     }
 
-    /// Get visible tiles for a region, filtered by path, role and audience
-    /// visibility rules. `authenticated` decides an `audience` rule; it is the
-    /// viewer's actual signed-in state, not derived from `user_roles` (every
-    /// viewer, signed in or not, can carry `anonymous user` there).
+    /// Get visible tiles for a region, filtered by path, role, audience and
+    /// item-type visibility rules. `authenticated` decides an `audience`
+    /// rule; it is the viewer's actual signed-in state, not derived from
+    /// `user_roles` (every viewer, signed in or not, can carry `anonymous
+    /// user` there). `item_type`, when given, is the type of the item the
+    /// page shows (B186), for an `item_types` rule.
     pub async fn get_visible_tiles(
         &self,
         region: &str,
@@ -116,12 +132,13 @@ impl TileService {
         path: &str,
         user_roles: &[String],
         authenticated: bool,
+        item_type: Option<&str>,
     ) -> Result<Vec<Tile>> {
         let tiles = Tile::list_by_region(&self.db, region, stage_id).await?;
 
         Ok(tiles
             .into_iter()
-            .filter(|t| t.is_visible(path, user_roles, authenticated))
+            .filter(|t| t.is_visible(path, user_roles, authenticated, item_type))
             .collect())
     }
 
@@ -140,6 +157,7 @@ impl TileService {
                 path,
                 render.roles,
                 render.viewer.authenticated,
+                render.current_item.map(|item| item.item_type.as_str()),
             )
             .await?;
         let mut html = String::new();
@@ -162,6 +180,7 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "menu" => render_menu_tile(tile, render),
         "gather_query" => render_gather_tile(tile, render).await?,
         "language_switcher" => render_language_switcher_tile(tile, render)?,
+        "user_login" => render_login_tile(tile, render).await?,
         "chat" => chat_widget(&tile.machine_name),
         _ => "<p>Unknown tile type</p>".to_string(),
     };
@@ -189,6 +208,13 @@ fn wrap_tile(tile: &Tile, body: &str) -> String {
 /// take, with the same authorization, stages and item access. One run per
 /// tile, fetching only the rows the tile shows.
 ///
+/// `render.current_item` goes along (B186): a filter naming
+/// `current_item`/`current_item.fields.<name>` resolves against it, so the
+/// same tile placed once on every item page can exclude, or filter by a field
+/// of, whichever item it is rendered beside. On a page showing no item, such a
+/// tile is left off the page (and `GatherService` itself returns no rows
+/// rather than an unfiltered list).
+///
 /// `None`, and so no tile, when the viewer may not run the gather; when the
 /// gather does not exist, the config is invalid or the run fails, also with a
 /// warning naming the tile.
@@ -203,6 +229,12 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         tracing::warn!(tile = %tile.machine_name, query_id, "gather tile names no registered gather");
         return None;
     };
+    // A gather about the item in view, on a page with none: no tile at all,
+    // rather than an empty box (and never an unfiltered list, which
+    // `GatherService` refuses on its own as well).
+    if render.current_item.is_none() && query.definition.names_current_item() {
+        return None;
+    }
     let items = match gather_tile_items(&tile.config) {
         Ok(items) => items,
         Err(message) => {
@@ -218,6 +250,7 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
         query_language(render.language, &state.default_language()),
         render.viewer.clone(),
         Some(items),
+        render.current_item,
     )
     .await
     {
@@ -233,7 +266,14 @@ async fn render_gather_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Opti
     context.insert("tile", tile);
     context.insert("rows", &result.items);
     context.insert("empty_text", &query.display.empty_text);
-    context.insert("more_url", &gather_page_path(&query));
+    // The gather's own page shows no item, so for a gather about the item in
+    // view it would list nothing: no "More" link to it.
+    let more_url = if query.definition.names_current_item() {
+        String::new()
+    } else {
+        gather_page_path(&query)
+    };
+    context.insert("more_url", &more_url);
     Some(render_tile_template(tile, render, &context))
 }
 
@@ -416,6 +456,36 @@ fn language_front_page(language: &str, default_language: &str, prefix_default: b
     } else {
         format!("/{language}")
     }
+}
+
+/// A `user_login` tile: the login form itself, for a visitor who is not
+/// signed in. The form is the login page's own (`auth::build_login_form`,
+/// form id `user_login`), built through the forms pipeline so it carries a
+/// `_token` issued into this visitor's session, and it posts to `/user/login`,
+/// whose one handler checks it and shows the login page with its error when a
+/// sign in fails. A successful sign in returns to the page the tile was on.
+///
+/// `None`, and so no tile, for a signed-in viewer, and on the login page
+/// itself, which already shows the same form.
+async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    if render.viewer.authenticated || render.current_path.starts_with("/user/login") {
+        return None;
+    }
+    let mut form = crate::routes::auth::build_login_form(Some(render.current_path));
+    form = form.attribute("class", "login-form login-form--tile");
+    let html = crate::routes::admin_form::render_as(
+        render.state,
+        render.session,
+        render.viewer,
+        form,
+        &[],
+    )
+    .await
+    .ok()?;
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    context.insert("login_form", &html);
+    Some(render_tile_template(tile, render, &context))
 }
 
 /// A `menu` tile: the links of the config menu it names (`menu_name`, default

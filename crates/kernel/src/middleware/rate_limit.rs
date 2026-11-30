@@ -2,6 +2,7 @@
 //!
 //! Uses a sliding window counter pattern with Redis INCR + EXPIRE.
 
+use crate::redis_conn::BoundedRedis;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -668,7 +669,7 @@ impl RateLimiter {
     /// Uses a Lua script to atomically INCR + EXPIRE, preventing a race
     /// where a crash between the two commands creates an immortal counter.
     async fn increment(&self, key: &str, ttl_secs: u64) -> Result<i64, redis::RedisError> {
-        let mut conn = self.redis.get_multiplexed_async_connection().await?;
+        let mut conn = self.redis.bounded_connection().await?;
 
         let script = redis::Script::new(
             r"local count = redis.call('INCR', KEYS[1])
@@ -694,14 +695,14 @@ impl RateLimiter {
         identifier: &str,
     ) -> Result<i64, redis::RedisError> {
         let key = format!("rate:{category}:{identifier}");
-        let mut conn = self.redis.get_multiplexed_async_connection().await?;
+        let mut conn = self.redis.bounded_connection().await?;
         let count: Option<i64> = conn.get(&key).await?;
         Ok(count.unwrap_or(0))
     }
 
     /// Delete every counter in `category` (for testing).
     pub async fn reset_category(&self, category: &str) {
-        let Ok(mut conn) = self.redis.get_multiplexed_async_connection().await else {
+        let Ok(mut conn) = self.redis.bounded_connection().await else {
             return;
         };
         let keys: Vec<String> = redis::cmd("KEYS")
@@ -717,7 +718,7 @@ impl RateLimiter {
     /// Reset the counter for a key (for testing).
     pub async fn reset(&self, category: &str, identifier: &str) -> Result<(), redis::RedisError> {
         let key = format!("rate:{category}:{identifier}");
-        let mut conn = self.redis.get_multiplexed_async_connection().await?;
+        let mut conn = self.redis.bounded_connection().await?;
         let _: () = conn.del(&key).await?;
         Ok(())
     }
@@ -766,7 +767,9 @@ pub fn categorize_path_with<S: AsRef<str>>(
     let path = versioned.as_deref().unwrap_or(path);
     if is_static_asset(path, method, static_prefixes) {
         "static"
-    } else if path.starts_with("/user/login") && method == "POST" {
+    } else if (path.starts_with("/user/login") || path == "/install/site") && method == "POST" {
+        // The installer's site step takes an administrator's password from a
+        // session that did not create the account, so it is a sign in too.
         "login"
     } else if path.starts_with("/user/register") && method == "POST" {
         "register"
@@ -1043,6 +1046,8 @@ mod tests {
     fn categorize_login_paths() {
         assert_eq!(categorize_path("/user/login", "POST"), "login");
         assert_eq!(categorize_path("/user/login/json", "POST"), "login");
+        assert_eq!(categorize_path("/install/site", "POST"), "login");
+        assert_eq!(categorize_path("/install/site", "GET"), "page");
     }
 
     #[test]

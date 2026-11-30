@@ -65,8 +65,9 @@ async fn csrf_meta(app: &TestApp, cookies: &str, path: &str) -> String {
     html[start..end].to_string()
 }
 
-/// The `_token` value from the first form on a page.
-async fn form_token(app: &TestApp, cookies: &str, path: &str) -> (String, String) {
+/// The `_token` value from the first form on a page, and the first form
+/// build id on it (empty when it has none), which a pipeline form posts back.
+async fn form_token(app: &TestApp, cookies: &str, path: &str) -> (String, String, String) {
     let response = app
         .request_with_cookies(Request::get(path).body(Body::empty()).unwrap(), cookies)
         .await;
@@ -83,7 +84,8 @@ async fn form_token(app: &TestApp, cookies: &str, path: &str) -> (String, String
         .map(|i| i + needle.len())
         .unwrap_or_else(|| panic!("no form token on {path}: {html}"));
     let end = html[start..].find('"').unwrap() + start;
-    (cookies, html[start..end].to_string())
+    let build = common::input_value_in(&html, "_form_build_id").unwrap_or_default();
+    (cookies, html[start..end].to_string(), build)
 }
 
 fn encode(value: &str) -> String {
@@ -226,12 +228,16 @@ async fn step_up_with_password(app: &TestApp, account: &Account) -> String {
         .reset("password", "198.51.100.9")
         .await
         .ok();
-    let (cookies, token) = form_token(app, &account.cookies, "/user/delete").await;
+    let (cookies, token, build) = form_token(app, &account.cookies, "/user/delete").await;
     let response = post_form(
         app,
         &cookies,
         "/user/delete/reauth",
-        &[("_token", &token), ("password", PASSWORD)],
+        &[
+            ("_token", &token),
+            ("_form_build_id", &build),
+            ("password", PASSWORD),
+        ],
     )
     .await;
     assert_eq!(
@@ -289,9 +295,14 @@ fn deleting_without_a_step_up_does_nothing() {
 
         // A valid CSRF token from a page the account can legitimately load, so the
         // only thing missing is the step-up.
-        let (cookies, token) = form_token(app, &account.cookies, "/user/profile").await;
-        let response =
-            post_form(app, &cookies, "/user/delete/confirm", &[("_token", &token)]).await;
+        let (cookies, token, build) = form_token(app, &account.cookies, "/user/profile").await;
+        let response = post_form(
+            app,
+            &cookies,
+            "/user/delete/confirm",
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
@@ -325,12 +336,16 @@ fn a_wrong_password_does_not_step_the_session_up() {
             .await
             .ok();
 
-        let (cookies, token) = form_token(app, &account.cookies, "/user/delete").await;
+        let (cookies, token, build) = form_token(app, &account.cookies, "/user/delete").await;
         let response = post_form(
             app,
             &cookies,
             "/user/delete/reauth",
-            &[("_token", &token), ("password", "not-the-password")],
+            &[
+                ("_token", &token),
+                ("_form_build_id", &build),
+                ("password", "not-the-password"),
+            ],
         )
         .await;
 
@@ -420,7 +435,7 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
 
         // The confirmation screen says what will happen, in the terms the policy
         // uses, and counts the content.
-        let (cookies, token) = form_token(app, &cookies, "/user/delete/confirm").await;
+        let (cookies, token, build) = form_token(app, &cookies, "/user/delete/confirm").await;
         let screen = body_text(
             app.request_with_cookies(
                 Request::get("/user/delete/confirm")
@@ -432,11 +447,11 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
         )
         .await;
         assert!(
-            screen.contains("attributed to <strong>Anonymous</strong>"),
+            screen.contains("attributed to Anonymous"),
             "the screen must say the content is reattributed, got: {screen}"
         );
         assert!(
-            screen.contains("1 item(s)") && screen.contains("1 comment(s)"),
+            screen.contains("1 item you wrote") && screen.contains("1 comment you wrote"),
             "the screen must count what is affected, got: {screen}"
         );
         assert!(
@@ -444,8 +459,24 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
             "the screen must offer the export before it is too late"
         );
 
-        let response =
-            post_form(app, &cookies, "/user/delete/confirm", &[("_token", &token)]).await;
+        // The seeded entry and the step-up session itself: more than one, so
+        // the event's count is told apart from "one" or "none".
+        let indexed = app
+            .state
+            .session_registry()
+            .list(account.id)
+            .await
+            .unwrap()
+            .len();
+        assert!(indexed >= 2, "two sessions indexed, got {indexed}");
+
+        let response = post_form(
+            app,
+            &cookies,
+            "/user/delete/confirm",
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
         let status = response.status();
         let reason = body_text(response).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "delete failed: {reason}");
@@ -525,6 +556,10 @@ fn a_password_account_deletes_itself_and_its_content_is_reattributed() {
         assert_eq!(details["by"], "self");
         assert_eq!(details["items_reattributed"], 1);
         assert_eq!(details["comments_reattributed"], 1);
+        assert_eq!(
+            details["sessions_revoked"], indexed,
+            "the event counts every session the deletion ended"
+        );
 
         // And the raw id appears nowhere in the row.
         let raw_matches: i64 =
@@ -546,10 +581,15 @@ fn the_deleted_accounts_session_stops_working() {
         let app = shared_app().await;
         let account = seed_account(app, "delsession", false).await;
         let cookies = step_up_with_password(app, &account).await;
-        let (cookies, token) = form_token(app, &cookies, "/user/delete/confirm").await;
+        let (cookies, token, build) = form_token(app, &cookies, "/user/delete/confirm").await;
 
-        let response =
-            post_form(app, &cookies, "/user/delete/confirm", &[("_token", &token)]).await;
+        let response = post_form(
+            app,
+            &cookies,
+            "/user/delete/confirm",
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
         // The same cookie must no longer reach an authenticated page.
@@ -690,9 +730,14 @@ fn a_passkey_account_deletes_itself_after_a_real_assertion() {
             }
         };
 
-        let (cookies, token) = form_token(app, &cookies, "/user/delete/confirm").await;
-        let response =
-            post_form(app, &cookies, "/user/delete/confirm", &[("_token", &token)]).await;
+        let (cookies, token, build) = form_token(app, &cookies, "/user/delete/confirm").await;
+        let response = post_form(
+            app,
+            &cookies,
+            "/user/delete/confirm",
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
         let alive: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
@@ -834,9 +879,14 @@ fn an_administrator_with_a_colleague_can_delete_itself() {
         let account = seed_account(app, "deladmin", true).await;
 
         let cookies = step_up_with_password(app, &account).await;
-        let (cookies, token) = form_token(app, &cookies, "/user/delete/confirm").await;
-        let response =
-            post_form(app, &cookies, "/user/delete/confirm", &[("_token", &token)]).await;
+        let (cookies, token, build) = form_token(app, &cookies, "/user/delete/confirm").await;
+        let response = post_form(
+            app,
+            &cookies,
+            "/user/delete/confirm",
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
         let alive: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
@@ -864,12 +914,13 @@ fn an_admin_can_delete_an_account_that_authored_content() {
         let victim = seed_account(app, "delvictim", false).await;
         let admin = seed_account(app, "deladmin2", true).await;
 
-        let (cookies, token) = form_token(app, &admin.cookies, "/admin/people").await;
+        let delete_page = format!("/admin/people/{}/delete", victim.id);
+        let (cookies, token, build) = form_token(app, &admin.cookies, &delete_page).await;
         let response = post_form(
             app,
             &cookies,
             &format!("/admin/people/{}/delete", victim.id),
-            &[("_token", &token)],
+            &[("_token", &token), ("_form_build_id", &build)],
         )
         .await;
         assert_eq!(
@@ -897,6 +948,117 @@ fn an_admin_can_delete_an_account_that_authored_content() {
     });
 }
 
+/// An administrator's deletion is audited as `account.deleted` exactly as a
+/// self-service deletion is.
+///
+/// Before this, `account.deleted` was emitted only by the self-service route;
+/// `UserService::delete` — the function both that route and this one call —
+/// carried no event of its own, so an administrator deleting an account left
+/// no trace of it in the security audit stream at all.
+#[test]
+fn an_admin_deletion_is_audited_as_account_deleted() {
+    run_test(async {
+        let app = shared_app().await;
+        let victim = seed_account(app, "deladmin4victim", false).await;
+        let admin = seed_account(app, "deladmin4", true).await;
+
+        let delete_page = format!("/admin/people/{}/delete", victim.id);
+        let (cookies, token, build) = form_token(app, &admin.cookies, &delete_page).await;
+        let response = post_form(
+            app,
+            &cookies,
+            &format!("/admin/people/{}/delete", victim.id),
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        // As with self-service, the row is gone by the time the event is
+        // written, so it is found by the hashed subject, never the raw id.
+        let expected_hash = trovato_kernel::audit::hash_subject(&victim.id.to_string());
+        let (user_id, actor_id, details): (Option<Uuid>, Option<Uuid>, serde_json::Value) =
+            sqlx::query_as(
+                "SELECT user_id, actor_id, details FROM security_audit_log \
+                 WHERE kind = 'account.deleted' AND subject_hash = $1 \
+                 ORDER BY created DESC LIMIT 1",
+            )
+            .bind(&expected_hash)
+            .fetch_one(&app.db)
+            .await
+            .expect("an admin deletion must be audited under the hashed account id");
+        assert_eq!(user_id, None, "the row must not name the erased account");
+        assert_eq!(
+            actor_id,
+            Some(admin.id),
+            "the row must name the administrator who did it"
+        );
+        assert_eq!(details["by"], "admin");
+        assert_eq!(details["items_reattributed"], 1);
+        assert_eq!(details["comments_reattributed"], 1);
+
+        cleanup(app, &victim).await;
+        cleanup(app, &admin).await;
+    });
+}
+
+/// A deletion refused for lack of permission writes no `account.deleted` row:
+/// the account the attempt named is still there to prove it.
+#[test]
+fn a_deletion_refused_for_lack_of_permission_writes_no_account_deleted_event() {
+    run_test(async {
+        let app = shared_app().await;
+        let victim = seed_account(app, "delrefusedvictim", false).await;
+        let bystander = seed_account(app, "delrefusedbystander", false).await;
+        // Counted for this account only: other tests delete accounts in the
+        // same database at the same time.
+        let victim_hash = trovato_kernel::audit::hash_subject(&victim.id.to_string());
+
+        let before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_audit_log \
+             WHERE kind = 'account.deleted' AND subject_hash = $1",
+        )
+        .bind(&victim_hash)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+
+        let (cookies, token, build) = form_token(app, &bystander.cookies, "/user/profile").await;
+        let response = post_form(
+            app,
+            &cookies,
+            &format!("/admin/people/{}/delete", victim.id),
+            &[("_token", &token), ("_form_build_id", &build)],
+        )
+        .await;
+        assert_ne!(
+            response.status(),
+            StatusCode::SEE_OTHER,
+            "a user without `administer users` must not be able to delete anyone"
+        );
+
+        let alive: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
+            .bind(victim.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(alive, 1, "the refused account must still exist");
+
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM security_audit_log \
+             WHERE kind = 'account.deleted' AND subject_hash = $1",
+        )
+        .bind(&victim_hash)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(before, 0, "no deletion of this account yet");
+        assert_eq!(after, 0, "a refused deletion must write no event");
+
+        cleanup(app, &victim).await;
+        cleanup(app, &bystander).await;
+    });
+}
+
 /// An administrator deleting an account ends that account's sessions and
 /// empties its session index, as self-service deletion does. Before, the admin
 /// path deleted the row and left every session and index entry in place, so the
@@ -918,12 +1080,13 @@ fn an_admin_deletion_ends_the_accounts_sessions_and_empties_its_index() {
         let before = app.state.session_registry().list(victim.id).await.unwrap();
         assert_eq!(before.len(), 1, "the victim's session is indexed");
 
-        let (cookies, token) = form_token(app, &admin.cookies, "/admin/people").await;
+        let delete_page = format!("/admin/people/{}/delete", victim.id);
+        let (cookies, token, build) = form_token(app, &admin.cookies, &delete_page).await;
         let response = post_form(
             app,
             &cookies,
             &format!("/admin/people/{}/delete", victim.id),
-            &[("_token", &token)],
+            &[("_token", &token), ("_form_build_id", &build)],
         )
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -944,6 +1107,16 @@ fn an_admin_deletion_ends_the_accounts_sessions_and_empties_its_index() {
             .await
             .unwrap();
         assert!(!record, "the deleted account's session record must be gone");
+
+        let details: serde_json::Value = sqlx::query_scalar(
+            "SELECT details FROM security_audit_log \
+             WHERE kind = 'account.deleted' AND subject_hash = $1",
+        )
+        .bind(trovato_kernel::audit::hash_subject(&victim.id.to_string()))
+        .fetch_one(&app.db)
+        .await
+        .expect("the deletion is audited");
+        assert_eq!(details["sessions_revoked"], before.len());
 
         cleanup(app, &victim).await;
         cleanup(app, &admin).await;

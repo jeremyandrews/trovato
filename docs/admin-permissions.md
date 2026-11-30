@@ -261,6 +261,8 @@ neither.
 | `/admin/config/site/maintenance`, the maintenance mode toggle | POST | `administer site` |
 | `/admin/reports/cron`, the cron report and its Run now button | GET, POST | `administer site` |
 | `/admin/reports/log`, the site log | GET | `administer site` |
+| `/admin/reports/timers`, the timers report | GET | `view timers` or `administer timers` |
+| `/admin/reports/timers/settings`, `/admin/reports/timers/{id}/edit` and the row actions (pause, resume, run now, cancel) | GET, POST | `administer timers` |
 
 While maintenance mode is on, a signed-in user without `bypass maintenance mode`
 gets the maintenance page like an anonymous visitor. Administrators hold it
@@ -335,17 +337,18 @@ new stage. On the stages it covers, a visitor finds:
 If a plugin denies an author their own unpublished item, the page hides it but
 the total counts it.
 
-A superuser finds every item on those stages, internal or not, published or
-not.
+A superuser finds every item, published or not, on Live and on the stage they
+switched to, even an Internal one.
 
 No one else finds or counts another author's unpublished item, even with
 `view any content`, nor an unpublished item, their own included, that only a
 type-specific permission or a plugin opens.
 
-Once the browser loads the Pagefind index, `/search` lists its results instead
+When the `trovato_search` plugin is enabled and its Pagefind index has been
+built, the browser loads that index and `/search` lists its results instead,
 for every visitor allowed to search: the published Live items `anonymous user`
 could view when each was last indexed. Taking `access content` from that role
-empties it only after `trovato search rebuild` and the next cron run.
+empties the index only after `trovato search rebuild` and the next cron run.
 
 ## Superuser only
 

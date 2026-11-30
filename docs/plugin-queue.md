@@ -107,37 +107,51 @@ On a failed attempt the job is rescheduled with **exponential backoff**
 Two execution modes (the ratified hybrid, D-46). The default is unchanged from
 v1.
 
-- **External cron (default).** The queue is drained inside the cron request when
-  something hits `POST /cron/{key}`. **The latency floor is whatever your
-  external trigger's cadence is** (e.g. a systemd timer or crond hitting the
-  endpoint every minute). No in-process scheduler runs. This is the default and
-  the minimal deployment's contract.
+- **Cron (default).** The queue is drained inside each cron run: the built-in
+  scheduler's (every `cron_interval_secs`, default 300 seconds, B178), or one
+  triggered by `POST /cron/{key}`. **The latency floor is the cron cadence.**
+  No resident runner drains between runs. This is the default and the minimal
+  deployment's contract.
 
 - **Resident queue-runner (opt-in).** For sub-cron latency, enable a
-  kernel-owned background task that drains on its own cadence. When enabled, the
-  cron-request drain **steps aside** (no double-draining); the runner owns
-  draining. Claims use `FOR UPDATE SKIP LOCKED`, so even overlapping drainers
-  never double-deliver beyond the at-least-once contract.
+  kernel-owned background task that drains on its own cadence. Once a server's
+  runner is running, that server's cron drain **steps aside** (no
+  double-draining); the runner owns draining. Claims use `FOR UPDATE SKIP
+  LOCKED`, so even overlapping drainers never double-deliver beyond the
+  at-least-once contract.
 
-### Enabling the resident runner (operators)
+### Enabling the resident runner
 
-Set the `queue_runner` key in `site_config` (default tenant):
+In the admin, go to **Reports > Cron** (`/admin/reports/cron`). Under
+**Resident queue runner**, tick **Run the resident queue runner**, set
+**Queue runner cycle (seconds)** (from 1 to 3600; the default is 5), and press
+**Save queue runner setting**. Saving needs the `administer site` permission;
+someone with only `run cron` sees whether the runner is on, not the form.
 
-```sql
--- Enable with a 5-second poll interval:
-INSERT INTO site_config (key, value, updated)
-VALUES ('queue_runner', '{"enabled": true, "poll_interval_secs": 5}'::jsonb, NOW())
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated = NOW();
+For a scripted setup, the `trovato` command line saves the same setting
+through the same code, and writes the same entry to the site log:
+
+```bash
+trovato queue-runner enable --poll-interval-secs 5
+trovato queue-runner disable
+trovato queue-runner show
 ```
 
-- `enabled` (bool, default `false`)
-- `poll_interval_secs` (u64, default 5; floored at 1)
+`enable` without `--poll-interval-secs` keeps the saved cycle. The setting is
+not part of `trovato config export`: whether a deployment runs a resident
+runner is a choice about that deployment's servers, so a config set copied to
+another site does not carry it.
 
-**Runtime behavior:** the runner is **spawned at boot only when `enabled` is true**
-— the default deployment starts no scheduler. The runner and the cron drain both
-re-read this key each cycle, so a **runtime disable** takes effect without a
-restart (the runner idles, cron resumes draining). **Enabling** at runtime
-requires a restart to spawn the task.
+**Runtime behavior:** the runner is **spawned at boot only when it is on**,
+so the default deployment starts no scheduler. The runner and the cron drain
+both re-read the setting each cycle, so **turning it off**, or changing the
+cycle, takes effect at the runner's next pass without a restart (turned off,
+the runner idles and cron resumes draining). **Turning it on**
+takes effect when each server next starts, since that is when the runner task
+is spawned. Until a server has restarted, its cron keeps draining the queue,
+so switching the runner on never leaves queued jobs waiting for nobody. The
+cron report says which state the server that answered is in; with several
+servers behind a load balancer, each reports its own, so restart them all.
 
 **Deployment note (ops runbook).** The resident runner needs a long-lived server
 process; it participates in graceful shutdown (it drains-in-progress jobs finish,
@@ -214,18 +228,35 @@ replaces the old silently-swallowed embed failure. Admin surface:
 
 ### Policy: async-by-default with per-type opt-out (D-51)
 
-Async is the default for every content type. A type listed in the `embed_policy`
-`site_config` key opts out and keeps the synchronous best-effort embed on the
-save path:
+Async is the default for every content type. A type can opt out and keep the
+synchronous best-effort embed on the save path: the save waits for the
+embedding, and the item is normally a similarity candidate at once. If that
+embed fails it is not retried; the item shows as `failed` until a backfill.
+Either way, embedding only happens on a site with an embedding provider (set
+under **Extend > AI providers**, `/admin/system/ai-providers`) and pgvector.
 
-```sql
--- Make the `page` type embed synchronously on save; everything else stays async.
-INSERT INTO site_config (key, value, updated)
-VALUES ('embed_policy', '{"sync_types": ["page"]}'::jsonb, NOW())
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated = NOW();
+In the admin, go to **Configuration > Search settings** (`/admin/config/search`).
+Below the search settings, the **Embedding** section lists every content type
+under **Embed when saved**. Tick the types that should embed synchronously and
+press **Save embedding setting**. It takes the `administer site` permission, as
+the rest of the page does, and applies from the next save on, on every server.
+
+For a scripted setup the same setting is the `embed_policy` variable: put a
+file named `variable.embed_policy.yml` in the directory you pass to
+`trovato config import <dir>`. `trovato config export` writes this file when the
+setting is set. The names are content type machine names, the ones the form
+shows in brackets:
+
+```yaml
+key: embed_policy
+value:
+  sync_types:
+    - page
 ```
 
-An absent or empty `embed_policy` means every type embeds asynchronously.
+With no types ticked, or `sync_types: []` in the file, every type embeds
+asynchronously; so does a site where the setting was never saved. Importing a
+directory without the file leaves the saved setting as it is.
 
 ## Dead-letter queue (DLQ) observability
 
@@ -240,22 +271,9 @@ Dead-lettered jobs are inspectable and recoverable two ways.
   (attempts cleared) for another run.
 - `POST /api/v1/queue/dlq/{id}/delete` — discard a dead job.
 
-**SQL / CLI (operators):**
-
-```sql
--- Inspect the dead-letter tier:
-SELECT id, plugin_name, queue_name, attempts, max_attempts,
-       dead_reason, to_timestamp(dead_at) AS dead_at, last_error
-FROM plugin_queue
-WHERE status = 'dead'
-ORDER BY dead_at DESC;
-
--- Requeue a specific dead job:
-UPDATE plugin_queue
-SET status = 'ready', attempts = 0, next_attempt_at = 0, locked_until = 0,
-    dead_reason = NULL, dead_at = NULL, last_error = NULL
-WHERE id = <id> AND status = 'dead';
-```
+That JSON API is the whole surface: there is no separate SQL or CLI path, so an
+operator inspecting or requeuing a dead job uses the same two endpoints a
+dashboard would.
 
 ## Schema (kernel-internal)
 

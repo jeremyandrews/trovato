@@ -155,6 +155,7 @@ async fn gather_rows(
         viewer: Some(admin()),
         url_args: HashMap::new(),
         language: None,
+        ..Default::default()
     };
 
     app.state
@@ -292,6 +293,8 @@ fn render_shipped(relative: &str, context: tera::Context) -> String {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
 
     let mut tera = tera::Tera::default();
+    // `t`, which every real engine has and the shipped templates use.
+    tera.register_function("t", trovato_kernel::i18n::TranslateFunction::new(None));
     tera.register_filter(
         "format_date",
         |value: &tera::Value, _: &HashMap<String, tera::Value>| Ok(value.clone()),

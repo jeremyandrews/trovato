@@ -25,7 +25,7 @@
 //! is maintained by a DB trigger inside the save transaction, so it is never
 //! deferred. An item is **findable-by-similarity only after its embed job
 //! runs**; that latency is bounded by the queue drain cadence documented in
-//! `docs/plugin-queue.md` (external cron by default; the opt-in resident runner
+//! `docs/plugin-queue.md` (the cron cadence by default; the opt-in resident runner
 //! for sub-cron latency). Semantic gather degrades correctly over not-yet-
 //! embedded items: they simply are not similarity candidates (they carry no
 //! `item_embeddings` row for the active model), never an error.
@@ -85,6 +85,23 @@ impl EmbedPolicy {
             Ok(Some(value)) => serde_json::from_value(value).unwrap_or_default(),
             _ => Self::default(),
         }
+    }
+
+    /// Save the policy: the one write path for the embedding form on
+    /// `/admin/config/search` (B341). The list is stored sorted and without
+    /// repeats; an empty list (every type async) is stored as such. The item
+    /// save path reads the key on every save, so the change applies from the
+    /// next save on, on every server.
+    pub async fn save(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let mut sync_types = self.sync_types.clone();
+        sync_types.sort();
+        sync_types.dedup();
+        SiteConfig::set(
+            pool,
+            EMBED_POLICY_CONFIG_KEY,
+            serde_json::to_value(EmbedPolicy { sync_types })?,
+        )
+        .await
     }
 
     /// Whether `item_type` embeds asynchronously (the default) rather than

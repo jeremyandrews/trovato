@@ -162,6 +162,17 @@ async fn password_verifies(pool: &PgPool, name: &str, password: &str) -> bool {
 // trovato user create
 // =============================================================================
 
+/// How many `account.created` rows name `user_id`: exactly one per account.
+async fn account_created_count(pool: &sqlx::PgPool, user_id: uuid::Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM security_audit_log WHERE kind = 'account.created' AND user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn user_create_makes_an_account_that_can_log_in() {
     let db = migrated("cli_user_create").await;
@@ -224,6 +235,25 @@ async fn user_create_makes_an_account_that_can_log_in() {
         events.iter().any(|k| k == "user.roles_changed"),
         "role grant audited: {events:?}"
     );
+
+    // And the account's own creation, as the admin "Add user" form's does:
+    // `details.path` says this came from the command line, not a site that
+    // was ever running to have an authenticated operator in the usual sense.
+    let details: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM security_audit_log WHERE kind = 'account.created' AND user_id = $1",
+    )
+    .bind(alice.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("account.created is audited");
+    assert_eq!(
+        account_created_count(db.pool(), alice.id).await,
+        1,
+        "exactly one account.created"
+    );
+    assert_eq!(details["path"], "cli");
+    assert_eq!(details["active"], true);
+    assert_eq!(details["by"], "operator");
 }
 
 #[tokio::test]
@@ -255,6 +285,25 @@ async fn user_create_blocked_and_without_a_password() {
     );
     assert!(!password_verifies(db.pool(), "cli_bob", "").await);
 
+    let details: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM security_audit_log WHERE kind = 'account.created' AND user_id = $1",
+    )
+    .bind(bob.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("account.created is audited");
+    assert_eq!(
+        account_created_count(db.pool(), bob.id).await,
+        1,
+        "exactly one account.created"
+    );
+    assert_eq!(details["path"], "cli");
+    assert_eq!(
+        details["active"], false,
+        "--blocked starts the account inactive"
+    );
+    assert_eq!(details["by"], "operator");
+
     // The reset the command points at is what lets it log in.
     let reset = run(
         &db.url(),
@@ -277,6 +326,16 @@ async fn user_create_refuses_what_the_admin_form_refuses() {
     .await;
     assert_eq!(first.code, Some(0), "{}", first.all());
     let before = user_count(db.pool()).await;
+    let events_before: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM security_audit_log WHERE kind = 'account.created'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        events_before, 1,
+        "this database's one account, created once, has one account.created"
+    );
 
     // (args, stdin, what the message must say)
     let cases: Vec<(Vec<&str>, String, &str)> = vec![
@@ -289,21 +348,6 @@ async fn user_create_refuses_what_the_admin_form_refuses() {
             vec!["user", "create", "cli_dave", "--mail", "Carol@Example.com"],
             format!("{PASSWORD}\n"),
             "Email 'Carol@Example.com' is already in use.",
-        ),
-        (
-            vec!["user", "create", "cli_dave"],
-            format!("{PASSWORD}\n"),
-            "Email is required.",
-        ),
-        (
-            vec!["user", "create", "cli_dave", "--mail", ""],
-            format!("{PASSWORD}\n"),
-            "Email is required.",
-        ),
-        (
-            vec!["user", "create", "cli_dave", "--mail", "   "],
-            format!("{PASSWORD}\n"),
-            "Email is required.",
         ),
         (
             vec!["user", "create", "cli_dave", "--mail", "dave@example.com"],
@@ -338,16 +382,21 @@ async fn user_create_refuses_what_the_admin_form_refuses() {
             ran.all()
         );
         assert!(!ran.all().contains(PASSWORD), "{}", ran.all());
-        assert!(
-            says != "Email is required." || !ran.stderr.contains("already in use"),
-            "an empty address is missing, not taken:\n{}",
-            ran.all()
-        );
     }
     assert_eq!(
         user_count(db.pool()).await,
         before,
         "a refused create writes nothing"
+    );
+    let events_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM security_audit_log WHERE kind = 'account.created'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        events_before, events_after,
+        "a refused create writes no account.created event either"
     );
 }
 
@@ -377,6 +426,11 @@ impl Server {
             // explain a fresh read inside this test.
             .env("CACHE_TTL", "3600")
             .env("CACHE_TTL_ITEMS", "3600")
+            // Every server here is reached from 127.0.0.1 and the tests run at
+            // once, so the per-address sign-in bucket (which counts the
+            // installer's site step) would refuse one test for another's
+            // posts. The account lockout is unaffected.
+            .env("TROVATO_RATE_LIMIT_LOGIN", "1000")
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -413,6 +467,91 @@ impl Server {
         let (status, body) = self.get(path).await.expect("server answers");
         assert_eq!(status, 200, "GET {path}:\n{body}");
         body
+    }
+
+    /// Submit the form served at `path` as a browser would: GET it for its
+    /// `_token`, its `_form_build_id` and the session cookie holding the
+    /// token, then POST `fields` with them, following no redirect, so the
+    /// caller reads the status the handler itself answered with.
+    async fn post_form(&self, path: &str, fields: &[(&str, &str)]) -> u16 {
+        let (hidden, cookies) = self.form(path, "").await;
+        self.submit(path, &cookies, &hidden, fields).await
+    }
+
+    /// GET the form at `path` with `cookies`: its hidden `_token` and
+    /// `_form_build_id`, as the pairs a browser posts back (those it has),
+    /// and the cookies to send back, updated by any the answer set. The
+    /// session cookie is `Secure`, which a cookie store would not send back
+    /// over plain HTTP, so it is carried by hand.
+    async fn form(&self, path: &str, cookies: &str) -> (Vec<(String, String)>, String) {
+        let page = http()
+            .get(format!("{}{path}", self.base))
+            .header("cookie", cookies)
+            .send()
+            .await
+            .expect("get the form");
+        let set: Vec<String> = page
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .map(str::to_string)
+            .collect();
+        let jar = if set.is_empty() {
+            cookies.to_string()
+        } else {
+            set.join("; ")
+        };
+        let html = page.text().await.expect("the form's body");
+        let hidden = ["_token", "_form_build_id"]
+            .into_iter()
+            .filter_map(|name| {
+                let marker = format!("name=\"{name}\" value=\"");
+                let value = html
+                    .find(&marker)
+                    .map(|at| &html[at + marker.len()..])
+                    .and_then(|rest| rest.split('"').next())?;
+                Some((name.to_string(), value.to_string()))
+            })
+            .collect();
+        (hidden, jar)
+    }
+
+    /// POST `fields` and the form's `hidden` fields to `path` with
+    /// `cookies`, following no redirect.
+    async fn submit(
+        &self,
+        path: &str,
+        cookies: &str,
+        hidden: &[(String, String)],
+        fields: &[(&str, &str)],
+    ) -> u16 {
+        self.submit_page(path, cookies, hidden, fields).await.0
+    }
+
+    /// [`Self::submit`], with the page the server answered.
+    async fn submit_page(
+        &self,
+        path: &str,
+        cookies: &str,
+        hidden: &[(String, String)],
+        fields: &[(&str, &str)],
+    ) -> (u16, String) {
+        let mut body: Vec<(&str, &str)> = hidden
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        body.extend_from_slice(fields);
+        let answer = http()
+            .post(format!("{}{path}", self.base))
+            .header("cookie", cookies)
+            .form(&body)
+            .send()
+            .await
+            .expect("post");
+        let status = answer.status().as_u16();
+        (status, answer.text().await.unwrap_or_default())
     }
 
     async fn stop(mut self) {
@@ -609,6 +748,379 @@ async fn cache_clear_drops_the_shared_search_settings() {
     // Leave no copy of this scratch site's settings for another test to read.
     let ran = run(&db.url(), &["cache", "clear", "--kind", "site_config"], "").await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
+}
+
+// =============================================================================
+// The installer's admin-account step, against a running server
+// =============================================================================
+
+/// `POST /install/admin` makes the site's first account exactly as the admin
+/// "Add user" form and `trovato user create` do, down to the security event:
+/// one `account.created` naming the installer as the path, the account
+/// starting active, and no authenticated operator to name (no site has run
+/// yet), so `details.by` says `"operator"`.
+#[tokio::test]
+async fn installer_admin_step_audits_account_created() {
+    let db = migrated("cli_installer").await;
+    let server = Server::start(&db.url()).await;
+
+    let status = server
+        .post_form(
+            "/install/admin",
+            &[
+                ("username", "installer_admin"),
+                ("email", "installer_admin@example.com"),
+                ("password", PASSWORD),
+                ("password_confirm", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303, "the installer must accept the admin form");
+
+    let admin = account(db.pool(), "installer_admin")
+        .await
+        .expect("the installer's admin account exists");
+    assert_eq!(admin.status, 1);
+    assert!(admin.is_admin);
+
+    let details: serde_json::Value = sqlx::query_scalar(
+        "SELECT details FROM security_audit_log WHERE kind = 'account.created' AND user_id = $1",
+    )
+    .bind(admin.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("account.created is audited");
+    assert_eq!(
+        account_created_count(db.pool(), admin.id).await,
+        1,
+        "exactly one account.created"
+    );
+    assert_eq!(details["path"], "installer");
+    assert_eq!(details["active"], true);
+    assert_eq!(details["by"], "operator");
+
+    server.stop().await;
+}
+
+/// The installer's forms carry a CSRF token and refuse a post without it, and
+/// the site step, which finishes the installation, belongs to the session that
+/// created the administrator: another session is asked to sign in as that
+/// administrator first (B83b).
+#[tokio::test]
+async fn installer_forms_check_csrf_and_the_site_step_belongs_to_the_admin() {
+    let db = migrated("cli_installer_csrf").await;
+    let server = Server::start(&db.url()).await;
+    let admin_fields = [
+        ("username", "installer_csrf"),
+        ("email", "installer_csrf@example.com"),
+        ("password", PASSWORD),
+        ("password_confirm", PASSWORD),
+    ];
+
+    // No token: refused, and nothing written.
+    let status = server
+        .submit("/install/admin", "", &[], &admin_fields)
+        .await;
+    assert_eq!(status, 400, "an admin post without a token is refused");
+    assert!(
+        account(db.pool(), "installer_csrf").await.is_none(),
+        "a refused post creates no account"
+    );
+
+    // The forms are built by the form pipeline (B83c): the token without the
+    // form's build id is refused as expired, and nothing written either.
+    let (hidden, owner) = server.form("/install/admin", "").await;
+    let token_only: Vec<(String, String)> = hidden
+        .iter()
+        .filter(|(k, _)| k == "_token")
+        .cloned()
+        .collect();
+    assert_eq!(token_only.len(), 1, "the admin form carries a _token");
+    let status = server
+        .submit("/install/admin", &owner, &token_only, &admin_fields)
+        .await;
+    assert_eq!(status, 400, "a post without _form_build_id is refused");
+    assert!(account(db.pool(), "installer_csrf").await.is_none());
+
+    // A mismatched confirmation is shown again, the message on its field.
+    let (hidden, owner) = server.form("/install/admin", &owner).await;
+    let (status, page) = server
+        .submit_page(
+            "/install/admin",
+            &owner,
+            &hidden,
+            &[
+                ("username", "installer_csrf"),
+                ("email", "installer_csrf@example.com"),
+                ("password", PASSWORD),
+                ("password_confirm", "not-the-same-password"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "the form is shown again with its error");
+    assert!(page.contains(r#"<form id="install_admin_form""#), "{page}");
+    assert!(page.contains("Passwords do not match"), "{page}");
+    assert!(
+        page.contains(r#"id="password_confirm""#) && page.contains(r#"aria-invalid="true""#),
+        "the confirmation field is marked invalid: {page}"
+    );
+    assert!(
+        page.contains(r#"value="installer_csrf""#)
+            && page.contains(r#"value="installer_csrf@example.com""#),
+        "the name and address come back as typed: {page}"
+    );
+    assert!(
+        !page.contains("not-the-same-password"),
+        "a password is never shown again"
+    );
+    assert!(account(db.pool(), "installer_csrf").await.is_none());
+
+    // The browser that creates the administrator.
+    let (token, owner) = server.form("/install/admin", &owner).await;
+    assert!(
+        token.iter().any(|(k, _)| k == "_form_build_id"),
+        "the admin form is a pipeline form"
+    );
+    let status = server
+        .submit("/install/admin", &owner, &token, &admin_fields)
+        .await;
+    assert_eq!(status, 303, "the admin form as served is accepted");
+
+    // A second browser reaching the site step is asked to sign in, and is
+    // refused without the administrator's password.
+    let (token, stranger) = server.form("/install/site", "").await;
+    let (_, page) = server.get("/install/site").await.unwrap();
+    assert!(
+        page.contains("name=\"admin_name\""),
+        "another session is asked for the administrator"
+    );
+    let (status, page) = server
+        .submit_page(
+            "/install/site",
+            &stranger,
+            &token,
+            &[
+                ("site_name", "Hijacked"),
+                ("site_slogan", "Kept slogan"),
+                ("admin_name", "installer_csrf"),
+            ],
+        )
+        .await;
+    assert_eq!(status, 200, "the form is shown again with its error");
+    assert!(
+        page.contains(r#"value="Hijacked""#)
+            && page.contains(r#"value="Kept slogan""#)
+            && page.contains(r#"value="installer_csrf""#),
+        "the site fields come back as typed: {page}"
+    );
+    assert!(
+        !trovato_kernel::models::SiteConfig::is_installed(db.pool())
+            .await
+            .unwrap(),
+        "a stranger cannot finish the installation"
+    );
+
+    // The session that created the administrator finishes it, no sign in.
+    let (token, owner) = server.form("/install/site", &owner).await;
+    let status = server
+        .submit(
+            "/install/site",
+            &owner,
+            &token,
+            &[("site_name", "Installed")],
+        )
+        .await;
+    assert_eq!(
+        status, 303,
+        "the administrator's session finishes the install"
+    );
+    assert!(
+        trovato_kernel::models::SiteConfig::is_installed(db.pool())
+            .await
+            .unwrap()
+    );
+
+    server.stop().await;
+}
+
+/// A name unique to this run, so a lockout left in the shared Redis by an
+/// earlier run cannot reach this one.
+fn unique_name(prefix: &str) -> String {
+    format!("{prefix}_{}", &Uuid::now_v7().simple().to_string()[24..])
+}
+
+/// The number of administrators, the anonymous account aside.
+async fn admin_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE is_admin AND id != '00000000-0000-0000-0000-000000000000'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Submissions of the administrator form that arrive together create one
+/// administrator, not one each: hashing the password leaves a wide gap
+/// between seeing no administrator and writing one.
+#[tokio::test]
+async fn concurrent_installer_admin_submissions_create_one_administrator() {
+    let db = migrated("cli_installer_race").await;
+    let server = Server::start(&db.url()).await;
+
+    let submit = |n: usize| {
+        let server = &server;
+        async move {
+            let name = unique_name(&format!("racer{n}"));
+            let mail = format!("{name}@example.com");
+            let (token, cookies) = server.form("/install/admin", "").await;
+            server
+                .submit(
+                    "/install/admin",
+                    &cookies,
+                    &token,
+                    &[
+                        ("username", name.as_str()),
+                        ("email", mail.as_str()),
+                        ("password", PASSWORD),
+                        ("password_confirm", PASSWORD),
+                    ],
+                )
+                .await
+        }
+    };
+    let statuses = tokio::join!(
+        submit(0),
+        submit(1),
+        submit(2),
+        submit(3),
+        submit(4),
+        submit(5)
+    );
+    for status in [
+        statuses.0, statuses.1, statuses.2, statuses.3, statuses.4, statuses.5,
+    ] {
+        assert_eq!(status, 303, "every submission goes on to the site step");
+    }
+    assert_eq!(
+        admin_count(db.pool()).await,
+        1,
+        "concurrent submissions create exactly one administrator"
+    );
+
+    server.stop().await;
+}
+
+/// A session that did not create the administrator finishes the installation
+/// by signing in as them on the site form: a wrong password is refused, the
+/// right one is accepted. Wrong passwords count toward the same lockout as the
+/// sign-in form, so after five, even the right one is refused for a while.
+#[tokio::test]
+async fn the_installer_site_step_signs_in_another_session_under_the_lockout() {
+    let db = migrated("cli_installer_signin").await;
+    let server = Server::start(&db.url()).await;
+    let name = unique_name("inst_admin");
+    let mail = format!("{name}@example.com");
+    let status = server
+        .post_form(
+            "/install/admin",
+            &[
+                ("username", name.as_str()),
+                ("email", mail.as_str()),
+                ("password", PASSWORD),
+                ("password_confirm", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303);
+
+    let attempt = |password: &'static str| {
+        let (server, name) = (&server, name.clone());
+        async move {
+            let (token, cookies) = server.form("/install/site", "").await;
+            server
+                .submit(
+                    "/install/site",
+                    &cookies,
+                    &token,
+                    &[
+                        ("site_name", "Signed in"),
+                        ("admin_name", name.as_str()),
+                        ("admin_password", password),
+                    ],
+                )
+                .await
+        }
+    };
+    let installed = || async {
+        trovato_kernel::models::SiteConfig::is_installed(db.pool())
+            .await
+            .unwrap()
+    };
+
+    // A wrong password is refused, and an administrator who knows theirs
+    // finishes from any browser.
+    assert_eq!(attempt("not-the-password").await, 200);
+    assert!(!installed().await, "a wrong password does not finish");
+    assert_eq!(attempt(PASSWORD).await, 303, "the right password finishes");
+    assert!(installed().await);
+    server.stop().await;
+
+    // A second site, where the password is guessed instead.
+    let db = migrated("cli_installer_lockout").await;
+    let server = Server::start(&db.url()).await;
+    let name = unique_name("inst_locked");
+    let mail = format!("{name}@example.com");
+    let status = server
+        .post_form(
+            "/install/admin",
+            &[
+                ("username", name.as_str()),
+                ("email", mail.as_str()),
+                ("password", PASSWORD),
+                ("password_confirm", PASSWORD),
+            ],
+        )
+        .await;
+    assert_eq!(status, 303);
+    let attempt = |password: &'static str| {
+        let (server, name) = (&server, name.clone());
+        async move {
+            let (token, cookies) = server.form("/install/site", "").await;
+            server
+                .submit(
+                    "/install/site",
+                    &cookies,
+                    &token,
+                    &[
+                        ("site_name", "Guessed"),
+                        ("admin_name", name.as_str()),
+                        ("admin_password", password),
+                    ],
+                )
+                .await
+        }
+    };
+    for guess in [
+        "guess-one",
+        "guess-two",
+        "guess-three",
+        "guess-four",
+        "guess-five",
+    ] {
+        assert_eq!(attempt(guess).await, 200, "a wrong guess is refused");
+    }
+    assert_eq!(
+        attempt(PASSWORD).await,
+        200,
+        "after five wrong guesses even the right password is refused"
+    );
+    assert!(
+        !trovato_kernel::models::SiteConfig::is_installed(db.pool())
+            .await
+            .unwrap(),
+        "the locked out guesser did not finish the installation"
+    );
+    server.stop().await;
 }
 
 /// A grant that fails after the account is written (here a trigger refusing one
@@ -993,4 +1505,392 @@ mod interrupted_password_prompt {
         )
         .await;
     }
+}
+
+// =============================================================================
+// trovato mail (B341)
+// =============================================================================
+
+/// `trovato mail limits` sets, merges and clears one blog's own limits in
+/// the place the mail workers read them, and leaves the rest of the blog's
+/// data alone; an unknown blog is refused.
+#[tokio::test]
+async fn mail_limits_set_merge_and_clear_a_blogs_own_limits() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_limits").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Blog', 'cli_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"theme": "kept"}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(
+        &db.url(),
+        &[
+            "mail", "limits", "cli_blog", "--hourly", "200", "--daily", "1000",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("200 (this blog's own)"),
+        "{}",
+        ran.all()
+    );
+    let want = BlogMailLimits {
+        hourly: Some(200),
+        daily: Some(1000),
+        transactional_hourly: None,
+    };
+    assert_eq!(blog_mail_limits(db.pool(), tenant).await.unwrap(), want);
+
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "cli_blog", "--transactional-hourly", "0"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            transactional_hourly: Some(0),
+            ..want
+        },
+        "a limit not given keeps what the blog had"
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message = 'blog mail limits saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 2);
+
+    let ran = run(&db.url(), &["mail", "limits", "cli_blog", "--clear"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("(network default)"), "{}", ran.all());
+    let data: serde_json::Value = sqlx::query_scalar("SELECT data FROM tenant WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"theme": "kept"}),
+        "only mail_limits went"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "no_such_blog", "--hourly", "1"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stderr.contains("no blog"), "{}", ran.all());
+}
+
+/// `trovato mail suppress` and `unsuppress` change the list the workers
+/// check before every send; a malformed address is refused.
+#[tokio::test]
+async fn mail_suppress_and_unsuppress_change_the_suppression_list() {
+    let db = migrated("cli_mail_suppress").await;
+    let reason = |pool: PgPool| async move {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT reason, detail FROM mail_suppression WHERE address = 'someone@example.com'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+
+    let ran = run(
+        &db.url(),
+        &[
+            "mail",
+            "suppress",
+            "Someone@Example.com",
+            "--detail",
+            "ticket 123",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        reason(db.pool().clone()).await,
+        Some(("manual".to_string(), Some("ticket 123".to_string()))),
+        "stored lower case, as the workers compare it"
+    );
+    let ran = run(&db.url(), &["mail", "suppress", "someone@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("already"), "{}", ran.all());
+
+    let ran = run(&db.url(), &["mail", "suppress", "not an address"], "").await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "unsuppress", "someone@example.com"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    assert_eq!(reason(db.pool().clone()).await, None);
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message LIKE 'mail address %suppressed'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 2, "one suppress and one unsuppress");
+}
+
+/// A complaint stops bulk mail only; `suppress` on such an address widens it
+/// to all mail, and `suppressed` says why an address is on the list. A note
+/// with a control character is refused. The site log keeps the address
+/// masked.
+#[tokio::test]
+async fn mail_suppress_widens_a_complaint_and_suppressed_reads_the_list() {
+    let db = migrated("cli_mail_widen").await;
+    sqlx::query(
+        "INSERT INTO mail_suppression (address, reason) VALUES ('fan@example.com', 'complaint')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("complaint"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppress", "FAN@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("any mail now"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "nobody@example.com"], "").await;
+    assert!(ran.stdout.contains("is not suppressed"), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "suppress", "x@example.com", "--detail", "a\u{7}b"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let logged: Vec<String> = sqlx::query_scalar(
+        "SELECT context::text FROM system_log WHERE message = 'mail address suppressed'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("F***@example.com"), "masked: {logged:?}");
+}
+
+/// Limits written by hand before B341 are read key by key, as the workers
+/// read them, so a merge keeps a good key beside a bad one; with no blog
+/// named, `limits` lists the blogs.
+#[tokio::test]
+async fn mail_limits_merge_keeps_a_hand_written_limit() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_legacy").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Old blog', 'old_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"mail_limits": {"hourly": 200, "daily": "1000"}}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "old_blog", "--transactional-hourly", "5"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            hourly: Some(200),
+            daily: None,
+            transactional_hourly: Some(5)
+        },
+        "the enforced hourly limit survives; the unreadable daily one was never enforced"
+    );
+    let ran = run(&db.url(), &["mail", "limits"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("old_blog  (Old blog)"), "{}", ran.all());
+}
+
+// =============================================================================
+// trovato queue-runner (B341)
+// =============================================================================
+
+/// The resident queue runner's setting, as the kernel reads it.
+async fn queue_runner_config(pool: &PgPool) -> trovato_kernel::cron::QueueRunnerConfig {
+    trovato_kernel::models::SiteConfig::get(pool, "queue_runner")
+        .await
+        .unwrap()
+        .map(|v| serde_json::from_value(v).unwrap())
+        .unwrap_or_default()
+}
+
+/// `trovato queue-runner enable` and `disable` change the setting the
+/// kernel reads at boot and on every cron run, with no SQL, and write the
+/// change to the site log as the cron report's form does. A value out of
+/// range is refused and changes nothing.
+#[tokio::test]
+async fn queue_runner_enable_and_disable_change_the_kernels_setting() {
+    let db = migrated("cli_queue_runner").await;
+    assert!(
+        !queue_runner_config(db.pool()).await.enabled,
+        "off by default"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "2"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(config.enabled, "{}", ran.all());
+    assert_eq!(config.poll_interval_secs, 2);
+    assert!(
+        ran.stdout.contains("restart"),
+        "says a restart starts it: {}",
+        ran.all()
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' \
+         AND message = 'queue runner setting saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 1, "the change is in the site log");
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "0"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "0 is refused: {}", ran.all());
+    assert!(ran.stderr.contains("1 to 3600"), "{}", ran.all());
+    assert_eq!(queue_runner_config(db.pool()).await.poll_interval_secs, 2);
+
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(config.poll_interval_secs, 2, "disable keeps the interval");
+
+    let ran = run(&db.url(), &["queue-runner", "show"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("off"), "{}", ran.all());
+}
+
+/// One cron run on `cron`, waiting out a run another test holds the shared
+/// cron lock for.
+async fn cron_tasks(cron: &trovato_kernel::cron::CronService) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match cron.run().await {
+            trovato_kernel::cron::CronResult::Completed { tasks_run, .. } => return tasks_run,
+            other if Instant::now() > deadline => panic!("cron never ran: {other:?}"),
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// B341: with the setting on, cron hands draining over only once a runner is
+/// running in its own process. Switched on and not yet started, which is
+/// every server between the save and its restart, cron keeps draining.
+#[tokio::test]
+async fn cron_drains_until_its_own_runner_is_running() {
+    use std::sync::Arc;
+    use trovato_kernel::cron::{CronService, QUEUE_DRAIN_LEFT_TO_RUNNER, QueueRunnerConfig};
+
+    let db = migrated("cron_runner_handoff").await;
+    let cron = Arc::new(CronService::new(
+        redis::Client::open(trovato_test_utils::env::redis_url()).unwrap(),
+        db.pool().clone(),
+    ));
+    trovato_kernel::cron::save_queue_runner_config(
+        db.pool(),
+        &QueueRunnerConfig {
+            enabled: true,
+            poll_interval_secs: 1,
+        },
+    )
+    .await
+    .unwrap();
+
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        !tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "switched on but no runner started: cron must still drain: {tasks:?}"
+    );
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(cron.clone().run_queue_runner(token.clone()));
+    let started = Instant::now();
+    while !cron.queue_runner_running() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the runner never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "with this process's runner running, cron leaves draining to it: {tasks:?}"
+    );
+
+    token.cancel();
+    runner.await.unwrap();
+    assert!(
+        !cron.queue_runner_running(),
+        "a stopped runner hands draining back"
+    );
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        !tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "{tasks:?}"
+    );
+}
+
+/// A cycle stored before B341 outside today's range (0 was taken, and ran as
+/// 1) still loads, so `disable` is not refused for it.
+#[tokio::test]
+async fn queue_runner_disable_works_with_a_legacy_cycle() {
+    let db = migrated("cli_queue_runner_legacy").await;
+    trovato_kernel::models::SiteConfig::set(
+        db.pool(),
+        "queue_runner",
+        serde_json::json!({"enabled": true, "poll_interval_secs": 0}),
+    )
+    .await
+    .unwrap();
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(
+        config.poll_interval_secs, 1,
+        "read as the nearest allowed cycle"
+    );
 }

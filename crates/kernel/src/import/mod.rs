@@ -13,6 +13,7 @@
 
 mod alias;
 mod comment;
+mod file;
 mod item;
 mod record;
 mod tile;
@@ -119,6 +120,14 @@ pub(crate) struct Run<'a> {
     pub(crate) default_language: String,
     /// Every text format: the importer writes as an administrator would.
     pub(crate) formats: Vec<String>,
+    /// Security events for the accounts this run creates or changes, written
+    /// in the run's transaction just before it commits: the run's changes
+    /// and their events commit together, and a run that rolls back (a later
+    /// record failing, or `dry_run`) leaves no record claiming it happened.
+    pub(crate) security_events: Vec<crate::audit::SecurityEvent>,
+    /// `(user, role)` grants this run made, recorded as `user.roles_changed`
+    /// in the same transaction, as `trovato user role-add` records one.
+    pub(crate) role_grants: Vec<(Uuid, Uuid)>,
 }
 
 /// What became of one record.
@@ -152,6 +161,8 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             .context("failed to start the import")?,
         default_language,
         formats: crate::content::submission::permitted_text_formats(&operator),
+        security_events: Vec::new(),
+        role_grants: Vec::new(),
     };
     let mut report = ImportReport {
         dry_run,
@@ -190,10 +201,41 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             .context("failed to end the import")?;
         return Ok(report);
     }
+    // The run's security events go in its own transaction: an import whose
+    // events cannot be written does not happen.
+    state
+        .audit_trail()
+        .security_all_in(&mut run.tx, std::mem::take(&mut run.security_events))
+        .await
+        .context("failed to record the import's security events")?;
+    let mut grants = Vec::new();
+    for (user_id, role_id) in std::mem::take(&mut run.role_grants) {
+        let name = crate::services::role::membership_event_in(
+            state.audit_trail(),
+            &mut run.tx,
+            user_id,
+            role_id,
+            "added",
+        )
+        .await
+        .context("failed to record an imported role grant")?;
+        grants.push((user_id, role_id, name));
+    }
     run.tx
         .commit()
         .await
         .context("failed to commit the import")?;
+
+    for (user_id, role_id, name) in grants {
+        crate::services::role::record_membership(
+            state.audit_trail(),
+            user_id,
+            role_id,
+            &name,
+            "added",
+        )
+        .await;
+    }
 
     let summary: BTreeMap<&str, serde_json::Value> = report
         .counts
@@ -245,6 +287,7 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::Redirect(r) => alias::import_redirect(run, r).await,
         Record::User(r) => user::import_user(run, r).await,
         Record::Tile(r) => tile::import_tile(run, r).await,
+        Record::File(r) => file::import_file(run, r).await,
     }
 }
 

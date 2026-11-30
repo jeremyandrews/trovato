@@ -5,8 +5,8 @@ every plugin manifest, the plugin API tuple and the Docker tags all carry it,
 and they all move together.
 
 <!-- version:begin -->
-At 0.105.0 the plugin API is `(0, 105)` and every manifest declares
-`api_version = "0.105"`. At 1.0.0 the API becomes `(1, 0)` and every manifest
+At 0.106.0 the plugin API is `(0, 106)` and every manifest declares
+`api_version = "0.106"`. At 1.0.0 the API becomes `(1, 0)` and every manifest
 declares `"1.0"`. There is no case where one of these numbers moves and the
 others do not.
 <!-- version:end -->
@@ -24,7 +24,7 @@ The single source is `[workspace.package]` in the root `Cargo.toml`:
 <!-- version:begin -->
 ```toml
 [workspace.package]
-version = "0.105.0"
+version = "0.106.0"
 ```
 <!-- version:end -->
 
@@ -56,7 +56,7 @@ declared as `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`, where it
 is derived from the crate version rather than written out:
 
 <!-- version:begin -->
-`0.105.0` gives `(0, 105)`.
+`0.106.0` gives `(0, 106)`.
 <!-- version:end -->
 `crates/kernel/src/plugin/mod.rs`.
 
@@ -70,13 +70,13 @@ Plugin API MINOR <= Kernel API MINOR
 ```
 
 <!-- version:begin -->
-With a kernel at API 0.105:
+With a kernel at API 0.106:
 
 | Plugin API | Compatible? | Reason |
 |------------|-------------|--------|
-| 0.105 | Yes | Exact match |
+| 0.106 | Yes | Exact match |
 | 0.42 | Yes | Same major, older minor: the kernel provides everything it asks for |
-| 0.106 | No | Needs host functions this kernel may not export |
+| 0.107 | No | Needs host functions this kernel may not export |
 <!-- version:end -->
 | 1.0 | No | Major version mismatch |
 
@@ -102,6 +102,21 @@ break requires a MAJOR bump plus a written justification.
 The short version: do not break the plugin contract. That the version number
 starts with a zero does not make it negotiable.
 
+What the freeze permits is addition: a new optional field on a
+`#[non_exhaustive]` type that deserializes with a default, a new function in the
+SDK, a new tap a plugin may choose to implement. A plugin built before the
+addition keeps working unchanged. Additions since the last release tag:
+
+| Since | Addition | Where |
+|---|---|---|
+| v0.105.0 | `ApiResponse::form` and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
+| v0.105.0 | `ApiRequest::form_values` and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
+| v0.105.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
+| v0.105.0 | `ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
+
+These ship in the version `[workspace.package]` already names (0.106.0), which
+is ahead of the newest tag, so no version was raised for them.
+
 ## Plugin manifests
 
 Plugins declare both numbers in `.info.toml`:
@@ -110,8 +125,8 @@ Plugins declare both numbers in `.info.toml`:
 ```toml
 name = "my_plugin"
 description = "Example plugin"
-version = "0.105.0"
-api_version = "0.105"
+version = "0.106.0"
+api_version = "0.106"
 ```
 <!-- version:end -->
 

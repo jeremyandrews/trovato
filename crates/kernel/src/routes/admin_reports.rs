@@ -5,12 +5,16 @@
 //! running cron by hand; it takes `administer site`.
 //! `/admin/reports/cron` shows the last cron run (when, on which server, how
 //! long, what it did) and runs cron now, in this process, from a button; it
-//! takes `run cron` or `administer site`.
+//! takes `run cron` or `administer site`. Its two settings, the built-in
+//! scheduler's interval and the resident queue runner (B341), are saved from
+//! forms on the same page and take `administer site` alone.
 //! `/admin/reports/log` pages through `system_log`, filtered by message text,
 //! level and type, and sorted by time, level or type. It takes
 //! `administer site`, as `/cron/status` does, and also opens to
 //! `access site reports`, as Drupal's recent log messages do.
 
+use super::flash;
+use crate::redis_conn::BoundedRedis;
 use std::collections::HashMap;
 
 use axum::extract::{Query, State};
@@ -21,8 +25,12 @@ use serde::Serialize;
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::cron::CronResult;
-use crate::form::{FormElement, FormState, ProcessError};
+use crate::cron::{
+    CRON_INTERVAL_CONFIG_KEY, CronIntervalSource, CronResult, QueueRunnerConfig,
+    save_queue_runner_config,
+};
+use crate::form::{FormElement, FormState, ProcessError, ValidationError};
+use crate::models::SiteConfig;
 use crate::state::AppState;
 use crate::system_log::LogFilter;
 
@@ -38,9 +46,6 @@ const PERMISSION: &str = "administer site";
 /// The site log's own permission, Drupal's: it opens the log and nothing else.
 pub const LOG_PERMISSION: &str = "access site reports";
 
-/// Session key for the cron report's message after Run now.
-const CRON_FLASH_KEY: &str = "cron_report_flash";
-
 /// Either runs cron by hand. `administer site` is what ran it before B161.
 const CRON_PERMISSIONS: &[&str] = &["run cron", PERMISSION];
 
@@ -50,6 +55,14 @@ const LEVELS: &[&str] = &["error", "warn", "info"];
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/reports/cron", get(cron_report).post(run_cron_now))
+        .route(
+            "/admin/reports/cron/scheduler",
+            axum::routing::post(save_scheduler_settings),
+        )
+        .route(
+            "/admin/reports/cron/queue-runner",
+            axum::routing::post(save_queue_runner_settings),
+        )
         .route("/admin/reports/status", get(status_report))
         .route("/admin/reports/log", get(log_report))
         .route("/admin/reports/accessibility", get(accessibility_report))
@@ -76,6 +89,72 @@ fn run_now_form() -> crate::form::Form {
     crate::form::Form::new("cron_run_now_form")
         .action("/admin/reports/cron")
         .element("op", FormElement::submit("Run cron now").weight(0))
+}
+
+/// The scheduler settings form's id.
+const SCHEDULER_FORM_ID: &str = "cron_scheduler_settings_form";
+
+/// The built-in scheduler's one setting, through the forms pipeline.
+fn scheduler_settings_form(interval_secs: u64) -> crate::form::Form {
+    crate::form::Form::new(SCHEDULER_FORM_ID)
+        .action("/admin/reports/cron/scheduler")
+        .element(
+            "interval_secs",
+            FormElement::textfield()
+                .title("Scheduled interval (seconds)")
+                .description(
+                    "How often this server runs cron on its own, with no external caller \
+                     needed. The default is 300 (five minutes); 0 turns the built-in \
+                     scheduler off.",
+                )
+                .default_value(interval_secs.to_string())
+                .attribute("inputmode", "numeric")
+                .required()
+                .weight(0),
+        )
+        .element(
+            "op",
+            FormElement::submit("Save scheduler setting").weight(10),
+        )
+}
+
+/// The queue runner settings form's id and address.
+const QUEUE_RUNNER_FORM_ID: &str = "cron_queue_runner_settings_form";
+const QUEUE_RUNNER_PATH: &str = "/admin/reports/cron/queue-runner";
+
+/// The resident queue runner's two settings, through the forms pipeline.
+fn queue_runner_settings_form(config: &QueueRunnerConfig) -> crate::form::Form {
+    crate::form::Form::new(QUEUE_RUNNER_FORM_ID)
+        .action(QUEUE_RUNNER_PATH)
+        .element(
+            "enabled",
+            FormElement::checkbox()
+                .title("Run the resident queue runner")
+                .description(
+                    "Drains queued jobs on its own short cycle instead of at each cron run. \
+                     Turning it on takes effect when each server next starts, and cron keeps \
+                     draining until then; turning it off, or changing the cycle, takes effect \
+                     at the runner's next pass.",
+                )
+                .default_value(config.enabled)
+                .weight(0),
+        )
+        .element(
+            "poll_interval_secs",
+            FormElement::textfield()
+                .title("Queue runner cycle (seconds)")
+                .description(
+                    "How long the runner waits between passes. From 1 to 3600; the default is 5.",
+                )
+                .default_value(config.poll_interval_secs.to_string())
+                .attribute("inputmode", "numeric")
+                .required()
+                .weight(1),
+        )
+        .element(
+            "op",
+            FormElement::submit("Save queue runner setting").weight(10),
+        )
 }
 
 /// GET /admin/reports/cron
@@ -123,12 +202,84 @@ async fn cron_report(State(state): State<AppState>, session: Session) -> Respons
         }
     };
 
-    let flash: Option<String> = session.remove(CRON_FLASH_KEY).await.ok().flatten();
+    // Changing the schedule is a site configuration decision, not merely
+    // running cron by hand: a viewer holding only `run cron` (B161) sees the
+    // current interval but not an edit form that `save_scheduler_settings`
+    // (gated on `PERMISSION` alone) would refuse anyway.
+    let scheduler_config = state.cron().scheduler_config().await;
+    // With `CRON_INTERVAL_SECS` set the saved setting has no effect, so the
+    // form is not offered; the page says where the interval comes from.
+    let may_configure_scheduler =
+        viewer.can(PERMISSION) && scheduler_config.source != CronIntervalSource::Environment;
+    let scheduler_form_html = if may_configure_scheduler {
+        let mut scheduler_form_state = FormState::new(SCHEDULER_FORM_ID, "");
+        scheduler_form_state.user_id = Some(user.id);
+        match state
+            .forms()
+            .build(
+                scheduler_settings_form(scheduler_config.interval_secs),
+                &session,
+                &super::item_form::tap_state(&state, &viewer),
+                scheduler_form_state,
+            )
+            .await
+            .and_then(|form| text.scope(|| state.theme().render_form(&form)))
+        {
+            Ok(html) => Some(html),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to build the cron scheduler settings form");
+                return render_server_error("The cron report could not be displayed.");
+            }
+        }
+    } else {
+        None
+    };
+
+    // The queue runner's form, on the same terms as the scheduler's: shown
+    // to whoever may save it, the setting alone to a viewer with `run cron`.
+    let queue_runner = state.cron().queue_runner_config().await;
+    let queue_runner_form_html = if viewer.can(PERMISSION) {
+        let mut queue_runner_form_state = FormState::new(QUEUE_RUNNER_FORM_ID, "");
+        queue_runner_form_state.user_id = Some(user.id);
+        match state
+            .forms()
+            .build(
+                queue_runner_settings_form(&queue_runner),
+                &session,
+                &super::item_form::tap_state(&state, &viewer),
+                queue_runner_form_state,
+            )
+            .await
+            .and_then(|form| text.scope(|| state.theme().render_form(&form)))
+        {
+            Ok(html) => Some(html),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to build the queue runner settings form");
+                return render_server_error("The cron report could not be displayed.");
+            }
+        }
+    } else {
+        None
+    };
 
     let mut context = tera::Context::new();
+    context.insert("queue_runner_enabled", &queue_runner.enabled);
+    context.insert(
+        "queue_runner_interval_secs",
+        &queue_runner.poll_interval_secs,
+    );
+    context.insert("queue_runner_running", &state.cron().queue_runner_running());
+    context.insert("queue_runner_form", &queue_runner_form_html);
     context.insert("last_run", &last_run);
     context.insert("run_now_form", &form_html);
-    context.insert("flash", &flash);
+    context.insert("scheduler_enabled", &scheduler_config.enabled());
+    context.insert("scheduler_interval_secs", &scheduler_config.interval_secs);
+    context.insert(
+        "scheduler_from_environment",
+        &(scheduler_config.source == CronIntervalSource::Environment),
+    );
+    context.insert("scheduler_form", &scheduler_form_html);
+    context.insert("may_configure_scheduler", &may_configure_scheduler);
     context.insert("path", "/admin/reports/cron");
     render_admin_template(&state, &viewer, "admin/reports/cron.html", context).await
 }
@@ -145,34 +296,20 @@ async fn run_cron_now(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let viewer = super::helpers::user_context_for(&state, &user).await;
-    match state
-        .forms()
-        .process(
-            posted.get("_form_build_id").unwrap_or_default(),
-            &posted,
-            &session,
-            &super::item_form::tap_state(&state, &viewer),
-            |form_state| {
-                if form_state.form_id == "cron_run_now_form" {
-                    Ok(())
-                } else {
-                    Err(vec![crate::form::ValidationError::form(
-                        crate::form::FORM_EXPIRED,
-                    )])
-                }
-            },
-        )
-        .await
+    let form_state = match super::admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        "cron_run_now_form",
+        Vec::new(),
+    )
+    .await
     {
-        Ok(_) => {}
-        Err(ProcessError::Csrf) => {
-            return render_error("Invalid or expired form token. Please try again.");
-        }
-        Err(ProcessError::Invalid(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
-    }
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
 
     tracing::info!(user_id = %user.id, "cron run from the admin report");
     // On its own task, as `POST /cron/{key}` runs it: a client that leaves
@@ -189,7 +326,172 @@ async fn run_cron_now(
         CronResult::Skipped => "Cron is already running on another server.".to_string(),
         CronResult::Failed(error) => format!("Cron failed: {error}"),
     };
-    let _ = session.insert(CRON_FLASH_KEY, message).await;
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(&session, flash::Level::Status, message).await;
+    Redirect::to("/admin/reports/cron").into_response()
+}
+
+/// POST /admin/reports/cron/scheduler: save the built-in scheduler's interval
+/// (B178), then back to the report.
+async fn save_scheduler_settings(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let (form_state, interval_secs) = match state
+        .forms()
+        .process(
+            posted.get("_form_build_id").unwrap_or_default(),
+            &posted,
+            &session,
+            &super::item_form::tap_state(&state, &viewer),
+            |form_state| {
+                if form_state.form_id != SCHEDULER_FORM_ID {
+                    return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
+                }
+                match posted
+                    .get("interval_secs")
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<u64>()
+                {
+                    Ok(n) => Ok(n),
+                    Err(_) => Err(vec![ValidationError::field(
+                        "interval_secs",
+                        "Enter a whole number of seconds, 0 or more.",
+                    )]),
+                }
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(ProcessError::Csrf) => {
+            return render_error("Invalid or expired form token. Please try again.");
+        }
+        // A value that is not a whole number: say so on the report, where the
+        // form is, rather than calling the form expired.
+        Err(ProcessError::Invalid(errors)) => match errors.iter().find(|e| e.field.is_some()) {
+            Some(error) => {
+                flash::set(&session, flash::Level::Error, error.message.clone()).await;
+                return Redirect::to("/admin/reports/cron").into_response();
+            }
+            None => return super::admin_form::refused(&errors),
+        },
+    };
+
+    if let Err(e) = SiteConfig::set(
+        state.db(),
+        CRON_INTERVAL_CONFIG_KEY,
+        serde_json::json!(interval_secs),
+    )
+    .await
+    {
+        tracing::error!(error = %e, "failed to save the cron scheduler setting");
+        return render_server_error("The scheduler setting could not be saved.");
+    }
+
+    tracing::info!(
+        user_id = %user.id,
+        interval_secs,
+        "built-in cron scheduler setting changed"
+    );
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
+    let message = if interval_secs == 0 {
+        "Built-in cron scheduler turned off.".to_string()
+    } else {
+        format!("Built-in cron scheduler set to run every {interval_secs} seconds.")
+    };
+    flash::set(&session, flash::Level::Status, message).await;
+    Redirect::to("/admin/reports/cron").into_response()
+}
+
+/// POST /admin/reports/cron/queue-runner: save the resident queue runner's
+/// setting (B341), then back to the report.
+async fn save_queue_runner_settings(
+    State(state): State<AppState>,
+    session: Session,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+    let (form_state, config) = match state
+        .forms()
+        .process(
+            posted.get("_form_build_id").unwrap_or_default(),
+            &posted,
+            &session,
+            &super::item_form::tap_state(&state, &viewer),
+            |form_state| {
+                if form_state.form_id != QUEUE_RUNNER_FORM_ID {
+                    return Err(vec![ValidationError::form(crate::form::FORM_EXPIRED)]);
+                }
+                let refused = || {
+                    vec![ValidationError::field(
+                        "poll_interval_secs",
+                        crate::cron::QUEUE_RUNNER_POLL_ERROR,
+                    )]
+                };
+                let poll_interval_secs = posted
+                    .get("poll_interval_secs")
+                    .unwrap_or_default()
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| refused())?;
+                let config = QueueRunnerConfig {
+                    // An unticked checkbox is not submitted at all.
+                    enabled: posted.get("enabled").is_some(),
+                    poll_interval_secs,
+                };
+                config.validate().map_err(|_| refused())?;
+                Ok(config)
+            },
+        )
+        .await
+    {
+        Ok(checked) => checked,
+        Err(ProcessError::Csrf) => {
+            return render_error("Invalid or expired form token. Please try again.");
+        }
+        Err(ProcessError::Invalid(errors)) => match errors.iter().find(|e| e.field.is_some()) {
+            Some(error) => {
+                flash::set(&session, flash::Level::Error, error.message.clone()).await;
+                return Redirect::to("/admin/reports/cron").into_response();
+            }
+            None => return super::admin_form::refused(&errors),
+        },
+    };
+
+    if let Err(e) = save_queue_runner_config(state.db(), &config).await {
+        tracing::error!(error = %e, "failed to save the queue runner setting");
+        return render_server_error("The queue runner setting could not be saved.");
+    }
+
+    tracing::info!(
+        log_type = "config",
+        user_id = %user.id,
+        enabled = config.enabled,
+        poll_interval_secs = config.poll_interval_secs,
+        "queue runner setting saved"
+    );
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
+    let message = if config.enabled && !state.cron().queue_runner_running() {
+        "Queue runner setting saved. Restart each server to start its runner; cron keeps \
+         draining queued jobs until then."
+    } else {
+        "Queue runner setting saved."
+    };
+    flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
 }
 
@@ -259,19 +561,49 @@ async fn log_report(
         .await
         .unwrap_or_default();
 
+    // A level is a fixed word the select translates; a type is data.
+    let level_options: Vec<(String, String)> = LEVELS
+        .iter()
+        .map(|l| ((*l).to_string(), (*l).to_string()))
+        .collect();
+    let type_options: Vec<(String, String)> =
+        types.iter().map(|t| (t.clone(), t.clone())).collect();
+    let list = query.view(total, entries.len(), Some(&sort));
+    let forms = match super::admin_list::render_forms(
+        &state,
+        &session,
+        &user,
+        &list,
+        "/admin/reports/log",
+        "Filter the log",
+        "Message contains",
+        vec![
+            (
+                "level",
+                crate::form::FormElement::select(level_options)
+                    .title("Level")
+                    .placeholder("- Any -")
+                    .default_value(level.unwrap_or_default()),
+            ),
+            (
+                "type",
+                crate::form::FormElement::select(type_options)
+                    .title("Type")
+                    .placeholder("- Any -")
+                    .default_value(log_type.unwrap_or_default()),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
     let mut context = tera::Context::new();
-    context.insert("list", &query.view(total, entries.len(), Some(&sort)));
+    context.insert("list", &list);
+    forms.insert_into(&mut context);
     context.insert("entries", &entries);
-    context.insert("levels", LEVELS);
-    context.insert("types", &types);
-    context.insert("level_filter", &level.unwrap_or_default());
-    context.insert("type_filter", &log_type.unwrap_or_default());
-    // [value, label] pairs for the form macros: a level is a fixed word the
-    // template translates, a type is data.
-    let level_options: Vec<(&str, &str)> = LEVELS.iter().map(|l| (*l, *l)).collect();
-    context.insert("level_options", &level_options);
-    let type_options: Vec<(&str, &str)> = types.iter().map(|t| (t.as_str(), t.as_str())).collect();
-    context.insert("type_options", &type_options);
     context.insert("path", "/admin/reports/log");
     render_admin_template(&state, &viewer, "admin/reports/log.html", context).await
 }
@@ -481,6 +813,7 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
     let (cron_row, last_cron) = cron_requirement(&state).await;
     rows.push(cron_row);
     rows.push(files_requirement(&state).await);
+    rows.push(field_index_requirement(&state).await);
     rows.push(match state.runtime().cookie_secure {
         crate::session::CookieSecure::Never => Requirement::new(
             "Session cookies",
@@ -517,6 +850,37 @@ async fn status_report(State(state): State<AppState>, session: Session) -> Respo
     context.insert("may_run_cron", &may_run_cron(&viewer));
     context.insert("path", "/admin/reports/status");
     render_admin_template(&state, &viewer, "admin/reports/status.html", context).await
+}
+
+/// Whether every field marked "Filterable and sortable" has a ready, valid
+/// index (B207). A field without one still answers, by reading every item of
+/// its type.
+async fn field_index_requirement(state: &AppState) -> Requirement {
+    const TITLE: &str = "Field indexes";
+    match crate::gather::field_index::missing(state.db()).await {
+        Ok(missing) if missing.is_empty() => Requirement::new(TITLE, "All ready", "ok"),
+        Ok(missing) => {
+            let failed = missing.iter().any(|(_, _, s)| s == "failed");
+            let names: Vec<String> = missing
+                .iter()
+                .map(|(t, f, s)| match f.as_str() {
+                    "*" => format!("{t}, several fields at once ({s})"),
+                    "+" => format!("{t}, newest first ({s})"),
+                    _ => format!("{t}.{f} ({s})"),
+                })
+                .collect();
+            if failed {
+                Requirement::new(TITLE, names.join(", "), "error").because(
+                    "Building an index failed. The content type's fields page shows the error; cron tries again after an hour. Listings on these fields read every item of the type until then.",
+                )
+            } else {
+                Requirement::new(TITLE, names.join(", "), "warning").because(
+                    "These indexes are queued or being built. Listings on these fields read every item of the type until they are ready.",
+                )
+            }
+        }
+        Err(_) => Requirement::new(TITLE, "Could not be read", "warning"),
+    }
 }
 
 /// Whether the viewer may run cron by hand.
@@ -582,7 +946,7 @@ async fn database_requirements(state: &AppState) -> Vec<Requirement> {
 async fn redis_requirement(state: &AppState) -> Requirement {
     const TITLE: &str = "Cache server";
     let info: redis::RedisResult<String> = async {
-        let mut conn = state.redis().get_multiplexed_async_connection().await?;
+        let mut conn = state.redis().bounded_connection().await?;
         redis::cmd("INFO")
             .arg("server")
             .query_async(&mut conn)
@@ -644,7 +1008,24 @@ async fn cron_requirement(state: &AppState) -> (Requirement, Option<i64>) {
 async fn files_requirement(state: &AppState) -> Requirement {
     const TITLE: &str = "File system";
     let Some(dir) = state.files().local_dir() else {
-        return Requirement::new(TITLE, "Remote storage", "ok");
+        let storage = state.files().storage();
+        let place = storage.describe();
+        // Bounded: a slow store must not hold the status page.
+        let checked =
+            tokio::time::timeout(std::time::Duration::from_secs(5), storage.check_usable())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!("the store did not answer within 5 seconds"))
+                });
+        return match checked {
+            Ok(()) => Requirement::new(TITLE, format!("Object storage ({place})"), "ok"),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "status report: file store");
+                Requirement::new(TITLE, format!("Not usable ({place})"), "error").because(
+                    "Uploads will fail. Check the S3_* settings and this server's access to the bucket.",
+                )
+            }
+        };
     };
     match crate::file::storage::check_writable(dir).await {
         Ok(()) => Requirement::new(TITLE, format!("Writable ({})", dir.display()), "ok"),

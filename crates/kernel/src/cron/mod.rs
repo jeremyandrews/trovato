@@ -39,6 +39,7 @@ pub use tasks::UpdateCheckConfig;
 pub use queue::{Queue, RedisQueue};
 pub use tasks::CronTasks;
 
+use crate::redis_conn::BoundedRedis;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,6 +54,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::content::ItemService;
 use crate::file::FileService;
+use crate::gather::GatherService;
 use crate::services::ai_provider::AiProviderService;
 use crate::services::ai_token_budget::AiTokenBudgetService;
 use crate::services::embed_index::{
@@ -69,6 +71,9 @@ const HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
 /// Cron lock key in Redis.
 const CRON_LOCK_KEY: &str = "cron:lock";
+
+/// Redis key holding the last completed run ([`LastCronRun`]).
+const CRON_LAST_RUN_KEY: &str = "cron:last_run";
 
 /// Maximum items processed per plugin per drain cycle (P11d fairness cap): one
 /// plugin flooding its queue cannot starve another. Ratified value retained.
@@ -90,7 +95,9 @@ const QUEUE_BACKOFF_BASE_SECS: i64 = 60;
 const QUEUE_BACKOFF_CAP_SECS: i64 = 3600;
 
 /// `site_config` key gating the opt-in resident queue-runner (P11d / D-46).
-const QUEUE_RUNNER_CONFIG_KEY: &str = "queue_runner";
+/// Set on the cron report (`/admin/reports/cron`) or with
+/// `trovato queue-runner` (B341), both through [`save_queue_runner_config`].
+pub const QUEUE_RUNNER_CONFIG_KEY: &str = "queue_runner";
 
 /// Wall-clock budget for one `drain_plugin_queues` pass, checked between
 /// batches.
@@ -123,6 +130,30 @@ const QUEUE_DRAIN_BUDGET_SECS: u64 = 60;
 /// against an unforeseen stall rather than a routine bound: the routine bound is
 /// [`QUEUE_DRAIN_BUDGET_SECS`].
 const MAX_LOCK_RENEWAL_SECS: u64 = 900;
+
+/// Longest one ordinary cron task may run before the run gives up on it and
+/// moves on to the next (B247).
+///
+/// The tasks had no bound of their own. A task waiting on a Redis or a database
+/// that had stopped answering waited for ever, and the run with it: in the
+/// incident behind this, one run sat in `process_queues` for ten hours while its
+/// heartbeat kept the lock alive and every later tick was skipped. Every task
+/// the run starts is now cut off here, logged at warn, recorded as
+/// `<task>:TIMEOUT` the way `tap_cron` already was, and the run carries on and
+/// releases the lock. Half the lock TTL, the same allowance `tap_cron` has
+/// always had: an ordinary task is a bounded batch of deletes or a few queue
+/// pops and finishes in milliseconds to seconds, so this is a backstop, not a
+/// budget anyone is expected to use.
+const CRON_TASK_TIMEOUT_SECS: u64 = LOCK_TTL_SECS / 2;
+
+/// Marks where a cron lock value records when its run took the lock.
+///
+/// The value is `host:pid:uuid:t<unix seconds>`. The owner check compares the whole
+/// value, so the time costs nothing there; it is what lets a run that finds the
+/// lock held say how long the holder has had it. A value without the marker
+/// (written by an older kernel during a rolling deploy) still works as a lock,
+/// it just has no age to report.
+const LOCK_SINCE_MARKER: &str = ":t";
 
 /// Slack allowed when deciding that a failed dispatch ran to its epoch deadline.
 ///
@@ -250,11 +281,11 @@ impl QueueDrainStats {
 /// Resident queue-runner configuration (P11d / D-46 hybrid, opt-in).
 ///
 /// Read from the `queue_runner` `site_config` key. Absent or `enabled = false`
-/// (the default) keeps the external-cron cadence contract unchanged. When
+/// (the default) drains the queue on the cron cadence. When
 /// `enabled = true`, a boot-started background task drains the plugin queue on
 /// its own cadence (`poll_interval_secs`) and the in-request cron drain steps
 /// aside to avoid double-draining.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QueueRunnerConfig {
     /// Whether the resident runner is active. Default `false`.
     #[serde(default)]
@@ -269,12 +300,195 @@ fn default_poll_interval() -> u64 {
     5
 }
 
+/// The poll intervals a save accepts, in seconds: at least one pass a second,
+/// at most one an hour. A longer wait than the cron cadence would make the
+/// runner slower than the default it is there to beat.
+pub const QUEUE_RUNNER_POLL_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+
+/// Why a [`QueueRunnerConfig`] was refused, in the words both the cron report
+/// and `trovato queue-runner` show.
+pub const QUEUE_RUNNER_POLL_ERROR: &str = "Enter a whole number of seconds from 1 to 3600.";
+
+impl QueueRunnerConfig {
+    /// Refuse an interval outside [`QUEUE_RUNNER_POLL_RANGE`].
+    pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if QUEUE_RUNNER_POLL_RANGE.contains(&self.poll_interval_secs) {
+            Ok(())
+        } else {
+            Err(QUEUE_RUNNER_POLL_ERROR)
+        }
+    }
+}
+
+/// Validate and save the resident queue runner's setting: the one write path
+/// for the cron report's form and `trovato queue-runner` (B341).
+///
+/// The cron drain and a running runner read the row on every pass, so
+/// turning the runner off takes effect within one cycle on every server.
+/// Turning it on takes effect when a server starts, since that is when the
+/// runner task is spawned; until then that server's cron keeps draining
+/// ([`CronService::queue_runner_running`]).
+pub async fn save_queue_runner_config(pool: &PgPool, config: &QueueRunnerConfig) -> Result<()> {
+    if let Err(message) = config.validate() {
+        anyhow::bail!("{message}");
+    }
+    crate::models::SiteConfig::set(pool, QUEUE_RUNNER_CONFIG_KEY, serde_json::to_value(config)?)
+        .await
+}
+
+/// The task a cron run lists when it left draining to this process's
+/// resident runner.
+pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident runner";
+
+/// Whether cron leaves draining to the resident runner: only when the setting
+/// is on **and** this process's runner is running. On but not yet started (the
+/// runner is spawned at boot) is cron's to drain, or nobody would.
+fn runner_owns_drain(setting_on: bool, runner_running: bool) -> bool {
+    setting_on && runner_running
+}
+
+/// Load the resident queue runner's setting; [`CronService::queue_runner_config`]
+/// is this on the service's pool.
+///
+/// A cycle outside [`QUEUE_RUNNER_POLL_RANGE`] is read as the nearest end of
+/// it. Before B341 the row was written by hand and any number was taken (0
+/// ran as 1), so a stored value the form would now refuse must still load,
+/// and still save back, or turning the runner off would be refused for a
+/// cycle nobody asked to change.
+pub async fn load_queue_runner_config(pool: &PgPool) -> QueueRunnerConfig {
+    match crate::models::SiteConfig::get(pool, QUEUE_RUNNER_CONFIG_KEY).await {
+        Ok(Some(value)) => {
+            let mut config: QueueRunnerConfig = serde_json::from_value(value).unwrap_or_default();
+            config.poll_interval_secs = config.poll_interval_secs.clamp(
+                *QUEUE_RUNNER_POLL_RANGE.start(),
+                *QUEUE_RUNNER_POLL_RANGE.end(),
+            );
+            config
+        }
+        Ok(None) => QueueRunnerConfig::default(),
+        Err(e) => {
+            warn!(error = %e, "failed to read queue_runner config; runner stays off");
+            QueueRunnerConfig::default()
+        }
+    }
+}
+
 impl Default for QueueRunnerConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             poll_interval_secs: default_poll_interval(),
         }
+    }
+}
+
+/// `site_config` key holding the built-in scheduler's interval, in seconds, as
+/// a bare JSON number (B178). Edited on the cron report (`/admin/reports/cron`).
+pub const CRON_INTERVAL_CONFIG_KEY: &str = "cron_interval_secs";
+
+/// Default built-in scheduler interval, seconds: five minutes, the cadence the
+/// stock sidecar pokers used, and equal to the cron lock TTL, so one lock
+/// comfortably covers a run end to end.
+///
+/// Non-zero on purpose: core has to be fully functional with nothing external
+/// configured, so a freshly installed site publishes scheduled content,
+/// rebuilds its search index and cleans up after itself on its own. A `0`
+/// default would leave a fresh install exactly as silent as it was before the
+/// scheduler existed. Sites that already run an external caller are unaffected
+/// either way: `/cron/{key}` keeps answering, and the lock in
+/// [`CronService::run`] makes a scheduled run and an external poke that land in
+/// the same window skip one another rather than double-run.
+pub const DEFAULT_CRON_INTERVAL_SECS: u64 = 300;
+
+/// The longest the scheduler loop sleeps before rereading its setting, so a
+/// change (an interval shortened from an hour to a minute, or the scheduler
+/// turned back on) applies within a minute without a restart.
+const SCHEDULER_MAX_POLL_SECS: u64 = 60;
+
+/// Where the built-in scheduler's interval came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronIntervalSource {
+    /// No setting saved: [`DEFAULT_CRON_INTERVAL_SECS`].
+    Default,
+    /// The `cron_interval_secs` `site_config` row.
+    SiteConfig,
+    /// The `CRON_INTERVAL_SECS` environment variable, which wins outright.
+    Environment,
+}
+
+/// Built-in scheduler configuration (B178).
+///
+/// `interval_secs == 0` turns the built-in scheduler off: cron then runs on
+/// nothing but a request to `/cron/{key}` or the admin "Run now" control,
+/// exactly as before the scheduler existed. Any other value is how often
+/// [`CronService::run_scheduler`] calls `run` on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CronSchedulerConfig {
+    /// Seconds between scheduled runs; `0` is off.
+    pub interval_secs: u64,
+    /// Where `interval_secs` came from.
+    pub source: CronIntervalSource,
+}
+
+impl Default for CronSchedulerConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: DEFAULT_CRON_INTERVAL_SECS,
+            source: CronIntervalSource::Default,
+        }
+    }
+}
+
+impl CronSchedulerConfig {
+    /// Whether the built-in scheduler calls `run` at all.
+    pub fn enabled(&self) -> bool {
+        self.interval_secs > 0
+    }
+
+    /// Read the interval out of a stored `site_config` value: a JSON number,
+    /// or a string holding one. Anything else is `None`, and the caller falls
+    /// back to the default rather than to off.
+    pub fn interval_from_value(value: &serde_json::Value) -> Option<u64> {
+        match value {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a scheduled run is due, given when the last run anywhere finished.
+///
+/// `last_finished` is the `cron:last_run` timestamp, written by whichever
+/// caller ran last: this server's scheduler, another server's, `/cron/{key}` or
+/// the admin button. A run that finished less than `interval_secs` ago means
+/// cron has already run in this window, so the tick is skipped. That is what
+/// keeps several kernel instances, each with its own scheduler, from running
+/// cron once per instance per interval: together they run it about once per
+/// interval. Both timestamps are whole seconds, and the run's finish is
+/// floored, so a run that finished exactly one interval ago counts as due.
+pub(crate) fn scheduled_run_due(now: i64, last_finished: Option<i64>, interval_secs: u64) -> bool {
+    match last_finished {
+        None => true,
+        Some(finished) => now.saturating_sub(finished) >= interval_secs as i64,
+    }
+}
+
+/// The setting the scheduler loop acts on after a read.
+///
+/// A successful read wins. A failed one keeps the setting last read, so a
+/// database error cannot turn on a scheduler an administrator turned off,
+/// nor change its interval; only a failure before anything was ever read
+/// falls back to the default.
+pub(crate) fn next_scheduler_config(
+    known: Option<CronSchedulerConfig>,
+    read: Result<CronSchedulerConfig>,
+) -> CronSchedulerConfig {
+    match (read, known) {
+        (Ok(cfg), _) => cfg,
+        (Err(_), Some(cfg)) => cfg,
+        (Err(_), None) => CronSchedulerConfig::default(),
     }
 }
 
@@ -779,6 +993,11 @@ pub struct CronService {
     /// world-readable file, so "no access model available" has to mean "publish
     /// nothing".
     items: Option<Arc<ItemService>>,
+    /// The gather service the background dispatch services carry for the
+    /// `query` host interface. `None` only in a harness that builds a
+    /// `CronService` on its own; a `query` call from `tap_cron` or
+    /// `tap_queue_worker` then gets `ERR_NO_SERVICES`.
+    gather: Option<Arc<GatherService>>,
     /// The directory the generated Pagefind index is written to.
     ///
     /// Defaults to `./static/pagefind` so a harness without a `Config` still has
@@ -803,9 +1022,26 @@ pub struct CronService {
     /// An outright override of the in-flight ceiling, ignoring the worker's
     /// budget. `None` in production, where the ceiling is budget + slack.
     job_ceiling: Option<Duration>,
+    /// Bound on each ordinary cron task ([`CRON_TASK_TIMEOUT_SECS`]). A field
+    /// rather than the constant so a test can drive it to a value it can wait
+    /// out.
+    task_timeout: Duration,
     /// Search, whose analytics tables cron prunes once a day. `None` in a
     /// harness that builds a `CronService` on its own.
     search: Option<Arc<crate::search::SearchService>>,
+    /// Process-level override of the built-in scheduler's interval
+    /// (`CRON_INTERVAL_SECS`), set by `apply_runtime_config`. `None`
+    /// in a harness that never calls it, where `site_config` alone decides.
+    scheduler_interval_override: Option<u64>,
+    /// Runs this process's built-in scheduler has completed. Other callers'
+    /// runs are not counted, which is what lets a test tell the scheduler's
+    /// runs apart from cron that other processes run on the same site.
+    scheduled_runs_completed: AtomicU64,
+    /// Whether this process's resident queue runner is running
+    /// ([`Self::run_queue_runner`]). Cron steps aside from draining only when
+    /// it is, so a setting switched on but not yet picked up by a restart
+    /// never leaves queued jobs with nobody draining them (B341).
+    queue_runner_running: std::sync::atomic::AtomicBool,
 }
 
 impl CronService {
@@ -824,6 +1060,7 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             items: None,
+            gather: None,
             pagefind_enabled: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
@@ -831,7 +1068,11 @@ impl CronService {
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
+            task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
             search: None,
+            scheduler_interval_override: None,
+            scheduled_runs_completed: AtomicU64::new(0),
+            queue_runner_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -850,6 +1091,7 @@ impl CronService {
             vector_store: None,
             http: build_http_client(),
             items: None,
+            gather: None,
             pagefind_enabled: false,
             pagefind_output_dir: PathBuf::from("./static/pagefind"),
             rate_limiter: None,
@@ -857,7 +1099,11 @@ impl CronService {
             drain_budget: Duration::from_secs(QUEUE_DRAIN_BUDGET_SECS),
             abandon_slack: JOB_ABANDON_SLACK,
             job_ceiling: None,
+            task_timeout: Duration::from_secs(CRON_TASK_TIMEOUT_SECS),
             search: None,
+            scheduler_interval_override: None,
+            scheduled_runs_completed: AtomicU64::new(0),
+            queue_runner_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -890,6 +1136,49 @@ impl CronService {
     /// deadline can never do.
     pub fn set_job_ceiling(&mut self, ceiling: Duration) {
         self.job_ceiling = Some(ceiling);
+    }
+
+    /// Override the bound on each ordinary cron task.
+    ///
+    /// The default is `CRON_TASK_TIMEOUT_SECS`. Tests lower it so a task stuck
+    /// on a Redis that never answers is cut off in a second, not minutes.
+    pub fn set_task_timeout(&mut self, timeout: Duration) {
+        self.task_timeout = timeout;
+    }
+
+    /// Point the cron tasks' Redis queue (`email:send`, `search:reindex`) at
+    /// `redis`, leaving the lock and everything else on the client the service
+    /// was built with.
+    ///
+    /// Only tests use this: it is how a run is given a queue that never answers
+    /// while its lock still works.
+    pub fn set_queue_redis(&mut self, redis: RedisClient) {
+        let queue = Arc::new(RedisQueue::new(redis));
+        self.tasks.set_queue(queue.clone());
+        self.queue = queue;
+    }
+
+    /// The outer bound on one queue drain inside a cron run.
+    ///
+    /// A drain already stops starting batches after `drain_budget`, and waits on
+    /// the batch in flight for at most the in-flight ceiling (a worker's epoch
+    /// budget plus `abandon_slack`, or the test override). What it did not bound
+    /// is everything around those: the claims, the reaping, the bookkeeping, all
+    /// of them Redis or database calls. This is the sum of the two bounds the
+    /// drain enforces itself, plus one ordinary task's allowance for the rest,
+    /// so it only fires when the drain is stuck somewhere its own bounds do not
+    /// reach. Work cut off here is not lost: its rows stay claimed until their
+    /// lease runs out and are claimed again on a later cycle.
+    fn drain_timeout(&self) -> Duration {
+        let worker_budget = self
+            .tap_dispatcher
+            .as_ref()
+            .map(|d| d.runtime().limits().background_tap_epoch_deadline_secs)
+            .unwrap_or(0);
+        let in_flight = self
+            .job_ceiling
+            .unwrap_or(Duration::from_secs(worker_budget) + self.abandon_slack);
+        self.drain_budget + in_flight + self.task_timeout
     }
 
     pub fn set_rate_limiter(&mut self, limiter: Arc<crate::middleware::RateLimiter>) {
@@ -945,6 +1234,15 @@ impl CronService {
         self.items = Some(items);
     }
 
+    /// Set the gather service `tap_cron` and `tap_queue_worker` reach the
+    /// `query` host interface with.
+    ///
+    /// Wired from `AppState`, which owns the one `GatherService` request
+    /// dispatch already binds, so a background read runs the same seam.
+    pub fn set_gather_service(&mut self, gather: Arc<GatherService>) {
+        self.gather = Some(gather);
+    }
+
     /// Wire in search, so cron prunes its analytics past the retention window.
     pub fn set_search_service(&mut self, search: Arc<crate::search::SearchService>) {
         self.search = Some(search);
@@ -982,6 +1280,7 @@ impl CronService {
                 }
             }));
         self.pagefind_output_dir = runtime.pagefind_output_dir.clone();
+        self.scheduler_interval_override = runtime.cron_interval_override;
     }
 
     /// Set optional plugin services for cron tasks.
@@ -1008,13 +1307,30 @@ impl CronService {
     /// Acquires a distributed lock before running to ensure only one
     /// instance executes cron at a time.
     pub async fn run(&self) -> CronResult {
+        self.run_with(None).await
+    }
+
+    /// Run all cron tasks unless a run finished less than `interval_secs` ago
+    /// (B178): the built-in scheduler's entry point.
+    ///
+    /// The scheduler decides a run is due before it calls this, but two
+    /// servers can both read the same old `cron:last_run`, both decide, and
+    /// then take the lock one after the other, the second one running cron
+    /// again right after the first. So the check is repeated here, after the
+    /// lock is held, where no other run can finish in between: a run that is
+    /// no longer due gives the lock back and is reported as skipped.
+    pub async fn run_if_due(&self, interval_secs: u64) -> CronResult {
+        self.run_with(Some(interval_secs)).await
+    }
+
+    async fn run_with(&self, due_after_secs: Option<u64>) -> CronResult {
         let start = std::time::Instant::now();
 
         // Try to acquire lock
         let lock_value = match self.acquire_lock().await {
             Ok(Some(v)) => v,
             Ok(None) => {
-                debug!("cron lock held by another instance, skipping");
+                self.report_held_lock().await;
                 return CronResult::Skipped;
             }
             Err(e) => {
@@ -1022,6 +1338,17 @@ impl CronService {
                 return CronResult::Failed(e.to_string());
             }
         };
+
+        if let Some(interval_secs) = due_after_secs {
+            let last_finished = self.last_run().await.ok().flatten().map(|r| r.timestamp);
+            if !scheduled_run_due(chrono::Utc::now().timestamp(), last_finished, interval_secs) {
+                debug!("cron ran less than an interval ago; giving the lock back");
+                if let Err(e) = self.release_lock(&lock_value).await {
+                    warn!(error = %e, "failed to release cron lock");
+                }
+                return CronResult::Skipped;
+            }
+        }
 
         info!("acquired cron lock, running tasks");
 
@@ -1043,46 +1370,85 @@ impl CronService {
         let mut tasks_run = Vec::new();
 
         // Cleanup temporary files
-        match self.tasks.cleanup_temp_files().await {
-            Ok(count) => {
+        match bounded(
+            "cleanup_temp_files",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_temp_files(),
+        )
+        .await
+        {
+            Some(Ok(count)) => {
                 info!(deleted = count, "cleaned up temporary files");
                 tasks_run.push(format!("cleanup_temp_files: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup temp files"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup temp files"),
+            None => {}
         }
 
         // Cleanup expired sessions
-        match self.tasks.cleanup_expired_sessions().await {
-            Ok(count) => {
+        match bounded(
+            "cleanup_expired_sessions",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_expired_sessions(),
+        )
+        .await
+        {
+            Some(Ok(count)) => {
                 info!(deleted = count, "cleaned up expired sessions");
                 tasks_run.push(format!("cleanup_expired_sessions: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup sessions"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup sessions"),
+            None => {}
         }
 
         // Cleanup form state cache
-        match self.tasks.cleanup_form_state_cache().await {
-            Ok(count) => {
+        match bounded(
+            "cleanup_form_state_cache",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_form_state_cache(),
+        )
+        .await
+        {
+            Some(Ok(count)) => {
                 info!(deleted = count, "cleaned up form state cache");
                 tasks_run.push(format!("cleanup_form_state_cache: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup form state"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup form state"),
+            None => {}
         }
 
         // Process queues
-        match self.tasks.process_queues().await {
-            Ok(count) => {
+        match bounded(
+            "process_queues",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.process_queues(),
+        )
+        .await
+        {
+            Some(Ok(count)) => {
                 info!(processed = count, "processed queue items");
                 tasks_run.push(format!("process_queues: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to process queues"),
+            Some(Err(e)) => warn!(error = %e, "failed to process queues"),
+            None => {}
         }
 
         // Ask whether a newer release exists. Failures are logged at debug and
         // change nothing: an unreachable GitHub is not a site problem, and this is
         // the one task whose output is advisory.
-        match self.tasks.check_for_updates().await {
-            Ok(Some(status)) => {
+        match bounded(
+            "check_for_updates",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.check_for_updates(),
+        )
+        .await
+        {
+            Some(Ok(Some(status))) => {
                 info!(
                     latest = %status.latest_version,
                     is_security = status.is_security,
@@ -1090,43 +1456,72 @@ impl CronService {
                 );
                 tasks_run.push(format!("check_for_updates: {}", status.latest_version));
             }
-            Ok(None) => {}
-            Err(e) => debug!(error = %e, "update check failed; nothing changed"),
+            Some(Ok(None)) => {}
+            Some(Err(e)) => debug!(error = %e, "update check failed; nothing changed"),
+            None => {}
         }
 
         // Cleanup expired verification tokens
-        match self.tasks.cleanup_verification_tokens().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "cleanup_verification_tokens",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_verification_tokens(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(count = count, "cleaned up expired verification tokens");
                 tasks_run.push(format!("cleanup_verification_tokens: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup verification tokens"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup verification tokens"),
             _ => {}
         }
 
         // Cleanup expired password reset tokens
-        match self.tasks.cleanup_password_reset_tokens().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "cleanup_password_reset_tokens",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_password_reset_tokens(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(count = count, "cleaned up expired password reset tokens");
                 tasks_run.push(format!("cleanup_password_reset_tokens: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup password reset tokens"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup password reset tokens"),
             _ => {}
         }
 
         // Cleanup expired content locks
-        match self.tasks.cleanup_expired_locks().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "cleanup_expired_locks",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_expired_locks(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(count = count, "cleaned up expired locks");
                 tasks_run.push(format!("cleanup_expired_locks: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup locks"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup locks"),
             _ => {}
         }
 
         // Mail retention (BG18)
-        match self.tasks.purge_mail_outbox().await {
-            Ok((cleared, deleted)) if cleared + deleted > 0 => {
+        match bounded(
+            "purge_mail_outbox",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.purge_mail_outbox(),
+        )
+        .await
+        {
+            Some(Ok((cleared, deleted))) if cleared + deleted > 0 => {
                 info!(
                     cleared,
                     deleted, "mail retention: bodies cleared, old messages deleted"
@@ -1135,51 +1530,79 @@ impl CronService {
                     "purge_mail_outbox: {cleared} cleared, {deleted} deleted"
                 ));
             }
-            Err(e) => warn!(error = %e, "failed to apply mail retention"),
+            Some(Err(e)) => warn!(error = %e, "failed to apply mail retention"),
             _ => {}
         }
 
         // Cleanup audit log (periodic)
-        match self.tasks.cleanup_audit_log().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "cleanup_audit_log",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_audit_log(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(count = count, "cleaned up old audit log entries");
                 tasks_run.push(format!("cleanup_audit_log: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to cleanup audit log"),
+            Some(Err(e)) => warn!(error = %e, "failed to cleanup audit log"),
             _ => {}
         }
 
         // Keep the site log to its caps (`/admin/reports/log`).
-        match self.tasks.cleanup_system_log().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "cleanup_system_log",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_system_log(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(count = count, "pruned the system log");
                 tasks_run.push(format!("cleanup_system_log: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to prune the system log"),
+            Some(Err(e)) => warn!(error = %e, "failed to prune the system log"),
             _ => {}
         }
 
         // Prune the kernel-internal security audit stream (one bounded policy)
-        match self.tasks.cleanup_security_audit_log().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "cleanup_security_audit_log",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_security_audit_log(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(count = count, "pruned old security audit events");
                 tasks_run.push(format!("cleanup_security_audit_log: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to prune security audit log"),
+            Some(Err(e)) => warn!(error = %e, "failed to prune security audit log"),
             _ => {}
         }
 
         // Catch up items an earlier release never scanned for images without
         // a text alternative (B251), one bounded batch per run.
-        match self.tasks.backfill_accessibility_scan().await {
-            Ok(count) if count > 0 => {
+        match bounded(
+            "backfill_accessibility_scan",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.backfill_accessibility_scan(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
                 info!(
                     count = count,
                     "scanned content for images without a text alternative"
                 );
                 tasks_run.push(format!("backfill_accessibility_scan: {count}"));
             }
-            Err(e) => warn!(error = %e, "failed to backfill the accessibility scan"),
+            Some(Err(e)) => warn!(error = %e, "failed to backfill the accessibility scan"),
             _ => {}
         }
 
@@ -1240,72 +1663,154 @@ impl CronService {
         // After tap_cron runs, plugins may have pushed jobs via queue_push /
         // enqueue. When the opt-in resident queue-runner is enabled (D-46), it
         // owns draining and the in-request cron drain steps aside to avoid
-        // double-draining; otherwise the external-cron trigger drives the drain
-        // (the default cadence contract, unchanged).
+        // double-draining; otherwise this cron run, whoever triggered it, drives
+        // the drain (the default cadence contract).
         //
         // The kernel-internal embed queue (P11f) is drained on the same cadence
         // and follows the same resident-runner hand-off, but is independent of
         // any plugin `tap_queue_worker`, so it runs even when no plugin
         // implements one.
-        let runner_owns_drain = self.queue_runner_config().await.enabled;
-        if runner_owns_drain {
+        // The hand-off needs this process's runner to be running, not only the
+        // setting to be on: the runner is spawned at boot, so a setting switched
+        // on since then is picked up at the next restart, and until then this
+        // drain keeps going rather than leaving the queue to nobody (B341).
+        // Another server's runner draining at the same time is safe: the
+        // claims below are `SKIP LOCKED`.
+        // A config read that cannot finish counts as "runner off", the answer a
+        // failed read already gives: the cron drain then runs, and the `SKIP
+        // LOCKED` claims make that safe even if a runner is draining too.
+        let cron_steps_aside = bounded(
+            "queue_runner_config",
+            self.task_timeout,
+            &mut tasks_run,
+            self.queue_runner_config(),
+        )
+        .await
+        .is_some_and(|config| runner_owns_drain(config.enabled, self.queue_runner_running()));
+        if cron_steps_aside {
             debug!("resident queue-runner enabled; cron skips queue drains (D-46)");
+            // Said in the run's task list, so the cron report shows who drained.
+            tasks_run.push(QUEUE_DRAIN_LEFT_TO_RUNNER.to_string());
         } else {
             if let Some(ref dispatcher) = self.tap_dispatcher
                 && dispatcher.registry().has_tap("tap_queue_worker")
             {
-                match self.drain_plugin_queues().await {
-                    Ok(stats) => {
+                match bounded(
+                    "tap_queue_worker",
+                    self.drain_timeout(),
+                    &mut tasks_run,
+                    self.drain_plugin_queues(),
+                )
+                .await
+                {
+                    Some(Ok(stats)) => {
                         tasks_run.push(format!("tap_queue_worker: {}", stats.total()));
                     }
-                    Err(e) => warn!(error = %e, "plugin queue dispatch failed"),
+                    Some(Err(e)) => warn!(error = %e, "plugin queue dispatch failed"),
+                    None => {}
                 }
             }
-            match self.drain_embed_jobs().await {
-                Ok(stats) => {
+            match bounded(
+                "embed_jobs",
+                self.drain_timeout(),
+                &mut tasks_run,
+                self.drain_embed_jobs(),
+            )
+            .await
+            {
+                Some(Ok(stats)) => {
                     if stats.total() > 0 || stats.errors > 0 {
                         tasks_run.push(format!("embed_jobs: {}", stats.total()));
                     }
                 }
-                Err(e) => warn!(error = %e, "embed queue drain failed"),
+                Some(Err(e)) => warn!(error = %e, "embed queue drain failed"),
+                None => {}
             }
         }
 
         // Prune search analytics past the retention window, at most once a day.
+        // One DELETE, so cutting it off at the task bound loses nothing: the
+        // rows it did not reach are pruned on a later day.
         if let Some(ref search) = self.search {
-            match self.claim_daily(SEARCH_ANALYTICS_PRUNE_KEY).await {
-                Ok(true) => {
-                    let retention = search.settings().await.analytics_retention_days;
-                    match search.analytics().prune(retention).await {
-                        Ok(count) => {
-                            tasks_run.push(format!("prune_search_analytics: {count}"));
+            let prune = async {
+                match self.claim_daily(SEARCH_ANALYTICS_PRUNE_KEY).await {
+                    Ok(true) => {
+                        let retention = search.settings().await.analytics_retention_days;
+                        match search.analytics().prune(retention).await {
+                            Ok(count) => Some(format!("prune_search_analytics: {count}")),
+                            Err(e) => {
+                                warn!(error = %e, "failed to prune search analytics");
+                                None
+                            }
                         }
-                        Err(e) => warn!(error = %e, "failed to prune search analytics"),
+                    }
+                    Ok(false) => None,
+                    Err(e) => {
+                        warn!(error = %e, "failed to claim the daily search analytics prune");
+                        None
                     }
                 }
-                Ok(false) => {}
-                Err(e) => warn!(error = %e, "failed to claim the daily search analytics prune"),
+            };
+            if let Some(Some(entry)) = bounded(
+                "prune_search_analytics",
+                self.task_timeout,
+                &mut tasks_run,
+                prune,
+            )
+            .await
+            {
+                tasks_run.push(entry);
             }
         }
 
         // Rebuild Pagefind index if the trovato_search plugin is enabled and requested it
         if self.pagefind_enabled {
             if let Some(items) = self.items.clone() {
-                let compaction = match self.search {
-                    Some(ref search) => search.settings().await.index_compaction_percent,
-                    None => DEFAULT_COMPACTION_PERCENT,
-                };
-                match pagefind::maybe_rebuild_index(
-                    &self.pool,
-                    &self.pagefind_output_dir,
-                    &items,
-                    compaction,
-                )
-                .await
-                {
-                    Ok(true) => tasks_run.push("pagefind_rebuild".to_string()),
-                    Ok(false) => {}
-                    Err(e) => warn!(error = %e, "pagefind index rebuild failed"),
+                // A rebuild is never cut off part way. A requested full build
+                // clears its request before it starts and sets it again only
+                // when it ends without building, so a cancelled one would lose
+                // the request; and the work done so far would be thrown away.
+                // It runs on a task of its own instead, and the run waits on it
+                // for one task's bound, then moves on and leaves it to finish.
+                // Publishing is already safe against any other writer, in this
+                // process or another: every publish holds the `search_index`
+                // advisory lock and checks the index generation
+                // (`search_update`). The guard only spares this process a
+                // second, redundant build while the first is still going.
+                match PagefindRebuild::start() {
+                    None => {
+                        debug!("a pagefind rebuild is still running; not starting another");
+                    }
+                    Some(guard) => {
+                        let pool = self.pool.clone();
+                        let output_dir = self.pagefind_output_dir.clone();
+                        let search = self.search.clone();
+                        let rebuild = tokio::spawn(async move {
+                            let _guard = guard;
+                            let compaction = match search {
+                                Some(ref search) => {
+                                    search.settings().await.index_compaction_percent
+                                }
+                                None => DEFAULT_COMPACTION_PERCENT,
+                            };
+                            pagefind::maybe_rebuild_index(&pool, &output_dir, &items, compaction)
+                                .await
+                        });
+                        match bounded(
+                            "pagefind_rebuild",
+                            self.task_timeout,
+                            &mut tasks_run,
+                            rebuild,
+                        )
+                        .await
+                        {
+                            Some(Ok(Ok(true))) => tasks_run.push("pagefind_rebuild".to_string()),
+                            Some(Ok(Ok(false))) => {}
+                            Some(Ok(Err(e))) => warn!(error = %e, "pagefind index rebuild failed"),
+                            Some(Err(e)) => warn!(error = %e, "pagefind index rebuild panicked"),
+                            None => {}
+                        }
+                    }
                 }
             } else {
                 warn!(
@@ -1344,11 +1849,19 @@ impl CronService {
     ///
     /// Returns the lock value if acquired, None if already held.
     async fn acquire_lock(&self) -> Result<Option<String>> {
-        let lock_value = format!("{}:{}", hostname(), std::process::id());
+        // Unique per run, not per process. The value used to be `host:pid`, so
+        // two runs in one process (the built-in scheduler and `/cron/{key}`,
+        // say) wrote the same value, and the owner check in `release_lock`
+        // could not tell them apart: a run that outlived its lock (renewal
+        // stops after `MAX_LOCK_RENEWAL_SECS`) would, on finishing, delete the
+        // lock a newer run in the same process had since taken, letting a
+        // third caller start alongside it. The host and pid stay as a prefix
+        // for whoever reads the key by hand.
+        let lock_value = new_lock_value();
 
         let mut conn = self
             .redis
-            .get_multiplexed_async_connection()
+            .bounded_connection()
             .await
             .context("failed to get Redis connection")?;
 
@@ -1366,13 +1879,69 @@ impl CronService {
         Ok(result.map(|_| lock_value))
     }
 
+    /// Say why this run is skipping: at debug for an ordinary overlap, at warn
+    /// when the holder has had the lock longer than any run should.
+    ///
+    /// This was a bare `debug!` (B247). In the incident behind this, a stuck
+    /// run held the lock for ten hours and every tick in between logged only
+    /// that line, which production does not show, so cron looked idle rather
+    /// than wedged. Reading the lock's age turns the second case into a line an
+    /// operator sees.
+    async fn report_held_lock(&self) {
+        let read = async {
+            let mut conn = self.redis.bounded_connection().await?;
+            redis::pipe()
+                .cmd("GET")
+                .arg(CRON_LOCK_KEY)
+                .cmd("TTL")
+                .arg(CRON_LOCK_KEY)
+                .query_async::<(Option<String>, i64)>(&mut conn)
+                .await
+        };
+        let (holder, ttl_secs) = match read.await {
+            Ok((Some(holder), ttl)) => (holder, ttl),
+            Ok((None, _)) => {
+                debug!("cron lock was held a moment ago and is free now; skipping this run");
+                return;
+            }
+            Err(e) => {
+                debug!(error = %e, "cron lock held by another instance, skipping; could not read its age");
+                return;
+            }
+        };
+        match classify_held_lock(&holder, ttl_secs, chrono::Utc::now().timestamp()) {
+            HeldLock::Overlap { held_secs } => debug!(
+                holder = %holder,
+                held_secs = ?held_secs,
+                ttl_secs,
+                "cron lock held by another instance, skipping"
+            ),
+            HeldLock::TooLong { held_secs } => warn!(
+                holder = %holder,
+                held_secs,
+                ttl_secs,
+                max_secs = MAX_LOCK_RENEWAL_SECS,
+                "cron lock has been held for {held_secs}s, longer than any cron run should \
+                 take; skipping this run. The holder is probably stuck: the lock expires on \
+                 its own in {ttl_secs}s"
+            ),
+            HeldLock::NoExpiry => warn!(
+                holder = %holder,
+                held_secs = ?lock_held_since(&holder)
+                    .map(|since| chrono::Utc::now().timestamp() - since),
+                "cron lock has no expiry, so no cron run will ever take it again until it is \
+                 deleted; skipping this run"
+            ),
+        }
+    }
+
     /// Release the distributed cron lock.
     ///
     /// Only releases if we own the lock (checked via Lua script).
     async fn release_lock(&self, lock_value: &str) -> Result<()> {
         let mut conn = self
             .redis
-            .get_multiplexed_async_connection()
+            .bounded_connection()
             .await
             .context("failed to get Redis connection")?;
 
@@ -1685,8 +2254,21 @@ impl CronService {
             warn!(error = %e, "failed to reap exhausted embed queue items");
         }
 
+        // The same time budget the plugin drain keeps, checked before each
+        // claim. Without it the only stop was the item cap, so a slow provider
+        // kept this pass claiming fresh batches until the cron run's outer
+        // bound cut it off, and every job in the batch it was holding then
+        // spent an attempt on work that was never allowed to finish.
+        let deadline = std::time::Instant::now() + self.drain_budget;
         let mut processed: i64 = 0;
         while processed < MAX_QUEUE_ITEMS_PER_CYCLE {
+            if std::time::Instant::now() >= deadline {
+                debug!(
+                    budget_secs = self.drain_budget.as_secs(),
+                    "embed drain budget spent; remaining jobs wait for the next cycle"
+                );
+                break;
+            }
             let batch =
                 KERNEL_EMBED_CONCURRENCY.min((MAX_QUEUE_ITEMS_PER_CYCLE - processed) as usize);
             let claimed = self
@@ -1697,16 +2279,24 @@ impl CronService {
             }
             processed += claimed.len() as i64;
 
-            let mut set = tokio::task::JoinSet::new();
-            for job in claimed {
-                let pool = self.pool.clone();
-                let ai = self.ai_providers.clone();
-                let vs = self.vector_store.clone();
-                set.spawn(async move { run_embed_job(pool, ai, vs, job).await });
-            }
+            // Plain spawned tasks, not a `JoinSet`: dropping a `JoinSet` aborts
+            // its tasks, so a pass cancelled from outside (the cron run's bound
+            // on this drain) used to abort claimed jobs part way and leave each
+            // with an attempt spent and no outcome recorded. A dropped
+            // `JoinHandle` only stops waiting; the job finishes and records its
+            // own outcome.
+            let handles: Vec<_> = claimed
+                .into_iter()
+                .map(|job| {
+                    let pool = self.pool.clone();
+                    let ai = self.ai_providers.clone();
+                    let vs = self.vector_store.clone();
+                    tokio::spawn(async move { run_embed_job(pool, ai, vs, job).await })
+                })
+                .collect();
 
-            while let Some(joined) = set.join_next().await {
-                match joined {
+            for handle in handles {
+                match handle.await {
                     Ok(Ok(outcome)) => stats.record(outcome),
                     Ok(Err(e)) => {
                         warn!(error = %e, "embed job bookkeeping failed");
@@ -1924,6 +2514,32 @@ impl CronService {
         }
     }
 
+    /// Dispatch a background tap to one plugin, with the background principal
+    /// and the services `tap_cron` and `tap_queue_worker` carry: the timer
+    /// scheduler's `tap_timer` (B278). `None` when no dispatcher is wired.
+    pub async fn dispatch_background_tap(
+        &self,
+        tap_name: &str,
+        plugin_name: &str,
+        input_json: &str,
+    ) -> Option<crate::tap::DispatchOutcome> {
+        let dispatcher = self.tap_dispatcher.as_ref()?;
+        let state = self.background_state(dispatcher);
+        Some(
+            dispatcher
+                .dispatch_to_plugin_outcome(tap_name, input_json, plugin_name, state)
+                .await,
+        )
+    }
+
+    /// How long a background tap may run, seconds, when a dispatcher is
+    /// wired: what a timer's claim lease has to outlast.
+    pub fn background_wallclock_ceiling_secs(&self) -> Option<u64> {
+        self.tap_dispatcher
+            .as_ref()
+            .map(|d| d.runtime().limits().background_wallclock_ceiling_secs)
+    }
+
     /// Build a background `RequestState` for kernel-internal tap dispatch.
     ///
     /// Carries the P11c / D-40 background principal so a plugin holding the
@@ -1940,7 +2556,8 @@ impl CronService {
     ///
     /// One builder for `tap_cron` and `tap_queue_worker` both, so the per-plugin
     /// `mail` bucket and the email service cannot be attached on one background
-    /// path and missing from the other; the item service likewise.
+    /// path and missing from the other; the item service and the gather service
+    /// likewise.
     fn background_services(&self, dispatcher: &Arc<TapDispatcher>) -> crate::tap::RequestServices {
         let mut services = crate::tap::RequestServices::for_background(
             self.pool.clone(),
@@ -1963,7 +2580,22 @@ impl CronService {
         if let Some(items) = &self.items {
             services.set_item_service(items);
         }
+        // The `query` host function runs with this. Unbound, every `query`
+        // from `tap_cron` and `tap_queue_worker` answered `ERR_NO_SERVICES`
+        // after the background access check had already let it through. The
+        // access rules are untouched: `query` still decides the background
+        // viewer and `item_background` before it reads this.
+        if let Some(gather) = &self.gather {
+            services.set_gather_service(gather);
+        }
         services
+    }
+
+    /// Whether this process's resident queue runner is running: spawned at
+    /// boot because the setting was on, and not yet shut down.
+    pub fn queue_runner_running(&self) -> bool {
+        self.queue_runner_running
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Load the resident queue-runner config from `site_config` (default off).
@@ -1972,14 +2604,7 @@ impl CronService {
     /// runner loop (so a runtime disable takes effect). A read error leaves the
     /// runner off so a broken config never silently starts a scheduler.
     pub async fn queue_runner_config(&self) -> QueueRunnerConfig {
-        match crate::models::SiteConfig::get(&self.pool, QUEUE_RUNNER_CONFIG_KEY).await {
-            Ok(Some(value)) => serde_json::from_value(value).unwrap_or_default(),
-            Ok(None) => QueueRunnerConfig::default(),
-            Err(e) => {
-                warn!(error = %e, "failed to read queue_runner config; runner stays off");
-                QueueRunnerConfig::default()
-            }
-        }
+        load_queue_runner_config(&self.pool).await
     }
 
     /// Run the resident queue-runner loop until `shutdown` fires (P11d / D-46).
@@ -1992,6 +2617,16 @@ impl CronService {
     /// double-delivers with a concurrent cron pass. Returns on graceful
     /// shutdown.
     pub async fn run_queue_runner(self: Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
+        self.queue_runner_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Cleared however the loop ends, so cron takes draining back.
+        struct Stopped<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stopped<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _stopped = Stopped(&self.queue_runner_running);
         let mut cfg = self.queue_runner_config().await;
         info!(
             poll_interval_secs = cfg.poll_interval_secs,
@@ -2041,12 +2676,197 @@ impl CronService {
         }
     }
 
+    /// Load the built-in scheduler config (B178), for display.
+    ///
+    /// As [`read_scheduler_config`](Self::read_scheduler_config), with a
+    /// failed database read shown as the default. The scheduler loop itself
+    /// does not use this: it keeps the last setting it read instead.
+    pub async fn scheduler_config(&self) -> CronSchedulerConfig {
+        match self.read_scheduler_config().await {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                warn!(error = %e, "failed to read cron_interval_secs; showing the default");
+                CronSchedulerConfig::default()
+            }
+        }
+    }
+
+    /// Read the built-in scheduler config (B178).
+    ///
+    /// `CRON_INTERVAL_SECS`, when set, wins outright: the process-level switch
+    /// a deployment needs without a database row being right. Otherwise the
+    /// `cron_interval_secs` `site_config` row, read fresh on every call so a
+    /// change (including turning the scheduler off) applies without a
+    /// restart. An absent or unparseable row is the default interval rather
+    /// than off: unlike [`queue_runner_config`](Self::queue_runner_config),
+    /// whose safe default is off, this scheduler's safe default is on, so a
+    /// broken row cannot silently turn a site back into one where cron never
+    /// runs. A failed read is an error, not a default, so the loop can keep
+    /// the setting it last read: a database blip must not turn on a scheduler
+    /// an administrator turned off.
+    pub async fn read_scheduler_config(&self) -> Result<CronSchedulerConfig> {
+        if let Some(interval_secs) = self.scheduler_interval_override {
+            return Ok(CronSchedulerConfig {
+                interval_secs,
+                source: CronIntervalSource::Environment,
+            });
+        }
+        let value = crate::models::SiteConfig::get(&self.pool, CRON_INTERVAL_CONFIG_KEY)
+            .await
+            .context("failed to read cron_interval_secs")?;
+        Ok(match value {
+            Some(value) => match CronSchedulerConfig::interval_from_value(&value) {
+                Some(interval_secs) => CronSchedulerConfig {
+                    interval_secs,
+                    source: CronIntervalSource::SiteConfig,
+                },
+                None => {
+                    warn!(
+                        value = %value,
+                        "cron_interval_secs is not a whole number of seconds; using the default"
+                    );
+                    CronSchedulerConfig::default()
+                }
+            },
+            None => CronSchedulerConfig::default(),
+        })
+    }
+
+    /// Run the built-in scheduler loop until `shutdown` fires (B178).
+    ///
+    /// Calls [`run_if_due`](Self::run_if_due) on its own cadence so a site
+    /// runs cron with no external caller configured. That is the same `run`,
+    /// under the same Redis lock, as `/cron/{key}` and the admin "Run now"
+    /// control: whichever arrives first runs cron, and any caller that arrives
+    /// while it runs gets [`CronResult::Skipped`], never a second run.
+    ///
+    /// The first run comes one interval after start, not at boot. After that a
+    /// run is attempted once `interval_secs` have passed since this loop's
+    /// last attempt finished *and* since the last run anywhere finished
+    /// (`scheduled_run_due`), so an external poke or another server's
+    /// scheduler that ran recently pushes this one's next run back instead of
+    /// adding to it. `run_if_due` checks the second condition again once it
+    /// holds the lock, so two servers that decide at the same moment still
+    /// run cron once.
+    ///
+    /// The setting is reread every time the loop wakes, which is at most a
+    /// minute apart, so a change (including turning the scheduler off, or back
+    /// on) applies without a restart. A read that fails keeps the setting last
+    /// read. Shutdown is honoured while a read is waiting as well as between
+    /// runs, and no run starts once it has fired. A failed run is logged and
+    /// the loop continues: one bad cycle must not stop the next.
+    pub async fn run_scheduler(self: Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
+        info!("built-in cron scheduler started");
+        let mut last_attempt = tokio::time::Instant::now();
+        let mut known: Option<CronSchedulerConfig> = None;
+        loop {
+            let tick = async {
+                let read = self.read_scheduler_config().await;
+                if let Err(e) = &read {
+                    warn!(error = %e, "keeping the last cron scheduler setting read");
+                }
+                let cfg = next_scheduler_config(known, read);
+                if !cfg.enabled() {
+                    return (cfg, None);
+                }
+                let interval = Duration::from_secs(cfg.interval_secs);
+                let since_attempt = last_attempt.elapsed();
+                if since_attempt < interval {
+                    let wait = (interval - since_attempt).as_secs_f64().ceil() as u64;
+                    return (cfg, Some(Err(wait)));
+                }
+                let now = chrono::Utc::now().timestamp();
+                let last_finished = match self.last_run().await {
+                    Ok(run) => run.map(|r| r.timestamp),
+                    Err(e) => {
+                        debug!(error = %e, "could not read the last cron run; treating the run as due");
+                        None
+                    }
+                };
+                if scheduled_run_due(now, last_finished, cfg.interval_secs) {
+                    (cfg, Some(Ok(())))
+                } else {
+                    // Cron ran elsewhere in this window: wait until that run
+                    // is one interval old, then check again.
+                    let age = now.saturating_sub(last_finished.unwrap_or(now)).max(0) as u64;
+                    debug!(
+                        age_secs = age,
+                        interval_secs = cfg.interval_secs,
+                        "scheduled cron run not due: cron ran recently elsewhere"
+                    );
+                    (cfg, Some(Err(cfg.interval_secs.saturating_sub(age))))
+                }
+            };
+            let (cfg, decision) = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                decided = tick => decided,
+            };
+            known = Some(cfg);
+            let wait_secs = match decision {
+                // Off: poll for it being turned back on.
+                None => SCHEDULER_MAX_POLL_SECS,
+                Some(Err(wait_secs)) => wait_secs,
+                Some(Ok(())) => {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    self.run_scheduled_once(cfg.interval_secs).await;
+                    last_attempt = tokio::time::Instant::now();
+                    cfg.interval_secs
+                }
+            };
+            let wait = Duration::from_secs(wait_secs.clamp(1, SCHEDULER_MAX_POLL_SECS));
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        info!("built-in cron scheduler stopped");
+    }
+
+    /// How many runs this process's built-in scheduler has completed.
+    pub fn scheduled_runs_completed(&self) -> u64 {
+        self.scheduled_runs_completed
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One scheduled call to [`run_if_due`](Self::run_if_due), logged.
+    ///
+    /// The run is spawned and awaited, not awaited inline, for the same reason
+    /// `/cron/{key}` spawns it: once started it finishes and releases its lock
+    /// even if this loop's task is dropped part way (a runtime shutting down).
+    async fn run_scheduled_once(self: &Arc<Self>, interval_secs: u64) {
+        let cron = Arc::clone(self);
+        let result = match tokio::spawn(async move { cron.run_if_due(interval_secs).await }).await {
+            Ok(result) => result,
+            Err(e) => CronResult::Failed(format!("cron task did not finish: {e}")),
+        };
+        match result {
+            CronResult::Completed {
+                tasks_run,
+                duration_ms,
+            } => {
+                info!(duration_ms, tasks = ?tasks_run, "scheduled cron run completed");
+                self.scheduled_runs_completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            CronResult::Skipped => {
+                info!("scheduled cron run skipped: another caller ran or is running cron");
+            }
+            CronResult::Failed(e) => {
+                warn!(error = %e, "scheduled cron run failed; the scheduler carries on");
+            }
+        }
+    }
+
     /// Claim a once-a-day task across every kernel process: true for the first
     /// caller in a 24 hour window, false for the rest.
     async fn claim_daily(&self, key: &str) -> Result<bool> {
         let mut conn = self
             .redis
-            .get_multiplexed_async_connection()
+            .bounded_connection()
             .await
             .context("failed to get Redis connection")?;
         let claimed: Option<String> = redis::cmd("SET")
@@ -2065,12 +2885,12 @@ impl CronService {
     pub async fn last_run(&self) -> Result<Option<LastCronRun>> {
         let mut conn = self
             .redis
-            .get_multiplexed_async_connection()
+            .bounded_connection()
             .await
             .context("failed to get Redis connection")?;
 
         let data: Option<String> = conn
-            .get("cron:last_run")
+            .get(CRON_LAST_RUN_KEY)
             .await
             .context("failed to get last run")?;
 
@@ -2105,12 +2925,12 @@ impl CronService {
 
         let mut conn = self
             .redis
-            .get_multiplexed_async_connection()
+            .bounded_connection()
             .await
             .context("failed to get Redis connection")?;
 
         let json = serde_json::to_string(&run).context("failed to serialize run")?;
-        conn.set_ex::<_, _, ()>("cron:last_run", &json, 86400)
+        conn.set_ex::<_, _, ()>(CRON_LAST_RUN_KEY, &json, 86400)
             .await
             .context("failed to record run")?;
 
@@ -2134,6 +2954,101 @@ pub struct LastCronRun {
     /// How long a completed run took.
     #[serde(default)]
     pub duration_ms: Option<u64>,
+}
+
+/// Await one cron task, for at most `limit`.
+///
+/// On timeout the task's future is dropped, the timeout is logged at warn with
+/// the task's name, `<task>:TIMEOUT` goes into the run's task list as it always
+/// has for `tap_cron`, and `None` comes back so the run moves on to its next
+/// task. See [`CRON_TASK_TIMEOUT_SECS`].
+async fn bounded<T>(
+    task: &str,
+    limit: Duration,
+    tasks_run: &mut Vec<String>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(value) => Some(value),
+        Err(_) => {
+            warn!(
+                task,
+                timeout_secs = limit.as_secs_f64(),
+                "cron task timed out; moving on to the next task"
+            );
+            tasks_run.push(format!("{task}:TIMEOUT"));
+            None
+        }
+    }
+}
+
+/// Whether this process has a Pagefind rebuild in flight.
+static PAGEFIND_REBUILDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The one Pagefind rebuild this process may have running at a time.
+///
+/// A cron run waits on a rebuild for one task's bound and then leaves it running
+/// in the background (see `run`), so the next run can arrive while it is still
+/// building. This keeps that run from starting a second build that would only
+/// lose the publish race to the first. Correctness does not rest on it: the
+/// advisory lock and generation check in `search_update` serialize every
+/// publisher across processes. Dropped when the rebuild ends, however it ends.
+struct PagefindRebuild;
+
+impl PagefindRebuild {
+    /// Claim the slot, or `None` if a rebuild is already running.
+    fn start() -> Option<Self> {
+        PAGEFIND_REBUILDING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for PagefindRebuild {
+    fn drop(&mut self) {
+        PAGEFIND_REBUILDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// When the run holding a cron lock took it, from the lock's value, in unix
+/// seconds. `None` for a value written without [`LOCK_SINCE_MARKER`].
+fn lock_held_since(value: &str) -> Option<i64> {
+    value
+        .rsplit_once(LOCK_SINCE_MARKER)
+        .and_then(|(_, since)| since.parse().ok())
+}
+
+/// What a run that found the cron lock held should make of it.
+#[derive(Debug, PartialEq, Eq)]
+enum HeldLock {
+    /// Another run is going and has not been at it unusually long. `held_secs`
+    /// is `None` when the holder's value records no start time.
+    Overlap { held_secs: Option<i64> },
+    /// The holder has had the lock longer than [`MAX_LOCK_RENEWAL_SECS`], the
+    /// bound past which no healthy run renews it: whatever holds it is stuck.
+    TooLong { held_secs: i64 },
+    /// The lock has no TTL, so it will never free itself.
+    NoExpiry,
+}
+
+/// Classify a held cron lock from its value, its TTL (`TTL` semantics: `-1`
+/// means no expiry) and the time now.
+fn classify_held_lock(value: &str, ttl_secs: i64, now: i64) -> HeldLock {
+    if ttl_secs == -1 {
+        return HeldLock::NoExpiry;
+    }
+    let held_secs = lock_held_since(value).map(|since| (now - since).max(0));
+    match held_secs {
+        Some(held) if held > MAX_LOCK_RENEWAL_SECS as i64 => HeldLock::TooLong { held_secs: held },
+        _ => HeldLock::Overlap { held_secs },
+    }
 }
 
 /// What [`run_heartbeat`] is allowed to do, and for how long.
@@ -2207,7 +3122,7 @@ pub(crate) async fn run_heartbeat(
                     gave_up = true;
                     continue;
                 }
-                if let Ok(mut conn) = redis.get_multiplexed_async_connection().await {
+                if let Ok(mut conn) = redis.bounded_connection().await {
                     // Extend lock TTL if we still own it
                     let script = redis::Script::new(EXTEND_LOCK_SCRIPT);
                     if let Err(e) = script
@@ -2274,6 +3189,20 @@ fn build_http_client() -> reqwest::Client {
         .expect("SSRF-hardened cron/queue HTTP client must build")
 }
 
+/// A fresh owner value for the cron lock: `host:pid:uuid:t<unix seconds>`,
+/// unique per run, and recording when the run took the lock (see
+/// [`LOCK_SINCE_MARKER`]). The uuid is plain hex, so the marker stays
+/// unambiguous.
+fn new_lock_value() -> String {
+    format!(
+        "{}:{}:{}{LOCK_SINCE_MARKER}{}",
+        hostname(),
+        std::process::id(),
+        uuid::Uuid::new_v4().simple(),
+        chrono::Utc::now().timestamp()
+    )
+}
+
 /// Get hostname for lock identification.
 fn hostname() -> String {
     hostname::get()
@@ -2310,6 +3239,72 @@ impl std::fmt::Debug for CronService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// A gather service on a database that is never reached: the binding is
+    /// what is under test, not a read.
+    fn unreached_gather() -> Arc<GatherService> {
+        use crate::gather::{
+            CategoryService, GatherAccessConfig, GatherConfig, GatherExtensionRegistry,
+        };
+        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
+        let metrics = Arc::new(crate::metrics::Metrics::new());
+        GatherService::new(
+            pool.clone(),
+            CategoryService::new(pool, Duration::from_secs(60), metrics.clone()),
+            Arc::new(GatherExtensionRegistry::new()),
+            GatherConfig {
+                ttl: Duration::from_secs(60),
+                max_page_size: 100,
+                access: GatherAccessConfig::default(),
+            },
+            None,
+            None,
+            metrics,
+        )
+    }
+
+    /// The services `tap_cron` and `tap_queue_worker` dispatch with carry the
+    /// gather service `CronService` was given, and the background state built
+    /// from them carries it too. Before B249 the builder bound the item
+    /// service only, so `query` from either path answered `ERR_NO_SERVICES`.
+    #[tokio::test]
+    async fn background_services_carry_the_gather_service() {
+        use crate::plugin::{PluginConfig, PluginRuntime};
+        use crate::tap::TapRegistry;
+
+        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
+        let redis = RedisClient::open("redis://127.0.0.1:1/").expect("redis client");
+        let runtime = PluginRuntime::new(&PluginConfig::default()).expect("plugin runtime");
+        let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+        let dispatcher = Arc::new(TapDispatcher::new(Arc::new(runtime), registry));
+
+        let mut cron = CronService::new(redis, pool);
+        assert!(
+            cron.background_services(&dispatcher)
+                .gather_service()
+                .is_none(),
+            "a harness that never wired gather carries none"
+        );
+
+        let gather = unreached_gather();
+        cron.set_gather_service(gather.clone());
+        let bound = cron
+            .background_services(&dispatcher)
+            .gather_service()
+            .expect("the background services carry the gather service");
+        assert!(
+            Arc::ptr_eq(&bound, &gather),
+            "the one gather service, not a copy"
+        );
+
+        let state = cron.background_state(&dispatcher);
+        assert!(state.user.is_background(), "still the background principal");
+        let carried = state
+            .services()
+            .and_then(|services| services.gather_service())
+            .expect("the background state carries the gather service");
+        assert!(Arc::ptr_eq(&carried, &gather));
+    }
 
     #[test]
     fn test_hostname() {
@@ -2411,6 +3406,17 @@ mod tests {
     }
 
     #[test]
+    fn cron_keeps_draining_until_a_runner_is_running() {
+        assert!(!runner_owns_drain(false, false));
+        assert!(
+            !runner_owns_drain(true, false),
+            "switched on but not started: cron must still drain"
+        );
+        assert!(!runner_owns_drain(false, true), "switched off: cron drains");
+        assert!(runner_owns_drain(true, true));
+    }
+
+    #[test]
     fn queue_runner_config_defaults_to_off() {
         let cfg = QueueRunnerConfig::default();
         assert!(!cfg.enabled);
@@ -2419,6 +3425,227 @@ mod tests {
         let from_empty: QueueRunnerConfig = serde_json::from_str("{}").unwrap();
         assert!(!from_empty.enabled);
         assert_eq!(from_empty.poll_interval_secs, 5);
+    }
+
+    /// The lock value carries its start time, and only a value written with
+    /// the marker has an age: an older kernel's `host:pid` must not have its
+    /// pid read as a timestamp.
+    #[test]
+    fn a_lock_value_records_when_it_was_taken() {
+        assert_eq!(lock_held_since("web-1:42:t1700000000"), Some(1_700_000_000));
+        assert_eq!(lock_held_since("web-1:42"), None);
+        assert_eq!(lock_held_since("web-1:42:tsoon"), None);
+        // The value a run writes now, and the uuid-only form the release
+        // before it wrote.
+        let now = chrono::Utc::now().timestamp();
+        let since = lock_held_since(&new_lock_value()).expect("a fresh value has an age");
+        assert!((now - 1..=now + 1).contains(&since), "{since} vs {now}");
+        assert_eq!(
+            lock_held_since("web-1:42:0123456789abcdef0123456789abcdef"),
+            None
+        );
+        assert_ne!(new_lock_value(), new_lock_value());
+    }
+
+    #[test]
+    fn only_a_lock_held_past_the_renewal_bound_is_too_long() {
+        let now = 1_700_010_000;
+        let since = |held: i64| format!("web-1:42:t{}", now - held);
+        let max = MAX_LOCK_RENEWAL_SECS as i64;
+
+        assert_eq!(
+            classify_held_lock(&since(5), 295, now),
+            HeldLock::Overlap { held_secs: Some(5) }
+        );
+        assert_eq!(
+            classify_held_lock(&since(max), 300, now),
+            HeldLock::Overlap {
+                held_secs: Some(max)
+            }
+        );
+        assert_eq!(
+            classify_held_lock(&since(max + 1), 300, now),
+            HeldLock::TooLong { held_secs: max + 1 }
+        );
+        // An older kernel's value has no age; a TTL still bounds it.
+        assert_eq!(
+            classify_held_lock("web-1:42", 120, now),
+            HeldLock::Overlap { held_secs: None }
+        );
+        // No expiry is never an ordinary overlap, whatever the age.
+        assert_eq!(classify_held_lock(&since(1), -1, now), HeldLock::NoExpiry);
+    }
+
+    // ── B178: the built-in scheduler ─────────────────────────────────────────
+
+    #[test]
+    fn cron_scheduler_config_defaults_to_on() {
+        // Opposite of the queue runner's safe default: a fresh install must run
+        // cron with no external caller, so the reading of a missing setting is
+        // the default interval, not off.
+        let cfg = CronSchedulerConfig::default();
+        assert!(cfg.enabled());
+        assert_eq!(cfg.interval_secs, DEFAULT_CRON_INTERVAL_SECS);
+        assert_eq!(cfg.source, CronIntervalSource::Default);
+    }
+
+    #[test]
+    fn cron_scheduler_config_zero_means_off() {
+        let cfg = CronSchedulerConfig {
+            interval_secs: 0,
+            source: CronIntervalSource::SiteConfig,
+        };
+        assert!(!cfg.enabled());
+    }
+
+    #[test]
+    fn cron_interval_reads_a_number_or_a_numeric_string() {
+        use serde_json::json;
+        assert_eq!(
+            CronSchedulerConfig::interval_from_value(&json!(60)),
+            Some(60)
+        );
+        assert_eq!(CronSchedulerConfig::interval_from_value(&json!(0)), Some(0));
+        assert_eq!(
+            CronSchedulerConfig::interval_from_value(&json!(" 90 ")),
+            Some(90)
+        );
+        assert_eq!(CronSchedulerConfig::interval_from_value(&json!(-5)), None);
+        assert_eq!(CronSchedulerConfig::interval_from_value(&json!(1.5)), None);
+        assert_eq!(
+            CronSchedulerConfig::interval_from_value(&json!("soon")),
+            None
+        );
+        assert_eq!(CronSchedulerConfig::interval_from_value(&json!({})), None);
+    }
+
+    #[test]
+    fn a_scheduled_run_waits_out_a_recent_run_from_any_caller() {
+        // Nothing has run: due.
+        assert!(scheduled_run_due(1_000, None, 300));
+        // Another server's scheduler or an external poke finished 100 s ago:
+        // not due, so N servers do not run cron N times per interval.
+        assert!(!scheduled_run_due(1_000, Some(900), 300));
+        // Exactly one interval ago: due.
+        assert!(scheduled_run_due(1_000, Some(700), 300));
+        // A record from a clock ahead of ours: not due until it is an interval old.
+        assert!(!scheduled_run_due(1_000, Some(1_010), 300));
+    }
+
+    #[test]
+    fn a_failed_settings_read_keeps_the_last_setting() {
+        let off = CronSchedulerConfig {
+            interval_secs: 0,
+            source: CronIntervalSource::SiteConfig,
+        };
+        let hourly = CronSchedulerConfig {
+            interval_secs: 3600,
+            source: CronIntervalSource::SiteConfig,
+        };
+        let failed = || Err(anyhow::anyhow!("connection refused"));
+        // Turned off, then the database blips: still off, not the default.
+        let cfg = next_scheduler_config(Some(off), failed());
+        assert!(!cfg.enabled(), "{cfg:?}");
+        assert_eq!(next_scheduler_config(Some(hourly), failed()), hourly);
+        // A successful read always wins.
+        assert_eq!(next_scheduler_config(Some(off), Ok(hourly)), hourly);
+        // Nothing read yet: the default.
+        assert_eq!(
+            next_scheduler_config(None, failed()),
+            CronSchedulerConfig::default()
+        );
+    }
+
+    /// The scheduler's run rechecks that cron is due once it holds the lock:
+    /// a run that finished in between (another server's, deciding from the
+    /// same old `cron:last_run`) makes it give the lock back and skip.
+    #[tokio::test]
+    async fn a_scheduled_run_skips_when_cron_finished_after_it_decided() {
+        let Ok(client) = redis::Client::open(trovato_test_utils::env::redis_url()) else {
+            return;
+        };
+        let Ok(mut conn) = client.bounded_connection().await else {
+            return; // No Redis in this environment.
+        };
+        // A pool that is never used: the skip happens before any task runs.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool");
+        let cron = CronService::new(client, pool);
+        // Another run finished just now. Writing the site-wide record is safe
+        // here: it is what every completed run writes.
+        let now = chrono::Utc::now().timestamp();
+        let record = serde_json::json!({
+            "timestamp": now, "hostname": "elsewhere", "result": "Completed",
+            "status": "completed", "tasks": [], "duration_ms": 1
+        })
+        .to_string();
+        let _: () = conn
+            .set_ex(super::CRON_LAST_RUN_KEY, &record, 86_400)
+            .await
+            .expect("record a fresh run");
+
+        match cron.run_if_due(3600).await {
+            // Another process held the lock: also not a second run.
+            CronResult::Skipped => {}
+            other => panic!("a run that is no longer due executed: {other:?}"),
+        }
+        let held: Option<String> = conn.get(CRON_LOCK_KEY).await.unwrap_or(None);
+        assert!(
+            held.is_none_or(|v| !v.starts_with(&format!("{}:{}:", hostname(), std::process::id()))),
+            "the skipped run kept the cron lock"
+        );
+    }
+
+    #[test]
+    fn every_cron_run_owns_a_distinct_lock_value() {
+        // `host:pid` alone made two runs in one process indistinguishable to
+        // the owner checks in `release_lock` and the heartbeat.
+        let a = new_lock_value();
+        let b = new_lock_value();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("{}:{}:", hostname(), std::process::id())));
+    }
+
+    /// A run that outlived its lock must not release the lock a newer run in
+    /// the same process has since taken. Red while the value was `host:pid`:
+    /// both runs wrote the same value, so the stale run's owner-checked
+    /// release matched and deleted the newer run's lock.
+    #[tokio::test]
+    async fn a_stale_run_cannot_release_a_newer_runs_lock() {
+        let Ok(client) = redis::Client::open(trovato_test_utils::env::redis_url()) else {
+            return;
+        };
+        let Ok(mut conn) = client.bounded_connection().await else {
+            return; // No Redis in this environment; uniqueness is covered above.
+        };
+        let key = format!("cron:lock:test:{}", uuid::Uuid::new_v4());
+        let stale = new_lock_value();
+        let newer = new_lock_value();
+        // The stale run's lock expired and the newer run took it.
+        let _: () = redis::cmd("SET")
+            .arg(&key)
+            .arg(&newer)
+            .arg("EX")
+            .arg(60)
+            .query_async(&mut conn)
+            .await
+            .expect("seed the newer run's lock");
+
+        redis::Script::new(RELEASE_LOCK_SCRIPT)
+            .key(&key)
+            .arg(&stale)
+            .invoke_async::<()>(&mut conn)
+            .await
+            .expect("run the release script");
+
+        let held: Option<String> = conn.get(&key).await.expect("read the lock");
+        let _: () = conn.del(&key).await.unwrap_or(());
+        assert_eq!(
+            held.as_deref(),
+            Some(newer.as_str()),
+            "the stale run's release deleted the newer run's lock"
+        );
     }
 
     #[test]
@@ -2452,7 +3679,7 @@ mod tests {
         let Ok(client) = redis::Client::open(trovato_test_utils::env::redis_url()) else {
             return;
         };
-        let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        let Ok(mut conn) = client.bounded_connection().await else {
             return; // No Redis in this environment; the bound is covered above.
         };
 

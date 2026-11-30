@@ -23,6 +23,7 @@ mod common;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, run_test, shared_app, test_ip_for};
+use trovato_kernel::import::import;
 use trovato_kernel::models::CreateItem;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::tap::UserContext;
@@ -574,6 +575,84 @@ fn derivative_of_public_image_is_served_and_public() {
     });
 }
 
+/// A `file` import record (B184) registers an image already on disk; its
+/// derivative generates exactly as an uploaded original's does, because the
+/// derivative route reads the `file_managed` row and the bytes on disk, and
+/// does not care which path put either there.
+#[test]
+fn derivative_of_an_imported_image_is_generated() {
+    run_test(async {
+        let app = styles_app();
+        app.ensure_conference_type().await;
+        let owner = create_user(app).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(owner)
+                .execute(&pool)
+                .await;
+        });
+
+        let path = format!("b184-test/{}/photo.png", Uuid::now_v7().simple());
+        let full = uploads_dir().join(&path);
+        tokio::fs::create_dir_all(full.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&full, png_bytes()).await.unwrap();
+        let scratch_dir = full.parent().unwrap().to_path_buf();
+        common::defer_cleanup(move || async move {
+            let _ = tokio::fs::remove_dir_all(&scratch_dir).await;
+        });
+
+        let file_id = Uuid::now_v7();
+        let line = serde_json::json!({
+            "type": "file", "id": file_id, "owner_id": owner, "path": path,
+            "filename": "photo.png", "mime_type": "image/png", "created": 1_420_070_400,
+        });
+        let report = import(&app.state, format!("{line}\n").as_bytes(), false)
+            .await
+            .expect("import the file record");
+        assert_eq!(report.of("file").created, 1, "{report:?}");
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
+                .bind(file_id)
+                .execute(&pool)
+                .await;
+        });
+
+        let uri = format!("local://{path}");
+        let item_id = item_referencing(app, "Imported Picture", 1, &uri).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("UPDATE item SET current_revision_id = NULL WHERE id = $1")
+                .bind(item_id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM item_revision WHERE item_id = $1")
+                .bind(item_id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(item_id)
+                .execute(&pool)
+                .await;
+        });
+
+        let resp = get(app, &format!("/files/styles/w400/{path}")).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "derivative of an imported image is generated"
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            image::load_from_memory(&body).is_ok(),
+            "the body is a decodable image"
+        );
+    });
+}
+
 /// An authorized viewer of a restricted image gets the derivative, but never
 /// with a header a shared cache would keep.
 #[test]
@@ -763,5 +842,87 @@ fn media_browse_is_scoped_to_the_viewer() {
             "an `access files` holder sees every file: {names:?}"
         );
         assert_eq!(total, names.len() as i64, "total matches the listing");
+    });
+}
+
+/// The path with its file name in upper case: on a case-insensitive directory
+/// (macOS, Windows) the same file, with no row of its own.
+fn other_spelling(path: &str) -> String {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let upper = name.to_ascii_uppercase();
+    assert_ne!(upper, name, "the name has letters to change");
+    if dir.is_empty() {
+        upper
+    } else {
+        format!("{dir}/{upper}")
+    }
+}
+
+/// A restricted file asked for in other letter case is refused like the file
+/// itself, not served as an unmanaged file: a case-insensitive directory reads
+/// that spelling as the restricted file.
+#[test]
+fn restricted_file_in_other_letter_case_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        app.ensure_conference_type().await;
+
+        let owner = create_user(app).await;
+        let (uri, path) = upload(app, owner).await;
+        item_referencing(app, "Restricted Attachment Case", 0, &uri).await;
+
+        let files = app.state.files();
+        let variant = other_spelling(&path);
+        assert!(
+            files
+                .is_other_spelling_of_managed(&format!("local://{variant}"))
+                .await
+                .unwrap(),
+            "the other spelling is recognised as the managed file"
+        );
+        assert!(!files.is_other_spelling_of_managed(&uri).await.unwrap());
+        assert!(
+            !files
+                .is_other_spelling_of_managed("local://2026/11/nothing-like-it.txt")
+                .await
+                .unwrap()
+        );
+
+        let resp = app
+            .request(
+                Request::get(format!("/files/{variant}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    });
+}
+
+/// The same for a derivative: a restricted image's derivative asked for in
+/// other letter case is refused, even once the real derivative is made.
+#[test]
+fn derivative_of_restricted_image_in_other_letter_case_is_refused() {
+    run_test(async {
+        let app = styles_app();
+        app.ensure_conference_type().await;
+
+        let owner = create_user(app).await;
+        let (uri, path) = upload_png(app, owner).await;
+        item_referencing(app, "Restricted Picture Case", 0, &uri).await;
+        let cookies = admin_cookies(app).await;
+        let made = get_as(app, &format!("/files/styles/w400/{path}"), &cookies).await;
+        assert_eq!(
+            made.status(),
+            StatusCode::OK,
+            "the admin makes the derivative"
+        );
+
+        let resp = get(
+            app,
+            &format!("/files/styles/w400/{}", other_spelling(&path)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     });
 }

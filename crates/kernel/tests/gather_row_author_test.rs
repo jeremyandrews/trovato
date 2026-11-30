@@ -164,6 +164,7 @@ async fn gather_rows(
         viewer: Some(viewer),
         url_args: HashMap::new(),
         language: None,
+        ..Default::default()
     };
 
     app.state
@@ -392,6 +393,7 @@ fn a_gathers_own_author_include_is_not_replaced() {
             viewer: Some(profile_viewer()),
             url_args: HashMap::new(),
             language: None,
+            ..Default::default()
         };
         let rows = app
             .state
@@ -441,7 +443,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
 }
 
 /// `run`'s own result, and the number of `sqlx::query` statements it issued.
+///
+/// Panics if it counted none: every gather reads the database, so a count of
+/// zero means the capture missed the statements, not that there were none.
 async fn statement_count<F: std::future::Future<Output = T>, T>(run: F) -> (T, usize) {
+    common::scoped_subscribers_see_every_callsite();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Events(seen.clone()));
     let result = run.with_subscriber(subscriber).await;
@@ -451,6 +457,11 @@ async fn statement_count<F: std::future::Future<Output = T>, T>(run: F) -> (T, u
         .iter()
         .filter(|t| *t == "sqlx::query")
         .count();
+    assert!(
+        count > 0,
+        "setup: the scoped subscriber saw no sqlx::query statement for a gather that \
+         reads the database, so it is not capturing"
+    );
     (result, count)
 }
 
@@ -518,6 +529,8 @@ fn render_shipped(relative: &str, context: tera::Context) -> String {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
 
     let mut tera = tera::Tera::default();
+    // `t`, which every real engine has and the shipped templates use.
+    tera.register_function("t", trovato_kernel::i18n::TranslateFunction::new(None));
     tera.register_filter(
         "format_date",
         |value: &tera::Value, _: &HashMap<String, tera::Value>| Ok(value.clone()),

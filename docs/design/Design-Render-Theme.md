@@ -193,7 +193,7 @@ unchanged, beside one more page template key:
 | Key | What it holds |
 |---|---|
 | `user_authenticated` | Whether the viewer is signed in. |
-| `user_name` | The signed-in viewer's account name (`users.name`, the name `/user/profile` shows). Set only when the viewer is signed in; an anonymous visitor's context has no `user_name` key at all, so test it with `is defined`. |
+| `user_name` | The name shown for the signed-in viewer: their display name when they set one, else their account name (`users.name`). Set only when the viewer is signed in; an anonymous visitor's context has no `user_name` key at all, so test it with `is defined`. |
 | `user_can_access_admin` | Whether the viewer may open `/admin`. |
 | `csrf_token` | The session's form token, for the logout form; signed-in only. |
 
@@ -203,8 +203,9 @@ unchanged, beside one more page template key:
 
 `user_name` is a key of its own and stays one: it is not a field of `viewer`. It
 comes from the user record the viewer was built from, so it costs no query, and it
-is the account name and nothing else; no other account field reaches a template
-this way. It is user input, so print it with autoescape on, never with `| safe`.
+is the name shown for the account and nothing else; no other account field
+reaches a template this way. It is user input, so print it with autoescape on,
+never with `| safe`.
 It is set wherever `user_authenticated` is, which is every page template rendered
 through `inject_site_context`; an item template gets neither.
 
@@ -218,7 +219,7 @@ print it:
 
 | Key | What it holds |
 |---|---|
-| `author.name` | The author's display name (`users.name`). A deleted account's content is reattributed to the kernel's anonymous sentinel account, which has its own row and its own name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
+| `author.name` | The name shown for the author: their display name when they set one, else their account name (`users.name`). A deleted account's content is reattributed to the kernel's anonymous sentinel account, which has its own row and its own name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
 | `author.url` | `/user/{id}`, present only when this viewer holds `access user profiles`. Absent — not an empty string — otherwise, and always absent for the anonymous sentinel: there is no profile to send a visitor to. |
 
 ```jinja
@@ -236,8 +237,34 @@ holds cost no query; the rest of the page's authors load in one query together
 `gather/row.html` and `gather/query--blog_listing.html`. A gather that defines its own include named
 `author` keeps it: the byline never replaces a key the gather already set. Only the display name and this
 access-checked URL ever reach either template: no mail address, no other
-`User` field, and no distinction between a login name and a display name (the
-kernel has one name, not two).
+`User` field, and no login name when a display name is set: `author.name` is
+always the one name to show a reader, never both.
+
+### Every Item Row and Search Result Carries `url`
+
+Every item row a gather returns, and every row `templates/search.html` lists,
+carries `url`: its URL alias when it has one, `/item/{id}` otherwise, already
+prefixed for the page's language. Both are resolved by the same helper,
+[`UrlAlias::canonical_urls_for_ids`], once for the whole page of rows or
+results, never one lookup per row. A theme must link `row.url` or
+`result.url` and never build `/item/{id}` itself: that address works, but it
+throws away the friendly one the site actually wants shown, and it leaves the
+language prefix for the template to get wrong. `id` stays on the row too, for
+a theme that needs it for something other than the link.
+
+### Breadcrumbs
+
+An item page and a gather page get `breadcrumbs`, a list of `{path, title}`
+built from the address the page was asked at (an item asked for at
+`/item/{uuid}` uses its alias): `Home`, then each parent segment of that
+address that is a page the viewer may open (an item alias, a gather page
+reached through its alias, a plugin's page route), titled as that page is,
+then the page itself, which
+also carries `current: true`. A segment that is no page, or one the viewer may
+not see, is left out, so `/blog/2026/post` under a `/blog` page is
+`Home › Blog › Post`; every path already has the language prefix, and the
+front page has no trail. The kernel's `page.html` links every crumb but the
+last and marks the last `aria-current="page"`.
 
 ### Plugin Output on the Item Template
 
@@ -268,7 +295,7 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.id` | The comment's id. |
 | `comment.depth` | Thread depth, for indentation; absent on the single-comment pages. |
 | `comment.created` | Unix timestamp. |
-| `comment.author_name` | The author's account name, or absent for one the kernel could not look up. |
+| `comment.author_name` | The name shown for the author: their display name when they set one, else their account name, or absent for one the kernel could not look up. |
 | `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe` — the one field here that is the exception `body_html` already is for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
@@ -319,6 +346,11 @@ exposes `audience` as a "Show to" field, merged into the tile's stored
 `visibility` so an existing `paths` or `roles` rule (set through `config
 import`, which the form has no control for) survives an edit.
 
+`item_types` (`["article", "recipe"]`) shows a tile only on a page showing an
+item of one of those types (B186). A page showing no item never matches, and an empty list is no rule. The
+tile form exposes it as "Content types", a comma-separated list of machine
+names.
+
 ### Gather Tiles
 
 **A gather tile** (`tile_type: gather_query`) lists the first rows of the
@@ -336,10 +368,31 @@ for page 1 with `items` rows. It is not the full gather page. A tile has no
 pager, no exposed filters and no URL arguments; a gather that needs them is
 better linked than placed.
 
+**The item in view** (B186). On an item page the tile also knows which item
+the page shows, so a filter can name it. `"value": "current_item"` is that
+item's id, and `"value": "current_item.fields.tags"` (or
+`{"current_item_field": "tags"}`) is the value of its `tags` field. A list
+field such as a category reference's tag ids works with `has_any_tag`;
+`has_tag` and `has_tag_or_descendants` take it only when it holds exactly one
+tag, and otherwise return no rows. One
+tile placed once then serves every item page. "Other articles" is
+`{"field": "id", "operator": "not_equals", "value": "current_item"}`.
+"Related recipes" is that filter plus `{"field": "fields.tags", "operator":
+"has_any_tag", "value": "current_item.fields.tags"}`. A gather that names the
+current item never runs unconstrained. On a page with no item the tile is left
+off the page. When the item has no value in the named field, the gather returns
+no rows. The item reaches the tile through `TileRenderContext::current_item`,
+which `inject_site_context_for` reads back from the `item` the item route put
+in the page context. Neither tiles nor gather results are cached, so one
+item's list cannot be served on another item's page.
+
 The template gets `tile`, `rows` (each item row has `title` and `url`, its
 alias when it has one), `empty_text` and `more_url`, the gather's own page
 (its canonical URL, else its first route without arguments, else
 `/gather/{query_id}`).
+For a gather that names the item in view, `more_url` is empty and the default
+template draws no "More" link: the gather's own page shows no item, so it
+would list nothing.
 
 A tile with nothing it may show is left off the page, not drawn empty: when
 the viewer may not run the gather, silently; when the gather does not exist,

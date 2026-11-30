@@ -22,6 +22,8 @@ path = "junit.xml"
 cluster = { max-threads = 1 }
 ai-send-path = { max-threads = 1 }
 anonymous-role = { max-threads = 1 }
+cron-scheduler = { max-threads = 1 }
+timer-plugin = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(cluster_test)"
@@ -42,3 +44,19 @@ test-group = "ai-send-path"
 [[profile.default.overrides]]
 filter = "binary(search_query_test) | binary(item_view_access_test) | binary(search_pager_test)"
 test-group = "anonymous-role"
+
+# The B178 built-in cron scheduler tests each set the one `cron_interval_secs`
+# site_config row and run a scheduler on it, so two at once would read each
+# other's interval. Their static SERIAL mutex serializes them under libtest
+# only; under nextest it has to be here.
+[[profile.default.overrides]]
+filter = "binary(cron_scheduler_test)"
+test-group = "cron-scheduler"
+
+# The B278 plugin timer tests share the one `test_timer` owner, and each runs
+# a scheduler over it, so one test's scheduler would fire another's timers.
+# Their static SERIAL mutex serializes them under libtest only; under nextest
+# it has to be here.
+[[profile.default.overrides]]
+filter = "binary(timer_plugin_test)"
+test-group = "timer-plugin"

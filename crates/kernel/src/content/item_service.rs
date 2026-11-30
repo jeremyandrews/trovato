@@ -94,7 +94,7 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
             if let Some(t) = text
                 && !t.is_empty()
             {
-                parts.push(strip_html(t));
+                parts.push(crate::content::strip_html(t));
             }
         }
     }
@@ -104,21 +104,6 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Strip all HTML tags from a string, keeping only text content. Uses
-/// `ammonia` with an empty allowed-tag set so unclosed tags, comments, and
-/// self-closing tags are handled correctly.
-///
-/// `pub(crate)` so [`crate::content::page_meta`] derives its meta description
-/// from the same text extraction the embedding text uses. Note that the output
-/// is HTML-escaped, as it comes back through a serializer: a caller putting it
-/// somewhere that escapes again has to decode first.
-pub(crate) fn strip_html(s: &str) -> String {
-    ammonia::Builder::default()
-        .tags(std::collections::HashSet::new())
-        .clean(s)
-        .to_string()
 }
 
 /// Maximum entries in the item cache.
@@ -959,6 +944,13 @@ impl ItemService {
 
         self.write_alias(&item, true).await;
 
+        // The CDN purge: a new item is a page a visitor had never asked for,
+        // but it can appear on every listing page that already is one.
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(item.id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
+
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
         let item_json = serde_json::to_string(&item).context("serialize item")?;
@@ -1142,6 +1134,7 @@ impl ItemService {
     pub async fn load(&self, id: Uuid) -> Result<Option<Item>> {
         // Check cache first
         if let Some(item) = self.cached_item(id) {
+            crate::edge_cache::tags::record_item(id);
             return Ok(Some(item));
         }
 
@@ -1151,6 +1144,7 @@ impl ItemService {
         // Cache if found
         if let Some(ref i) = item {
             self.inner.cache.insert(id, i.clone());
+            crate::edge_cache::tags::record_item(id);
         }
 
         Ok(item)
@@ -1169,6 +1163,7 @@ impl ItemService {
         if let Some(item) = self.cached_item(id) {
             // Verify the item's stage is in our overlay list
             if stage_ids.contains(&item.stage_id) {
+                crate::edge_cache::tags::record_item(id);
                 return Ok(Some(item));
             }
         }
@@ -1180,6 +1175,7 @@ impl ItemService {
             // Only return if the item is in one of the visible stages
             if stage_ids.contains(&i.stage_id) {
                 self.inner.cache.insert(id, i.clone());
+                crate::edge_cache::tags::record_item(id);
                 return Ok(Some(i.clone()));
             }
         }
@@ -3459,6 +3455,10 @@ impl ItemService {
     pub fn invalidate(&self, id: Uuid) {
         self.inner.cache.invalidate(&id);
         bump(CacheKind::Items);
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
     }
 
     /// Clear all cached items, here and on every other server.

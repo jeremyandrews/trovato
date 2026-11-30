@@ -10,6 +10,8 @@
 mod access;
 mod category_service;
 pub mod extension;
+pub mod field_index;
+pub mod field_sql;
 mod gather_service;
 mod handlers;
 mod query_builder;
@@ -34,8 +36,8 @@ pub use handlers::{HierarchicalInFilterHandler, JsonbArrayContainsFilterHandler}
 pub use query_builder::{CategoryHierarchyQuery, GatherQueryBuilder};
 #[allow(unused_imports)]
 pub use types::{
-    AggregateFunction, Aggregation, Conjunction, DisplayFormat, ExposedWidget, FilterGroup,
-    FilterOperator, FilterValue, GatherAccess, GatherQuery, GatherResult, GatherRoute,
+    AggregateFunction, Aggregation, Conjunction, ContextualValue, DisplayFormat, ExposedWidget,
+    FilterGroup, FilterOperator, FilterValue, GatherAccess, GatherQuery, GatherResult, GatherRoute,
     GatherRouteParam, IncludeDefinition, JoinType, MAX_GROUP_DEPTH, NullsOrder, PagerConfig,
     PagerStyle, QueryAggregate, QueryContext, QueryDefinition, QueryDisplay, QueryField,
     QueryFilter, QueryRelationship, QuerySort, SortDirection,

@@ -24,7 +24,7 @@ pub mod smtp_sink;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, header};
+use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -577,6 +577,12 @@ impl TestApp {
                 trovato_kernel::middleware::scope_theme,
             ))
             .layer(session_layer)
+            // Edge caching headers (B303), outside the session layer and
+            // inside the security headers layer below, as in `main.rs`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                trovato_kernel::middleware::set_cache_headers,
+            ))
             // Resolve the trusted-proxy-gated client IP (RATE-1) so handlers see
             // the `ClientIp` extension exactly as in production.
             .layer(axum::middleware::from_fn_with_state(
@@ -1405,4 +1411,120 @@ impl TestApp {
         );
         stats
     }
+}
+
+/// A visitor on the account recovery page (`/user/recover`), posting its steps
+/// as the page does: the CSRF token the page was served with in
+/// `X-CSRF-Token`, and after each answer the next token that answer carries.
+pub struct RecoveryVisit {
+    /// The visitor's cookies, updated from every answer that sets one.
+    pub cookies: String,
+    token: String,
+    ip: String,
+}
+
+impl RecoveryVisit {
+    /// Open the recovery page from `ip`.
+    pub async fn open(app: &TestApp, ip: &str) -> Self {
+        let response = app
+            .request(
+                Request::get("/user/recover")
+                    .header("x-forwarded-for", ip)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "GET /user/recover");
+        let cookies = extract_cookies(&response);
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        let marker = "name=\"csrf-token\" content=\"";
+        let start = html.find(marker).expect("the recovery page holds a token") + marker.len();
+        let end = start + html[start..].find('"').unwrap();
+        Self {
+            cookies,
+            token: html[start..end].to_string(),
+            ip: ip.to_string(),
+        }
+    }
+
+    /// POST one step of the flow with a JSON body.
+    pub async fn post(&mut self, app: &TestApp, path: &str, body: String) -> Response {
+        let response = app
+            .request_with_cookies(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", &self.ip)
+                    .header("x-csrf-token", &self.token)
+                    .body(Body::from(body))
+                    .unwrap(),
+                &self.cookies,
+            )
+            .await;
+        let cookies = extract_cookies(&response);
+        if !cookies.is_empty() {
+            self.cookies = cookies;
+        }
+        if let Some(next) = response
+            .headers()
+            .get("x-csrf-token")
+            .and_then(|v| v.to_str().ok())
+        {
+            self.token = next.to_string();
+        }
+        response
+    }
+}
+
+// =============================================================================
+// Forms built through the forms pipeline
+// =============================================================================
+
+/// The `<form>` whose id is `form_id` on `html`, or `None`.
+pub fn form_in<'a>(html: &'a str, form_id: &str) -> Option<&'a str> {
+    let at = html.find(&format!(r#"<form id="{form_id}""#))?;
+    let end = html[at..].find("</form>")? + at;
+    Some(&html[at..end])
+}
+
+/// The value of the input named `name` on `html`, entities for `&` and `/`
+/// read back, or `None`.
+pub fn input_value_in(html: &str, name: &str) -> Option<String> {
+    let at = html.find(&format!(r#"name="{name}""#))?;
+    let start = html[..at].rfind('<')?;
+    let end = at + html[at..].find('>')?;
+    let tag = &html[start..end];
+    let vat = tag.find(r#"value=""#)? + 7;
+    let vend = tag[vat..].find('"')? + vat;
+    Some(tag[vat..vend].replace("&#x2F;", "/").replace("&amp;", "&"))
+}
+
+/// The build id of the form `form_id` on `html`: what a browser posts back
+/// as `_form_build_id` with the form's fields, since a pipeline form is
+/// refused as expired without it.
+///
+/// # Panics
+///
+/// Panics when the page has no such form.
+pub fn form_build_id(html: &str, form_id: &str) -> String {
+    let form = form_in(html, form_id).unwrap_or_else(|| panic!("no form {form_id} on the page"));
+    input_value_in(form, "_form_build_id").expect("the form carries a build id")
+}
+
+/// `_token=…&_form_build_id=…` for the form `form_id` on `html`, urlencoded,
+/// to start a submission body with.
+///
+/// # Panics
+///
+/// Panics when the page has no such form.
+pub fn form_fields(html: &str, form_id: &str) -> String {
+    let form = form_in(html, form_id).unwrap_or_else(|| panic!("no form {form_id} on the page"));
+    let token = input_value_in(form, "_token").expect("the form carries a CSRF token");
+    format!(
+        "_token={}&_form_build_id={}",
+        urlencoding::encode(&token),
+        urlencoding::encode(&form_build_id(html, form_id))
+    )
 }

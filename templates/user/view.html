@@ -14,22 +14,22 @@
     <h1 class="user-profile__name">{{ account.name }}</h1>
 
     {% if edit_url %}
-    <nav class="tabs" aria-label="Account">
+    <nav class="tabs" aria-label="{{ t(s='Account') }}">
         <ul class="tabs__list">
-            <li class="tabs__item tabs__item--active"><a href="{{ view_url }}">View</a></li>
-            <li class="tabs__item"><a href="{{ edit_url }}">Edit</a></li>
+            <li class="tabs__item tabs__item--active"><a href="{{ view_url }}">{{ t(s="View") }}</a></li>
+            <li class="tabs__item"><a href="{{ edit_url }}">{{ t(s="Edit") }}</a></li>
         </ul>
     </nav>
     {% endif %}
 
     {% if account.blocked %}
-    <p class="message message--warning">This account is blocked.</p>
+    <p class="message message--warning">{{ t(s="This account is blocked.") }}</p>
     {% endif %}
 
     <section class="user-profile__history">
-        <h2>History</h2>
+        <h2>{{ t(s="History") }}</h2>
         <dl>
-            <dt>Member for</dt>
+            <dt>{{ t(s="Member for") }}</dt>
             <dd><time datetime="{{ account.created | date(format="%Y-%m-%dT%H:%M:%SZ") }}">{{ account.member_for }}</time></dd>
         </dl>
     </section>

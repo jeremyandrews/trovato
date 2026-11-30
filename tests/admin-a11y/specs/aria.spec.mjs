@@ -34,7 +34,7 @@ const PAGE_TYPES = {
   'form-settings': '/admin/config/site',
   'form-errors': async (page) => {
     await page.goto('/admin/people/roles/add');
-    await Promise.all([page.waitForLoadState('load'), page.locator('form#role-form [type=submit]').click()]);
+    await Promise.all([page.waitForLoadState('load'), page.locator('form#role_form [type=submit]').click()]);
   },
   // The listing pattern: filtered and sorted, and the confirmation page a
   // Delete leads to.
@@ -43,9 +43,18 @@ const PAGE_TYPES = {
   // and the accessibility report.
   'who-can': '/admin/people/who-can?path=/admin/structure/menus',
   'a11y-report': '/admin/reports/accessibility',
+  // A report with settings forms of its own: the built-in scheduler and the
+  // resident queue runner (B341).
+  'cron-report': '/admin/reports/cron',
+  // A settings page with a second form of its own: which content types
+  // embed when saved (B341).
+  'search-settings': '/admin/config/search',
   confirm: async (page) => {
+    // A row's Delete opens its own page; a bulk delete still asks here.
     await page.goto('/admin/content');
-    await Promise.all([page.waitForURL('**/admin/confirm'), page.locator('tbody tr').first().locator('button.link-button--danger').click()]);
+    await page.locator('[data-select-row]').first().check();
+    await page.selectOption('#content_bulk_form #action', 'delete');
+    await Promise.all([page.waitForURL('**/admin/confirm'), page.locator('#content_bulk_form [type=submit]').click()]);
   },
 };
 

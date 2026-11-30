@@ -224,8 +224,10 @@ fn user_writes_are_audited() {
                     password: "test-password-123".to_string(),
                     mail: format!("{name}@example.com"),
                     is_admin: false,
+                    display_name: String::new(),
                 },
                 &admin(actor),
+                "admin",
             )
             .await
             .expect("create user");
@@ -240,7 +242,10 @@ fn user_writes_are_audited() {
             )
             .await
             .unwrap();
-        users.delete(user.id, &admin(actor)).await.unwrap();
+        users
+            .delete(user.id, &admin(actor), app.state.session_registry())
+            .await
+            .unwrap();
 
         let rows = audit_rows(app, "user", &user.id.to_string()).await;
         assert_eq!(actions(&rows), ["create", "update", "delete"], "{rows:?}");

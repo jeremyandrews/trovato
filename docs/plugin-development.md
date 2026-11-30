@@ -1,6 +1,8 @@
 # Trovato Plugin Development Guide
 
 This guide covers everything you need to know to develop plugins for Trovato CMS.
+For the signatures on one page (taps, host calls, field types, builders), see
+[plugin-quick-reference.md](plugin-quick-reference.md).
 
 ## Table of Contents
 
@@ -86,6 +88,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
             machine_name: "my_type".to_string(),
             label: "My Content Type".to_string(),
             description: "A custom content type".to_string(),
+            title_label: None,
             fields: vec![
                 FieldDefinition::new("body", FieldType::TextLong)
                     .label("Body")
@@ -96,7 +99,9 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 }
 ```
 
-5. Build the plugin:
+5. Add `"plugins/my_plugin"` to `members` in the root `Cargo.toml` (the
+   workspace lists its members one by one, so `-p my_plugin` fails until you
+   do), then build the plugin:
 
 ```bash
 cargo build -p my_plugin --target wasm32-wasip1 --release
@@ -128,7 +133,7 @@ Every plugin requires an info file declaring its metadata and capabilities:
 name = "blog"
 description = "Provides a blog content type with tags"
 version = "1.0.0"
-dependencies = ["categories"]  # Optional: plugins that must load first
+dependencies = ["trovato_categories"]  # Optional: plugins that must load first
 
 [taps]
 implements = [
@@ -139,6 +144,9 @@ implements = [
     "tap_perm",
 ]
 weight = 0  # Lower weight = earlier execution
+
+[capabilities]
+host_interfaces = ["logging"]  # Absent table: no host interface at all
 ```
 
 | Field | Required | Description |
@@ -236,7 +244,15 @@ should see, declares the permission a viewer needs in its definition:
 "access": { "permission": "view network devices" }
 ```
 
-Seeded from a migration, next to the definition it guards:
+Seeded from a migration, next to the definition it guards. This is the
+plugin's own install code, written once by the plugin author and run by the
+kernel's migration runner when the plugin installs (above); it is not an
+instruction for a site builder to run by hand. The kernel has no YAML seeding
+path for a plugin install today, so a migration is the only way a plugin ships
+a stored gather. A site builder who wants to define one themselves, with no
+plugin involved, instead uses the admin gather builder or a
+`gather_query.<id>.yml` file with `trovato config import`, which validates the
+definition the same way the builder does.
 
 ```sql
 INSERT INTO gather_query (query_id, label, description, definition, display, plugin, created, changed)
@@ -503,8 +519,8 @@ limit; nothing in the protocol changes to accommodate one call that large.
 
 | Tap | Input | Output | Description |
 |-----|-------|--------|-------------|
-| `tap_item_view` | `ItemViewInput` | `RenderElement` | Render item content |
-| `tap_item_view_alter` | `ItemViewAlterInput` | `RenderElement` | Modify rendered output |
+| `tap_item_view` | `Item` | `String` of HTML, or a `RenderElement` | Add to an item's page; the kernel draws a returned render tree with the theme |
+| `tap_item_view_alter` | | | Declared in the WIT, not called by the kernel yet |
 | `tap_item_presave` | `{item_type, title, fields, status}` | `{"fields": {...}}` or `{}` | Before a create or update is written: the one tap that can change a write. Returned fields are merged into the item, last plugin wins per field |
 | `tap_item_insert` | the created item | ignored | Notification after the row exists. It cannot refuse the write, and what it returns, an error included, is logged at most and never read |
 | `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert` |
@@ -587,12 +603,13 @@ use `tap_form_validate` for that.
 | `tap_menu` | None | `Vec<MenuDefinition>` | Register routes |
 | `tap_perm` | None | `Vec<PermissionDefinition>` | Define permissions |
 | `tap_admin_nav` | None | `Vec<AdminNavDefinition>` | Admin sidebar links and dashboard cards ([below](#admin-sidebar-links-and-dashboard-cards)) |
-| `tap_cron` | None | `Result<(), String>` | Background tasks |
+| `tap_cron` | `CronInput` (`timestamp`) | `Result<(), String>` | Background tasks |
+| `tap_timer` | `TimerInput` | `{}`, or `{"error": "..."}` (fail) | One of the plugin's timers is due ([timer docs](plugin-timers.md)): **should be idempotent** |
 | `tap_queue_info` | None | `[{name, concurrency}]` | Declare owned queues + worker concurrency ([queue docs](plugin-queue.md)) |
 | `tap_queue_worker` | Job payload | Any (return) / trap (fail) | Process one queued job — **must be idempotent** ([queue docs](plugin-queue.md)) |
+| `tap_cache_purge` | `{tags: [string], all: bool}` | `Result<_, String>` | Edge cache purge (B303): the tags that changed, or `all: true` for everything. A notification: only enqueue delivery (`queue_push`/`queue_enqueue`) and let `tap_queue_worker` do the actual purge, so the plugin queue's retry and backoff cover a CDN that is briefly unreachable. See [docs/deployment/cdn.md](deployment/cdn.md). |
 | `tap_install` | None | `Result<(), String>` | First-time setup |
-| `tap_enable` | None | `Result<(), String>` | On plugin enable |
-| `tap_disable` | None | `Result<(), String>` | On plugin disable |
+| `tap_enable`, `tap_disable` | | | Declared in the WIT, not called by the kernel yet |
 
 ---
 
@@ -608,6 +625,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
             machine_name: "article".to_string(),
             label: "Article".to_string(),
             description: "News articles and blog posts".to_string(),
+            title_label: None, // or Some("Headline".to_string())
             fields: vec![
                 FieldDefinition::new("body", FieldType::TextLong)
                     .label("Body")
@@ -687,25 +705,27 @@ FieldDefinition::new("field_stream_url", FieldType::Text { max_length: None })
 
 ```rust
 #[plugin_tap]
-fn tap_item_view(input: ItemViewInput) -> RenderElement {
-    let item = &input.item;
-
+fn tap_item_view(item: Item) -> RenderElement {
     // Get typed field values
     let body: Option<TextValue> = item.get_text_value("body");
     let tags: Option<Vec<RecordRef>> = item.get_field("tags");
     let featured: Option<bool> = item.get_field("featured");
 
     // Build render output
+    let (value, format) = body
+        .map(|b| (b.value, b.format))
+        .unwrap_or_else(|| (String::new(), "plain_text".into()));
     render::container()
         .class("article")
         .child("title", render::markup("h1", &item.title).build())
-        .child("body", render::filtered_markup(
-            &body.map(|b| b.value).unwrap_or_default(),
-            &body.map(|b| b.format).unwrap_or_else(|| "plain_text".into())
-        ).build())
+        .child("body", render::filtered_markup(&value, &format).build())
         .build()
 }
 ```
+
+The tap receives the bare `Item` and adds its output to the item's page. A
+returned render tree is drawn with the theme's element templates; the shipped
+plugins (`trovato_seo`, `trovato_book`) return a `String` of HTML instead.
 
 ### Item Structure
 
@@ -738,10 +758,11 @@ Plugins return `RenderElement` trees that the kernel converts to HTML.
 | Type | Description | Key Properties |
 |------|-------------|----------------|
 | `container` | Wrapper element | Children |
-| `markup` | HTML content | `#value`, `#tag` |
-| `table` | Data table | Rows, headers |
-| `list` | Ordered/unordered list | Items |
-| `link` | Anchor element | `href`, text |
+| `markup` | HTML content | `#value`, `#tag`, `#format` |
+
+The SDK builds only these two types: `render::link` is a `markup` element with
+tag `a` and an `href` attribute. The renderer has no `table` or `list` type;
+any other `#type` is drawn as a generic wrapper around its children.
 
 ### Using the Builder API
 
@@ -814,8 +835,9 @@ Plugins access kernel services through host functions.
 ```rust
 use trovato_sdk::host;
 
-host::log(LogLevel::Info, "my_plugin", "Processing item");
-host::log(LogLevel::Error, "my_plugin", "Something went wrong");
+// level: "trace", "debug", "info", "warn" or "error"
+host::log("info", "my_plugin", "Processing item");
+host::log("error", "my_plugin", "Something went wrong");
 ```
 
 ### Persistent Variables
@@ -823,37 +845,31 @@ host::log(LogLevel::Error, "my_plugin", "Something went wrong");
 Store configuration that persists across requests:
 
 ```rust
-// Get with default
-let value = host::variable::get("my_plugin_setting", "default_value");
+// Get with default (Result<String, i32>)
+let value = host::variables_get("my_plugin_setting", "default_value")?;
 
 // Set value
-host::variable::set("my_plugin_setting", "new_value")?;
+host::variables_set("my_plugin_setting", "new_value")?;
 ```
 
 ### Request Context
 
-Share data within a single request:
-
-```rust
-// Set value for this request
-host::context::set("my_key", "my_value");
-
-// Get value (returns Option)
-let value = host::context::get("my_key");
-```
+The WIT declares a `request-context` interface (get and set a value for the
+rest of one request), but the SDK has no binding for it yet, so a plugin
+cannot call it through `trovato_sdk::host`.
 
 ### Current User
 
 ```rust
 // Get current user ID
-let user_id = host::user::current_user_id();
+let user_id = host::current_user_id();
 
 // Check permission. This is the *effective* permission: a site administrator
 // holds everything, so a plugin never needs an administrator case of its own.
 // `administer site` is an ordinary permission (it gates the structure and
 // configuration screens) and does not mean "is an administrator" — ask for the
 // permission your plugin actually declared.
-if host::user::has_permission("administer my_plugin") {
+if host::current_user_has_permission("administer my_plugin") {
     // Logic for someone who may administer this plugin.
 }
 ```
@@ -1132,6 +1148,31 @@ output buffer. Filter with the format the text was written in, and when the
 author's format is not one the viewer's request may use, fall back to
 `plain_text`, which is always allowed and escapes everything.
 
+
+### Timers
+
+Declare `timer` in `host_interfaces` and `tap_timer` in `taps`. A timer runs
+work at a known Unix second, once or every `repeat_secs`, on exactly one
+server; the kernel calls `tap_timer` with its name and payload. Use it for
+work due at a time you know, and `tap_cron` for routine sweeps.
+
+```rust
+use trovato_sdk::host;
+use trovato_sdk::types::TimerRequest;
+
+host::timer_set(&TimerRequest {
+    name: format!("close:{poll_id}"),
+    run_at: closes_at,
+    repeat_secs: None,
+    payload: serde_json::json!({ "poll": poll_id }),
+})?;
+host::timer_cancel(&format!("close:{poll_id}"))?;
+```
+
+Setting a name again replaces the timer. A plugin sees and changes only its
+own timers. Errors -95 to -98 say which limit refused it. The whole contract,
+retries and the exactly once guarantee are in [plugin-timers.md](plugin-timers.md).
+
 ---
 
 ## Access Control
@@ -1142,7 +1183,8 @@ author's format is not one the viewer's request may use, fall back to
 #[plugin_tap]
 fn tap_item_access(input: ItemAccessInput) -> AccessResult {
     // ItemAccessInput provides lightweight access fields (not the full Item):
-    //   item_id, item_type, author_id, operation, user_id
+    //   item_id, item_type, author_id, operation, user_id,
+    //   user_authenticated, user_permissions, stage_id, stage_machine_name
 
     // Only handle our own content types
     if input.item_type != "my_plugin_type" {
@@ -1169,7 +1211,7 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
 | `Deny` | Explicitly deny (wins over Grant) |
 | `Neutral` | No opinion (let other plugins decide) |
 
-**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to checking the `"{operation} {type} content"` permission.
+**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
 
 ---
 
@@ -1248,10 +1290,15 @@ fn tap_admin_nav() -> Vec<AdminNavDefinition> {
             "/admin/groups",         // must start with /admin
             "administer groups",     // permission that gates the link and card
         )
-        .card("Manage user groups."), // optional: also show a dashboard card
+        .card("Manage user groups.") // optional: also show a dashboard card
+        .with_keywords(["teams", "cohorts"]), // optional: other search words
     ]
 }
 ```
+
+`AdminNavDefinition` is `#[non_exhaustive]`: build it with `new` and the
+builders above, never a struct literal, so a field added later never breaks
+your plugin's build.
 
 `permission` is display filtering only, exactly like every kernel sidebar
 link: a viewer who does not hold it does not see the link or the card, but
@@ -1274,7 +1321,7 @@ filtered to viewers who hold `permission` while the plugin is enabled:
 | Sidebar | a link under its group: the `section` names the group (`Structure`, `People`, …, or `System` for Configuration); any other name joins Extend |
 | The group's landing page (`/admin/{group}/overview`) | a tile with the group's icon, the link, and `card_description` as its line when set |
 | Dashboard | a card titled `label` linking to `href`, with the Extend icon and `card_description`, when `card_description` is set; without one, the link still gives its group a card for whoever may open it |
-| Admin search and the command palette | a result under "Plugins", found by `label`, `section` and `card_description` |
+| Admin search and the command palette | a result under "Plugins", found by `label`, `section`, `card_description` and `keywords` |
 | Breadcrumb and `<title>` of your page and the pages below it | Administration › group › `label` |
 | "Who can do this?" | `permission`, and the roles that hold it |
 
@@ -1291,10 +1338,13 @@ same way as a kernel page (`docs/admin/design.md`): one `h1`, an intro
 sentence, and the form and table patterns.
 
 Admin search (`/admin/search` and the command palette) finds the entry by
-its label, its section and its card description, and lists it under
-"Plugins", for the same viewers who see the link. The plugins page's row for
-the plugin is also found by the plugin's name and description, for whoever
-may manage plugins.
+its label, its section, its card description and its keywords, and lists it
+under "Plugins", for the same viewers who see the link. `keywords` is for a
+word a viewer might search by that never appears in the other three, written
+in English like them. Each keyword is trimmed; at most 20 are kept, each at
+most 255 bytes, and a blank or longer one, or any past the twentieth, is
+dropped with a warning while the entry itself is kept. The plugins page's row for the plugin is also found by
+the plugin's name and description, for whoever may manage plugins.
 
 `href` must be the plugin's own path below `/admin/` (`/admin/groups`, not
 `/administrator` or `/admin/../groups`: no empty, `.` or `..` segments, encoded or
@@ -1407,6 +1457,128 @@ fn upload_logo(request: &ApiRequest) -> ApiResponse {
 A file your route stores but never references from an item stays `Temporary`
 and is removed by the kernel's temporary-file cleanup — a plugin cannot leak
 storage by accepting an upload nobody attaches.
+
+### Serving a Form
+
+A `tap_api` page that takes input should not write its own `<form>`. Put the
+form in `ApiResponse::form` and the kernel builds, draws and checks it, the
+same way it does its own forms: `FormService::build` mints the token, runs
+`tap_form_alter` and saves the form's state for this visitor, the site's form
+templates draw it after your body, and a submission is checked before your
+callback hears of it.
+
+```rust
+const FORM_ID: &str = "my_plugin_feedback";
+
+fn show(_request: &ApiRequest) -> ApiResponse {
+    ApiResponse::themed("Feedback", "<p>Tell us what you think.</p>").with_form(
+        serde_json::json!({
+            "form_id": FORM_ID,
+            "elements": {
+                "message": {"type": "textarea", "rows": 6, "title": "Message", "required": true},
+                "mood": {"type": "select", "title": "Mood",
+                         "options": [["happy", "Happy"], ["sad", "Sad"]]},
+                "send": {"type": "submit", "value": "Send", "weight": 10}
+            }
+        }),
+    )
+}
+
+fn submit(request: &ApiRequest) -> ApiResponse {
+    // Set only for a submission that passed every check.
+    let Some(message) = request.form_value("message") else {
+        return show(request);
+    };
+    // ... act on `message` ...
+    ApiResponse::themed("Thank you", "<p>Received.</p>")
+}
+```
+
+The form value has the shape `tap_form_alter` receives: a `form_id`, and
+`elements` keyed by input name, each with a `type` (`textfield`, `textarea`,
+`select`, `checkbox`, `checkboxes`, `radio`, `hidden`, `input` with an
+`input_type`, `submit`, `markup`, `fieldset`) and optional `title`,
+`description`, `default_value`, `required`, `weight` and `attributes`. The
+form itself may carry `title`, `description`, `attributes` and an `action`.
+
+- **The `form_id` starts with your plugin's name and an underscore**
+  (`my_plugin_feedback`); any other id is refused with a 502 and a warning in
+  the log. That keeps a plugin from serving, or having submitted as, a form of
+  the kernel's or of another plugin.
+- **The action** defaults to the path the page was served on. It may name
+  another `api` route of your plugin (the Book screens post
+  `/admin/structure/books/create` from `/admin/structure/books`). It must be a
+  path on this site.
+- **A submission** (a form-urlencoded POST carrying the form's
+  `_form_build_id`) is checked by the kernel: the `_token`, that the form was
+  served to this visitor by your plugin, that every `required` input has a
+  value, then `tap_form_validate`, yours and every other plugin's. A bad token
+  is a 403 and an unknown or foreign form a 400, and your callback is not
+  called for either.
+- **A submission that passes** reaches your callback with
+  `request.form_values`: the inputs the form rendered and nothing else, each
+  name once, a string or an array of strings. `request.form_value(name)` reads
+  one. Once your callback answers with a status below 400, the kernel
+  dispatches `tap_form_submit`.
+- **A submission that fails** never reaches your callback. The kernel calls
+  your plugin again for the page the form was served on, with the same method,
+  path, params and query, and shows the form there with the errors and what
+  the visitor typed, under 422. Your own rules go in `tap_form_validate`
+  (declare it in `[taps] implements`), returning
+  `{"errors": [{"field": "message", "message": "..."}]}` for your `form_id`
+  and `{}` for any other.
+- **Without a build id** a POST is handled exactly as before: the `_token`
+  field or header is checked and your callback gets the raw `request.body`
+  with `form_values` unset. A callback that only acts on `form_values` can
+  answer such a post with the form.
+
+A plugin form takes no file input: a `multipart/form-data` post is handled
+as described above for files, with `form_values` unset. An unthemed response
+may carry a form too; it is then served as HTML. A
+themed body may also be a render tree (`render::markup(...)` and friends,
+serialized): the kernel draws it with the theme's element templates rather
+than showing the JSON, as it does for `tap_item_view` output.
+
+`ApiResponse::form`, `ApiResponse::with_form`, `ApiRequest::form_values` and
+`ApiRequest::form_value` were added after 0.105.0 (B83b). Each is optional,
+so a plugin built before them is unchanged.
+
+### Showing a Status Message
+
+A `tap_api` answer can carry status messages for the visitor: "Subscribed.",
+"Nothing was sent: the list is closed." The kernel shows them once, in the
+theme's `messages` block, where its own "Saved." messages go, on the next page
+it renders for that visitor. A themed answer is that page; an unthemed one (a
+JSON endpoint a script calls, a page you serve raw) leaves them for the page the
+visitor opens next.
+
+```rust
+use trovato_sdk::types::StatusMessage;
+
+fn subscribe(_request: &ApiRequest) -> ApiResponse {
+    // ... act ...
+    ApiResponse::themed("Newsletter", "<p>Thank you.</p>")
+        .with_message(StatusMessage::status("You are subscribed."))
+}
+```
+
+`StatusMessage::status`, `::warning` and `::error` pick how it is shown (an
+error interrupts a screen reader; the others do not). The text is plain text:
+the kernel escapes it, and a `{name}` in it is shown as written, not filled in.
+In the response JSON the field is `messages`, a list of `{"level", "text"}`;
+an unknown or missing level is `status`.
+
+`ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and
+`MessageLevel` were added after 0.105.0 (B85b). The field is optional, so a
+plugin built before it is unchanged.
+
+### Escaping HTML
+
+Anything a visitor or an editor typed goes through `render::escape_html`
+(also `trovato_sdk::escape_html`) before it lands in HTML your plugin writes
+itself: the kernel does not sanitize a `tap_api` body or a view tap's string.
+It replaces `&`, `<`, `>`, `"` and `'`. Added after 0.105.0 (B83b); before it
+each plugin carried its own copy.
 
 ---
 
@@ -1536,37 +1708,9 @@ rebuild`, which may be days away.
 
 ## Caching
 
-### Cache Operations
-
-```rust
-// Get cached value
-if let Some(cached) = host::cache::get("my_bin", "my_key") {
-    return Ok(cached);
-}
-
-// Compute and cache
-let result = expensive_computation();
-host::cache::set("my_bin", "my_key", &result, json!(["tag:items", "tag:blog"]));
-
-// Invalidate by tag
-host::cache::invalidate_tag("tag:blog");
-```
-
-### Cache Tags
-
-Use tags to group related cache entries for bulk invalidation:
-
-```rust
-// Cache with multiple tags
-host::cache::set("views", "blog_listing", &html, json!([
-    "tag:items",
-    "tag:blog",
-    "tag:listing"
-]));
-
-// When a blog post is updated, invalidate all related caches
-host::cache::invalidate_tag("tag:blog");
-```
+The WIT declares a `cache-api` interface (get, set and invalidate by tag), but
+the SDK has no binding for it yet, so a plugin cannot call the kernel cache
+through `trovato_sdk::host`.
 
 ---
 
@@ -1576,12 +1720,13 @@ host::cache::invalidate_tag("tag:blog");
 
 ```rust
 // Check if plugin exists
-if host::plugin::exists("other_plugin") {
-    // Invoke a function
-    let result = host::plugin::invoke(
+if host::plugin_exists("other_plugin") {
+    // Invoke a function: the payload and the answer are JSON strings,
+    // and an error is a String
+    let result: String = host::invoke(
         "other_plugin",
         "some_function",
-        json!({"key": "value"})
+        &json!({"key": "value"}).to_string(),
     )?;
 }
 ```
@@ -1684,7 +1829,8 @@ pub fn tap_assistant_context(request: AssistantContextRequest) -> AssistantConte
 }
 ```
 
-Keep the whole tap result under the 64 KiB tap output buffer — a larger one is
+Keep the whole tap result under the 8 MiB tap output limit
+(`PLUGIN_IO_MAX_BYTES`; 64 KiB for a plugin built before B181). A larger one is
 replaced with an error, not truncated. The kernel then truncates the snapshot
 again to the site's configured cap, at a line boundary, and appends
 `[snapshot truncated]`.
@@ -2275,11 +2421,14 @@ cargo test -p my_plugin
 
 ### Integration Testing
 
-For full integration tests, use the kernel's test utilities:
+For full integration tests, use the kernel's integration-test helper
+`TestApp`, in `crates/kernel/tests/common/mod.rs`. It is not part of the kernel
+library, so the test file lives in `crates/kernel/tests/`:
 
 ```rust
-// In crates/kernel/tests/
-use trovato_kernel::test_utils::TestApp;
+// In crates/kernel/tests/my_plugin_test.rs
+mod common;
+use common::TestApp;
 
 #[tokio::test]
 async fn test_plugin_route() {
@@ -2300,7 +2449,7 @@ async fn test_plugin_route() {
 ### Building for Production
 
 ```bash
-# Build optimized WASM
+# Build optimized WASM (the plugin must be listed in the workspace `members`)
 cargo build -p my_plugin --target wasm32-wasip1 --release
 
 # Copy to plugins directory
@@ -2319,7 +2468,7 @@ The kernel automatically loads plugins on startup:
 
 ### Enabling/Disabling
 
-Plugins can be enabled or disabled through the admin UI or database. Disabled plugins are not loaded.
+Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded.
 
 ---
 
@@ -2327,10 +2476,9 @@ Plugins can be enabled or disabled through the admin UI or database. Disabled pl
 
 ### Do
 
-- **Use the SDK prelude**: `use trovato_sdk::prelude::*;`
+- **Use the SDK prelude**: `use trovato_sdk::prelude::*;`, plus `use trovato_sdk::host;` for host calls (the prelude does not include `host`)
 - **Return meaningful errors**: `Err("Specific error message".into())`
 - **Use structured queries**: Prevents SQL injection
-- **Cache expensive operations**: Use host cache functions
 - **Check permissions**: Before sensitive operations
 - **Handle missing data gracefully**: Use `Option` and provide defaults
 
@@ -2346,10 +2494,9 @@ Plugins can be enabled or disabled through the admin UI or database. Disabled pl
 ### Performance Tips
 
 1. **Minimize cross-boundary calls**: Batch data access when possible
-2. **Use caching**: Especially for database queries
-3. **Keep payloads small**: Large JSON payloads add serialization overhead
-4. **Avoid deep nesting**: In RenderElement trees
-5. **Use weight ordering**: Instead of nested conditionals
+2. **Keep payloads small**: Large JSON payloads add serialization overhead
+3. **Avoid deep nesting**: In RenderElement trees
+4. **Use weight ordering**: Instead of nested conditionals
 
 ### Security
 
@@ -2363,7 +2510,9 @@ Plugins can be enabled or disabled through the admin UI or database. Disabled pl
 
 ## Appendix: Complete Example
 
-Here's a complete blog plugin example:
+Here's a complete blog plugin example. It is a teaching example: the shipped
+`plugins/trovato_blog` is smaller (no `tap_item_view`, its listing a gather at
+`/blog`), so read its source for what the kernel ships.
 
 ```rust
 //! Blog plugin for Trovato CMS
@@ -2379,6 +2528,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
             machine_name: "blog".to_string(),
             label: "Blog Post".to_string(),
             description: "Blog posts with body and tags".to_string(),
+            title_label: None,
             fields: vec![
                 FieldDefinition::new("body", FieldType::TextLong)
                     .label("Body")
@@ -2394,9 +2544,7 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 // === Item View ===
 
 #[plugin_tap]
-fn tap_item_view(input: ItemViewInput) -> RenderElement {
-    let item = &input.item;
-
+fn tap_item_view(item: Item) -> RenderElement {
     // Only handle blog items
     if item.item_type != "blog" {
         return render::container().build();
@@ -2489,7 +2637,7 @@ With `blog.info.toml`:
 name = "blog"
 description = "Provides a blog content type with tags"
 version = "1.0.0"
-dependencies = ["categories"]
+dependencies = []
 
 [taps]
 implements = [
@@ -2500,4 +2648,9 @@ implements = [
     "tap_perm",
 ]
 weight = 0
+
+# The code above calls no host function. Add the interfaces you use here
+# before calling one (see plugin-capabilities.md).
+[capabilities]
+host_interfaces = []
 ```

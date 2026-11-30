@@ -1,11 +1,11 @@
 {# Links come from the kernel (pager.links, pager.prev_url, pager.next_url):
    only it knows whether this gather's pager counts ?page= from 0 the way the
    Drupal listing it replaces did, or from 1. #}
-<nav class="pager" aria-label="Pagination">
+<nav class="pager" aria-label="{{ t(s="Pagination") }}">
     <ul class="pager__items">
         {% if pager.prev_url %}
         <li class="pager__item pager__item--previous">
-            <a href="{{ pager.prev_url }}" rel="prev">Previous</a>
+            <a href="{{ pager.prev_url }}" rel="prev">{{ t(s="Previous") }}</a>
         </li>
         {% endif %}
 
@@ -23,7 +23,7 @@
 
         {% if pager.next_url %}
         <li class="pager__item pager__item--next">
-            <a href="{{ pager.next_url }}" rel="next">Next</a>
+            <a href="{{ pager.next_url }}" rel="next">{{ t(s="Next") }}</a>
         </li>
         {% endif %}
     </ul>

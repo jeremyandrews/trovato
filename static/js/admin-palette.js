@@ -25,7 +25,7 @@
 
     var dialog = document.getElementById('admin-palette');
     var opener = document.querySelector('.admin-palette-open');
-    if (!dialog || !opener || typeof dialog.showModal !== 'function' || !window.fetch) return;
+    if (!dialog || !opener || typeof dialog.showModal !== 'function' || !window.Trovato) return;
 
     var tr = window.trovatoText || function (s) { return s; };
     var form = dialog.querySelector('form');
@@ -195,12 +195,8 @@
         timer = setTimeout(function () {
             asked += 1;
             var mine = asked;
-            fetch('/admin/search/suggest?q=' + encodeURIComponent(q), {
-                credentials: 'same-origin',
+            Trovato.fetchJson('/admin/search/suggest?q=' + encodeURIComponent(q), {
                 headers: { Accept: 'application/json' }
-            }).then(function (response) {
-                if (!response.ok) throw new Error(String(response.status));
-                return response.json();
             }).then(function (data) {
                 if (mine === asked && dialog.open) render(data);
             }).catch(function () {

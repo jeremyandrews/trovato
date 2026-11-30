@@ -69,32 +69,160 @@ struct UserServiceInner {
 /// and audit it as every other password change is: `password.changed` (or
 /// `password.set`) with `details.via = "cli"`, and a content audit row when
 /// `trovato_audit_log` is enabled.
+///
+/// The password and its security event commit together: when the event
+/// cannot be written, the password is not changed.
 pub async fn reset_password_offline(pool: &PgPool, user_id: Uuid, password: &str) -> Result<bool> {
-    let had_password = User::find_by_id(pool, user_id)
-        .await?
-        .is_some_and(|u| !u.pass.is_empty());
-    let updated = User::update_password(pool, user_id, password).await?;
-    if updated {
-        let audit = AuditTrail::offline(pool.clone()).await;
-        audit
-            .record(
-                "password",
-                "user",
-                user_id,
-                None,
-                serde_json::json!({ "via": "cli" }),
-            )
-            .await;
-        let kind = if had_password {
-            SecurityEventKind::PasswordChanged
-        } else {
-            SecurityEventKind::PasswordSet
-        };
-        audit
-            .security(SecurityEvent::new(kind).user(user_id).detail("via", "cli"))
-            .await;
+    let audit = AuditTrail::offline(pool.clone()).await;
+    // Hash before BEGIN: Argon2 takes a while, and a pooled connection must
+    // not sit idle in a transaction meanwhile.
+    let hashed = crate::models::user::hash_password(password)?;
+    let mut tx = pool.begin().await?;
+    let Some(had_password) = User::replace_password(&mut *tx, user_id, &hashed).await? else {
+        return Ok(false);
+    };
+    audit
+        .security_in(&mut tx, password_event(user_id, None, had_password, "cli"))
+        .await?;
+    tx.commit().await?;
+    audit
+        .record(
+            "password",
+            "user",
+            user_id,
+            None,
+            serde_json::json!({ "via": "cli" }),
+        )
+        .await;
+    Ok(true)
+}
+
+/// `password.set` when the account had no password, `password.changed` when
+/// it had one: the event every path that writes a password emits. `via`
+/// names the path (`self_service`, `password_reset`, `recovery`, `admin`,
+/// `cli`, `import`); `actor` is named only when it is someone else.
+pub(crate) fn password_event(
+    user_id: Uuid,
+    actor: Option<Uuid>,
+    had_password: bool,
+    via: &str,
+) -> SecurityEvent {
+    let kind = if had_password {
+        SecurityEventKind::PasswordChanged
+    } else {
+        SecurityEventKind::PasswordSet
+    };
+    SecurityEvent::new(kind)
+        .user(user_id)
+        .maybe_actor(actor.filter(|a| *a != user_id))
+        .detail("via", via)
+}
+
+/// `account.created`, as every path that makes an account writes it.
+///
+/// `path` names where (`registration`, `admin`, `installer`, `cli`,
+/// `import`, `generate`), `active` whether the account starts usable.
+/// `details.by` is the acting account's id when one is authenticated;
+/// otherwise `"operator"` for the installer, the command line, an import and
+/// `trovato generate`, where no site is running to have an authenticated
+/// acting user at all, and `"self"` for a visitor registering their own
+/// account.
+pub(crate) fn account_created_event(
+    user_id: Uuid,
+    actor: Option<Uuid>,
+    path: &str,
+    active: bool,
+) -> SecurityEvent {
+    let by = match actor {
+        Some(actor) => actor.to_string(),
+        None if matches!(path, "cli" | "installer" | "import" | "generate") => {
+            "operator".to_string()
+        }
+        None => "self".to_string(),
+    };
+    SecurityEvent::new(SecurityEventKind::AccountCreated)
+        .user(user_id)
+        .maybe_actor(actor.filter(|a| *a != user_id))
+        .detail("path", path)
+        .detail("active", active)
+        .detail("by", by)
+}
+
+/// An account [`UserService::update_in`] changed: the account as it is now,
+/// and its event fields as they were, for [`UserService::updated`].
+pub(crate) struct AccountUpdate {
+    pub(crate) user: User,
+    pub(crate) before: crate::models::user::AccountBefore,
+}
+
+/// The fields of an account a change to which is a security event.
+pub(crate) struct AccountFields<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) mail: &'a str,
+    pub(crate) status: i16,
+    pub(crate) is_admin: bool,
+}
+
+impl<'a> From<&'a User> for AccountFields<'a> {
+    fn from(user: &'a User) -> Self {
+        Self {
+            name: &user.name,
+            mail: &user.mail,
+            status: user.status,
+            is_admin: user.is_admin,
+        }
     }
-    Ok(updated)
+}
+
+/// The security events a change from `before` to `after` writes: the
+/// username (`user.name_changed`, the names only hashed), the e-mail address (`user.mail_changed`,
+/// never the addresses), the blocked state (`user.status_changed`) and the
+/// administrator flag (`user.roles_changed`). Shared by every path that
+/// changes an account, so each records a change the same way.
+pub(crate) fn account_change_events(
+    user_id: Uuid,
+    actor: Option<Uuid>,
+    before: &AccountFields<'_>,
+    after: &AccountFields<'_>,
+) -> Vec<SecurityEvent> {
+    let other_actor = actor.filter(|a| *a != user_id);
+    let mut events = Vec::new();
+    if before.name != after.name {
+        events.push(
+            SecurityEvent::new(SecurityEventKind::UserNameChanged)
+                .user(user_id)
+                .maybe_actor(other_actor)
+                .detail("from_hash", crate::audit::hash_subject(before.name))
+                .detail("to_hash", crate::audit::hash_subject(after.name)),
+        );
+    }
+    if before.mail != after.mail {
+        events.push(
+            SecurityEvent::new(SecurityEventKind::UserMailChanged)
+                .user(user_id)
+                .maybe_actor(other_actor),
+        );
+    }
+    if before.status != after.status {
+        events.push(
+            SecurityEvent::new(SecurityEventKind::UserStatusChanged)
+                .user(user_id)
+                .maybe_actor(other_actor)
+                .detail("from", before.status)
+                .detail("to", after.status)
+                .detail("blocked", after.status == 0),
+        );
+    }
+    if before.is_admin != after.is_admin {
+        events.push(
+            SecurityEvent::new(SecurityEventKind::UserRolesChanged)
+                .user(user_id)
+                .maybe_actor(other_actor)
+                .detail("change", if after.is_admin { "added" } else { "removed" })
+                .detail("role", "administrator"),
+        );
+    }
+    events
 }
 
 /// The actor a `UserContext` names, for an audit row: `None` for anonymous.
@@ -223,7 +351,10 @@ impl UserService {
         unique.dedup();
 
         let found: HashMap<Uuid, String> = match self.find_many(&unique).await {
-            Ok(users) => users.into_iter().map(|(id, u)| (id, u.name)).collect(),
+            Ok(users) => users
+                .into_iter()
+                .map(|(id, u)| (id, u.shown_name().to_string()))
+                .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load author names");
                 HashMap::new()
@@ -262,26 +393,67 @@ impl UserService {
     }
 
     /// Create a new active user with `tap_user_register` invocation.
-    pub async fn create(&self, input: CreateUser, acting_user: &UserContext) -> Result<User> {
-        let user = User::create(&self.inner.pool, input).await?;
-        self.inner.cache.insert(user.id, user.clone());
-        self.dispatch_tap("tap_user_register", user.id, acting_user)
-            .await;
-        info!(user_id = %user.id, name = %user.name, "user created");
-        self.audit_created(&user, acting_user).await;
+    ///
+    /// `path` names where the account came from (`registration`, `admin`,
+    /// `installer`, `cli`), for [`SecurityEventKind::AccountCreated`].
+    ///
+    /// The account and its `account.created` commit together: when the event
+    /// cannot be written, no account is created and this returns the error.
+    pub async fn create(
+        &self,
+        input: CreateUser,
+        acting_user: &UserContext,
+        path: &str,
+    ) -> Result<User> {
+        let pass = crate::models::user::stored_password(&input.password)?;
+        let mut tx = self.inner.pool.begin().await?;
+        let user = self
+            .create_in(&mut tx, input, &pass, 1, acting_user, path)
+            .await?;
+        tx.commit().await?;
+        self.created_with_status(&user, 1, acting_user).await;
+        Ok(user)
+    }
+
+    /// Insert an account on `tx`, the caller's transaction, and write its
+    /// `account.created` there. `pass` is what `users.pass` holds, hashed
+    /// before the transaction began; `status` and `path` are as
+    /// [`Self::create_with_status`].
+    ///
+    /// Once `tx` has committed, the caller calls [`Self::created_with_status`]
+    /// for what follows a new account.
+    pub(crate) async fn create_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        input: CreateUser,
+        pass: &str,
+        status: i16,
+        acting_user: &UserContext,
+        path: &str,
+    ) -> Result<User> {
+        let user = User::insert_hashed(&mut *tx, input, pass, status).await?;
+        self.audit_created_in(tx, &user, acting_user, path, status == 1)
+            .await?;
         Ok(user)
     }
 
     /// Create a new user with a specific status and `tap_user_register` invocation.
     ///
     /// Use `status = 0` for inactive accounts pending email verification.
+    /// `path` is as [`Self::create`].
     pub async fn create_with_status(
         &self,
         input: CreateUser,
         status: i16,
         acting_user: &UserContext,
+        path: &str,
     ) -> Result<User> {
-        let user = User::create_with_status(&self.inner.pool, input, status).await?;
+        let pass = crate::models::user::stored_password(&input.password)?;
+        let mut tx = self.inner.pool.begin().await?;
+        let user = User::insert_hashed(&mut *tx, input, &pass, status).await?;
+        self.audit_created_in(&mut tx, &user, acting_user, path, status == 1)
+            .await?;
+        tx.commit().await?;
         self.created_with_status(&user, status, acting_user).await;
         Ok(user)
     }
@@ -290,9 +462,12 @@ impl UserService {
     /// account in the same transaction as the insert (BG18): a registration
     /// that rolls back sends nothing, and one that commits always sends.
     ///
+    /// `path` is as [`Self::create`].
+    ///
     /// # Errors
     ///
-    /// When the insert or queueing a message fails; then neither happened.
+    /// When the insert, queueing a message or writing `account.created`
+    /// fails; then none of them happened.
     pub async fn create_with_status_and_mail(
         &self,
         input: CreateUser,
@@ -300,6 +475,7 @@ impl UserService {
         acting_user: &UserContext,
         email: &crate::services::email::EmailService,
         mail: impl FnOnce(&User) -> Vec<crate::services::email::NewMail>,
+        path: &str,
     ) -> Result<User> {
         // Hash before BEGIN: Argon2 takes a while, and a pooled connection
         // must not sit idle in a transaction meanwhile.
@@ -309,19 +485,27 @@ impl UserService {
         for message in mail(&user) {
             email.queue(&mut *tx, message).await?;
         }
+        self.audit_created_in(&mut tx, &user, acting_user, path, status == 1)
+            .await?;
         tx.commit().await?;
         email.wake();
         self.created_with_status(&user, status, acting_user).await;
         Ok(user)
     }
 
-    /// What follows a committed insert: cache, `tap_user_register`, audit.
-    async fn created_with_status(&self, user: &User, status: i16, acting_user: &UserContext) {
+    /// What follows a committed insert: cache, `tap_user_register`, the
+    /// content audit row.
+    pub(crate) async fn created_with_status(
+        &self,
+        user: &User,
+        status: i16,
+        acting_user: &UserContext,
+    ) {
         self.inner.cache.insert(user.id, user.clone());
         self.dispatch_tap("tap_user_register", user.id, acting_user)
             .await;
         info!(user_id = %user.id, name = %user.name, status, "user created with status");
-        self.audit_created(user, acting_user).await;
+        self.record_created(user, acting_user).await;
     }
 
     /// Update a user with `tap_user_update` invocation.
@@ -339,23 +523,71 @@ impl UserService {
     /// `authenticated(id, vec![])` tells every listener that a permission-less
     /// user acted, which is both false and the thing that makes a plugin's own
     /// permission check deny an entitled user.
+    ///
+    /// The update and the security events it writes (a changed username,
+    /// e-mail address, blocked state or superuser flag) commit together: when
+    /// an event cannot be written, the account is not changed and this
+    /// returns the error.
     pub async fn update(
         &self,
         id: Uuid,
         input: UpdateUser,
         acting_user: &UserContext,
     ) -> Result<Option<User>> {
-        let before = User::find_by_id(&self.inner.pool, id).await?;
-        let user = User::update(&self.inner.pool, id, input).await?;
+        let mut tx = self.inner.pool.begin().await?;
+        let Some(updated) = self.update_in(&mut tx, id, input, acting_user).await? else {
+            return Ok(None);
+        };
+        tx.commit().await?;
+        self.updated(&updated, acting_user).await;
+        Ok(Some(updated.user))
+    }
 
-        if let Some(ref u) = user {
-            self.inner.cache.insert(id, u.clone());
-            self.dispatch_tap("tap_user_update", id, acting_user).await;
-            info!(user_id = %id, "user updated");
-            self.audit_updated(before.as_ref(), u, acting_user).await;
-        }
+    /// [`Self::update`] on `tx`, the caller's transaction: the update and the
+    /// events it writes go there, and the caller calls [`Self::updated`] once
+    /// `tx` has committed. `None` when there is no such account.
+    pub(crate) async fn update_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        id: Uuid,
+        input: UpdateUser,
+        acting_user: &UserContext,
+    ) -> Result<Option<AccountUpdate>> {
+        let Some((user, before)) = User::update_returning_before(&mut *tx, id, input).await? else {
+            return Ok(None);
+        };
+        let actor = actor_of(acting_user);
+        let before_fields = AccountFields {
+            name: &before.name,
+            mail: &before.mail,
+            status: before.status,
+            is_admin: before.is_admin,
+        };
+        self.inner
+            .audit
+            .security_all_in(
+                tx,
+                account_change_events(id, actor, &before_fields, &(&user).into()),
+            )
+            .await?;
+        Ok(Some(AccountUpdate { user, before }))
+    }
 
-        Ok(user)
+    /// What follows a committed [`Self::update_in`]: the cache,
+    /// `tap_user_update`, the content audit row.
+    pub(crate) async fn updated(&self, updated: &AccountUpdate, acting_user: &UserContext) {
+        let AccountUpdate { user, before } = updated;
+        let id = user.id;
+        self.inner.cache.insert(id, user.clone());
+        self.dispatch_tap("tap_user_update", id, acting_user).await;
+        info!(user_id = %id, "user updated");
+        let before_fields = AccountFields {
+            name: &before.name,
+            mail: &before.mail,
+            status: before.status,
+            is_admin: before.is_admin,
+        };
+        self.record_updated(&before_fields, user, acting_user).await;
     }
 
     /// Update a user's password with `tap_user_update` invocation.
@@ -368,6 +600,8 @@ impl UserService {
     /// Emits `password.set` when the account had no password and
     /// `password.changed` when it had one, with `via` (`self_service`,
     /// `password_reset`, `recovery`, `admin`) as the event's `details.via`.
+    /// The password and its event commit together: when the event cannot be
+    /// written, the password is not changed and this returns the error.
     pub async fn update_password(
         &self,
         id: Uuid,
@@ -375,41 +609,84 @@ impl UserService {
         acting_user: &UserContext,
         via: &str,
     ) -> Result<bool> {
-        let had_password = User::find_by_id(&self.inner.pool, id)
+        self.update_password_recorded(id, new_password, acting_user, via, Vec::new())
+            .await
+    }
+
+    /// [`Self::update_password`], also writing `also` (events the caller
+    /// built, exactly as it built them) in the password's transaction, when
+    /// there is an account to change: a step whose stored change is this
+    /// password, recovery's `recovery.completed`, commits with it.
+    pub async fn update_password_recorded(
+        &self,
+        id: Uuid,
+        new_password: &str,
+        acting_user: &UserContext,
+        via: &str,
+        also: Vec<SecurityEvent>,
+    ) -> Result<bool> {
+        // Hash before BEGIN: Argon2 takes a while, and a pooled connection
+        // must not sit idle in a transaction meanwhile.
+        let hashed = crate::models::user::hash_password(new_password)?;
+        let mut tx = self.inner.pool.begin().await?;
+        if !self
+            .update_password_in(&mut tx, id, &hashed, acting_user, via)
             .await?
-            .is_some_and(|u| !u.pass.is_empty());
-        let updated = User::update_password(&self.inner.pool, id, new_password).await?;
-
-        if updated {
-            self.invalidate(id);
-            self.dispatch_tap("tap_user_update", id, acting_user).await;
-            info!(user_id = %id, "user password updated");
-            let kind = if had_password {
-                SecurityEventKind::PasswordChanged
-            } else {
-                SecurityEventKind::PasswordSet
-            };
-            let audit = &self.inner.audit;
-            audit
-                .record(
-                    "password",
-                    "user",
-                    id,
-                    actor_of(acting_user),
-                    serde_json::json!({ "via": via }),
-                )
-                .await;
-            audit
-                .security(
-                    SecurityEvent::new(kind)
-                        .user(id)
-                        .maybe_actor(actor_of(acting_user).filter(|a| *a != id))
-                        .detail("via", via),
-                )
-                .await;
+        {
+            return Ok(false);
         }
+        for event in also {
+            self.inner
+                .audit
+                .security_as_built_in(&mut tx, event)
+                .await?;
+        }
+        tx.commit().await?;
+        self.password_updated(id, acting_user, via).await;
+        Ok(true)
+    }
 
-        Ok(updated)
+    /// Store `hashed` (from `hash_password`, made before `tx` began) as the
+    /// account's password on `tx`, the caller's transaction, writing
+    /// `password.set` or `password.changed` there. Returns whether there was
+    /// such an account; the caller calls [`Self::password_updated`] once `tx`
+    /// has committed.
+    pub(crate) async fn update_password_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        id: Uuid,
+        hashed: &str,
+        acting_user: &UserContext,
+        via: &str,
+    ) -> Result<bool> {
+        let Some(had_password) = User::replace_password(&mut *tx, id, hashed).await? else {
+            return Ok(false);
+        };
+        let actor = actor_of(acting_user);
+        self.inner
+            .audit
+            .security_in(tx, password_event(id, actor, had_password, via))
+            .await?;
+        Ok(true)
+    }
+
+    /// What follows a committed [`Self::update_password_in`]: the cache,
+    /// `tap_user_update`, the content audit row.
+    pub(crate) async fn password_updated(&self, id: Uuid, acting_user: &UserContext, via: &str) {
+        let actor = actor_of(acting_user);
+        self.invalidate(id);
+        self.dispatch_tap("tap_user_update", id, acting_user).await;
+        info!(user_id = %id, "user password updated");
+        self.inner
+            .audit
+            .record(
+                "password",
+                "user",
+                id,
+                actor,
+                serde_json::json!({ "via": via }),
+            )
+            .await;
     }
 
     /// Remove a user's password with `tap_user_update` invocation, as
@@ -417,8 +694,25 @@ impl UserService {
     ///
     /// Authorizes nothing: the caller decides that the account keeps a way in
     /// without it.
-    pub async fn remove_password(&self, id: Uuid, acting_user: &UserContext) -> Result<bool> {
-        let removed = User::clear_password(&self.inner.pool, id).await?;
+    ///
+    /// Writes `event` (the caller's `password.removed`, as it built it) in
+    /// the same transaction as the change: when the event cannot be written,
+    /// the password stays and this returns the error.
+    pub async fn remove_password(
+        &self,
+        id: Uuid,
+        acting_user: &UserContext,
+        event: SecurityEvent,
+    ) -> Result<bool> {
+        let mut tx = self.inner.pool.begin().await?;
+        let removed = User::clear_password(&mut *tx, id).await?;
+        if removed {
+            self.inner
+                .audit
+                .security_as_built_in(&mut tx, event)
+                .await?;
+        }
+        tx.commit().await?;
 
         if removed {
             self.invalidate(id);
@@ -449,11 +743,92 @@ impl UserService {
     /// [`User::delete`] reattributes the account's authored content to the anonymous
     /// author inside its own transaction; see its documentation for why that is a
     /// bug fix and not only a policy.
-    pub async fn delete(&self, id: Uuid, acting_user: &UserContext) -> Result<bool> {
+    ///
+    /// Ends every session the account holds, everywhere (through `sessions`,
+    /// the site's session registry): no session is worth keeping for an
+    /// account that no longer exists. They live in Redis, which cannot roll
+    /// back with the delete, so they are ended just before its transaction
+    /// opens, and any session that began meanwhile once it has committed.
+    ///
+    /// Emits `account.deleted`, whoever called this — self-service and
+    /// administrator deletion both go through here, so both are recorded the
+    /// same way rather than each keeping its own copy of the emit. Its
+    /// `sessions_revoked` counts the sessions just ended. The event commits
+    /// with the delete: when it cannot be written, the account stays (signed
+    /// out of the sessions already ended) and this returns the error.
+    pub async fn delete(
+        &self,
+        id: Uuid,
+        acting_user: &UserContext,
+        sessions: &crate::services::session_registry::SessionRegistry,
+    ) -> Result<bool> {
         // Dispatch tap before deletion
         self.dispatch_tap("tap_user_delete", id, acting_user).await;
 
-        let deleted = User::delete(&self.inner.pool, id).await?;
+        // Counted before the row goes: afterwards there is nothing left to
+        // count, and `User::delete` reattributes rather than erases, so the
+        // counts taken now are exactly what it reattributes.
+        let items = crate::models::Item::count_by_author(&self.inner.pool, id)
+            .await
+            .unwrap_or(0);
+        let comments = crate::models::Comment::count_by_author(&self.inner.pool, id)
+            .await
+            .unwrap_or(0);
+
+        // Ended before the transaction opens, so `account.deleted` can say
+        // how many were: Redis cannot join the transaction, and a count taken
+        // any other way would be of sessions listed, not of sessions ended.
+        let sessions_revoked = match sessions.revoke_all_except(id, None).await {
+            Ok(ended) => ended.len(),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    user_id = %id,
+                    "failed to end a deleted account's sessions"
+                );
+                0
+            }
+        };
+
+        let actor = actor_of(acting_user).filter(|a| *a != id);
+        let by = if actor.is_some() { "admin" } else { "self" };
+        let mut tx = self.inner.pool.begin().await?;
+        let deleted = User::delete_in(&mut tx, id).await?;
+        if deleted {
+            // Deliberately **no** `.user(...)`: `security_audit_log.user_id`
+            // references `users` with `ON DELETE SET NULL`, and by now the
+            // account is gone, so an insert naming its id would fail the
+            // foreign key. The hashed subject is the only identity the row
+            // carries, which is also the point: an audit row naming the raw id
+            // of an account just erased would undercut the erasure.
+            //
+            // `actor_decided()` for the same reason: a self-deletion's signed-in
+            // user *is* the account that just vanished, and without it
+            // `with_request_context` would fill that erased id back in as the
+            // actor and the insert would fail the same foreign key.
+            //
+            // Written in the delete's own transaction: when it cannot be
+            // written, the account is not deleted.
+            self.inner
+                .audit
+                .security_in(
+                    &mut tx,
+                    SecurityEvent::new(SecurityEventKind::AccountDeleted)
+                        .subject(&id.to_string())
+                        .maybe_actor(actor)
+                        .actor_decided()
+                        .detail("by", by)
+                        .detail("items_reattributed", items)
+                        .detail("comments_reattributed", comments)
+                        .detail("sessions_revoked", sessions_revoked),
+                )
+                .await?;
+        }
+        tx.commit()
+            .await
+            .map_err(anyhow::Error::from)
+            .map_err(|e| e.context("failed to commit the account deletion"))?;
+
         if deleted {
             self.invalidate(id);
             // The delete gave the account's items to the anonymous author.
@@ -469,6 +844,17 @@ impl UserService {
                     serde_json::json!({}),
                 )
                 .await;
+
+            // A session that began between the revoke above and the commit:
+            // ended without a per-session audit row, as those were, since the
+            // audit log's `user_id` references `users` and the account is gone.
+            if let Err(e) = sessions.revoke_all_except(id, None).await {
+                tracing::error!(
+                    error = %e,
+                    user_id = %id,
+                    "failed to end a deleted account's sessions"
+                );
+            }
         }
 
         Ok(deleted)
@@ -569,9 +955,28 @@ impl UserService {
         self.inner.cache.entry_count() as usize
     }
 
-    /// Dispatch a user tap hook with standard `{ "user_id": "..." }` payload.
-    /// Record an account created.
-    async fn audit_created(&self, user: &User, acting_user: &UserContext) {
+    /// Write `account.created` (see [`account_created_event`]), the
+    /// security event every creation path shares, inside the creating
+    /// transaction.
+    async fn audit_created_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        user: &User,
+        acting_user: &UserContext,
+        path: &str,
+        active: bool,
+    ) -> Result<()> {
+        self.inner
+            .audit
+            .security_in(
+                tx,
+                account_created_event(user.id, actor_of(acting_user), path, active),
+            )
+            .await
+    }
+
+    /// Record a committed account creation as a content audit row.
+    async fn record_created(&self, user: &User, acting_user: &UserContext) {
         self.inner
             .audit
             .record(
@@ -584,62 +989,41 @@ impl UserService {
             .await;
     }
 
-    /// Record an account updated, and, as security events, a change to its
-    /// blocked state or its administrator flag.
-    async fn audit_updated(&self, before: Option<&User>, after: &User, acting_user: &UserContext) {
-        let actor = actor_of(acting_user);
+    /// Record a committed account update as a content audit row, naming the
+    /// fields among the username, the e-mail address, the blocked state and
+    /// the administrator flag that changed.
+    async fn record_updated(
+        &self,
+        before: &AccountFields<'_>,
+        after: &User,
+        acting_user: &UserContext,
+    ) {
         let mut changed = Vec::new();
-        if let Some(before) = before {
-            if before.name != after.name {
-                changed.push("name");
-            }
-            if before.mail != after.mail {
-                changed.push("mail");
-            }
-            if before.status != after.status {
-                changed.push("status");
-            }
-            if before.is_admin != after.is_admin {
-                changed.push("is_admin");
-            }
+        if before.name != after.name {
+            changed.push("name");
         }
-        let audit = &self.inner.audit;
-        audit
+        if before.mail != after.mail {
+            changed.push("mail");
+        }
+        if before.status != after.status {
+            changed.push("status");
+        }
+        if before.is_admin != after.is_admin {
+            changed.push("is_admin");
+        }
+        self.inner
+            .audit
             .record(
                 "update",
                 "user",
                 after.id,
-                actor,
+                actor_of(acting_user),
                 serde_json::json!({ "name": after.name, "changed": changed }),
             )
             .await;
-        let Some(before) = before else { return };
-        let other_actor = actor.filter(|a| *a != after.id);
-        if before.status != after.status {
-            audit
-                .security(
-                    SecurityEvent::new(SecurityEventKind::UserStatusChanged)
-                        .user(after.id)
-                        .maybe_actor(other_actor)
-                        .detail("from", before.status)
-                        .detail("to", after.status)
-                        .detail("blocked", after.status == 0),
-                )
-                .await;
-        }
-        if before.is_admin != after.is_admin {
-            audit
-                .security(
-                    SecurityEvent::new(SecurityEventKind::UserRolesChanged)
-                        .user(after.id)
-                        .maybe_actor(other_actor)
-                        .detail("change", if after.is_admin { "added" } else { "removed" })
-                        .detail("role", "administrator"),
-                )
-                .await;
-        }
     }
 
+    /// Dispatch a user tap hook with standard `{ "user_id": "..." }` payload.
     async fn dispatch_tap(&self, tap_name: &str, user_id: Uuid, acting_user: &UserContext) {
         let json = serde_json::json!({ "user_id": user_id.to_string() });
         let state = RequestState::new(acting_user.clone(), self.inner.tap_services.clone());
@@ -699,6 +1083,7 @@ mod tests {
             name: name.to_string(),
             pass: String::new(),
             mail: format!("{name}@test.com"),
+            display_name: String::new(),
             status: 1,
             is_admin: false,
             created: chrono::Utc::now(),

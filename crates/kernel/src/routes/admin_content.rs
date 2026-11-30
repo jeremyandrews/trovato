@@ -1,5 +1,6 @@
 //! Admin routes for content item management.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -7,15 +8,16 @@ use axum::{Extension, Form, Router};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::form::csrf::generate_csrf_token;
+use crate::form::FormElement;
 use crate::models::CreateItem;
 use crate::state::AppState;
 
+use super::admin_form;
 use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
-    CsrfOnlyForm, admin_user_context, build_local_tasks, render_admin_template, render_error,
-    render_forbidden, render_not_found, render_server_error, require_any_permission, require_csrf,
-    require_login, require_permission, single_form_field,
+    admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
+    render_not_found, render_server_error, require_any_permission, require_login,
+    require_permission, single_form_field,
 };
 
 /// Drupal's permission for the content list, without the right to edit
@@ -26,8 +28,74 @@ pub const ACCESS_CONTENT_OVERVIEW: &str = "access content overview";
 /// viewer every row, and anyone else only the rows they may open.
 pub const EDIT_ANY_CONTENT: &str = "edit any content";
 
-/// Session key for flash messages on the content list page.
-const CONTENT_FLASH_KEY: &str = "content_admin_flash";
+/// The content list's bulk form: the action select, the target stage and
+/// Apply. The row checkboxes join it through their `form` attribute.
+const BULK_FORM_ID: &str = "content_bulk_form";
+
+/// The moderated content list's filter: a GET form with the moderation
+/// state select.
+const MODERATED_FILTER_FORM_ID: &str = "moderated-filter";
+
+/// The form on the page that confirms deleting one item.
+const DELETE_FORM_ID: &str = "content_delete_form";
+
+/// The bulk form, offering `actions` and, when there are any, the stages a
+/// move can target. Both option lists are `(value, label)`; the action labels
+/// are English sources the form templates translate, the stage labels data.
+fn bulk_form(actions: &[(&str, &str)], stages: &[(String, &str)]) -> crate::form::Form {
+    let mut form = crate::form::Form::new(BULK_FORM_ID)
+        .action("/admin/content/bulk?confirm=delete")
+        .element(
+            "action",
+            FormElement::select(
+                actions
+                    .iter()
+                    .map(|(value, label)| ((*value).to_string(), (*label).to_string()))
+                    .collect(),
+            )
+            .title("Bulk action")
+            .weight(0),
+        );
+    if !stages.is_empty() {
+        // The target of "Move selected to stage"; the other actions ignore
+        // it. Each item's move is decided by the editorial workflow.
+        form = form.element(
+            "stage",
+            FormElement::select(
+                stages
+                    .iter()
+                    .map(|(value, label)| (value.clone(), (*label).to_string()))
+                    .collect(),
+            )
+            .data_options()
+            .title("Target stage")
+            .weight(1),
+        );
+    }
+    // The row checkboxes sit in the listing's table and join the form through
+    // their `form` attribute.
+    form.associated_input("ids").element(
+        "op",
+        FormElement::submit("Apply")
+            .attribute("class", "button--secondary button--small")
+            .weight(10),
+    )
+}
+
+/// The form that deletes item `id`, with a Cancel link back to the list.
+fn delete_form_for(id: uuid::Uuid, cancel: &str) -> crate::form::Form {
+    crate::form::Form::new(DELETE_FORM_ID)
+        .action(format!("/admin/content/{id}/delete"))
+        .element(
+            "op",
+            FormElement::submit("Delete")
+                .attribute("class", "button--danger")
+                .suffix(format!(
+                    r#"<a href="/admin/content" class="button button--secondary">{cancel}</a>"#
+                ))
+                .weight(10),
+        )
+}
 
 /// List all content.
 ///
@@ -139,35 +207,13 @@ async fn list_content(
         }
     };
 
-    let csrf_token = generate_csrf_token(&session).await;
-
-    // Read and clear flash message
-    let flash: Option<serde_json::Value> = session.get(CONTENT_FLASH_KEY).await.ok().flatten();
-    if flash.is_some()
-        && let Err(e) = session.remove::<String>(CONTENT_FLASH_KEY).await
-    {
-        tracing::warn!(error = %e, "failed to clear flash message");
-    }
-
     let mut context = tera::Context::new();
     context.insert("items", &items);
     context.insert("operations", &operations);
     context.insert("authors", &authors);
     context.insert("content_types", &content_types);
-    context.insert("stages", &stages);
-    context.insert("type_filter", &type_filter.unwrap_or(""));
-    // The filter and bulk selects' options, as [value, label] pairs for the
-    // form macros. Type and stage labels are data; the others are English
-    // sources the template translates.
-    let type_options: Vec<(&str, &str)> = content_types
-        .iter()
-        .map(|ct| (ct.machine_name.as_str(), ct.label.as_str()))
-        .collect();
-    context.insert("type_options", &type_options);
-    context.insert(
-        "status_options",
-        &[("1", "Published"), ("0", "Unpublished")],
-    );
+    // The bulk select's options. Stage labels are data; the others are
+    // English sources the form templates translate.
     let mut bulk_options = vec![
         ("publish", "Publish selected"),
         ("unpublish", "Unpublish selected"),
@@ -183,19 +229,72 @@ async fn list_content(
     // Only the actions the viewer may take are offered; the bulk handler asks
     // the same question again.
     bulk_options.retain(|(action, _)| bulk_action_offered(&viewer, action));
-    context.insert("bulk_options", &bulk_options);
     let stage_options: Vec<(String, &str)> = stages
         .iter()
         .map(|s| (s.id.to_string(), s.label.as_str()))
         .collect();
-    context.insert("stage_options", &stage_options);
-    context.insert(
-        "status_filter",
-        &status_filter.map(|s| s.to_string()).unwrap_or_default(),
-    );
-    context.insert("csrf_token", &csrf_token);
-    context.insert("flash", &flash);
-    context.insert("list", &query.view(total, items.len(), Some(&sort)));
+    // The bulk form, when the list has rows and the viewer may take an action.
+    let bulk_form_html = if items.is_empty() || bulk_options.is_empty() {
+        None
+    } else {
+        match admin_form::render(
+            &state,
+            &session,
+            &user,
+            bulk_form(&bulk_options, &stage_options),
+            &[],
+        )
+        .await
+        {
+            Ok(html) => Some(html),
+            Err(response) => return response,
+        }
+    };
+    context.insert("bulk_form", &bulk_form_html);
+    context.insert("bulk_form_id", BULK_FORM_ID);
+    let list = query.view(total, items.len(), Some(&sort));
+    // The filter's selects: the type (its labels are data) and the status.
+    let type_options: Vec<(String, String)> = content_types
+        .iter()
+        .map(|ct| (ct.machine_name.clone(), ct.label.clone()))
+        .collect();
+    let status_options = vec![
+        ("1".to_string(), "Published".to_string()),
+        ("0".to_string(), "Unpublished".to_string()),
+    ];
+    let forms = match super::admin_list::render_forms(
+        &state,
+        &session,
+        &user,
+        &list,
+        "/admin/content",
+        "Filter content",
+        "Title contains",
+        vec![
+            (
+                "type",
+                FormElement::select(type_options)
+                    .data_options()
+                    .title("Type")
+                    .placeholder("- Any -")
+                    .default_value(type_filter.unwrap_or("")),
+            ),
+            (
+                "status",
+                FormElement::select(status_options)
+                    .title("Status")
+                    .placeholder("- Any -")
+                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+    forms.insert_into(&mut context);
+    context.insert("list", &list);
     context.insert("path", "/admin/content");
 
     render_admin_template(&state, &viewer, "admin/content-list.html", context).await
@@ -285,13 +384,42 @@ async fn list_moderated(
         })
         .collect();
 
+    // The filter: one select, its empty choice every state but Published.
+    let filter = crate::form::Form::new(MODERATED_FILTER_FORM_ID)
+        .method("get")
+        .action("/admin/content/moderated")
+        .attribute("class", "filter-form")
+        .element(
+            "state",
+            FormElement::select(vec![
+                ("draft".to_string(), "Draft".to_string()),
+                ("archived".to_string(), "Archived".to_string()),
+            ])
+            .title("Moderation state")
+            .placeholder("- Any not published -")
+            .default_value(state_filter.unwrap_or(""))
+            .weight(0),
+        )
+        .element(
+            "op",
+            FormElement::submit("Filter")
+                .attribute("class", "button--secondary")
+                .weight(1),
+        );
+    // The list is for a holder of a permission, who may be anonymous on a
+    // site that grants it so; the form is built for whoever is asking.
+    let filter_form = match super::helpers::session_user(&state, &session).await {
+        Some(account) => admin_form::render(&state, &session, &account, filter, &[]).await,
+        None => admin_form::render_as(&state, &session, &viewer, filter, &[]).await,
+    };
+    let filter_form = match filter_form {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+
     let mut context = tera::Context::new();
     context.insert("items", &listed);
-    context.insert("state_filter", &state_filter.unwrap_or(""));
-    context.insert(
-        "state_options",
-        &[("draft", "Draft"), ("archived", "Archived")],
-    );
+    context.insert("filter_form", &filter_form);
     context.insert("path", "/admin/content/moderated");
     render_admin_template(&state, &viewer, "admin/content-moderated.html", context).await
 }
@@ -659,9 +787,7 @@ async fn add_content_submit(
                 .arg("type", content_type.label.clone())
                 .arg("title", item.title.clone())
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
-            if let Err(e) = session.insert(CONTENT_FLASH_KEY, &msg).await {
-                tracing::warn!(error = %e, "failed to set flash message");
-            }
+            flash::set(&session, flash::Level::Status, msg).await;
 
             Redirect::to("/admin/content").into_response()
         }
@@ -911,7 +1037,13 @@ async fn edit_content_submit(
         promote: publishing.promote,
         sticky: publishing.sticky,
         fields: Some(serde_json::Value::Object(fields_json)),
-        log: Some("Updated via admin UI".to_string()),
+        // The editor's "Revision log message", when they wrote one: it is what
+        // the revision list shows beside this revision.
+        log: posted
+            .get("log")
+            .map(|log| log.trim().to_string())
+            .filter(|log| !log.is_empty())
+            .or_else(|| Some("Updated via admin UI".to_string())),
     };
 
     // Another editor's lock refuses the save, on the form.
@@ -961,9 +1093,7 @@ async fn edit_content_submit(
                     .arg("type", content_type.label.clone())
                     .arg("title", updated_item.title.clone())
                     .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
-                if let Err(e) = session.insert(CONTENT_FLASH_KEY, &msg).await {
-                    tracing::warn!(error = %e, "failed to set flash message");
-                }
+                flash::set(&session, flash::Level::Status, msg).await;
             }
 
             Redirect::to("/admin/content").into_response()
@@ -1030,49 +1160,93 @@ async fn edit_content_submit(
     }
 }
 
+/// Who may delete item `id`, and the item: `delete own content` is enough to
+/// come in, as on Drupal; whether this item may go is the item's own access
+/// check, asked before the delete so a refusal is a 403 and not a failed
+/// write. The confirm page and the delete itself both start here.
+async fn delete_gate(
+    state: &AppState,
+    session: &Session,
+    item_id: uuid::Uuid,
+) -> Result<
+    (
+        crate::models::User,
+        crate::tap::UserContext,
+        crate::models::Item,
+    ),
+    Response,
+> {
+    let user = require_any_permission(
+        state,
+        session,
+        &["delete any content", "delete own content"],
+    )
+    .await?;
+    let user_ctx = admin_user_context(state, &user).await;
+    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+        return Err(render_not_found());
+    };
+    if !allowed(state, &item, "delete", &user_ctx).await {
+        return Err(render_forbidden(
+            "You do not have permission to delete this content.",
+        ));
+    }
+    Ok((user, user_ctx, item))
+}
+
+/// Confirm deleting one item: what the content list's Delete link opens, so
+/// the delete is never one click away.
+///
+/// GET /admin/content/{id}/delete
+async fn delete_content_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(item_id): Path<uuid::Uuid>,
+) -> Response {
+    let (user, viewer, item) = match delete_gate(&state, &session, item_id).await {
+        Ok(gated) => gated,
+        Err(refusal) => return refusal,
+    };
+    let path = format!("/admin/content/{item_id}/delete");
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, &path).await;
+    let form = delete_form_for(item_id, &text.html("Cancel", &[]));
+    let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("item", &item);
+    context.insert("form", &form_html);
+    context.insert("path", &path);
+    render_admin_template(&state, &viewer, "admin/content-delete.html", context).await
+}
+
 /// Delete content.
 ///
-/// POST /admin/content/{id}/delete
+/// POST /admin/content/{id}/delete, from the confirm page's form.
 async fn delete_content(
     State(state): State<AppState>,
     session: Session,
     Path(item_id): Path<uuid::Uuid>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
-    // `delete own content` is enough to come in, as on Drupal; whether this
-    // item may go is the item's own access check, asked before the delete so
-    // a refusal is a 403 and not a failed write.
-    let user = match require_any_permission(
-        &state,
-        &session,
-        &["delete any content", "delete own content"],
-    )
-    .await
-    {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
+    let posted = PostedForm(pairs);
+    let (user, user_ctx, _item) = match delete_gate(&state, &session, item_id).await {
+        Ok(gated) => gated,
+        Err(refusal) => return refusal,
     };
-
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
-
-    let user_ctx = admin_user_context(&state, &user).await;
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
-        return render_not_found();
-    };
-    if !allowed(&state, &item, "delete", &user_ctx).await {
-        return render_forbidden("You do not have permission to delete this content.");
-    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
+        {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
+            Err(Err(response)) => return response,
+        };
     match state.items().delete(item_id, &user_ctx).await {
         Ok(true) => {
+            admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %item_id, "content deleted");
-            if let Err(e) = session
-                .insert(CONTENT_FLASH_KEY, "Content has been deleted.")
-                .await
-            {
-                tracing::warn!(error = %e, "failed to set flash message");
-            }
+            flash::set(&session, flash::Level::Status, "Content has been deleted.").await;
             Redirect::to("/admin/content").into_response()
         }
         Ok(false) => render_not_found(),
@@ -1092,7 +1266,6 @@ async fn delete_content(
 /// selected anything, with a 422, before the handler ran.
 #[derive(Debug, PartialEq)]
 struct BulkActionForm {
-    token: String,
     action: String,
     ids: Vec<uuid::Uuid>,
     /// The target of `move_to_stage`, as sent; read only by that action.
@@ -1105,25 +1278,23 @@ enum BulkFormError {
     /// `_token` or `action` is missing or appears more than once. Refused with
     /// a 400 before any permission lookup: there is no single action to gate.
     Malformed(&'static str),
-    /// An `ids[]` value is not a UUID. The token and action are carried so the
-    /// handler can still run its permission and CSRF checks before refusing
-    /// the whole selection.
-    InvalidId {
-        token: String,
-        action: String,
-        value: String,
-    },
+    /// An `ids[]` value is not a UUID. The action is carried so the handler
+    /// can still run its permission and form checks before refusing the
+    /// whole selection.
+    InvalidId { action: String, value: String },
 }
 
 impl BulkActionForm {
     /// Parse an `application/x-www-form-urlencoded` bulk action body.
     ///
     /// `_token` and `action` must each appear exactly once (the same rule
-    /// [`single_form_field`] applies to the CSRF token everywhere else). Every
+    /// [`single_form_field`] applies to the CSRF token everywhere else); the
+    /// token itself is checked by the form pipeline with the rest of the
+    /// submission. Every
     /// `ids[]` value must be a UUID; a repeated id is kept once, at the
     /// position it was first seen. No `ids[]` at all is an empty selection.
     fn parse(body: &str) -> Result<Self, BulkFormError> {
-        let token = single_form_field(body, "_token")
+        single_form_field(body, "_token")
             .ok_or(BulkFormError::Malformed("missing or repeated _token"))?;
         let action = single_form_field(body, "action")
             .ok_or(BulkFormError::Malformed("missing or repeated action"))?;
@@ -1135,7 +1306,6 @@ impl BulkActionForm {
             }
             let Ok(id) = uuid::Uuid::parse_str(&value) else {
                 return Err(BulkFormError::InvalidId {
-                    token,
                     action,
                     value: value.into_owned(),
                 });
@@ -1145,12 +1315,7 @@ impl BulkActionForm {
             }
         }
         let stage = single_form_field(body, "stage");
-        Ok(Self {
-            token,
-            action,
-            ids,
-            stage,
-        })
+        Ok(Self { action, ids, stage })
     }
 }
 
@@ -1169,17 +1334,12 @@ async fn bulk_content_action(
         return render_error("The form could not be read.");
     };
     // An unreadable id does not refuse the request here: the permission and
-    // CSRF checks still run first, and the selection is refused below them,
+    // form checks still run first, and the selection is refused below them,
     // before any write.
     let (form, invalid_id) = match BulkActionForm::parse(body) {
         Ok(form) => (form, None),
-        Err(BulkFormError::InvalidId {
-            token,
-            action,
-            value,
-        }) => (
+        Err(BulkFormError::InvalidId { action, value }) => (
             BulkActionForm {
-                token,
                 action,
                 ids: Vec::new(),
                 stage: None,
@@ -1226,9 +1386,20 @@ async fn bulk_content_action(
             return render_forbidden("You may not promote items or make them sticky.");
         }
     }
-    if let Err(resp) = require_csrf(&session, &form.token).await {
-        return resp;
-    }
+    // The form token and the saved state of the list's bulk form. The
+    // confirmation page rebuilds a bulk delete under this form's id, so a
+    // confirmed delete passes here too.
+    let posted = PostedForm(
+        url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect(),
+    );
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, BULK_FORM_ID, Vec::new()).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
+            Err(Err(response)) => return response,
+        };
 
     // Validate action before processing
     if !matches!(
@@ -1236,17 +1407,13 @@ async fn bulk_content_action(
         "publish" | "unpublish" | "delete" | "move_to_stage"
     ) && !PROMOTION_ACTIONS.contains(&form.action.as_str())
     {
-        if let Err(e) = session
-            .insert(
-                CONTENT_FLASH_KEY,
-                crate::i18n::UiMessage::new("Unknown action: {action}")
-                    .arg("action", form.action.chars().take(64).collect::<String>())
-                    .error(),
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "failed to set flash message");
-        }
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("Unknown action: {action}")
+                .arg("action", form.action.chars().take(64).collect::<String>()),
+        )
+        .await;
         return Redirect::to("/admin/content").into_response();
     }
 
@@ -1254,32 +1421,23 @@ async fn bulk_content_action(
     // value is echoed escaped and cut short: it is whatever the client sent.
     if let Some(value) = invalid_id {
         let shown: String = value.chars().take(64).collect();
-        if let Err(e) = session
-            .insert(
-                CONTENT_FLASH_KEY,
-                crate::i18n::UiMessage::new(
-                    "Nothing was changed: \"{value}\" is not a valid item id.",
-                )
-                .arg("value", shown)
-                .error(),
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "failed to set flash message");
-        }
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("Nothing was changed: \"{value}\" is not a valid item id.")
+                .arg("value", shown),
+        )
+        .await;
         return Redirect::to("/admin/content").into_response();
     }
 
     if form.ids.is_empty() {
-        if let Err(e) = session
-            .insert(
-                CONTENT_FLASH_KEY,
-                crate::i18n::UiMessage::new("No items selected.").error(),
-            )
-            .await
-        {
-            tracing::warn!(error = %e, "failed to set flash message");
-        }
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("No items selected."),
+        )
+        .await;
         return Redirect::to("/admin/content").into_response();
     }
 
@@ -1294,15 +1452,12 @@ async fn bulk_content_action(
         {
             Some(stage) => Some(stage),
             None => {
-                if let Err(e) = session
-                    .insert(
-                        CONTENT_FLASH_KEY,
-                        crate::i18n::UiMessage::new("Nothing was moved: choose a stage.").error(),
-                    )
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to set flash message");
-                }
+                flash::set(
+                    &session,
+                    flash::Level::Error,
+                    crate::i18n::UiMessage::new("Nothing was moved: choose a stage."),
+                )
+                .await;
                 return Redirect::to("/admin/content").into_response();
             }
         }
@@ -1442,9 +1597,8 @@ async fn bulk_content_action(
     } else {
         crate::i18n::UiMessage::new(one).plural(many, i64::from(success_count))
     };
-    if let Err(e) = session.insert(CONTENT_FLASH_KEY, msg).await {
-        tracing::warn!(error = %e, "failed to set flash message");
-    }
+    flash::set(&session, flash::Level::Status, msg).await;
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
 
     Redirect::to("/admin/content").into_response()
 }
@@ -1463,7 +1617,10 @@ pub fn router() -> Router<AppState> {
             "/admin/content/{id}/edit",
             get(edit_content_form).post(edit_content_submit),
         )
-        .route("/admin/content/{id}/delete", post(delete_content))
+        .route(
+            "/admin/content/{id}/delete",
+            get(delete_content_form).post(delete_content),
+        )
         .route("/admin/content/bulk", post(bulk_content_action))
 }
 
@@ -1516,17 +1673,16 @@ mod tests {
         let form = BulkActionForm::parse(&body).unwrap();
         assert_eq!(form.ids, vec![uuid(B), uuid(A), uuid(C)]);
         assert_eq!(form.action, "publish");
-        assert_eq!(form.token, "t");
     }
 
     #[test]
-    fn a_token_with_reserved_characters_round_trips_exactly() {
+    fn a_token_with_reserved_characters_is_read_once() {
         // `+`, `/` and `=` percent encoded, and a literal `+` for a space, as a
         // browser encodes the form.
         let body = format!("_token=a%2Bb%2Fc%3D%3D+d&action=delete&ids%5B%5D={A}");
         let form = BulkActionForm::parse(&body).unwrap();
-        assert_eq!(form.token, "a+b/c== d");
         assert_eq!(form.action, "delete");
+        assert_eq!(form.ids, vec![uuid(A)]);
     }
 
     #[test]
@@ -1535,7 +1691,6 @@ mod tests {
         assert_eq!(
             BulkActionForm::parse(&body),
             Err(BulkFormError::InvalidId {
-                token: "t".to_string(),
                 action: "publish".to_string(),
                 value: "not-a-uuid".to_string(),
             })
