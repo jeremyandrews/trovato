@@ -348,7 +348,11 @@ async fn sitemap_xml(State(state): State<AppState>) -> Response {
 }
 
 /// Known AI search engine crawlers and their `site_config` toggle keys.
-const AI_CRAWLERS: [(&str, &str); 8] = [
+///
+/// The one source of the list: the admin site settings form
+/// (`routes::admin_config`) generates one checkbox per entry, so a crawler
+/// added here gets a toggle with no other change.
+pub const AI_CRAWLERS: [(&str, &str); 8] = [
     ("GPTBot", "gptbot_blocked"),
     ("ChatGPT-User", "chatgpt_user_blocked"),
     ("ClaudeBot", "claudebot_blocked"),
@@ -359,19 +363,33 @@ const AI_CRAWLERS: [(&str, &str); 8] = [
     ("Amazonbot", "amazonbot_blocked"),
 ];
 
+/// The `site_config` key for the custom robots.txt text the admin site
+/// settings form saves (`routes::admin_config`).
+pub const ROBOTS_TXT_CUSTOM_KEY: &str = "robots_txt_custom";
+
 /// Generate robots.txt with AI crawler management and a sitemap reference.
 ///
-/// Reads per-crawler block flags and custom content from `SiteConfig`.
+/// Reads per-crawler block flags and custom content from `SiteConfig`, the
+/// nine keys in one query rather than nine: this route serves every
+/// anonymous crawler, so a query saved here is a query saved on every
+/// `/robots.txt` fetch.
 async fn robots_txt(State(state): State<AppState>) -> Response {
+    let keys: Vec<&str> = AI_CRAWLERS
+        .iter()
+        .map(|(_, key)| *key)
+        .chain(std::iter::once(ROBOTS_TXT_CUSTOM_KEY))
+        .collect();
+    let values = SiteConfig::get_many(state.db(), &keys)
+        .await
+        .unwrap_or_default();
+
     let mut sections = Vec::new();
 
-    // AI crawler rules (managed by SEO settings)
+    // AI crawler rules (managed by the site settings form)
     let mut ai_rules = String::new();
     for (agent, config_key) in &AI_CRAWLERS {
-        let blocked = SiteConfig::get(state.db(), config_key)
-            .await
-            .ok()
-            .flatten()
+        let blocked = values
+            .get(*config_key)
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if blocked {
@@ -393,8 +411,7 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
     sections.push(String::new());
 
     // Custom robots.txt content from admin
-    if let Ok(Some(custom)) = SiteConfig::get(state.db(), "robots_txt_custom").await
-        && let Some(text) = custom.as_str()
+    if let Some(text) = values.get(ROBOTS_TXT_CUSTOM_KEY).and_then(|v| v.as_str())
         && !text.is_empty()
     {
         sections.push(text.to_string());
