@@ -18,7 +18,8 @@ use super::admin_form;
 use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
     admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
-    render_not_found, render_server_error, require_permission, validate_password, validate_username,
+    render_not_found, render_server_error, require_permission, validate_password,
+    validate_username,
 };
 use super::user_delete::blocks_last_admin;
 
