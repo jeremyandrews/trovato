@@ -641,6 +641,26 @@ mod tests {
         assert!(!is_incompatible_description("fix incompatible types"));
     }
 
+    /// The `moderation.workflows` variable B301's migration seeds parses to
+    /// exactly [`crate::content::moderation::builtin_editorial`], so the
+    /// contract this migration's marker claims (every write before and after
+    /// it only ever stores one of `draft`, `published` or `archived`) is one
+    /// a change to the seeded JSON cannot silently break.
+    #[test]
+    fn the_seeded_moderation_workflows_json_parses_to_the_builtin_workflow() {
+        let sql = include_str!("../migrations/20261214000001_moderation_workflows.sql");
+        let start = sql.find("'{").expect("seeded JSON literal start") + 1;
+        let end = sql.rfind("}'::jsonb").expect("seeded JSON literal end") + 1;
+        let value: serde_json::Value =
+            serde_json::from_str(&sql[start..end]).expect("seeded JSON must parse");
+        let workflows = crate::content::moderation::parse_workflows(&value)
+            .expect("seeded value must parse as workflows");
+        assert_eq!(
+            workflows,
+            vec![crate::content::moderation::builtin_editorial()]
+        );
+    }
+
     /// Kernel migrations newer than this were written under the rule; older
     /// ones are history and are not re-litigated.
     const KERNEL_CUTOFF: u64 = 20261127160002;

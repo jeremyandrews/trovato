@@ -97,16 +97,15 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // The network's log and suppression list stay `administer site`. Granted
     // by no migration.
     "view own blog mail",
-    // Content moderation (B158, `content::moderation`): one permission per
-    // transition of the Editorial workflow, named as Drupal names them, and
-    // the latest (draft) revision of an item ahead of its published one, with
-    // the moderated content list. Granted by no migration; an administrator
-    // holds them implicitly.
-    "use editorial transition create_new_draft",
-    "use editorial transition publish",
-    "use editorial transition archive",
-    "use editorial transition archived_draft",
-    "use editorial transition archived_published",
+    // Content moderation (B158, B301, `content::moderation`): the latest
+    // (draft) revision of an item ahead of its published one, with the
+    // moderated content list. Granted by no migration; an administrator
+    // holds it implicitly. The transition permissions themselves
+    // (`use <workflow> transition <id>`) are not here: they are derived from
+    // the stored `moderation.workflows` variable, one per transition of every
+    // workflow a site has defined, the same way a text format's `use
+    // <format>` permission is (`routes::admin_user::grid_permissions`,
+    // `config_storage::yaml::known_permissions`).
     "view latest version",
     // `/admin/content` without `edit any content`: the list of what the viewer
     // may see, with Edit and Delete where the item allows them. Drupal's

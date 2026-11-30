@@ -394,10 +394,10 @@ async fn list_content(
 }
 
 /// The moderated content list: every item of a moderated type whose latest
-/// revision is a Draft or Archived, newest change first.
+/// revision is not published, newest change first.
 ///
-/// GET /admin/content/moderated, `?state=draft` or `?state=archived` to narrow
-/// it. For a holder of `view latest version` or `edit any content`.
+/// GET /admin/content/moderated, `?state=<id>` to narrow it to one state. For
+/// a holder of `view latest version` or `edit any content`.
 async fn list_moderated(
     State(state): State<AppState>,
     session: Session,
@@ -412,12 +412,49 @@ async fn list_moderated(
             Ok(_) => render_forbidden("You may not see the moderated content list."),
         };
     }
+
+    // The workflows in use decide the filter's options and which states are
+    // published (excluded from the unfiltered list). More than one workflow
+    // in use labels each option "Workflow: State", so two workflows sharing a
+    // state's meaning (the import rule in `moderation::problems`) are not
+    // offered as if they were the same choice.
+    let workflows = state
+        .items()
+        .moderation_workflows_in_use()
+        .await
+        .unwrap_or_default();
+    let multiple_workflows = workflows.len() > 1;
+    let mut published_states: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut filter_options: Vec<(String, String)> = Vec::new();
+    let mut seen_states = std::collections::HashSet::new();
+    for workflow in &workflows {
+        for s in &workflow.states {
+            if s.published {
+                published_states.insert(s.id.clone());
+            } else if seen_states.insert(s.id.clone()) {
+                let label = if multiple_workflows {
+                    format!("{}: {}", workflow.label, s.label)
+                } else {
+                    s.label.clone()
+                };
+                filter_options.push((s.id.clone(), label));
+            }
+        }
+    }
+    let published_states: Vec<String> = published_states.into_iter().collect();
     let state_filter = params
         .get("state")
-        .and_then(|s| moderation::state(s))
-        .filter(|s| *s != moderation::PUBLISHED);
+        .filter(|s| seen_states.contains(s.as_str()))
+        .cloned();
 
-    let rows = match crate::models::Item::list_moderated(state.db(), state_filter, 200).await {
+    let rows = match crate::models::Item::list_moderated(
+        state.db(),
+        &published_states,
+        state_filter.as_ref().map(std::slice::from_ref),
+        200,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %e, "failed to list moderated content");
@@ -457,10 +494,25 @@ async fn list_moderated(
         .into_iter()
         .map(|ct| (ct.machine_name, ct.label))
         .collect();
+    // The workflow of each distinct item type among the rows, for the
+    // state's label: a row's `state` is a bare id, not tied to a workflow.
+    let mut type_workflows: std::collections::HashMap<String, crate::content::moderation::ModerationWorkflow> =
+        std::collections::HashMap::new();
+    for r in &rows {
+        if !type_workflows.contains_key(&r.item_type)
+            && let Some(workflow) = state.items().moderation_workflow(&r.item_type).await
+        {
+            type_workflows.insert(r.item_type.clone(), workflow);
+        }
+    }
     let listed: Vec<serde_json::Value> = rows
         .iter()
         .filter(|r| visible.contains(&r.id))
         .map(|r| {
+            let state_label = type_workflows
+                .get(&r.item_type)
+                .map(|w| w.label(&r.state))
+                .unwrap_or_else(|| r.state.clone());
             serde_json::json!({
                 "id": r.id,
                 "title": r.title,
@@ -468,28 +520,25 @@ async fn list_moderated(
                 "author": authors.get(&r.author_id).cloned().unwrap_or_else(|| {
                     crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
                 }),
-                "state": moderation::label(&r.state),
+                "state": state_label,
                 "ahead": r.ahead,
                 "changed": r.changed,
             })
         })
         .collect();
 
-    // The filter: one select, its empty choice every state but Published.
+    // The filter: one select, its empty choice every non-published state.
     let filter = crate::form::Form::new(MODERATED_FILTER_FORM_ID)
         .method("get")
         .action("/admin/content/moderated")
         .attribute("class", "filter-form")
         .element(
             "state",
-            FormElement::select(vec![
-                ("draft".to_string(), "Draft".to_string()),
-                ("archived".to_string(), "Archived".to_string()),
-            ])
-            .title("Moderation state")
-            .placeholder("- Any not published -")
-            .default_value(state_filter.unwrap_or(""))
-            .weight(0),
+            FormElement::select(filter_options)
+                .title("Moderation state")
+                .placeholder("- Any not published -")
+                .default_value(state_filter.unwrap_or_default())
+                .weight(0),
         )
         .element(
             "op",
