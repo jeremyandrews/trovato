@@ -413,7 +413,29 @@ async fn create_comment(
         Some(posted) => {
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
             let checked = match legacy_csrf_token(posted) {
-                Some(token) => check_legacy_form(&state, &session, &viewer, posted, token).await,
+                // A pre-B83 form: no build id, so no saved state to recall.
+                Some(token) if posted.get(FORM_BUILD_ID_FIELD).is_none() => {
+                    check_legacy_form(&state, &session, &viewer, posted, token).await
+                }
+                // `_csrf` beside a build id: the pipeline's own check, the
+                // token renamed, so the saved state (its form id, its owner,
+                // the fields a plugin added) is recalled as for `_token`.
+                Some(token) => {
+                    let mut aliased = posted.clone();
+                    aliased.0.push((
+                        super::helpers::CSRF_FORM_FIELD.to_string(),
+                        token.to_string(),
+                    ));
+                    super::admin_form::check_as(
+                        &state,
+                        &session,
+                        &viewer,
+                        &aliased,
+                        "comment_form",
+                        Vec::new(),
+                    )
+                    .await
+                }
                 None => {
                     super::admin_form::check_as(
                         &state,
@@ -533,6 +555,9 @@ async fn create_comment(
 /// `_token`), and is checked by the same function.
 const LEGACY_CSRF_FIELD: &str = "_csrf";
 
+/// The field the pipeline names a form's saved state with.
+const FORM_BUILD_ID_FIELD: &str = "_form_build_id";
+
 /// The token a pre-B83 site form posted in `_csrf`, when the submission has no
 /// `_token`. A submission carrying `_token` is the pipeline's, whatever else
 /// it holds, so the alias can never stand in for a `_token` that failed.
@@ -543,7 +568,9 @@ fn legacy_csrf_token(posted: &crate::content::submission::PostedForm) -> Option<
     posted.get(LEGACY_CSRF_FIELD)
 }
 
-/// Check a pre-B83 site form's submission, whose token is in `_csrf`.
+/// Check a pre-B83 site form's submission, whose token is in `_csrf` and
+/// which posts no `_form_build_id` (one that does goes through the pipeline's
+/// own check, the token renamed).
 ///
 /// Deprecated with [`LEGACY_CSRF_FIELD`], removed in 0.107.0. The token is
 /// checked by `form::csrf::verify_csrf_token`, the function
@@ -1385,10 +1412,11 @@ fn thread_render_failed(
 fn first_thread_failure(template: &str) -> bool {
     static LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::LazyLock::new(Default::default);
-    LOGGED
+    let mut logged = LOGGED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(template.to_string())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A template already recorded is looked up without copying its name.
+    !logged.contains(template) && logged.insert(template.to_string())
 }
 
 // =============================================================================

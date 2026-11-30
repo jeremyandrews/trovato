@@ -477,6 +477,93 @@ fn a_wrong_token_is_not_rescued_by_the_old_field() {
             "a wrong `_token` must be refused whatever `_csrf` holds"
         );
         assert_eq!(comments_with_body(app, item_id, body).await, 0);
+
+        // The refusal did not spend the page's token: posted alone, it works.
+        let after = "Accepted after the refusal";
+        let response = post_form(
+            app,
+            &cookies,
+            item_id,
+            &format!(
+                "_csrf={}&parent_id=&body={}",
+                urlencoding::encode(&token),
+                urlencoding::encode(after)
+            ),
+        )
+        .await;
+        assert!(
+            location(&response).contains("comment=posted"),
+            "the token the refusal left alone must still post"
+        );
+        assert_eq!(comments_with_body(app, item_id, after).await, 1);
+    });
+}
+
+/// `_csrf` beside a `_form_build_id` is the pipeline's own check with the
+/// token renamed: the build id is recalled, not ignored. A build id that names
+/// no saved state is refused even with a live token; the stock form's real
+/// build id posts.
+#[test]
+fn the_old_csrf_field_beside_a_build_id_goes_through_the_pipeline() {
+    run_test(async {
+        let app = contract_app();
+        ensure_item_type(app).await;
+        let item_id = create_item(app).await;
+        let cookies = member(app).await;
+        seed_comment(app, &cookies, item_id, "Build id probe").await;
+        let page = item_page(app, &cookies, item_id).await;
+        let marker = "[csrf_token=";
+        let start = page.find(marker).expect("csrf_token printed") + marker.len();
+        let token = page[start..].split(']').next().unwrap().to_string();
+        let build_id = common::form_build_id(&page, "comment_form");
+
+        let refused = "Refused: a build id that names nothing";
+        let response = post_form(
+            app,
+            &cookies,
+            item_id,
+            &format!(
+                "_csrf={}&_form_build_id=no-such-build&parent_id=&body={}",
+                urlencoding::encode(&token),
+                urlencoding::encode(refused)
+            ),
+        )
+        .await;
+        assert_eq!(
+            comments_with_body(app, item_id, refused).await,
+            0,
+            "a build id beside `_csrf` must be checked, not ignored"
+        );
+        assert!(
+            !location(&response).contains("comment=posted"),
+            "an unknown build id must not post"
+        );
+
+        // That check spent the token, as a `_token` post's would: a fresh page.
+        let page = item_page(app, &cookies, item_id).await;
+        let start = page.find(marker).expect("csrf_token printed") + marker.len();
+        let token = page[start..].split(']').next().unwrap().to_string();
+        let build_id_again = common::form_build_id(&page, "comment_form");
+        assert_ne!(build_id, build_id_again, "each page builds its own form");
+
+        let accepted = "Posted with _csrf and the real build id";
+        let response = post_form(
+            app,
+            &cookies,
+            item_id,
+            &format!(
+                "_csrf={}&_form_build_id={}&parent_id=&body={}",
+                urlencoding::encode(&token),
+                urlencoding::encode(&build_id_again),
+                urlencoding::encode(accepted)
+            ),
+        )
+        .await;
+        assert!(
+            location(&response).contains("comment=posted"),
+            "the real build id posts under `_csrf`"
+        );
+        assert_eq!(comments_with_body(app, item_id, accepted).await, 1);
     });
 }
 
