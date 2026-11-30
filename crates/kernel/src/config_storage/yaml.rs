@@ -9,8 +9,10 @@
 //! runtime state ([`super::RUNTIME_STATE_KEYS`]) are neither exported nor
 //! imported.
 //!
-//! No secret is ever exported: a plugin table's secret columns and the
-//! [`super::SECRET_VARIABLE_KEYS`] variables are written as
+//! No secret is ever exported: a plugin table's secret columns, the
+//! [`super::SECRET_VARIABLE_KEYS`] variables, and a `plugin.{plugin}.{setting}`
+//! variable a plugin manifest declares `secret` under `[config.settings]`
+//! (see [`super::is_secret_variable_key`]) are written as
 //! `env:TROVATO_SECRET_...` references, and import resolves them (see
 //! [`import_config_with_env`] and [`super::plugin_config`]).
 //!
@@ -47,7 +49,7 @@ use uuid::Uuid;
 use super::plugin_config::{self, PluginRow};
 use super::{
     ConfigEntity, ConfigItem, ConfigStorage, RUNTIME_STATE_KEYS, SECRET_VARIABLE_COLUMN,
-    SECRET_VARIABLE_KEYS, SearchFieldConfig, entity_types,
+    SearchFieldConfig, entity_types, is_secret_variable_key,
 };
 use crate::file::{FileService, MAX_FILE_SIZE};
 use crate::gather::types::GatherQuery;
@@ -679,7 +681,7 @@ fn redact_for_export(
     warnings: &mut Vec<String>,
 ) -> bool {
     match entity {
-        ConfigEntity::Variable { key, value } if SECRET_VARIABLE_KEYS.contains(&key.as_str()) => {
+        ConfigEntity::Variable { key, value } if is_secret_variable_key(storage, key) => {
             if plugin_config::is_empty_secret(Some(value)) {
                 return false;
             }
@@ -1435,9 +1437,7 @@ async fn resolve_secrets(
                 });
             };
             match &mut pe.entity {
-                ConfigEntity::Variable { key, value }
-                    if SECRET_VARIABLE_KEYS.contains(&key.as_str()) =>
-                {
+                ConfigEntity::Variable { key, value } if is_secret_variable_key(storage, key) => {
                     let expected = plugin_config::secret_env_name(
                         entity_types::VARIABLE,
                         key,

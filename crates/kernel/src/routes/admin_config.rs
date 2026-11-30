@@ -19,6 +19,7 @@ use crate::form::{FormElement, ValidationError};
 use crate::i18n::{UiMessage, data_html};
 use crate::models::SiteConfig;
 use crate::routes::admin_nav::AdminText;
+use crate::routes::sitemap::{AI_CRAWLERS, ROBOTS_TXT_CUSTOM_KEY};
 use crate::state::AppState;
 
 use super::admin_form;
@@ -26,6 +27,10 @@ use super::helpers::{render_admin_template, render_server_error, require_permiss
 
 /// Default items per page when not configured.
 const DEFAULT_ITEMS_PER_PAGE: &str = "10";
+
+/// The longest accepted `robots_txt_custom`, after line endings are
+/// normalised to `\n`: 8 KiB.
+const ROBOTS_TXT_CUSTOM_MAX_BYTES: usize = 8192;
 
 /// The page's address, where the settings form posts.
 const PATH: &str = "/admin/config/site";
@@ -53,6 +58,10 @@ struct SiteValues {
     notify_admin_on_register: bool,
     update_check: bool,
     count_content_views: bool,
+    robots_txt_custom: String,
+    /// Each `AI_CRAWLERS` entry's config key and whether it is blocked, in
+    /// `AI_CRAWLERS` order.
+    ai_crawlers_blocked: Vec<(String, bool)>,
 }
 
 impl SiteValues {
@@ -91,6 +100,25 @@ impl SiteValues {
                 .unwrap_or(false),
             update_check: crate::update_status::setting_allows_check(pool).await,
             count_content_views: crate::content::view_counter::stored_setting(pool).await,
+            robots_txt_custom: SiteConfig::get(pool, ROBOTS_TXT_CUSTOM_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default(),
+            ai_crawlers_blocked: {
+                let keys: Vec<&str> = AI_CRAWLERS.iter().map(|(_, key)| *key).collect();
+                let values = SiteConfig::get_many(pool, &keys).await.unwrap_or_default();
+                AI_CRAWLERS
+                    .iter()
+                    .map(|(_, key)| {
+                        (
+                            (*key).to_string(),
+                            values.get(*key).and_then(|v| v.as_bool()).unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            },
         }
     }
 
@@ -107,8 +135,32 @@ impl SiteValues {
             notify_admin_on_register: posted.contains("notify_admin_on_register"),
             update_check: posted.contains("update_check"),
             count_content_views: posted.contains("count_content_views"),
+            robots_txt_custom: text(ROBOTS_TXT_CUSTOM_KEY),
+            ai_crawlers_blocked: AI_CRAWLERS
+                .iter()
+                .map(|(_, key)| ((*key).to_string(), posted.contains(key)))
+                .collect(),
         }
     }
+}
+
+/// `text` with its line endings normalised to `\n`, refused when it carries a
+/// NUL or other control character besides newline and tab, or is longer than
+/// [`ROBOTS_TXT_CUSTOM_MAX_BYTES`] afterwards.
+fn normalize_robots_txt(text: &str) -> Result<String, &'static str> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(
+            "Custom robots.txt text may not contain control characters other than newline and tab.",
+        );
+    }
+    if normalized.len() > ROBOTS_TXT_CUSTOM_MAX_BYTES {
+        return Err("Custom robots.txt text must be at most 8 KiB.");
+    }
+    Ok(normalized)
 }
 
 // =============================================================================
@@ -416,18 +468,70 @@ fn site_form(
                 ),
         )
         .element(
+            "search_engines",
+            search_engines_fieldset(state, text, values).weight(6),
+        )
+        .element(
             "effect",
             FormElement::markup(format!(
                 r#"<p class="form__effect"><strong class="form__effect-label">{}</strong> {}</p>"#,
                 text.html("What this changes:", &[]),
                 text.html(
-                    "the site name, slogan, email address, front page, registration rule and notifications, for every visitor, as soon as you save. The email delivery and session cookie settings are read only here.",
+                    "the site name, slogan, email address, front page, registration rule, notifications and robots.txt, for every visitor, as soon as you save. The email delivery and session cookie settings are read only here.",
                     &[]
                 )
             ))
             .weight(9),
         )
         .element("op", FormElement::submit("Save settings").weight(10))
+}
+
+/// The "Search engines" fieldset: the custom robots.txt text and one
+/// checkbox per [`AI_CRAWLERS`] entry, so the list of crawlers has the one
+/// source.
+fn search_engines_fieldset(
+    state: &AppState,
+    text: &AdminText,
+    values: &SiteValues,
+) -> crate::form::FormElement {
+    let mut fieldset = FormElement::fieldset()
+        .title("Search engines")
+        .child(
+            ROBOTS_TXT_CUSTOM_KEY,
+            FormElement::textarea(6)
+                .title("Custom robots.txt text")
+                .description(
+                    "Appended after the default rules and before the Sitemap line. Plain text, at most 8 KiB.",
+                )
+                .default_value(values.robots_txt_custom.clone())
+                .weight(0),
+        )
+        .child(
+            "ai_crawlers_description",
+            FormElement::markup(format!(
+                r#"<p class="description">{}</p>"#,
+                text.html(
+                    "Block an AI crawler in robots.txt by checking it below.",
+                    &[]
+                )
+            ))
+            .weight(1),
+        );
+    for (i, &(agent, key)) in AI_CRAWLERS.iter().enumerate() {
+        let blocked = values
+            .ai_crawlers_blocked
+            .iter()
+            .find(|(k, _)| k == key)
+            .is_some_and(|(_, blocked)| *blocked);
+        fieldset = fieldset.child(
+            key,
+            FormElement::checkbox()
+                .title(words(state, text, "Block {agent}", &[("agent", agent)]))
+                .default_value(blocked)
+                .weight(2 + i as i32),
+        );
+    }
+    fieldset
 }
 
 /// The "Send test email" form: one button, which mails the site address.
@@ -599,6 +703,11 @@ async fn validate_site(
             "Invalid registration mode.",
         ));
     }
+
+    if let Err(message) = normalize_robots_txt(&values.robots_txt_custom) {
+        errors.push(ValidationError::field(ROBOTS_TXT_CUSTOM_KEY, message));
+    }
+
     errors
 }
 
@@ -717,6 +826,27 @@ async fn site_config_submit(
     }
     // This server counts (or stops) at once, the others on the bump.
     state.items().view_counter().clear();
+
+    // Search engines: already normalised by `validate_site`, which ran
+    // before this point and refused the submission (nothing above saved)
+    // had it failed.
+    let robots_txt_custom = normalize_robots_txt(&values.robots_txt_custom).unwrap_or_default();
+    if let Err(e) = SiteConfig::set(
+        pool,
+        ROBOTS_TXT_CUSTOM_KEY,
+        serde_json::json!(robots_txt_custom),
+    )
+    .await
+    {
+        tracing::error!(error = %e, "failed to save robots_txt_custom");
+        return render_server_error("Failed to save site settings.");
+    }
+    for (key, blocked) in &values.ai_crawlers_blocked {
+        if let Err(e) = SiteConfig::set(pool, key, serde_json::json!(blocked)).await {
+            tracing::error!(error = %e, key = %key, "failed to save an AI crawler block");
+            return render_server_error("Failed to save site settings.");
+        }
+    }
 
     admin_form::submitted(&state, &user, &form_state, &posted).await;
     flash::set(

@@ -18,11 +18,34 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use common::{TestApp, run_test, shared_app};
+use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, CreateUrlAlias, UrlAlias};
+use trovato_kernel::models::{CreateItem, CreateUrlAlias, SiteConfig, UrlAlias};
+use trovato_kernel::routes::sitemap::AI_CRAWLERS;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
+
+/// `robots.txt` reads several `site_config` keys, shared with every other
+/// test that touches them; one at a time.
+static ROBOTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Set a `site_config` key for the length of the test, restoring what was
+/// there, like `listing_settings_test.rs`'s `set_site`.
+async fn set_site(app: &TestApp, key: &'static str, value: serde_json::Value) {
+    let before = SiteConfig::get(&app.db, key).await.unwrap();
+    SiteConfig::set(&app.db, key, value).await.unwrap();
+    let state = app.state.clone();
+    defer_cleanup(move || async move {
+        match before {
+            Some(v) => {
+                let _ = SiteConfig::set(state.db(), key, v).await;
+            }
+            None => {
+                let _ = SiteConfig::delete(state.db(), key).await;
+            }
+        }
+    });
+}
 
 /// Advisory-lock key guarding this file's item-type seeding.
 const TYPE_SEED_LOCK: i64 = 0x_F403_0000_0002;
@@ -258,4 +281,136 @@ fn robots_txt_points_at_an_absolute_sitemap() {
             "a relative sitemap reference is what this fixes"
         );
     });
+}
+
+/// B358: the admin-settable crawler toggles and custom text change what
+/// `/robots.txt` serves, byte for byte, with no other change to the format.
+#[test]
+fn robots_txt_reflects_the_stored_crawler_toggles_and_custom_text() {
+    run_test(async {
+        hold_until_cleanup(ROBOTS.lock().await);
+        let app = shared_app().await;
+        for (_, key) in AI_CRAWLERS {
+            set_site(app, key, serde_json::json!(false)).await;
+        }
+        set_site(app, "robots_txt_custom", serde_json::json!("")).await;
+
+        let base = app.state.runtime().site_url.trim_end_matches('/');
+        let plain = fetch(app, "/robots.txt").await;
+        assert_eq!(
+            plain,
+            format!("User-agent: *\nAllow: /\n\nSitemap: {base}/sitemap.xml"),
+            "with nothing blocked and no custom text, the body is just the \
+             default rule and the sitemap reference"
+        );
+
+        set_site(app, "gptbot_blocked", serde_json::json!(true)).await;
+        set_site(app, "ccbot_blocked", serde_json::json!(true)).await;
+        set_site(
+            app,
+            "robots_txt_custom",
+            serde_json::json!("User-agent: Nosy\nDisallow: /private"),
+        )
+        .await;
+
+        let body = fetch(app, "/robots.txt").await;
+        assert_eq!(
+            body,
+            format!(
+                "# AI Search Engine Crawlers (managed by Trovato SEO)\n\
+                 User-agent: GPTBot\nDisallow: /\n\n\
+                 User-agent: CCBot\nDisallow: /\n\n\n\
+                 # End AI Search Engine Crawlers\n\n\
+                 User-agent: *\nAllow: /\n\n\
+                 User-agent: Nosy\nDisallow: /private\n\n\
+                 Sitemap: {base}/sitemap.xml"
+            ),
+            "got {body}"
+        );
+        // An unblocked crawler never named.
+        assert!(!body.contains("ClaudeBot"));
+        assert!(!body.contains("PerplexityBot"));
+    });
+}
+
+/// The nine `site_config` reads `robots_txt` used to make one at a time are
+/// now one query: with an administrator's session, `Server-Timing` carries
+/// the real count.
+#[test]
+fn robots_txt_reads_its_settings_in_one_query() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    run_test(async {
+        hold_until_cleanup(ROBOTS.lock().await);
+        let app = shared_app().await;
+        for (_, key) in AI_CRAWLERS {
+            set_site(app, key, serde_json::json!(true)).await;
+        }
+        set_site(
+            app,
+            "robots_txt_custom",
+            serde_json::json!("User-agent: Nosy\nDisallow: /private"),
+        )
+        .await;
+
+        common::scoped_subscribers_see_every_callsite();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
+        let response = app
+            .request(Request::get("/robots.txt").body(Body::empty()).unwrap())
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let statements = seen.lock().unwrap().clone();
+        // Other per-request middleware (maintenance mode, among others) reads
+        // its own single `site_config` key on every route; what this proves
+        // is that `robots_txt` itself reads its nine in the one batched
+        // statement, not nine single-key ones.
+        let batched_reads: Vec<&String> = statements
+            .iter()
+            .filter(|sql| sql.contains("site_config") && sql.contains("ANY("))
+            .collect();
+        assert_eq!(
+            batched_reads.len(),
+            1,
+            "robots_txt must read its nine settings in one batched query: {statements:#?}"
+        );
+        assert!(
+            batched_reads[0].contains(" 9 9 "),
+            "the one batched query must return all nine stored keys: {}",
+            batched_reads[0]
+        );
+    });
+}
+
+/// Records every statement sqlx runs, from its `sqlx::query` events (as
+/// `alias_resolution_test.rs`'s `an_aliased_page_runs_one_alias_query` does).
+struct Statements(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct StatementText(String);
+
+impl tracing::field::Visit for StatementText {
+    fn record_debug(&mut self, _field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{value:?} "));
+    }
+
+    fn record_str(&mut self, _field: &tracing::field::Field, value: &str) {
+        self.0.push_str(value);
+        self.0.push(' ');
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() == "sqlx::query" {
+            let mut text = StatementText(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap().push(text.0);
+        }
+    }
 }

@@ -11,7 +11,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Structure: 44 routes
 - Appearance: 3 routes
 - People: 18 routes
-- Extend: 13 routes
+- Extend: 14 routes
 - Configuration: 28 routes
 - Reports: 8 routes
 
@@ -121,6 +121,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/extend/overview` | GET | Extend | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
 | `/admin/plugins` | GET | Extend | `list_plugins` (crates/kernel/src/routes/plugin_admin.rs:58) | admin/plugin-error.html, admin/plugin-list.html | require_admin (is_admin only) |
 | `/admin/plugins/toggle` | POST | Extend | `toggle_plugin` (crates/kernel/src/routes/plugin_admin.rs:157) | redirect (re-renders admin/plugin-error.html on error) | require_admin (is_admin only) |
+| `/admin/plugins/{name}/settings` | GET,POST | Extend | `GET: plugin_settings_form \| POST: plugin_settings_submit` (GET: crates/kernel/src/routes/plugin_admin.rs:577 \| POST: crates/kernel/src/routes/plugin_admin.rs:715) | admin/plugin-settings.html | require_admin (is_admin only); 404 unless the named plugin is enabled and declares a [config.settings] entry |
 | `/admin/system/ai-assistant` | GET,POST | Extend | `GET: assistant_config_page \| POST: save_assistant_config` (GET: crates/kernel/src/routes/admin_ai_assistant.rs:94 \| POST: crates/kernel/src/routes/admin_ai_assistant.rs:202) | GET: admin/ai-assistant.html \| POST: redirect | require_permission("configure ai") |
 | `/admin/system/ai-budgets` | GET,POST | Extend | `GET: budget_dashboard \| POST: save_budget_config` (GET: crates/kernel/src/routes/admin_ai_budget.rs:79 \| POST: crates/kernel/src/routes/admin_ai_budget.rs:238) | GET: admin/ai-budgets.html \| POST: redirect | GET: require_permission("view ai usage") \| POST: require_permission("configure ai") |
 | `/admin/system/ai-budgets/user/{id}` | GET,POST | Extend | `GET: user_budget_detail \| POST: save_user_override` (GET: crates/kernel/src/routes/admin_ai_budget.rs:319 \| POST: crates/kernel/src/routes/admin_ai_budget.rs:415) | GET: admin/ai-budget-user.html \| POST: redirect | require_permission("configure ai") |

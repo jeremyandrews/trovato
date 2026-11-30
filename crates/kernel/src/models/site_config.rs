@@ -465,6 +465,30 @@ impl SiteConfig {
         Self::set(pool, "site_front_page", serde_json::json!(path)).await
     }
 
+    /// Get several configuration values by key, in one query (default tenant).
+    ///
+    /// A key with no stored value is simply absent from the map: the caller
+    /// applies its own default, as [`Self::get`] callers do. Built for a
+    /// handler that used to call [`Self::get`] once per key on every request
+    /// (`/robots.txt` and its nine keys): one round trip rather than nine.
+    pub async fn get_many(
+        pool: &PgPool,
+        keys: &[&str],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT key, value FROM site_config WHERE key = ANY($1) AND tenant_id = $2",
+        )
+        .bind(keys)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(pool)
+        .await
+        .context("failed to get several site configs")?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Get all configuration as a map (default tenant).
     ///
     /// Explicitly scoped rather than an unfiltered `SELECT`: once a second
