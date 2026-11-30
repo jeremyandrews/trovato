@@ -305,10 +305,13 @@ narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
 is a path on the site (`/search`) or an absolute URL on the site's own
 origin as `SITE_URL` gives it (`https://www.example.org/search`, written out
 as `/search`); any other `action`, including a relative one with no leading
-`/` such as `./search`, is dropped. A `method="post"` form, that `action`,
-an event handler, or an `input` of a type other than `text`, `search`,
-`submit`, `checkbox` or `radio` loses that attribute, the same as before. Every other format is unchanged: a
-form pasted into `filtered_html` or `plain_text` still disappears entirely.
+`/` such as `./search`, is dropped. A form whose method is anything but GET
+(a pasted login or sign-up form) keeps its markup but is made inert with
+`method="dialog"`, so it submits nothing rather than sending its fields in a
+URL. An event handler, or an `input` of a type other than `text`, `search`,
+`submit`, `checkbox` or `radio`, loses that attribute. Every other format is
+unchanged: a form pasted into `filtered_html` or `plain_text` still
+disappears entirely.
 Which roles may use `full_html` is unchanged.
 
 A site whose search box is a hand-written form in a `custom_html` tile should

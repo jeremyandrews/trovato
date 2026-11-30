@@ -72,7 +72,7 @@ figcaption: class=c language-rust align-left footnote-reference id=fn-1 lang sty
 figure: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 font: class=c language-rust align-left footnote-reference color face id=fn-1 lang size style=color:red title
 footer: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
-form: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang role style=color:red title
+form: action aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang method=dialog role style=color:red title
 h1: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 h2: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 h3: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
@@ -87,7 +87,7 @@ img: align alt border class=c language-rust align-left footnote-reference height
 input: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang name size style=color:red title type=checkbox
 ins: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 kbd: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
-label: aria-label class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+label: aria-label class=c language-rust align-left footnote-reference for id=fn-1 lang style=color:red title
 li: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 map: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 mark: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title

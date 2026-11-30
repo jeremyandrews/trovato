@@ -394,8 +394,9 @@ impl FormElement {
         self.attributes.as_ref().and_then(|a| a.get(name))
     }
 
-    /// Set one HTML attribute. On an `input` element an `id` replaces the
-    /// field's name as its HTML id, and its label's `for` follows it.
+    /// Set one HTML attribute. On an `input` or `submit` element an `id`
+    /// replaces the element's name as its HTML id (an input's label `for`
+    /// follows it); the name it submits under is unchanged.
     pub fn attribute(mut self, name: &str, value: impl Into<Value>) -> Self {
         let attributes = self
             .attributes

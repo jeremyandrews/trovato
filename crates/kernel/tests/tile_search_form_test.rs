@@ -10,9 +10,10 @@
 //! per-tile template override a migrated site could be expected to know
 //! about. `full_html`'s allowlist now keeps a simple GET search form, so that
 //! migrated content renders unchanged; every other format still strips one,
-//! and a form in a less trusted shape (`POST`, an off-site `action`, an event
+//! and a form in a less trusted shape (an off-site `action`, an event
 //! handler, a `javascript:` URL, a `password`/`file`/`hidden` input) still
-//! loses the part a reader could abuse even in `full_html`.
+//! loses the part a reader could abuse even in `full_html`; a `POST` form is
+//! kept but made inert, so it submits nothing.
 //!
 //! The second half of this file tests the other way B343 lets a site get a
 //! search box: the built-in `search_form` tile, which needs no HTML or text
@@ -139,9 +140,12 @@ fn label_text(html: &str) -> Option<String> {
     Some(html[open_end..close].trim().to_string())
 }
 
-/// The value of the first `attribute="..."` in `html` after `from`.
+/// The value of `attribute` on the first tag `from` (such as `"<form"`) in
+/// `html`, read from that tag alone.
 fn attribute_after<'a>(html: &'a str, from: &str, attribute: &str) -> Option<&'a str> {
     let rest = &html[html.find(from)?..];
+    // Only the tag itself: up to its closing `>`.
+    let rest = &rest[..rest.find('>')?];
     let needle = format!(" {attribute}=\"");
     let start = rest.find(&needle)? + needle.len();
     let end = start + rest[start..].find('"')?;

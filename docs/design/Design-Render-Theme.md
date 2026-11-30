@@ -439,11 +439,12 @@ own box is (`routes::search::search_form`, `admin_form::render_as`): a GET
 form that carries no CSRF token and saves nothing, so it needs no stored HTML
 and no text format at all. Its config is `label` and `placeholder`, the
 field's visible label and placeholder text, "Search" and "Search…" when
-either is blank. Its `action` carries the viewer's language prefix
+either is blank or only spaces. Its `action` carries the viewer's language prefix
 (`i18n::request_language_prefix`), so a page read at `/it/...` posts to
-`/it/search`, not `/search`. Its form and field ids come from the tile's id
-(`search-form-{id}`, `search-form-{id}-q`; the field's name stays `q`), so two
-of these tiles on one page never share an id. It renders nothing on the
+`/it/search`, not `/search`. Its form, field and button ids come from the
+tile's id (`search-form-{id}`, `search-form-{id}-q`, `search-form-{id}-op`;
+the names stay `q` and `op`), so two of these tiles on one page never share
+an id. It renders nothing on the
 search page itself, which already shows the same form (the same rule
 `user_login` tiles follow for the login page).
 

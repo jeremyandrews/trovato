@@ -428,6 +428,20 @@ fn site_action(value: &str, origin: Option<&url::Origin>) -> Option<String> {
     is_site_path(&path).then_some(path)
 }
 
+/// A `full_html` `<form method="…">`: `get` for a GET form, however it is
+/// written, and `dialog` for any other method. A `dialog` form outside a
+/// `<dialog>` submits nothing, so a pasted POST form (a login, a sign-up)
+/// renders but cannot send anything. Dropping its `method` instead would make
+/// it a GET form and put values meant for a request body into a URL, where
+/// they reach browser history and request logs.
+fn form_method(value: &str) -> &'static str {
+    if value.trim().eq_ignore_ascii_case("get") {
+        "get"
+    } else {
+        "dialog"
+    }
+}
+
 /// Whether `value` is a list of element ids, as `aria-labelledby` and
 /// `aria-describedby` take: one or more whitespace-separated tokens of
 /// letters, digits, `-`, `_`, `:` and `.`.
@@ -459,7 +473,8 @@ fn is_id_reference_list(value: &str) -> bool {
 /// - a plain GET search form (B343), so a tile or page imported from a site
 ///   that drew its search box as raw HTML (Drupal's "search" block) still
 ///   works once sanitized: `form` (`action`, checked by
-///   [`site_relative_action`]; `method`, kept only as `get`; `role`,
+///   [`site_relative_action`]; `method`, kept as `get` for a GET form and
+///   written as `dialog` for any other, by [`form_method`]; `role`,
 ///   `aria-label`), `input` (`name`, `value`, `placeholder`, `size`,
 ///   `maxlength`, `aria-label`; `type`, kept only as `text`, `search`,
 ///   `submit`, `checkbox` or `radio`), `button` (`aria-label`; `type`, kept
@@ -476,10 +491,11 @@ fn is_id_reference_list(value: &str) -> bool {
 /// removed by ammonia's defaults, as is every `on*` attribute and a
 /// `javascript:` or `data:` URL, on a form's `action` exactly as on an `a`'s
 /// `href`, since ammonia treats both as URL attributes before this builder
-/// sees them at all. A POST form, an off-site `action`, or an `input` of a
-/// type not listed above loses that attribute rather than the whole element:
-/// the browser then falls back to its default (GET; a plain text box), which
-/// is always safe.
+/// sees them at all. An off-site `action`, or an `input` of a type not listed
+/// above, loses that attribute rather than the whole element: the browser
+/// then falls back to its default (the current page; a plain text box). A
+/// form with a method other than GET keeps its markup but submits nothing
+/// (`method="dialog"`).
 static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
         let mut builder = ammonia::Builder::default();
@@ -500,13 +516,13 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                 "form",
                 [
                     "action",
+                    "method",
                     "role",
                     "aria-label",
                     "aria-labelledby",
                     "aria-describedby",
                 ],
             )
-            .add_tag_attribute_values("form", "method", ["get"])
             .add_tag_attributes(
                 "input",
                 [
@@ -541,6 +557,8 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                     Some(strip_dangerous_style_values(value).into())
                 } else if element == "form" && attribute == "action" {
                     site_relative_action(value).map(std::borrow::Cow::Owned)
+                } else if element == "form" && attribute == "method" {
+                    Some(form_method(value).into())
                 } else if matches!(attribute, "aria-labelledby" | "aria-describedby") {
                     is_id_reference_list(value).then(|| value.into())
                 } else {
@@ -561,8 +579,8 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
 /// value — however it reached storage — can ever put one on a page. Since
 /// B343 it also keeps a plain GET search form, the one shape of `<form>` a
 /// site migrated onto the kernel is likely to have pasted into a `full_html`
-/// tile or page; a POST form, or one with an off-site `action`, still loses
-/// it (see the `TRUSTED_HTML_BUILDER` static beside this type).
+/// tile or page. A POST form is made inert, and an off-site `action` is
+/// dropped (see the `TRUSTED_HTML_BUILDER` static beside this type).
 pub struct TrustedHtmlFilter;
 
 impl TextFilter for TrustedHtmlFilter {
