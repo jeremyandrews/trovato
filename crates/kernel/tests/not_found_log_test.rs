@@ -20,7 +20,7 @@ use uuid::Uuid;
 /// A tiny router: the 404 log layer wrapping a fallback that always answers
 /// 404, exactly as it sits directly outside `check_redirect` in `main.rs`.
 /// `ResolvedLanguage` is set on the request directly rather than through
-/// `negotiate_language`, which needs a session layer this does not build —
+/// `negotiate_language`, which needs a session layer this does not build;
 /// `check_redirect`'s own tests (`redirect_query_test.rs`) use the same
 /// narrower-than-the-whole-stack shape.
 fn router(app: &TestApp) -> Router {
@@ -72,6 +72,14 @@ fn forget(app: &TestApp, path: &str, language: &str) {
 fn unique_path(prefix: &str) -> String {
     format!("/{prefix}-{}", Uuid::now_v7().simple())
 }
+
+/// Guards a save of the process-wide 404 log settings: every other test in
+/// this binary shares one `NotFoundLogState`, so a test that changes
+/// `enabled`, `max_rows` or the ignore list while another test is mid-flight
+/// could affect what that other test records. Held until the running test's
+/// cleanups run, the same pattern `appearance_test.rs`'s `THEMES` lock uses
+/// for the equally process-wide active theme.
+static SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A single 404 is recorded, keyed on the path and the resolved language, its
 /// referrer cut to its own path.
@@ -198,6 +206,42 @@ fn a_post_404_is_never_recorded() {
     });
 }
 
+/// A full channel drops a hit instead of blocking the request or growing
+/// without bound: this is the whole reason the layer uses `try_send`
+/// (`NotFoundLogState::record`) rather than an unbounded queue or an
+/// awaited send. A state of its own, not the shared app's, so this never
+/// contends with whatever another test records at the same moment.
+#[test]
+fn a_full_channel_drops_a_hit_rather_than_blocking() {
+    run_test(async {
+        let app = shared_app().await;
+        let state =
+            not_found_log::NotFoundLogState::new(not_found_log::NotFoundLogSettings::default());
+        let sent = 4000;
+        for i in 0..sent {
+            state.record(not_found_log::NotFoundHit {
+                path: format!("/b306overflow-{i}"),
+                language: "en".to_string(),
+                referrer: None,
+                when: chrono::Utc::now().timestamp(),
+            });
+        }
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM not_found_log WHERE path LIKE '/b306overflow-%'")
+                .execute(&pool)
+                .await;
+        });
+
+        let written = state.flush_for_test(&app.db).await;
+        assert!(
+            written < sent,
+            "a full channel must drop hits past its capacity rather than block or \
+             grow without bound: wrote {written} of {sent} sent"
+        );
+    });
+}
+
 /// `/admin/reports/page-not-found` lists an entry, most frequent first, and
 /// refuses a viewer without permission.
 #[test]
@@ -209,6 +253,26 @@ fn the_report_lists_entries_and_is_gated() {
         forget(app, &path, "en");
         router.oneshot(get(&path, "en", None)).await.unwrap();
         app.state.not_found_log().flush_for_test(&app.db).await;
+
+        // A second row with far more hits: the report must show it first,
+        // most frequent first, not merely contain both paths somewhere.
+        let popular_path = unique_path("b306reportpopular");
+        forget(app, &popular_path, "en");
+        not_found_log::insert_batch(
+            &app.db,
+            &not_found_log::coalesce(
+                &(0..5)
+                    .map(|_| not_found_log::NotFoundHit {
+                        path: popular_path.clone(),
+                        language: "en".to_string(),
+                        referrer: None,
+                        when: chrono::Utc::now().timestamp(),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        )
+        .await
+        .unwrap();
 
         let (_, cookies) = user_holding(app, "b306reportviewer", &["access site reports"]).await;
         let response = app
@@ -226,6 +290,16 @@ fn the_report_lists_entries_and_is_gated() {
         let html = String::from_utf8_lossy(&bytes).replace("&#x2F;", "/");
         assert_eq!(status, StatusCode::OK, "body: {html}");
         assert!(html.contains(&path), "the report lists the path: {html}");
+        let popular_at = html
+            .find(&popular_path)
+            .unwrap_or_else(|| panic!("the report lists the popular path: {html}"));
+        let rare_at = html
+            .find(&path)
+            .unwrap_or_else(|| panic!("the report lists the rare path: {html}"));
+        assert!(
+            popular_at < rare_at,
+            "the row with more hits is listed first: {html}"
+        );
 
         let (_, no_perm_cookies) = user_holding(app, "b306reportdenied", &[]).await;
         let refused = app
@@ -245,6 +319,7 @@ fn the_report_lists_entries_and_is_gated() {
 #[test]
 fn settings_round_trip_and_are_gated() {
     run_test(async {
+        common::hold_until_cleanup(SETTINGS.lock().await);
         let app = shared_app().await;
         let (_, cookies) = user_holding(app, "b306settingsadmin", &["administer site"]).await;
 
