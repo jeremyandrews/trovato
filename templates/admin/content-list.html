@@ -67,6 +67,9 @@
                         <a href="{% if ops.edit == "admin" %}/admin/content/{{ item.id }}/edit{% else %}/item/{{ item.id }}/edit{% endif %}">{{ t(s="Edit {title}", title=item.title) }}</a>
                         <a href="/item/{{ item.id }}/revisions">{{ t(s="Revisions of {title}", title=item.title) }}</a>
                         {% endif %}
+                        {% if ops.clone %}
+                        <a href="/admin/content/{{ item.id }}/clone">{{ t(s="Clone {title}", title=item.title) }}</a>
+                        {% endif %}
                         {% if ops.delete %}
                         <a class="link-button link-button--danger" href="/admin/content/{{ item.id }}/delete">{{ t(s="Delete {title}", title=item.title) }}</a>
                         {% endif %}
