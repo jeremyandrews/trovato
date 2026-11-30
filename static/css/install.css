@@ -1,0 +1,221 @@
+/* The installer wizard (crates/kernel/src/routes/install.rs), rendered
+   outside the theme engine and the admin shell, so it carries its own
+   stylesheet rather than reusing admin.css or theme.css.
+   BL-68: this was a <style> block embedded in render_installer's HTML; it
+   never varied per response, so it belongs in a stylesheet rather than
+   behind a nonce. */
+:root {
+    --primary: #2563eb;
+    --primary-dark: #1d4ed8;
+    --gray-50: #f9fafb;
+    --gray-100: #f3f4f6;
+    --gray-200: #e5e7eb;
+    --gray-300: #d1d5db;
+    --gray-500: #6b7280;
+    --gray-700: #374151;
+    --gray-900: #111827;
+    --red-500: #ef4444;
+    --red-100: #fee2e2;
+    --green-500: #22c55e;
+    --green-100: #dcfce7;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2rem;
+}
+
+.installer {
+    background: white;
+    border-radius: 1rem;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
+    width: 100%;
+    max-width: 500px;
+    overflow: hidden;
+}
+
+.installer-header {
+    background: var(--gray-900);
+    color: white;
+    padding: 1.5rem 2rem;
+    text-align: center;
+}
+
+.installer-header h1 {
+    font-size: 1.5rem;
+    margin-bottom: 0.5rem;
+}
+
+.installer-header .step {
+    font-size: 0.875rem;
+    color: var(--gray-300);
+}
+
+.installer-content {
+    padding: 2rem;
+}
+
+/* The forms are drawn by the form pipeline (templates/form). */
+.form-item {
+    margin-bottom: 1.5rem;
+}
+
+.form-item__label {
+    display: block;
+    font-weight: 500;
+    margin-bottom: 0.5rem;
+    color: var(--gray-700);
+}
+
+.form-text {
+    width: 100%;
+    padding: 0.75rem 1rem;
+    border: 1px solid var(--gray-300);
+    border-radius: 0.5rem;
+    font-size: 1rem;
+    transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.form-text:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+}
+
+.form-text[aria-invalid="true"] {
+    border-color: var(--red-500);
+}
+
+.form-item__description {
+    font-size: 0.875rem;
+    color: var(--gray-500);
+    margin-top: 0.25rem;
+}
+
+.form-item__error {
+    font-size: 0.875rem;
+    color: var(--red-500);
+    margin-top: 0.25rem;
+}
+
+.form__errors {
+    padding: 1rem;
+    border-radius: 0.5rem;
+    margin-bottom: 1.5rem;
+    background: var(--red-100);
+    color: var(--red-500);
+    list-style: none;
+}
+
+.form__errors ul {
+    list-style: none;
+}
+
+.form-submit {
+    width: 100%;
+}
+
+.button {
+    display: inline-block;
+    padding: 0.75rem 1.5rem;
+    background: var(--primary);
+    color: white;
+    border: none;
+    border-radius: 0.5rem;
+    font-size: 1rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.15s;
+    text-decoration: none;
+}
+
+.button:hover {
+    background: var(--primary-dark);
+}
+
+.button--full {
+    width: 100%;
+}
+
+.alert {
+    padding: 1rem;
+    border-radius: 0.5rem;
+    margin-bottom: 1.5rem;
+}
+
+.alert--error {
+    background: var(--red-100);
+    color: var(--red-500);
+}
+
+.alert--success {
+    background: var(--green-100);
+    color: var(--green-500);
+}
+
+.requirements {
+    list-style: none;
+    margin-bottom: 1.5rem;
+}
+
+.requirements li {
+    padding: 0.5rem 0;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.requirements .check {
+    color: var(--green-500);
+    font-weight: bold;
+}
+
+.success-icon {
+    font-size: 4rem;
+    text-align: center;
+    margin-bottom: 1rem;
+}
+
+/* Step content (install_welcome, render_form_page, install_complete):
+   BL-68, were inline `style=` attributes in the format!()-built HTML. */
+.installer-intro {
+    margin-bottom: 1.5rem;
+    color: var(--gray-700);
+}
+
+.installer-subheading {
+    margin-bottom: 1rem;
+    font-size: 1rem;
+}
+
+.installer-success-title {
+    text-align: center;
+    margin-bottom: 1rem;
+}
+
+.installer-success-text {
+    text-align: center;
+    color: var(--gray-700);
+    margin-bottom: 1.5rem;
+}
+
+.installer-actions {
+    display: flex;
+    gap: 1rem;
+}
+
+.installer-actions .button {
+    flex: 1;
+    text-align: center;
+}
+
+.installer-actions .button--dark {
+    background: var(--gray-700);
+}

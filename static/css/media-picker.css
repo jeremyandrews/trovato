@@ -195,3 +195,16 @@
 .media-picker-file-input {
   display: none;
 }
+
+/* Status text static/js/media-picker.js puts in the grid while loading, when
+   empty, or on error (BL-68: were inline `style=` strings). */
+.media-picker-grid-message {
+  text-align: center;
+  padding: 2rem;
+  color: #999;
+}
+
+.media-picker-grid-message--error {
+  text-align: center;
+  color: red;
+}

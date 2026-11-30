@@ -866,6 +866,32 @@ should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
 on work that will not be retried, watch `plugin_queue.dead` and
 `mail_outbox.failed`.
 
+### `style-src` no longer allows `'unsafe-inline'` (BL-68)
+
+**Who is affected:** a theme or a plugin whose templates, or whose JavaScript,
+render a `style="..."` attribute or a `<style>` element.
+
+**What changed.** The default Content-Security-Policy's `style-src` directive
+dropped `'unsafe-inline'`, the same way `script-src` already carried none. A
+browser enforcing the policy now ignores any `style` attribute and any
+`<style>` element wherever it appears — a stock template, a theme's template,
+or markup a plugin's JavaScript inserts — rather than running it. Nothing
+refuses to load and nothing errors: the element or attribute that carried the
+style renders without it, visually degraded, exactly as an inline script
+already degrades under `script-src` (BL-08). The stock templates, the stock
+JavaScript, and the installer and fallback-error pages that render outside the
+theme engine carry no `style=` of their own any more, their declarations
+having moved to the stylesheet for their area, a `data-*` attribute plus a
+stylesheet rule, or a CSSOM assignment (`el.style.foo = ...`, which this
+directive does not touch) from a script file.
+
+**How to find out.** `grep -rn 'style=' plugins/*/templates plugins/*/static/js`
+(or the equivalent for an out-of-tree theme) finds every attribute that would
+now be ignored; `grep -rln '<style' plugins/*/templates` finds a `<style>`
+element the same way. Run the site with `CSP_REPORT_ONLY=true` and watch the
+browser console, or a configured `CSP_REPORT_URI`, for a `style-src` violation
+naming the file to fix.
+
 ## v0.105.0 — 2026-11-25
 
 ### A `CategoryReference` field kind; `FieldType` is `#[non_exhaustive]`; cardinality is enforced on every write
