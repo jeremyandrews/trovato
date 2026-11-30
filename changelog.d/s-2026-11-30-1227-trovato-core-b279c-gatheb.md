@@ -1,1 +1,1 @@
-placeholder
+The admin gather builder offers every filter operator and value source (this item, a field of it, a URL argument, the current user, time or date), and an untouched Save keeps every key it does not show ([#408](https://github.com/jeremyandrews/trovato/pull/408)).
