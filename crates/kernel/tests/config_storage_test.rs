@@ -779,10 +779,19 @@ async fn config_round_trip_keeps_link_list_telephone_settings_and_allowed_values
         .await
         .expect("failed to delete item type before reimport");
 
+    // Only this test's own content type goes back in. The export holds the
+    // whole shared database's configuration, and another test's rows (a file
+    // record it is testing the refusal of, say) are not this test's to
+    // validate.
+    let own = dir.join("own");
+    std::fs::create_dir_all(&own).expect("create the reimport directory");
+    let file_name = format!("{}.{type_name}.yml", entity_types::ITEM_TYPE);
+    std::fs::copy(dir.join(&file_name), own.join(&file_name))
+        .expect("the export holds this test's content type");
     let import_result = trovato_kernel::config_storage::yaml::import_config(
         app.config_storage().as_ref(),
         &app.db,
-        &dir,
+        &own,
         false,
     )
     .await;
