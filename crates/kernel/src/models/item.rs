@@ -138,7 +138,10 @@ pub struct ModeratedItem {
     pub author_id: Uuid,
     /// When the latest revision was saved, a Unix timestamp.
     pub changed: i64,
-    /// The latest revision's state: `draft` or `archived`.
+    /// The latest revision's state: a state id of the workflow the item's
+    /// type uses, never a published one (`Item::list_moderated` excludes
+    /// those). Look it up in that type's workflow for a label; the id alone
+    /// does not say which workflow produced it.
     pub state: String,
     /// Whether the latest revision is a draft ahead of the published one.
     pub ahead: bool,
@@ -1199,13 +1202,16 @@ impl Item {
         .context("failed to read the stage's pending revision")
     }
 
-    /// The items of moderated types whose latest revision is not published,
-    /// newest change first: the moderated content list. `state` narrows it to
-    /// one state. A revision saved before its type was moderated reads its
-    /// state from its status, as `content::moderation::state_of` does.
+    /// The items of moderated types whose latest revision is not in
+    /// `published_states`, newest change first: the moderated content list.
+    /// `only`, when given, narrows it to those states (a single-state filter,
+    /// or the dashboard's set of states a reviewer should see). A revision
+    /// saved before its type was moderated reads its state from its status,
+    /// as `content::moderation::ModerationWorkflow::state_of` does.
     pub async fn list_moderated(
         pool: &PgPool,
-        state: Option<&str>,
+        published_states: &[String],
+        only: Option<&[String]>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
         sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
@@ -1222,12 +1228,13 @@ impl Item {
                      ORDER BY w.at DESC, w.ord DESC LIMIT 1 \
                  ) r ON true \
              ) latest \
-             WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
-             ORDER BY changed DESC, id DESC LIMIT $2",
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             ORDER BY changed DESC, id DESC LIMIT $3",
             newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
             tenant = crate::tenant_scope::sql_filter("i.tenant_id")
         )))
-        .bind(state)
+        .bind(published_states)
+        .bind(only)
         .bind(limit)
         .fetch_all(pool)
         .await
