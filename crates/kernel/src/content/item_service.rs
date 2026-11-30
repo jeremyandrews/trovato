@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::field_value;
 use super::field_values;
 use super::file_refs::{self, FileReferences};
-use super::moderation;
+use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
@@ -430,6 +430,11 @@ pub enum WriteDenied {
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
     CommentMode,
+    /// The write asked for a stage move together with a draft saved over a
+    /// published item (a forward revision): the move has no item row to land
+    /// on until the draft is published, so it is refused rather than silently
+    /// dropped.
+    ForwardWithMove,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -452,11 +457,28 @@ impl std::fmt::Display for WriteDenied {
                 f,
                 "changing an item's author or authored on time requires `{ADMINISTER_CONTENT}`"
             ),
-            Self::Transition { from, to } => write!(
+            Self::Transition { from, to } => {
+                // The label is looked up against the built-in workflow: the
+                // display of this error has no workflow context of its own
+                // (its two fields are the raw state ids, which the existing
+                // integration test constructs directly), and every shipped
+                // site uses it, so the common case still reads with a
+                // friendly label; a custom workflow's state falls back to its
+                // raw id.
+                let label = |s: &str| moderation::builtin_editorial().label(s);
+                let label = |s: &str| {
+                    let l = label(s);
+                    if l == "Unknown" {
+                        s.to_string()
+                    } else {
+                        l
+                    }
+                };
+                write!(f, "you may not move this item from {} to {}", label(from), label(to))
+            }
+            Self::ForwardWithMove => write!(
                 f,
-                "you may not move this item from {} to {}",
-                moderation::label(from),
-                moderation::label(to)
+                "save the stage move separately from a draft saved over a published item"
             ),
             Self::CommentMode => write!(
                 f,
@@ -870,14 +892,17 @@ impl ItemService {
         // The two write gates, on the client's own submission and before the
         // presave tap: a plugin's presave edits are trusted code, not user
         // input. Both return `WriteDenied`, which every caller maps to 403.
-        let moderated_state = if self.is_moderated(&input.item_type).await {
+        let moderated_state = if let Some(workflow) = self.moderation_workflow(&input.item_type).await {
+            let default_state = workflow.default_state.clone();
             let requested = match (moderation_state, input.status) {
-                (Some(name), _) => name,
-                (None, Some(1)) => moderation::PUBLISHED,
-                (None, _) => moderation::DRAFT,
+                (Some(name), _) => name.to_string(),
+                (None, Some(1)) => workflow
+                    .first_published_target(&default_state)
+                    .unwrap_or_else(|| default_state.clone()),
+                (None, _) => default_state.clone(),
             };
-            let to = Self::gate_transition(user, moderation::DRAFT, requested)?;
-            input.status = Some(moderation::status_of(to));
+            let to = Self::gate_transition(&workflow, user, &default_state, &requested)?;
+            input.status = Some(workflow.status_of(&to));
             Some(to)
         } else {
             input.status = Self::gate_publish(user, input.status, None)?;
@@ -964,7 +989,7 @@ impl ItemService {
             input,
             Some(&refs),
             created,
-            moderated_state,
+            moderated_state.as_deref(),
         )
         .await?;
 
@@ -1032,16 +1057,76 @@ impl ItemService {
         }
     }
 
+    /// The workflow `item_type` moderates its items with, `None` when the
+    /// type is not moderated or cannot be read.
+    ///
+    /// Reads the type's settings and the [`moderation::WORKFLOWS_KEY`]
+    /// variable each time, like [`Self::stage_view`] reads the stage
+    /// workflow: a change to either is seen at once by every server.
+    pub async fn moderation_workflow(&self, item_type: &str) -> Option<ModerationWorkflow> {
+        let row = match crate::models::ItemType::find_by_type(&self.inner.pool, item_type).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(e) => {
+                warn!(error = %e, item_type, "reading the moderated type's settings failed");
+                return None;
+            }
+        };
+        if !moderation::is_moderated(&row.settings) {
+            return None;
+        }
+        let workflow_id = moderation::workflow_of(&row.settings);
+        let value = match SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await {
+            Ok(value) => value,
+            Err(e) => {
+                warn!(error = %e, "reading `moderation.workflows` failed; using the built-in editorial workflow");
+                None
+            }
+        };
+        Some(moderation::resolve(value.as_ref(), &workflow_id))
+    }
+
+    /// Every workflow stored in `moderation.workflows`, for the content type
+    /// form's workflow select ([`moderation::all_stored`]).
+    pub async fn list_moderation_workflows(&self) -> Result<Vec<ModerationWorkflow>> {
+        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
+        Ok(moderation::all_stored(value.as_ref()))
+    }
+
+    /// The resolved workflow of every moderated type, deduplicated by
+    /// workflow id: what the moderated content list's filter and the
+    /// dashboard's review panel draw their states from, so a site with more
+    /// than one workflow in use sees every one of its non-published states.
+    pub async fn moderation_workflows_in_use(&self) -> Result<Vec<ModerationWorkflow>> {
+        let types = crate::models::ItemType::list(&self.inner.pool).await?;
+        let mut ids: Vec<String> = types
+            .iter()
+            .filter(|t| moderation::is_moderated(&t.settings))
+            .map(|t| moderation::workflow_of(&t.settings))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let value = SiteConfig::get(&self.inner.pool, moderation::WORKFLOWS_KEY).await?;
+        Ok(ids
+            .iter()
+            .map(|id| moderation::resolve(value.as_ref(), id))
+            .collect())
+    }
+
     /// The moderation state of `item`: the state of its latest revision
     /// (`latest`, which may be ahead of the current one), read from its
     /// status when the revision has none.
-    pub fn moderation_state_of(item: &Item, latest: Option<&ItemRevision>) -> &'static str {
+    pub fn moderation_state_of(
+        workflow: &ModerationWorkflow,
+        item: &Item,
+        latest: Option<&ItemRevision>,
+    ) -> String {
         match latest {
             Some(r) if Some(r.id) != item.current_revision_id => {
-                moderation::state_of(r.moderation_state.as_deref(), r.status)
+                workflow.state_of(r.moderation_state.as_deref(), r.status)
             }
-            Some(r) => moderation::state_of(r.moderation_state.as_deref(), item.status),
-            None => moderation::state_of(None, item.status),
+            Some(r) => workflow.state_of(r.moderation_state.as_deref(), item.status),
+            None => workflow.state_of(None, item.status),
         }
     }
 
@@ -1049,12 +1134,12 @@ impl ItemService {
     /// title and fields of a draft ahead of the published revision, over the
     /// item row. `None` for an item whose type is not moderated. One query
     /// more than a load, on the edit form only.
-    pub async fn load_for_moderation(&self, item: &Item) -> Result<Option<(&'static str, Item)>> {
-        if !self.is_moderated(&item.item_type).await {
+    pub async fn load_for_moderation(&self, item: &Item) -> Result<Option<(String, Item)>> {
+        let Some(workflow) = self.moderation_workflow(&item.item_type).await else {
             return Ok(None);
-        }
+        };
         let latest = Item::latest_revision(&self.inner.pool, item.id).await?;
-        let state = Self::moderation_state_of(item, latest.as_ref());
+        let state = Self::moderation_state_of(&workflow, item, latest.as_ref());
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
             working.title = latest.title;
@@ -1085,21 +1170,22 @@ impl ItemService {
             .filter(|r| Some(r.id) != item.current_revision_id))
     }
 
-    /// Decide a moderation transition: `to` must be a state, and the user
-    /// must hold the transition from `from` to it.
+    /// Decide a moderation transition: `to` must be a state of `workflow`,
+    /// and the user must hold the transition from `from` to it.
     fn gate_transition(
+        workflow: &ModerationWorkflow,
         user: &UserContext,
         from: &str,
         to: &str,
-    ) -> Result<&'static str, WriteDenied> {
-        let Some(to) = moderation::state(to) else {
+    ) -> Result<String, WriteDenied> {
+        let Some(state) = workflow.state(to) else {
             return Err(WriteDenied::Transition {
                 from: from.to_string(),
                 to: to.to_string(),
             });
         };
-        if moderation::may(from, to, user) {
-            Ok(to)
+        if workflow.may(from, &state.id, user) {
+            Ok(state.id.clone())
         } else {
             Err(WriteDenied::Transition {
                 from: from.to_string(),
@@ -1654,21 +1740,26 @@ impl ItemService {
         // here, so a partial `fields` object cannot erase it.
         let mut moderated_state = None;
         let mut forward = false;
-        if self.is_moderated(&existing.item_type).await {
+        if let Some(workflow) = self.moderation_workflow(&existing.item_type).await {
             let latest = Item::latest_revision(&self.inner.pool, id).await?;
-            let from = Self::moderation_state_of(&existing, latest.as_ref());
+            let from = Self::moderation_state_of(&workflow, &existing, latest.as_ref());
             let requested = match (moderation_state, input.status) {
-                (Some(name), _) => Some(name),
+                (Some(name), _) => Some(name.to_string()),
                 (None, Some(status)) if status != existing.status => Some(if status == 1 {
-                    moderation::PUBLISHED
-                } else if from == moderation::PUBLISHED {
-                    moderation::ARCHIVED
+                    workflow
+                        .first_published_target(&from)
+                        .unwrap_or_else(|| workflow.default_state.clone())
+                } else if workflow.is_published(&from) {
+                    workflow
+                        .first_archival_target(&from)
+                        .unwrap_or_else(|| workflow.default_state.clone())
                 } else {
-                    moderation::DRAFT
+                    workflow.default_state.clone()
                 }),
-                (None, _) => moderation::default_target(from, user),
+                (None, _) => workflow.default_target(&from, user),
             };
-            let to = Self::gate_transition(user, from, requested.unwrap_or(from))?;
+            let requested = requested.unwrap_or_else(|| from.clone());
+            let to = Self::gate_transition(&workflow, user, &from, &requested)?;
             // A save starts from the latest revision: a draft ahead of the
             // published one is what the user is working on.
             if let Some(latest) = latest
@@ -1678,11 +1769,14 @@ impl ItemService {
                 input.title.get_or_insert_with(|| latest.title.clone());
                 input.fields.get_or_insert_with(|| latest.fields.clone());
             }
-            forward = to == moderation::DRAFT && existing.is_published();
+            forward = !workflow.state(&to).is_some_and(|s| s.default_revision) && existing.is_published();
+            if forward && input.stage_id.is_some() {
+                return Err(WriteDenied::ForwardWithMove.into());
+            }
             input.status = Some(if forward {
                 existing.status
             } else {
-                moderation::status_of(to)
+                workflow.status_of(&to)
             });
             moderated_state = Some(to);
         } else {
@@ -1783,6 +1877,9 @@ impl ItemService {
         // the published revision; the taps that announce a change to the item
         // do not fire, because visitors see none.
         if forward {
+            // `forward` is only set inside the moderated branch above, which
+            // always assigns `moderated_state` before setting it.
+            let state = moderated_state.clone().unwrap_or_default();
             let revision_id = Item::insert_forward_revision(
                 &self.inner.pool,
                 id,
@@ -1790,12 +1887,12 @@ impl ItemService {
                 input.title.as_deref().unwrap_or(&existing.title),
                 input.fields.as_ref().unwrap_or(&existing.fields),
                 input.log.as_deref(),
-                moderation::DRAFT,
+                &state,
             )
             .await?;
-            info!(item_id = %id, revision_id = %revision_id, "draft saved ahead of the published revision");
+            info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
             let mut details = Self::audit_details(&existing);
-            details["moderation_state"] = serde_json::Value::from(moderation::DRAFT);
+            details["moderation_state"] = serde_json::Value::from(state);
             details["revision_id"] = serde_json::Value::from(revision_id.to_string());
             self.audit("update", id, Some(user), details).await;
             return Ok(Some(existing));
@@ -1808,7 +1905,7 @@ impl ItemService {
             user.id,
             input,
             refs.as_ref(),
-            moderated_state,
+            moderated_state.as_deref(),
         )
         .await?;
 
