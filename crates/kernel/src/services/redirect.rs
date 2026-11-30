@@ -509,8 +509,8 @@ pub struct RedirectService {
 
 impl RedirectService {
     /// Create the service. `cache` is this server's own redirect lookup
-    /// cache, cleared at once on a successful write; `None` when the
-    /// `trovato_redirects` plugin was not enabled at startup.
+    /// cache, cleared at once on a successful write. The kernel always
+    /// passes one; `None` is for a service with no server behind it.
     pub fn new(
         pool: PgPool,
         audit: AuditTrail,

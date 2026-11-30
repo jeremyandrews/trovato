@@ -50,3 +50,22 @@ lock for writing, and the other tests in the file hold it for reading.
 
 Every test command in the Test, Coverage and Cluster jobs now passes
 `--no-fail-fast`, so one run shows every red test.
+
+Enabling the redirects plugin on a running server did nothing until a restart,
+and disabling it did not stop redirects. The kernel made its redirect cache
+only when `trovato_redirects` was enabled at startup, which has been the case
+since 2ff3a621 (0.99.0), and the redirect middleware served from whatever
+cache existed. The cache is now always made,
+and it is handed out only while the plugin is enabled.
+`redirect_plugin_toggle_test` turns the plugin off, on and off again on one
+running app. `import_test`'s redirect test, which failed on a fresh database
+for this reason, passes there now.
+
+Two more test targets failed once the fourth shard changed which targets share
+a database. `edge_cache_test` (423b32e9, B303) left a promoted item and a
+sidebar tile behind, and `admin_i18n_test` then found their text on every
+front-end page. Both are now deleted when the test ends.
+`admin_lists_test`'s pipeline forms test (84fc7e2a, B83c) opened the comment
+listing without enabling the comments plugin, which owns that route. It worked
+only because a target that ran earlier in the same database had enabled the
+plugin. It now enables the plugin itself.

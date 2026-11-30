@@ -86,7 +86,8 @@ async fn ensure_item_type(app: &TestApp) {
 /// Create a published item of [`ITEM_TYPE`] and return its id.
 async fn create_published_item(app: &TestApp, title: &str, promote: i16) -> Uuid {
     ensure_item_type(app).await;
-    app.state
+    let id = app
+        .state
         .items()
         .create(
             CreateItem {
@@ -105,7 +106,16 @@ async fn create_published_item(app: &TestApp, title: &str, promote: i16) -> Uuid
         )
         .await
         .expect("create item")
-        .id
+        .id;
+    // Gone when the test ends: a promoted, published item left behind is on
+    // the stock front page of every target that shares the database, and
+    // `admin_i18n_test` failed on its title, which never passed through t()
+    // (B371).
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = trovato_kernel::models::Item::delete(&pool, id).await;
+    });
+    id
 }
 
 /// The item's address under the `it` language prefix: a `UrlPrefix` language
@@ -796,6 +806,13 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
             })
             .await
             .expect("create tile");
+        // A sidebar tile left behind is drawn on every page of every target
+        // that shares the database (B371).
+        let pool = app.db.clone();
+        let tile_id = tile.id;
+        common::defer_cleanup(move || async move {
+            let _ = trovato_kernel::models::tile::Tile::delete(&pool, tile_id).await;
+        });
         // Drain and clear what the tile's own creation already purged (also
         // `site`), so the assertion after the update below can only pass
         // because the update's own purge call ran, not because creation's
