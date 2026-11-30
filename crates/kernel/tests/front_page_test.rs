@@ -292,6 +292,40 @@ fn front_page_set_to_an_item_renders_it() {
     });
 }
 
+/// The front page has no breadcrumb: "Home > Home" says nothing (B336). The
+/// same item at its own address still has one.
+#[test]
+fn the_front_page_has_no_breadcrumb() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(FRONT_PAGE.lock().await);
+        ensure_item_type(app).await;
+
+        let title = format!("Crumbless Front Page {}", Uuid::now_v7().simple());
+        let id = create_item(app, &title, 0, chrono::Utc::now().timestamp()).await;
+        set_front_page(app, &format!("/item/{id}")).await;
+
+        let front = body_text(get_front_page(app).await).await;
+        assert!(
+            front.contains(&title),
+            "the item is rendered at /:\n{front}"
+        );
+        assert!(
+            !front.contains("class=\"breadcrumb\""),
+            "the front page draws no breadcrumb:\n{front}"
+        );
+
+        let own = body_text(get(app, &format!("/item/{id}")).await).await;
+        assert!(
+            own.contains("class=\"breadcrumb\""),
+            "at its own address the item keeps its breadcrumb:\n{own}"
+        );
+
+        clear_front_page(app).await;
+        delete_items(app, &[id]).await;
+    });
+}
+
 /// A gather front page renders at `/`, and `/?page=2` is its second page.
 #[test]
 fn front_page_set_to_a_gather_renders_it_with_its_pager() {

@@ -22,6 +22,10 @@ paths = [
   # Build output. Not tracked, and compiled dependency blobs produce noise that
   # says nothing about this repository's contents.
   '''^target/''',
+  # crates/kernel/tests/fixtures/tls/: a test-only server key for the local
+  # TLS stand-ins in tls_connections_test.rs, signed by a test authority
+  # whose own key was discarded (that directory's README). It secures nothing.
+  '''^crates/kernel/tests/fixtures/tls/server.key$''',
 ]
 regexes = [
   # docs/api-reference.md: an example API-token response body.
