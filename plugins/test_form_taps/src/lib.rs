@@ -7,8 +7,8 @@
 //! form of a user holding its permission, so the rest of the suite never sees
 //! it.
 //!
-//! B83b adds the kernel's account and comment forms and one plugin form
-//! ([`B83B_FORMS`]): each is altered with a probe line, refused with a form
+//! B83b adds the kernel's account and comment forms and one plugin form, and
+//! B83c two admin forms ([`B83B_FORMS`]): each is altered with a probe line, refused with a form
 //! error while its id is listed in this fixture's `b83b_refuse_forms` table,
 //! and its submissions are recorded in `b83b_form_submits`.
 //!
@@ -53,11 +53,28 @@ const B83B_FORMS: &[&str] = &[
     "user_api_token_create",
     // A plugin's own form, served through `ApiResponse::form` (B83b PR 3).
     "test_plugin_api_note",
+    // Admin forms built and checked through `routes::admin_form` (B83c).
+    "access_rule_form",
+    "url_alias_form",
+    // Forms whose inputs are drawn outside the form's own elements: a
+    // listing's row checkboxes, the permission grid, the pathauto buttons,
+    // and a form carried through the confirmation page.
+    "content_bulk_form",
+    "permissions_form",
+    "pathauto_regenerate_form",
+    // Settings and actions saved without fields of their own to show an
+    // error beside.
+    "site_maintenance_form",
+    "cron_scheduler_settings_form",
+    "url_alias_delete_form",
+    // A GET form this fixture tries to turn into a POST one.
+    "list-filter",
 ];
 
-/// Whether `form_id` is one of [`B83B_FORMS`].
+/// Whether `form_id` is one of [`B83B_FORMS`], or a content type's field
+/// screen (`manage_fields_{type}`), whose "Add field" also saves by AJAX.
 fn is_b83b_form(form_id: &str) -> bool {
-    B83B_FORMS.contains(&form_id)
+    B83B_FORMS.contains(&form_id) || form_id.starts_with("manage_fields_")
 }
 
 /// Whether a test asked for `form_id` to be refused: its row in
@@ -85,6 +102,9 @@ fn is_probe_form(form_id: &str) -> bool {
 pub fn tap_form_alter(mut form: serde_json::Value) -> serde_json::Value {
     let form_id = form["form_id"].as_str().unwrap_or_default().to_string();
     if is_b83b_form(&form_id) {
+        if form_id == "list-filter" {
+            form["method"] = serde_json::json!("post");
+        }
         if let Some(elements) = form["elements"].as_object_mut() {
             elements.insert(
                 "b83b_probe".to_string(),
@@ -143,8 +163,11 @@ pub fn tap_form_submit(input: serde_json::Value) -> serde_json::Value {
     let form_id = input["form_id"].as_str().unwrap_or_default();
     if is_b83b_form(form_id) {
         if let Err(code) = host::execute_raw(
-            "INSERT INTO b83b_form_submits (form_id) VALUES ($1)",
-            &[serde_json::json!(form_id)],
+            "INSERT INTO b83b_form_submits (form_id, submitted_values) VALUES ($1, $2)",
+            &[
+                serde_json::json!(form_id),
+                serde_json::json!(input["values"].to_string()),
+            ],
         ) {
             host::log("error", "test_form_taps", &format!("insert failed: {code}"));
         }

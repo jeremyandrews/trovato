@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {#- A menu's links, in tree order. `list` is the filter and page
@@ -17,9 +16,7 @@
 {% set action = "/admin/structure/menus/" ~ menu_name %}
 {% if rows or list.filtered %}
 <div class="admin-card">
-    {{ list::filter_start(action=action, label=t(s="Filter links")) }}
-        {{ form::field(name="q", type="search", label=t(s="Title or path contains"), value=list.q, width="20", wrapper="filter-item") }}
-    {{ list::filter_end(list=list, action=action) }}
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
 </div>
 {% endif %}
 {% if rows %}
@@ -61,11 +58,7 @@
                 <td class="operations">
                     {% if row.editable %}
                     <a href="/admin/structure/menus/{{ menu_name }}/{{ row.id }}/edit">{{ t(s="Edit {name}", name=row.title) }}</a>
-                    {% if row.children > 0 %}
-                    {{ list::delete_button(action="/admin/structure/menus/" ~ menu_name ~ "/" ~ row.id ~ "/delete", label=t(s="Delete {name}", name=row.title), confirm_text=t(s="Delete this link? Its {count} child link will be promoted to its parent.", plural="Delete this link? Its {count} child links will be promoted to its parent.", count=row.children), csrf_token=csrf_token) }}
-                    {% else %}
-                    {{ list::delete_button(action="/admin/structure/menus/" ~ menu_name ~ "/" ~ row.id ~ "/delete", label=t(s="Delete {name}", name=row.title), confirm_text=t(s="Delete this link?"), csrf_token=csrf_token) }}
-                    {% endif %}
+                    <a class="link-button link-button--danger" href="/admin/structure/menus/{{ menu_name }}/{{ row.id }}/delete">{{ t(s="Delete {name}", name=row.title) }}</a>
                     {% else %}
                     <span>{{ t(s="Not editable here") }}</span>
                     {% endif %}

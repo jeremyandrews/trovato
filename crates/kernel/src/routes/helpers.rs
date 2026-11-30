@@ -324,16 +324,20 @@ pub async fn inject_site_context_for(
     // unconditionally made the order of the route's own inserts decide the
     // outcome: a route that set the language before calling this helper had it
     // silently replaced by the site default, and every translated page it served
-    // rendered with the wrong `<html lang>`.
+    // rendered with the wrong `<html lang>`. The fallback is the request's
+    // negotiated language (`crate::i18n::request_language`), the one its
+    // interface text is translated into, and the default outside a request.
     context.insert("available_languages", &state.known_languages());
     context.insert("default_language", &state.default_language());
+    let request_language =
+        crate::i18n::request_language().unwrap_or_else(|| state.default_language());
     if !context.contains_key("active_language") {
-        context.insert("active_language", &state.default_language());
+        context.insert("active_language", &request_language);
     }
     if !context.contains_key("text_direction") {
         context.insert(
             "text_direction",
-            crate::middleware::language::text_direction_for_language(&state.default_language()),
+            crate::middleware::language::text_direction_for_language(&request_language),
         );
     }
 
@@ -345,6 +349,14 @@ pub async fn inject_site_context_for(
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| state.default_language());
+
+    // What a template writes before a local path so the link stays in this
+    // language: `/it` on an Italian page, nothing in the default language
+    // unless the site prefixes it (`LanguageSet::prefix`).
+    context.insert(
+        "language_prefix",
+        &state.languages().prefix(&active_language),
+    );
 
     // The address as asked for, kept beside `current_path` rather than instead
     // of it. A route that knows the original sets it before calling this; the
@@ -407,10 +419,24 @@ pub async fn inject_site_context_for(
         context.insert("user_name", name);
     }
 
-    // Generate CSRF token for authenticated users (used by logout form in page.html)
+    // For a signed-in viewer: a CSRF token for the page's scripts (the
+    // `csrf-token` meta tag), and the form the header's Log out button posts
+    // (`site_logout_form`), with a token of its own, since a script may spend
+    // the meta tag's, and no saved state (`admin_form::render_logout`). The
+    // form is hidden at the foot of the page and the button, in the header,
+    // joins it through its `form` attribute, so it keeps the header link's
+    // look.
     if viewer.authenticated {
         let csrf_token = crate::form::csrf::generate_csrf_token(session).await;
         context.insert("csrf_token", &csrf_token);
+        let logout = crate::form::Form::new("site_logout_form")
+            .action("/user/logout")
+            .attribute("hidden", "hidden");
+        let logout_token = crate::form::csrf::generate_csrf_token(session).await;
+        match super::admin_form::render_logout(state, logout, logout_token) {
+            Ok(html) => context.insert("logout_form", &html),
+            Err(e) => tracing::error!(error = %e, "failed to render the log out form"),
+        }
     }
 
     let mut user_roles = vec!["anonymous user".to_string()];
@@ -522,6 +548,17 @@ pub async fn inject_site_context_for(
     }
     // Keep sidebar_tiles for backwards compatibility (page.html uses it)
     context.insert("current_path", &path);
+
+    // The status messages waiting for this session (`routes::flash`), shown
+    // once, in the page's language. An admin page rendered through here (a
+    // plugin's) translates them again in the admin language with `t_message`.
+    super::flash::take_into(
+        session,
+        context,
+        state.locale().map(|l| &**l),
+        &active_language,
+    )
+    .await;
 }
 
 /// Render an admin template with common context: `enabled_plugins`, and
@@ -545,6 +582,19 @@ pub async fn render_admin_template(
         .unwrap_or_default()
         .to_string();
     let shell = super::admin_nav::insert_context(state, viewer, &path, &mut context).await;
+    // The status messages waiting for this request's session (`routes::flash`).
+    super::flash::take_for_request(&mut context, state.locale().map(|l| &**l), &shell.lang).await;
+    // Every admin page gives its scripts a CSRF token (the `csrf-token` meta
+    // tag `Trovato.fetch` reads), as every signed-in front end page does. A
+    // script never takes a form's own token: spending it would leave the form
+    // unable to submit.
+    if viewer.authenticated
+        && !context.contains_key("csrf_token")
+        && let Some(session) = super::flash::request_session()
+    {
+        let token = crate::form::csrf::generate_csrf_token(&session).await;
+        context.insert("csrf_token", &token);
+    }
     // Ensure "errors" is always available for form templates that use form::errors().
     if context.get("errors").is_none() {
         let empty: Vec<String> = Vec::new();
@@ -613,6 +663,8 @@ pub async fn require_csrf_header(
             "Invalid or missing CSRF token. Include X-CSRF-Token header.",
         ))
     } else {
+        // Spent: the response carries the next one (`form::csrf::scope_request`).
+        crate::form::csrf::note_header_token_spent();
         Ok(())
     }
 }
@@ -942,6 +994,22 @@ pub fn validate_username(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validate an account's display name: `name` trimmed, as it is stored.
+///
+/// Empty is always valid (it means "not set"); otherwise at most 255
+/// characters and no control characters, the same shape a username's own
+/// check gives a theme to rely on. The limit counts characters, not bytes,
+/// matching `VARCHAR(255)`, which Postgres also counts in characters.
+pub fn validate_display_name(name: &str) -> Result<(), &'static str> {
+    if name.chars().count() > 255 {
+        return Err("Display name must be 255 characters or fewer.");
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("Display name may not contain control characters.");
+    }
+    Ok(())
+}
+
 /// Require an authenticated, active **admin** user for JSON API endpoints.
 ///
 /// `401` when nobody is signed in, `403` when the signed-in user is not an
@@ -1085,6 +1153,153 @@ pub async fn read_stages(
             vec![LIVE_STAGE_ID]
         }
     }
+}
+
+/// The breadcrumb trail of the page at `path` titled `title`, for the
+/// `breadcrumbs` context variable: `Home`, then a crumb for each parent
+/// segment of `path` that is a page `viewer` may open, then the page itself.
+///
+/// `path` is the page's own address without its language prefix (`/learn/part-1`,
+/// not `/it/learn/part-1`). Each parent (`/learn`) is resolved to a page: an
+/// item alias (a Live item, or any item for an administrator), a gather page
+/// (`/gather/{id}` through an alias, as a gather's `canonical_url` is served,
+/// or one of its routes with no parameters), or a plugin's page route with a
+/// title. A parent that is none of these, or that
+/// the viewer may not open (an unpublished item for an anonymous visitor, a
+/// gather or route behind a permission they lack), is left out rather than
+/// shown. Every crumb is `{path, title}`, its path carrying the request's
+/// language prefix, and the last also has `current: true`.
+///
+/// A source path (`/item/{id}`, `/gather/{id}`) has no parents worth naming,
+/// and the front page has no trail at all (an empty vector). Otherwise every
+/// parent is resolved in one query, whatever the depth.
+pub async fn breadcrumb_trail(
+    state: &AppState,
+    viewer: &UserContext,
+    path: &str,
+    title: &str,
+    stage_ids: &[Uuid],
+    language: &str,
+) -> Vec<serde_json::Value> {
+    if super::front::is_front_page_request() {
+        return Vec::new();
+    }
+
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let parents = if path.starts_with("/item/") || path.starts_with("/gather/") {
+        Vec::new()
+    } else {
+        parent_paths(path)
+    };
+
+    let mut titles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if !parents.is_empty() {
+        // A translated title lives in the content translation plugin's table,
+        // which exists only where that plugin is on.
+        let translate_to = (language != state.default_language()
+            && state.is_plugin_enabled("trovato_content_translation"))
+        .then_some(language);
+        let pages = crate::models::UrlAlias::pages_at_aliases(
+            state.db(),
+            &parents,
+            stage_ids,
+            language,
+            translate_to,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to resolve breadcrumb parents");
+            Vec::new()
+        });
+        let mut aliased: std::collections::HashMap<String, crate::models::AliasedPage> = pages
+            .into_iter()
+            .map(|page| (page.alias.clone(), page))
+            .collect();
+        for parent in &parents {
+            let found = match aliased.remove(parent) {
+                Some(page) => match page.item {
+                    // A Live item is decided as its own page would be, and so
+                    // is any item for an administrator: neither decision
+                    // reads the database. For anyone else a staged item's
+                    // visibility costs a stage lookup per parent, more than
+                    // the one query a trail may spend, so it is left out (it
+                    // fails closed).
+                    Some(item) if item.stage_id == LIVE_STAGE_ID || viewer.is_admin() => state
+                        .items()
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false)
+                        .then_some(item.title),
+                    Some(_) => None,
+                    None => route_page_title(state, viewer, &page.source),
+                },
+                None => route_page_title(state, viewer, parent),
+            };
+            if let Some(found) = found {
+                titles.insert(parent.clone(), found);
+            }
+        }
+    }
+
+    let prefix = crate::i18n::request_language_prefix();
+    let home = if prefix.is_empty() {
+        "/".to_string()
+    } else {
+        prefix.clone()
+    };
+    let mut trail = vec![serde_json::json!({"path": home, "title": "Home"})];
+    for parent in &parents {
+        if let Some(found) = titles.get(parent) {
+            trail.push(serde_json::json!({"path": format!("{prefix}{parent}"), "title": found}));
+        }
+    }
+    trail.push(serde_json::json!({
+        "path": format!("{prefix}{path}"),
+        "title": title,
+        "current": true,
+    }));
+    trail
+}
+
+/// The address a request asked for, as an alias is stored: without its
+/// query string and language prefix, and percent-decoded. What
+/// [`breadcrumb_trail`] walks.
+pub fn page_path(state: &AppState, requested: &str) -> String {
+    let path = requested.split(['?', '#']).next().unwrap_or(requested);
+    let (path, _) =
+        crate::middleware::path_alias::strip_language_prefix(path, &state.known_languages());
+    match urlencoding::decode(&path) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => path.clone(),
+    }
+}
+
+/// Every proper prefix of `path` that ends at a segment: `/a/b/c` gives
+/// `/a` and `/a/b`.
+fn parent_paths(path: &str) -> Vec<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    (1..segments.len())
+        .map(|n| format!("/{}", segments[..n].join("/")))
+        .collect()
+}
+
+/// The title of the page the kernel or a plugin serves at `path` itself, when
+/// `viewer` may open it: a gather page, or a plugin's page route with no
+/// parameters. A gather route that takes parameters is a family of pages, not
+/// one, so it is no crumb.
+fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Option<String> {
+    if let Some(query) = state.gather().page_query_at(path) {
+        return crate::gather::authorize_gather(viewer, &query)
+            .is_ok()
+            .then(|| query.label.clone());
+    }
+    let menu = state.menu_registry().get(path)?;
+    let is_page = menu.handler_type == "page"
+        && menu.method.eq_ignore_ascii_case("GET")
+        && !menu.path.contains('{')
+        && !menu.path.contains(':');
+    let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
+    (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
 }
 
 /// The context of a visitor with no session user: the anonymous user row with
@@ -1384,13 +1599,20 @@ pub async fn render_page_builder_field(
                 {
                     continue;
                 }
-                let source = format!("/item/{id}");
-                let url = crate::models::UrlAlias::find_by_source(state.db(), &source)
-                    .await
-                    .ok()
-                    .and_then(|aliases| aliases.into_iter().next())
-                    .map(|a| a.alias)
-                    .unwrap_or(source);
+                let language =
+                    crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+                let id_string = id.to_string();
+                let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+                    state.db(),
+                    std::slice::from_ref(&id_string),
+                    &[LIVE_STAGE_ID],
+                    &language,
+                )
+                .await;
+                let url = urls
+                    .get(&id_string)
+                    .cloned()
+                    .unwrap_or_else(|| format!("/item/{id}"));
                 resolved.insert(
                     key,
                     serde_json::json!({
@@ -1437,7 +1659,10 @@ pub async fn render_page_builder_field(
                             && let Some(obj) = row.as_object_mut()
                         {
                             obj.entry("url").or_insert_with(|| {
-                                serde_json::Value::String(format!("/item/{id}"))
+                                serde_json::Value::String(format!(
+                                    "{}/item/{id}",
+                                    crate::i18n::request_language_prefix()
+                                ))
                             });
                         }
                         row
@@ -1466,6 +1691,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_path_has_a_parent_for_every_segment_but_its_last() {
+        assert_eq!(
+            parent_paths("/blog/2026/post"),
+            vec!["/blog".to_string(), "/blog/2026".to_string()]
+        );
+        assert_eq!(parent_paths("/learn/part-1"), vec!["/learn".to_string()]);
+        assert!(parent_paths("/news").is_empty());
+        assert!(parent_paths("/").is_empty());
+        assert_eq!(parent_paths("/a//b/"), vec!["/a".to_string()]);
+    }
+
+    #[test]
     fn a_blank_temperature_is_unset_and_a_number_is_clamped() {
         assert_eq!(parse_optional_temperature(""), Ok(None));
         assert_eq!(parse_optional_temperature("   "), Ok(None));
@@ -1483,6 +1720,17 @@ mod tests {
             html_escape("<script>alert('xss')</script>"),
             "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;"
         );
+    }
+
+    #[test]
+    fn display_name_length_counts_characters_not_bytes() {
+        // 128 copies of 'e' with an acute accent: 256 UTF-8 bytes but 128
+        // characters, well under the 255 character limit `VARCHAR(255)`
+        // itself counts in.
+        let name: String = std::iter::repeat_n('\u{e9}', 128).collect();
+        assert_eq!(validate_display_name(&name), Ok(()));
+        let too_long: String = std::iter::repeat_n('\u{e9}', 256).collect();
+        assert!(validate_display_name(&too_long).is_err());
     }
 
     fn headers_with_content_type(value: &str) -> axum::http::HeaderMap {

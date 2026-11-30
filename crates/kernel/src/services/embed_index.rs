@@ -87,6 +87,23 @@ impl EmbedPolicy {
         }
     }
 
+    /// Save the policy: the one write path for the embedding form on
+    /// `/admin/config/search` (B341). The list is stored sorted and without
+    /// repeats; an empty list (every type async) is stored as such. The item
+    /// save path reads the key on every save, so the change applies from the
+    /// next save on, on every server.
+    pub async fn save(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let mut sync_types = self.sync_types.clone();
+        sync_types.sort();
+        sync_types.dedup();
+        SiteConfig::set(
+            pool,
+            EMBED_POLICY_CONFIG_KEY,
+            serde_json::to_value(EmbedPolicy { sync_types })?,
+        )
+        .await
+    }
+
     /// Whether `item_type` embeds asynchronously (the default) rather than
     /// synchronously on the save path.
     pub fn is_async(&self, item_type: &str) -> bool {

@@ -1,0 +1,881 @@
+# trovato.blog on AWS
+
+Everything needed to run Trovato sites on AWS: one region install (Milan,
+`eu-south-1`, with copies in Frankfurt), built by OpenTofu and run with
+`kubectl`. Why each piece is the way it is: `docs/design/production-hosting.md`
+(the design doc). This file is how: every command is literal, run from the root
+of a checkout of this repository unless it says otherwise.
+
+**Nothing here has been applied to a real AWS account yet.** CI validates it
+(`scripts/ci-infra-check.sh`), and parts were proved locally (the design doc's
+"Tests (part 2)"). Apply the scratch environment first ("The scratch
+environment", below) and read every plan before typing `yes`.
+
+Contents:
+
+1. Before you start
+2. Bootstrap from a new account (steps 1 to 10)
+3. Adding a site
+4. Deploying and rolling back
+5. Sleeping and waking the platform
+6. Moving billing to a company
+7. Rotating the SMTP key
+8. Updating Cloudflare's ranges
+9. Building when an upstream is down
+10. Upgrading Kubernetes
+11. Making the API private
+12. The scratch environment
+13. Break glass
+
+What is where:
+
+| Path | What |
+|---|---|
+| `bootstrap/` | The state bucket and its KMS key, in the management account |
+| `envs/management/` | The organization, its accounts, the guardrail policy, Identity Center, the budget |
+| `envs/log-archive/` | The organization trail and GitHub's audit log, under Object Lock, in Frankfurt |
+| `envs/eu-south-1-prod/` | The production install: `terraform.tfvars` (the sites), `profile.auto.tfvars` (launch or sleep) |
+| `envs/scratch/` | A throwaway copy of production in its own account |
+| `modules/` | What the environments are made of; `modules/install` is one region install |
+| `kubernetes/platform/` | Once per cluster: node pool, load balancer class, External Secrets |
+| `kubernetes/site/` | One site's manifests, as templates |
+| `kubernetes/dba/` | The job that makes a site's database and roles |
+| `sites/<site>/` | Each site's rendered manifests, committed (no secret is in them) |
+| `scripts/` | `platform.sh`, `init-secrets.sh`, `add-site.sh`, `render-site.sh`, `deploy.sh`, `rollback.sh`, `set-profile.sh`, `rotate-smtp-key.sh` |
+
+## 1. Before you start
+
+On the machine you apply from (macOS or Linux):
+
+| Tool | Version | Check |
+|---|---|---|
+| OpenTofu | 1.13 (CI uses 1.13.10) | `tofu version` |
+| AWS CLI | 2.x | `aws --version` |
+| kubectl | within one minor of the cluster (1.35) | `kubectl version --client` |
+| Helm | 3.x | `helm version` |
+| jq, curl, openssl, awk, perl (with Digest::SHA, in every Perl since 5.10), git | any recent | `jq --version` |
+
+For the checks CI runs (optional locally): Docker, tflint, kubeconform and
+shellcheck; then `./scripts/ci-infra-check.sh`.
+
+You also need:
+
+- a hardware security key for each admin (two admins at least, decision 8);
+- a Pushover account and app for each admin (https://pushover.net), with an
+  email alias set to **emergency priority** (Pushover: Settings, E-Mail
+  Aliases). These addresses are the `page_emails`;
+- the Cloudflare zone for each site's host names;
+- the address or network you run `kubectl` from, as a CIDR (`admin_cidrs`).
+
+No AWS key is ever written into this repository, a workflow or a variable
+file. People use Identity Center sessions (`aws sso login`); CI uses GitHub
+OIDC; pods use Pod Identity.
+
+## 2. Bootstrap from a new account
+
+The management account is your own AWS account (decision 16). It turns on
+AWS Organizations and holds nothing but the organization; every workload is
+in a member account made in step 3.
+
+### Step 1. A temporary bootstrap user
+
+Sign in to the management account as root, in the console:
+
+1. IAM, Security credentials (of the root user): assign an MFA device (your
+   hardware key). Delete any root access key listed there.
+2. Account (top right, your name, Account), AWS Regions: **enable Europe
+   (Milan) `eu-south-1`**. Milan is an opt-in region; nothing below works
+   until it shows "Enabled" (a few minutes). The member accounts get it from
+   step 4 (`aws_account_region` in `envs/management`).
+3. IAM, Users, Create user: `trovato-bootstrap`, no console access. Attach
+   the policy `AdministratorAccess` directly.
+4. The user, Security credentials: assign an MFA device; create an access key
+   (use case: Command Line Interface). Keep the window open.
+5. Sign out of root.
+
+On your machine, store the key in the AWS CLI's own file (never in this
+repository):
+
+```sh
+aws configure --profile trovato-bootstrap
+# Access key ID, secret access key from the window; region eu-south-1; output json
+export AWS_PROFILE=trovato-bootstrap
+aws sts get-caller-identity
+```
+
+This user is deleted in step 5. Its key is the only long lived key that
+exists during the bootstrap.
+
+### Step 2. The state bucket
+
+```sh
+cd deploy/aws/bootstrap
+tofu init
+tofu apply
+tofu output -raw state_tfvars > ../state.tfvars
+cp backend.tf.after-first-apply backend.tf
+tofu init -migrate-state -var-file=../state.tfvars
+# "Do you want to copy existing state to the new backend?" yes
+rm -f terraform.tfstate terraform.tfstate.backup
+cd ../../..
+```
+
+`deploy/aws/state.tfvars` and `deploy/aws/bootstrap/backend.tf` are ignored
+by git: they name your account's bucket. Keep a copy of `state.tfvars` in
+your password manager; every admin needs it.
+
+### Step 3. The organization and its accounts
+
+Edit `deploy/aws/envs/management/terraform.tfvars`:
+
+- `account_emails`: one address per account. Plus addresses on one mailbox
+  work (`you+trovato-log@example.com`). Leave `scratch` empty for no scratch
+  account.
+- `admins`: at least two people. The user name is what each signs in with.
+- `billing_emails`, `page_emails` (the Pushover aliases), `morning_emails`.
+
+Identity Center needs the organization before it can be turned on, so the
+first apply is in two parts:
+
+```sh
+cd deploy/aws/envs/management
+tofu init -var-file=../../state.tfvars
+tofu apply -var-file=../../state.tfvars -target=aws_organizations_organization.this
+```
+
+### Step 4. Turn on Identity Center (console, once)
+
+In the management account's console, in Milan (`eu-south-1`): IAM Identity
+Center, Enable, "Enable with AWS Organizations". Then, under Settings,
+Authentication:
+
+- require MFA every sign-in, security keys only ("Security keys and built-in
+  authenticators"); "Users can add and register their own MFA devices";
+- Standard authentication: turn on **"Send email OTP for users created from
+  API"**. The admins are made by tofu (the Identity Store API), and without
+  this they get no invitation and have no password.
+
+Then the rest of the management environment:
+
+```sh
+tofu apply -var-file=../../state.tfvars
+tofu output -var-file=../../state.tfvars
+cd ../../../..
+```
+
+Write down the outputs: `organization_id`, `management_account_id`,
+`log_archive_account_id`, `prod_account_id`, `scratch_account_id`.
+
+Each admin gets an email from Identity Center with a one-time password: sign
+in, set a password, register the hardware key. If an email does not come:
+Identity Center, Users, the user, Reset password, "Generate a one-time
+password and share the password with the user". The AWS access portal URL is under Identity
+Center, Settings ("AWS access portal URL").
+
+Each SNS subscription (`page_emails`, `morning_emails`) sends a confirmation
+email; open each (for Pushover it arrives as a notification) and confirm.
+There is one pair of topics per account and region watched: management in
+us-east-1, Milan and Frankfurt now; the log archive in us-east-1 and Frankfurt
+(step 6); production in us-east-1, Milan and Frankfurt (step 7). Eight pairs,
+so with two admins, each with one page and one morning address, expect 32
+confirmations in all, 12 of them now; confirm every one, or that one stays
+silent.
+
+### Step 5. Admin sessions, the state grant, and no more bootstrap user
+
+On each admin's machine, one profile per account (the start URL is the
+access portal URL, the region `eu-south-1`):
+
+```sh
+aws configure sso --profile trovato-management   # account: management, role: TrovatoAdmin
+aws configure sso --profile trovato-prod         # account: trovato-prod-eu, role: TrovatoAdmin
+aws configure sso --profile trovato-scratch      # account: trovato-scratch, role: TrovatoAdmin
+aws configure sso --profile trovato-audit        # account: trovato-log-archive, role: TrovatoAuditor
+aws sso login --profile trovato-management
+```
+
+Let each member account's admins use their own environment's state, and
+nothing else in the bucket (the ids from step 4):
+
+```sh
+export AWS_PROFILE=trovato-management
+cd deploy/aws/bootstrap
+tofu init -var-file=../state.tfvars
+tofu apply -var-file=../state.tfvars -var organization_id=o-xxxxxxxxxx \
+  -var 'member_state={"PROD_ACCOUNT_ID"="eu-south-1-prod","SCRATCH_ACCOUNT_ID"="scratch"}'
+cd ../../..
+```
+
+Keep that command (in the password manager, beside `state.tfvars`): every
+later apply of `bootstrap/` needs the same two values.
+
+Then delete the bootstrap user, as the management admin (an operator's IAM
+change: a morning email, no page):
+
+```sh
+aws iam list-access-keys --user-name trovato-bootstrap --query 'AccessKeyMetadata[].AccessKeyId' --output text
+aws iam delete-access-key --user-name trovato-bootstrap --access-key-id AKIA...
+aws iam list-mfa-devices --user-name trovato-bootstrap --query 'MFADevices[].SerialNumber' --output text
+aws iam deactivate-mfa-device --user-name trovato-bootstrap --serial-number arn:aws:iam::MANAGEMENT_ACCOUNT_ID:u2f/user/trovato-bootstrap/...
+aws iam detach-user-policy --user-name trovato-bootstrap --policy-arn arn:aws:iam::aws:policy/AdministratorAccess
+aws iam delete-user --user-name trovato-bootstrap
+aws configure --profile trovato-bootstrap set aws_access_key_id ""
+aws configure --profile trovato-bootstrap set aws_secret_access_key ""
+```
+
+Member accounts have no root password and no root key: `envs/management`
+turns on centralized root access before it creates them, and accounts made
+after that have no root credentials at all
+(https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user.html#id_root-user-access-management).
+Check once: `aws iam list-organizations-features` lists
+`RootCredentialsManagement` and `RootSessions`, and IAM, Root access
+management shows no root user credentials for any member account. An
+account that has them (one invited in, or made by hand
+before the feature): there, "Delete root user credentials". A root task in a member account
+(say, deleting a bucket policy that locks everyone out) is done from the
+management account: IAM, Root access management, "Take privileged action".
+
+### Step 6. The log archive
+
+Edit `deploy/aws/envs/log-archive/terraform.tfvars`: the three ids from
+step 4, and `page_emails` and `morning_emails` as in step 4 (tofu refuses
+empty lists: with none, the log archive's alerts would go to no one).
+`github_enterprise` stays empty until step 10. Then:
+
+```sh
+export AWS_PROFILE=trovato-management
+cd deploy/aws/envs/log-archive
+tofu init -var-file=../../state.tfvars
+tofu apply -var-file=../../state.tfvars
+cd ../../../..
+```
+
+The trail's bucket is under Object Lock in compliance mode for 400 days: not
+even root can delete an object before then. That is the point.
+
+### Step 7. Production
+
+Edit `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`:
+
+- `account_id`: `prod_account_id` from step 4;
+- `admin_cidrs`: where you run `kubectl` from, each `/16` or narrower (a
+  validation refuses anything wider);
+- `sites`: as it is (trovato.rs), or see "Adding a site";
+- `page_emails`, `morning_emails`;
+- the Cloudflare ranges are current as of 2026-11-29 (section 8).
+
+The first apply runs from the management session through the account's
+`OrganizationAccountAccessRole`, because the admins' role in the new account
+is made by step 4's assignment and EKS access is given to it by name:
+
+```sh
+export AWS_PROFILE=trovato-management
+cd deploy/aws/envs/eu-south-1-prod
+tofu init -var-file=../../state.tfvars
+tofu apply -var-file=../../state.tfvars -var assume_role_arn=arn:aws:iam::PROD_ACCOUNT_ID:role/OrganizationAccountAccessRole
+cd ../../../..
+```
+
+It takes 30 to 45 minutes (the cluster and the database are most of it).
+From now on, everything in production runs as the admins' own role:
+
+```sh
+aws sso login --profile trovato-prod
+export AWS_PROFILE=trovato-prod
+tofu -chdir=deploy/aws/envs/eu-south-1-prod plan -var-file=../../state.tfvars
+# "No changes."
+```
+
+Mail: SES starts in its sandbox (it sends only to verified addresses). Put
+the DKIM records in Cloudflare (DNS only, not proxied):
+
+```sh
+tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.dkim_records[] | "\(.name)  CNAME  \(.value)"'
+```
+
+Then ask for production access (AWS answers within a day):
+
+```sh
+aws sesv2 put-account-details --production-access-enabled --mail-type TRANSACTIONAL \
+  --website-url https://trovato.rs --contact-language EN \
+  --use-case-description "Account and password mail for the Trovato sites' own users; no lists, no marketing."
+```
+
+### Step 8. The platform inside the cluster
+
+```sh
+deploy/aws/scripts/platform.sh
+kubectl get nodepool,nodeclass
+kubectl -n external-secrets get pods
+```
+
+This adds the cluster to your kubeconfig as context `trovato` (scratch's is
+`trovato-scratch`), applies the node class and pool, makes the
+metrics-server and EFS CSI add-ons once there is a node for them (a few
+minutes), applies the load balancer class and network policy enforcement,
+installs External Secrets (chart 2.15.0) and makes the `trovato-dba`
+namespace for the database step.
+
+Every script names its context (`TROVATO_ENV` picks it), so working in
+scratch never touches production whatever the current context is. The
+`kubectl` commands in this file assume the current context is the one you
+mean: `kubectl config use-context trovato` first.
+
+### Step 9. Shared secrets, then the first site
+
+```sh
+deploy/aws/scripts/init-secrets.sh
+```
+
+This sets the Valkey AUTH token and creates the SES SMTP key, writing each
+into Secrets Manager through a file only you can read; neither value is
+printed. Until it has run, Valkey takes connections with no token (only the
+cluster's nodes can reach it), and `add-site.sh` refuses to start a site.
+Safe to run again: it finishes a run that stopped partway.
+
+Then the first site, with an image already in its ECR repository (CI pushes
+it, section 3: do its step 3 first, the CI push role and the repository's
+branch and tag rules, then push a release):
+
+```sh
+deploy/aws/scripts/add-site.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
+```
+
+The first run stops and prints the certificate's validation records. Add
+them in Cloudflare (CNAME, **DNS only**), wait a few minutes, and run it
+again. At the end it prints the load balancer's name: in Cloudflare, point
+each host name at it (CNAME, **proxied**), with SSL/TLS set to **Full
+(strict)**. Commit `deploy/aws/sites/trovato-rs/`.
+
+Run again later (after a stop half way, or to re-render), name the image the
+site runs: once it has servers, `add-site.sh` refuses any other, which would
+change the release (that is `deploy.sh`'s job, section 4).
+
+### Step 10. GitHub (when the enterprise exists)
+
+GitHub keeps git events (clone, fetch, push) 7 days, so they are streamed to
+the log archive (decision 7). Streaming needs GitHub Enterprise Cloud.
+
+1. Set `github_enterprise` in `deploy/aws/envs/log-archive/terraform.tfvars`
+   to the enterprise's slug, and apply as in step 6.
+2. `tofu -chdir=deploy/aws/envs/log-archive output -var-file=../../state.tfvars -json log_archive | jq -r '.github_audit_role_arn, .github_audit_bucket'`
+3. In GitHub: the enterprise's Settings, Audit log, Log streaming, Configure
+   stream, Amazon S3, OpenID Connect. Paste the role ARN and the bucket,
+   region `eu-central-1`. "Check endpoint", then Save.
+4. Settings, Audit log, Settings: "Enable source IP disclosure" and "Enable
+   API request events".
+
+## 3. Adding a site
+
+Each site has its own namespace, database and roles, Redis database, host
+names and certificate, bucket, image repository and secrets (decision 15).
+The platform is shared.
+
+1. Add an entry to `sites` in `deploy/aws/envs/eu-south-1-prod/terraform.tfvars`.
+   The key is the site's machine name (3 to 20 of `a-z`, `0-9` and `-`,
+   starting with a letter); `redis_db` must be unused by any other site (0 to
+   15):
+
+   ```hcl
+   sites = {
+     trovato-rs = { ... }
+     blog = {
+       hostnames         = ["trovato.blog", "www.trovato.blog"]
+       mail_domain       = "trovato.blog"
+       github_repository = "jeremyandrews/trovato"
+       redis_db          = 1
+     }
+   }
+   ```
+
+2. Apply. This makes the site's bucket and replica, secrets (empty), web
+   role and Pod Identity, image repository, EFS access point, certificate,
+   SES identity and CI push role:
+
+   ```sh
+   export AWS_PROFILE=trovato-prod
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars
+   ```
+
+3. Let the site's repository push its image. The role is printed by:
+
+   ```sh
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.ci_push_role_arns'
+   tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.sites.blog.repository_url'
+   ```
+
+   In the site's repository, the release workflow uses
+   `aws-actions/configure-aws-credentials` with `role-to-assume` set to that
+   role (never a key; the `production` environment, the `main` branch or a
+   `v*` tag), `aws-region: eu-south-1`, and `permissions: id-token: write`;
+   then logs in to ECR and pushes `linux/arm64` (the nodes are Graviton).
+   Tags are immutable: push each release once, deploy it by digest.
+
+   The role trusts a workflow run on `main`, on a `v*` tag, or in the
+   `production` environment, so in the site's repository, before the first
+   push:
+
+   - Settings, Environments, `production`: Deployment branches and tags,
+     "Selected branches and tags", `main` only; and require a reviewer;
+   - Settings, Rules, Rulesets, New tag ruleset: target `v*`, restrict
+     creation, update and deletion to the admins.
+
+   Without them anyone who can push a branch could deploy through the
+   environment, or push a `v*` tag.
+
+4. Put the new SES identity's DKIM records in the site's DNS (as in step 7).
+
+5. Make the site:
+
+   ```sh
+   deploy/aws/scripts/add-site.sh blog 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/blog@sha256:...
+   ```
+
+   As in step 9: the first run prints the certificate's validation records;
+   add them in Cloudflare (DNS only) and run it again. It writes the
+   site's secrets (database passwords, signing keys: random, never shown),
+   makes its database and roles, renders `deploy/aws/sites/blog/`, applies
+   it, runs the migrations and starts the servers. Then point the host names
+   at the load balancer (proxied, Full (strict)) and commit
+   `deploy/aws/sites/blog/`.
+
+6. Stripe and Cloudflare keys, if the site uses them, are written with the
+   console (Secrets Manager, `trovato/blog/stripe`, "Retrieve secret value",
+   Edit) as JSON, then:
+
+   ```sh
+   kubectl -n blog annotate externalsecret trovato "force-sync=$(date +%s)" --overwrite
+   kubectl -n blog rollout restart deployment/trovato
+   ```
+
+After any later apply that changes what a site uses (a new certificate, a
+profile switch), render again and commit:
+
+```sh
+deploy/aws/scripts/render-site.sh blog "$(kubectl -n blog get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+kubectl apply -f deploy/aws/sites/blog/
+```
+
+Removing a site is not scripted, on purpose: its data is kept by versioning,
+backups and Vault Lock whatever is done. Scale it to zero
+(`kubectl -n blog scale deployment/trovato --replicas=0`) and ask before
+deleting anything.
+
+## 4. Deploying and rolling back
+
+The scripts call only kubectl (decision 8). The kubeconfig `platform.sh` wrote
+runs `aws eks get-token`, so for now they need a live Identity Center
+session (`aws sso login --profile trovato-prod`); the break-glass kubeconfig,
+which needs no AWS at all, is part 3.
+
+```sh
+deploy/aws/scripts/deploy.sh trovato-rs 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs@sha256:...
+git add deploy/aws/sites/trovato-rs/50-deployment.yaml && git commit -m "trovato-rs: deploy ..."
+```
+
+`deploy.sh` runs the release's migrations as a Job first; if they fail, the
+running release is untouched. Then it rolls the servers one at a time.
+
+```sh
+deploy/aws/scripts/rollback.sh trovato-rs                       # the release before this one
+deploy/aws/scripts/rollback.sh trovato-rs 1111...@sha256:...    # a named release
+```
+
+`deploy.sh` records the image it replaces on the Deployment
+(`trovato.io/previous-image`), and `rollback.sh` with no image goes back to
+it: not `kubectl rollout undo`, because a restart (a new SMTP key, a changed
+secret) makes a revision with the same image. A rollback records the image it
+left, so running it twice goes forward again. A rollback that stopped (its
+rollout timed out, or the run was cut off) is finished by running the same
+command again: it waits for the rollout, then records the way back and
+updates the manifest.
+
+The schema is never rolled back: every migration keeps the previous release
+working (expand, then contract; `docs/deployment/upgrades.md`).
+
+## 5. Sleeping and waking the platform
+
+The platform has two sizes (decision 14). `launch` is full size; `sleep`
+costs about half (about $285 a month against $525) for a time when the
+sites are quiet. The switch keeps all data and rebuilds nothing.
+
+| | launch | sleep |
+|---|---|---|
+| Database | `db.t4g.medium`, Multi-AZ | `db.t4g.small`, single-AZ |
+| Valkey | two `cache.t4g.small`, automatic failover | one `cache.t4g.micro` |
+| Servers per site | 3 to 6 | 1 to 2 |
+| GuardDuty | detector and every protection | detector only |
+| GitHub audit streaming | on | paused by hand (To sleep, below) |
+| Backups, audit trail, TLS, alerts | on | on |
+
+The status page and the availability pages (database down, writes
+failing) are part 3; in this part the only pages are the security alerts.
+Until part 3 is applied an outage at night pages no one, asleep or awake.
+
+### To sleep
+
+In daytime, with someone watching. Each apply prints its plan and asks
+`yes`: read it, because it also carries any other change waiting in the
+code (expect the database, Valkey and GuardDuty, nothing else).
+
+```sh
+aws sso login --profile trovato-prod
+export AWS_PROFILE=trovato-prod
+deploy/aws/scripts/set-profile.sh sleep
+git add deploy/aws/envs/eu-south-1-prod/profile.auto.tfvars deploy/aws/sites
+git commit -m "Platform asleep"
+git push
+```
+
+Then, if no git event streaming is wanted while asleep: in GitHub, the
+enterprise's Settings, Audit log, Log streaming, pause the stream; and in
+Billing, move the enterprise off Enterprise Cloud. (Git events are then kept
+7 days at GitHub only.)
+
+### To wake
+
+```sh
+aws sso login --profile trovato-prod
+export AWS_PROFILE=trovato-prod
+deploy/aws/scripts/set-profile.sh launch
+git add deploy/aws/envs/eu-south-1-prod/profile.auto.tfvars deploy/aws/sites
+git commit -m "Platform awake"
+git push
+```
+
+Then restore Enterprise Cloud and resume the stream, if they were stopped.
+
+### What happens, and the downtime
+
+Each switch is two applies, so the database fails over once and is never
+rebooted as a single instance:
+
+| Step | To sleep | To wake |
+|---|---|---|
+| 1 | Database to `db.t4g.small`, still Multi-AZ: the standby is changed, then a **failover, 60 to 120 s** of failed writes. Valkey to one `cache.t4g.micro`, online. | Database gains a standby, still `db.t4g.small`: **no downtime**, but writes may be slower until the standby's disk is filled in the background (at 50 GB, minutes). Valkey to two `cache.t4g.small`, online. |
+| 2 | The standby is removed: **no downtime**. | Database to `db.t4g.medium`: the standby is changed, then a **failover, 60 to 120 s** of failed writes. |
+| then | Each site's servers: 1 to 2 | Each site's servers: 3 to 6 |
+
+So each switch costs one window of 60 to 120 seconds in which writes and the
+admin fail and pages not in Cloudflare's cache are slow or fail. Readers
+served from Cloudflare's cache see nothing. Trovato itself is back within a
+second of the database (measured locally: readiness returned 0.27 s after
+Postgres accepted connections again). The whole switch takes longer than
+the window, typically tens of minutes for each database step. The script
+prints the time of each step. If it stops, run it again: it looks at the
+database and skips step 1 when it is done, so a rerun never costs a second
+failover.
+
+Not yet proved against AWS, so switch scratch both ways before production's
+first switch and time it:
+
+- whether ElastiCache takes the node type change and the failover change in
+  one call (the provider sends them together);
+- that a class change on a Multi-AZ instance changes the standby first and
+  costs one failover. AWS lists "an RDS DB instance modification" among the
+  causes of a failover and gives 60 to 120 seconds for one, but no page
+  states the order.
+
+`aws rds wait db-instance-available` gives up after 30 minutes; a slow
+step then ends the script with an error. Run it again: it waits for the
+database first and skips what is done.
+
+Sources:
+
+- a modification can cause a failover, typically 60 to 120 seconds:
+  https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html
+- adding a standby has no downtime, may slow writes while its volume
+  initializes in the background, and AWS advises against it for a busy
+  production instance (here it runs on the small class, in daytime, watched):
+  https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Migrating.html
+- removing it does not touch the primary:
+  https://repost.aws/knowledge-center/rds-convert-single-az-multi-az
+- Valkey changes size online:
+  https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/redis-cluster-vertical-scaling.html
+- and adds or removes the replica with no downtime:
+  https://docs.aws.amazon.com/AmazonElastiCache/latest/APIReference/API_DecreaseReplicaCount.html
+
+No alert fires for the switch itself: it changes no IAM, key, trail or
+bucket policy.
+
+### What is lost while asleep
+
+- **Automatic database failover.** If the one instance or its zone fails,
+  RDS restarts or replaces it: minutes to tens of minutes without writes (it
+  pages once part 3's availability alerts exist). Point in time recovery and the daily backups are unchanged.
+- **The Valkey replica.** If the one node fails, Redis comes back empty:
+  everyone signed in is signed out, caches are cold, rate limits reset. Nothing
+  else is lost (decision 4).
+- **Spare servers.** With one server per site, a node replacement moves the
+  only pod: seconds to a minute without writes. A deploy does not (the new
+  pod starts before the old one stops).
+- **GuardDuty's S3, EKS, RDS login and runtime protections.** The detector
+  still reads CloudTrail, VPC flow logs and DNS.
+- **GitHub git event streaming**, if the enterprise plan was stopped.
+- **Headroom.** `db.t4g.small` has 2 GiB of memory and about 200
+  connections: enough for a few quiet sites.
+
+## 6. Moving billing to a company
+
+Nothing is rebuilt (decision 16).
+
+**Usually, just change who pays.** In the management account's console:
+
+1. Account (top right, your name, Account): the company's legal name,
+   address and contact.
+2. Billing and Cost Management, Payment preferences: add the company's card
+   or invoice payment, make it the default, remove yours.
+3. Billing and Cost Management, Tax settings: the company's VAT number
+   (Italian `IT...`); "Use these settings for all member accounts".
+4. If the company buys through an AWS reseller or a Partner, they move the
+   management account onto their billing; ask them, it is also a billing
+   change only.
+
+The account, the organization, every member account and every resource stay
+as they are, and nothing in this directory changes. Update `billing_emails`
+in `deploy/aws/envs/management/terraform.tfvars` and apply.
+
+**Only if the company must own the organization itself** (an organization it
+already has): move the member accounts into it, one at a time. This is a move,
+not a rebuild. Production keeps running throughout.
+
+1. In the company's organization: run `envs/management` there (its own
+   copy, with its own state bucket from `bootstrap/`), so that its guardrail
+   policy, Identity Center users and organization trail exist first.
+2. Before the move, in each account to move: copy its state out of our
+   state bucket (`aws s3 cp --recursive s3://trovato-tofu-state-MGMT_ID/eu-south-1-prod/ ./state-backup/`,
+   while you can still read it): our state key admits only sessions from
+   our organization (`aws:PrincipalOrgID`), so after the move the account
+   cannot read its state there.
+3. The account needs a root user of its own to stand alone, and centralized
+   root access removed it. In ours, as the management admin: IAM, Root
+   access management, the account, "Take privileged action", "Allow
+   password recovery"; then set the root password through "Forgot
+   password" on the account's email, with a hardware key, and give the
+   account a payment method (Billing, Payment preferences, signed in as
+   that root).
+4. Remove it: `aws organizations remove-account-from-organization --account-id PROD_ACCOUNT_ID`.
+   No policy needs detaching first: the guardrails bind the member
+   accounts, not the management account that removes them. From this moment
+   our Identity Center no longer reaches the account; until the company's
+   does, the way in is that root user. Production keeps running: nothing in
+   the account changes.
+5. From the company's organization, invite it
+   (`aws organizations invite-account-to-organization --target Id=PROD_ACCOUNT_ID,Type=ACCOUNT`),
+   accept the invitation as the account's root, then assign the company's
+   Identity Center users to it and delete the root password again
+   (centralized root access, in the company's organization).
+6. Do the same for the log archive. Its Object Locked logs stay in it and
+   move with it.
+7. Change `account_id`s and the state bucket in `state.tfvars` to the new
+   ones, put the copied state into the company's bucket, `tofu init
+   -migrate-state` in each environment, and apply.
+
+https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_accounts_remove.html
+
+## 7. Rotating the SMTP key
+
+The SES SMTP password is derived from the IAM user `trovato-ses-smtp`'s
+access key, the one long lived key there is (decision 6). It may send mail
+only from the NAT gateway's address. Any use of it against an AWS API pages.
+Rotate it every 90 days, and at once after such a page:
+
+```sh
+aws sso login --profile trovato-prod
+export AWS_PROFILE=trovato-prod
+aws iam list-access-keys --user-name trovato-ses-smtp --query 'AccessKeyMetadata[].[AccessKeyId,CreateDate]' --output text
+```
+
+Normally one key is listed. Two means a rotation stopped partway, and the
+script tells the two cases apart by creation date. If `trovato/shared/mail`
+holds the newer key, it finishes the rotation (sync, restart, delete the
+older). If it holds the older, the newer was made by a run that stopped
+before storing it: its secret is lost and nothing uses it, so the script
+deletes it and rotates again. If the secret holds neither, the script stops
+and says so. It never deletes the key the secret holds
+(`scripts/ci-scripts-test.sh` runs each case against stand-ins). Then:
+
+```sh
+deploy/aws/scripts/rotate-smtp-key.sh
+```
+
+This does the following, in order:
+
+1. It creates the second key and writes its derived password to
+   `trovato/shared/mail`. Neither the key nor the password is printed.
+2. It makes External Secrets sync each site at once, and waits until the
+   site's Secret holds the new key.
+3. It restarts that site's servers one at a time.
+4. It deletes the old key.
+
+The old key works until step 4, so mail never stops. If a site's Secret does
+not change within 5 minutes, the script stops and keeps the old key; run it
+again once the cause is fixed, and it carries on from where it stopped.
+
+Afterwards, check that mail still goes out: an admin's password reset is
+enough. Expect a morning email for the `CreateAccessKey` and
+`DeleteAccessKey`.
+
+### Changing a protected key
+
+The logs key, the backup vaults' keys and the file replicas' key are tagged
+`TrovatoProtected`. The guardrail policy (`envs/management`) refuses to
+delete, disable, re-tag or re-policy them from inside a member account, so
+a breach of production cannot make the logs or the backup copies
+unreadable. To change one on purpose, apply from the management account
+through the member's `OrganizationAccountAccessRole`, as the first apply
+did:
+
+```sh
+export AWS_PROFILE=trovato-management
+tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars -var assume_role_arn=arn:aws:iam::PROD_ACCOUNT_ID:role/OrganizationAccountAccessRole
+```
+
+## 8. Updating Cloudflare's ranges
+
+The load balancer takes HTTPS from Cloudflare's addresses only (and the
+external checker's). When Cloudflare publishes new ranges
+(https://www.cloudflare.com/ips/):
+
+```sh
+curl -fsS https://www.cloudflare.com/ips-v4
+curl -fsS https://www.cloudflare.com/ips-v6
+```
+
+Put them in `cloudflare_ipv4` and `cloudflare_ipv6` in
+`deploy/aws/envs/eu-south-1-prod/terraform.tfvars` (and scratch's), update the
+date in the comment, apply, render each site again (they hold
+`TRUSTED_PROXIES`) and commit:
+
+```sh
+tofu -chdir=deploy/aws/envs/eu-south-1-prod apply -var-file=../../state.tfvars
+for site in $(tofu -chdir=deploy/aws/envs/eu-south-1-prod output -var-file=../../state.tfvars -json install | jq -r '.sites | keys[]'); do
+  deploy/aws/scripts/render-site.sh "$site" "$(kubectl --context trovato -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
+  kubectl --context trovato apply -f "deploy/aws/sites/$site/30-config.yaml"
+  kubectl --context trovato -n "$site" rollout restart deployment/trovato
+done
+```
+
+## 9. Building when an upstream is down
+
+The Dockerfile's base images are pinned by digest. If Docker Hub is down,
+build from the account's ECR pull-through cache of ECR Public, which serves
+the same images at the same digests:
+
+```sh
+aws ecr get-login-password --region eu-south-1 | docker login --username AWS --password-stdin PROD_ACCOUNT_ID.dkr.ecr.eu-south-1.amazonaws.com
+docker buildx build --platform linux/arm64 \
+  --build-arg BASE_REGISTRY=PROD_ACCOUNT_ID.dkr.ecr.eu-south-1.amazonaws.com/ecr-public/docker/library \
+  -t PROD_ACCOUNT_ID.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs:fix-$(date +%Y%m%d%H%M) --push .
+```
+
+Without the cache, `--build-arg BASE_REGISTRY=public.ecr.aws/docker/library`
+reaches ECR Public directly. A crates.io outage needs the builder image
+(part 3).
+
+## 10. Upgrading Kubernetes
+
+About three times a year, in daytime, one minor version at a time, scratch
+first. Before: read the version's EKS release notes and check
+`kubectl get --raw /metrics | grep apiserver_requested_deprecated_apis` is empty.
+
+```sh
+# kubernetes_version = "1.36" in envs/scratch/terraform.tfvars
+export AWS_PROFILE=trovato-scratch
+tofu -chdir=deploy/aws/envs/scratch apply -var-file=../../state.tfvars
+kubectl --context trovato-scratch get nodes   # Auto Mode replaces every node
+```
+
+EKS does not upgrade add-ons with the cluster. Move the two that `platform.sh`
+made to the default version for the new release:
+
+```sh
+for addon in metrics-server aws-efs-csi-driver; do
+  v="$(aws eks describe-addon-versions --addon-name "$addon" --kubernetes-version 1.36 --query 'addons[0].addonVersions[?compatibilities[?defaultVersion]].addonVersion | [0]' --output text)"
+  aws eks update-addon --cluster-name trovato-scratch --addon-name "$addon" --addon-version "$v"
+  aws eks wait addon-active --cluster-name trovato-scratch --addon-name "$addon"
+done
+```
+
+Then the same for `envs/eu-south-1-prod` (with `--cluster-name trovato`
+and `AWS_PROFILE=trovato-prod`). The control plane upgrade takes about 15
+minutes with no downtime; Auto Mode then replaces the nodes, one at a time,
+within the PodDisruptionBudget.
+
+## 11. Making the API private
+
+The cluster's API is reachable from the internet, but only from
+`admin_cidrs`, and every request needs an identity (the one accepted
+critical finding, decision 13). To make it private: in
+`deploy/aws/modules/eks/main.tf` set `endpoint_public_access = false` and
+remove the `#trivy:ignore:AVD-AWS-0040` line and its comment, then apply.
+From then on `kubectl`, `deploy.sh` and `rollback.sh` work only from inside
+the VPC (a VPN or an SSM session to an instance in it, neither built here),
+including in an emergency.
+
+## 12. The scratch environment
+
+A copy of production in the `trovato-scratch` account: deletion protection
+off, no Vault Lock, buckets, repositories and the SMTP user deleted with
+their contents on destroy, and its own `Sandbox` OU, where the guardrails
+that would refuse the destroy (GuardDuty, protected keys) do not apply. Use it for the first apply, for upgrades and for anything risky.
+
+```sh
+# account_id = scratch_account_id in envs/scratch/terraform.tfvars
+export AWS_PROFILE=trovato-management
+tofu -chdir=deploy/aws/envs/scratch init -var-file=../../state.tfvars
+tofu -chdir=deploy/aws/envs/scratch apply -var-file=../../state.tfvars -var assume_role_arn=arn:aws:iam::SCRATCH_ACCOUNT_ID:role/OrganizationAccountAccessRole
+aws sso login --profile trovato-scratch
+export AWS_PROFILE=trovato-scratch TROVATO_ENV=scratch
+deploy/aws/scripts/platform.sh
+deploy/aws/scripts/init-secrets.sh
+deploy/aws/scripts/add-site.sh scratch 111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato-scratch/scratch@sha256:...
+```
+
+The image must be in scratch's own repository (its URL is in
+`tofu -chdir=deploy/aws/envs/scratch output -var-file=../../state.tfvars -json install`):
+set up scratch's CI push role as in section 3, step 3, with scratch's
+outputs, and push a release to it.
+
+What scratch proves before production first relies on it: the site's pods
+start and read their secrets and files (every Pod Identity role requires the
+cluster's ARN in the session tag `eks-cluster-arn`; a pod refused its role
+here means that condition is wrong, so take it out of
+`modules/eks/main.tf` and record it), and the sleep and wake switches
+(section 5).
+
+It starts at the sleep profile (`envs/scratch/profile.auto.tfvars`), about
+$285 a month while it exists. Destroy it when done. If it was woken, put it
+to sleep first: at launch GuardDuty Runtime Monitoring adds a VPC endpoint
+of its own that tofu does not know and that would hold the VPC; turning it
+off removes it and its security group (tagged `GuardDutyManaged=true`,
+https://docs.aws.amazon.com/guardduty/latest/ug/runtime-monitoring-agent-resource-clean-up.html;
+the `aws ec2 describe-vpc-endpoints` line below must print nothing). Then delete the site's namespace, which takes its Ingress (and so
+the load balancer Kubernetes made, which tofu does not know either), its
+pods and its volume claim, and then everything else:
+
+```sh
+export AWS_PROFILE=trovato-scratch TROVATO_ENV=scratch
+deploy/aws/scripts/set-profile.sh sleep    # only if it was woken
+aws ec2 describe-vpc-endpoints --filters Name=tag:GuardDutyManaged,Values=true --query 'VpcEndpoints[].VpcEndpointId' --output text
+kubectl --context trovato-scratch delete namespace scratch --wait
+tofu -chdir=deploy/aws/envs/scratch destroy -var-file=../../state.tfvars
+```
+
+`deploy/aws/sites/scratch/` is not committed (`.gitignore`).
+
+## 13. Break glass
+
+If the normal way in does not work:
+
+| What failed | Way in |
+|---|---|
+| Your Identity Center session (lost key) | The second admin |
+| Identity Center itself | The management account's root (password and hardware key in the password manager), then IAM, Root access management, "Take privileged action" on the member account |
+| A bucket policy locks everyone out | As above: a root session in the member account, for that one task ("Unlock an S3 bucket policy", https://docs.aws.amazon.com/IAM/latest/UserGuide/id_root-user-privileged-task.html) |
+| A KMS key policy no longer names the account | A root session cannot change a key policy; only AWS Support can restore access (https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-default.html). Every key policy here keeps the account statement; the guardrails keep the protected ones from being re-policied at all |
+| AWS's control plane in the region | Nothing to do but wait; Cloudflare keeps serving readers. Note it on the status page. |
+
+Every root sign-in pages both admins, which is expected here: say so in the
+page's thread. The Kubernetes break-glass service account, which works with
+no AWS session at all, is part 3 (decision 8).

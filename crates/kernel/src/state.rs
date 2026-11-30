@@ -988,6 +988,7 @@ impl AppState {
         // Initialize locale service (before theme engine so trans filter is available)
         let locale = if enabled_set.contains("trovato_locale") {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
+            locale_service.set_default_language(&default_language);
             if let Err(e) = locale_service.load_language(&default_language).await {
                 tracing::warn!(error = %e, "failed to pre-load locale translations");
             }
@@ -995,6 +996,7 @@ impl AppState {
         } else {
             None
         };
+        crate::i18n::set_locale(locale.clone());
 
         // Create theme engine. The search path is a `Config` field, resolved at
         // startup, so an embedder points the engine at its own templates by
@@ -1092,7 +1094,12 @@ impl AppState {
         // Arms the per-plugin `mail` bucket on every request-path dispatch; the
         // cron and queue-worker paths get it from `CronService` below.
         .with_rate_limiter(rate_limiter.clone())
-        .with_http_allow(plugin_http_allow.clone());
+        .with_http_allow(plugin_http_allow.clone())
+        // One registry for the whole process, so its parsed-key cache (B273)
+        // is shared across every request-path plugin call.
+        .with_crypto_keys(Arc::new(services::crypto_keys::CryptoKeyRegistry::new(
+            db.clone(),
+        )));
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
@@ -1317,7 +1324,6 @@ impl AppState {
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
-                std::path::Path::new(&config.uploads_dir),
             )))
         } else {
             None
@@ -1889,6 +1895,11 @@ impl AppState {
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
+        // The default may have changed: it is the translations' fallback.
+        if let Some(locale) = self.locale() {
+            locale.set_default_language(set.default_language());
+            locale.ensure_loaded(set.default_language()).await;
+        }
         *self.inner.languages.write() = Arc::new(set);
         Ok(())
     }

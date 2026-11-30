@@ -1732,3 +1732,1618 @@ fn b83b_a_plugin_route_refuses_a_kernel_forms_build_id() {
         assert!(!text.contains("tpa-pipeline-values"));
     });
 }
+
+// =============================================================================
+// B83c: the URL alias patterns screen (/admin/config/pathauto) goes through
+// the same pipeline: the patterns form, and the one regenerate form every
+// type's button submits
+// =============================================================================
+
+/// The patterns form.
+const PATHAUTO_FORM: &str = "pathauto_form";
+
+/// The regenerate form.
+const REGENERATE_FORM: &str = "pathauto_regenerate_form";
+
+/// The patterns form is a pipeline form, a reserved prefix is shown on the
+/// field it was typed in with nothing saved, and a submission without the
+/// form's build id is refused as expired.
+#[test]
+fn b83c_the_pathauto_patterns_form_is_a_pipeline_form() {
+    run(|app| async move {
+        ensure_types(app).await;
+        let (_, cookies, _) = b83b_user(app, "b83c_pathauto", &["administer site"]).await;
+        let ip = common::test_ip_for("b83c_pathauto");
+        let field = format!("pattern.{PROBE}");
+        let saved = || async {
+            trovato_kernel::models::SiteConfig::get(&app.db, "pathauto_patterns")
+                .await
+                .unwrap()
+        };
+        let before = saved().await;
+
+        let (cookies, html) = visit(app, &cookies, "/admin/config/pathauto", &ip).await;
+        let form = common::form_in(&html, PATHAUTO_FORM).expect("the patterns form is built");
+        assert!(form.contains(&format!(r#"name="{field}""#)), "{form}");
+        assert!(
+            form.contains(&format!(
+                r#"form="{REGENERATE_FORM}" name="item_type" value="{PROBE}""#
+            )),
+            "each type's button submits the regenerate form with its type: {form}"
+        );
+        assert!(common::form_in(&html, REGENERATE_FORM).is_some());
+
+        // A reserved prefix is shown on its field.
+        let (status, text) = submit(
+            app,
+            &cookies,
+            "/admin/config/pathauto",
+            &ip,
+            &html,
+            PATHAUTO_FORM,
+            &[(&field, "admin/[title]")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let form = form_of(&text, PATHAUTO_FORM);
+        assert!(
+            form.contains(&format!(r#"id="{field}-error""#))
+                && form.contains(r#"aria-invalid="true""#)
+                && form.contains("begins with a reserved path prefix"),
+            "the refusal is shown on the field: {form}"
+        );
+        assert_eq!(saved().await, before, "a refused submission saves nothing");
+
+        // Without its build id the submission is refused as expired. The
+        // token is the one the form was shown again with: each is used once.
+        let token = common::input_value_in(form, "_token").unwrap();
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/config/pathauto")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(format!(
+                        "_token={}&{field}=b83c%2F%5Btitle%5D",
+                        urlencoding::encode(&token)
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(body_string(response).await.contains("expired"));
+        assert_eq!(saved().await, before, "an expired submission saves nothing");
+    });
+}
+
+/// A type's regenerate button asks first, and the confirmation, built under
+/// the regenerate form's id, regenerates and says how many aliases changed.
+#[test]
+fn b83c_a_pathauto_regenerate_button_asks_first_and_then_regenerates() {
+    run(|app| async move {
+        ensure_types(app).await;
+        let (_, cookies, _) = b83b_user(app, "b83c_regenerate", &["administer site"]).await;
+        let ip = common::test_ip_for("b83c_regenerate");
+
+        let (cookies, html) = visit(app, &cookies, "/admin/config/pathauto", &ip).await;
+        let form = form_of(&html, REGENERATE_FORM);
+        assert!(form.contains("?confirm"), "it asks first: {form}");
+        let question = common::input_value_in(form, "_confirm").expect("the question");
+        let label = common::input_value_in(form, "_confirm_label").expect("the label");
+
+        // What a browser posts when the type's button is pressed.
+        let (status, _) = submit(
+            app,
+            &cookies,
+            "/admin/config/pathauto/regenerate?confirm",
+            &ip,
+            &html,
+            REGENERATE_FORM,
+            &[
+                ("_confirm", &question),
+                ("_confirm_label", &label),
+                ("item_type", PROBE),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "it asks before acting");
+
+        let (cookies, confirm) = visit(app, &cookies, "/admin/confirm", &ip).await;
+        assert!(confirm.contains("Save pattern changes first"), "{confirm}");
+        let (status, text) = submit(
+            app,
+            &cookies,
+            "/admin/config/pathauto/regenerate",
+            &ip,
+            &confirm,
+            REGENERATE_FORM,
+            &[("item_type", PROBE)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+        let (_, after) = visit(app, &cookies, "/admin/config/pathauto", &ip).await;
+        assert!(
+            after.contains("created or updated for"),
+            "the result is flashed: {after}"
+        );
+    });
+}
+
+// -----------------------------------------------------------------------------
+// B83c: admin forms built and checked through `routes::admin_form` reach all
+// three form taps, `tap_form_submit` included, which they never did before.
+// -----------------------------------------------------------------------------
+
+/// An admin form is altered by `tap_form_alter`, refused on the form by
+/// `tap_form_validate` with nothing saved, and once saved is heard of by
+/// `tap_form_submit` exactly once.
+#[test]
+fn b83c_admin_forms_are_altered_refused_and_submitted() {
+    run(|app| async move {
+        common::hold_until_cleanup(B83B.lock().await);
+        let (_, cookies) = admin(app, "b83cadmintaps").await;
+        let ip = common::test_ip_for("b83cadmintaps");
+        let mark = Uuid::new_v4().simple().to_string();
+        let pattern = format!("b83c{mark}%");
+        let alias = format!("/b83c-{mark}");
+        let db = app.db.clone();
+        let (p, a) = (pattern.clone(), alias.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM access_rule WHERE pattern = $1")
+                .bind(p)
+                .execute(&db)
+                .await;
+            let _ = sqlx::query("DELETE FROM url_alias WHERE alias = $1")
+                .bind(a)
+                .execute(&db)
+                .await;
+        });
+        let cases: [(&'static str, &str, Vec<(&str, &str)>, &str); 2] = [
+            (
+                "access_rule_form",
+                "/admin/people/rules/add",
+                vec![
+                    ("status", "deny"),
+                    ("rule_type", "username"),
+                    ("pattern", &pattern),
+                ],
+                "SELECT count(*) FROM access_rule WHERE pattern = $1",
+            ),
+            (
+                "url_alias_form",
+                "/admin/structure/aliases/add",
+                vec![
+                    ("source", "/b83c-source"),
+                    ("alias", &alias),
+                    ("language", "en"),
+                ],
+                "SELECT count(*) FROM url_alias WHERE alias = $1",
+            ),
+        ];
+        for (form_id, uri, fields, saved_sql) in cases {
+            let key = if form_id == "access_rule_form" {
+                pattern.as_str()
+            } else {
+                alias.as_str()
+            };
+            let saved = || async {
+                sqlx::query_scalar::<_, i64>(saved_sql)
+                    .bind(key)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap()
+            };
+            let submits = || async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM b83b_form_submits WHERE form_id = $1",
+                )
+                .bind(form_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+            };
+            let before = submits().await;
+
+            let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+            assert_altered(&html, form_id);
+
+            refuse(app, form_id).await;
+            let (status, text) = submit(app, &cookies, uri, &ip, &html, form_id, &fields).await;
+            assert_refused(status, &text, form_id);
+            assert_eq!(
+                saved().await,
+                0,
+                "{form_id}: a refused submission was saved"
+            );
+            assert_eq!(
+                submits().await,
+                before,
+                "{form_id}: tap_form_submit heard a refusal"
+            );
+
+            accept(app, form_id).await;
+            let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+            let (status, text) = submit(app, &cookies, uri, &ip, &html, form_id, &fields).await;
+            assert!(status.is_redirection(), "{form_id}: {status}: {text}");
+            assert_eq!(saved().await, 1, "{form_id}: the submission was not saved");
+            assert_eq!(
+                submits().await,
+                before + 1,
+                "{form_id}: tap_form_submit ran once"
+            );
+        }
+    });
+}
+
+// =============================================================================
+// B83c: the site and search settings, the reports' filters and the timers
+// forms, the plugin list and the dashboard's log out button go through the
+// same pipeline
+// =============================================================================
+
+/// POST `body` to `uri` as a browser from `ip`, returning the status and the
+/// page, `&#x2F;` read as `/`.
+async fn post_body(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    ip: &str,
+    body: String,
+) -> (StatusCode, String) {
+    let response = app
+        .request_with_cookies(
+            Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ACCEPT, "text/html")
+                .header("x-forwarded-for", ip)
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await.replace("&#x2F;", "/"))
+}
+
+/// A POST of `fields` with the form's token but no build id is refused as
+/// expired.
+async fn assert_expired_without_build_id(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    ip: &str,
+    form: &str,
+    fields: &str,
+) {
+    let token = common::input_value_in(form, "_token").expect("the form carries a token");
+    let (status, text) = post_body(
+        app,
+        cookies,
+        uri,
+        ip,
+        format!("_token={}&{fields}", urlencoding::encode(&token)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {text}");
+    assert!(text.contains("expired"), "{uri}: {text}");
+}
+
+/// A listing's filter and sort are GET pipeline forms: no token, no build id.
+fn assert_get_pipeline_form(html: &str, form_id: &str) {
+    let form = common::form_in(html, form_id).unwrap_or_else(|| panic!("no {form_id}: {html}"));
+    assert!(form.contains("data-form-pipeline"), "{form}");
+    assert!(form.contains(r#"method="get""#), "{form}");
+    assert!(!form.contains("_form_build_id"), "{form}");
+}
+
+/// The site settings and test email forms are pipeline forms; a bad site
+/// email is shown on its field with nothing saved; a post without the build
+/// id is refused as expired.
+#[test]
+fn b83c_the_site_settings_forms_are_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83c_site").await;
+        let ip = common::test_ip_for("b83c_site");
+        let before = trovato_kernel::models::SiteConfig::site_mail(&app.db)
+            .await
+            .unwrap_or_default();
+
+        let (cookies, html) = visit(app, &cookies, "/admin/config/site", &ip).await;
+        let form = common::form_in(&html, "site_settings_form").expect("the settings form");
+        assert!(form.contains("data-form-pipeline"), "{form}");
+        for name in [
+            "site_name",
+            "site_slogan",
+            "site_mail",
+            "front_page",
+            "items_per_page",
+            "registration_mode",
+            "notify_admin_on_register",
+            "update_check",
+            "count_content_views",
+        ] {
+            assert!(form.contains(&format!(r#"name="{name}""#)), "{name}");
+        }
+        assert!(common::form_in(&html, "site_test_email_form").is_some());
+        assert!(common::form_in(&html, "site_maintenance_form").is_some());
+
+        let (status, text) = submit(
+            app,
+            &cookies,
+            "/admin/config/site",
+            &ip,
+            &html,
+            "site_settings_form",
+            &[
+                ("site_name", "B83c site"),
+                ("site_mail", "not-an-address"),
+                ("registration_mode", "open"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let form = form_of(&text, "site_settings_form");
+        assert!(
+            form.contains(r#"id="site_mail-error""#)
+                && form.contains(r#"aria-invalid="true""#)
+                && form.contains("Please enter a valid email address."),
+            "the refusal is shown on the field: {form}"
+        );
+        assert_eq!(
+            trovato_kernel::models::SiteConfig::site_mail(&app.db)
+                .await
+                .unwrap_or_default(),
+            before,
+            "a refused submission saves nothing"
+        );
+
+        assert_expired_without_build_id(
+            app,
+            &cookies,
+            "/admin/config/site",
+            &ip,
+            form,
+            "site_name=B83c&site_mail=b83c%40example.test&registration_mode=open",
+        )
+        .await;
+        let (cookies, html) = visit(app, &cookies, "/admin/config/site", &ip).await;
+        assert_expired_without_build_id(
+            app,
+            &cookies,
+            "/admin/config/site/test-email",
+            &ip,
+            form_of(&html, "site_test_email_form"),
+            "op=",
+        )
+        .await;
+    });
+}
+
+/// The search settings form is a pipeline form; a fraction in a whole
+/// number field is shown on that field; a post without the build id is
+/// refused as expired.
+#[test]
+fn b83c_the_search_settings_form_is_a_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83c_search").await;
+        let ip = common::test_ip_for("b83c_search");
+        let (cookies, html) = visit(app, &cookies, "/admin/config/search", &ip).await;
+        let form = common::form_in(&html, "search_settings_form").expect("the settings form");
+        assert!(form.contains("data-form-pipeline"), "{form}");
+        assert!(form.contains(r#"name="results_per_page""#), "{form}");
+        assert!(form.contains(r#"name="priority_keyword""#), "{form}");
+
+        let (status, text) = submit(
+            app,
+            &cookies,
+            "/admin/config/search",
+            &ip,
+            &html,
+            "search_settings_form",
+            &[("results_per_page", "2.5")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let form = form_of(&text, "search_settings_form");
+        assert!(
+            form.contains(r#"id="results_per_page-error""#)
+                && form.contains(r#"aria-invalid="true""#)
+                && form.contains("Results per page must be a whole number in range."),
+            "the refusal is shown on the field: {form}"
+        );
+
+        assert_expired_without_build_id(
+            app,
+            &cookies,
+            "/admin/config/search",
+            &ip,
+            form,
+            "results_per_page=10",
+        )
+        .await;
+    });
+}
+
+/// The timers listing's filter and sort are GET pipeline forms and its row
+/// buttons submit one pipeline form; the edit form shows a bad time on its
+/// field; the throttles form and the row buttons refuse a post without the
+/// build id.
+#[test]
+fn b83c_the_timers_forms_are_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83c_timers").await;
+        let ip = common::test_ip_for("b83c_timers");
+        let owner = format!("b83c_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let db = app.db.clone();
+        let o = owner.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM scheduled_timer WHERE owner = $1")
+                .bind(o)
+                .execute(&db)
+                .await;
+        });
+        let request = trovato_kernel::timer::TimerRequest {
+            name: "b83c:probe".to_string(),
+            run_at: chrono::Utc::now().timestamp() + 3600,
+            repeat_secs: None,
+            payload: json!({}),
+        };
+        let settings = trovato_kernel::timer::TimerSettings {
+            max_per_plugin: 100_000,
+            ..trovato_kernel::timer::TimerSettings::default()
+        };
+        let id = trovato_kernel::timer::set(&app.db, &owner, &request, &settings)
+            .await
+            .unwrap()
+            .id;
+
+        let list = format!("/admin/reports/timers?owner={owner}");
+        let (cookies, html) = visit(app, &cookies, &list, &ip).await;
+        assert_get_pipeline_form(&html, "list-filter");
+        assert_get_pipeline_form(&html, "list-sort");
+        let filter = common::form_in(&html, "list-filter").unwrap();
+        assert!(filter.contains(r#"name="owner""#) && filter.contains(r#"name="status""#));
+        assert!(common::form_in(&html, "timer_actions_form").is_some());
+        assert!(
+            html.contains(&format!(
+                r#"form="timer_actions_form" formaction="/admin/reports/timers/{id}/pause""#
+            )),
+            "{html}"
+        );
+
+        let edit = format!("/admin/reports/timers/{id}/edit");
+        let (cookies, html) = visit(app, &cookies, &edit, &ip).await;
+        assert!(
+            common::form_in(&html, "timer_edit_form").is_some(),
+            "{html}"
+        );
+        let (status, text) = submit(
+            app,
+            &cookies,
+            &edit,
+            &ip,
+            &html,
+            "timer_edit_form",
+            &[("run_at", "not a time"), ("repeat_secs", "")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let form = form_of(&text, "timer_edit_form");
+        assert!(
+            form.contains(r#"id="run_at-error""#)
+                && form.contains(r#"aria-invalid="true""#)
+                && form.contains("Enter the next run as a date and time."),
+            "the refusal is shown on the field: {form}"
+        );
+
+        let (cookies, html) = visit(app, &cookies, "/admin/reports/timers/settings", &ip).await;
+        assert_expired_without_build_id(
+            app,
+            &cookies,
+            "/admin/reports/timers/settings",
+            &ip,
+            form_of(&html, "timer_settings_form"),
+            "max_concurrent=1",
+        )
+        .await;
+        // A row button without the form's build id changes nothing.
+        let (cookies, html) = visit(app, &cookies, &list, &ip).await;
+        assert_expired_without_build_id(
+            app,
+            &cookies,
+            &format!("/admin/reports/timers/{id}/pause"),
+            &ip,
+            form_of(&html, "timer_actions_form"),
+            "op=",
+        )
+        .await;
+        let status: String = sqlx::query_scalar("SELECT status FROM scheduled_timer WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(status, "scheduled");
+    });
+}
+
+/// The site log's and the audit log's filter and sort are GET pipeline
+/// forms.
+#[test]
+fn b83c_the_log_filters_are_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83c_logs").await;
+        let ip = common::test_ip_for("b83c_logs");
+        let (cookies, log) = visit(app, &cookies, "/admin/reports/log", &ip).await;
+        assert_get_pipeline_form(&log, "list-filter");
+        assert_get_pipeline_form(&log, "list-sort");
+        let filter = common::form_in(&log, "list-filter").unwrap();
+        assert!(filter.contains(r#"name="level""#) && filter.contains(r#"name="type""#));
+        let (_, audit) = visit(app, &cookies, "/admin/reports/audit", &ip).await;
+        assert_get_pipeline_form(&audit, "list-filter");
+        assert_get_pipeline_form(&audit, "list-sort");
+    });
+}
+
+/// The plugin list's buttons submit one pipeline form, which refuses a post
+/// without its build id.
+#[test]
+fn b83c_the_plugin_toggle_form_is_a_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83c_plugins").await;
+        let ip = common::test_ip_for("b83c_plugins");
+        let (cookies, html) = visit(app, &cookies, "/admin/plugins", &ip).await;
+        let form = common::form_in(&html, "plugin_toggle_form").expect("the toggle form");
+        assert!(form.contains("data-form-pipeline"), "{form}");
+        assert!(
+            html.contains(r#"form="plugin_toggle_form" name="disable" value="#)
+                || html.contains(r#"form="plugin_toggle_form" name="enable" value="#),
+            "each button submits the one form: {html}"
+        );
+        assert_expired_without_build_id(
+            app,
+            &cookies,
+            "/admin/plugins/toggle",
+            &ip,
+            form,
+            "disable=trovato_redirects",
+        )
+        .await;
+    });
+}
+
+/// The dashboard's log out button is drawn by the form renderer, carries only
+/// its token (log out checks nothing else), and pressing it signs the user
+/// out.
+#[test]
+fn b83c_the_dashboard_log_out_button_is_a_pipeline_form_and_signs_out() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83c_logout").await;
+        let ip = common::test_ip_for("b83c_logout");
+        let (cookies, html) = visit(app, &cookies, "/admin", &ip).await;
+        let form = common::form_in(&html, "dashboard_logout_form").expect("the log out form");
+        assert!(form.contains("data-form-pipeline"), "{form}");
+        assert!(form.contains(r#"action="/user/logout""#), "{form}");
+        assert!(
+            !form.contains("_form_build_id"),
+            "log out saves no form state: {form}"
+        );
+        let token = common::input_value_in(form, "_token").expect("the token");
+        let response = app
+            .request_with_cookies(
+                Request::post("/user/logout")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(format!(
+                        "_token={}",
+                        urlencoding::encode(&token)
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let response = app
+            .request_with_cookies(
+                Request::get("/admin")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_ne!(response.status(), StatusCode::OK, "signed out");
+    });
+}
+
+/// A form left open in one tab still submits after the user has read several
+/// pages in another: each page view mints tokens of its own (its forms, its
+/// meta tag, its Log out form), and they must not push the open form's token
+/// out of the session.
+#[test]
+fn an_open_form_outlives_browsing_in_another_tab() {
+    run(|app| async move {
+        // The access rule form is one the fixture may be told to refuse.
+        common::hold_until_cleanup(B83B.lock().await);
+        let (_, cookies) = admin(app, "open_form_tab").await;
+        let ip = common::test_ip_for("open_form_tab");
+        let pattern = format!("opentab{}%", Uuid::new_v4().simple());
+        let db = app.db.clone();
+        let p = pattern.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM access_rule WHERE pattern = $1")
+                .bind(p)
+                .execute(&db)
+                .await;
+        });
+        let uri = "/admin/people/rules/add";
+        let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+        // Eight ordinary pages: each spends a token on its meta tag and one
+        // on its Log out form.
+        for _ in 0..8 {
+            let _ = visit(app, &cookies, "/", &ip).await;
+        }
+        let (status, text) = submit(
+            app,
+            &cookies,
+            uri,
+            &ip,
+            &html,
+            "access_rule_form",
+            &[
+                ("status", "deny"),
+                ("rule_type", "username"),
+                ("pattern", &pattern),
+            ],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}: {text}");
+    });
+}
+
+/// A signed-in page view saves no form state for the header's log out form,
+/// which log out would never read, and the form still signs the user out.
+#[test]
+fn a_signed_in_page_view_saves_no_log_out_state() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "logout_no_state").await;
+        let ip = common::test_ip_for("logout_no_state");
+        // Counted before and after, so rows an older build left in a reused
+        // database do not count against this one.
+        let saved = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM form_state_cache \
+                 WHERE form_id IN ('site_logout_form', 'dashboard_logout_form')",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        let before = saved().await;
+        let (_, html) = visit(app, &cookies, "/user/profile", &ip).await;
+        let (_, dashboard) = visit(app, &cookies, "/admin", &ip).await;
+        let form = common::form_in(&html, "site_logout_form").expect("the header's log out form");
+        assert!(common::input_value_in(form, "_token").is_some(), "{form}");
+        assert!(!form.contains("_form_build_id"), "{form}");
+        assert!(
+            common::form_in(&dashboard, "dashboard_logout_form").is_some(),
+            "the dashboard's log out form"
+        );
+        assert_eq!(saved().await, before, "no log out form saves state");
+    });
+}
+
+// =============================================================================
+// B83c: the people screens (users, an account's cancel and delete, roles,
+// permissions), an account's sessions, the recovery settings and the admin
+// preferences go through the same pipeline
+// =============================================================================
+
+/// POST `uri` with the CSRF token of `form` (a pipeline form shown on the
+/// page) and `fields`, but not its build id: what a form whose saved state is
+/// gone sends.
+async fn post_without_build_id(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    ip: &str,
+    form: &str,
+    fields: &str,
+) -> (StatusCode, String) {
+    let token = common::input_value_in(form, "_token").expect("the form carries a token");
+    let response = app
+        .request_with_cookies(
+            Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ACCEPT, "text/html")
+                .header("x-forwarded-for", ip)
+                .body(Body::from(format!(
+                    "_token={}{fields}",
+                    urlencoding::encode(&token)
+                )))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_string(response).await)
+}
+
+/// `form_id` on `text` shows `message` on its field `field`.
+fn assert_field_error(text: &str, form_id: &str, field: &str, message: &str) {
+    let form = form_of(text, form_id);
+    assert!(
+        form.contains(&format!(r#"id="{field}-error""#))
+            && form.contains(r#"aria-invalid="true""#)
+            && form.contains(message),
+        "{form_id}: {message:?} is not shown on {field}: {form}"
+    );
+}
+
+/// The user and role forms are pipeline forms that show a missing name on
+/// their name field, and refuse a submission without a build id as expired,
+/// saving nothing.
+#[test]
+fn b83c_the_user_and_role_forms_are_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83cpeople").await;
+        let ip = common::test_ip_for("b83cpeople");
+        let name = common::username("b83cpeoplenew");
+        let role = format!("B83cRole{}", &Uuid::new_v4().simple().to_string()[..12]);
+
+        let cases = [
+            (
+                "user_form",
+                "/admin/people/add",
+                format!("&name={name}&mail={name}%40test.local&password=correct-horse-battery"),
+                "Username is required.",
+            ),
+            (
+                "role_form",
+                "/admin/people/roles/add",
+                format!("&name={role}"),
+                "Role name is required.",
+            ),
+        ];
+        for (form_id, uri, valid, required) in cases {
+            let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+            assert!(
+                common::form_in(&html, form_id).is_some(),
+                "{form_id} is built: {html}"
+            );
+            let (status, text) =
+                submit(app, &cookies, uri, &ip, &html, form_id, &[("name", "")]).await;
+            assert_eq!(status, StatusCode::OK, "{form_id}: {text}");
+            assert_field_error(&text, form_id, "name", required);
+
+            let (status, text) =
+                post_without_build_id(app, &cookies, uri, &ip, form_of(&text, form_id), &valid)
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{form_id}: {text}");
+            assert!(text.contains("expired"), "{form_id}: {text}");
+        }
+        let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let roles: i64 = sqlx::query_scalar("SELECT count(*) FROM roles WHERE name = $1")
+            .bind(&role)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            (users, roles),
+            (0, 0),
+            "an expired submission saves nothing"
+        );
+    });
+}
+
+/// A user's and a role's delete buttons are links to a confirmation at the
+/// delete address, whose pipeline form deletes; one posted without its build
+/// id is refused as expired and deletes nothing.
+#[test]
+fn b83c_user_and_role_deletes_confirm_on_a_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83cdeletes").await;
+        let ip = common::test_ip_for("b83cdeletes");
+        let (victim, _, _) = b83b_user(app, "b83cdelvictim", &[]).await;
+        let role = common::create_test_role(
+            app,
+            &format!("B83cDel{}", &Uuid::new_v4().simple().to_string()[..12]),
+        )
+        .await;
+
+        let cases = [
+            (
+                "user_delete_form",
+                format!("/admin/people/{victim}/delete"),
+                "SELECT count(*) FROM users WHERE id = $1",
+                victim,
+            ),
+            (
+                "role_delete_form",
+                format!("/admin/people/roles/{role}/delete"),
+                "SELECT count(*) FROM roles WHERE id = $1",
+                role,
+            ),
+        ];
+        for (form_id, uri, exists_sql, id) in cases {
+            let exists = || async {
+                sqlx::query_scalar::<_, i64>(exists_sql)
+                    .bind(id)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap()
+            };
+            if form_id == "role_delete_form" {
+                let (_, listing) = visit(app, &cookies, "/admin/people/roles", &ip).await;
+                assert!(
+                    listing.contains(&format!(r#"href="{uri}""#)),
+                    "{form_id}: the list links to the confirmation: {listing}"
+                );
+            }
+            let (cookies, html) = visit(app, &cookies, &uri, &ip).await;
+            let form = common::form_in(&html, form_id)
+                .unwrap_or_else(|| panic!("{form_id} is built: {html}"));
+
+            let (status, text) = post_without_build_id(app, &cookies, &uri, &ip, form, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{form_id}: {text}");
+            assert!(text.contains("expired"), "{form_id}: {text}");
+            assert_eq!(exists().await, 1, "{form_id}: an expired delete deleted");
+
+            // A fresh page: each token is used once.
+            let (cookies, html) = visit(app, &cookies, &uri, &ip).await;
+            let (status, text) = submit(app, &cookies, &uri, &ip, &html, form_id, &[]).await;
+            assert!(status.is_redirection(), "{form_id}: {status}: {text}");
+            assert_eq!(exists().await, 0, "{form_id}: the confirmed delete did not");
+        }
+    });
+}
+
+/// The account cancel form shows a missing choice on its field and refuses
+/// a submission without a build id as expired, cancelling nothing.
+#[test]
+fn b83c_the_account_cancel_form_is_a_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83ccancel").await;
+        let ip = common::test_ip_for("b83ccancel");
+        let (target, _, _) = b83b_user(app, "b83ccanceltarget", &[]).await;
+        let uri = format!("/admin/people/{target}/cancel");
+        let status = || async {
+            sqlx::query_scalar::<_, i16>("SELECT status FROM users WHERE id = $1")
+                .bind(target)
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let before = status().await;
+
+        let (cookies, html) = visit(app, &cookies, &uri, &ip).await;
+        assert!(
+            common::form_in(&html, "user_cancel_form").is_some(),
+            "{html}"
+        );
+        let (code, text) = submit(app, &cookies, &uri, &ip, &html, "user_cancel_form", &[]).await;
+        assert_eq!(code, StatusCode::OK, "{text}");
+        assert_field_error(
+            &text,
+            "user_cancel_form",
+            "method",
+            "Choose how to cancel the account.",
+        );
+
+        let (code, text) = post_without_build_id(
+            app,
+            &cookies,
+            &uri,
+            &ip,
+            form_of(&text, "user_cancel_form"),
+            "&method=block",
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("expired"), "{text}");
+        assert_eq!(status().await, before, "an expired cancel changed nothing");
+    });
+}
+
+/// The permissions grid keeps its checkboxes, which join the pipeline form
+/// with `form=`; a save without the form's build id is refused as expired.
+#[test]
+fn b83c_the_permissions_grid_submits_a_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83cperms").await;
+        let ip = common::test_ip_for("b83cperms");
+        let uri = "/admin/people/permissions";
+
+        let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+        let form = common::form_in(&html, "permissions_form").expect("the form is built");
+        assert!(
+            html.contains(r#"form="permissions_form""#),
+            "the grid's inputs join the form: {html}"
+        );
+
+        let (status, text) = post_without_build_id(app, &cookies, uri, &ip, form, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("expired"), "{text}");
+    });
+}
+
+/// The admin preferences form shows an unknown language on its field and
+/// refuses a submission without a build id as expired; the sign out button
+/// joins it with `form=`, so the page has no other form.
+#[test]
+fn b83c_the_admin_preferences_form_is_a_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83cprefs").await;
+        let ip = common::test_ip_for("b83cprefs");
+        let uri = "/admin/preferences";
+        let form_id = "admin_preferences_form";
+
+        let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+        assert!(common::form_in(&html, form_id).is_some(), "{html}");
+        assert!(
+            html.contains(&format!(r#"form="{form_id}" formaction="/user/logout""#)),
+            "the sign out button sends this form's token: {html}"
+        );
+
+        let (status, text) = submit(
+            app,
+            &cookies,
+            uri,
+            &ip,
+            &html,
+            form_id,
+            &[("theme", "dark"), ("language", "zz-nowhere")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_field_error(
+            &text,
+            form_id,
+            "language",
+            "Choose one of the languages listed.",
+        );
+
+        let (status, text) = post_without_build_id(
+            app,
+            &cookies,
+            uri,
+            &ip,
+            form_of(&text, form_id),
+            "&theme=dark&language=en",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("expired"), "{text}");
+    });
+}
+
+/// The recovery settings form and an account's sessions form (one form,
+/// each revoke button posting it to its own address) are pipeline forms that
+/// refuse a submission without a build id as expired. Neither has a field
+/// that can be wrong: the recovery paths are checkboxes, a revoke has none.
+#[test]
+fn b83c_the_recovery_and_sessions_forms_are_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "b83crecovery").await;
+        let ip = common::test_ip_for("b83crecovery");
+        let (subject, subject_cookies, _) = b83b_user(app, "b83csessions", &[]).await;
+        // A session is listed from its first request after the sign in.
+        visit(app, &subject_cookies, "/user/profile", &ip).await;
+
+        let (cookies, html) = visit(app, &cookies, "/admin/recovery", &ip).await;
+        let form = common::form_in(&html, "admin_recovery_form").expect("the form is built");
+        let (status, text) =
+            post_without_build_id(app, &cookies, "/admin/recovery", &ip, form, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("expired"), "{text}");
+
+        let sessions = || async { app.state.session_registry().list(subject).await.unwrap() };
+        let device = sessions().await[0].device_id;
+        let page = format!("/admin/users/{subject}/sessions");
+        let revoke = format!("/admin/users/{subject}/sessions/{device}/revoke");
+        let (cookies, html) = visit(app, &cookies, &page, &ip).await;
+        let form = common::form_in(&html, "admin_sessions_form").expect("the form is built");
+        assert!(
+            html.contains(&format!(
+                r#"form="admin_sessions_form" formaction="{revoke}""#
+            )),
+            "each button posts the one form to its session: {html}"
+        );
+        let (status, text) = post_without_build_id(app, &cookies, &revoke, &ip, form, "").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("expired"), "{text}");
+        assert_eq!(
+            sessions().await.len(),
+            1,
+            "an expired revoke signs nobody out"
+        );
+
+        let (cookies, html) = visit(app, &cookies, &page, &ip).await;
+        let (status, text) = submit(
+            app,
+            &cookies,
+            &revoke,
+            &ip,
+            &html,
+            "admin_sessions_form",
+            &[],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}: {text}");
+        assert!(
+            sessions().await.is_empty(),
+            "the revoke signs the session out"
+        );
+    });
+}
+
+// =============================================================================
+// B83c: the site-wide and front-end GET forms: a gather's exposed filters,
+// the site search (its page and the page-not-found page), and the admin
+// banner search, command palette and search results page. Each is a GET
+// pipeline form: built through FormService (so `tap_form_alter` runs) with no
+// token and no saved state. The installer's two POST forms are tested in
+// zz_operator_cli_test, which runs a site that is not yet installed.
+// =============================================================================
+
+/// The GET forms of this block; none may ever have a saved state.
+const GET_FORMS: [&str; 5] = [
+    "gather_exposed_filters",
+    "search_form",
+    "admin_search_form",
+    "admin_palette_form",
+    "admin_search_page_form",
+];
+
+/// `id`'s form on `html`, asserted to be a GET pipeline form with no token
+/// or build id.
+fn get_form<'a>(html: &'a str, id: &str) -> &'a str {
+    let form = common::form_in(html, id).unwrap_or_else(|| panic!("no form {id}: {html}"));
+    assert!(form.contains(r#"method="get""#), "{id}: {form}");
+    assert!(form.contains("data-form-pipeline"), "{id}: {form}");
+    assert!(
+        !form.contains(r#"name="_token""#) && !form.contains(r#"name="_form_build_id""#),
+        "{id}: a GET form carries no token and no build id: {form}"
+    );
+    form
+}
+
+/// How many saved states the GET forms have: building one saves nothing.
+async fn get_form_states(app: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM form_state_cache WHERE form_id = ANY($1)")
+        .bind(GET_FORMS.map(str::to_string).to_vec())
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// A gather's exposed filters are a GET pipeline form to the listing, the
+/// filter named as the gather reads it and holding the value asked for, with
+/// Apply and a Clear link.
+#[test]
+fn b83c_a_gathers_exposed_filters_are_a_get_pipeline_form() {
+    run(|app| async move {
+        let (_, cookies, _) = b83b_user(app, "b83c_gather", &["access content"]).await;
+        let ip = common::test_ip_for("b83c_gather");
+        let query: trovato_kernel::gather::types::GatherQuery = serde_json::from_value(json!({
+            "query_id": "b83c_exposed_probe",
+            "label": "Exposed probe",
+            "definition": {
+                "base_table": "item",
+                "item_type": "conference",
+                "filters": [{
+                    "field": "title",
+                    "operator": "contains",
+                    "value": "",
+                    "exposed": true,
+                    "exposed_label": "Title contains"
+                }],
+                "sorts": [{ "field": "title", "direction": "asc", "nulls": null }]
+            },
+            "display": { "format": "list", "items_per_page": 2, "pager": { "enabled": true, "zero_based": false } },
+            "plugin": "core"
+        }))
+        .expect("gather deserializes");
+        app.state
+            .gather()
+            .register_query(query)
+            .await
+            .expect("register gather");
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = 'b83c_exposed_probe'")
+                .execute(&pool)
+                .await;
+        });
+
+        let (_, html) = visit(
+            app,
+            &cookies,
+            "/gather/b83c_exposed_probe?title=Zed&op=Apply",
+            &ip,
+        )
+        .await;
+        let form = get_form(&html, "gather_exposed_filters");
+        assert!(
+            form.contains(r#"action="/gather/b83c_exposed_probe""#),
+            "{form}"
+        );
+        assert!(form.contains("gather-exposed-filters"), "{form}");
+        assert!(form.contains(r#"for="title""#) && form.contains("Title contains"));
+        assert!(
+            form.contains(r#"name="title""#) && form.contains(r#"value="Zed""#),
+            "the filter keeps its value: {form}"
+        );
+        assert!(form.contains("Apply"), "{form}");
+        assert!(
+            form.contains(r#"href="/gather/b83c_exposed_probe" class="btn btn--secondary">Clear"#),
+            "{form}"
+        );
+        assert_eq!(get_form_states(app).await, 0);
+    });
+}
+
+/// The search page's box and the page-not-found page's are the one search
+/// form, a GET pipeline form to `/search`.
+#[test]
+fn b83c_the_site_search_forms_are_get_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies, _) = b83b_user(app, "b83c_search", &["search content"]).await;
+        let ip = common::test_ip_for("b83c_search");
+
+        let (_, html) = visit(app, &cookies, "/search?q=b83c+probe", &ip).await;
+        let form = get_form(&html, "search_form");
+        assert!(form.contains(r#"action="/search""#), "{form}");
+        assert!(form.contains("search-form"), "{form}");
+        assert!(
+            form.contains(r#"type="search""#)
+                && form.contains(r#"name="q""#)
+                && form.contains(r#"value="b83c probe""#)
+                && form.contains(r#"placeholder="Search...""#)
+                && form.contains(r#"aria-label="Search""#),
+            "the query is kept in the search field: {form}"
+        );
+
+        let response = app
+            .request_with_cookies(
+                Request::get("/b83c-no-such-page")
+                    .header(header::ACCEPT, "text/html")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let html = body_string(response).await.replace("&#x2F;", "/");
+        let form = get_form(&html, "search_form");
+        assert!(
+            form.contains("error-page__search") && form.contains(r#"role="search""#),
+            "{form}"
+        );
+        assert!(form.contains("Search this site"), "{form}");
+        assert_eq!(get_form_states(app).await, 0);
+    });
+}
+
+/// Every admin page's banner search and command palette are GET pipeline
+/// forms that keep the ids the palette script drives, and the search results
+/// page asks again through its own; none of them saves a state.
+#[test]
+fn b83c_the_admin_search_forms_are_get_pipeline_forms() {
+    run(|app| async move {
+        let (_, cookies, _) =
+            b83b_user(app, "b83c_admin_search", &["access administration pages"]).await;
+        let ip = common::test_ip_for("b83c_admin_search");
+
+        let (_, html) = visit(app, &cookies, "/admin/search?q=menu", &ip).await;
+        let banner = get_form(&html, "admin_search_form");
+        assert!(banner.contains(r#"action="/admin/search""#), "{banner}");
+        assert!(banner.contains("admin-search"), "{banner}");
+        assert!(
+            banner.contains(r#"id="admin-search-q""#) && banner.contains(r#"value="menu""#),
+            "the banner keeps the query: {banner}"
+        );
+        let palette = get_form(&html, "admin_palette_form");
+        for id in [
+            "admin-palette-q",
+            "admin-palette-results",
+            "admin-palette-count",
+        ] {
+            assert!(
+                palette.contains(&format!(r#"id="{id}""#)),
+                "{id}: {palette}"
+            );
+        }
+        assert!(palette.contains("data-palette-close"), "{palette}");
+        let page = get_form(&html, "admin_search_page_form");
+        assert!(
+            page.contains("search-page-form") && page.contains(r#"aria-label="Search again""#),
+            "{page}"
+        );
+        assert!(
+            page.contains(r#"name="q""#) && page.contains("Search for"),
+            "{page}"
+        );
+        assert_eq!(get_form_states(app).await, 0);
+    });
+}
+
+// =============================================================================
+// What plugins hear: inputs drawn outside a form's own elements, a confirmed
+// submission, the settings saved without a field of their own, AJAX saves,
+// and refusals on forms with nothing to show them beside
+// =============================================================================
+
+/// The values the fixture's `tap_form_submit` last recorded for `form_id`,
+/// and how many submissions it has recorded for it.
+async fn last_submit(app: &TestApp, form_id: &str) -> (i64, Value) {
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM b83b_form_submits WHERE form_id = $1")
+            .bind(form_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    let values: Option<String> = sqlx::query_scalar(
+        "SELECT submitted_values FROM b83b_form_submits WHERE form_id = $1 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(form_id)
+    .fetch_optional(&app.db)
+    .await
+    .unwrap();
+    (
+        count,
+        values
+            .map(|v| serde_json::from_str(&v).unwrap())
+            .unwrap_or(Value::Null),
+    )
+}
+
+/// The name, value pairs a browser would post for the inputs on `html` that
+/// join the form `form_id` through their `form` attribute: hidden inputs, and
+/// checkboxes that are checked.
+fn associated_inputs(html: &str, form_id: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("<input") {
+        let end = rest[at..].find('>').unwrap() + at;
+        let tag = &rest[at..=end];
+        rest = &rest[end..];
+        if !tag.contains(&format!(r#"form="{form_id}""#)) {
+            continue;
+        }
+        let attr = |name: &str| {
+            let needle = format!(r#"{name}=""#);
+            tag.find(&needle).map(|i| {
+                let v = &tag[i + needle.len()..];
+                v[..v.find('"').unwrap()].to_string()
+            })
+        };
+        let (Some(name), Some(value)) = (attr("name"), attr("value")) else {
+            continue;
+        };
+        if tag.contains(r#"type="checkbox""#) && !tag.contains(" checked") {
+            continue;
+        }
+        out.push((name, value));
+    }
+    out
+}
+
+/// The row checkboxes of the content list and the permission grid sit
+/// outside their forms' own elements and join them with `form=`; a plugin's
+/// `tap_form_submit` still hears what they posted. So does a bulk delete that
+/// went through the confirmation page.
+#[test]
+fn inputs_drawn_outside_the_form_and_a_confirmed_submission_reach_plugins() {
+    run(|app| async move {
+        ensure_types(app).await;
+        let (uid, cookies) = admin(app, "outside_inputs").await;
+        let ip = common::test_ip_for("outside_inputs");
+        let tag = Uuid::new_v4().simple().to_string();
+        let a = seed_titled(
+            app,
+            PROBE,
+            uid,
+            &format!("Outside A {tag}"),
+            json!({}),
+            None,
+        )
+        .await;
+        let b = seed_titled(
+            app,
+            PROBE,
+            uid,
+            &format!("Outside B {tag}"),
+            json!({}),
+            None,
+        )
+        .await;
+        let ids = [a.to_string(), b.to_string()];
+
+        // A bulk action done at once.
+        let uri = format!("/admin/content?q={tag}");
+        let (cookies, html) = visit(app, &cookies, &uri, &ip).await;
+        let (before, _) = last_submit(app, "content_bulk_form").await;
+        let (status, text) = submit(
+            app,
+            &cookies,
+            "/admin/content/bulk?confirm=delete",
+            &ip,
+            &html,
+            "content_bulk_form",
+            &[
+                ("action", "unpublish"),
+                ("ids[]", &ids[0]),
+                ("ids[]", &ids[1]),
+            ],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}: {text}");
+        let (after, values) = last_submit(app, "content_bulk_form").await;
+        assert_eq!(after, before + 1);
+        assert_eq!(values["action"], "unpublish", "{values}");
+        assert_eq!(values["ids"], json!(ids), "{values}");
+
+        // A bulk delete, asked first and then confirmed.
+        let (cookies, html) = visit(app, &cookies, &uri, &ip).await;
+        let (status, _) = submit(
+            app,
+            &cookies,
+            "/admin/content/bulk?confirm=delete",
+            &ip,
+            &html,
+            "content_bulk_form",
+            &[("action", "delete"), ("ids[]", &ids[0]), ("ids[]", &ids[1])],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "it asks first");
+        let (cookies, confirm) = visit(app, &cookies, "/admin/confirm", &ip).await;
+        let (status, text) = submit(
+            app,
+            &cookies,
+            "/admin/content/bulk",
+            &ip,
+            &confirm,
+            "content_bulk_form",
+            &[("action", "delete"), ("ids[]", &ids[0]), ("ids[]", &ids[1])],
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}: {text}");
+        let (_, values) = last_submit(app, "content_bulk_form").await;
+        assert_eq!(values["action"], "delete", "the confirmed delete: {values}");
+        assert_eq!(values["ids"], json!(ids), "{values}");
+
+        // The permission grid, saved as it stands, so nothing changes.
+        let uri = "/admin/people/permissions";
+        let (cookies, html) = visit(app, &cookies, uri, &ip).await;
+        let grid = associated_inputs(&html, "permissions_form");
+        assert!(!grid.is_empty(), "the grid's inputs join the form");
+        let fields: Vec<(&str, &str)> =
+            grid.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (before, _) = last_submit(app, "permissions_form").await;
+        let (status, text) =
+            submit(app, &cookies, uri, &ip, &html, "permissions_form", &fields).await;
+        assert!(status.is_redirection(), "{status}: {text}");
+        let (after, values) = last_submit(app, "permissions_form").await;
+        assert_eq!(after, before + 1);
+        let (name, value) = &grid[0];
+        assert_eq!(values[name], json!(value), "{values}");
+    });
+}
+
+/// Saving maintenance mode or the built-in cron scheduler's interval is heard
+/// of by `tap_form_submit`, as every other saved admin form is.
+#[test]
+fn settings_saved_without_a_field_form_reach_tap_form_submit() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "settings_submit").await;
+        let ip = common::test_ip_for("settings_submit");
+        let key = "cron_interval_secs";
+        let saved: Option<Value> =
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&app.db)
+                .await
+                .unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = match saved {
+                Some(value) => {
+                    sqlx::query("UPDATE site_config SET value = $2 WHERE key = $1")
+                        .bind(key)
+                        .bind(value)
+                        .execute(&db)
+                        .await
+                }
+                None => {
+                    sqlx::query("DELETE FROM site_config WHERE key = $1")
+                        .bind(key)
+                        .execute(&db)
+                        .await
+                }
+            };
+        });
+
+        let cases: [(&str, &str, &str, Vec<(&str, &str)>); 2] = [
+            (
+                "/admin/config/site",
+                "/admin/config/site/maintenance",
+                "site_maintenance_form",
+                vec![("maintenance_message", "")],
+            ),
+            (
+                "/admin/reports/cron",
+                "/admin/reports/cron/scheduler",
+                "cron_scheduler_settings_form",
+                vec![("interval_secs", "0")],
+            ),
+        ];
+        for (page, uri, form_id, fields) in cases {
+            let (cookies, html) = visit(app, &cookies, page, &ip).await;
+            let (before, _) = last_submit(app, form_id).await;
+            let (status, text) = submit(app, &cookies, uri, &ip, &html, form_id, &fields).await;
+            assert!(status.is_redirection(), "{form_id}: {status}: {text}");
+            let (after, _) = last_submit(app, form_id).await;
+            assert_eq!(after, before + 1, "{form_id}: tap_form_submit ran once");
+        }
+    });
+}
+
+/// A plugin's refusal of a form with no field to show it beside (a delete
+/// button) reaches the administrator as the plugin wrote it, not as "the form
+/// has expired", which reloading would never mend.
+#[test]
+fn a_plugin_refusal_of_a_delete_is_shown_as_written() {
+    run(|app| async move {
+        common::hold_until_cleanup(B83B.lock().await);
+        let (_, cookies) = admin(app, "refused_delete").await;
+        let ip = common::test_ip_for("refused_delete");
+        let alias = format!("/refused-{}", Uuid::new_v4().simple());
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO url_alias (id, source, alias, language, created) \
+             VALUES (gen_random_uuid(), '/refused-source', $1, 'en', 0) RETURNING id",
+        )
+        .bind(&alias)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM url_alias WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+
+        let form_id = "url_alias_delete_form";
+        let uri = format!("/admin/structure/aliases/{id}/delete");
+        let (cookies, html) = visit(app, &cookies, &uri, &ip).await;
+        refuse(app, form_id).await;
+        let (status, text) = submit(app, &cookies, &uri, &ip, &html, form_id, &[]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains(&refusal(form_id)), "{text}");
+        assert!(!text.contains("expired"), "{text}");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 1, "a refused delete deletes nothing");
+    });
+}
+
+/// "Add field" on a content type's field screen, sent by its script to
+/// `/system/ajax`, is checked by `tap_form_validate` and heard of by
+/// `tap_form_submit`, as the same form posted without the script is.
+#[test]
+fn adding_a_field_by_ajax_goes_through_the_form_taps() {
+    run(|app| async move {
+        common::hold_until_cleanup(B83B.lock().await);
+        let machine = format!("ajaxfield{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let settings = json!({ "fields": [] });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $1, '', true, 'Title', 'b71_test', $2)",
+        )
+        .bind(&machine)
+        .bind(&settings)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .content_types()
+            .replace(&machine, &machine, None, settings)
+            .await
+            .ok();
+        let db = app.db.clone();
+        let m = machine.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(m)
+                .execute(&db)
+                .await;
+        });
+        let form_id: &'static str = Box::leak(format!("manage_fields_{machine}").into_boxed_str());
+        let (_, cookies) = admin(app, "ajax_field").await;
+        let html = get_page(
+            app,
+            &cookies,
+            &format!("/admin/structure/types/{machine}/fields"),
+        )
+        .await;
+        // The field screen's script sends the form's own token (it has no
+        // AJAX token of its own) and its build id.
+        let form = form_of(&html, form_id);
+        let token = input_value(form, "_token").expect("the form's token");
+        let build_id = input_value(form, "_form_build_id").expect("the form's build id");
+        let add = |token: String| {
+            let payload = json!({
+                "form_build_id": build_id,
+                "trigger": "add_field",
+                "values": {"label": "Ajax note", "name": "field_ajax_note", "field_type": "text"},
+            });
+            let cookies = cookies.clone();
+            async move {
+                let response = app
+                    .request_with_cookies(
+                        Request::post("/system/ajax")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("X-CSRF-Token", token)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                        &cookies,
+                    )
+                    .await;
+                let next = response
+                    .headers()
+                    .get("X-CSRF-Token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                (next, body_string(response).await)
+            }
+        };
+        let has_field = || async {
+            app.state
+                .content_types()
+                .get(&machine)
+                .map(|t| t.fields.iter().any(|f| f.field_name == "field_ajax_note"))
+                .unwrap_or(false)
+        };
+
+        refuse(app, form_id).await;
+        let (next, body) = add(token).await;
+        assert!(body.contains(&refusal(form_id)), "{body}");
+        assert!(!has_field().await, "a refused field is not added");
+
+        accept(app, form_id).await;
+        let (before, _) = last_submit(app, form_id).await;
+        let (_, body) = add(next.expect("the next token")).await;
+        assert!(has_field().await, "{body}");
+        let (after, values) = last_submit(app, form_id).await;
+        assert_eq!(after, before + 1, "tap_form_submit ran once");
+        assert_eq!(values["name"], "field_ajax_note", "{values}");
+    });
+}
+
+/// A plugin cannot turn a GET form into a POST one: whether a form carries a
+/// token and saved state is decided by its method before alteration, so the
+/// changed method would draw a form that could never be submitted.
+#[test]
+fn a_plugin_cannot_change_a_forms_method() {
+    run(|app| async move {
+        let (_, cookies) = admin(app, "method_lock").await;
+        let html = get_page(app, &cookies, "/admin/content").await;
+        let form = form_of(&html, "list-filter");
+        assert!(
+            form.contains(&probe("list-filter")),
+            "the plugin altered it"
+        );
+        assert!(form.contains(r#"method="get""#), "{form}");
+        assert!(!form.contains("_token"), "{form}");
+    });
+}

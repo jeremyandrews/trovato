@@ -41,7 +41,7 @@ output. Every record has:
 
 | Key | Meaning |
 |---|---|
-| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect` or `tile`. |
+| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile` or `delete`. |
 | `id` | The record's id, a UUID the caller chooses. It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
@@ -73,11 +73,18 @@ The item as it is now: its current revision.
 | `revision_id` | no | The current revision's id. Default: a new one. |
 | `revision_author_id` | no | Who saved the current revision. Default `author_id`. |
 | `log` | no | The current revision's log message. |
+| `comment_mode` | no | `inherit`, `open`, `closed` or `hidden` (B239); default `inherit`. |
 
 The comparison that decides *unchanged* covers the item: `title`, `author_id`,
-`status`, `promote`, `sticky`, `language`, `fields`, `created` and `changed`.
-`revision_id`, `revision_author_id` and `log` describe the revision a create
-or a change writes, and do not make a change on their own.
+`status`, `promote`, `sticky`, `language`, `fields`, `created`, `changed` and
+`comment_mode`. `revision_id`, `revision_author_id` and `log` describe the
+revision a create or a change writes, and do not make a change on their own.
+
+`comment_mode` is the item's own override of its content type's comment
+setting (`crates/kernel/src/content/comment_settings.rs`): `inherit` defers to
+the type, and the other three win over it for this item alone. A site
+migrated from Drupal 6 maps `node.comment`: `0` (disabled) to `hidden`, `1`
+(read only) to `closed`, `2` (read and write) to `open`.
 
 ### `revision`
 
@@ -151,8 +158,9 @@ Needs the `trovato_redirects` plugin's table.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | yes | As the "Add user" form checks it; unique ignoring case. |
-| `mail` | yes | Unique ignoring case. |
+| `name` | yes | As the "Add user" form checks it; unique ignoring case. The login name; never changes meaning. |
+| `mail` | no | Unique ignoring case when given; empty or left out is an account with no address, which logs in by name only. |
+| `display_name` | no | Shown to readers in place of `name` (item bylines, comments, feeds). At most 255 characters, trimmed, no control characters. Empty or left out shows `name`. Never unique: it names nobody. |
 | `status` | no | 0 blocked, 1 active; default 1. |
 | `created` | yes | |
 | `password_hash` | no | An Argon2 PHC string (`$argon2id$…`), the only format the kernel verifies. Anything else is refused. Without one the account has no password and cannot sign in until `trovato user reset-password` (or a password reset) sets one. |
@@ -221,7 +229,87 @@ record, which adds a revision.
 
 So a rerun of the same file writes nothing and reports 0 changes; editing one
 record and rerunning reports exactly 1. Records absent from the file are left
-alone: the importer never deletes.
+alone unless a `delete` record names them (below).
+
+## Delete
+
+```json
+{"type":"delete","kind":"item","id":"0193a5a0-0000-7000-8000-00000000f001"}
+```
+
+A migration reruns, and its source can drop a record between runs as easily as
+it can change one. `kind` is `item`, `comment`, `alias`, `tile`, `file` or
+`user` (not `revision`, immutable and never deleted on its own, and not
+`redirect`, out of scope here); `id` is the id the matching create used.
+
+Each delete calls the same path the admin delete button calls, `Item::delete_in`
+for an item and the equivalent for the others, inside the import's own
+transaction, never a bare `DELETE` that skips the kernel's own cleanup:
+
+- **`item`**: removed with its revisions (`ON DELETE CASCADE`), its comments
+  (the same cascade), its URL aliases and menu links, and its queued embed
+  jobs, exactly as `ItemService::delete` removes one. The database trigger
+  that queues a removal from the static search index fires on the same
+  `DELETE FROM item` either path runs.
+- **`comment`**: removed with its replies (`ON DELETE CASCADE` on `parent_id`),
+  exactly as the admin delete link removes one.
+- **`alias`**: removed by id, exactly as the admin delete link removes one.
+- **`tile`**: removed by id, exactly as the admin delete link removes one.
+- **`file`**: unregisters the `file_managed` row inside the transaction, as
+  every other kind does, then removes the bytes behind it once the
+  transaction has committed, never before: deleting storage is not
+  transactional, so doing it earlier could remove bytes a later line's
+  failure then has no way to put back, and it would also make `--dry-run`
+  remove real bytes, which it must never do. The bytes matter because a row
+  kept with no bytes behind it still denies access as a managed file would,
+  but a path with bytes and no row is unmanaged and served to anyone
+  (`ItemService::file_access`'s `Unmanaged` case; `FileService::delete`
+  removes storage before the row for the same reason, though in the other
+  order, since it has no surrounding transaction or dry run to keep safe
+  first). So a rolled back import removes no bytes, and a committed one is
+  left exposed for one short window: between the commit and the storage
+  removal the command runs right after it, during which the path is
+  unmanaged. A crash inside that window leaves the bytes on disk with
+  nothing retrying their removal; no storage write in this command is
+  crash-safe beyond that either. If a later `file` record in the same file
+  registers new bytes at the exact path a `delete` just freed, the
+  post-commit cleanup checks for that new claim first and leaves the bytes
+  alone; a check it cannot answer is treated as a claim, not as permission to
+  delete. Either way, the import has already committed by the time this
+  runs, so neither case is turned into a failure of the command; both are
+  added to the report's `file_cleanup_warnings` instead (and printed after
+  the summary), so an operator who must act on it is told, not left reading
+  only the server's own log.
+- **`user`**: refused while anything stored still authors or owns it (an
+  item, a revision, a comment or a file), while either of the two
+  administrative provenance columns `User::delete_in` otherwise clears
+  silently still names it (`config_revision.author_id`,
+  `stage_deletion.deleted_by`), or while it is the site's one remaining
+  active superuser. Every other way of deleting an account
+  (`UserService::delete`, the admin delete button) hands a referencing row to
+  the anonymous author, or clears a provenance column, instead of refusing;
+  import does not, because a migration should not silently reattribute a
+  site's content, or erase who did an administrative act, as a side effect of
+  a line in a file, and should not be able to leave a site without an
+  administrator. The import fails naming the record, and nothing from the
+  file is written. Once a delete is allowed, the account's sessions are ended
+  and its `account.deleted` security event is written, the same two
+  consequences `UserService::delete` has, queued for after the import
+  commits for the same reason the `file` bytes above are: ending a session
+  is not transactional, and an event naming an account as deleted must not
+  be written for an import a later line then rolls back.
+
+An id a `delete` names that is not stored counts as *unchanged*: deleting
+something already gone is not an error, so a rerun of the same file (the
+normal case: a migration's source dropped a record once, and the file that
+said so is applied again later) changes nothing the second time. A `delete`
+and a create or change of the same id in the same file are refused, in either
+order: the file is contradicting itself about whether the record should exist.
+
+`Counts` gains a `deleted` field alongside `created`, `updated` and
+`unchanged`, counted against the kind the delete named (an `item` delete
+counts in the `item` line of the summary, not a separate one), and included
+in the total the command reports changed.
 
 ## Validation
 
@@ -238,7 +326,8 @@ the kernel already makes on its own writes:
   references, field cardinality and category references
   (`field_values::validate_field_values`), and the file references the fields
   hold (`file_refs`), which are recorded with the item as a form save records
-  them. The title length is the forms' limit.
+  them. The title length is the forms' limit. An item's `comment_mode` must be
+  `inherit`, `open`, `closed` or `hidden`.
 - **References**: every id a record names (author, item, parent comment) must
   be stored or on an earlier line.
 - **The other types**: the checks their forms make, listed per type above.
@@ -270,11 +359,18 @@ request, with no restart. One audit row (`import`) records the counts.
 ## What the import does not do, on purpose
 
 - **No plugin taps** (`tap_item_presave`, `tap_item_insert`, `tap_item_update`,
-  `tap_comment_insert`, `tap_user_register`, …). A presave tap may rewrite the
-  fields, which would store something other than the file and make every rerun
-  a change; the notification taps send mail to subscribers and new users, which
-  a migration of ten years of content must not. Search plugins are reached
-  through the search index queue the triggers fill.
+  `tap_item_delete`, `tap_comment_insert`, `tap_user_register`, …). A presave
+  tap may rewrite the fields, which would store something other than the file
+  and make every rerun a change; the notification taps send mail to
+  subscribers and new users, which a migration of ten years of content must
+  not. A plugin that keeps its own state in step with an item (scheduled
+  publishing's timers, for one) never heard `tap_item_insert` or
+  `tap_item_update` for an item import wrote in the first place, so a `delete`
+  record has nothing of that plugin's to clean up either; where it does (an
+  item created on the live site, later removed by an import's `delete`), the
+  plugin's own handling of a since-vanished item is the same whether the item
+  went by an admin delete or by this. Search plugins are reached through the
+  search index queue the triggers fill, not a tap.
 - **No automatic aliases.** Pathauto runs on item creates through the forms;
   an import writes the aliases its file lists and no others, so a site keeps
   the addresses it had.
@@ -284,7 +380,8 @@ request, with no restart. One audit row (`import`) records the counts.
   saved before the type was moderated.
 - **No AI embeddings** are queued; the kernel's embed job runs on the next
   save of each item.
-- **No deletes.** Records absent from the file are left as they are.
+- **No implicit deletes.** Records absent from the file are left as they are;
+  only a `delete` record ("Delete", above) removes one, and only by id.
 - **No file uploads or copies.** A `file` record registers a file a port has
   already placed in the files directory; the importer never fetches, uploads
   or writes bytes of its own. Image style derivatives are not generated at
@@ -296,9 +393,9 @@ request, with no restart. One audit row (`import`) records the counts.
 ```
 $ trovato import site.ndjson
 Imported site.ndjson (412 lines):
-  user: 2 created, 0 updated, 0 unchanged
-  item: 50 created, 0 updated, 0 unchanged
-  revision: 100 created, 0 updated, 0 unchanged
+  user: 2 created, 0 updated, 0 unchanged, 0 deleted
+  item: 50 created, 0 updated, 0 unchanged, 1 deleted
+  revision: 100 created, 0 updated, 0 unchanged, 0 deleted
   ...
 Running servers have dropped their cached copies; the next request reads the database.
 ```

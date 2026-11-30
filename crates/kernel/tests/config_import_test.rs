@@ -76,8 +76,8 @@ impl ScratchDb {
 /// tutorial's content and, with it, Ritrovo's content model; the model moved to
 /// the Ritrovo repository (`demo/config/`, jeremyandrews/ritrovo#11), which would
 /// have left the kernel asserting on files another project is free to change.
-/// `docs/tutorial/config/` stays where it is, because the image ships it and the
-/// tutorial imports it. See the fixture's README for what each file pins.
+/// A16 deleted `docs/tutorial/config/`: the tutorial now imports Ritrovo's set
+/// from a Ritrovo checkout. See the fixture's README for what each file pins.
 fn fixture_config_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config-set")
 }

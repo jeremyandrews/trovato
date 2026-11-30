@@ -1,0 +1,17 @@
+# The nodes' class for EKS Auto Mode: the node role and subnets tofu made.
+# Rendered by deploy/aws/scripts/platform.sh (${CLUSTER} and ${NODE_ROLE}
+# from `tofu output`).
+apiVersion: eks.amazonaws.com/v1
+kind: NodeClass
+metadata:
+  name: trovato
+spec:
+  role: ${NODE_ROLE}
+  subnetSelectorTerms:
+    - tags:
+        trovato.io/nodes: ${CLUSTER}
+  securityGroupSelectorTerms:
+    - tags:
+        aws:eks:cluster-name: ${CLUSTER}
+  ephemeralStorage:
+    size: 40Gi

@@ -608,6 +608,19 @@ async fn finish(
     mut parsed: ApiResponse,
     failed: Option<FailedForm<'_>>,
 ) -> Response {
+    // The plugin's status messages, kept for the next page this visitor sees:
+    // the themed page below takes them at once (`inject_site_context`).
+    for message in parsed.messages.take().map(|m| *m).unwrap_or_default() {
+        let level = match message.level {
+            trovato_sdk::types::MessageLevel::Error => super::flash::Level::Error,
+            trovato_sdk::types::MessageLevel::Warning => super::flash::Level::Warning,
+            _ => super::flash::Level::Status,
+        };
+        // Plain text from the plugin, kept as data: not a translation source,
+        // and a brace in it is not a placeholder.
+        let text = crate::i18n::UiMessage::new("{text}").arg("text", message.text);
+        super::flash::set(session, level, text).await;
+    }
     let form_html = match parsed.form.take() {
         Some(value) => {
             match render_plugin_form(state, session, plugin, tap_state, request, value, failed)
@@ -1600,6 +1613,37 @@ mod tests {
 
         assert!(parse_api_response("not json").is_none());
         assert!(parse_api_response(r#"{"nope":1}"#).is_none());
+    }
+
+    #[test]
+    fn a_response_carries_messages_and_an_older_one_has_none() {
+        let older = r#"{"status":200,"body":"","content_type":"application/json"}"#;
+        assert!(
+            parse_api_response(older)
+                .expect("parses")
+                .messages()
+                .is_empty()
+        );
+
+        let raw = r#"{"status":200,"body":"","messages":[
+            {"level":"error","text":"No."},{"level":"shout","text":"Hm."},{"text":"Ok."}]}"#;
+        let parsed = parse_api_response(raw).expect("parses");
+        let levels: Vec<_> = parsed.messages().iter().map(|m| m.level).collect();
+        use trovato_sdk::types::MessageLevel;
+        assert_eq!(
+            levels,
+            vec![
+                MessageLevel::Error,
+                MessageLevel::Status,
+                MessageLevel::Status
+            ],
+            "an unknown or missing level is a status message"
+        );
+
+        let sent = ApiResponse::with_status(200, "")
+            .with_message(trovato_sdk::types::StatusMessage::warning("Look."));
+        let parsed = parse_api_response(&serde_json::to_string(&sent).unwrap()).unwrap();
+        assert_eq!(parsed.messages(), sent.messages());
     }
 
     #[test]

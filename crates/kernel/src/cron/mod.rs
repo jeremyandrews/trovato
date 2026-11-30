@@ -95,7 +95,9 @@ const QUEUE_BACKOFF_BASE_SECS: i64 = 60;
 const QUEUE_BACKOFF_CAP_SECS: i64 = 3600;
 
 /// `site_config` key gating the opt-in resident queue-runner (P11d / D-46).
-const QUEUE_RUNNER_CONFIG_KEY: &str = "queue_runner";
+/// Set on the cron report (`/admin/reports/cron`) or with
+/// `trovato queue-runner` (B341), both through [`save_queue_runner_config`].
+pub const QUEUE_RUNNER_CONFIG_KEY: &str = "queue_runner";
 
 /// Wall-clock budget for one `drain_plugin_queues` pass, checked between
 /// batches.
@@ -283,7 +285,7 @@ impl QueueDrainStats {
 /// `enabled = true`, a boot-started background task drains the plugin queue on
 /// its own cadence (`poll_interval_secs`) and the in-request cron drain steps
 /// aside to avoid double-draining.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct QueueRunnerConfig {
     /// Whether the resident runner is active. Default `false`.
     #[serde(default)]
@@ -296,6 +298,79 @@ pub struct QueueRunnerConfig {
 /// Default resident-runner poll interval (seconds).
 fn default_poll_interval() -> u64 {
     5
+}
+
+/// The poll intervals a save accepts, in seconds: at least one pass a second,
+/// at most one an hour. A longer wait than the cron cadence would make the
+/// runner slower than the default it is there to beat.
+pub const QUEUE_RUNNER_POLL_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+
+/// Why a [`QueueRunnerConfig`] was refused, in the words both the cron report
+/// and `trovato queue-runner` show.
+pub const QUEUE_RUNNER_POLL_ERROR: &str = "Enter a whole number of seconds from 1 to 3600.";
+
+impl QueueRunnerConfig {
+    /// Refuse an interval outside [`QUEUE_RUNNER_POLL_RANGE`].
+    pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if QUEUE_RUNNER_POLL_RANGE.contains(&self.poll_interval_secs) {
+            Ok(())
+        } else {
+            Err(QUEUE_RUNNER_POLL_ERROR)
+        }
+    }
+}
+
+/// Validate and save the resident queue runner's setting: the one write path
+/// for the cron report's form and `trovato queue-runner` (B341).
+///
+/// The cron drain and a running runner read the row on every pass, so
+/// turning the runner off takes effect within one cycle on every server.
+/// Turning it on takes effect when a server starts, since that is when the
+/// runner task is spawned; until then that server's cron keeps draining
+/// ([`CronService::queue_runner_running`]).
+pub async fn save_queue_runner_config(pool: &PgPool, config: &QueueRunnerConfig) -> Result<()> {
+    if let Err(message) = config.validate() {
+        anyhow::bail!("{message}");
+    }
+    crate::models::SiteConfig::set(pool, QUEUE_RUNNER_CONFIG_KEY, serde_json::to_value(config)?)
+        .await
+}
+
+/// The task a cron run lists when it left draining to this process's
+/// resident runner.
+pub const QUEUE_DRAIN_LEFT_TO_RUNNER: &str = "queue drain: left to the resident runner";
+
+/// Whether cron leaves draining to the resident runner: only when the setting
+/// is on **and** this process's runner is running. On but not yet started (the
+/// runner is spawned at boot) is cron's to drain, or nobody would.
+fn runner_owns_drain(setting_on: bool, runner_running: bool) -> bool {
+    setting_on && runner_running
+}
+
+/// Load the resident queue runner's setting; [`CronService::queue_runner_config`]
+/// is this on the service's pool.
+///
+/// A cycle outside [`QUEUE_RUNNER_POLL_RANGE`] is read as the nearest end of
+/// it. Before B341 the row was written by hand and any number was taken (0
+/// ran as 1), so a stored value the form would now refuse must still load,
+/// and still save back, or turning the runner off would be refused for a
+/// cycle nobody asked to change.
+pub async fn load_queue_runner_config(pool: &PgPool) -> QueueRunnerConfig {
+    match crate::models::SiteConfig::get(pool, QUEUE_RUNNER_CONFIG_KEY).await {
+        Ok(Some(value)) => {
+            let mut config: QueueRunnerConfig = serde_json::from_value(value).unwrap_or_default();
+            config.poll_interval_secs = config.poll_interval_secs.clamp(
+                *QUEUE_RUNNER_POLL_RANGE.start(),
+                *QUEUE_RUNNER_POLL_RANGE.end(),
+            );
+            config
+        }
+        Ok(None) => QueueRunnerConfig::default(),
+        Err(e) => {
+            warn!(error = %e, "failed to read queue_runner config; runner stays off");
+            QueueRunnerConfig::default()
+        }
+    }
 }
 
 impl Default for QueueRunnerConfig {
@@ -968,6 +1043,11 @@ pub struct CronService {
     /// runs are not counted, which is what lets a test tell the scheduler's
     /// runs apart from cron that other processes run on the same site.
     scheduled_runs_completed: AtomicU64,
+    /// Whether this process's resident queue runner is running
+    /// ([`Self::run_queue_runner`]). Cron steps aside from draining only when
+    /// it is, so a setting switched on but not yet picked up by a restart
+    /// never leaves queued jobs with nobody draining them (B341).
+    queue_runner_running: std::sync::atomic::AtomicBool,
 }
 
 impl CronService {
@@ -999,6 +1079,7 @@ impl CronService {
             search: None,
             scheduler_interval_override: None,
             scheduled_runs_completed: AtomicU64::new(0),
+            queue_runner_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1030,6 +1111,7 @@ impl CronService {
             search: None,
             scheduler_interval_override: None,
             scheduled_runs_completed: AtomicU64::new(0),
+            queue_runner_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1606,19 +1688,27 @@ impl CronService {
         // and follows the same resident-runner hand-off, but is independent of
         // any plugin `tap_queue_worker`, so it runs even when no plugin
         // implements one.
+        // The hand-off needs this process's runner to be running, not only the
+        // setting to be on: the runner is spawned at boot, so a setting switched
+        // on since then is picked up at the next restart, and until then this
+        // drain keeps going rather than leaving the queue to nobody (B341).
+        // Another server's runner draining at the same time is safe: the
+        // claims below are `SKIP LOCKED`.
         // A config read that cannot finish counts as "runner off", the answer a
         // failed read already gives: the cron drain then runs, and the `SKIP
         // LOCKED` claims make that safe even if a runner is draining too.
-        let runner_owns_drain = bounded(
+        let cron_steps_aside = bounded(
             "queue_runner_config",
             self.task_timeout,
             &mut tasks_run,
             self.queue_runner_config(),
         )
         .await
-        .is_some_and(|config| config.enabled);
-        if runner_owns_drain {
+        .is_some_and(|config| runner_owns_drain(config.enabled, self.queue_runner_running()));
+        if cron_steps_aside {
             debug!("resident queue-runner enabled; cron skips queue drains (D-46)");
+            // Said in the run's task list, so the cron report shows who drained.
+            tasks_run.push(QUEUE_DRAIN_LEFT_TO_RUNNER.to_string());
         } else {
             if let Some(ref dispatcher) = self.tap_dispatcher
                 && dispatcher.registry().has_tap("tap_queue_worker")
@@ -2494,7 +2584,13 @@ impl CronService {
             self.http.clone(),
         )
         .with_plugin_runtime(dispatcher.runtime().clone())
-        .with_http_allow(self.http_allow.clone());
+        .with_http_allow(self.http_allow.clone())
+        // A fresh registry per background dispatch, not a shared one: a
+        // background drain is not the hot path `sign-jwt-es256` is for, and
+        // `CronService` has no long-lived place to hold one of its own.
+        .with_crypto_keys(Arc::new(
+            crate::services::crypto_keys::CryptoKeyRegistry::new(self.pool.clone()),
+        ));
         if let Some(limiter) = self.rate_limiter.clone() {
             services = services.with_rate_limiter(limiter);
         }
@@ -2520,20 +2616,20 @@ impl CronService {
         services
     }
 
+    /// Whether this process's resident queue runner is running: spawned at
+    /// boot because the setting was on, and not yet shut down.
+    pub fn queue_runner_running(&self) -> bool {
+        self.queue_runner_running
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Load the resident queue-runner config from `site_config` (default off).
     ///
     /// Read fresh by the cron drain (to decide whether to step aside) and by the
     /// runner loop (so a runtime disable takes effect). A read error leaves the
     /// runner off so a broken config never silently starts a scheduler.
     pub async fn queue_runner_config(&self) -> QueueRunnerConfig {
-        match crate::models::SiteConfig::get(&self.pool, QUEUE_RUNNER_CONFIG_KEY).await {
-            Ok(Some(value)) => serde_json::from_value(value).unwrap_or_default(),
-            Ok(None) => QueueRunnerConfig::default(),
-            Err(e) => {
-                warn!(error = %e, "failed to read queue_runner config; runner stays off");
-                QueueRunnerConfig::default()
-            }
-        }
+        load_queue_runner_config(&self.pool).await
     }
 
     /// Run the resident queue-runner loop until `shutdown` fires (P11d / D-46).
@@ -2546,6 +2642,16 @@ impl CronService {
     /// double-delivers with a concurrent cron pass. Returns on graceful
     /// shutdown.
     pub async fn run_queue_runner(self: Arc<Self>, shutdown: tokio_util::sync::CancellationToken) {
+        self.queue_runner_running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Cleared however the loop ends, so cron takes draining back.
+        struct Stopped<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stopped<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _stopped = Stopped(&self.queue_runner_running);
         let mut cfg = self.queue_runner_config().await;
         info!(
             poll_interval_secs = cfg.poll_interval_secs,
@@ -3322,6 +3428,17 @@ mod tests {
         // Never exceeds the ceiling, and never overflows on absurd inputs.
         assert_eq!(backoff_secs(1000), QUEUE_BACKOFF_CAP_SECS);
         assert!(backoff_secs(i32::MAX) <= QUEUE_BACKOFF_CAP_SECS);
+    }
+
+    #[test]
+    fn cron_keeps_draining_until_a_runner_is_running() {
+        assert!(!runner_owns_drain(false, false));
+        assert!(
+            !runner_owns_drain(true, false),
+            "switched on but not started: cron must still drain"
+        );
+        assert!(!runner_owns_drain(false, true), "switched off: cron drains");
+        assert!(runner_owns_drain(true, true));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 <div class="form-item form-item--radio">
     {% if element.title %}
     <span class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
-        {{ element.title }}
+        {{ t(s=element.title) }}
     </span>
     {% endif %}
 
@@ -18,12 +18,12 @@
                 {% if element.required and loop.first %}required{% endif %}
                 {% if element.disabled %}disabled{% endif %}
             >
-            <label for="{{ name }}_{{ loop.index0 }}">{{ option.1 }}</label>
+            <label for="{{ name }}_{{ loop.index0 }}">{% if element.data_options is defined and element.data_options %}{{ option.1 }}{% else %}{{ t(s=option.1) }}{% endif %}</label>
         </div>
         {% endfor %}
     </div>
 
     {% if element.description %}
-    <p class="form-item__description">{{ element.description }}</p>
+    <p class="form-item__description">{{ t(s=element.description) }}</p>
     {% endif %}
 </div>

@@ -66,7 +66,20 @@ pub async fn render(
     // another") in the viewer's admin language: every form here is an
     // admin form.
     let text = super::admin_nav::AdminText::for_page(state, &viewer, "/admin/").await;
-    let form = build_for(state, session, &viewer, form).await?;
+    render_in(state, session, &viewer, &text, form, errors).await
+}
+
+/// [`render`] for a caller that already holds the viewer and the page's
+/// admin text, so several forms on one page look them up once.
+pub async fn render_in(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    text: &super::admin_nav::AdminText,
+    form: Form,
+    errors: &[ValidationError],
+) -> Result<String, Response> {
+    let form = build_for(state, session, viewer, form).await?;
     text.scope(|| state.theme().render_form_with_errors(&form, errors))
         .map_err(display_failed)
 }
@@ -89,6 +102,20 @@ pub async fn render_as(
         .theme()
         .render_form_with_errors(&form, errors)
         .map_err(display_failed)
+}
+
+/// Render a Log out form (`/user/logout`) carrying `token` and nothing else
+/// the endpoint would ignore.
+///
+/// Log out checks only its CSRF token: it has nothing for a plugin to
+/// validate, and `tap_user_logout` is how a plugin hears of it. So this form
+/// is drawn by the one form renderer but not built through `FormService`,
+/// and saves no form state that nothing would read: a signed-in page view
+/// would otherwise write a row for the header's Log out button every time.
+pub fn render_logout(state: &AppState, mut form: Form, token: String) -> anyhow::Result<String> {
+    form.token = token;
+    form.form_build_id.clear();
+    state.theme().render_form(&form)
 }
 
 /// `form` through `FormService::build` for `viewer`.
@@ -123,6 +150,8 @@ fn display_failed(e: anyhow::Error) -> Response {
 /// (the caller's own validation) are returned with any a plugin adds through
 /// `tap_form_validate`.
 ///
+/// On success it returns the saved form state, which the caller hands to
+/// [`submitted`] once the submission is saved.
 /// `Err(Ok(errors))` is a submission to show again with its errors;
 /// `Err(Err(response))` is a refusal to send as is.
 pub async fn check(
@@ -132,11 +161,46 @@ pub async fn check(
     posted: &PostedForm,
     form_id: &str,
     extra: Vec<ValidationError>,
-) -> Result<(), Result<Vec<ValidationError>, Response>> {
+) -> Result<FormState, Result<Vec<ValidationError>, Response>> {
     let viewer = super::helpers::user_context_for(state, user).await;
-    check_as(state, session, &viewer, posted, form_id, extra)
-        .await
-        .map(|_| ())
+    check_as(state, session, &viewer, posted, form_id, extra).await
+}
+
+/// Tell plugins `user`'s submission of the form [`check`] passed was saved:
+/// `tap_form_submit`, once, after the save, so a plugin never hears of a
+/// submission the save refused.
+pub async fn submitted(state: &AppState, user: &User, form_state: &FormState, posted: &PostedForm) {
+    let viewer = super::helpers::user_context_for(state, user).await;
+    state
+        .forms()
+        .submitted(
+            form_state,
+            posted,
+            None,
+            &super::item_form::tap_state(state, &viewer),
+        )
+        .await;
+}
+
+/// The answer to a submission [`check`] refused with errors, for a form with
+/// no fields to show them beside (a delete, clone or row action button):
+/// a page saying what was wrong. The errors can only be a plugin's
+/// `tap_form_validate` refusal or an expired form, and the first must reach
+/// the admin as written, not as "expired", which a reload would not mend.
+pub fn refused(errors: &[ValidationError]) -> Response {
+    if errors.is_empty()
+        || errors
+            .iter()
+            .any(|e| e.field.is_none() && e.message == crate::form::FORM_EXPIRED)
+    {
+        return render_error("The form has expired. Reload the page and try again.");
+    }
+    let message = errors
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    render_error(&message)
 }
 
 /// [`check`] for a submission from `viewer`, who may be anonymous, as
