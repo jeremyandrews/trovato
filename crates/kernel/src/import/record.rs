@@ -212,6 +212,10 @@ pub(crate) struct UserRecord {
     /// Empty, or left out, is an account with no address.
     #[serde(default)]
     pub mail: String,
+    /// Shown to readers in place of `name`. Empty, or left out, is "not
+    /// set": readers see `name`.
+    #[serde(default)]
+    pub display_name: String,
     #[serde(default)]
     pub status: Option<i16>,
     #[serde(deserialize_with = "timestamp")]

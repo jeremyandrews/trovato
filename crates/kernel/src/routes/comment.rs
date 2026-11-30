@@ -344,7 +344,7 @@ async fn list_item_comments(
             } else if let Ok(Some(user)) = state.users().find_by_id(comment.author_id).await {
                 let info = AuthorInfo {
                     id: user.id,
-                    name: user.name.clone(),
+                    name: user.shown_name().to_string(),
                 };
                 author_cache.insert(comment.author_id, info.clone());
                 Some(info)
@@ -553,15 +553,22 @@ async fn preview_page(
     .await
 }
 
-/// The item's own address, alias included when it has one, for the post-submit
-/// redirect.
+/// The item's own address, alias included when it has one and prefixed for
+/// the request's language, for the post-submit redirect and the comment
+/// page's own links back to the item.
 async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
-    let source = format!("/item/{item_id}");
-    crate::models::UrlAlias::get_canonical_alias(state.db(), &source)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(source)
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let id = item_id.to_string();
+    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+        state.db(),
+        std::slice::from_ref(&id),
+        &[crate::models::stage::LIVE_STAGE_ID],
+        &language,
+    )
+    .await;
+    urls.get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("/item/{item_id}"))
 }
 
 /// Create a comment. Shared by both request encodings.
@@ -715,7 +722,7 @@ async fn create_comment_inner(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     // Notify the content author, but only if this comment is visible. A comment
@@ -825,7 +832,7 @@ async fn get_comment(
             .flatten()
             .map(|u| AuthorInfo {
                 id: u.id,
-                name: u.name,
+                name: u.shown_name().to_string(),
             })
     } else {
         None
@@ -941,7 +948,7 @@ async fn update_comment(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     let body_html = render_comment_body(&comment);
@@ -1148,7 +1155,7 @@ pub(crate) async fn render_thread(
             if may_read_profiles && user.is_active() && !user.is_anonymous() {
                 linked.insert(user.id);
             }
-            names.insert(comment.author_id, user.name);
+            names.insert(comment.author_id, user.shown_name().to_string());
         }
     }
 
@@ -1295,7 +1302,7 @@ async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Va
         .await
         .ok()
         .flatten()
-        .map(|u| u.name);
+        .map(|u| u.shown_name().to_string());
     serde_json::json!({
         "id": comment.id,
         "created": comment.created,

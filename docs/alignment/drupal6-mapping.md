@@ -294,7 +294,7 @@ Systematic mapping of Drupal 6 + CCK + Views subsystems to their Trovato equival
 | Menu tree hierarchy | Parent-child in MenuDefinition | Aligned |
 | Menu weight ordering | Weight field | Aligned |
 | Access callback / permission | Permission field per menu item | Aligned |
-| Breadcrumbs from menu | Not auto-generated from hierarchy | Partial |
+| Breadcrumbs from menu | Built from the page address, not the menu (each parent path that is a page) | Partial |
 | Custom menu links (admin-created) | Not implemented | Missing |
 | Primary / secondary links | Not implemented | Missing |
 | Local tasks (tabs) | Not implemented | Missing |

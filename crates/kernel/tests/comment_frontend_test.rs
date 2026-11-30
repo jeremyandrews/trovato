@@ -315,6 +315,131 @@ fn a_form_encoded_post_creates_the_comment_and_redirects() {
     });
 }
 
+/// B336 Part 1: the post-submit redirect lands on the item's alias, not
+/// `/item/{uuid}`.
+///
+/// `item_path_for` used to resolve the alias with its own one-off query,
+/// hardcoded to `language = "en"` regardless of the site's own default. The
+/// redirect posts to `/api/item/{id}/comments`, a path the language
+/// middleware never prefixes (`is_served_per_language` excludes `/api`), so
+/// this one can't pin the language-prefix half of the fix; see
+/// `a_comment_pages_back_link_carries_the_alias_and_language_prefix` below for
+/// that, on `/comment/reply/{item_id}`, a page route the prefix does reach.
+#[test]
+fn a_form_encoded_post_to_an_aliased_item_redirects_to_its_alias() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let item_id = create_item(app).await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let friendly = format!("/{tag}-comment-redirect");
+        trovato_kernel::models::UrlAlias::create(
+            &app.db,
+            trovato_kernel::models::CreateUrlAlias {
+                source: format!("/item/{item_id}"),
+                alias: friendly.clone(),
+                language: Some("en".to_string()),
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        )
+        .await
+        .expect("create alias");
+        let cookies = commenter(app).await;
+        let page = item_page(app, &cookies, item_id).await;
+        let body = format!(
+            "body={}&parent_id=&{}",
+            urlencode("Posted to an aliased item"),
+            common::form_fields(&page, "comment_form")
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post(format!("/api/item/{item_id}/comments"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            location.starts_with(&friendly),
+            "the redirect must return to the item's alias, was {location}"
+        );
+        assert!(
+            !location.starts_with(&format!("/item/{item_id}")),
+            "a UUID redirect is the defect this fixes, was {location}"
+        );
+    });
+}
+
+/// B336 Part 1: the comment reply page's "back to the item" link carries the
+/// item's alias and the request's language prefix.
+///
+/// `item_path_for` backs `item_path` here too (`viewable_item` ->
+/// `PageTarget`), and `/comment/reply/{item_id}` is a page route the language
+/// middleware does prefix, unlike the API redirect covered above.
+#[test]
+fn a_comment_pages_back_link_carries_the_alias_and_language_prefix() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let item_id = create_item(app).await;
+        let tag = Uuid::now_v7().simple().to_string();
+        let friendly = format!("/{tag}-comment-page");
+        trovato_kernel::models::UrlAlias::create(
+            &app.db,
+            trovato_kernel::models::CreateUrlAlias {
+                source: format!("/item/{item_id}"),
+                alias: friendly.clone(),
+                language: Some("en".to_string()),
+                stage_id: Some(LIVE_STAGE_ID),
+            },
+        )
+        .await
+        .expect("create alias");
+        let cookies = commenter(app).await;
+
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/comment/reply/{item_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Tera's default autoescape writes a path's `/` as `&#x2F;` in an
+        // attribute value; unescaped here the same way other front-end tests
+        // in this crate do.
+        let body = text_of(response).await.replace("&#x2F;", "/");
+        assert!(
+            body.contains(&format!("href=\"{friendly}\"")),
+            "the reply page must link the item's alias, page was:\n{body}"
+        );
+
+        let response = app
+            .request_with_cookies(
+                Request::get(format!("/it/comment/reply/{item_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = text_of(response).await.replace("&#x2F;", "/");
+        assert!(
+            body.contains(&format!("href=\"/it{friendly}\"")),
+            "under /it/, the back link must carry the prefix too, page was:\n{body}"
+        );
+    });
+}
+
 /// A held comment says so on the page. Without this, a reader posting into a
 /// moderated site sees their comment simply not appear.
 ///

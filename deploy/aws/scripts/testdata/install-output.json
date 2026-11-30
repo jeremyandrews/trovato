@@ -1,0 +1,41 @@
+{
+  "name": "trovato",
+  "region": "eu-south-1",
+  "profile": "launch",
+  "vpc_cidr": "10.40.0.0/16",
+  "load_balancer_cidr": "10.40.0.0/18",
+  "trusted_proxies": "10.40.0.0/18,173.245.48.0/20,2400:cb00::/32",
+  "web_replicas": { "min": 3, "max": 6 },
+  "cluster_name": "trovato",
+  "node_role_name": "trovato-eks-node",
+  "database_address": "trovato.abcdefghijkl.eu-south-1.rds.amazonaws.com",
+  "database_master_secret_arn": "arn:aws:secretsmanager:eu-south-1:111122223333:secret:rds!db-0000-AbCdEf",
+  "cache_endpoint": "master.trovato.abcdef.eus1.cache.amazonaws.com",
+  "cache_replication_group_id": "trovato",
+  "alb_security_group_id": "sg-0123456789abcdef0",
+  "efs_id": "fs-0123456789abcdef0",
+  "dba_reader_role_arn": "arn:aws:iam::111122223333:role/trovato-secrets-dba",
+  "shared_secret_names": { "mail": "trovato/shared/mail", "redis": "trovato/shared/redis" },
+  "smtp_user_name": "trovato-ses-smtp",
+  "sites": {
+    "trovato-rs": {
+      "hostnames": ["trovato.rs", "www.trovato.rs"],
+      "mail_domain": "trovato.rs",
+      "redis_db": 0,
+      "bucket": "trovato-trovato-rs-files-111122223333",
+      "replica_bucket": "trovato-trovato-rs-files-replica-111122223333",
+      "secrets_reader_role": "arn:aws:iam::111122223333:role/trovato-secrets-trovato-rs",
+      "secret_names": {
+        "app-keys": "trovato/trovato-rs/app-keys",
+        "cloudflare": "trovato/trovato-rs/cloudflare",
+        "db-app": "trovato/trovato-rs/db-app",
+        "db-migrate": "trovato/trovato-rs/db-migrate",
+        "stripe": "trovato/trovato-rs/stripe"
+      },
+      "repository_url": "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/trovato-rs",
+      "efs_access_point_id": "fsap-0123456789abcdef0",
+      "certificate_arn": "arn:aws:acm:eu-south-1:111122223333:certificate/00000000-0000-0000-0000-000000000000",
+      "certificate_validation": []
+    }
+  }
+}

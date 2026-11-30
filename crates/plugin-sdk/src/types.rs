@@ -1603,8 +1603,14 @@ pub struct TimerInput {
 pub struct UserSummary {
     /// The user's id (a UUID).
     pub id: String,
-    /// The user's name, as shown on the site.
+    /// The account's login name. Never changes meaning: use `display_name`
+    /// to show a person's name to a reader.
     pub name: String,
+    /// The name to show a reader in place of `name`, when the account set
+    /// one. Empty when not set; a plugin that needs a shown name falls back
+    /// to `name` itself, as the kernel's own reader-facing pages do.
+    #[serde(default)]
+    pub display_name: String,
     /// `"active"` or `"blocked"`.
     pub status: String,
     /// The user's timezone, if they set one.

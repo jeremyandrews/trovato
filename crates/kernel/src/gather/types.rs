@@ -1067,13 +1067,76 @@ pub struct GatherQuery {
 /// both kinds of listing, not just one.
 pub const RECORD_GATHER_BASELINE_PERMISSION: &str = "access content";
 
+/// A kernel or plugin table a gather may read as its base besides `item` and a
+/// registered record type (B331): the tables behind the shipped admin
+/// listings (`core.url_aliases`, `comment_admin_list`, and so on).
+///
+/// Each is read only by a viewer holding `permission`, the one its own admin
+/// screen takes, whatever the definition declares. A declared permission is
+/// required as well, never instead. These rows have no item access of their
+/// own (a pending comment is not an unpublished item), so this permission is
+/// the whole grant, as a plugin's allowlist is for its own tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatherEntityTable {
+    /// The table a definition names in `base_table`.
+    pub table: &'static str,
+    /// The permission a viewer needs to read it.
+    pub permission: &'static str,
+    /// Whether the table has a `stage_id` column. A table without one is read
+    /// whole, whatever the definition's `stage_aware` says, as a plugin's own
+    /// table is.
+    pub staged: bool,
+}
+
+/// Every [`GatherEntityTable`]. `GATHER_DENIED_TABLES` still wins over this list.
+pub const GATHER_ENTITY_TABLES: &[GatherEntityTable] = &[
+    GatherEntityTable {
+        table: "comment",
+        permission: "administer comments",
+        staged: false,
+    },
+    GatherEntityTable {
+        table: "url_alias",
+        // What `/admin/structure/aliases` takes.
+        permission: "administer site",
+        staged: true,
+    },
+    GatherEntityTable {
+        table: "category",
+        permission: "administer categories",
+        staged: false,
+    },
+    GatherEntityTable {
+        table: "redirect",
+        permission: "administer redirects",
+        staged: false,
+    },
+    GatherEntityTable {
+        table: "audit_log",
+        permission: "view audit log",
+        staged: false,
+    },
+];
+
+/// The [`GatherEntityTable`] a definition reads, if its base is one.
+pub fn gather_entity_table(definition: &QueryDefinition) -> Option<&'static GatherEntityTable> {
+    if definition.record_type.is_some() {
+        return None;
+    }
+    GATHER_ENTITY_TABLES
+        .iter()
+        .find(|entity| entity.table == definition.base_table)
+}
+
 impl GatherQuery {
     /// The permission a viewer must hold to run this gather, if any.
     ///
     /// The declared `definition.access.permission` when there is one; otherwise
-    /// [`RECORD_GATHER_BASELINE_PERMISSION`] for a gather that does not read
-    /// the `item` table; otherwise none. A blank declared permission counts as
-    /// none declared.
+    /// the table's own permission for a [`GatherEntityTable`];
+    /// otherwise [`RECORD_GATHER_BASELINE_PERMISSION`] for a gather that does
+    /// not read the `item` table; otherwise none. A blank declared permission
+    /// counts as none declared. An entity table's permission is also enforced
+    /// when the gather runs, so a declared one adds to it and never replaces it.
     pub fn required_permission(&self) -> Option<&str> {
         let declared = self
             .definition
@@ -1082,7 +1145,8 @@ impl GatherQuery {
             .and_then(|access| access.permission.as_deref())
             .map(str::trim)
             .filter(|permission| !permission.is_empty());
-        declared.or_else(|| {
+        let entity = gather_entity_table(&self.definition).map(|entity| entity.permission);
+        declared.or(entity).or_else(|| {
             let reads_items =
                 self.definition.record_type.is_none() && self.definition.base_table == "item";
             (!reads_items).then_some(RECORD_GATHER_BASELINE_PERMISSION)
@@ -1237,6 +1301,28 @@ mod tests {
             q.required_permission(),
             Some(RECORD_GATHER_BASELINE_PERMISSION)
         );
+    }
+
+    #[test]
+    fn an_entity_table_gather_requires_its_admin_permission() {
+        for (table, permission) in [
+            ("comment", "administer comments"),
+            ("url_alias", "administer site"),
+            ("category", "administer categories"),
+            ("redirect", "administer redirects"),
+            ("audit_log", "view audit log"),
+        ] {
+            let q = gather(serde_json::json!({"base_table": table}));
+            assert_eq!(q.required_permission(), Some(permission), "{table}");
+        }
+        assert_eq!(GATHER_ENTITY_TABLES.len(), 5);
+        // A declared one is what the page asks for; the table's own is
+        // enforced again when the gather runs.
+        let q = gather(serde_json::json!({
+            "base_table": "comment",
+            "access": {"permission": "view moderation"}
+        }));
+        assert_eq!(q.required_permission(), Some("view moderation"));
     }
 
     #[test]

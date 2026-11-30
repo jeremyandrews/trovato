@@ -1344,7 +1344,7 @@ async fn update_comment_notifying(
             .await
             .ok()
             .flatten()
-            .map(|u| u.name);
+            .map(|u| u.shown_name().to_string());
         ctx = comment_mail_context(state, &item, commenter.as_deref()).await;
     }
     match (state.email(), ctx) {

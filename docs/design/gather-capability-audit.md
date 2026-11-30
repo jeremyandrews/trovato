@@ -215,24 +215,55 @@ a base.
 
 This reaches real, already-registered gathers, not a hypothetical:
 
-| query_id | file:line | `base_table` | Outcome |
-|---|---|---|---|
-| `core.url_aliases` | `gather_service.rs:2810-2840` | `url_alias` | refused by `check_base_table` |
-| `core.comment_list` | `gather_service.rs:2787-2809` | `comment` | refused by `check_base_table` |
-| `comment_admin_list` | `plugins/trovato_comments/migrations/001_seed_gather_queries.sql:6-10` | `comment` | refused by `check_base_table` |
-| `category_admin_list` | `plugins/trovato_categories/migrations/001_seed_gather_queries.sql:6-10` | `category` | refused by `check_base_table` |
-| `redirect_admin_list` | `plugins/trovato_redirects/migrations/002_gather_queries.sql` | `redirect` | refused by `check_base_table` |
-| `audit_log_admin` | `plugins/trovato_audit_log/migrations/002_gather_queries.sql` | `audit_log` | refused by `check_base_table` |
+| query_id | file:line | `base_table` | Outcome on Part 1 | Now (Part 2) |
+|---|---|---|---|---|
+| `core.url_aliases` | `gather_service.rs:2810-2840` | `url_alias` | refused by `check_base_table` | fixed: `administer site` |
+| `core.comment_list` | `gather_service.rs:2787-2809` | `comment` | refused by `check_base_table` | fixed: `administer comments` |
+| `comment_admin_list` | `plugins/trovato_comments/migrations/001_seed_gather_queries.sql:6-10` | `comment` | refused by `check_base_table` | fixed: `administer comments` |
+| `category_admin_list` | `plugins/trovato_categories/migrations/001_seed_gather_queries.sql:6-10` | `category` | refused by `check_base_table` | fixed: `administer categories` |
+| `redirect_admin_list` | `plugins/trovato_redirects/migrations/002_gather_queries.sql` | `redirect` | refused by `check_base_table` | fixed: `administer redirects` |
+| `audit_log_admin` | `plugins/trovato_audit_log/migrations/002_gather_queries.sql` | `audit_log` | refused by `check_base_table` | fixed: `view audit log` |
+
+**Fixed in Part 2.** `GATHER_ENTITY_TABLES` (`gather/types.rs`) names these
+five tables, each with the permission its own admin screen takes.
+`check_base_table` accepts one only for a viewer holding that permission,
+when the gather runs (so includes and tiles are gated too, and a declared
+weaker permission cannot replace it), and never joined to `item` or
+`item_translation`. The rows skip the item access pass and the row
+`url`/`author` enrichment, as a plugin's own table does, and a table with no
+`stage_id` is read whole whatever `stage_aware` says, as `host::query`
+already does for a plugin's own table, so the four seeds needed no
+migration. Two things the original sketch below missed: the plugin seeds
+declare no permission, so a gather over `comment` fell back to the
+`access content` baseline, and simply widening `check_base_table` would
+have published the moderation queue (and the audit log's IP addresses) to
+every visitor; and an entity base joining `item` would have read item titles
+and fields past item access. Proven in
+`crates/kernel/tests/gather_entity_table_test.rs`
+(`a_declared_permission_does_not_replace_the_tables_own`,
+`an_entity_table_may_not_join_item`,
+`a_stage_aware_definition_over_an_unstaged_table_reads_it_whole`,
+`every_seeded_admin_listing_runs_for_an_administrator`); the two B331 tests
+that recorded the defect in `gather_capability_audit_test.rs` are gone with
+it. Query count: 0 before (refused before any query), 2 after (the SQL count
+and the page window), the same as a plugin's own table.
+
+A public "recent comments" listing is still not possible: it would need each
+comment's item to pass item access, a second access path. It is a follow up
+(§5), not part of this fix.
 
 Reproduced directly (no plugin fixture needed; `comment` and `category` are
-kernel tables) in `gather_capability_audit_test.rs::b331_a_non_item_base_table_is_refused_even_when_safe`.
+kernel tables) in Part 1's
+`gather_capability_audit_test.rs::b331_a_non_item_base_table_is_refused_even_when_safe`;
+since Part 2, `gather_entity_table_test.rs::every_seeded_admin_listing_runs_for_an_administrator`.
 
 A second, independent defect sits right behind the first and would surface
 the moment `check_base_table` is widened: **none of the four plugin-seeded
 migrations above set `"stage_aware": false`**, and it defaults to `true`
 (`types.rs:71`, `#[serde(default = "default_true")]`). `comment` and
-`category` have no `stage_id` column at all. `gather_capability_audit_test.rs::b331_the_stage_aware_default_would_break_these_tables_too`
-builds the SQL `GatherQueryBuilder` emits for `category_admin_list`'s own
+`category` have no `stage_id` column at all. Part 1's
+`gather_capability_audit_test.rs::b331_the_stage_aware_default_would_break_these_tables_too`
+built the SQL `GatherQueryBuilder` emits for `category_admin_list`'s own
 definition shape and runs it directly: it references `stage_id` and Postgres
 refuses it outright. A fix that only widens `check_base_table` trades one
 500 for another; both must move together.
@@ -299,6 +330,13 @@ or more than one new host function:
   `gather_admin.rs`) rather than the kernel path the rest of this series
   touches, and fixing it well means adding the missing controls, not just
   stopping the silent drop — a larger, separately-scoped change.
+- **A public comment listing** (found in Part 2). Comments are now readable
+  by Gather only behind `administer comments`. A "recent comments" block for
+  visitors needs each comment's item to pass item access (and the comment
+  its own `status`), a second access path over a non-item table. Sketch: a
+  `comment` base whose rows run through `fetch_access_filtered` keyed on
+  `item_id` instead of `id`, with `status = 1` pushed down for viewers
+  without `administer comments`.
 - **`core.roles`/`core.content_types`** (§3's parenthetical). Left broken on
   purpose: `role` is correctly denylist-adjacent, and `content_type` names a
   table that does not exist. Fixing either is either a security question
@@ -311,7 +349,7 @@ Ordered by how many ordinary sites hit it, broken first:
 
 | Rank | Gap | What a site does today instead | Smallest kernel fix | Query cost | Security surface | Belongs in Gather? |
 |---|---|---|---|---|---|---|
-| 1 (broken) | B331: `check_base_table` refuses safe non-item admin-entity tables (§3) | Nothing — the registered gather 500s; `comment_admin_list`/`category_admin_list`/`core.url_aliases` are unusable | Add a short, explicit allowlist of kernel/plugin entity tables (`comment`, `url_alias`, `category`, `redirect`, `audit_log`) to `check_base_table`'s `None` arm, routed through the no-item-access-pass path already used for a plugin's own base; fix the four migrations to set `stage_aware: false` | 2 queries (count + window), same shape as a record gather or a plugin's own base — unchanged from what these gathers already cost when they ran at all | No new capability: every table added was already a trusted `GATHER_JOIN_TABLES` member or a plain non-secret kernel/plugin table; `GATHER_DENIED_TABLES` still wins over the new allowlist; each gather's own `GatherAccess.permission` gate is untouched | Yes — squarely Gather's existing job |
+| 1 (broken, **fixed in Part 2**) | B331: `check_base_table` refuses safe non-item admin-entity tables (§3) | Nothing: the registered gather 500s; `comment_admin_list`/`category_admin_list`/`core.url_aliases` are unusable | Done: `GATHER_ENTITY_TABLES` (`comment`, `url_alias`, `category`, `redirect`, `audit_log`) accepted by `check_base_table`, routed through the no-item-access-pass path a plugin's own base uses; an unstaged table read whole | 2 queries (count + window), the same as a plugin's own base | Each table read only with its admin screen's permission, enforced when the gather runs (a declared permission adds to it); no join to `item`/`item_translation`; `GATHER_DENIED_TABLES` still wins | Yes: squarely Gather's existing job |
 | 2 (missing) | Row 7/17: no row-level file URL/alt enrichment, and relationships cannot join on a JSONB field at all | A site either shows no image, or a template reaches into `/files/` by hand-building a path from an id it cannot resolve | A new `resolve_row_files` pass mirroring `resolve_row_authors`: for a gather's declared `FieldType::File` fields, batch one `managed_file_refs` + one `servable_files` call for every file named across the whole page, inject `{id,url,filename,mime,alt}` next to the bare id | 2 queries for the whole page, not per row — same shape `ItemService::referenced_files` already costs for one item | Reuses the existing `servable_files` access check verbatim; no new exposure versus the item page | Yes — same pattern as `resolve_row_authors`, no new query-language feature |
 | 3 (broken) | §4: the admin builder destroys exposed-filter metadata on save | A site avoids the admin builder for any gather with an exposed filter, editing `gather_query.definition` directly instead | Out of scope this series (§5) | — | — | Admin-interface surface, not the kernel path |
 | 4 (missing) | Row 22: no exposed sort | A site ships one gather per sort order, or lives with a fixed order | Out of scope this series (§5): `QuerySort.exposed`/`exposed_label` + `resolve_exposed_sorts` | — | — | Yes, but sized for its own series |
@@ -321,10 +359,10 @@ Ordered by how many ordinary sites hit it, broken first:
 
 ## 7. What this series fixes, in order
 
-1. **B331** (rank 1): widen `check_base_table` and correct the four
-   migrations' `stage_aware`. Fixes `core.url_aliases`, `core.comment_list`,
-   `comment_admin_list`, `category_admin_list`, `redirect_admin_list`,
-   `audit_log_admin`.
+1. **B331** (rank 1, done in Part 2): widen `check_base_table`, behind each
+   table's admin permission, reading an unstaged table whole. Fixes
+   `core.url_aliases`, `core.comment_list`, `comment_admin_list`,
+   `category_admin_list`, `redirect_admin_list`, `audit_log_admin`.
 2. **Row 7/17** (rank 2): `resolve_row_files`, the batched image/file
    enrichment.
 3. **Last pull request**: document every works-but-undocumented row (§2) in
