@@ -319,15 +319,23 @@ fn saving_has_page_off_recomputes_vectors_and_queues_pagefind() {
             "has_page is now off"
         );
 
+        // The *stored* column, not a fresh call to `item_search_vector`: the
+        // function always reflects the type's current settings regardless of
+        // whether `reindex_bundle` ran, so asserting on it would pass even if
+        // the save handler's recompute call were deleted entirely. The stored
+        // column only changes when something writes it.
         let vector_empty: bool = sqlx::query_scalar(
-            "SELECT item_search_vector(id, type, title, fields) = ''::tsvector \
+            "SELECT search_vector IS NULL OR search_vector = ''::tsvector \
              FROM item WHERE id = $1",
         )
         .bind(item_id)
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert!(vector_empty, "the item's search vector is now empty");
+        assert!(
+            vector_empty,
+            "saving has_page off recomputed the item's stored search vector to empty"
+        );
 
         let queued: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM search_index_queue WHERE item_id = $1 AND reason = 'type_settings'",
