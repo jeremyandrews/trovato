@@ -1037,6 +1037,11 @@ impl ItemService {
                 self.save_translation(new_item.id, &language, &title, &fields, user)
                     .await?;
             }
+            // A copied translation is otherwise invisible to the cache drop
+            // and `tap_item_update` dispatch every other translation write
+            // gets (`Self::translate`): a plugin that reindexes on item
+            // update would never hear about it.
+            self.translation_written(&new_item, user).await?;
         }
 
         Ok(new_item)

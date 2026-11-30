@@ -31,7 +31,9 @@ fn admin(id: Uuid) -> UserContext {
 
 /// A fresh type of this test's own: a body field and a single-value File
 /// field, so a clone test can prove a file reference is pointed at and not
-/// duplicated.
+/// duplicated. `promote_default`/`sticky_default` are both on, the opposite
+/// of a source item's own explicit `0`/`0`, so a clone test can tell "took
+/// the type's default" apart from "copied the source's own value".
 async fn fresh_type(app: &TestApp) -> String {
     let name = format!("b306clone_{}", &Uuid::now_v7().simple().to_string()[20..]);
     let fields = vec![
@@ -44,7 +46,11 @@ async fn fresh_type(app: &TestApp) -> String {
             &name,
             "Clone probe",
             Some("item clone fixture"),
-            serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+            serde_json::json!({
+                "fields": serde_json::to_value(&fields).unwrap(),
+                "promote_default": true,
+                "sticky_default": true,
+            }),
         )
         .await
         .expect("create the fixture type");
@@ -170,6 +176,11 @@ fn clone_copies_fields_and_file_reference_as_an_unpublished_draft() {
             Some(&serde_json::json!({ "value": "Original body" })),
             "fields are deep-copied"
         );
+        // The source was created with promote=0, sticky=0; the type's own
+        // defaults are both on (see `fresh_type`). A clone takes the type's
+        // defaults, not whatever the source happened to carry.
+        assert_eq!(clone.promote, 1, "promote takes the type's default");
+        assert_eq!(clone.sticky, 1, "sticky takes the type's default");
 
         // The clone points at the same file, which is not duplicated.
         let clone_files = file_ids_of(app, clone.id).await;
@@ -182,26 +193,43 @@ fn clone_copies_fields_and_file_reference_as_an_unpublished_draft() {
                 .unwrap();
         assert_eq!(managed_count, 1, "no new file_managed row is created");
 
-        // No alias is copied from the source.
-        let source_alias: Option<String> =
-            sqlx::query_scalar("SELECT alias FROM url_alias WHERE source = $1")
-                .bind(format!("/item/{source_id}"))
+        // No alias is copied from the source: give the source a real alias
+        // directly (this fixture type has no pathauto pattern, so the create
+        // above did not give it one on its own) and check the clone has no
+        // row naming its own address as that alias's source.
+        let source_alias = format!("/b306clonealias-{}", Uuid::now_v7().simple());
+        sqlx::query(
+            "INSERT INTO url_alias (source, alias, language, stage_id, created) \
+             VALUES ($1, $2, 'en', $3, 0)",
+        )
+        .bind(format!("/item/{source_id}"))
+        .bind(&source_alias)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            let source_alias = source_alias.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE alias = $1")
+                    .bind(&source_alias)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+
+        let clone_has_same_alias: Option<String> =
+            sqlx::query_scalar("SELECT alias FROM url_alias WHERE alias = $1 AND source = $2")
+                .bind(&source_alias)
+                .bind(format!("/item/{}", clone.id))
                 .fetch_optional(&app.db)
                 .await
                 .unwrap();
-        if let Some(source_alias) = source_alias {
-            let clone_has_same_alias: Option<String> =
-                sqlx::query_scalar("SELECT alias FROM url_alias WHERE alias = $1 AND source = $2")
-                    .bind(&source_alias)
-                    .bind(format!("/item/{}", clone.id))
-                    .fetch_optional(&app.db)
-                    .await
-                    .unwrap();
-            assert!(
-                clone_has_same_alias.is_none(),
-                "the clone does not inherit the source's alias"
-            );
-        }
+        assert!(
+            clone_has_same_alias.is_none(),
+            "the clone does not inherit the source's alias"
+        );
     });
 }
 
