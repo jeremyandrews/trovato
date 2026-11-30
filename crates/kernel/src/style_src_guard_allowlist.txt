@@ -1,0 +1,7 @@
+# One path prefix per line, relative to the repository root. A file whose
+# path starts with one of these is skipped by
+# style_src_guard_tests::templates_and_scripts_carry_no_blocked_style.
+#
+# templates/email/: mail is never served under the kernel's CSP, and a mail
+# client needs the style inline to render at all (BL-68).
+templates/email/

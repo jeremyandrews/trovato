@@ -3,15 +3,15 @@
 {% block title %}{{ t(s="Delete my account") }}{% endblock %}
 
 {% block content %}
-<div style="max-width: 560px; margin: 60px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 1rem;">{{ t(s="Delete my account") }}</h1>
+<div class="account-page account-page--md">
+    <h1 class="account-page__title--md">{{ t(s="Delete my account") }}</h1>
 
     <p>{{ t(s="Before anything is deleted, prove it is you.") }}
     {{ t(s="A signed-in browser is not enough on its own: someone using your unlocked laptop has that.") }}</p>
 
     {# Only for an account with no password form to show it on. #}
     {% if error %}
-    <div style="background: #fee; border: 1px solid #c00; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;">
+    <div class="account-page__notice account-page__notice--mb account-page__notice--error">
         {{ error | escape }}
     </div>
     {% endif %}
@@ -27,13 +27,12 @@
     {% endif %}
 
     {% if has_passkey %}
-    {% if has_password %}<p style="margin-top: 1.5rem;">{{ t(s="Or verify with your passkey instead:") }}</p>{% endif %}
+    {% if has_password %}<p class="account-page__field-group--top">{{ t(s="Or verify with your passkey instead:") }}</p>{% endif %}
     <p>
-        <button type="button" id="delete-passkey-verify" class="button button--primary"
-                style="padding: 0.75rem 1.5rem; font-size: 1rem; cursor: pointer;">
+        <button type="button" id="delete-passkey-verify" class="button button--primary account-page__button--block">
             {{ t(s="Verify with my passkey") }}
         </button>
-        {% if not has_password %}<a href="{{ language_prefix }}/user/profile" style="margin-left: 1rem;">{{ t(s="Cancel") }}</a>{% endif %}
+        {% if not has_password %}<a href="{{ language_prefix }}/user/profile" class="account-page__button--gap">{{ t(s="Cancel") }}</a>{% endif %}
     </p>
     <p id="delete-passkey-status" role="status"></p>
     <noscript>
