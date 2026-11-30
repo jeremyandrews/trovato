@@ -51,10 +51,13 @@ async function getDefinition(page, id) {
   return body.definition;
 }
 
+/** Delete the query through its confirmation form, as an admin would. */
 async function deleteQuery(page, id) {
-  await page.goto(`/admin/gather/${id}/edit`);
-  const token = await page.locator('input[name=_token]').inputValue();
-  await page.request.post(`/admin/gather/${id}/delete`, { form: { _token: token } });
+  await page.goto(`/admin/gather/${id}/delete`);
+  await Promise.all([
+    page.waitForURL('**/admin/gather'),
+    page.locator('#gather_delete_form [type=submit]').click(),
+  ]);
 }
 
 function uniqueId(marker) {

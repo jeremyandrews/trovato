@@ -4,15 +4,29 @@
 //   node b279-screenshots.mjs
 //
 // Needs ADMIN_A11Y_BASE (default http://localhost:3199), ADMIN_A11Y_USER and
-// ADMIN_A11Y_PASSWORD, and a site seeded with `trovato generate` (two of its
-// blog posts, sharing a category tag, renamed to read as recipes so the
-// "related recipes" shape has something real to show, not an empty state).
+// ADMIN_A11Y_PASSWORD, and a site seeded with `trovato generate`
+// (scripts/seed-site.sh), and DATABASE_URL for it (psql, keg only on macOS:
+// /opt/homebrew/opt/libpq/bin). Its blog posts carry generated tags. The
+// builder's preview runs without an item or a URL, so "related recipes" and
+// "other articles" (shots 01 and 02) show the builder only; shot 05 is a
+// third gather, posts carrying either of two seeded tags, with its preview
+// listing the seeded posts it finds.
+import { execFileSync } from 'node:child_process';
 import { chromium } from 'playwright';
 
 const BASE = process.env.ADMIN_A11Y_BASE || 'http://localhost:3199';
 const USER = process.env.ADMIN_A11Y_USER || 'gen_admin';
 const PASSWORD = process.env.ADMIN_A11Y_PASSWORD || 'b279-local-admin-pass';
 const OUT = '../../docs/screenshots/B279';
+
+/** The two tags the most seeded blog posts carry. */
+function busiestTags() {
+  const sql = `select t from item, jsonb_array_elements_text(fields->'field_tags') t
+    where type = 'blog' group by t order by count(*) desc, t limit 2`;
+  return execFileSync('psql', [process.env.DATABASE_URL, '-Atc', sql], { encoding: 'utf8' })
+    .split('\n')
+    .filter(Boolean);
+}
 
 async function createQuery(page, id, label, filters) {
   const definition = {
@@ -22,11 +36,12 @@ async function createQuery(page, id, label, filters) {
   };
   const display = { format: 'list', items_per_page: 20 };
   await page.goto(`${BASE}/admin/gather/create`);
-  const csrfToken = await page.locator('input[name=_token]').inputValue();
+  const csrfToken = await page.locator('#gather-form input[name=_token]').inputValue();
+  const formBuildId = await page.locator('#gather-form input[name=_form_build_id]').inputValue();
   const response = await page.request.post(`${BASE}/admin/gather/create`, {
     form: {
       _token: csrfToken,
-      _form_build_id: 'x',
+      _form_build_id: formBuildId,
       query_id: id,
       label,
       description: '',
@@ -35,6 +50,44 @@ async function createQuery(page, id, label, filters) {
     },
   });
   if (!response.ok()) throw new Error(`creating ${id} failed: ${await response.text()}`);
+}
+
+/** Delete each gather in `ids` that exists, through its delete form. */
+async function deleteQueries(page, ids) {
+  for (const id of ids) {
+    const response = await page.goto(`${BASE}/admin/gather/${id}/delete`);
+    if (!response || !response.ok()) continue;
+    await Promise.all([
+      page.waitForURL((u) => !u.pathname.endsWith('/delete')),
+      page.locator('main form [type=submit]').first().click(),
+    ]);
+  }
+}
+
+/**
+ * Show `select`'s options as an open list. A headless browser draws no
+ * native drop down, so the shot lists every option (option groups too) in
+ * place, scrolled into view, the current one highlighted.
+ */
+async function showOpen(select) {
+  await select.evaluate((el) => {
+    el.size = el.querySelectorAll('option, optgroup').length;
+  });
+  await select.focus();
+  await select.scrollIntoViewIfNeeded();
+}
+
+/** Put `select` back as a drop down after [`showOpen`]. */
+async function showClosed(select) {
+  await select.evaluate((el) => {
+    el.size = 0;
+  });
+}
+
+/** Press "Load preview" and wait until it has listed results. */
+async function loadPreview(page) {
+  await page.locator('#preview-btn').click();
+  await page.locator('#preview-results').locator('li, tr, a').first().waitFor({ timeout: 15000 });
 }
 
 async function main() {
@@ -52,6 +105,10 @@ async function main() {
 
   const otherArticlesId = 'b279.other_articles_screenshot';
   const relatedRecipesId = 'b279.related_recipes_screenshot';
+  const taggedPostsId = 'b279.tagged_posts_screenshot';
+  const ids = [otherArticlesId, relatedRecipesId, taggedPostsId];
+  // Left behind by an earlier run that stopped part way: remove them first.
+  await deleteQueries(page, ids);
   await createQuery(page, otherArticlesId, 'Other articles', [
     { field: 'type', operator: 'equals', value: 'blog' },
     { field: 'id', operator: 'not_equals', value: 'current_item' },
@@ -60,6 +117,11 @@ async function main() {
     { field: 'type', operator: 'equals', value: 'blog' },
     { field: 'id', operator: 'not_equals', value: 'current_item' },
     { field: 'fields.field_tags', operator: 'has_any_tag', value: { current_item_field: 'field_tags' } },
+  ]);
+
+  await createQuery(page, taggedPostsId, 'Posts with either tag', [
+    { field: 'type', operator: 'equals', value: 'blog' },
+    { field: 'fields.field_tags', operator: 'has_any_tag', value: busiestTags() },
   ]);
 
   // 01: the "Related recipes" gather, its tag filter showing "Has any of
@@ -77,32 +139,27 @@ async function main() {
   await page.goto(`${BASE}/admin/gather/${relatedRecipesId}/edit`);
   const tagRow = page.locator('.gather-block-row--filter').nth(2);
   const operatorSelect = tagRow.locator('select').nth(0);
-  await operatorSelect.focus();
-  await page.keyboard.press('Alt+ArrowDown');
-  await page.waitForTimeout(150);
+  await showOpen(operatorSelect);
   await page.screenshot({ path: `${OUT}/03-operator-menu-open.png` });
   console.log('Saved 03-operator-menu-open.png');
-  await page.keyboard.press('Escape');
+  await showClosed(operatorSelect);
 
   // 04: the value source menu open, on the same row.
   const sourceSelect = tagRow.locator('select').nth(1);
-  await sourceSelect.focus();
-  await page.keyboard.press('Alt+ArrowDown');
-  await page.waitForTimeout(150);
+  await showOpen(sourceSelect);
   await page.screenshot({ path: `${OUT}/04-value-source-menu-open.png` });
   console.log('Saved 04-value-source-menu-open.png');
-  await page.keyboard.press('Escape');
+  await showClosed(sourceSelect);
 
-  // 05: a full page shot of the builder.
+  // 05: a full page shot of the builder on "Posts with either tag", its
+  // preview loaded with the seeded posts.
+  await page.goto(`${BASE}/admin/gather/${taggedPostsId}/edit`);
+  await loadPreview(page);
   await page.screenshot({ path: `${OUT}/05-full-page.png`, fullPage: true });
   console.log('Saved 05-full-page.png');
 
   // Clean up the two gathers this script created.
-  for (const id of [otherArticlesId, relatedRecipesId]) {
-    await page.goto(`${BASE}/admin/gather/${id}/edit`);
-    const token = await page.locator('input[name=_token]').inputValue();
-    await page.request.post(`${BASE}/admin/gather/${id}/delete`, { form: { _token: token } });
-  }
+  await deleteQueries(page, ids);
 
   await browser.close();
 }
