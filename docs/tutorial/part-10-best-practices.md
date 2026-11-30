@@ -195,8 +195,10 @@ the same way. So leave `CACHE_TTL_ITEMS` at its default. Ritrovo's
 `docker-compose.demo.yml` sets it to 10 seconds for a gap this kernel has
 closed ([Part 8](part-08-production-ready.md)).
 
-**After writing behind the kernel's back, run `trovato cache clear`.** A row
-changed with `psql` bumps nothing, and the cached copy lives until its TTL.
+**Make every change through Trovato; if something else changed the database,
+run `trovato cache clear`.** A row changed outside the kernel (a backup
+restore, another program) bumps nothing, and the cached copy lives until its
+TTL.
 Items, users and categories default to 300 seconds
 (`CACHE_TTL_ITEMS`, `CACHE_TTL_USERS`, `CACHE_TTL_CATEGORIES`), and the other
 caches to `CACHE_TTL`, 60 (`CacheConfig::from_env` in

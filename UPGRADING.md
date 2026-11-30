@@ -29,7 +29,8 @@ Fine at any time (expand):
   (Postgres runs a file of several statements as one transaction block, where
   `CONCURRENTLY` fails), and without `IF NOT EXISTS`. A failed or cancelled
   build leaves an INVALID index under its name; the retry then fails on it
-  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand, then
+  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand (the name is in
+  the error), then
   `trovato migrate` again. (Plugin migrations always run in one transaction,
   so a plugin index on an existing table needs a contract marker. A `UNIQUE`
   index on an existing table is a new constraint and needs one too.)
@@ -798,9 +799,9 @@ the item API, a plugin or `config import`; a reverse proxy in front of uploads.
 records a `file_reference` row for every file id an existing item's File field
 holds (read from the item type's field definitions), then promotes every
 `Temporary` file that has a reference to `Permanent`. It is additive and safe to
-rerun. Reversing it means deleting the backfilled rows
-(`DELETE FROM file_reference` for the pairs it added); no data is lost either
-way, and promoted files simply stay.
+rerun, and nothing about it needs undoing by hand, even to roll back: the rows
+it adds only record references the items already held, and promoted files
+simply stay.
 
 Behaviour changes that follow: a file in a File field is now served to every
 viewer of a published item that references it (before, only to its uploader
