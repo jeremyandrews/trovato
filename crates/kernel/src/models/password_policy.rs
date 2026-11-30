@@ -99,6 +99,11 @@ impl PasswordPolicy {
         };
         let policy: Self =
             serde_json::from_value(value).context("the stored password policy does not decode")?;
+        // A maximum age is always saved with the moment it was switched on;
+        // without it, an account with no `pass_changed` would never expire.
+        if policy.max_age_days > 0 && policy.max_age_since.is_none() {
+            anyhow::bail!("the stored password policy has a maximum age but no start for it");
+        }
         Ok(Self {
             min_length: policy.min_length.clamp(MIN_LENGTH_FLOOR, MAX_LENGTH),
             ..policy

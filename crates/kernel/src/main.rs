@@ -1055,6 +1055,15 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             state.clone(),
             crate::middleware::track_session,
         ))
+        // The required-action gate (B351): inside language negotiation, so it
+        // judges the path with any language prefix stripped (`/it/user/password`
+        // is the change form too), and inside both authentication layers, so
+        // it reads the session the handler runs on (the ephemeral one an API
+        // token request without a signed-in cookie gets, which carries no
+        // flag; otherwise the cookie session, flags and all).
+        .layer(axum::middleware::from_fn(
+            crate::middleware::enforce_required_actions,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::negotiate_language,
@@ -1072,13 +1081,6 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::check_authenticated_rate_limit,
-        ))
-        // The required-action gate (B351): after both authentication layers,
-        // so it reads the session the handler runs on (the ephemeral one an
-        // API token request without a signed-in cookie gets, which carries
-        // no flag; otherwise the cookie session, flags and all).
-        .layer(axum::middleware::from_fn(
-            crate::middleware::enforce_required_actions,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

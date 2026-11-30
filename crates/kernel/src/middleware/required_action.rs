@@ -84,13 +84,11 @@ pub async fn enforce_required_actions(
         return next.run(request).await;
     }
 
-    let mut flags = Vec::with_capacity(REQUIRED_ACTIONS.len());
-    for action in REQUIRED_ACTIONS {
-        flags.push(flag_set(&session, action.key).await);
-    }
-    let path = request.uri().path();
-    if let Some(action) = blocking_action(REQUIRED_ACTIONS, &flags, request.method(), path) {
-        return refusal(path, request.headers(), action);
+    if let Some(action) = first_flagged(REQUIRED_ACTIONS, &session).await {
+        let path = request.uri().path();
+        if !own_page(action, request.method(), path) {
+            return refusal(path, request.headers(), action);
+        }
     }
 
     next.run(request).await
@@ -114,32 +112,42 @@ pub async fn password_change_required(session: &Session) -> bool {
     flag_set(session, SESSION_PASSWORD_CHANGE_REQUIRED).await
 }
 
-/// The action that refuses this request: the first of `actions` whose flag
-/// in `flags` (one per action, in the same order) is set, unless the request
-/// is that action's own page. `None` lets the request through.
-fn blocking_action<'a>(
+/// The first of `actions` (in order) whose flag the session holds, reading
+/// no flag past it.
+async fn first_flagged<'a>(
     actions: &'a [RequiredAction],
-    flags: &[bool],
-    method: &Method,
-    path: &str,
+    session: &Session,
 ) -> Option<&'a RequiredAction> {
-    let action = actions
-        .iter()
-        .zip(flags)
-        .find_map(|(action, set)| set.then_some(action))?;
-    let own_page = (method == Method::GET && path == action.view_page)
-        || (method == Method::POST && path == action.submit_page);
-    (!own_page).then_some(action)
+    for action in actions {
+        if flag_set(session, action.key).await {
+            return Some(action);
+        }
+    }
+    None
+}
+
+/// Whether the request is one of `action`'s own pages, the ones that clear
+/// it, which are all a session flagged for it may reach (besides
+/// [`always_exempt`]).
+fn own_page(action: &RequiredAction, method: &Method, path: &str) -> bool {
+    (method == Method::GET && path == action.view_page)
+        || (method == Method::POST && path == action.submit_page)
 }
 
 /// `303` to the page that would clear the action, for a browser; `403` for
 /// everyone else, including every `/api` caller whatever it sent as `Accept`.
 fn refusal(path: &str, headers: &HeaderMap, action: &RequiredAction) -> Response {
-    if !path.starts_with("/api") && wants_html(headers) {
+    if !is_api(path) && wants_html(headers) {
         Redirect::to(action.view_page).into_response()
     } else {
         AppError::forbidden(action.message).into_response()
     }
+}
+
+/// Whether `path` is in the API namespace: `/api` itself or under `/api/`,
+/// not a page whose address merely begins with those letters.
+fn is_api(path: &str) -> bool {
+    path == "/api" || path.starts_with("/api/")
 }
 
 /// Whether the request's `Accept` names `text/html`, a browser, as
@@ -192,26 +200,29 @@ mod tests {
         message: "second",
     };
 
-    #[test]
-    fn a_session_holding_two_flags_is_sent_to_the_first_and_can_clear_it() {
+    #[tokio::test]
+    async fn a_session_holding_two_flags_is_sent_to_the_first_and_can_clear_it() {
         let actions = [FIRST, SECOND];
-        let both = [true, true];
-        // Anywhere else goes to the first action.
-        let blocking = blocking_action(&actions, &both, &Method::GET, "/");
-        assert_eq!(blocking.map(|a| a.key), Some("first"));
-        // The first action's own pages are open, so it can be cleared.
-        assert!(blocking_action(&actions, &both, &Method::GET, "/first").is_none());
-        assert!(blocking_action(&actions, &both, &Method::POST, "/first/submit").is_none());
-        // The second action's pages are not open until the first is cleared.
-        let blocking = blocking_action(&actions, &both, &Method::GET, "/second");
-        assert_eq!(blocking.map(|a| a.key), Some("first"));
+        let session = Session::new(None, Arc::new(tower_sessions::MemoryStore::default()), None);
+        assert!(first_flagged(&actions, &session).await.is_none());
+
+        session.insert("first", true).await.unwrap();
+        session.insert("second", true).await.unwrap();
+        let first = first_flagged(&actions, &session).await.unwrap();
+        assert_eq!(first.key, "first");
+        // The first action's own pages are open, so it can be cleared; the
+        // second action's are not until it is.
+        assert!(own_page(first, &Method::GET, "/first"));
+        assert!(own_page(first, &Method::POST, "/first/submit"));
+        assert!(!own_page(first, &Method::GET, "/second"));
+        assert!(!own_page(first, &Method::POST, "/first"));
+
         // Once the first is cleared, the second takes over.
-        let second_only = [false, true];
-        let blocking = blocking_action(&actions, &second_only, &Method::GET, "/first");
-        assert_eq!(blocking.map(|a| a.key), Some("second"));
-        assert!(blocking_action(&actions, &second_only, &Method::GET, "/second").is_none());
-        // Neither flag: nothing blocks.
-        assert!(blocking_action(&actions, &[false, false], &Method::GET, "/").is_none());
+        session.remove::<bool>("first").await.unwrap();
+        let second = first_flagged(&actions, &session).await.unwrap();
+        assert_eq!(second.key, "second");
+        assert!(own_page(second, &Method::GET, "/second"));
+        assert!(!own_page(second, &Method::GET, "/first"));
     }
 
     fn browser() -> HeaderMap {

@@ -264,7 +264,14 @@ async fn login_form_submit(
         }
         Err(e) => {
             let errors = [crate::form::ValidationError::form(e.message())];
-            render_login_page(&state, &session, &errors, None, destination.as_deref()).await
+            let mut page =
+                render_login_page(&state, &session, &errors, None, destination.as_deref()).await;
+            // A server failure (an unreadable policy, a flag that could not
+            // be stored) is answered as one, not as a refused password.
+            if matches!(e, LoginError::Internal(_)) {
+                *page.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            }
+            page
         }
     }
 }
@@ -2273,9 +2280,11 @@ async fn password_change(
 
     if let Err(msg) = validate_password(&state, new_password).await {
         errors.push(msg);
-    } else if current_proved && user.verify_password(new_password) {
-        // Checked against the stored hash: the same credential would stay
-        // valid while its age, and any forced change it owes, started over.
+    } else if current_proved && new_password == current_password {
+        // `current_password` was just verified against the stored hash, so
+        // equal to it is equal to the stored credential, with no second
+        // Argon2 run: the same credential would stay valid while its age,
+        // and any forced change it owes, started over.
         errors.push("The new password must be different from the current one.".to_string());
     }
 

@@ -514,6 +514,11 @@ impl TestApp {
                 state.clone(),
                 trovato_kernel::middleware::track_session,
             ))
+            // The required-action gate (B351), inside language negotiation
+            // and both authentication layers as in `main.rs`.
+            .layer(axum::middleware::from_fn(
+                trovato_kernel::middleware::enforce_required_actions,
+            ))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 trovato_kernel::middleware::negotiate_language,
@@ -533,13 +538,6 @@ impl TestApp {
         } else {
             router
         };
-        let router = router
-            // The required-action gate (B351), after both authentication
-            // layers as in `main.rs`, so it reads the session the handler
-            // runs on.
-            .layer(axum::middleware::from_fn(
-                trovato_kernel::middleware::enforce_required_actions,
-            ));
         let router = router
             // `Authorization: Bearer <api-token>` authentication, as in
             // production. Absent here until K1, which made the difference

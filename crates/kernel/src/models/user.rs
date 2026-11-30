@@ -422,7 +422,9 @@ impl User {
     /// Store `hashed` (from [`hash_password`], made before the caller's
     /// transaction began) as the account's password, on `conn`, and record
     /// `pass_changed` as now: the password policy's maximum age runs from
-    /// here (`PasswordPolicy::expired`).
+    /// here (`PasswordPolicy::expired`). With `same_password` (the caller
+    /// found it is the password the account already had, [`Self::has_password`])
+    /// `pass_changed` is left as it was: the same credential keeps its age.
     ///
     /// Returns whether the account had a password before, read in the same
     /// statement (from the row as last committed, locked as
@@ -432,15 +434,18 @@ impl User {
         executor: E,
         id: Uuid,
         hashed: &str,
+        same_password: bool,
     ) -> Result<Option<bool>> {
         sqlx::query_scalar(
-            "UPDATE users SET pass = $1, pass_changed = NOW() \
+            "UPDATE users SET pass = $1, \
+             pass_changed = CASE WHEN $3 THEN users.pass_changed ELSE NOW() END \
              FROM (SELECT id, pass <> '' AS had_password FROM users WHERE id = $2 FOR UPDATE) \
              AS before \
              WHERE users.id = before.id RETURNING before.had_password",
         )
         .bind(hashed)
         .bind(id)
+        .bind(same_password)
         .fetch_optional(executor)
         .await
         .context("failed to update password")
@@ -712,18 +717,37 @@ impl User {
 
     /// Verify a password against this user's hash.
     pub fn verify_password(&self, password: &str) -> bool {
-        if self.pass.is_empty() {
-            return false;
-        }
-
-        let Ok(parsed_hash) = PasswordHash::new(&self.pass) else {
-            return false;
-        };
-
-        argon2_instance()
-            .verify_password(password.as_bytes(), &parsed_hash)
-            .is_ok()
+        verify_against(&self.pass, password)
     }
+
+    /// Whether `password` is the password account `id` already has, checked
+    /// against its stored hash. `false` for no such account or no password.
+    ///
+    /// Asked before storing a password, so that storing the same one again
+    /// does not renew its age (`pass_changed`): a password the policy found
+    /// expired stays expired until it is actually replaced.
+    pub(crate) async fn has_password(pool: &PgPool, id: Uuid, password: &str) -> Result<bool> {
+        let stored: Option<String> = sqlx::query_scalar("SELECT pass FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to read the stored password")?;
+        Ok(stored.is_some_and(|hash| verify_against(&hash, password)))
+    }
+}
+
+/// Whether `password` matches the stored `hash`; never for an empty hash (an
+/// account with no password).
+fn verify_against(hash: &str, password: &str) -> bool {
+    if hash.is_empty() {
+        return false;
+    }
+    let Ok(parsed_hash) = PasswordHash::new(hash) else {
+        return false;
+    };
+    argon2_instance()
+        .verify_password(password.as_bytes(), &parsed_hash)
+        .is_ok()
 }
 
 /// A password hash nobody's password matches, built once with the production

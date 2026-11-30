@@ -281,7 +281,8 @@ account's password past the maximum age lands on the profile page's password
 change form with a notice, whatever page it asked for, and no other page is
 reachable until the password is changed (a browser is redirected there; an
 API or JSON caller gets a 403). The new password must differ from the
-expired one.
+expired one, and setting the same password again by any other path (a reset,
+recovery, an administrator, the command line) does not renew its age.
 
 ### Rate Limits
 

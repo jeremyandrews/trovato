@@ -1055,6 +1055,13 @@ async fn edit_user_submit(
         let hashed = new_password
             .map(crate::models::user::hash_password)
             .transpose()?;
+        // Setting the password the account already has keeps its age.
+        let same_password = match new_password {
+            Some(password) => {
+                crate::models::User::has_password(state.db(), user_id, password).await?
+            }
+            None => false,
+        };
         let plan =
             plan_role_membership(&state, &current_user, user_id, false, &submitted_roles).await?;
         let mut tx = state.db().begin().await?;
@@ -1070,7 +1077,14 @@ async fn edit_user_submit(
             Some(hashed) => {
                 state
                     .users()
-                    .update_password_in(&mut tx, user_id, &hashed, &user_ctx, "admin")
+                    .update_password_in(
+                        &mut tx,
+                        user_id,
+                        &hashed,
+                        same_password,
+                        &user_ctx,
+                        "admin",
+                    )
                     .await?
             }
             None => false,

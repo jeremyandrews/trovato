@@ -87,8 +87,11 @@ pub async fn reset_password_offline(pool: &PgPool, user_id: Uuid, password: &str
     // Hash before BEGIN: Argon2 takes a while, and a pooled connection must
     // not sit idle in a transaction meanwhile.
     let hashed = crate::models::user::hash_password(password)?;
+    let same_password = User::has_password(pool, user_id, password).await?;
     let mut tx = pool.begin().await?;
-    let Some(had_password) = User::replace_password(&mut *tx, user_id, &hashed).await? else {
+    let Some(had_password) =
+        User::replace_password(&mut *tx, user_id, &hashed, same_password).await?
+    else {
         return Ok(false);
     };
     audit
@@ -662,9 +665,10 @@ impl UserService {
         // Hash before BEGIN: Argon2 takes a while, and a pooled connection
         // must not sit idle in a transaction meanwhile.
         let hashed = crate::models::user::hash_password(new_password)?;
+        let same_password = User::has_password(&self.inner.pool, id, new_password).await?;
         let mut tx = self.inner.pool.begin().await?;
         if !self
-            .update_password_in(&mut tx, id, &hashed, acting_user, via)
+            .update_password_in(&mut tx, id, &hashed, same_password, acting_user, via)
             .await?
         {
             return Ok(false);
@@ -682,7 +686,9 @@ impl UserService {
 
     /// Store `hashed` (from `hash_password`, made before `tx` began) as the
     /// account's password on `tx`, the caller's transaction, writing
-    /// `password.set` or `password.changed` there. Returns whether there was
+    /// `password.set` or `password.changed` there. `same_password` says it is
+    /// the password the account already had (`User::has_password`), which
+    /// keeps that password's age rather than renewing it. Returns whether there was
     /// such an account; the caller calls [`Self::password_updated`] once `tx`
     /// has committed.
     pub(crate) async fn update_password_in(
@@ -690,10 +696,13 @@ impl UserService {
         tx: &mut sqlx::PgConnection,
         id: Uuid,
         hashed: &str,
+        same_password: bool,
         acting_user: &UserContext,
         via: &str,
     ) -> Result<bool> {
-        let Some(had_password) = User::replace_password(&mut *tx, id, hashed).await? else {
+        let Some(had_password) =
+            User::replace_password(&mut *tx, id, hashed, same_password).await?
+        else {
             return Ok(false);
         };
         let actor = actor_of(acting_user);

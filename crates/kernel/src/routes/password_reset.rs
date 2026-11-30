@@ -383,6 +383,7 @@ async fn render_set_page(
     let status = if valid {
         let viewer = super::helpers::get_user_context(session, state).await;
         let min_length = super::helpers::password_minlength(state).await;
+        context.insert("password_min_length", &min_length);
         match super::admin_form::render_as(
             state,
             session,
