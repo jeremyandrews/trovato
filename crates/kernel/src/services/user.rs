@@ -148,6 +148,22 @@ pub(crate) fn account_created_event(
         .detail("by", by)
 }
 
+/// `account.deleted`, as [`UserService::delete`] writes it, for a path that
+/// writes the account's own delete in its own transaction and queues this
+/// for after commit (`import`'s `delete` record): `subject`, not `user`,
+/// since the row is gone by the time this is written; `actor_decided` for
+/// the same reason `UserService::delete` sets it, so nothing fills an actor
+/// back in from a since-erased id; no reattribution counts, because the
+/// caller refuses the delete rather than reattribute anything.
+pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
+    SecurityEvent::new(SecurityEventKind::AccountDeleted)
+        .subject(&user_id.to_string())
+        .actor_decided()
+        .detail("by", "operator")
+        .detail("items_reattributed", 0)
+        .detail("comments_reattributed", 0)
+}
+
 /// An account [`UserService::update_in`] changed: the account as it is now,
 /// and its event fields as they were, for [`UserService::updated`].
 pub(crate) struct AccountUpdate {

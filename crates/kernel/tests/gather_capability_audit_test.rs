@@ -733,8 +733,13 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             )
             .await
             .expect("the filter executes; it is simply useless, not an error");
+        // The definition carries no sort, so the two rows can come back in
+        // either order; it is the set that matters here, not which one is
+        // first (unlike the tests above that name their own row order).
+        let mut got = titles(&result.items);
+        got.sort();
         assert_eq!(
-            titles(&result.items),
+            got,
             vec![format!("{marker} in-2020"), format!("{marker} in-2021")],
             "`created >= 2020` (the year number, not an epoch second) matches \
              both fixture years — the definition grammar has no way to turn a \
@@ -861,104 +866,4 @@ fn the_shipped_tile_template_prints_the_configured_empty_text() {
         !html.contains("tile-gather__item"),
         "no row markup is printed for an empty result: {html}"
     );
-}
-
-// ---------------------------------------------------------------------------
-// B331 (broken): an admin entity listing over a non-item kernel table.
-// ---------------------------------------------------------------------------
-
-/// B331: `/gather/core.url_aliases` and `/gather/comment_admin_list` answer
-/// 500 ("base table is not a content table"). `check_base_table`
-/// (`gather_service.rs`) accepts only `base_table == "item"` or a resolved
-/// `record_type` — every other base, however safe (`comment`, `url_alias`,
-/// `category` are kernel tables with no secret column, already trusted as
-/// join targets or `GATHER_JOIN_TABLES` members), is refused outright. This
-/// reproduces the defect directly against `comment`, a plain kernel table
-/// with no plugin involved, so the fix does not depend on a plugin fixture.
-#[test]
-fn b331_a_non_item_base_table_is_refused_even_when_safe() {
-    run_test(async {
-        let app = shared_app().await;
-        let definition = QueryDefinition {
-            base_table: "comment".to_string(),
-            stage_aware: false,
-            ..Default::default()
-        };
-        let error = run_raw(app, &definition)
-            .await
-            .expect_err("a non-item, non-record base table is refused");
-        assert!(
-            format!("{error:#}").contains("is not a content table"),
-            "got: {error:#}"
-        );
-    });
-}
-
-/// B331 continued: `check_base_table` is not the only thing standing between
-/// `comment_admin_list`/`category_admin_list` and a working listing. Neither
-/// migration sets `stage_aware: false` (it defaults to `true`), and `comment`
-/// and `category` have no `stage_id` column at all. This builds the SQL
-/// `GatherQueryBuilder` would actually emit for `category_admin_list`'s own
-/// definition shape — bypassing `check_base_table` the way the builder itself
-/// does, to isolate this second, independent defect — and runs it against the
-/// real database: a fix that only widens `check_base_table` and leaves
-/// `stage_aware` untouched trades one 500 for another.
-#[test]
-fn b331_the_stage_aware_default_would_break_these_tables_too() {
-    run_test(async {
-        let app = shared_app().await;
-        let definition: QueryDefinition = serde_json::from_value(serde_json::json!({
-            "base_table": "category",
-            "sorts": [{"field": "weight", "direction": "asc", "nulls": null}]
-        }))
-        .expect("definition parses");
-        assert!(
-            definition.stage_aware,
-            "the plugin migration's JSON never sets stage_aware, so it defaults to true"
-        );
-
-        let sql = trovato_kernel::gather::GatherQueryBuilder::new(definition, LIVE_STAGE_ID)
-            .with_viewer(Some(admin()))
-            .build(1, 10);
-        assert!(
-            sql.contains("stage_id"),
-            "the emitted SQL filters by stage_id even though `category` has no such column: {sql}"
-        );
-
-        let error = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .fetch_all(&app.db)
-            .await
-            .expect_err("category has no stage_id column");
-        assert!(
-            format!("{error}").to_lowercase().contains("stage_id"),
-            "got: {error}"
-        );
-    });
-}
-
-/// Runs `definition` exactly as a registered site gather would (not a
-/// plugin's own table), to reproduce what `/gather/{query_id}` actually does.
-async fn run_raw(
-    app: &TestApp,
-    definition: &QueryDefinition,
-) -> anyhow::Result<trovato_kernel::gather::GatherResult> {
-    let ctx = QueryContext {
-        current_user_id: None,
-        viewer: Some(admin()),
-        url_args: HashMap::new(),
-        current_item_id: None,
-        current_item_fields: None,
-        language: None,
-    };
-    app.state
-        .gather()
-        .execute_definition(
-            definition,
-            &display(),
-            1,
-            HashMap::new(),
-            LIVE_STAGE_ID,
-            &ctx,
-        )
-        .await
 }

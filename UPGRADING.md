@@ -98,6 +98,19 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Search needs `access content` and counts only what it shows
+
+**Who is affected:** visitors holding `search content` without
+`access content`, now refused search; and a non-superuser who searched
+internal stages, or their own unpublished items opened by a type-specific
+permission or a plugin such as the blog plugin. See
+[docs/admin-permissions.md](docs/admin-permissions.md#search).
+
+**How to find out.** Look for roles holding `search content` but not
+`access content`. The stock `anonymous user` and `authenticated user` roles
+hold both. Blog authors who should keep finding their own drafts in search
+need `view own unpublished content` on their role.
+
 ### Edge caching headers (B303): private by default, public opt-in
 
 **Who is affected:** every deployment, for the private half; only one that

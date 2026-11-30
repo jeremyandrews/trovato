@@ -1329,9 +1329,19 @@ impl GatherService {
         if !validation_errors.is_empty() {
             anyhow::bail!("Query validation failed: {}", validation_errors.join("; "));
         }
-        if !scope.own_base {
-            self.check_base_table(definition)?;
-        }
+        let viewer = context
+            .viewer
+            .clone()
+            .unwrap_or_else(UserContext::anonymous);
+        let entity = if scope.own_base {
+            None
+        } else {
+            self.check_base_table(definition, &viewer)?
+        };
+        // An entity table's rows (B331) are read like a plugin's own table: no
+        // item access pass, no row URL or author, the permission
+        // `check_base_table` checks being the whole grant.
+        let plain_rows = scope.own_base || entity.is_some();
 
         // The gather's own page size, or the site's when it names none
         // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE).
@@ -1349,9 +1359,14 @@ impl GatherService {
         }
 
         // Apply exposed filters
-        let resolved_definition = self
+        let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
             .await?;
+        // A table with no stages is read whole, as a plugin's own table is
+        // (`host::query`): its definition need not say `"stage_aware": false`.
+        if entity.is_some_and(|entity| !entity.staged) {
+            resolved_definition.stage_aware = false;
+        }
 
         // Resolve contextual values (CurrentUser, CurrentTime, UrlArg,
         // CurrentItem/CurrentItemField).
@@ -1369,7 +1384,7 @@ impl GatherService {
 
         // Resolve `url` filters to the items they name, for the stages and
         // language this read is made in. A plugin's own table has no URLs.
-        let mut resolved_definition = if scope.own_base {
+        let mut resolved_definition = if plain_rows {
             resolved_definition
         } else {
             self.resolve_url_filters(resolved_definition, stage_ids, context)
@@ -1469,25 +1484,20 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total =
-            if record_ctx.is_some() || self.item_access.get().is_none() || scope.own_base {
-                let count_sql = builder.build_count();
-                let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .context("failed to execute count query")?;
-                Some(total.max(0) as u64)
-            } else {
-                None
-            };
+        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+            let count_sql = builder.build_count();
+            let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .fetch_one(&mut *tx)
+                .await
+                .context("failed to execute count query")?;
+            Some(total.max(0) as u64)
+        } else {
+            None
+        };
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
-        let viewer = context
-            .viewer
-            .clone()
-            .unwrap_or_else(UserContext::anonymous);
-        let (mut rows, access_capped, visible_total) = if scope.own_base {
+        let (mut rows, access_capped, visible_total) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
@@ -1534,7 +1544,7 @@ impl GatherService {
         // Give every row the address it is actually read at. Records have no
         // `/item/` address, and neither does a plugin's own table, so this is for
         // Item gathers only.
-        if record_ctx.is_none() && !scope.own_base {
+        if record_ctx.is_none() && !plain_rows {
             self.resolve_row_urls(&mut rows, stage_ids, context).await;
             self.resolve_row_authors(&mut rows, &viewer).await;
         }
@@ -3194,7 +3204,37 @@ impl GatherService {
     /// a non-item base table produced no rows only by accident: the item access
     /// pass drops a row without a `type` column, which says nothing about a
     /// table that happens to have one.
-    fn check_base_table(&self, definition: &QueryDefinition) -> Result<()> {
+    ///
+    /// A [`GatherEntityTable`](super::types::GatherEntityTable) is the third
+    /// kind (B331), returned when it is the base: read only by a `viewer`
+    /// holding its permission, and never joined to `item` or
+    /// `item_translation`, since its rows skip the item access pass that would
+    /// filter what such a join reads.
+    fn check_base_table(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<Option<&'static super::types::GatherEntityTable>> {
+        if let Some(entity) = super::types::gather_entity_table(definition) {
+            if let Some(rel) = definition
+                .relationships
+                .iter()
+                .find(|rel| matches!(rel.target_table.as_str(), "item" | "item_translation"))
+            {
+                anyhow::bail!(
+                    "Query validation failed: a gather over '{}' may not join '{}'",
+                    entity.table,
+                    rel.target_table
+                );
+            }
+            if !viewer.can(entity.permission) {
+                return Err(anyhow::Error::new(access::denied(
+                    viewer,
+                    entity.permission,
+                )));
+            }
+            return Ok(Some(entity));
+        }
         match definition.record_type.as_deref() {
             Some(record_name) => {
                 let table = self
@@ -3207,16 +3247,16 @@ impl GatherService {
                         "Query validation failed: record type '{record_name}' is stored in \
                          '{table}', which may not be read by a gather"
                     ),
-                    Some(_) => Ok(()),
+                    Some(_) => Ok(None),
                     None => anyhow::bail!(
                         "gather references unknown lightweight-record type '{record_name}'"
                     ),
                 }
             }
-            None if definition.base_table == "item" => Ok(()),
+            None if definition.base_table == "item" => Ok(None),
             None => anyhow::bail!(
                 "Query validation failed: base table '{}' is not a content table; a gather \
-                 reads 'item' or a registered record type",
+                 reads 'item', a registered record type, or an admin entity table",
                 definition.base_table
             ),
         }
