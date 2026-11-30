@@ -331,7 +331,8 @@ async fn list_moderated(
         .await
         .unwrap_or_default();
     let multiple_workflows = workflows.len() > 1;
-    let mut published_states: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut published_states: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let mut filter_options: Vec<(String, String)> = Vec::new();
     let mut seen_states = std::collections::HashSet::new();
     for workflow in &workflows {
@@ -403,8 +404,10 @@ async fn list_moderated(
         .collect();
     // The workflow of each distinct item type among the rows, for the
     // state's label: a row's `state` is a bare id, not tied to a workflow.
-    let mut type_workflows: std::collections::HashMap<String, crate::content::moderation::ModerationWorkflow> =
-        std::collections::HashMap::new();
+    let mut type_workflows: std::collections::HashMap<
+        String,
+        crate::content::moderation::ModerationWorkflow,
+    > = std::collections::HashMap::new();
     for r in &rows {
         if !type_workflows.contains_key(&r.item_type)
             && let Some(workflow) = state.items().moderation_workflow(&r.item_type).await

@@ -2278,7 +2278,12 @@ async fn preview_revision(
     context.insert("item_title", &item.title);
     context.insert(
         "revision",
-        &revision_summary(revision, &authors, item.current_revision_id, workflow.as_ref()),
+        &revision_summary(
+            revision,
+            &authors,
+            item.current_revision_id,
+            workflow.as_ref(),
+        ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("fields_html", &fields_html);
@@ -2369,7 +2374,12 @@ async fn latest_version(
     context.insert("item_title", &item.title);
     context.insert(
         "revision",
-        &revision_summary(&revision, &authors, item.current_revision_id, workflow.as_ref()),
+        &revision_summary(
+            &revision,
+            &authors,
+            item.current_revision_id,
+            workflow.as_ref(),
+        ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
     context.insert("latest_state", &latest_state);
@@ -2582,7 +2592,12 @@ async fn confirm_delete_revision(
 
     let authors = revision_authors(&state, &revisions).await;
     let workflow = state.items().moderation_workflow(&item.item_type).await;
-    let summary = revision_summary(revision, &authors, item.current_revision_id, workflow.as_ref());
+    let summary = revision_summary(
+        revision,
+        &authors,
+        item.current_revision_id,
+        workflow.as_ref(),
+    );
     let path = format!("/item/{id}/revisions/{rev_id}/delete");
     // The buttons are markup in the pipeline form: its action is outside
     // `/admin`, so the form renders with the site's form templates, whose
