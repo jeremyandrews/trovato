@@ -36,8 +36,8 @@ User types query
     +-> Stage 3: Result Merging & Re-ranking (client-side)
     |        +-> Deduplicate, apply ranking signals, reorder display
     |
-    +-> Stage 4: AI Summary (server-side, ~2s, streamed via SSE)
-             +-> Synthesized answer streams above results
+    +-> Stage 4: AI Summary (server-side, ~2s, plain JSON response)
+             +-> Synthesized answer appears above results
 ```
 
 ### Stage 1: Pagefind (Client-Side Instant Search)
@@ -107,7 +107,7 @@ These signals are multiplicative. The formula runs entirely client-side -- it's 
 
 ### Stage 4: AI Summary Generation
 
-The top N results (with excerpts) go to the server. An `ai_request(operation: Chat)` call synthesizes a summary answer. This streams back via SSE (Server-Sent Events) -- the same infrastructure the chatbot Tile uses (Story 31.7) -- appearing word-by-word above the result list.
+The top N results' URLs go to the server; it resolves each one to an item and reads only what the calling viewer may see. An `ai_request(operation: Chat)` call synthesizes a summary answer from that server built context, returned as a plain JSON response, not streamed.
 
 **Prompt engineering matters:**
 
@@ -116,7 +116,7 @@ The top N results (with excerpts) go to the server. An `ai_request(operation: Ch
 - Acknowledge when the results don't actually answer the question (don't hallucinate)
 - Include the user's original query in the prompt for relevance
 
-**Conversational follow-up:** After the initial summary, the user can ask follow-up questions. The system extracts keywords from the follow-up, runs additional Pagefind searches for newly relevant content, merges with original context, and generates a response that builds on the previous answer. This uses the same SSE streaming and conversation history as the chatbot Tile from Story 31.7.
+**Conversational follow-up:** After the initial summary, the user can ask follow-up questions. The system extracts keywords from the follow-up, runs additional Pagefind searches for newly relevant content, and sends their URLs alongside the conversation history so the server can build a response that builds on the previous answer from content it resolves and access checks itself, returned as plain JSON, not streamed.
 
 **Sentiment analysis:** Each interaction carries a signal. Follow-up phrasing reveals satisfaction, confusion, or unmet needs. A fast, cheap model classifies sentiment asynchronously. The classifications feed into analytics -- high "unsatisfied" rates on a topic flag content gaps, "confused" responses flag clarity problems. This runs async; users never wait for it.
 
@@ -348,8 +348,8 @@ The architecture splits responsibility between the `trovato_search` WASM plugin 
 | Query expansion endpoint | `tap_menu` -> `/api/v1/search/expand` | Calls `ai_request(operation: Chat)`, returns expanded terms as JSON |
 | Expansion cache | KV store or in-memory cache | Same query -> same expansion. Configurable TTL. |
 | Re-ranking config | `SearchSettings` in `site_config` (see "Search Settings (as built)") | Admin UI at `/admin/config/search` |
-| AI summary endpoint | `tap_menu` -> `/api/v1/search/summarize` | SSE streaming via `ai_request(operation: Chat)` |
-| Conversational follow-up | Session-scoped history on summary endpoint | Reuses chatbot SSE infrastructure (Story 31.7) |
+| AI summary endpoint | `tap_menu` -> `/api/v1/search/summarize` | Plain JSON via `ai_request(operation: Chat)`, context built from server-resolved result URLs |
+| Conversational follow-up | Session-scoped history on summary endpoint | Plain JSON; messages are query/answer text, search context travels as result URLs |
 | Sentiment classification | Async `ai_request()` post-response | Fast model, fire-and-forget to analytics |
 | tsvector fallback | Existing Gather search | Activated when Pagefind unavailable or for server-side consumers |
 
@@ -409,7 +409,7 @@ Server search needs `search content` and `access content` ([admin-permissions.md
 AI search endpoints use the existing Tower rate-limiting middleware. Recommended defaults:
 
 - Query expansion: 30 requests/minute per IP (fast, cached)
-- AI summary: 10 requests/minute per IP (expensive, streamed)
+- AI summary: 10 requests/minute per IP (expensive)
 - Follow-up: 5 requests/minute per IP (most expensive, context-heavy)
 
 Token budgets from Story 31.3 apply to all search-related AI operations.
@@ -545,7 +545,7 @@ The [AI Core](ai-integration.md) provides what Stages 2-4 depend on:
 
 - Provider registry and the `ai_request()` host function, required for query expansion and summary generation
 - Token budgets, which apply to all search AI operations
-- The chatbot tile with SSE streaming, which shares infrastructure with search summaries
+- The chatbot tile with SSE streaming (a separate feature; search summaries answer plain JSON)
 - The `VectorStore` trait plus pgvector, the upgrade path beyond query expansion
 
 The tutorial teaches query expansion first because it's simpler and demonstrates the AI subsystem without introducing pgvector. Embeddings become an optional "going further" section.
@@ -567,7 +567,7 @@ The tutorial teaches query expansion first because it's simpler and demonstrates
 - Priority pages configuration
 
 **Phase 3: AI summaries & conversation** (requires Phase 2)
-- SSE streaming summaries
+- JSON summaries, built from server-resolved results
 - Conversational follow-up
 - Sentiment classification
 - Analytics integration

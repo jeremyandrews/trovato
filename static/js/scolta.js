@@ -336,7 +336,6 @@
       </div>`;
 
     const topN = results.slice(0, CONFIG.AI_SUMMARY_TOP_N);
-    const context = buildLLMContext(topN);
     const resultRefs = toResultRefs(topN);
 
     try {
@@ -356,9 +355,11 @@
         summaryEl.className = "scolta-ai-summary";
         const formatted = formatSummary(data.summary);
 
-        const userContext = `Search query: ${fullQuery}\n\nSearch result excerpts:\n${context}`;
+        // The server builds its own context from `results` on every call; the
+        // conversation this script keeps is the query and the answer only, no
+        // client-built excerpt text (see `toResultRefs`).
         conversationMessages = [
-          { role: 'user', content: userContext },
+          { role: 'user', content: fullQuery },
           { role: 'assistant', content: data.summary },
         ];
 
@@ -439,29 +440,9 @@
       });
   }
 
-  function stripHtml(text) {
-    return htmlToText(text);
-  }
-
   // Convert machine_name type to display label: "conference" → "Conference"
   function formatTypeName(t) {
     return t.replace(/_/g, " ").replace(/\b\w/g, function (c) { return c.toUpperCase(); });
-  }
-
-  // Build LLM context string from an array of scored results.
-  // Top 2 results get full page content for depth; remaining get excerpts.
-  function buildLLMContext(results) {
-    const CONFIG = getConfig();
-    return results.map((r, i) => {
-      const title = r.data.meta?.title || "Untitled";
-      const url = r.data.meta?.url || "";
-      const useFullContent = i < 2;
-      const text = useFullContent
-        ? stripHtml(r.data.content || r.data.excerpt || "")
-        : stripHtml(r.data.excerpt || "");
-      const trimmed = text.substring(0, CONFIG.AI_SUMMARY_MAX_CHARS);
-      return `[${i + 1}] ${title}\n${url}\n${trimmed}`;
-    }).join("\n\n");
   }
 
   // What the server actually needs to build its own context: the result

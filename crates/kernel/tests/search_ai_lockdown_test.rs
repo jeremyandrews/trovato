@@ -25,7 +25,7 @@ use axum::routing::post;
 use common::{TestApp, run_test, shared_app};
 use serde_json::Value;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, SiteConfig};
+use trovato_kernel::models::{CreateItem, CreateUrlAlias, SiteConfig, UrlAlias};
 use trovato_kernel::routes::api_search::{ResultRef, build_results_context};
 use trovato_kernel::search::SearchSettings;
 use trovato_kernel::services::ai_token_budget::{DEFAULT_ANONYMOUS_TOKEN_LIMIT, UsageLogEntry};
@@ -382,17 +382,80 @@ fn context_drops_a_field_the_viewer_may_not_see() {
     });
 }
 
+/// `resolve_result_url` tries `/item/<uuid>` first and falls back to the URL
+/// alias lookup; Pagefind's `meta.url` is usually an alias, not a raw item
+/// path, so this branch is the common case in production, not a corner case.
+#[test]
+fn summarize_resolves_a_result_url_through_its_alias() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(LOCK.lock().await);
+        let (base_url, stub) = serve_stub().await;
+        configure(app, &base_url, SearchSettings::default()).await;
+        // An explicit, unlimited anonymous budget for this provider: this test
+        // is about URL resolution, not budgets, and must not be sensitive to
+        // however much usage another test in this file already logged against
+        // the shared default anonymous cap under the same provider id.
+        SiteConfig::set(
+            &app.db,
+            "ai_token_budgets",
+            serde_json::json!({
+                "period": "monthly",
+                "action_on_limit": "deny",
+                "defaults": {PROVIDER: {"anonymous user": 0}},
+            }),
+        )
+        .await
+        .unwrap();
+
+        let tag = format!("b282alias{}", Uuid::now_v7().simple());
+        let title = format!("{tag} aliased conference");
+        let id = make_conference(app, &title, true, "aliased body text").await;
+        let alias_path = format!("/{tag}");
+        UrlAlias::create(
+            &app.db,
+            CreateUrlAlias {
+                source: format!("/item/{id}"),
+                alias: alias_path.clone(),
+                language: None,
+                stage_id: None,
+            },
+        )
+        .await
+        .expect("create alias");
+
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/summarize",
+            serde_json::json!({"query": "conference", "results": [{"url": alias_path}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let captured = stub.captured_bodies();
+        let sent_the_title = captured.iter().any(|b| b.to_string().contains(&title));
+        assert!(
+            sent_the_title,
+            "a result named only by its alias must still resolve to the item and reach the provider: {captured:?}"
+        );
+    });
+}
+
 // =============================================================================
 // (c) Follow-up roles and the turn cap.
 // =============================================================================
 
 /// A role outside `user`/`assistant` used to be forwarded into the prompt
 /// unvalidated, and uncounted against the turn cap. It is refused outright
-/// now.
+/// now, before the provider is ever reached.
 #[test]
 fn followup_refuses_a_role_outside_user_or_assistant() {
     run_test(async {
         let app = shared_app().await;
+        common::hold_until_cleanup(LOCK.lock().await);
+        let (base_url, stub) = serve_stub().await;
+        configure(app, &base_url, SearchSettings::default()).await;
+
         let (status, body) = post_json(
             app,
             "/api/v1/search/followup",
@@ -401,6 +464,49 @@ fn followup_refuses_a_role_outside_user_or_assistant() {
             ]}),
         )
         .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            stub.captured_bodies().is_empty(),
+            "an invalid role must be refused before the provider is ever called: {:?}",
+            stub.captured_bodies()
+        );
+    });
+}
+
+/// Role matching is case-insensitive by design (`is_user_role`/
+/// `is_assistant_role`): a legitimate client that happens to send `User` or
+/// `Assistant` must not be refused, and a `User` turn must still count
+/// against the turn cap.
+#[test]
+fn followup_accepts_roles_regardless_of_case() {
+    run_test(async {
+        let app = shared_app().await;
+        let turn =
+            |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
+
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({"messages": [turn("User", "first question")]}),
+        )
+        .await;
+        assert_ne!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a differently-cased \"User\" role must be accepted: {body}"
+        );
+
+        // Five "User"/"Assistant" turns (over the default cap of three
+        // follow-ups) must still be refused: case-insensitive matching must
+        // not create a second way to dodge the turn cap.
+        let over = serde_json::json!({"messages": [
+            turn("User", "first"), turn("Assistant", "answer"),
+            turn("USER", "second"), turn("ASSISTANT", "answer"),
+            turn("user", "third"), turn("assistant", "answer"),
+            turn("User", "fourth"), turn("Assistant", "answer"),
+            turn("User", "fifth"),
+        ]});
+        let (status, body) = post_json(app, "/api/v1/search/followup", over).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     });
 }
