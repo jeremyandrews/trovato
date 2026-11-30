@@ -818,7 +818,7 @@ pub async fn import_config_with_env(
     );
 
     // Phase 2: resolve every reference the set makes, before writing anything.
-    validate_references(storage, pool, &parsed, &mut failures).await;
+    validate_references(storage, pool, &mut parsed, &mut failures).await;
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
@@ -976,7 +976,7 @@ pub async fn import_config_with_env(
 async fn validate_references(
     storage: &dyn ConfigStorage,
     pool: &PgPool,
-    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     let known_categories: HashSet<String> = parsed
@@ -1086,36 +1086,79 @@ async fn validate_references(
     validate_menu_link_parents(storage, parsed, failures).await;
     validate_role_permissions(pool, parsed, failures).await;
     validate_workflow(pool, parsed, failures).await;
+    validate_item_type_fields(parsed, failures);
     validate_item_field_values(pool, parsed, failures).await;
 }
 
-/// Run every imported item through the field value check the item service
-/// runs on every write ([`crate::content::field_values::check_field_values`]):
-/// cardinality, and that a `CategoryReference` field holds tags of its
-/// category. Before the first write, so a refused value imports nothing.
+/// Refuse an imported item type whose field definitions the kernel cannot
+/// hold ([`crate::content::field_values::field_definition_problem`]), as the
+/// admin field form and a plugin's declaration are refused.
+fn validate_item_type_fields(
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let definitions: Vec<FieldDefinition> = item_type
+            .settings
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| serde_json::from_value(d.clone()).ok())
+            .collect();
+        for field in &definitions {
+            if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("field '{}': {problem}", field.field_name),
+                });
+            }
+        }
+    }
+}
+
+/// Put every imported item's field values in their canonical shape
+/// ([`crate::content::field_value::canonicalize_field_values`]: a
+/// Telephone's `e164`, a Link without its empty members), as every other
+/// write path does, then run them through the field value check the item
+/// service runs on every write
+/// ([`crate::content::field_values::check_field_values`]): cardinality, and
+/// that a `CategoryReference` field holds tags of its category. Before the
+/// first write, so a refused value imports nothing, and what is written is
+/// what passed.
 ///
 /// A type and a tag count when they are in the set or already in the
 /// database; the set wins, as it is what the import is about to write. One
 /// query for the types the set does not carry and one for the tags.
 async fn validate_item_field_values(
     pool: &PgPool,
-    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    parsed: &mut BTreeMap<String, Vec<ParsedEntity>>,
     failures: &mut Vec<ConfigImportFailure>,
 ) {
     use crate::content::field_values;
 
-    let items: Vec<(&ParsedEntity, &ConfigItem)> = parsed
+    let item_types: Vec<String> = parsed
         .get(entity_types::ITEM)
         .into_iter()
         .flatten()
         .filter_map(|pe| match &pe.entity {
-            ConfigEntity::Item(item) => Some((pe, item)),
+            ConfigEntity::Item(item) => Some(item.item_type.clone()),
             _ => None,
         })
         .collect();
-    if items.is_empty() {
+    if item_types.is_empty() {
         return;
     }
+    let Some(first_filename) = parsed
+        .get(entity_types::ITEM)
+        .and_then(|items| items.first())
+        .map(|pe| pe.filename.clone())
+    else {
+        return;
+    };
 
     let parse_fields = |fields: Option<&serde_json::Value>| -> Vec<FieldDefinition> {
         fields
@@ -1132,9 +1175,8 @@ async fn validate_item_field_values(
         .filter_map(|pe| pe.entity.as_item_type())
         .map(|t| (t.type_name.clone(), parse_fields(t.settings.get("fields"))))
         .collect();
-    let missing: Vec<String> = items
-        .iter()
-        .map(|(_, item)| item.item_type.clone())
+    let missing: Vec<String> = item_types
+        .into_iter()
         .filter(|t| !definitions.contains_key(t))
         .collect::<HashSet<_>>()
         .into_iter()
@@ -1153,13 +1195,31 @@ async fn validate_item_field_values(
             ),
             Err(e) => {
                 failures.push(ConfigImportFailure {
-                    filename: items[0].0.filename.clone(),
+                    filename: first_filename,
                     error: format!("failed to read the item types the items use: {e}"),
                 });
                 return;
             }
         }
     }
+
+    for pe in parsed.get_mut(entity_types::ITEM).into_iter().flatten() {
+        if let ConfigEntity::Item(item) = &mut pe.entity
+            && let Some(defs) = definitions.get(&item.item_type)
+        {
+            crate::content::field_value::canonicalize_field_values(&mut item.fields, defs, None);
+        }
+    }
+
+    let items: Vec<(&ParsedEntity, &ConfigItem)> = parsed
+        .get(entity_types::ITEM)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Item(item) => Some((pe, item)),
+            _ => None,
+        })
+        .collect();
 
     let mut categories: HashMap<Uuid, String> = parsed
         .get(entity_types::TAG)

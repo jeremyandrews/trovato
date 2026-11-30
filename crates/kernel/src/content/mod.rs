@@ -53,4 +53,4 @@ pub use item_service::{
 };
 pub use page_meta::PageMeta;
 pub use record_type::{RecordTypeDef, RecordTypeLoadError, RecordTypeRegistry};
-pub use type_registry::{AddFieldError, ContentTypeRegistry, CreateContentTypeError};
+pub use type_registry::{AddFieldError, ContentTypeRegistry, CreateContentTypeError, FieldEdit};

@@ -239,37 +239,37 @@ pub fn is_valid_link_uri(uri: &str) -> bool {
 /// that only has the settings JSON (the search export, reading an item
 /// type's stored field list) can call it too.
 pub fn list_options(settings: &Value) -> Vec<(String, String)> {
+    list_option_refs(settings)
+        .map(|(key, label)| (key.to_string(), label.to_string()))
+        .collect()
+}
+
+/// [`list_options`] borrowed from `settings`, for a lookup that needs one
+/// key or label and has no reason to copy every option to find it.
+fn list_option_refs(settings: &Value) -> impl Iterator<Item = (&str, &str)> {
     settings
         .get("allowed_values")
         .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|v| {
-                    let key = v.get("key")?.as_str()?.to_string();
-                    let label = v
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| key.clone(), str::to_string);
-                    Some((key, label))
-                })
-                .collect()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let key = v.get("key")?.as_str()?;
+            let label = v.get("label").and_then(Value::as_str).unwrap_or(key);
+            Some((key, label))
         })
-        .unwrap_or_default()
 }
 
 /// Whether `key` is one of `field`'s allowed values: the one place a List
 /// write is judged against its allowed keys.
 pub fn is_valid_list_key(field: &FieldDefinition, key: &str) -> bool {
-    list_options(&field.settings).iter().any(|(k, _)| k == key)
+    list_option_refs(&field.settings).any(|(k, _)| k == key)
 }
 
 /// The label shown for a List field's stored `key`, or `None` when the key is
 /// no longer one of the field's allowed values.
-pub fn list_label_for(field: &FieldDefinition, key: &str) -> Option<String> {
-    list_options(&field.settings)
-        .into_iter()
-        .find(|(k, _)| k == key)
+pub fn list_label_for<'a>(field: &'a FieldDefinition, key: &str) -> Option<&'a str> {
+    list_option_refs(&field.settings)
+        .find(|(k, _)| *k == key)
         .map(|(_, label)| label)
 }
 
@@ -315,16 +315,18 @@ pub fn telephone_e164(entered: &str) -> Option<String> {
     Some(format!("+{digits}"))
 }
 
-/// The value-shape rule for a Link, List or Telephone field: the one place it
-/// is judged, called from the form parser ([`parse`] builds its own value, but
-/// uses the same predicates), the JSON check (`check_one`) and the one write
-/// check every path reaches
-/// ([`crate::content::field_values::check_field_values`]).
+/// The value-shape rule for a field whose stored value has a shape of its
+/// own to keep (Link, List, Telephone): the one place it is judged, and the
+/// one place that decides which kinds have such a rule; every other kind is
+/// valid here, and checked for its own shape by `check_one`. Called from the
+/// form parser ([`parse`] builds its own value, but uses the same
+/// predicates), the JSON check (`check_one`) and the one write check every
+/// path reaches ([`crate::content::field_values::check_field_values`]).
 ///
 /// `None` means the value is valid (null is always valid: it clears the
 /// field); `Some` is the refusal, without the field's label, which the caller
 /// prefixes.
-pub fn check_new_kind(field: &FieldDefinition, value: &Value) -> Option<String> {
+pub fn check_value_shape(field: &FieldDefinition, value: &Value) -> Option<String> {
     if value.is_null() {
         return None;
     }
@@ -389,15 +391,17 @@ pub fn check_new_kind(field: &FieldDefinition, value: &Value) -> Option<String> 
             }
             None
         }
+        // No shape of its own to keep beyond what `check_one` judges.
         _ => None,
     }
 }
 
-/// Fill `e164` on every `Telephone` value `fields` holds, before the write is
-/// checked: the one point every write path (`ItemService` create and update,
+/// Fill `e164` on every `Telephone` value `fields` holds, and drop the empty
+/// `title` and false `new_tab` members of every `Link` value, before the
+/// write is checked: the one point every write path (`ItemService` create and update,
 /// `trovato import`) passes a value through, so a caller that sends a bare
 /// string or `{"value": …}` with no `e164` gets the canonical object stored,
-/// and [`check_new_kind`] never sees a value it would otherwise refuse for a
+/// and [`check_value_shape`] never sees a value it would otherwise refuse for a
 /// missing `e164`. A field the write leaves unchanged (`previous` holds the
 /// same value) is left alone.
 pub fn canonicalize_field_values(
@@ -410,7 +414,7 @@ pub fn canonicalize_field_values(
     };
     for field in definitions
         .iter()
-        .filter(|f| matches!(f.field_type, FieldType::Telephone))
+        .filter(|f| matches!(f.field_type, FieldType::Telephone | FieldType::Link))
     {
         let name = &field.field_name;
         if previous.is_some_and(|p| p.get(name) == map.get(name)) {
@@ -419,13 +423,47 @@ pub fn canonicalize_field_values(
         let Some(value) = map.get_mut(name) else {
             continue;
         };
-        canonicalize_telephone_value(value);
+        if matches!(field.field_type, FieldType::Link) {
+            canonicalize_link_value(value);
+        } else {
+            canonicalize_telephone_value(value);
+        }
+    }
+}
+
+/// Canonicalise one Link value (or array of values) in place to the stored
+/// shape [`trovato_sdk::types::FieldType::Link`] documents: an empty or null
+/// `title` and a `new_tab` of `false` (or null) are dropped, as the form
+/// never writes them. Anything that is not an object is left for
+/// [`check_value_shape`] to refuse.
+fn canonicalize_link_value(value: &mut Value) {
+    match value {
+        Value::Array(values) => {
+            for v in values.iter_mut() {
+                canonicalize_link_value(v);
+            }
+        }
+        Value::Object(obj) => {
+            if obj
+                .get("title")
+                .is_some_and(|t| t.is_null() || t.as_str().is_some_and(str::is_empty))
+            {
+                obj.remove("title");
+            }
+            if obj
+                .get("new_tab")
+                .is_some_and(|t| t.is_null() || *t == Value::Bool(false))
+            {
+                obj.remove("new_tab");
+            }
+        }
+        _ => {}
     }
 }
 
 /// Canonicalise one Telephone value (or array of values) in place: a bare
 /// string or a `{"value": …}` object missing `e164` gets it filled in from
-/// [`telephone_e164`]; anything else is left for [`check_new_kind`] to refuse.
+/// [`telephone_e164`]; anything else is left for [`check_value_shape`] to refuse.
 fn canonicalize_telephone_value(value: &mut Value) {
     match value {
         Value::Array(values) => {
@@ -757,7 +795,7 @@ fn check_one(
         }
         FieldType::Text { .. } | FieldType::Date | FieldType::File => wrapped_scalar,
         FieldType::List | FieldType::Link | FieldType::Telephone => {
-            return check_new_kind(field, value)
+            return check_value_shape(field, value)
                 .map_or(Ok(()), |message| Err(format!("{label}: {message}")));
         }
         // `FieldType` is `#[non_exhaustive]`: an unknown kind takes a scalar.
@@ -981,28 +1019,29 @@ mod tests {
     #[test]
     fn a_link_field_checks_its_uri_title_and_new_tab() {
         let field = FieldDefinition::new("f", FieldType::Link).label("Link");
-        assert!(check_new_kind(&field, &json!(null)).is_none());
+        assert!(check_value_shape(&field, &json!(null)).is_none());
         assert!(
-            check_new_kind(
+            check_value_shape(
                 &field,
                 &json!({"uri": "https://example.org/", "title": "Site"})
             )
             .is_none()
         );
-        assert!(check_new_kind(&field, &json!({"uri": "javascript:alert(1)"})).is_some());
+        assert!(check_value_shape(&field, &json!({"uri": "javascript:alert(1)"})).is_some());
         assert!(
-            check_new_kind(&field, &json!({"uri": "/item/x", "title": "a".repeat(256)})).is_some()
+            check_value_shape(&field, &json!({"uri": "/item/x", "title": "a".repeat(256)}))
+                .is_some()
         );
         assert!(
-            check_new_kind(&field, &json!({"uri": "/item/x", "new_tab": "yes"})).is_some(),
+            check_value_shape(&field, &json!({"uri": "/item/x", "new_tab": "yes"})).is_some(),
             "new_tab must be a bool"
         );
         assert!(
-            check_new_kind(&field, &json!("https://example.org/")).is_some(),
+            check_value_shape(&field, &json!("https://example.org/")).is_some(),
             "a bare string is refused: every reader expects the {{\"uri\": ...}} object shape"
         );
         assert!(
-            check_new_kind(
+            check_value_shape(
                 &field,
                 &json!({"uri": "https://example.org/", "title": null})
             )
@@ -1027,13 +1066,13 @@ mod tests {
         );
         assert!(is_valid_list_key(&field, "gold"));
         assert!(!is_valid_list_key(&field, "platinum"));
-        assert_eq!(list_label_for(&field, "gold"), Some("Gold".to_string()));
+        assert_eq!(list_label_for(&field, "gold"), Some("Gold"));
         assert_eq!(list_label_for(&field, "platinum"), None);
 
-        assert!(check_new_kind(&field, &json!(null)).is_none());
-        assert!(check_new_kind(&field, &json!("gold")).is_none());
-        assert!(check_new_kind(&field, &json!("platinum")).is_some());
-        assert!(check_new_kind(&field, &json!(1)).is_some());
+        assert!(check_value_shape(&field, &json!(null)).is_none());
+        assert!(check_value_shape(&field, &json!("gold")).is_none());
+        assert!(check_value_shape(&field, &json!("platinum")).is_some());
+        assert!(check_value_shape(&field, &json!(1)).is_some());
     }
 
     // --- Telephone ----------------------------------------------------------
@@ -1062,24 +1101,43 @@ mod tests {
         assert!(!is_valid_telephone_text(""));
 
         let field = FieldDefinition::new("f", FieldType::Telephone).label("Tel");
-        assert!(check_new_kind(&field, &json!(null)).is_none());
-        assert!(check_new_kind(&field, &json!("+39 0583 123456")).is_none());
+        assert!(check_value_shape(&field, &json!(null)).is_none());
+        assert!(check_value_shape(&field, &json!("+39 0583 123456")).is_none());
         assert!(
-            check_new_kind(
+            check_value_shape(
                 &field,
                 &json!({"value": "+39 0583 123456", "e164": "+390583123456"})
             )
             .is_none()
         );
         assert!(
-            check_new_kind(
+            check_value_shape(
                 &field,
                 &json!({"value": "+39 0583 123456", "e164": "+10000000000"})
             )
             .is_some(),
             "a written e164 that disagrees with the function is refused"
         );
-        assert!(check_new_kind(&field, &json!("call me")).is_some());
+        assert!(check_value_shape(&field, &json!("call me")).is_some());
+    }
+
+    #[test]
+    fn canonicalize_drops_an_empty_link_title_and_a_false_new_tab() {
+        let defs = vec![FieldDefinition::new("l", FieldType::Link).label("Link")];
+        let mut fields = json!({ "l": {"uri": "/about", "title": "", "new_tab": false} });
+        canonicalize_field_values(&mut fields, &defs, None);
+        assert_eq!(fields["l"], json!({"uri": "/about"}));
+
+        let mut fields = json!({ "l": {"uri": "/about", "title": null, "new_tab": null} });
+        canonicalize_field_values(&mut fields, &defs, None);
+        assert_eq!(fields["l"], json!({"uri": "/about"}));
+
+        let mut fields = json!({ "l": {"uri": "/about", "title": "About", "new_tab": true} });
+        canonicalize_field_values(&mut fields, &defs, None);
+        assert_eq!(
+            fields["l"],
+            json!({"uri": "/about", "title": "About", "new_tab": true})
+        );
     }
 
     #[test]
