@@ -245,10 +245,12 @@ pub struct PasswordPolicyInput {
 /// `old_days` (which held `old_since`) to `new_days`.
 ///
 /// Set fresh the moment the rule switches on (`old_days` was `0`, `new_days`
-/// is not): every account's age is measured from here when it has no
-/// `pass_changed` of its own, so switching the rule on does not force every
-/// existing account to change at once. Left alone while already on — raising
-/// or lowering the number of days does not reset anyone's clock. Cleared when
+/// is not): an account with no `pass_changed` of its own (a password last set
+/// before the column existed) has its age measured from here, so switching
+/// the rule on does not expire those accounts at once. An account with a
+/// `pass_changed` is measured from that, whenever it was. Left alone while
+/// already on: raising or lowering the number of days does not reset anyone's
+/// clock. Cleared when
 /// switched off, so turning it on again later starts fresh rather than
 /// reusing a date from the last time it was on.
 pub fn resolve_since(

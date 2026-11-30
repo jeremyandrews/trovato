@@ -125,10 +125,9 @@ fn policy_form(values: &PolicyValues) -> crate::form::Form {
             FormElement::input("number")
                 .title("Maximum age, in days")
                 .description(
-                    "0 means no limit. Starts counting from when a password is set or \
-                     changed; turning this on does not force an existing password to expire \
-                     immediately, since it starts counting from today for every account whose \
-                     password predates this setting.",
+                    "0 means no limit. Counts from when the account's password was last set \
+                     or changed. An account with no recorded time (a password last set before \
+                     this site recorded one) counts from when this is switched on instead.",
                 )
                 .default_value(values.max_age_days.clone())
                 .attribute("min", "0")

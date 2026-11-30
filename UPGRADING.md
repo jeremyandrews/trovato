@@ -244,26 +244,30 @@ an administrator sets one. A set display name is shown to readers in place of
 the login name (item bylines, comments, feeds, "Logged in as"); the login name
 itself never changes and stays what signs an account in.
 
-### The password minimum now counts characters, and a maximum age starts counting when it is switched on
+### The password minimum now counts characters, and a maximum age can be set
 
-**Who is affected:** nobody who has not set a password policy. No action
-needed on upgrade.
+**Who is affected:** sites whose members set passwords in a script that uses
+more than one byte per character (most non Latin scripts, and accented
+letters). No action is needed on upgrade: existing passwords keep signing in,
+since the rule is checked only when a password is set.
 
-**What changed.** `users` gains `pass_changed TIMESTAMPTZ`, an expand
-migration, nullable with no backfill: nobody knows when an existing password
-was actually set, so every existing account's `pass_changed` is `NULL` until
-it next sets or changes a password. A new settings page,
-`/admin/config/people/security` (`administer site`), sets the site's password
-policy: minimum length, required character classes and a maximum age in
-days. The minimum length was always a fixed 12 to 128 characters; it is
-counted in characters now, not bytes, so a multi-byte password that used to
-be refused at 12 bytes is counted by how many characters it actually has.
+**What changed.** The fixed rule was 12 to 128 *bytes*. The site's password
+policy (`/admin/config/people/security`, `administer site`) now sets the
+minimum, 12 by default, and both limits count *characters*. A password of six
+two byte characters is 12 bytes, so it passed before and is refused now; a
+password of more than 128 bytes but at most 128 characters was refused before
+and is accepted now. The policy also offers required character classes and a
+maximum age in days, all off by default. It is stored as one site setting,
+`password_policy`.
 
-When a maximum age is set, it is counted from `pass_changed`, or, for an
-account with none, from the moment the maximum age was switched on, not
-from when the account's password was actually set. Turning the rule on
-therefore does not force every existing account to change its password at
-once.
+`users` gains `pass_changed TIMESTAMPTZ`, an expand migration, nullable with
+no backfill: nobody knows when an existing password was actually set, so every
+existing account's `pass_changed` is `NULL` until it next sets or changes a
+password. A maximum age counts from `pass_changed`. Only an account whose
+`pass_changed` is `NULL` counts from the moment the maximum age was switched
+on instead; an account that has changed its password since the upgrade counts
+from that change, and is expired at its next password sign in if that change
+is already older than the maximum age.
 
 ### `full_html` renders more markup than before
 

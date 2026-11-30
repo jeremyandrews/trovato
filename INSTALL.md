@@ -263,17 +263,25 @@ password must contain (lowercase, uppercase, digit, symbol, each off by
 default), and a maximum age in days (0, the default, means no limit). The
 policy is enforced everywhere a password is set: registration, a self-service
 password change, password reset, account recovery, the admin "Add user" and
-"Edit user" forms, and `trovato user reset-password`. `trovato generate` keeps
-its own fixed rule, since it runs before a site exists to hold a policy.
+"Edit user" forms, the installer, `trovato install` and
+`trovato user reset-password`, and every form that sets a password tells the
+browser the site's minimum. `trovato generate` keeps its own fixed rule, since
+it runs before a site exists to hold a policy. The policy is stored as one
+setting, `password_policy`; if it cannot be read, passwords and password sign
+ins are refused rather than checked against a weaker rule.
 
-A maximum age runs from when a password was last set or changed. Turning the
-rule on, or raising it from no limit, does not force every account to change
-at once: for an account whose password predates the rule being on, the age is
-counted from the moment the rule was switched on, not from when the password
-was actually set. A password login that finds the account's password past the
-maximum age lands on the profile page's password change form with a notice,
-and no other page is reachable until the password is changed (a browser is
-redirected there; an API or JSON caller gets a 403).
+A maximum age runs from when the account's password was last set or changed
+(`users.pass_changed`). Only an account with no recorded time, which is every
+account whose password was last set before the upgrade that added the
+column, is measured from the moment the rule was switched on instead. An
+account that has set or changed its password since that upgrade is measured
+from that change, so switching the rule on can expire it at once if the
+change is older than the maximum age. A password login that finds the
+account's password past the maximum age lands on the profile page's password
+change form with a notice, whatever page it asked for, and no other page is
+reachable until the password is changed (a browser is redirected there; an
+API or JSON caller gets a 403). The new password must differ from the
+expired one.
 
 ### Rate Limits
 
