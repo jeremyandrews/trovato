@@ -146,6 +146,15 @@ async fn create_item(app: &TestApp) -> Uuid {
 /// a posted comment is published whatever the shared default status is (see
 /// `comment_frontend_test::commenter`).
 async fn member(app: &TestApp) -> String {
+    member_with(
+        app,
+        &["post comments", "access content", "skip comment approval"],
+    )
+    .await
+}
+
+/// A signed in account holding exactly `permissions`, through a role of its own.
+async fn member_with(app: &TestApp, permissions: &[&str]) -> String {
     let name = format!("sitetpl_{}", Uuid::now_v7().simple());
     let cookies = app
         .create_and_login_user(&name, "test-password-123", &format!("{name}@example.com"))
@@ -158,7 +167,7 @@ async fn member(app: &TestApp) -> String {
 
     let role_id =
         common::create_test_role(app, &format!("sitetpl_role_{}", Uuid::now_v7().simple())).await;
-    for permission in ["post comments", "access content", "skip comment approval"] {
+    for permission in permissions {
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2) \
              ON CONFLICT DO NOTHING",
@@ -438,6 +447,39 @@ fn the_old_csrf_field_is_refused_when_wrong_missing_or_spent() {
     });
 }
 
+/// A post carrying `_token` is the pipeline's: a wrong `_token` is refused
+/// even beside the page's real token in `_csrf`, and that token stays unspent.
+#[test]
+fn a_wrong_token_is_not_rescued_by_the_old_field() {
+    run_test(async {
+        let app = legacy_app();
+        ensure_item_type(app).await;
+        let item_id = create_item(app).await;
+        let cookies = member(app).await;
+        let page = item_page(app, &cookies, item_id).await;
+        let token = legacy_token(&page);
+
+        let body = "Refused: wrong _token beside a real _csrf";
+        let response = post_form(
+            app,
+            &cookies,
+            item_id,
+            &format!(
+                "_token={}&_csrf={}&parent_id=&body={}",
+                "0".repeat(token.len()),
+                urlencoding::encode(&token),
+                urlencoding::encode(body)
+            ),
+        )
+        .await;
+        assert!(
+            location(&response).contains("comment=error"),
+            "a wrong `_token` must be refused whatever `_csrf` holds"
+        );
+        assert_eq!(comments_with_body(app, item_id, body).await, 0);
+    });
+}
+
 /// The token in `csrf_token` is the one the stock form carries, not a second
 /// one: whichever name posts it first spends it for both.
 #[test]
@@ -458,6 +500,37 @@ fn csrf_token_is_the_pipeline_token_not_a_second_one() {
             fields.starts_with(&format!("_token={}&", urlencoding::encode(alias))),
             "csrf_token must be the comment form's own `_token`, page was:\n{page}"
         );
+
+        // Spent through the stock form's `_token`...
+        let first = "Posted through the stock form";
+        let response = post_form(
+            app,
+            &cookies,
+            item_id,
+            &format!("{fields}&parent_id=&body={}", urlencoding::encode(first)),
+        )
+        .await;
+        assert!(location(&response).contains("comment=posted"));
+        assert_eq!(comments_with_body(app, item_id, first).await, 1);
+
+        // ...it is spent under `_csrf` too.
+        let again = "Refused: spent through the other name";
+        let response = post_form(
+            app,
+            &cookies,
+            item_id,
+            &format!(
+                "_csrf={}&parent_id=&body={}",
+                urlencoding::encode(alias),
+                urlencoding::encode(again)
+            ),
+        )
+        .await;
+        assert!(
+            location(&response).contains("comment=error"),
+            "one token, spent once, under either name"
+        );
+        assert_eq!(comments_with_body(app, item_id, again).await, 0);
     });
 }
 
@@ -482,6 +555,25 @@ fn an_administrator_is_told_the_comment_template_failed() {
         assert!(
             page.contains(FAILED_NOTICE),
             "an administrator must be told the thread failed, page was:\n{page}"
+        );
+    });
+}
+
+/// Holding `administer site` through a role is enough; the notice is not only
+/// for the `is_admin` account.
+#[test]
+fn a_holder_of_administer_site_is_told_the_comment_template_failed() {
+    run_test(async {
+        let app = broken_app();
+        ensure_item_type(app).await;
+        let item_id = create_item(app).await;
+        let cookies = member_with(app, &["access content", "administer site"]).await;
+
+        let page = item_page(app, &cookies, item_id).await;
+
+        assert!(
+            page.contains(FAILED_NOTICE),
+            "a holder of `administer site` must be told, page was:\n{page}"
         );
     });
 }

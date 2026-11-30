@@ -124,7 +124,7 @@ a site overrides it like any other template. It is given:
 | `can_comment` | Whether this viewer may post one; `can_reply` is the same value |
 | `user_logged_in` | Whether the viewer is signed in |
 | `current_path` | The page's path, for a login link's `destination` and the pager |
-| `comment_outcome` | What just happened to a comment this viewer posted, edited or deleted: `posted`, `pending`, `updated`, `deleted`, `error`, or null |
+| `comment_outcome` | The page address's `?comment=` value, or null. The kernel sets it to say what just happened to a comment this viewer posted, edited or deleted: `posted`, `pending`, `updated`, `deleted` or `error`. Anyone can put another value in a link, so compare it rather than print it unescaped |
 | `comment_page`, `comment_pages` | The thread's page shown, and how many there are |
 | `comment_form` | Only when `can_comment`: the comment form, already rendered. Print it with `{{ comment_form \| safe }}` |
 | `csrf_token` | Only when `can_comment`. Deprecated, removed in 0.107.0: the comment form's own token, for a template written before 0.106.0 that posts it in a hidden `_csrf` input. Use `comment_form` |

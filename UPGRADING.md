@@ -120,6 +120,12 @@ it. Both names are back, as deprecated aliases, for one release:
   checked exactly as `_token` is: single use, tied to the session, an hour
   long, and a missing or wrong value refused.
 
+A `_csrf` post has no `_form_build_id`, so it has no saved form state: a
+plugin's `tap_form_validate` and `tap_form_submit` see it as the stock
+`comment_form` with the stock fields, and a field a plugin added through
+`tap_form_alter` (which the hand written form does not draw anyway) is not
+passed on. Another reason to move to `comment_form`.
+
 Both are removed in **0.107.0**. Instead, print the stock form with
 `{{ comment_form | safe }}`, which carries `_token` and `_form_build_id` and
 reaches plugins' `tap_form_alter`; or, for a form of your own, post the
