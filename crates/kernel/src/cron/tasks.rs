@@ -253,10 +253,15 @@ impl CronTasks {
     /// reading them here (rather than keeping its own copy) keeps a changed
     /// setting from waiting for the next deploy to take effect.
     pub async fn cleanup_not_found_log(&self) -> Result<u64> {
-        let settings = crate::middleware::not_found_log::NotFoundLogSettings::load(&self.pool).await;
-        crate::middleware::not_found_log::prune(&self.pool, settings.retention_days, settings.max_rows)
-            .await
-            .context("failed to prune the 404 log")
+        let settings =
+            crate::middleware::not_found_log::NotFoundLogSettings::load(&self.pool).await;
+        crate::middleware::not_found_log::prune(
+            &self.pool,
+            settings.retention_days,
+            settings.max_rows,
+        )
+        .await
+        .context("failed to prune the 404 log")
     }
 
     /// Remove 404 log entries that a redirect, a URL alias or an item now

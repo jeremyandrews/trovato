@@ -1601,7 +1601,8 @@ const CLONE_FORM_ID: &str = "clone_content_form";
 /// administrator and by `administer content`, as the permission grid lists it
 /// (B306).
 fn may_clone(viewer: &crate::tap::UserContext, item_type: &str) -> bool {
-    viewer.can(&format!("clone {item_type} content")) || viewer.can(crate::content::ADMINISTER_CONTENT)
+    viewer.can(&format!("clone {item_type} content"))
+        || viewer.can(crate::content::ADMINISTER_CONTENT)
 }
 
 /// The clone confirmation form: a checkbox for translations, shown only when

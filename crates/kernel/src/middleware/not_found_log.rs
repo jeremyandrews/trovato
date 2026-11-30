@@ -186,7 +186,10 @@ pub fn clean_referrer(referrer: &str) -> Option<String> {
         return None;
     }
     let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
-    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
     if without_query.is_empty() {
         return None;
     }
@@ -641,8 +644,9 @@ mod tests {
 
     #[test]
     fn a_non_positive_retention_or_max_rows_keeps_the_default() {
-        let settings =
-            NotFoundLogSettings::from_value(Some(&serde_json::json!({ "retention_days": 0, "max_rows": -5 })));
+        let settings = NotFoundLogSettings::from_value(Some(
+            &serde_json::json!({ "retention_days": 0, "max_rows": -5 }),
+        ));
         assert_eq!(settings.retention_days, DEFAULT_RETENTION_DAYS);
         assert_eq!(settings.max_rows, DEFAULT_MAX_ROWS);
     }
