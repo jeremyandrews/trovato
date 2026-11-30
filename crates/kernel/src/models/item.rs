@@ -1202,13 +1202,32 @@ impl Item {
         .context("failed to read the stage's pending revision")
     }
 
-    /// The items of moderated types whose latest revision is not in
-    /// `published_states`, newest change first: the moderated content list.
-    /// `only`, when given, narrows it to those states (a single-state filter,
-    /// or the dashboard's set of states a reviewer should see). A revision
-    /// saved before its type was moderated reads its state from its status,
-    /// as `content::moderation::ModerationWorkflow::state_of` does.
+    /// The items of moderated types whose latest revision is not published,
+    /// newest change first: the moderated content list, for a caller that only
+    /// ever deals with the shipped editorial workflow's `published` state.
+    /// `state` narrows it to one state. A revision saved before its type was
+    /// moderated reads its state from its status, as
+    /// `content::moderation::ModerationWorkflow::state_of` does.
+    ///
+    /// A thin wrapper over [`Self::list_moderated_for_workflows`], which a
+    /// caller juggling more than one workflow's published states needs.
     pub async fn list_moderated(
+        pool: &PgPool,
+        state: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedItem>> {
+        let only = state.map(|s| vec![s.to_string()]);
+        Self::list_moderated_for_workflows(pool, &["published".to_string()], only.as_deref(), limit)
+            .await
+    }
+
+    /// [`Self::list_moderated`], excluding every state in `published_states`
+    /// rather than the literal `published`, and narrowed to `only` when given
+    /// (a single-state filter, or the dashboard's set of states a reviewer
+    /// should see): what a site with more than one moderation workflow in use
+    /// needs, since a workflow may name its published state something other
+    /// than `published`.
+    pub async fn list_moderated_for_workflows(
         pool: &PgPool,
         published_states: &[String],
         only: Option<&[String]>,
