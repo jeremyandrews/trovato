@@ -327,6 +327,7 @@ async fn a_fresh_second(app: &TestApp) -> i64 {
 /// builder can resolve by `/item/<id>` and read, so a summarize or follow-up
 /// call here has something real to build its prompt from.
 async fn make_context_item(app: &TestApp, title: &str) -> String {
+    app.ensure_conference_type().await;
     let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
     let id = app
         .state
