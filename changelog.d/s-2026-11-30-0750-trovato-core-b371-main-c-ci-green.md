@@ -86,3 +86,15 @@ overlay since 2ff3a621 (0.99.0), and the menu labels' lookup since 0c0f5a2c
 had already created the table. Both reads now happen only while the plugin is
 enabled. `with_content_translation_off_nothing_is_translated` renders the
 same gather page with the plugin off and on, and fails without the change.
+
+A plugin queue of width one could run its whole backlog at once. The claim,
+there since 2ff3a621 (0.99.0), was `UPDATE ... WHERE id IN (SELECT ... LIMIT n
+FOR UPDATE SKIP LOCKED)`. On a table whose statistics say it is nearly empty,
+Postgres plans that as a nested loop that reruns the subquery for every row.
+Each rerun skips the row the statement has just claimed, so `LIMIT 1` yields
+the next one, and one claim took every ready row. This is why
+`plugin_queue_v2_test`'s drain budget test failed now and then, always in a
+second pass over the same database, with two or four jobs dead instead of
+one, or none left. The rows are now picked once, in a CTE.
+`a_claim_of_one_takes_one_row_on_a_table_analyzed_empty` analyzes the table
+empty and claims one of eight rows; the old statement claims all eight.
