@@ -119,7 +119,11 @@ fn repeated_hits_to_the_same_path_coalesce() {
         forget(app, &path, "en");
 
         for _ in 0..3 {
-            let response = router.clone().oneshot(get(&path, "en", None)).await.unwrap();
+            let response = router
+                .clone()
+                .oneshot(get(&path, "en", None))
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
         app.state.not_found_log().flush_for_test(&app.db).await;
@@ -139,8 +143,16 @@ fn the_same_path_in_two_languages_is_two_rows() {
         forget(app, &path, "en");
         forget(app, &path, "it");
 
-        router.clone().oneshot(get(&path, "en", None)).await.unwrap();
-        router.clone().oneshot(get(&path, "it", None)).await.unwrap();
+        router
+            .clone()
+            .oneshot(get(&path, "en", None))
+            .await
+            .unwrap();
+        router
+            .clone()
+            .oneshot(get(&path, "it", None))
+            .await
+            .unwrap();
         app.state.not_found_log().flush_for_test(&app.db).await;
 
         assert!(row(app, &path, "en").await.is_some());
@@ -198,8 +210,7 @@ fn the_report_lists_entries_and_is_gated() {
         router.oneshot(get(&path, "en", None)).await.unwrap();
         app.state.not_found_log().flush_for_test(&app.db).await;
 
-        let (_, cookies) =
-            user_holding(app, "b306reportviewer", &["access site reports"]).await;
+        let (_, cookies) = user_holding(app, "b306reportviewer", &["access site reports"]).await;
         let response = app
             .request_with_cookies(
                 Request::get("/admin/reports/page-not-found")
@@ -269,7 +280,11 @@ fn settings_round_trip_and_are_gated() {
                 &cookies,
             )
             .await;
-        assert!(post_response.status().is_redirection(), "{}", post_response.status());
+        assert!(
+            post_response.status().is_redirection(),
+            "{}",
+            post_response.status()
+        );
 
         let settings = app.state.not_found_log().settings();
         assert_eq!(settings.retention_days, 45);
@@ -303,7 +318,9 @@ fn settings_round_trip_and_are_gated() {
 
 fn extract_value(html: &str, name: &str) -> String {
     let needle = format!(r#"name="{name}""#);
-    let at = html.find(&needle).unwrap_or_else(|| panic!("a {name} field: {html}"));
+    let at = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("a {name} field: {html}"));
     let start = html[..at].rfind('<').unwrap();
     let end = at + html[at..].find('>').unwrap();
     let tag = &html[start..end];
@@ -436,7 +453,10 @@ fn prune_keeps_the_smaller_of_its_day_and_row_caps() {
         .unwrap();
 
         not_found_log::prune(&app.db, 90, 1_000_000).await.unwrap();
-        assert!(row(app, &old_path, "en").await.is_none(), "older than retention");
+        assert!(
+            row(app, &old_path, "en").await.is_none(),
+            "older than retention"
+        );
         assert!(row(app, &new_path, "en").await.is_some(), "kept");
     });
 }
