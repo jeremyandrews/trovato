@@ -22,11 +22,14 @@
 //! path's transitions and forward revisions, a background status-only save
 //! (what scheduled publishing sends), the item form, the moderated list, the
 //! revision list, and `config import`'s validation. Every fixture (workflow
-//! id, content type) is named uniquely per test and cleaned up on exit, so
-//! tests never depend on each other or on the order they run in, and the
+//! id, content type) is named uniquely per test and cleaned up on exit, so a
+//! test here never disturbs another file's use of `editorial`, and the
 //! shared `moderation.workflows` variable is merged into with an advisory
-//! lock rather than replaced, so a test here cannot disturb another file's
-//! use of `editorial`.
+//! lock rather than replaced. `moderation.workflows` and the item_type table
+//! are still site-wide, and `config import`'s own validation scans every
+//! content type in the database, not just the one an import names, so (as in
+//! `stage_workflow_test.rs`) every test in this file holds one lock for its
+//! whole run, serializing them against each other.
 //!
 //! Setup mirrors `content_moderation_test.rs` (the item/user/create/moderate
 //! helpers below are its pattern, parameterized by workflow id). The
@@ -58,6 +61,21 @@ use uuid::Uuid;
 /// the suite against the same database) never collide.
 fn unique() -> String {
     Uuid::now_v7().simple().to_string()[20..].to_string()
+}
+
+/// Serializes this file's tests, the same reason `stage_workflow_test.rs`
+/// does: `moderation.workflows` and the item_type table are site-wide, and
+/// `config import`'s own validation (`validate_moderation_workflows`) scans
+/// every content type in the whole database, not just the one an import
+/// names. Per-test unique workflow ids and type names keep two tests from
+/// ever writing the same row, but they do not stop one test's `config
+/// import` from reading a transient state another test's setup or teardown
+/// is still in the middle of committing; holding one lock for the whole test
+/// removes that window instead of chasing it statement by statement.
+static SITE_WIDE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn site_wide() {
+    common::hold_until_cleanup(SITE_WIDE.lock().await);
 }
 
 /// The advisory lock key serializing a read-modify-write of
@@ -180,25 +198,30 @@ async fn merge_workflow(app: &TestApp, workflow: serde_json::Value) {
 /// `config import` rather than `merge_workflow` (a hand-built value that
 /// embeds whatever is currently stored) still needs the lock, or a
 /// concurrently running test's own merge or import can be read past and then
-/// overwritten away. A session-level lock, not a transaction-scoped one,
-/// since the read and `import_config`'s write are separate statements (and
-/// `import_config` opens its own connections), so there is no one
-/// transaction to scope an `xact_lock` to.
+/// overwritten away.
+///
+/// `pg_advisory_xact_lock`, not a plain `pg_advisory_lock`, on purpose: `work`
+/// contains the `expect`/`expect_err` that is the point of several of these
+/// tests, so it can panic. A session-level lock taken on a bare connection
+/// would stay held forever on a panic (the unlock statement after `work.await`
+/// would never run, and nothing else ever frees a session-level lock early),
+/// hanging every later test that waits on this same lock id. A transaction-
+/// scoped lock does not have that failure mode: sqlx's `Transaction` queues a
+/// rollback on drop even when it is dropped by an unwinding panic, which
+/// releases the lock the next time the underlying connection is used, so one
+/// failing test cannot wedge the rest of the binary.
 async fn with_workflows_lock<T>(pool: &PgPool, work: impl std::future::Future<Output = T>) -> T {
-    let mut conn = pool
-        .acquire()
+    let mut tx = pool
+        .begin()
         .await
-        .expect("acquire a connection for the workflows lock");
-    sqlx::query("SELECT pg_advisory_lock($1)")
+        .expect("begin a transaction for the workflows lock");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(WORKFLOWS_MERGE_LOCK)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await
         .expect("take the workflows lock");
     let result = work.await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(WORKFLOWS_MERGE_LOCK)
-        .execute(&mut *conn)
-        .await;
+    tx.commit().await.expect("release the workflows lock");
     result
 }
 
@@ -447,6 +470,7 @@ fn item_type_yaml(type_name: &str, workflow_id: &str) -> String {
 fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let suffix = unique();
         let workflow_id = format!("review_import_{suffix}");
         let type_name = format!("b301_import_{suffix}");
@@ -527,6 +551,7 @@ fn importing_a_workflow_and_a_type_that_uses_it_succeeds() {
 fn permissions_gate_each_transition_and_publishing_makes_it_visible() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, wf) = setup(app, "perm").await;
         let submitter = real(
             app,
@@ -593,6 +618,7 @@ fn permissions_gate_each_transition_and_publishing_makes_it_visible() {
 fn a_save_into_in_review_over_a_published_item_is_a_forward_revision() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, _wf) = setup(app, "fwd").await;
         let author = real(app, "b301fwd", &[perm(&_wf, "create_draft")]).await;
         let item = create(app, &ty, "Published original", &author, None)
@@ -650,6 +676,7 @@ fn a_save_into_in_review_over_a_published_item_is_a_forward_revision() {
 fn a_background_status_save_publishes_from_approved_and_is_refused_from_draft() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, _wf) = setup(app, "bg").await;
         let author = real(app, "b301bg", &[perm(&_wf, "create_draft")]).await;
 
@@ -764,6 +791,7 @@ fn selected_option(html: &str, select_name: &str) -> Option<String> {
 fn the_content_type_form_shows_the_stored_workflow_selected() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, wf) = setup(app, "cttype").await;
         let ip = test_ip_for("b301cttype");
         let (_, admin_cookies) =
@@ -789,6 +817,7 @@ fn the_content_type_form_shows_the_stored_workflow_selected() {
 fn the_item_form_offers_exactly_the_reachable_states_by_label() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, wf) = setup(app, "form").await;
         let ip = test_ip_for("b301form");
         let author = real(app, "b301formau", &[perm(&wf, "create_draft")]).await;
@@ -822,6 +851,7 @@ fn the_item_form_offers_exactly_the_reachable_states_by_label() {
 fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, _wf) = setup(app, "list").await;
         let ip = test_ip_for("b301list");
         let author = real(app, "b301listau", &[perm(&_wf, "create_draft")]).await;
@@ -888,6 +918,7 @@ fn the_moderated_list_and_revision_list_show_the_workflows_labels() {
 fn config_export_then_import_into_a_clean_database_keeps_the_workflow_and_assignment() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let suffix = unique();
         let workflow_id = format!("review_roundtrip_{suffix}");
         let type_name = format!("b301_roundtrip_{suffix}");
@@ -998,6 +1029,7 @@ async fn import_fails(app: &TestApp, dir: &TempConfigDir) -> String {
 fn config_import_refuses_an_unknown_state_in_a_transition() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let id = format!("bad_transition_{}", unique());
         let dir = TempConfigDir::new("bad_transition");
         let value = json!({
@@ -1026,6 +1058,7 @@ fn config_import_refuses_an_unknown_state_in_a_transition() {
 fn config_import_refuses_a_workflow_with_no_published_state() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let id = format!("no_published_{}", unique());
         let dir = TempConfigDir::new("no_published");
         let value = json!({
@@ -1051,6 +1084,7 @@ fn config_import_refuses_a_workflow_with_no_published_state() {
 fn config_import_refuses_a_default_state_that_is_not_a_state() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let id = format!("bad_default_{}", unique());
         let dir = TempConfigDir::new("bad_default");
         let value = json!({
@@ -1077,6 +1111,7 @@ fn config_import_refuses_a_default_state_that_is_not_a_state() {
 fn config_import_refuses_a_state_id_that_is_too_long_or_not_machine_name_shaped() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let id = format!("bad_state_id_{}", unique());
         let dir = TempConfigDir::new("bad_state_id");
         let too_long = "a".repeat(33);
@@ -1103,6 +1138,7 @@ fn config_import_refuses_a_state_id_that_is_too_long_or_not_machine_name_shaped(
 fn config_import_refuses_a_type_naming_an_unknown_workflow() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let type_name = format!("b301_unknown_wf_{}", unique());
         app.cleanup_content_type_on_exit(&type_name);
         let dir = TempConfigDir::new("unknown_workflow");
@@ -1119,6 +1155,7 @@ fn config_import_refuses_a_type_naming_an_unknown_workflow() {
 fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let suffix = unique();
         let dir = TempConfigDir::new("conflicting_flags");
         let value = json!({
@@ -1154,6 +1191,7 @@ fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows
 fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (ty, wf) = setup(app, "orphan").await;
         let author = real(app, "b301orph", &[perm(&wf, "create_draft")]).await;
         let item = create(app, &ty, "Orphan probe", &author, None)
@@ -1217,6 +1255,7 @@ fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
 fn config_import_of_a_role_granting_a_derived_permission_lists_it_on_the_grid() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let (_, wf) = setup(app, "role").await;
         let permission = perm(&wf, "approve");
         let role_name = format!("b301_role_{}", unique());
@@ -1267,6 +1306,7 @@ fn config_import_of_a_role_granting_a_derived_permission_lists_it_on_the_grid() 
 fn a_stage_move_with_a_forward_draft_is_refused_on_the_default_workflow() {
     run_test(async {
         let app = shared_app().await;
+        site_wide().await;
         let type_name = format!("b301_editorial_{}", unique());
         app.cleanup_content_type_on_exit(&type_name);
         let settings = json!({ "fields": [], "moderation": true });

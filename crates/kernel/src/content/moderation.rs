@@ -443,7 +443,11 @@ pub fn problems(value: &serde_json::Value) -> Vec<String> {
     };
     let mut problems = Vec::new();
     let mut seen_state_flags: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut seen_workflow_ids = std::collections::HashSet::new();
     for workflow in &parsed.workflows {
+        if !seen_workflow_ids.insert(workflow.id.as_str()) {
+            problems.push(format!("has two workflows named '{}'", workflow.id));
+        }
         let mut ids = std::collections::HashSet::new();
         for state in &workflow.states {
             if !ids.insert(state.id.as_str()) {
@@ -492,7 +496,20 @@ pub fn problems(value: &serde_json::Value) -> Vec<String> {
                 workflow.id, workflow.default_state
             ));
         }
+        let mut transition_ids = std::collections::HashSet::new();
         for t in &workflow.transitions {
+            if !transition_ids.insert(t.id.as_str()) {
+                problems.push(format!(
+                    "workflow '{}': has two transitions named '{}'",
+                    workflow.id, t.id
+                ));
+            }
+            if t.from.is_empty() {
+                problems.push(format!(
+                    "workflow '{}': transition '{}': from must name at least one state",
+                    workflow.id, t.id
+                ));
+            }
             for from in &t.from {
                 if !ids.contains(from.as_str()) {
                     problems.push(format!(
@@ -778,6 +795,69 @@ mod tests {
                 .any(|p| p.contains("differently")),
             "{:?}",
             problems(&conflicting_flags)
+        );
+
+        let duplicate_workflow = json!({"workflows": [
+            {
+                "id": "review", "label": "Review", "default_state": "draft",
+                "states": [
+                    {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                    {"id": "published", "label": "Published", "published": true, "default_revision": true},
+                ],
+                "transitions": [],
+            },
+            {
+                "id": "review", "label": "Review again", "default_state": "draft",
+                "states": [
+                    {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                    {"id": "published", "label": "Published", "published": true, "default_revision": true},
+                ],
+                "transitions": [],
+            },
+        ]});
+        assert!(
+            problems(&duplicate_workflow)
+                .iter()
+                .any(|p| p.contains("two workflows named 'review'")),
+            "{:?}",
+            problems(&duplicate_workflow)
+        );
+
+        let duplicate_transition = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "draft",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                {"id": "published", "label": "Published", "published": true, "default_revision": true},
+            ],
+            "transitions": [
+                {"id": "publish", "label": "Publish", "from": ["draft"], "to": "published"},
+                {"id": "publish", "label": "Publish again", "from": ["published"], "to": "draft"},
+            ],
+        }]});
+        assert!(
+            problems(&duplicate_transition)
+                .iter()
+                .any(|p| p.contains("two transitions named 'publish'")),
+            "{:?}",
+            problems(&duplicate_transition)
+        );
+
+        let empty_from = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "draft",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                {"id": "published", "label": "Published", "published": true, "default_revision": true},
+            ],
+            "transitions": [
+                {"id": "publish", "label": "Publish", "from": [], "to": "published"},
+            ],
+        }]});
+        assert!(
+            problems(&empty_from)
+                .iter()
+                .any(|p| p.contains("at least one state")),
+            "{:?}",
+            problems(&empty_from)
         );
     }
 }
