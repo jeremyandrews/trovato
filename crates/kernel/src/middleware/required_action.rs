@@ -19,10 +19,13 @@
 //! tell whether it should be shut.
 //!
 //! Sits after the session layer and both authentication layers
-//! (`authenticate_bearer_token`, `authenticate_api_token`): a request a
-//! token authenticated runs on an ephemeral session those layers build
-//! fresh for it, which never carries a flag this layer set on a cookie
-//! session, so a token request is never gated.
+//! (`authenticate_bearer_token`, `authenticate_api_token`), so it reads the
+//! session the handler will run on. A request an API token authenticated,
+//! with no signed-in cookie session, runs on an ephemeral session
+//! `authenticate_api_token` builds fresh for it, which never carries a flag,
+//! so such a request is not gated. A request carrying a signed-in cookie
+//! session (with or without a token beside it, and every OAuth bearer
+//! request, which keeps the cookie session) is gated by that session's flags.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, header};

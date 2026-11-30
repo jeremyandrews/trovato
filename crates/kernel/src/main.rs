@@ -1074,9 +1074,9 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             crate::middleware::check_authenticated_rate_limit,
         ))
         // The required-action gate (B351): after both authentication layers,
-        // so it runs on the ephemeral session a token request carries rather
-        // than the cookie session it never touches, which is what keeps a
-        // token-authenticated request from ever being gated.
+        // so it reads the session the handler runs on (the ephemeral one an
+        // API token request without a signed-in cookie gets, which carries
+        // no flag; otherwise the cookie session, flags and all).
         .layer(axum::middleware::from_fn(
             crate::middleware::enforce_required_actions,
         ))
