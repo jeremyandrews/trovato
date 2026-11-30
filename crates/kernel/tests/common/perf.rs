@@ -548,6 +548,11 @@ impl PerfSite {
             .await
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
+        // The write bumps cache generations (a registration bumps the user
+        // cache), and the watcher acts on a bump up to 250 ms later: let it
+        // land now, inside this turn, and not inside the next test's warm
+        // visit, between its warm-up and its measured request.
+        super::settle_cache_generations().await;
         Visit {
             status,
             counts: Counts::of(&snapshot),
@@ -635,6 +640,9 @@ impl PerfSite {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         let elapsed = started.elapsed();
+        // As in `submit`: the write's own cache generation bumps land inside
+        // this turn, not inside the next test's measured request.
+        super::settle_cache_generations().await;
 
         Written {
             visit: Visit {

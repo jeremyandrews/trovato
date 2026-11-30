@@ -6500,6 +6500,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "clap",
  "dashmap",

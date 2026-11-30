@@ -132,6 +132,56 @@ anywhere it is embedded, referenced or listed.
 behavior. See [docs/admin-permissions.md](docs/admin-permissions.md) for the
 new routes and permission.
 
+### An operator can let one plugin reach one private destination over HTTP
+
+**Who is affected:** nobody, unless you set the new `PLUGIN_HTTP_PRIVATE_ALLOW`
+server setting yourself.
+
+**What changed.** A plugin's outbound HTTP has always refused a private or
+loopback destination (the SSRF fence), with no override. A new setting,
+`PLUGIN_HTTP_PRIVATE_ALLOW`, lets an operator name one plugin, one
+private/loopback destination and one port it may reach, for example a
+self-hosted Varnish cache a purge plugin needs to reach. It is empty by
+default, which is exactly today's behaviour: no plugin reaches a private or
+loopback address, and nothing changes unless you set it. See
+[docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins)
+for the syntax and what still can never be reached this way.
+
+**How to find out.** You are unaffected unless `PLUGIN_HTTP_PRIVATE_ALLOW` is
+set in your environment.
+
+### An item's own comment override; `set item comment status` is a new permission
+
+**Who is affected:** an operator who wants a non administrator to close or
+hide comments on individual items; a plugin that reads or writes items through
+`get-item` or `save-item`.
+
+**What changed.** `item.comment_mode` is a new, nullable column: `NULL` is
+`inherit` (use the content type's own `comment_mode` setting, B159), the only
+value any existing item holds, so nothing about an existing item's comments
+changes. A non null value, `open`, `closed` or `hidden`, wins over the type's
+setting for that item alone, resolved by one function
+(`content::comment_settings::effective_mode`) that every comment surface now
+reads through: the item page's thread, every write route (the form and the
+JSON API, replies included), the comment listing API and the search index.
+
+The item form shows a "Comments" control to a holder of the new permission
+`set item comment status`, granted to no role by migration; an administrator
+holds it implicitly, as every permission does. A site that wants an editor to
+set it on their own items grants the permission to that editor's role.
+
+`get-item` and `save-item` carry `comment_mode` the same way they carry every
+other item field, so a plugin can read and set it. `trovato import`'s `item`
+record takes a `comment_mode` key too, so a site migrated from Drupal 6
+carries `node.comment` across: `0` (disabled) maps to `hidden`, `1` (read
+only) to `closed`, `2` (read and write) to `open`.
+
+**How to find out.** Nothing to check before upgrading: the column is
+nullable with no default read by any released code, so every existing item
+answers `inherit` and behaves exactly as it did. After upgrading, grant
+`set item comment status` to any role other than an administrator that should
+be able to use the new control.
+
 ### Search needs `access content` and counts only what it shows
 
 **Who is affected:** visitors holding `search content` without
@@ -204,6 +254,37 @@ comment is still dropped regardless of its property. A site that relied on
 `full_html` silently stripping this markup, or that added its own `| safe`
 to work around the stripping, should review stored content for anything
 that now renders differently.
+
+### `SERVE_UNMANAGED_FILES`, for a ported or hosted site
+
+**Who is affected:** nobody by default. A site migrated from another CMS, or
+any site whose files directory or bucket can hold an object with no
+`file_managed` row, should read this and set `SERVE_UNMANAGED_FILES=false`.
+
+**What changed.** A new setting, `SERVE_UNMANAGED_FILES` (`true` or `false`,
+default `true`). `/files/` and an image style derivative have always served a
+stored path with no `file_managed` row as a plain file (an "unmanaged" path),
+which is fine on a site where every file arrived through an upload or
+`trovato import`'s `file` record. It is not fine on a site ported from
+another CMS: a migration copies files into the store before the importer
+ever runs, and until every one of them has a `file` record, an unregistered
+file (a Drupal `private://` file, for instance) is world readable through the
+plain file route. Setting `SERVE_UNMANAGED_FILES=false` makes a path with no
+row `404`, before storage is ever read, instead. Set it back to `true` only
+once every migrated file has been imported. The default keeps every existing
+site serving exactly as it does today.
+
+`trovato import`'s `file` record (B184) now reads, measures and validates the
+file it registers through the site's own file store (`FileStorage::read`)
+rather than the local filesystem directly, so it also works on a site with
+`FILE_STORAGE=s3`. The record's input contract (a relative path, no `..`, no
+absolute path) and the row it writes are unchanged; on a local directory the
+same symlink containment check runs as before.
+
+**How to find out.** If your site was migrated from another CMS, or you are
+not certain every file in the store has a `file` record, set
+`SERVE_UNMANAGED_FILES=false` after the import finishes. The status report's
+file system section shows the setting's current value.
 
 ### `AdminNavDefinition` is `#[non_exhaustive]`, with a new `keywords` field
 

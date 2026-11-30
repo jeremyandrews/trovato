@@ -20,8 +20,18 @@ use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
+use crate::routes::helpers::validate_username;
 use crate::services::audit::AuditTrail;
 use crate::tap::{RequestServices, RequestState, TapDispatcher, UserContext};
+
+/// [`validate_username`] as the `Result` every create or rename returns, so
+/// every caller refuses the same names with the same message: registration,
+/// the installer, and the admin forms already call it themselves to build a
+/// field-level error before the write; this is the backstop for any caller
+/// (CLI, a future API) that reaches the service directly without one.
+fn check_username(name: &str) -> Result<()> {
+    validate_username(name).map_err(anyhow::Error::msg)
+}
 
 /// Permission that gates a profile link beside an author's name (item page,
 /// gather row). Declared in [`crate::models::role`]; granted to no role by
@@ -447,6 +457,7 @@ impl UserService {
         acting_user: &UserContext,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         let user = User::insert_hashed(&mut *tx, input, pass, status).await?;
         self.audit_created_in(tx, &user, acting_user, path, status == 1)
             .await?;
@@ -464,6 +475,7 @@ impl UserService {
         acting_user: &UserContext,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         let pass = crate::models::user::stored_password(&input.password)?;
         let mut tx = self.inner.pool.begin().await?;
         let user = User::insert_hashed(&mut *tx, input, &pass, status).await?;
@@ -493,6 +505,7 @@ impl UserService {
         mail: impl FnOnce(&User) -> Vec<crate::services::email::NewMail>,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         // Hash before BEGIN: Argon2 takes a while, and a pooled connection
         // must not sit idle in a transaction meanwhile.
         let pass = crate::models::user::stored_password(&input.password)?;
@@ -518,6 +531,7 @@ impl UserService {
         acting_user: &UserContext,
     ) {
         self.inner.cache.insert(user.id, user.clone());
+        bump(CacheKind::Users);
         self.dispatch_tap("tap_user_register", user.id, acting_user)
             .await;
         info!(user_id = %user.id, name = %user.name, status, "user created with status");
@@ -569,6 +583,9 @@ impl UserService {
         input: UpdateUser,
         acting_user: &UserContext,
     ) -> Result<Option<AccountUpdate>> {
+        if let Some(ref name) = input.name {
+            check_username(name)?;
+        }
         let Some((user, before)) = User::update_returning_before(&mut *tx, id, input).await? else {
             return Ok(None);
         };
@@ -595,6 +612,7 @@ impl UserService {
         let AccountUpdate { user, before } = updated;
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
+        bump(CacheKind::Users);
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");
         let before_fields = AccountFields {

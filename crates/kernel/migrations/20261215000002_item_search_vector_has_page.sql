@@ -1,7 +1,7 @@
 -- Redefine item_search_vector (B306): a type whose `has_page` setting is off
 -- gets an empty vector, same as a type whose search `include` switch is off.
 -- Unchanged otherwise from its last definition
--- (20261128000001_comment_subject.sql).
+-- (20261214000001_item_comment_mode.sql).
 CREATE OR REPLACE FUNCTION item_search_vector(
     p_id UUID,
     p_type TEXT,
@@ -15,6 +15,7 @@ DECLARE
     comment_text TEXT;
     type_settings JSONB;
     switches JSONB;
+    item_comment_mode TEXT;
 BEGIN
     SELECT settings INTO type_settings FROM item_type WHERE type = p_type;
     IF type_settings->>'has_page' = 'false' THEN
@@ -25,6 +26,8 @@ BEGIN
     IF jsonb_typeof(switches) = 'object' AND switches->'include' = 'false'::jsonb THEN
         RETURN ''::tsvector;
     END IF;
+
+    SELECT comment_mode INTO item_comment_mode FROM item WHERE id = p_id;
 
     vector := setweight(to_tsvector('english', COALESCE(p_title, '')), 'A');
 
@@ -73,6 +76,10 @@ BEGIN
     END LOOP;
 
     IF jsonb_typeof(switches) = 'object' AND switches->'comments' = 'false'::jsonb THEN
+        RETURN vector;
+    END IF;
+
+    IF item_comment_mode = 'hidden' THEN
         RETURN vector;
     END IF;
 

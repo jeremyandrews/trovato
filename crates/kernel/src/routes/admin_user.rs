@@ -19,6 +19,7 @@ use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
     admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
     render_not_found, render_server_error, require_permission, validate_password,
+    validate_username,
 };
 use super::user_delete::blocks_last_admin;
 
@@ -575,6 +576,8 @@ pub(crate) async fn new_account_problems(
 
     if name.trim().is_empty() {
         errors.push(ValidationError::field("name", "Username is required."));
+    } else if let Err(msg) = validate_username(name.trim()) {
+        errors.push(ValidationError::field("name", msg));
     }
 
     if let Err(msg) = super::helpers::validate_display_name(display_name.trim()) {
@@ -903,6 +906,8 @@ async fn edit_user_submit(
     if let Some(existing_user) = &existing_user {
         if values.name.trim().is_empty() {
             errors.push(ValidationError::field("name", "Username is required."));
+        } else if let Err(msg) = validate_username(values.name.trim()) {
+            errors.push(ValidationError::field("name", msg));
         }
 
         // Check if new username is taken by someone else

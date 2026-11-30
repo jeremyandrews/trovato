@@ -77,6 +77,15 @@ pub struct Item {
     /// language-specific behavior.
     #[serde(default)]
     pub language: Option<String>,
+
+    /// This item's own override of its content type's comment setting
+    /// (B239): `None` for `inherit` (use the type's own setting, what every
+    /// item holds before this), `Some("open" | "closed" | "hidden")` to win
+    /// over it for this item alone. Read from `get-item`; a `save-item` that
+    /// sets `"comment_mode"` applies it the same way the item routes do,
+    /// through `ItemService::set_comment_mode`, gated the same way.
+    #[serde(default)]
+    pub comment_mode: Option<String>,
 }
 
 impl Item {
@@ -2566,6 +2575,36 @@ impl VocabularyOwnerAccess {
         Self {
             owner_id: None,
             access: "neutral".to_string(),
+        }
+    }
+}
+
+/// The JWS header fields a plugin may set when calling
+/// [`crate::host::crypto_sign_jwt_es256`] (B273).
+///
+/// `alg` is not here: the host always sets it to `ES256` and refuses to sign
+/// if the raw header JSON names anything else.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JwtHeader {
+    /// The JWS type, e.g. `"JWT"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
+    /// Key id, naming which of the operator's keys signed this JWT to a
+    /// verifier — APNs requires this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// Content type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cty: Option<String>,
+}
+
+impl JwtHeader {
+    /// A header naming only `kid`, the common case (APNs and similar
+    /// provider tokens).
+    pub fn with_kid(kid: impl Into<String>) -> Self {
+        Self {
+            kid: Some(kid.into()),
+            ..Self::default()
         }
     }
 }
