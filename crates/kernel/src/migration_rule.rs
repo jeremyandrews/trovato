@@ -648,7 +648,7 @@ mod tests {
     /// a change to the seeded JSON cannot silently break.
     #[test]
     fn the_seeded_moderation_workflows_json_parses_to_the_builtin_workflow() {
-        let sql = include_str!("../migrations/20261214000001_moderation_workflows.sql");
+        let sql = include_str!("../migrations/20261214000002_moderation_workflows.sql");
         let start = sql.find("'{").expect("seeded JSON literal start") + 1;
         let end = sql.rfind("}'::jsonb").expect("seeded JSON literal end") + 1;
         let value: serde_json::Value =
