@@ -14,6 +14,7 @@
 //! is added. Every route takes `administer languages`; every form goes
 //! through the forms pipeline.
 
+use super::flash;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -40,7 +41,6 @@ const BASE: &str = "/admin/config/languages";
 const SETTINGS_FORM_ID: &str = "language_settings_form";
 const LANGUAGE_FORM_ID: &str = "language_form";
 const DELETE_FORM_ID: &str = "language_delete_form";
-const FLASH_KEY: &str = "languages_flash";
 
 /// The value of the add form's language choice that asks for a code of the
 /// site's own.
@@ -102,6 +102,7 @@ async fn languages_changed(state: &AppState) {
         tracing::error!(error = %e, "failed to reload languages after a change");
     }
     generation::bump_all(&[CacheKind::Languages, CacheKind::Menus]);
+    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 }
 
 // =============================================================================
@@ -176,13 +177,11 @@ async fn render_list(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(FLASH_KEY).await.ok().flatten();
     let viewer = super::helpers::user_context_for(state, user).await;
 
     let mut context = tera::Context::new();
     context.insert("languages", &rows);
     context.insert("settings_form", &form_html);
-    context.insert("flash", &flash);
     context.insert("path", BASE);
     render_admin_template(state, &viewer, "admin/languages.html", context).await
 }
@@ -207,11 +206,12 @@ async fn save_settings(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    match admin_form::check(&state, &session, &user, &posted, SETTINGS_FORM_ID, vec![]).await {
-        Ok(()) => {}
-        Err(Ok(errors)) => return render_list(&state, &session, &user, &errors).await,
-        Err(Err(response)) => return response,
-    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, SETTINGS_FORM_ID, vec![]).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => return render_list(&state, &session, &user, &errors).await,
+            Err(Err(response)) => return response,
+        };
     let on = posted.contains("prefix_default");
     if let Err(e) = SiteConfig::set(state.db(), PREFIX_DEFAULT_KEY, serde_json::json!(on)).await {
         tracing::error!(error = %e, "failed to save the default language prefix setting");
@@ -219,9 +219,13 @@ async fn save_settings(
     }
     tracing::info!(log_type = "config", user_id = %user.id, prefix_default = on, "language settings saved");
     languages_changed(&state).await;
-    let _ = session
-        .insert(FLASH_KEY, "The configuration options have been saved.")
-        .await;
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        "The configuration options have been saved.",
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -453,23 +457,24 @@ async fn add_submit(
         }
     }
     let action = format!("{BASE}/add");
-    match admin_form::check(&state, &session, &user, &posted, LANGUAGE_FORM_ID, errors).await {
-        Ok(()) => {}
-        Err(Ok(errors)) => {
-            let form = add_language_form(&values);
-            return render_form(
-                &state,
-                &user,
-                &session,
-                "Add language",
-                &action,
-                form,
-                &errors,
-            )
-            .await;
-        }
-        Err(Err(response)) => return response,
-    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, LANGUAGE_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                let form = add_language_form(&values);
+                return render_form(
+                    &state,
+                    &user,
+                    &session,
+                    "Add language",
+                    &action,
+                    form,
+                    &errors,
+                )
+                .await;
+            }
+            Err(Err(response)) => return response,
+        };
     let input = CreateLanguage {
         id: code.clone(),
         label: label.clone(),
@@ -501,9 +506,13 @@ async fn add_submit(
     }
     tracing::info!(log_type = "config", user_id = %user.id, language = %code, "language added");
     languages_changed(&state).await;
-    let _ = session
-        .insert(FLASH_KEY, format!("The language {label} has been created."))
-        .await;
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The language {label} has been created."),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -575,23 +584,24 @@ async fn edit_submit(
     }
     let weight = parse_weight(&values[2], &mut errors);
     let action = format!("{BASE}/{code}/edit");
-    match admin_form::check(&state, &session, &user, &posted, LANGUAGE_FORM_ID, errors).await {
-        Ok(()) => {}
-        Err(Ok(errors)) => {
-            let form = edit_language_form(&code, &values);
-            return render_form(
-                &state,
-                &user,
-                &session,
-                "Edit language",
-                &action,
-                form,
-                &errors,
-            )
-            .await;
-        }
-        Err(Err(response)) => return response,
-    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, LANGUAGE_FORM_ID, errors).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                let form = edit_language_form(&code, &values);
+                return render_form(
+                    &state,
+                    &user,
+                    &session,
+                    "Edit language",
+                    &action,
+                    form,
+                    &errors,
+                )
+                .await;
+            }
+            Err(Err(response)) => return response,
+        };
     let input = CreateLanguage {
         id: code.clone(),
         label: values[0].clone(),
@@ -617,12 +627,13 @@ async fn edit_submit(
     }
     tracing::info!(log_type = "config", user_id = %user.id, language = %code, "language saved");
     languages_changed(&state).await;
-    let _ = session
-        .insert(
-            FLASH_KEY,
-            format!("The language {} has been saved.", values[0]),
-        )
-        .await;
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The language {} has been saved.", values[0]),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }
 
@@ -691,11 +702,14 @@ async fn delete_submit(
         Ok(language) => language,
         Err(response) => return response,
     };
-    match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, vec![]).await {
-        Ok(()) => {}
-        Err(Ok(errors)) => return render_delete(&state, &session, &user, &language, &errors).await,
-        Err(Err(response)) => return response,
-    }
+    let form_state =
+        match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, vec![]).await {
+            Ok(form_state) => form_state,
+            Err(Ok(errors)) => {
+                return render_delete(&state, &session, &user, &language, &errors).await;
+            }
+            Err(Err(response)) => return response,
+        };
     // The model refuses the default language and a language anything is
     // written in, in the same transaction as the delete.
     if let Err(e) = Language::delete(state.db(), &code).await {
@@ -706,11 +720,12 @@ async fn delete_submit(
     }
     tracing::info!(log_type = "config", user_id = %user.id, language = %code, "language deleted");
     languages_changed(&state).await;
-    let _ = session
-        .insert(
-            FLASH_KEY,
-            format!("The language {} has been removed.", language.label),
-        )
-        .await;
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        format!("The language {} has been removed.", language.label),
+    )
+    .await;
     Redirect::to(BASE).into_response()
 }

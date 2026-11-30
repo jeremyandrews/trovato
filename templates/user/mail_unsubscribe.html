@@ -1,6 +1,6 @@
 {% extends "page.html" %}
 
-{% block title %}Unsubscribe{% endblock %}
+{% block title %}{{ t(s="Unsubscribe") }}{% endblock %}
 
 {% block content %}
 {# No script and no inline style: the confirmation is a plain form, so it
@@ -9,36 +9,32 @@
     <div class="login-card">
         {% if stage == "confirm" %}
         <div class="login-card__header">
-            <h1 class="login-card__title">Unsubscribe</h1>
-            <p class="login-card__subtitle">Stop receiving mail from <strong>{{ plugin_label }}</strong> on {{ site_name }}.</p>
+            <h1 class="login-card__title">{{ t(s="Unsubscribe") }}</h1>
+            <p class="login-card__subtitle">{{ t(s="Stop receiving mail from {plugin} on {site}.", plugin=plugin_label, site=site_name) }}</p>
         </div>
-        {# The token is base64url, so it needs no escaping; written after a literal
-           path because autoescape would turn the path's slashes into &#x2F;. #}
-        <form method="post" action="/user/mail/unsubscribe/{{ token }}" class="login-form">
-            <button type="submit" class="login-form__submit">Unsubscribe</button>
-        </form>
+        {{ unsubscribe_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
         <div class="login-card__footer">
-            You can turn it back on from your account page.
+            {{ t(s="You can turn it back on from your account page.") }}
         </div>
         {% elif stage == "done" %}
         <div class="login-card__header">
-            <h1 class="login-card__title">Unsubscribed</h1>
+            <h1 class="login-card__title">{{ t(s="Unsubscribed") }}</h1>
         </div>
         <div class="message message--success" role="status">
-            You will no longer receive mail from <strong>{{ plugin_label }}</strong> on {{ site_name }}.
+            {{ t(s="You will no longer receive mail from {plugin} on {site}.", plugin=plugin_label, site=site_name) }}
         </div>
         <div class="login-card__footer">
-            Changed your mind? Resubscribe from <a href="/user/profile">your account page</a>.
+            {{ t(s="Changed your mind?") }} <a href="{{ language_prefix }}/user/profile">{{ t(s="Resubscribe from your account page") }}</a>
         </div>
         {% else %}
         <div class="login-card__header">
-            <h1 class="login-card__title">Unsubscribe</h1>
+            <h1 class="login-card__title">{{ t(s="Unsubscribe") }}</h1>
         </div>
         <div class="message message--error" role="status">
-            This unsubscribe link is not valid. It may have been copied incompletely.
+            {{ t(s="This unsubscribe link is not valid.") }} {{ t(s="It may have been copied incompletely.") }}
         </div>
         <div class="login-card__footer">
-            You can manage the mail you receive from <a href="/user/profile">your account page</a>.
+            <a href="{{ language_prefix }}/user/profile">{{ t(s="Manage the mail you receive from your account page") }}</a>
         </div>
         {% endif %}
     </div>

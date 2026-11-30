@@ -2,37 +2,33 @@
 //! P11d paired-consumer check: the **unmodified** `ritrovo_importer` runs
 //! against this kernel's plugin-queue v2.
 //!
-//! The gate is the *compiled artifact*: the committed
-//! `plugins/ritrovo_importer/ritrovo_importer.wasm` is loaded into this kernel
-//! and driven through the v2 drain.
+//! The gate is the *compiled artifact*: `plugins/ritrovo_importer/ritrovo_importer.wasm`
+//! is loaded into this kernel and driven through the v2 drain.
 //!
-//! ## Provenance of the committed artifact
+//! ## Provenance of the artifact
 //!
-//! **Reproducible from public sources**, which it was not before. Every fact below
-//! is checkable by a stranger holding this repository and a network connection:
+//! **Built from public sources, never committed.** The artifact used to be committed
+//! to this repository. A16 removed it, because nothing compiled belongs in the
+//! tree, and `scripts/ci-build-plugins.sh` builds it instead, the same script
+//! every CI job and `scripts/pre-commit-check.sh` use for the in-tree plugins:
 //!
 //! | | |
 //! |---|---|
-//! | sha256 | `e3361482bca48cbc99f398fae6ef07af582541c89f28fa4b05ac8f41bf96e37e` |
-//! | sources | commit `8e72d37` of <https://github.com/jeremyandrews/ritrovo> |
+//! | sources | commit [`RITROVO_COMMIT`] of <https://github.com/jeremyandrews/ritrovo> |
 //! | SDK | this repository at `50c46ee`, which that commit pins by `rev` |
+//! | lockfile | `tests/fixtures/ritrovo-importer/Cargo.lock`, built `--locked` |
 //!
-//! ```text
-//! git clone https://github.com/jeremyandrews/ritrovo.git && cd ritrovo
-//! git checkout 8e72d37
-//! cargo build --target wasm32-wasip1 --release
-//! shasum -a 256 target/wasm32-wasip1/release/ritrovo_importer.wasm
-//! ```
+//! Ritrovo does not commit a lockfile, so without the one kept here every build
+//! of that commit would resolve its crates afresh. The artifact is still not byte
+//! for byte the same on every machine (it embeds the builder's cargo paths in
+//! panic locations), which is why the script records what it built: a
+//! `BUILT_FROM` file beside the artifact naming the commit and the artifact's
+//! sha256. `built_importer_wasm_is_the_pinned_ritrovo_commit` asserts both, so a
+//! artifact from anywhere else, or a script and test that disagree on the commit,
+//! fails the suite.
 //!
-//! That recipe was run from a fresh clone and produced this artifact byte for byte.
-//! The sha256 is asserted by a test below, so replacing the artifact without
-//! refreshing this header fails the suite.
-//!
-//! The previous header asserted reproducibility and cited "the contract-freeze commit
-//! `9791c24`" as the pinned SDK revision — a commit that exists in no published
-//! repository, because Ritrovo pinned its SDK at the unpublished development repo. The
-//! version sweep replaced that claim with a statement of the gap; this is the gap
-//! closed.
+//! Before A16 the committed artifact was `e3361482…f96e37e`, built from the same
+//! commit on 2026-08-21.
 //!
 //! ## What this test still guarantees, and what it no longer does
 //!
@@ -74,12 +70,10 @@ use trovato_kernel::tap::{RequestServices, RequestState, TapDispatcher, TapRegis
 
 const IMPORTER: &str = "ritrovo_importer";
 
-/// sha256 of the committed `ritrovo_importer.wasm`, as recorded in this file's
-/// provenance header. The header is the only place the artifact's origin is
-/// written down, so an artifact swapped without updating it would leave the
-/// header quietly wrong; this constant makes that a test failure instead.
-const IMPORTER_WASM_SHA256: &str =
-    "e3361482bca48cbc99f398fae6ef07af582541c89f28fa4b05ac8f41bf96e37e";
+/// The Ritrovo commit the importer is built from. `scripts/ci-build-plugins.sh`
+/// holds the same value and writes it into `BUILT_FROM`; the provenance test
+/// below fails if the two disagree.
+const RITROVO_COMMIT: &str = "8e72d373c4c606ddb4c00ebb51d6c75e34aa37bd";
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
@@ -95,7 +89,7 @@ fn serial<F: std::future::Future<Output = ()>>(body: F) {
     RT.block_on(body);
 }
 
-/// Stage the committed importer wasm + a manifest (mirroring the real one) in a
+/// Stage the built importer wasm + a manifest (mirroring the real one) in a
 /// temp fixture dir and load it. The manifest declares exactly the importer's
 /// real host interfaces, so a missing/changed host import would fail the load.
 fn importer_dispatcher() -> Arc<TapDispatcher> {
@@ -109,7 +103,7 @@ fn importer_dispatcher() -> Arc<TapDispatcher> {
                 .join(format!("{IMPORTER}.wasm"));
             assert!(
                 wasm_src.exists(),
-                "prebuilt importer wasm missing at {wasm_src:?}"
+                "importer wasm missing at {wasm_src:?}; run ./scripts/ci-build-plugins.sh"
             );
 
             let fixture = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(IMPORTER);
@@ -247,27 +241,41 @@ fn importer_worker_runs_through_v2_drain() {
     });
 }
 
-/// The committed artifact is the one this file's provenance header describes.
+/// The built artifact is the one this file's provenance header describes.
 ///
 /// Nothing else in the suite would notice a different `.wasm` here: the other
 /// two tests assert behavior the importer has had across several builds, so a
-/// replacement artifact could pass them while making the header's sha256 false.
+/// artifact built from another commit could pass them while making the header
+/// false. `scripts/ci-build-plugins.sh` writes `BUILT_FROM` beside the artifact
+/// with the commit it built and the artifact's sha256; this checks both.
 #[test]
-fn committed_importer_wasm_matches_the_documented_sha256() {
+fn built_importer_wasm_is_the_pinned_ritrovo_commit() {
     use sha2::{Digest, Sha256};
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let wasm = repo_root
-        .join("plugins")
-        .join(IMPORTER)
-        .join(format!("{IMPORTER}.wasm"));
-    let bytes = std::fs::read(&wasm).expect("read committed importer wasm");
+    let dir = repo_root.join("plugins").join(IMPORTER);
+    let built_from = std::fs::read_to_string(dir.join("BUILT_FROM"))
+        .expect("read plugins/ritrovo_importer/BUILT_FROM; run ./scripts/ci-build-plugins.sh");
+    let field = |key: &str| {
+        built_from
+            .lines()
+            .find_map(|line| line.strip_prefix(key).map(|v| v.trim().to_string()))
+            .unwrap_or_else(|| panic!("BUILT_FROM has no `{key}` line: {built_from:?}"))
+    };
+    assert_eq!(
+        field("commit "),
+        RITROVO_COMMIT,
+        "the importer was built from another Ritrovo commit than this file's \
+         provenance header names; change RITROVO_COMMIT here and in \
+         scripts/ci-build-plugins.sh together"
+    );
+    let bytes = std::fs::read(dir.join(format!("{IMPORTER}.wasm"))).expect("read importer wasm");
     let digest = format!("{:x}", Sha256::digest(&bytes));
     assert_eq!(
-        digest, IMPORTER_WASM_SHA256,
-        "the committed {IMPORTER}.wasm is not the artifact this file's \
-         provenance header describes; refresh the header (source commit, SDK \
-         revision, sha256) in the same change that replaces the artifact"
+        digest,
+        field("sha256 "),
+        "plugins/ritrovo_importer/{IMPORTER}.wasm is not the artifact \
+         scripts/ci-build-plugins.sh built and recorded in BUILT_FROM"
     );
 }

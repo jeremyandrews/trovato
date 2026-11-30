@@ -18,6 +18,7 @@ mod config_storage;
 mod content;
 mod cron;
 mod db;
+mod edge_cache;
 mod error;
 mod file;
 mod form;
@@ -50,6 +51,7 @@ mod system_log;
 mod tap;
 mod telemetry;
 mod theme;
+mod timer;
 mod update_status;
 
 use std::net::SocketAddr;
@@ -85,6 +87,35 @@ struct Cli {
 enum Commands {
     /// Start the HTTP server (default).
     Serve,
+    /// Install the site unattended: create the first administrator, record
+    /// the site name and mail, and mark the site installed, with no browser
+    /// involved. Meant to run once before `serve` in a container start
+    /// command; safe to put there on every start, since an installed site
+    /// exits 0 and changes nothing.
+    ///
+    /// The password is read from stdin (`--admin-password-stdin`) or a file
+    /// named by TROVATO_INSTALL_ADMIN_PASSWORD_FILE, never from an argument
+    /// or from the password itself in an environment variable. Every other
+    /// value may come from its flag or from TROVATO_INSTALL_ADMIN_USER,
+    /// TROVATO_INSTALL_ADMIN_MAIL, TROVATO_INSTALL_SITE_NAME or
+    /// TROVATO_INSTALL_SITE_MAIL; a flag wins over its environment variable.
+    Install {
+        /// The first administrator's username.
+        #[arg(long, value_name = "NAME")]
+        admin_user: Option<String>,
+        /// The first administrator's email address.
+        #[arg(long, value_name = "MAIL")]
+        admin_mail: Option<String>,
+        /// Read the administrator's password from stdin (min 12 characters).
+        #[arg(long)]
+        admin_password_stdin: bool,
+        /// The site's name.
+        #[arg(long, value_name = "NAME")]
+        site_name: Option<String>,
+        /// The site's email address.
+        #[arg(long, value_name = "MAIL")]
+        site_mail: Option<String>,
+    },
     /// Plugin management commands.
     Plugin {
         #[command(subcommand)]
@@ -104,6 +135,24 @@ enum Commands {
     Cache {
         #[command(subcommand)]
         action: CacheAction,
+    },
+    /// Interface translation commands.
+    Locale {
+        #[command(subcommand)]
+        action: LocaleAction,
+    },
+    /// Network mail settings: one blog's own sending limits, and the list
+    /// of addresses no blog may mail.
+    Mail {
+        #[command(subcommand)]
+        action: MailAction,
+    },
+    /// The resident queue runner: drain queued jobs on a short cycle of
+    /// their own instead of at each cron run. The same setting as the cron
+    /// report's (`/admin/reports/cron`), for scripted setups.
+    QueueRunner {
+        #[command(subcommand)]
+        action: QueueRunnerAction,
     },
     /// Static search index commands.
     Search {
@@ -178,6 +227,73 @@ enum Commands {
         #[arg(long)]
         admin_password: String,
     },
+    /// Uploaded file commands.
+    Files {
+        #[command(subcommand)]
+        action: FilesAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FilesAction {
+    /// Copy every file under the uploads directory into the S3 bucket the
+    /// `FILE_STORAGE=s3` and `S3_*` settings name, keeping each file's key.
+    ///
+    /// Each copy is read back and checked by SHA-256. A file the bucket
+    /// already holds with the same SHA-256 is skipped, so an interrupted or
+    /// partly failed run is finished by running it again. Nothing is deleted.
+    /// Exits nonzero if any file was not copied.
+    MigrateToS3 {
+        /// The directory to copy from (default: `UPLOADS_DIR`).
+        #[arg(long)]
+        from: Option<std::path::PathBuf>,
+        /// Files copied at once.
+        #[arg(long, default_value_t = 16)]
+        parallel: usize,
+    },
+}
+
+/// Run a `trovato files` command. Needs no database: only the settings.
+async fn run_files_command(action: FilesAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        FilesAction::MigrateToS3 { from, parallel } => {
+            if !matches!(config.file_storage, crate::file::StorageConfig::S3(_)) {
+                anyhow::bail!(
+                    "the destination is the S3 bucket: set FILE_STORAGE=s3 and S3_BUCKET \
+                     (and S3_REGION, or S3_ENDPOINT for a non-AWS store) first"
+                );
+            }
+            let from = from.unwrap_or_else(|| config.uploads_dir.clone());
+            let dest = crate::file::build_storage(
+                &config.file_storage,
+                &config.uploads_dir,
+                &config.files_url,
+            )?;
+            dest.check_usable().await?;
+            let report =
+                crate::file::migrate::copy_dir_to_storage(&from, dest.clone(), parallel).await?;
+            for (key, reason) in &report.failed {
+                eprintln!("failed: {key}: {reason}");
+            }
+            println!(
+                "{} files under {}: {} copied, {} already in {}, {} failed",
+                report.total,
+                from.display(),
+                report.copied,
+                report.already_there,
+                dest.describe(),
+                report.failed.len()
+            );
+            if !report.failed.is_empty() {
+                anyhow::bail!(
+                    "{} files were not copied; fix the cause and run this again",
+                    report.failed.len()
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -203,10 +319,84 @@ enum ConfigAction {
 }
 
 #[derive(Subcommand)]
+enum MailAction {
+    /// Show one blog's sending limits, or set its own in place of the
+    /// network's `MAIL_BLOG_*_LIMIT` defaults. A limit not given keeps what
+    /// the blog has; 0 means no limit. With no blog named, list the blogs'
+    /// machine names.
+    Limits {
+        /// The blog's machine name.
+        blog: Option<String>,
+        /// Bulk mail per hour.
+        #[arg(long)]
+        hourly: Option<u32>,
+        /// Bulk mail per 24 hours.
+        #[arg(long)]
+        daily: Option<u32>,
+        /// Transactional mail per hour.
+        #[arg(long)]
+        transactional_hourly: Option<u32>,
+        /// Drop the blog's own limits, so the network defaults apply again.
+        #[arg(long, conflicts_with_all = ["hourly", "daily", "transactional_hourly"])]
+        clear: bool,
+    },
+    /// Stop all mail to an address from every blog, as a hard bounce does.
+    Suppress {
+        /// The address.
+        address: String,
+        /// A note kept with it: who asked, a ticket number.
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Say whether an address is on the suppression list, and why.
+    Suppressed {
+        /// The address.
+        address: String,
+    },
+    /// Take an address off the suppression list, whatever put it there.
+    Unsuppress {
+        /// The address.
+        address: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueRunnerAction {
+    /// Turn the runner on. Each server starts it when it next starts, unless
+    /// its runner is already running (switched off since it started).
+    Enable {
+        /// Seconds between passes, from 1 to 3600 (default: keep the saved
+        /// value, 5 when none is saved).
+        #[arg(long)]
+        poll_interval_secs: Option<u64>,
+    },
+    /// Turn the runner off. Running servers stop draining within one cycle,
+    /// and cron drains the queue again.
+    Disable,
+    /// Print the saved setting.
+    Show,
+}
+
+#[derive(Subcommand)]
 enum SearchAction {
     /// Ask for a full rebuild of the static search index at the next cron
     /// run, instead of the incremental updates that follow each change.
     Rebuild,
+}
+
+#[derive(Subcommand)]
+enum LocaleAction {
+    /// Import a gettext `.po` file's translations of the interface into one
+    /// language: every translated entry, added or replacing the one stored.
+    /// Needs `trovato_locale` installed (its table holds them). Running
+    /// servers read them on the next request.
+    Import {
+        /// The language the file translates into (`it`, `es`, ...).
+        #[arg(long)]
+        language: String,
+        /// The `.po` file.
+        file: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -237,12 +427,15 @@ enum UserAction {
     Create {
         /// Username.
         username: String,
-        /// Email address (required, as on the admin form).
-        // An `Option` rather than a required argument so that a missing
-        // address fails as an empty one does, with the form's message and
-        // exit code 1, not clap's usage error and exit code 2.
+        /// Email address (optional, as on the admin form). Without one the
+        /// account logs in by name only, and anything that would mail it
+        /// simply does not.
         #[arg(long, value_name = "ADDRESS")]
         mail: Option<String>,
+        /// Shown to readers in place of the username (item bylines,
+        /// comments, feeds). Leave unset to show the username.
+        #[arg(long = "display-name", value_name = "NAME")]
+        display_name: Option<String>,
         /// Give the account this role (repeatable).
         #[arg(long = "role", value_name = "ROLE")]
         roles: Vec<String>,
@@ -343,10 +536,29 @@ async fn main() -> Result<()> {
 
     let result = match cli.command {
         None | Some(Commands::Serve) => run_server(log_receiver).await,
+        Some(Commands::Install {
+            admin_user,
+            admin_mail,
+            admin_password_stdin,
+            site_name,
+            site_mail,
+        }) => {
+            run_install_command(InstallArgs {
+                admin_user,
+                admin_mail,
+                admin_password_stdin,
+                site_name,
+                site_mail,
+            })
+            .await
+        }
         Some(Commands::Plugin { action }) => run_plugin_command(action).await,
         Some(Commands::Config { action }) => run_config_command(action).await,
         Some(Commands::User { action }) => run_user_command(action).await,
         Some(Commands::Cache { action }) => run_cache_command(action).await,
+        Some(Commands::Locale { action }) => run_locale_command(action).await,
+        Some(Commands::Mail { action }) => run_mail_command(action).await,
+        Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
@@ -376,6 +588,7 @@ async fn main() -> Result<()> {
             };
             run_generate_command(options, &admin_password).await
         }
+        Some(Commands::Files { action }) => run_files_command(action).await,
     };
     // The spans still waiting in the export batch are sent before the
     // process ends, for at most a few seconds: a collector that is down must
@@ -525,8 +738,13 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     info!(port = config.port, "Configuration loaded");
 
-    // Refuse to start on an uploads directory this server cannot use.
-    crate::file::check_writable(&config.uploads_dir).await?;
+    // Refuse to start on a file store this server cannot use (see
+    // `file::startup_check`: a directory must pass in full; a remote store
+    // that cannot be reached is logged and the server starts, so a pod
+    // restarted during its outage does not crash loop).
+    let file_store =
+        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?;
+    crate::file::startup_check(file_store.as_ref()).await?;
 
     // With migrations as their own step, wait (alive, not ready) until the
     // schema this binary needs is there, rather than exit and crash loop.
@@ -670,6 +888,19 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         tokio::spawn(async move { cron.run_scheduler(token).await })
     };
 
+    // Precise timers (B278): one loop per process that sleeps until the next
+    // timer is due, wakes for a write that moves one earlier (in this process,
+    // and on every server through Postgres NOTIFY), and rechecks at least once
+    // a minute. Always spawned: an idle site runs one indexed query a minute.
+    // On `workers_token`, like the cron scheduler: no timer starts from the
+    // signal on, and the ones firing are waited for below, within the
+    // shutdown deadline.
+    let timer_scheduler = {
+        let timers = state.timers().clone();
+        let token = workers_token.clone();
+        tokio::spawn(async move { timers.run_scheduler(token).await })
+    };
+
     // The mail workers (BG18): whenever a transport is configured, so a
     // queued message is sent within seconds with nothing else to enable. On the
     // same token as the queue runner: they take no new message from SIGTERM on,
@@ -682,6 +913,10 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     if !mail_workers.is_empty() {
         info!(workers = mail_workers.len(), "Mail workers started");
     }
+
+    // The edge cache purge drain (B303): turns pending tags into one
+    // `tap_cache_purge` dispatch a second, for as long as the process runs.
+    crate::edge_cache::spawn_drain(state.clone());
 
     // Create session layer
     let same_site = match config.cookie_same_site.as_str() {
@@ -730,6 +965,8 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // never from the request's Host header; say so once when it cannot be a
     // public address.
     routes::feed::warn_if_site_url_unusable(&state.runtime().site_url);
+    warn_missing_field_indexes(&state).await;
+    state.reconcile_field_indexes();
 
     let inner_router: Router<AppState> = Router::new()
         .merge(routes::front::router())
@@ -866,6 +1103,13 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(crate::middleware::scope_theme))
         .layer(session_layer)
+        // Edge caching headers (B303): outside the session layer, so it sees
+        // the session layer's `Set-Cookie`, and inside the security headers
+        // layer below.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::set_cache_headers,
+        ))
         .layer(cors)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -978,6 +1222,14 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             .is_err()
     {
         warn!("The scheduled cron run did not finish; its lock expires on its own TTL");
+    }
+    // Always waited for, within the deadline: a timer firing finishes, and
+    // one cut off here is claimed again by any server when its lease ends.
+    if tokio::time::timeout_at(deadline, timer_scheduler)
+        .await
+        .is_err()
+    {
+        warn!("A timer did not finish before the shutdown deadline; its lease returns it");
     }
     // Always waited for, within the deadline: a mail worker stops after at most
     // the one send in flight, and putting its other claims back now saves them
@@ -1189,6 +1441,136 @@ async fn shutdown_signal() -> Signal {
     }
 }
 
+/// What `trovato install` was given on the command line, each value still
+/// possibly missing (its environment variable is tried next).
+struct InstallArgs {
+    admin_user: Option<String>,
+    admin_mail: Option<String>,
+    admin_password_stdin: bool,
+    site_name: Option<String>,
+    site_mail: Option<String>,
+}
+
+/// A flag's value, falling back to an environment variable: the flag wins
+/// when both are given.
+fn flag_or_env(flag: Option<String>, env_name: &str) -> Option<String> {
+    flag.or_else(|| std::env::var(env_name).ok())
+}
+
+/// The administrator's password for `trovato install`, read from stdin when
+/// `--admin-password-stdin` was given, or from the file named by
+/// TROVATO_INSTALL_ADMIN_PASSWORD_FILE otherwise. Never a command-line
+/// argument and never the password itself in an environment variable, so it
+/// cannot appear in `ps`, shell history or a container's recorded env.
+///
+/// `Ok(None)` when neither was given: fine when no administrator needs
+/// creating, an error otherwise.
+fn resolve_install_password(admin_password_stdin: bool) -> Result<Option<String>> {
+    if admin_password_stdin {
+        return Ok(Some(password_prompt::read_password_from_stdin(
+            "Admin password: ",
+        )?));
+    }
+    match std::env::var("TROVATO_INSTALL_ADMIN_PASSWORD_FILE") {
+        Ok(path) => {
+            let contents = std::fs::read_to_string(&path).with_context(|| {
+                format!("failed to read TROVATO_INSTALL_ADMIN_PASSWORD_FILE ({path})")
+            })?;
+            Ok(Some(contents.trim().to_string()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// `trovato install`: an unattended, idempotent path to a working site, so a
+/// container start command can run it before `serve` with nobody opening the
+/// web installer (B272). Creates the first administrator and completes the
+/// site step the web installer's two POST handlers do
+/// (`services::install::create_admin`, `services::install::finish_site_setup`),
+/// through the same full server state `trovato generate` and `trovato user
+/// create` build so a plugin's `tap_user_register` and the audit trail see
+/// this account exactly as they see one the web installer created.
+///
+/// Exits 0 and changes nothing on a site that is already installed. A site
+/// with an administrator but no site step done (a previous run that reached
+/// the first step and stopped) completes only the missing step.
+async fn run_install_command(args: InstallArgs) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+
+    prepare_schema_for_cli(&pool, &config).await?;
+
+    if models::SiteConfig::is_installed(&pool).await? {
+        println!("The site is already installed; nothing to do.");
+        return Ok(());
+    }
+
+    let admin_user = flag_or_env(args.admin_user, "TROVATO_INSTALL_ADMIN_USER")
+        .context("--admin-user (or TROVATO_INSTALL_ADMIN_USER) is required")?;
+    let admin_mail = flag_or_env(args.admin_mail, "TROVATO_INSTALL_ADMIN_MAIL")
+        .context("--admin-mail (or TROVATO_INSTALL_ADMIN_MAIL) is required")?;
+    let site_name = flag_or_env(args.site_name, "TROVATO_INSTALL_SITE_NAME")
+        .context("--site-name (or TROVATO_INSTALL_SITE_NAME) is required")?;
+    let site_mail = flag_or_env(args.site_mail, "TROVATO_INSTALL_SITE_MAIL");
+
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+
+    let admin_count = services::install::admin_count(&pool)
+        .await
+        .context("failed to count administrators")?;
+
+    if admin_count == 0 {
+        let password = resolve_install_password(args.admin_password_stdin)?.context(
+            "an administrator password is required: pass --admin-password-stdin or set \
+             TROVATO_INSTALL_ADMIN_PASSWORD_FILE",
+        )?;
+        match services::install::create_admin(&state, &admin_user, &admin_mail, password, "cli")
+            .await
+        {
+            Ok(user) => println!("Created administrator '{}' ({}).", user.name, user.id),
+            Err(services::install::CreateAdminError::Username(msg)) => anyhow::bail!("{msg}"),
+            Err(services::install::CreateAdminError::Email(msg)) => anyhow::bail!("{msg}"),
+            Err(services::install::CreateAdminError::Password(msg)) => anyhow::bail!("{msg}"),
+            Err(services::install::CreateAdminError::UsernameTaken) => {
+                anyhow::bail!("Username '{admin_user}' already exists.")
+            }
+            Err(services::install::CreateAdminError::EmailTaken) => {
+                anyhow::bail!("Email '{admin_mail}' is already in use.")
+            }
+            Err(services::install::CreateAdminError::AdminExists) => {
+                println!("An administrator already exists; not creating one.");
+            }
+            Err(services::install::CreateAdminError::Failed(e)) => {
+                return Err(e.context("failed to create administrator"));
+            }
+        }
+    } else {
+        println!("An administrator already exists; not creating one.");
+    }
+
+    match services::install::finish_site_setup(&pool, &site_name, None, site_mail.as_deref()).await
+    {
+        Ok(()) => println!("Site configuration saved; the site is now installed."),
+        Err(services::install::FinishSiteSetupError::SiteNameRequired) => {
+            anyhow::bail!("Site name is required.")
+        }
+        Err(services::install::FinishSiteSetupError::SiteNameSaveFailed(e)) => {
+            return Err(e.context("failed to save site configuration"));
+        }
+        Err(services::install::FinishSiteSetupError::MarkInstalledFailed(e)) => {
+            return Err(e.context("failed to mark the site installed"));
+        }
+    }
+
+    println!("{}", bump_from_cli(&config, &CacheKind::ALL).await);
+    Ok(())
+}
+
 /// Run a plugin CLI command with a minimal context (pool only).
 async fn run_plugin_command(action: PluginAction) -> Result<()> {
     // `New` needs no DB connection — handle it before pool setup.
@@ -1246,10 +1628,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
     // `file` config entities carry bytes, which go to the site's file storage.
     let files = std::sync::Arc::new(crate::file::FileService::new(
         pool.clone(),
-        std::sync::Arc::new(crate::file::LocalFileStorage::new(
-            &config.uploads_dir,
-            &config.files_url,
-        )),
+        crate::file::build_storage(&config.file_storage, &config.uploads_dir, &config.files_url)?,
     ));
     // Plugin config tables are named in the manifests on disk.
     let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
@@ -1328,13 +1707,17 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         UserAction::Create {
             username,
             mail,
+            display_name,
             roles,
             blocked,
             no_password,
         } => {
             let account = NewAccount {
                 username,
-                mail: mail.unwrap_or_default(),
+                // Trimmed: a whitespace-only address is "no address", as the
+                // admin form's storage path treats it.
+                mail: mail.unwrap_or_default().trim().to_string(),
+                display_name: display_name.unwrap_or_default().trim().to_string(),
                 roles,
                 blocked,
             };
@@ -1378,16 +1761,28 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             let (user, role) = find_user_and_role(&pool, &username, &role).await?;
             // Idempotent: `assign_to_user` upserts, so re-running is not an
             // error, and saying which it was is more use than a bare "done".
-            let already = models::Role::get_user_roles(&pool, user.id)
-                .await?
-                .into_iter()
-                .any(|r| r.id == role.id);
-            models::Role::assign_to_user(&pool, user.id, role.id).await?;
+            //
+            // The grant and its `user.roles_changed` commit together.
+            let audit = services::audit::AuditTrail::offline(pool.clone()).await;
+            // Whether this assigned the role is the insert's own answer, so a
+            // grant is recorded exactly when this run made it.
+            let mut tx = pool.begin().await?;
+            let already = !models::Role::assign_to_user(&mut *tx, user.id, role.id).await?;
+            let name = if already {
+                None
+            } else {
+                Some(
+                    services::role::membership_event_in(&audit, &mut tx, user.id, role.id, "added")
+                        .await?,
+                )
+            };
+            tx.commit().await?;
+            if let Some(name) = name {
+                services::role::record_membership(&audit, user.id, role.id, &name, "added").await;
+            }
             if already {
                 println!("User '{username}' already had role '{}'.", role.name);
             } else {
-                let audit = services::audit::AuditTrail::offline(pool.clone()).await;
-                services::role::audit_membership(&audit, &pool, user.id, role.id, "added").await?;
                 println!("User '{username}' now has role '{}'.", role.name);
                 println!(
                     "{}",
@@ -1397,9 +1792,15 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         }
         UserAction::RoleRemove { username, role } => {
             let (user, role) = find_user_and_role(&pool, &username, &role).await?;
-            models::Role::remove_from_user(&pool, user.id, role.id).await?;
+            // The removal and its `user.roles_changed` commit together.
             let audit = services::audit::AuditTrail::offline(pool.clone()).await;
-            services::role::audit_membership(&audit, &pool, user.id, role.id, "removed").await?;
+            let mut tx = pool.begin().await?;
+            models::Role::remove_from_user(&mut *tx, user.id, role.id).await?;
+            let name =
+                services::role::membership_event_in(&audit, &mut tx, user.id, role.id, "removed")
+                    .await?;
+            tx.commit().await?;
+            services::role::record_membership(&audit, user.id, role.id, &name, "removed").await;
             println!("User '{username}' no longer has role '{}'.", role.name);
             println!(
                 "{}",
@@ -1429,6 +1830,7 @@ async fn run_user_command(action: UserAction) -> Result<()> {
 struct NewAccount {
     username: String,
     mail: String,
+    display_name: String,
     roles: Vec<String>,
     blocked: bool,
 }
@@ -1452,8 +1854,10 @@ async fn create_user_from_cli(
 
     let mut problems = routes::admin_user::new_account_problems(
         &state,
+        None,
         &account.username,
         &account.mail,
+        &account.display_name,
         password.as_deref(),
     )
     .await;
@@ -1461,16 +1865,13 @@ async fn create_user_from_cli(
     for name in &account.roles {
         match models::Role::find_by_name(state.db(), name).await? {
             Some(role) => roles.push(role),
-            None => problems.push(routes::admin_form::FieldError::form(
-                i18n::UiMessage::new("Role '{name}' not found.").arg("name", name),
-            )),
+            None => problems.push(form::ValidationError::form(format!(
+                "Role '{name}' not found."
+            ))),
         }
     }
     if !problems.is_empty() {
-        let lines: Vec<String> = problems
-            .iter()
-            .map(|p| p.message.text(None, "en"))
-            .collect();
+        let lines: Vec<String> = problems.iter().map(|p| p.message.clone()).collect();
         anyhow::bail!("{}", lines.join("\n"));
     }
 
@@ -1481,6 +1882,7 @@ async fn create_user_from_cli(
         // Never a superuser: the form allows it only to a superuser, and
         // nobody is signed in here.
         is_admin: false,
+        display_name: account.display_name.clone(),
     };
     let nobody = tap::UserContext::anonymous();
     let user = if account.blocked {
@@ -1578,6 +1980,9 @@ async fn run_import_command(file: &std::path::Path, dry_run: bool) -> Result<()>
     if let Some(note) = &report.cache_note {
         println!("{note}");
     }
+    for warning in &report.file_cleanup_warnings {
+        println!("Warning: {warning}");
+    }
     Ok(())
 }
 
@@ -1653,7 +2058,201 @@ async fn find_user_and_role(
 /// status waits for a restart; everything else an import writes does not.
 const CLI_PLUGIN_RESTART_NOTE: &str = "Plugin enable and disable take effect when the servers restart (all of them, if more than one).";
 
-/// `trovato cache clear`.
+/// Run a `trovato queue-runner` command: the cron report's save path
+/// ([`crate::cron::save_queue_runner_config`]), and the same site log entry.
+async fn run_queue_runner_command(action: QueueRunnerAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    let mut setting = crate::cron::load_queue_runner_config(&pool).await;
+    let describe = |s: &crate::cron::QueueRunnerConfig| {
+        if s.enabled {
+            format!("on, every {} seconds", s.poll_interval_secs)
+        } else {
+            format!(
+                "off (cron drains the queue; the saved cycle is {} seconds)",
+                s.poll_interval_secs
+            )
+        }
+    };
+    match action {
+        QueueRunnerAction::Show => {
+            println!("Resident queue runner: {}.", describe(&setting));
+            return Ok(());
+        }
+        QueueRunnerAction::Enable { poll_interval_secs } => {
+            setting.enabled = true;
+            if let Some(secs) = poll_interval_secs {
+                setting.poll_interval_secs = secs;
+            }
+        }
+        QueueRunnerAction::Disable => setting.enabled = false,
+    }
+    crate::cron::save_queue_runner_config(&pool, &setting).await?;
+    let enabled = setting.enabled.to_string();
+    let secs = setting.poll_interval_secs.to_string();
+    system_log::record_info(
+        &pool,
+        "config",
+        "queue runner setting saved",
+        &[
+            ("enabled", &enabled),
+            ("poll_interval_secs", &secs),
+            ("source", "cli"),
+        ],
+    )
+    .await;
+    println!("Resident queue runner: {}.", describe(&setting));
+    if setting.enabled {
+        println!(
+            "A server whose runner is not already running starts it when it next starts: \
+             restart those servers. Their cron keeps draining the queue until then."
+        );
+    } else {
+        println!("Running servers stop draining within one cycle; cron drains the queue again.");
+    }
+    Ok(())
+}
+
+/// Run a `trovato mail` command, through the kernel's own write functions
+/// (`services::mail_worker`), each change written to the site log.
+async fn run_mail_command(action: MailAction) -> Result<()> {
+    use crate::services::mail_worker::{self, BlogMailLimits};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    match action {
+        MailAction::Limits {
+            blog,
+            hourly,
+            daily,
+            transactional_hourly,
+            clear,
+        } => {
+            let changing =
+                clear || hourly.is_some() || daily.is_some() || transactional_hourly.is_some();
+            let Some(blog) = blog else {
+                if changing {
+                    anyhow::bail!("name the blog whose limits to change");
+                }
+                let blogs: Vec<(String, String)> =
+                    sqlx::query_as("SELECT machine_name, name FROM tenant ORDER BY machine_name")
+                        .fetch_all(&pool)
+                        .await
+                        .context("failed to list the blogs")?;
+                println!("Blogs, by machine name:");
+                for (machine_name, name) in blogs {
+                    println!("  {machine_name}  ({name})");
+                }
+                return Ok(());
+            };
+            let tenant = models::tenant::Tenant::find_by_machine_name(&pool, &blog)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no blog with machine name '{blog}'"))?;
+            let mut limits = mail_worker::blog_mail_limits(&pool, tenant.id).await?;
+            if clear {
+                limits = BlogMailLimits::default();
+            }
+            limits.hourly = hourly.or(limits.hourly);
+            limits.daily = daily.or(limits.daily);
+            limits.transactional_hourly = transactional_hourly.or(limits.transactional_hourly);
+            if changing {
+                mail_worker::set_blog_mail_limits(&pool, tenant.id, &limits).await?;
+                let stored = serde_json::to_string(&limits)?;
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "blog mail limits saved",
+                    &[("blog", &blog), ("mail_limits", &stored), ("source", "cli")],
+                )
+                .await;
+            }
+            let shown = |own: Option<u32>, default: i64| match own {
+                Some(0) => "no limit (this blog's own)".to_string(),
+                Some(n) => format!("{n} (this blog's own)"),
+                None if default == 0 => "no limit (network default)".to_string(),
+                None => format!("{default} (network default)"),
+            };
+            println!(
+                "Mail limits for '{blog}' (network defaults as this shell's MAIL_BLOG_* settings give them):"
+            );
+            println!(
+                "  bulk per hour:          {}",
+                shown(limits.hourly, config.mail.blog_hourly_limit)
+            );
+            println!(
+                "  bulk per day:           {}",
+                shown(limits.daily, config.mail.blog_daily_limit)
+            );
+            println!(
+                "  transactional per hour: {}",
+                shown(
+                    limits.transactional_hourly,
+                    config.mail.blog_transactional_hourly_limit
+                )
+            );
+        }
+        MailAction::Suppress { address, detail } => {
+            let done = mail_worker::suppress_address(&pool, &address, detail.as_deref()).await?;
+            let address = mail_worker::suppression_address(&address)?;
+            if done == mail_worker::Suppressed::Already {
+                println!(
+                    "{address} already gets no mail (a hard bounce or an earlier suppress); \
+                     left as it was, without the note."
+                );
+            } else {
+                system_log::record_info(
+                    &pool,
+                    "config",
+                    "mail address suppressed",
+                    &[
+                        ("address", &mail_worker::masked_address(&address)),
+                        ("source", "cli"),
+                    ],
+                )
+                .await;
+                if done == mail_worker::Suppressed::Widened {
+                    println!(
+                        "{address} was suppressed for a complaint (bulk mail only); no blog \
+                         will send it any mail now."
+                    );
+                } else {
+                    println!("No blog will mail {address} any more.");
+                }
+            }
+        }
+        MailAction::Suppressed { address } => {
+            match mail_worker::suppression_reason(&pool, &address).await? {
+                Some(reason) => println!("{address} is suppressed: {reason}."),
+                None => println!("{address} is not suppressed."),
+            }
+        }
+        MailAction::Unsuppress { address } => {
+            let address = mail_worker::suppression_address(&address)?;
+            match mail_worker::unsuppress_address(&pool, &address).await? {
+                Some(reason) => {
+                    system_log::record_info(
+                        &pool,
+                        "config",
+                        "mail address unsuppressed",
+                        &[
+                            ("address", &mail_worker::masked_address(&address)),
+                            ("reason", &reason),
+                            ("source", "cli"),
+                        ],
+                    )
+                    .await;
+                    println!("{address} may be mailed again (it was suppressed for: {reason}).");
+                }
+                None => println!("{address} was not suppressed."),
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_search_command(action: SearchAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     let pool = db::create_pool(&config)
@@ -1671,6 +2270,33 @@ async fn run_search_command(action: SearchAction) -> Result<()> {
     Ok(())
 }
 
+async fn run_locale_command(action: LocaleAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    match action {
+        LocaleAction::Import { language, file } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            let rows =
+                i18n::po::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let pool = db::create_pool(&config)
+                .await
+                .context("failed to create database pool")?;
+            let locale = services::locale::LocaleService::new(
+                pool,
+                std::sync::Arc::new(metrics::Metrics::new()),
+            );
+            let count = locale
+                .import_translations(&language, &rows)
+                .await
+                .context("failed to store the translations (is trovato_locale installed?)")?;
+            println!("Imported {count} translations into '{language}'.");
+            println!("{}", bump_from_cli(&config, &[CacheKind::Locale]).await);
+        }
+    }
+    Ok(())
+}
+
+/// `trovato cache clear`.
 async fn run_cache_command(action: CacheAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
     match action {
@@ -1813,4 +2439,22 @@ fn init_tracing() -> Result<system_log::SystemLogReceiver> {
         );
     }
     Ok(log_receiver)
+}
+
+/// Name every field marked "Filterable and sortable" whose index is not
+/// built yet (B207). The background reconcile started next queues the
+/// missing ones; until each is built, filtering or sorting on that field
+/// reads every item of its type.
+async fn warn_missing_field_indexes(state: &AppState) {
+    match crate::gather::field_index::missing(state.db()).await {
+        Ok(missing) => {
+            for (item_type, field, index_state) in missing {
+                warn!(
+                    item_type,
+                    field, index_state, "marked field has no ready index yet; it will be built"
+                );
+            }
+        }
+        Err(e) => warn!(error = %e, "could not check item field indexes"),
+    }
 }

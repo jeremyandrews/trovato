@@ -17,6 +17,7 @@ pub mod config_storage;
 pub mod content;
 pub mod cron;
 pub mod db;
+pub mod edge_cache;
 pub mod error;
 pub mod file;
 pub mod form;
@@ -48,6 +49,7 @@ pub mod system_log;
 pub mod tap;
 pub mod telemetry;
 pub mod theme;
+pub mod timer;
 pub mod update_status;
 
 // Re-export key types for testing

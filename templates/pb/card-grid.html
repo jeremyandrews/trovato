@@ -18,7 +18,7 @@
         {% if card.title %}<h{{ hlevel }} class="pb-card__title">{{ card.title }}</h{{ hlevel }}>{% endif %}
         {% if card.body %}<p class="pb-card__text">{{ card.body }}</p>{% endif %}
         {% if card.link_url %}
-        <a href="{{ card.link_url }}" class="pb-card__link">{{ card.link_text | default(value="Learn more") }}</a>
+        <a href="{{ card.link_url }}" class="pb-card__link">{% if card.link_text %}{{ card.link_text }}{% else %}{{ t(s="Learn more") }}{% endif %}</a>
         {% endif %}
       </div>
     </article>

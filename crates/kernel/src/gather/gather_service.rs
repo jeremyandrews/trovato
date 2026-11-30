@@ -10,13 +10,15 @@ use super::access;
 use super::access::GatherAccessConfig;
 use super::category_service::CategoryService;
 use super::extension::GatherExtensionRegistry;
-use super::query_builder::{GatherQueryBuilder, field_value_text_sql};
+use super::field_sql::{self, FieldKind};
+use super::handlers::is_safe_identifier;
+use super::query_builder::GatherQueryBuilder;
 use super::types::{
     AggregateFunction, ContextualValue, FilterOperator, FilterValue, GatherQuery, GatherResult,
     MAX_GROUP_DEPTH, QueryContext, QueryDefinition, QueryDisplay, QueryFilter,
 };
 use crate::cache::generation::{CacheKind, bump};
-use crate::content::{ItemService, RecordTypeRegistry};
+use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
@@ -129,6 +131,16 @@ pub struct GatherService {
     /// unset (a narrow test harness), rows get no `author` key at all, same as
     /// an unwired `item_access` skips the access pass rather than failing.
     users: OnceLock<Arc<UserService>>,
+    /// The content types (B207), late-bound like [`Self::item_access`]: a
+    /// gather on an item type reads each field through the reader its kind
+    /// calls for ([`FieldKind`]), the expression that field's index covers.
+    /// Unset (a narrow test harness), every field reads as text, or as a
+    /// number when compared with one.
+    content_types: OnceLock<Arc<ContentTypeRegistry>>,
+    /// Which fields of each item type are read from the copy column and
+    /// its indexes, and whether the type's GIN is ready (B207), as
+    /// `field_index::served` last reported.
+    served: std::sync::RwLock<HashMap<String, (HashSet<String>, bool)>>,
     /// Serializes this server's query writes with its reloads. A write holds it
     /// from its database write until `queries` is updated; a reload holds it
     /// from reading the rows until it has applied them. Without it a reload
@@ -266,6 +278,8 @@ impl GatherService {
             site_page_size: parking_lot::RwLock::new(None),
             record_types: OnceLock::new(),
             users: OnceLock::new(),
+            content_types: OnceLock::new(),
+            served: std::sync::RwLock::new(HashMap::new()),
             metrics,
         })
     }
@@ -328,14 +342,103 @@ impl GatherService {
     }
 
     /// Whether every late binding `AppState` makes after construction is in
-    /// place: the item-access seam, the record type registry and the user
-    /// service. A caller handed this service before then could read rows that
-    /// skipped a seam, so startup checks it before releasing gather to work
-    /// that runs concurrently with the rest of startup.
+    /// place: the item-access seam, the record type registry, the content type
+    /// registry (without it every field reads as text, from the document) and
+    /// the user service. A caller handed this service before then could read
+    /// rows that skipped a seam, so startup checks it before releasing gather
+    /// to work that runs concurrently with the rest of startup.
     pub fn late_bindings_complete(&self) -> bool {
         self.item_access.get().is_some()
             && self.record_types.get().is_some()
+            && self.content_types.get().is_some()
             && self.users.get().is_some()
+    }
+
+    /// Late-bind the content type registry (B207). Idempotent (first wins).
+    pub fn set_content_types(&self, content_types: Arc<ContentTypeRegistry>) {
+        let _ = self.content_types.set(content_types);
+    }
+
+    /// How each field of `item_type` is read in SQL, by field name: empty
+    /// when the type is unknown or the registry is not wired.
+    /// Load `item_type`'s definition into the content type cache if it is
+    /// not there, before the sync readers below look at it.
+    ///
+    /// The registry's cache expires its entries (`time_to_live`), and
+    /// [`Self::field_kinds`] reads it without loading, being sync. Before this,
+    /// a gather run after an entry expired saw no field kinds: every field read
+    /// from `fields` as text, with no index, and a number compared as text.
+    /// Each async entry point calls this first; the entry it loads is fresh.
+    async fn load_content_type(&self, item_type: Option<&str>) {
+        if let (Some(item_type), Some(types)) = (item_type, self.content_types.get())
+            && types.get(item_type).is_none()
+            && let Err(e) = types.get_or_load(item_type).await
+        {
+            tracing::warn!(item_type, error = %e, "loading a content type for Gather failed");
+        }
+    }
+
+    pub fn field_kinds(&self, item_type: Option<&str>) -> HashMap<String, FieldKind> {
+        let (Some(item_type), Some(types)) = (item_type, self.content_types.get()) else {
+            return HashMap::new();
+        };
+        types
+            .get(item_type)
+            .map(|def| {
+                def.fields
+                    .iter()
+                    .filter_map(|f| FieldKind::of(f).map(|k| (f.field_name.clone(), k)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The fields of `item_type` Gather reads from the copy column, and
+    /// whether the type's GIN over the whole copy is ready (B207). Empty
+    /// until the first [`Self::refresh_served`].
+    pub fn served(&self, item_type: &str) -> (HashSet<String>, bool) {
+        self.served
+            .read()
+            .ok()
+            .and_then(|map| map.get(item_type).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Reload which fields are served from `item_field_index`: after the
+    /// field index job changes anything, at startup and on every cron run.
+    /// On failure the previous answer stands.
+    pub async fn refresh_served(&self) {
+        match super::field_index::served(&self.pool).await {
+            Ok(map) => {
+                if let Ok(mut guard) = self.served.write() {
+                    *guard = map;
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "reading served item fields failed"),
+        }
+    }
+
+    /// Whether `item_type.field` is served from the copy column with an index.
+    fn field_served(&self, item_type: &str, field: &str) -> bool {
+        self.served
+            .read()
+            .is_ok_and(|map| map.get(item_type).is_some_and(|(f, _)| f.contains(field)))
+    }
+
+    /// Whether the list field `field` of `item_type` contains `placeholder`,
+    /// on the field's index when it is served (B207).
+    fn item_list_contains(&self, item_type: &str, field: &str, placeholder: &str) -> String {
+        let served = self.field_served(item_type, field)
+            && self.field_kinds(Some(item_type)).get(field) == Some(&FieldKind::List);
+        super::field_sql::list_contains("item", field, served, placeholder)
+    }
+
+    /// The SQL reader of `field` of `kind` on `item`, from the copy when the
+    /// field is served (B207).
+    fn item_reader(&self, item_type: &str, field: &str, kind: FieldKind) -> String {
+        let served = self.field_served(item_type, field)
+            && self.field_kinds(Some(item_type)).get(field) == Some(&kind);
+        field_sql::read("item", field, kind, served)
     }
 
     /// Register a query definition.
@@ -392,6 +495,7 @@ impl GatherService {
         // Cache in memory, and tell every other server to read the queries again.
         self.queries.insert(query_id, query);
         bump(CacheKind::Gather);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 
         Ok(())
     }
@@ -505,6 +609,28 @@ impl GatherService {
         })
     }
 
+    /// The registered gather the kernel serves at exactly `path`: its
+    /// `/gather/{query_id}`, or one of its `display.routes` that takes no
+    /// parameters. Not its `canonical_url`: that address is served only
+    /// through a URL alias to `/gather/{query_id}`, which the caller resolves
+    /// first, and without one it answers 404. Unlike [`Self::query_for_path`],
+    /// a route with parameters or a feed never matches, so another gather's
+    /// parameterised route cannot hide it.
+    pub fn page_query_at(&self, path: &str) -> Option<GatherQuery> {
+        if let Some(query_id) = path.strip_prefix("/gather/")
+            && let Some(query) = self.get_query(query_id)
+        {
+            return Some(query);
+        }
+        self.queries.iter().map(|(_k, v)| v).find(|query| {
+            query
+                .display
+                .routes
+                .iter()
+                .any(|route| route.params.is_empty() && route.path == path)
+        })
+    }
+
     /// The URL of the page that lists items tagged `slug` in `category`: the
     /// path of a gather route whose one parameter maps its path segment through
     /// `tag_category = category` (`/topics/{slug}`), with the slug in place of
@@ -557,6 +683,7 @@ impl GatherService {
         source_field: &str,
         item_type: &str,
     ) -> Result<Vec<String>> {
+        self.load_content_type(Some(item_type)).await;
         if item_type.is_empty() {
             tracing::debug!(
                 source_field,
@@ -580,25 +707,43 @@ impl GatherService {
             return Ok(Vec::new());
         };
 
-        // Validate the key portion so it is safe to use as a bind parameter.
-        if !is_valid_field_name(jsonb_key) {
+        // Validate the key and the type: both are written into the SQL as
+        // literals, so the reader is the one its index covers and the type
+        // proves that index's partial predicate.
+        if !is_valid_field_name(jsonb_key) || !is_safe_identifier(item_type) {
             return Ok(Vec::new());
         }
 
-        let reader = field_value_text_sql("fields", "$1");
-        let sql = format!(
-            "SELECT DISTINCT {reader} \
-             FROM item \
-             WHERE type = $2 \
-               AND status = 1 \
-               AND {reader} IS NOT NULL \
-               AND {reader} <> '' \
-             ORDER BY 1 \
-             LIMIT $3"
-        );
+        let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
+        let indexed = self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
+            && self.field_served(item_type, jsonb_key);
+        let sql = if indexed {
+            // A walk down the field's index, one step per distinct value: each
+            // step finds the next value above the last, so a field with 12
+            // values costs 12 index probes, not a read of every item.
+            format!(
+                "WITH RECURSIVE o(v) AS ( \
+                   (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1 \
+                      AND {reader} > '' ORDER BY 1 LIMIT 1) \
+                   UNION ALL \
+                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1 \
+                             AND {reader} > o.v ORDER BY 1 LIMIT 1) \
+                   FROM o WHERE o.v IS NOT NULL) \
+                 SELECT v FROM o WHERE v IS NOT NULL LIMIT $1"
+            )
+        } else {
+            format!(
+                "SELECT DISTINCT {reader} \
+                 FROM item \
+                 WHERE type = '{item_type}' \
+                   AND status = 1 \
+                   AND {reader} IS NOT NULL \
+                   AND {reader} <> '' \
+                 ORDER BY 1 \
+                 LIMIT $1"
+            )
+        };
         let values: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql))
-            .bind(jsonb_key)
-            .bind(item_type)
             .bind(Self::DISTINCT_VALUES_LIMIT)
             .fetch_all(&self.pool)
             .await
@@ -681,6 +826,7 @@ impl GatherService {
         exclude_field: &str,
         active: &HashMap<String, FilterValue>,
     ) -> Result<Vec<String>> {
+        self.load_content_type(Some(item_type)).await;
         let (eq_scope, tag_scope) = self
             .build_facet_scope(all_exposed, exclude_field, active)
             .await?;
@@ -689,7 +835,7 @@ impl GatherService {
             return self.fetch_distinct_values(source_field, item_type).await;
         }
 
-        if item_type.is_empty() {
+        if item_type.is_empty() || !is_safe_identifier(item_type) {
             return Ok(Vec::new());
         }
 
@@ -700,50 +846,119 @@ impl GatherService {
             return Ok(Vec::new());
         }
 
-        // Build SQL with validated scope conditions interpolated as key names.
-        let reader = field_value_text_sql("fields", "$1");
-        let mut sql = format!(
+        // Every key is validated by is_valid_field_name and the type by
+        // is_safe_identifier, so both are written in as literals: the readers
+        // are then the expressions the fields' indexes cover.
+        let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
+        let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
+
+        // With the field indexed and its whole option list known (fewer
+        // values than the cap), ask once per option whether any item in scope
+        // has it. Each question stops at its first match and is answered from
+        // an index, the option's or a scope field's, whichever the planner
+        // finds cheaper; the alternative reads every item in scope.
+        if self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
+            && self.field_served(item_type, jsonb_key)
+        {
+            let options = self.fetch_distinct_values(source_field, item_type).await?;
+            if (options.len() as i64) < Self::DISTINCT_VALUES_LIMIT {
+                let n = binds.len() + 1;
+                let sql = format!(
+                    "SELECT o.v FROM unnest(${n}::text[]) WITH ORDINALITY AS o(v, i) \
+                     WHERE EXISTS (SELECT 1 FROM item \
+                       WHERE type = '{item_type}' AND status = 1 \
+                         AND {reader} = o.v{scope}) \
+                     ORDER BY o.i"
+                );
+                let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
+                for value in binds {
+                    q = q.bind(value);
+                }
+                return q
+                    .bind(options)
+                    .fetch_all(&self.pool)
+                    .await
+                    .context("failed to fetch faceted distinct values");
+            }
+        }
+
+        let sql = format!(
             "SELECT DISTINCT {reader} \
              FROM item \
-             WHERE type = $2 \
+             WHERE type = '{item_type}' \
                AND status = 1 \
                AND {reader} IS NOT NULL \
-               AND {reader} <> ''"
-        );
-        let mut param_idx = 3i32;
-        for (key, _) in &eq_scope {
-            // key validated by is_valid_field_name above
-            let eq_reader = field_value_text_sql("fields", &format!("'{key}'"));
-            sql.push_str(&format!(" AND {eq_reader} = ${param_idx}"));
-            param_idx += 1;
-        }
-        for (key, _) in &tag_scope {
-            // key validated by is_valid_field_name above
-            sql.push_str(&format!(
-                " AND EXISTS (\
-                    SELECT 1 FROM jsonb_array_elements_text(fields->'{key}') t \
-                    WHERE t = ANY(${param_idx}))"
-            ));
-            param_idx += 1;
-        }
-        sql.push_str(&format!(
-            " ORDER BY 1 LIMIT {}",
+               AND {reader} <> ''{scope} \
+             ORDER BY 1 LIMIT {}",
             Self::DISTINCT_VALUES_LIMIT
-        ));
+        );
 
-        let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
-            .bind(jsonb_key)
-            .bind(item_type);
-        for (_, val) in &eq_scope {
-            q = q.bind(val.clone());
+        let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
+        for value in binds {
+            q = q.bind(value);
         }
-        for (_, ids) in &tag_scope {
-            q = q.bind(ids.clone());
-        }
-
         q.fetch_all(&self.pool)
             .await
             .context("failed to fetch faceted distinct values")
+    }
+
+    /// The `AND …` conditions of a facet's scope, and the values bound to
+    /// them (`$1`, `$2`, …), each written through the reader its field's kind
+    /// calls for, so each is served by that field's index.
+    ///
+    /// An equality on a number field compares numbers when the value is one;
+    /// a tag scope is containment of any of its tags, ORed. Keys must already
+    /// have passed [`is_valid_field_name`].
+    fn facet_scope_sql(
+        &self,
+        item_type: &str,
+        eq_scope: &[(String, String)],
+        tag_scope: &[(String, Vec<String>)],
+    ) -> (String, Vec<String>) {
+        let kinds = self.field_kinds(Some(item_type));
+        let mut sql = String::new();
+        let mut binds: Vec<String> = Vec::new();
+        for (key, value) in eq_scope {
+            let kind = kinds.get(key).copied().unwrap_or(FieldKind::Text);
+            match kind {
+                FieldKind::Number if value.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                    binds.push(value.trim().to_string());
+                    sql.push_str(&format!(
+                        " AND {} = ${}::numeric",
+                        self.item_reader(item_type, key, FieldKind::Number),
+                        binds.len()
+                    ));
+                }
+                FieldKind::List => {
+                    binds.push(value.clone());
+                    let placeholder = format!("${}", binds.len());
+                    sql.push_str(" AND ");
+                    sql.push_str(&self.item_list_contains(item_type, key, &placeholder));
+                }
+                _ => {
+                    binds.push(value.clone());
+                    sql.push_str(&format!(
+                        " AND {} = ${}",
+                        self.item_reader(item_type, key, FieldKind::Text),
+                        binds.len()
+                    ));
+                }
+            }
+        }
+        for (key, ids) in tag_scope {
+            let mut placeholders = Vec::new();
+            for id in ids {
+                binds.push(id.clone());
+                placeholders.push(format!("${}", binds.len()));
+            }
+            let served = self.field_served(item_type, key)
+                && self.field_kinds(Some(item_type)).get(key.as_str()) == Some(&FieldKind::List);
+            match super::field_sql::list_overlaps("item", key, served, &placeholders) {
+                Some(any) => sql.push_str(&format!(" AND {any}")),
+                None => sql.push_str(" AND FALSE"),
+            }
+        }
+        (sql, binds)
     }
 
     /// Fetch UUIDs of tags appearing in `tag_field` for items matching the scope.
@@ -759,6 +974,7 @@ impl GatherService {
         exclude_field: &str,
         active: &HashMap<String, FilterValue>,
     ) -> Result<Option<HashSet<Uuid>>> {
+        self.load_content_type(Some(item_type)).await;
         let (eq_scope, tag_scope) = self
             .build_facet_scope(all_exposed, exclude_field, active)
             .await?;
@@ -767,7 +983,7 @@ impl GatherService {
             return Ok(None);
         }
 
-        if item_type.is_empty() {
+        if item_type.is_empty() || !is_safe_identifier(item_type) {
             return Ok(Some(HashSet::new()));
         }
 
@@ -778,37 +994,22 @@ impl GatherService {
             return Ok(None);
         }
 
+        let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
         // key validated by is_valid_field_name above
-        let mut sql = format!(
+        let list = self.item_reader(item_type, jsonb_key, FieldKind::List);
+        let sql = format!(
             "SELECT DISTINCT t.value \
              FROM item \
-             CROSS JOIN LATERAL jsonb_array_elements_text(fields->'{jsonb_key}') AS t(value) \
-             WHERE type = $1 \
-               AND status = 1"
+             CROSS JOIN LATERAL jsonb_array_elements_text(\
+                CASE WHEN jsonb_typeof({list}) = 'array' THEN {list} ELSE '[]'::jsonb END\
+             ) AS t(value) \
+             WHERE type = '{item_type}' \
+               AND status = 1{scope}"
         );
-        let mut param_idx = 2i32;
-        for (key, _) in &eq_scope {
-            // key validated by is_valid_field_name above
-            let eq_reader = field_value_text_sql("fields", &format!("'{key}'"));
-            sql.push_str(&format!(" AND {eq_reader} = ${param_idx}"));
-            param_idx += 1;
-        }
-        for (key, _) in &tag_scope {
-            // key validated by is_valid_field_name above
-            sql.push_str(&format!(
-                " AND EXISTS (\
-                    SELECT 1 FROM jsonb_array_elements_text(fields->'{key}') tt \
-                    WHERE tt = ANY(${param_idx}))"
-            ));
-            param_idx += 1;
-        }
 
-        let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql)).bind(item_type);
-        for (_, val) in &eq_scope {
-            q = q.bind(val.clone());
-        }
-        for (_, ids) in &tag_scope {
-            q = q.bind(ids.clone());
+        let mut q = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
+        for value in binds {
+            q = q.bind(value);
         }
 
         let tag_strings: Vec<String> = q
@@ -1090,6 +1291,7 @@ impl GatherService {
     ) -> Result<GatherResult> {
         // Gander's gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
+        crate::edge_cache::tags::record_items();
         let span = tracing::trace_span!(
             target: crate::telemetry::TARGET,
             "gather.execute",
@@ -1127,9 +1329,19 @@ impl GatherService {
         if !validation_errors.is_empty() {
             anyhow::bail!("Query validation failed: {}", validation_errors.join("; "));
         }
-        if !scope.own_base {
-            self.check_base_table(definition)?;
-        }
+        let viewer = context
+            .viewer
+            .clone()
+            .unwrap_or_else(UserContext::anonymous);
+        let entity = if scope.own_base {
+            None
+        } else {
+            self.check_base_table(definition, &viewer)?
+        };
+        // An entity table's rows (B331) are read like a plugin's own table: no
+        // item access pass, no row URL or author, the permission
+        // `check_base_table` checks being the whole grant.
+        let plain_rows = scope.own_base || entity.is_some();
 
         // The gather's own page size, or the site's when it names none
         // (B160), capped to the configured maximum (GATHER_MAX_PAGE_SIZE).
@@ -1147,9 +1359,14 @@ impl GatherService {
         }
 
         // Apply exposed filters
-        let resolved_definition = self
+        let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
             .await?;
+        // A table with no stages is read whole, as a plugin's own table is
+        // (`host::query`): its definition need not say `"stage_aware": false`.
+        if entity.is_some_and(|entity| !entity.staged) {
+            resolved_definition.stage_aware = false;
+        }
 
         // Resolve contextual values (CurrentUser, CurrentTime, UrlArg,
         // CurrentItem/CurrentItemField).
@@ -1167,7 +1384,7 @@ impl GatherService {
 
         // Resolve `url` filters to the items they name, for the stages and
         // language this read is made in. A plugin's own table has no URLs.
-        let mut resolved_definition = if scope.own_base {
+        let mut resolved_definition = if plain_rows {
             resolved_definition
         } else {
             self.resolve_url_filters(resolved_definition, stage_ids, context)
@@ -1220,13 +1437,29 @@ impl GatherService {
             ..final_definition
         };
 
+        // Each field read through its kind's reader, the expression its index
+        // covers (B207). A record gather's fields are its own columns.
+        let field_kinds = if record_ctx.is_none() && builder_def.base_table == "item" {
+            self.load_content_type(builder_def.item_type.as_deref())
+                .await;
+            self.field_kinds(builder_def.item_type.as_deref())
+        } else {
+            HashMap::new()
+        };
+        let (served, type_gin) = match (&record_ctx, builder_def.item_type.as_deref()) {
+            (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
+            _ => (HashSet::new(), false),
+        };
+
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
         let builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec())
             .with_extensions(self.extensions.clone())
             .with_language(context.language.clone())
             .with_viewer(context.viewer.clone())
-            .with_record_published(record_ctx.as_ref().and_then(|c| c.published_column.clone()));
+            .with_record_published(record_ctx.as_ref().and_then(|c| c.published_column.clone()))
+            .with_field_kinds(field_kinds)
+            .with_served(served, type_gin);
 
         // Execute count and main queries with a statement timeout for safety.
         // Use a transaction so SET LOCAL applies correctly and resets on commit/rollback.
@@ -1251,25 +1484,20 @@ impl GatherService {
         // an exact SQL predicate, so its SQL count is already that; so is an
         // unwired harness's, which enforces nothing, and so is a plugin's own
         // table's, which has no viewer semantics.
-        let sql_total =
-            if record_ctx.is_some() || self.item_access.get().is_none() || scope.own_base {
-                let count_sql = builder.build_count();
-                let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .context("failed to execute count query")?;
-                Some(total.max(0) as u64)
-            } else {
-                None
-            };
+        let sql_total = if record_ctx.is_some() || self.item_access.get().is_none() || plain_rows {
+            let count_sql = builder.build_count();
+            let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .fetch_one(&mut *tx)
+                .await
+                .context("failed to execute count query")?;
+            Some(total.max(0) as u64)
+        } else {
+            None
+        };
 
         // Item-access + over-fetch/backfill (Story 3.4, §4 / D-26) then
         // field-level filtering across the page.
-        let viewer = context
-            .viewer
-            .clone()
-            .unwrap_or_else(UserContext::anonymous);
-        let (mut rows, access_capped, visible_total) = if scope.own_base {
+        let (mut rows, access_capped, visible_total) = if plain_rows {
             // A plugin's own table: no access pass, no field tier. The allowlist
             // that let the plugin name it is the whole grant.
             (
@@ -1316,7 +1544,7 @@ impl GatherService {
         // Give every row the address it is actually read at. Records have no
         // `/item/` address, and neither does a plugin's own table, so this is for
         // Item gathers only.
-        if record_ctx.is_none() && !scope.own_base {
+        if record_ctx.is_none() && !plain_rows {
             self.resolve_row_urls(&mut rows, stage_ids, context).await;
             self.resolve_row_authors(&mut rows, &viewer).await;
         }
@@ -1352,34 +1580,19 @@ impl GatherService {
             return;
         }
 
-        let sources: Vec<String> = rows
-            .iter()
-            .filter_map(row_id)
-            .map(|id| format!("/item/{id}"))
-            .collect();
-        if sources.is_empty() {
+        let ids: Vec<String> = rows.iter().filter_map(row_id).collect();
+        if ids.is_empty() {
             return;
         }
 
         let language = context.language.as_deref().unwrap_or("en");
-        let aliases = UrlAlias::canonical_aliases_for_stages(
-            &self.pool,
-            &sources,
-            stage_ids,
-            language,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to resolve gather row URLs, falling back to /item/{{id}}");
-            HashMap::new()
-        });
+        let urls = UrlAlias::canonical_urls_for_ids(&self.pool, &ids, stage_ids, language).await;
 
         for row in rows.iter_mut() {
             let Some(id) = row_id(row) else { continue };
-            let source = format!("/item/{id}");
-            let url = aliases.get(&source).cloned().unwrap_or(source);
+            let Some(url) = urls.get(&id) else { continue };
             if let Some(object) = row.as_object_mut() {
-                object.insert("url".to_string(), serde_json::Value::String(url));
+                object.insert("url".to_string(), serde_json::Value::String(url.clone()));
             }
         }
     }
@@ -1440,12 +1653,14 @@ impl GatherService {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> Result<Vec<serde_json::Value>> {
         let main_sql = builder.build(page, per_page);
-        sqlx::query_scalar(AssertSqlSafe(format!(
+        let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT row_to_json(t) FROM ({main_sql}) t"
         )))
         .fetch_all(&mut **tx)
         .await
-        .context("failed to execute main query")
+        .context("failed to execute main query")?;
+        strip_copy_column(&mut rows);
+        Ok(rows)
     }
 
     /// Replace each `url` filter with the items its paths name
@@ -1554,11 +1769,15 @@ impl GatherService {
         // count what was scanned. Page N starts at the raw position of the
         // visible row that opens it, so pages neither overlap nor skip; a page
         // the count does not reach starts where the raw offset would have.
+        //
+        // The scan names the five columns it reads rather than turning each
+        // whole row into JSON: `to_jsonb` of the row would decompress every
+        // candidate's field document, up to `max_scan` of them a request.
         let scan_sql = builder.build_window(0, max_scan);
         let candidates: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT jsonb_build_object('id', r->'id', 'type', r->'type', \
-             'author_id', r->'author_id', 'stage_id', r->'stage_id', 'status', r->'status') \
-             FROM (SELECT to_jsonb(t) AS r FROM ({scan_sql}) t) s"
+            "SELECT jsonb_build_object('id', to_jsonb(t.id), 'type', to_jsonb(t.type), \
+             'author_id', to_jsonb(t.author_id), 'stage_id', to_jsonb(t.stage_id), \
+             'status', to_jsonb(t.status)) FROM ({scan_sql}) t"
         )))
         .fetch_all(&mut **tx)
         .await
@@ -1593,12 +1812,13 @@ impl GatherService {
             // Clamp so the cumulative scan never exceeds the hard cap.
             let this_window = window.min(max_scan - scanned);
             let main_sql = builder.build_window(base_offset + scanned, this_window);
-            let batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let mut batch: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT row_to_json(t) FROM ({main_sql}) t"
             )))
             .fetch_all(&mut **tx)
             .await
             .context("failed to execute main query window")?;
+            strip_copy_column(&mut batch);
             let got = batch.len() as u64;
             scanned += got;
 
@@ -2419,6 +2639,7 @@ impl GatherService {
 
         self.queries.invalidate(query_id);
         bump(CacheKind::Gather);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 
         Ok(result.rows_affected() > 0)
     }
@@ -2983,7 +3204,37 @@ impl GatherService {
     /// a non-item base table produced no rows only by accident: the item access
     /// pass drops a row without a `type` column, which says nothing about a
     /// table that happens to have one.
-    fn check_base_table(&self, definition: &QueryDefinition) -> Result<()> {
+    ///
+    /// A [`GatherEntityTable`](super::types::GatherEntityTable) is the third
+    /// kind (B331), returned when it is the base: read only by a `viewer`
+    /// holding its permission, and never joined to `item` or
+    /// `item_translation`, since its rows skip the item access pass that would
+    /// filter what such a join reads.
+    fn check_base_table(
+        &self,
+        definition: &QueryDefinition,
+        viewer: &UserContext,
+    ) -> Result<Option<&'static super::types::GatherEntityTable>> {
+        if let Some(entity) = super::types::gather_entity_table(definition) {
+            if let Some(rel) = definition
+                .relationships
+                .iter()
+                .find(|rel| matches!(rel.target_table.as_str(), "item" | "item_translation"))
+            {
+                anyhow::bail!(
+                    "Query validation failed: a gather over '{}' may not join '{}'",
+                    entity.table,
+                    rel.target_table
+                );
+            }
+            if !viewer.can(entity.permission) {
+                return Err(anyhow::Error::new(access::denied(
+                    viewer,
+                    entity.permission,
+                )));
+            }
+            return Ok(Some(entity));
+        }
         match definition.record_type.as_deref() {
             Some(record_name) => {
                 let table = self
@@ -2996,16 +3247,16 @@ impl GatherService {
                         "Query validation failed: record type '{record_name}' is stored in \
                          '{table}', which may not be read by a gather"
                     ),
-                    Some(_) => Ok(()),
+                    Some(_) => Ok(None),
                     None => anyhow::bail!(
                         "gather references unknown lightweight-record type '{record_name}'"
                     ),
                 }
             }
-            None if definition.base_table == "item" => Ok(()),
+            None if definition.base_table == "item" => Ok(None),
             None => anyhow::bail!(
                 "Query validation failed: base table '{}' is not a content table; a gather \
-                 reads 'item' or a registered record type",
+                 reads 'item', a registered record type, or an admin entity table",
                 definition.base_table
             ),
         }
@@ -3278,6 +3529,17 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
 /// [`row_id`] for `id`.
 fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
     row.get("author_id")?.as_str()?.parse().ok()
+}
+
+/// Remove the copy column (`item.filter_values`, B207) from rows selected
+/// as `item.*`: it repeats some of `fields` for the indexes, and is not part
+/// of an item.
+fn strip_copy_column(rows: &mut [serde_json::Value]) {
+    for row in rows {
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove(field_sql::COPY_COLUMN);
+        }
+    }
 }
 
 #[cfg(test)]

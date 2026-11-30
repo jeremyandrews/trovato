@@ -1,0 +1,41 @@
+# The one node pool (decision 2): Graviton, on-demand only, so a write in
+# flight is never lost to a spot reclaim. Auto Mode picks the cheapest
+# instance that fits the pods, replaces a failed node by itself, and replaces
+# every node within its expiry so patches arrive with no one awake.
+#
+# Disruption one node at a time, and only to empty or consolidate: the
+# PodDisruptionBudget in each site keeps at most one of its pods away.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: trovato
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: trovato
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["arm64"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: eks.amazonaws.com/instance-family
+          operator: In
+          values: ["t4g", "m8g"]
+        - key: eks.amazonaws.com/instance-size
+          operator: In
+          values: ["medium", "large", "xlarge"]
+      expireAfter: 336h
+      terminationGracePeriod: 24h
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 10m
+    budgets:
+      - nodes: "1"
+  limits:
+    cpu: "32"
+    memory: 128Gi

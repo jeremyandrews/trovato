@@ -271,7 +271,7 @@
 //!
 //! ## Crypto API JWT signing (`trovato:kernel/crypto-api` `sign-jwt-es256`)
 //!
-//! Added by B273, after 0.105.0: a new function in the existing `crypto-api`
+//! Added by B273, after 0.106.0: a new function in the existing `crypto-api`
 //! interface; no existing signature changed. The key material never crosses
 //! into WASM memory.
 //!
@@ -279,13 +279,36 @@
 //!   - `-1`: memory missing, `-2`: key-ref read failed, `-3`: header JSON read
 //!     failed, `-4`: claims JSON read failed
 //!   - `-10`: no services in this context
-//!   - `-93`: no key is mapped for this plugin under `key-ref` ([`ERR_CRYPTO_KEY_UNMAPPED`]) —
+//!   - `-83`: no key is mapped for this plugin under `key-ref` ([`ERR_CRYPTO_KEY_UNMAPPED`]) —
 //!     the same answer for a key mapped to a different plugin, so a refusal
 //!     cannot be used to probe who owns a key-ref
-//!   - `-94`: the mapped key is not a usable P-256 PKCS#8 private key ([`ERR_CRYPTO_KEY_INVALID`])
-//!   - `-95`: `header-json` or `claims-json` is not valid JSON ([`ERR_CRYPTO_JWT_INVALID_JSON`])
-//!   - `-96`: the header names an `alg` other than `ES256` ([`ERR_CRYPTO_JWT_ALG_OVERRIDE`])
+//!   - `-84`: the mapped key is not a usable P-256 PKCS#8 private key ([`ERR_CRYPTO_KEY_INVALID`])
+//!   - `-85`: `header-json` or `claims-json` is not valid JSON ([`ERR_CRYPTO_JWT_INVALID_JSON`])
+//!   - `-86`: the header names an `alg` other than `ES256` ([`ERR_CRYPTO_JWT_ALG_OVERRIDE`])
 //!   - `≥ 0`: bytes written (the compact JWS)
+
+//! ## Timer (`trovato:kernel/timer`)
+//!
+//! Every call reaches only the calling plugin's own timers (B278).
+//!
+//! - **`set(req_ptr, req_len) → i32`**
+//!   - `-1`: memory missing, `-2`: request read failed
+//!   - `-12`: the write failed
+//!   - `-14`: the request is not valid JSON of its shape
+//!   - `-95`: the name or the time is not valid ([`ERR_TIMER_INVALID`])
+//!   - `-96`: the payload is over the site's limit ([`ERR_TIMER_PAYLOAD_TOO_LARGE`])
+//!   - `-97`: the repeat interval is under the site's minimum ([`ERR_TIMER_REPEAT_TOO_SHORT`])
+//!   - `-98`: the plugin holds as many timers as the site allows ([`ERR_TIMER_LIMIT`])
+//!   - `0`: set
+//!
+//! - **`cancel(name_ptr, name_len) → i32`**
+//!   - `-1`, `-2`, `-12` as above
+//!   - `1`: cancelled, `0`: the plugin had no timer of that name
+//!
+//! - **`get(name_ptr, name_len, out_ptr, out_max_len) → i32`**
+//!   - `-1`, `-2`, `-12` as above; `-3`: output write failed, `-13`: serialize failed
+//!   - `0`: the plugin has no timer of that name
+//!   - `> 0`: bytes written (the timer as JSON)
 //!
 //! ## SDK-side Errors (client-side, before/after WASM boundary)
 //!
@@ -535,27 +558,55 @@ pub const ERR_VOCABULARY_EXISTS: i32 = -92;
 /// mapped to a *different* plugin: the host never says which, so a refusal
 /// cannot be used to probe whether a key-ref belongs to someone else.
 ///
-/// Added by B273, after 0.105.0.
-pub const ERR_CRYPTO_KEY_UNMAPPED: i32 = -93;
+/// Added by B273, after 0.106.0.
+pub const ERR_CRYPTO_KEY_UNMAPPED: i32 = -83;
 
 /// The key-ref resolved to key material that is not a usable P-256 PKCS#8
 /// private key: the wrong curve, or not a key at all. Nothing was signed.
 ///
-/// Added by B273, after 0.105.0.
-pub const ERR_CRYPTO_KEY_INVALID: i32 = -94;
+/// Added by B273, after 0.106.0.
+pub const ERR_CRYPTO_KEY_INVALID: i32 = -84;
 
 /// `header-json` or `claims-json` was not valid JSON (or `header-json` was
 /// not a JSON object). Nothing was signed.
 ///
-/// Added by B273, after 0.105.0.
-pub const ERR_CRYPTO_JWT_INVALID_JSON: i32 = -95;
+/// Added by B273, after 0.106.0.
+pub const ERR_CRYPTO_JWT_INVALID_JSON: i32 = -85;
 
 /// `header-json` named an `alg` other than `ES256`. The host always signs
 /// with ES256 and refuses to sign under a different name instead of silently
 /// overriding it.
 ///
-/// Added by B273, after 0.105.0.
-pub const ERR_CRYPTO_JWT_ALG_OVERRIDE: i32 = -96;
+/// Added by B273, after 0.106.0.
+pub const ERR_CRYPTO_JWT_ALG_OVERRIDE: i32 = -86;
+
+// Timer errors (`trovato:kernel/timer`)
+// =============================================================================
+
+/// The timer name is empty, over 255 bytes or holds a control character, or
+/// the run time is not a time that can be stored.
+///
+/// Added by B278, after 0.106.0.
+pub const ERR_TIMER_INVALID: i32 = -95;
+
+/// The payload is larger than the site allows (`timer_settings`
+/// `max_payload_bytes`, default 4096 bytes of JSON).
+///
+/// Added by B278, after 0.106.0.
+pub const ERR_TIMER_PAYLOAD_TOO_LARGE: i32 = -96;
+
+/// The repeat interval is shorter than the site allows (`timer_settings`
+/// `min_repeat_secs`, default 60 seconds), or not a positive number.
+///
+/// Added by B278, after 0.106.0.
+pub const ERR_TIMER_REPEAT_TOO_SHORT: i32 = -97;
+
+/// The plugin already holds as many timers as the site allows
+/// (`timer_settings` `max_per_plugin`, default 10,000). Registering a name it
+/// already holds replaces that timer and is not refused.
+///
+/// Added by B278, after 0.106.0.
+pub const ERR_TIMER_LIMIT: i32 = -98;
 
 // =============================================================================
 // HTTP API errors (`trovato:kernel/http`)
