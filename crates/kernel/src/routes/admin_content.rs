@@ -447,7 +447,7 @@ async fn list_moderated(
         .filter(|s| seen_states.contains(s.as_str()))
         .cloned();
 
-    let rows = match crate::models::Item::list_moderated(
+    let rows = match crate::models::Item::list_moderated_for_workflows(
         state.db(),
         &published_states,
         state_filter.as_ref().map(std::slice::from_ref),
