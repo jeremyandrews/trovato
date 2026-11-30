@@ -624,6 +624,40 @@ answers `inherit` and behaves exactly as it did. After upgrading, grant
 `set item comment status` to any role other than an administrator that should
 be able to use the new control.
 
+### A 404 log, item cloning, and a per type "has its own page" setting (B306)
+
+**Who is affected:** nobody who does not use any of the three. No action
+needed to keep a site answering exactly as it did before.
+
+**What changed.**
+
+A new table, `not_found_log`, records every address a visitor requested that
+the site could not find, aggregated per path and language. It is on by
+default, keeps 90 days or 10,000 rows (whichever is smaller), and ignores a
+short list of paths common to a scan for another CMS's files
+(`wp-admin`, `wp-login`, `wp-content`, `wp-includes`, `xmlrpc`, `.php`, `.asp`,
+`.env`, `.git`, `cgi-bin`) out of the box. Turn it off, or change its
+retention, row cap or ignore list, at
+`/admin/reports/page-not-found/settings` (`administer site`). It stores no IP
+address, user id, user agent or query string.
+
+A new permission, `clone {type} content`, is added for every content type a
+site already has, granted to no role (an administrator and `administer
+content` already hold it implicitly, so nothing changes for them). Grant it
+to a role whose members should be able to clone an item of that type into a
+draft.
+
+Every content type gains a settings key, `has_page`, defaulting to on for
+every type that exists today, so no site changes behavior until an
+administrator turns one off on purpose at a type's edit screen. Off, an item
+of that type answers 404 at its own address to an ordinary visitor, is left
+out of the sitemap, and is left out of both search backends; it still appears
+anywhere it is embedded, referenced or listed.
+
+**How to find out.** Nothing to grep for; every default keeps today's
+behavior. See [docs/admin-permissions.md](docs/admin-permissions.md) for the
+new routes and permission.
+
 ### Search needs `access content` and counts only what it shows
 
 **Who is affected:** visitors holding `search content` without

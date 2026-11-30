@@ -7,13 +7,13 @@ Every `/admin` route the kernel registers, each in exactly one group: the group 
 Columns: the path as registered; its methods; its group; the handler and where it is; the template it renders (or what it returns); the gate it checks before anything else. Every gate below is the route's own and is unchanged by B199: the sidebar, landing pages, dashboard and search only show a link, they never admit anyone.
 
 - Dashboard: 8 routes
-- Content: 23 routes
+- Content: 24 routes
 - Structure: 44 routes
 - Appearance: 3 routes
 - People: 18 routes
 - Extend: 13 routes
 - Configuration: 29 routes
-- Reports: 8 routes
+- Reports: 10 routes
 
 <!-- kernel routes -->
 
@@ -29,6 +29,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/reports` | GET | Dashboard | `group_index` (crates/kernel/src/routes/admin_shell.rs) | 308 to `/admin/reports/overview` | none: the landing page checks its own gate |
 | `/admin/structure` | GET | Dashboard | `group_index` (crates/kernel/src/routes/admin_shell.rs) | 308 to `/admin/structure/overview` | none: the landing page checks its own gate |
 | `/admin/content` | GET | Content | `list_content` (crates/kernel/src/routes/admin_content.rs:26) | admin/content-list.html | require_permission("edit any content") |
+| `/admin/content/{id}/clone` | GET,POST | Content | `GET: clone_content_form \| POST: clone_content_submit` (GET: crates/kernel/src/routes/admin_content.rs:1289 \| POST: crates/kernel/src/routes/admin_content.rs:1343) | GET: admin/content-clone.html \| POST: redirect (re-renders admin/content-clone.html on error) | login required; "clone {type} content" or "administer content"; view access to the source item |
 | `/admin/content/{id}/delete` | POST | Content | `delete_content` (crates/kernel/src/routes/admin_content.rs:880) | redirect | require_permission("delete any content") |
 | `/admin/content/{id}/edit` | GET,POST | Content | `GET: edit_content_form \| POST: edit_content_submit` (GET: crates/kernel/src/routes/admin_content.rs:589 \| POST: crates/kernel/src/routes/admin_content.rs:664) | GET: admin/content-form.html \| POST: redirect (re-renders admin/content-form.html on error) | require_permission("edit any content") |
 | `/admin/content/{id}/translate` | GET | Content | `translation_list` (crates/kernel/src/routes/admin_translation.rs:60) | admin/content-translate-list.html | require_permission("translate content"); plugin trovato_content_translation enabled |
@@ -178,6 +179,8 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/reports/mail/{id}/cancel` | POST | Reports | `cancel_message` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
 | `/admin/reports/mail/{id}/retry` | POST | Reports | `retry_message` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
 | `/admin/reports/overview` | GET | Reports | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
+| `/admin/reports/page-not-found` | GET | Reports | `page_not_found_report` (crates/kernel/src/routes/admin_reports.rs:631) | admin/reports/page-not-found.html | require_any_permission("access site reports", "administer site") |
+| `/admin/reports/page-not-found/settings` | GET,POST | Reports | `GET: page_not_found_settings_form \| POST: save_page_not_found_settings` (GET: crates/kernel/src/routes/admin_reports.rs:718 \| POST: crates/kernel/src/routes/admin_reports.rs:758) | GET: admin/reports/page-not-found-settings.html \| POST: redirect (re-renders on error) | require_permission("administer site"); CSRF on POST |
 | `/admin/reports/search` | GET | Reports | `report` (crates/kernel/src/routes/admin_search_report.rs:64) | admin/reports/search.html | require_permission("administer site") |
 | `/admin/reports/status` | GET | Reports | `status_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/status.html | require_permission("administer site") |
 | `/admin/reports/timers` | GET | Reports | `list_timers` (crates/kernel/src/routes/admin_timers.rs) | admin/reports/timers.html | require_any_permission("view timers", "administer timers"); row actions only with "administer timers" |

@@ -49,6 +49,7 @@ routes check, so the two ways into the same operation agree.
 | `/admin/content/add/{type}` | GET, POST | `create {type} content` |
 | `/admin/content/{id}/edit` | GET, POST | `edit any content` |
 | `/admin/content/{id}/delete` | POST | `delete any content` |
+| `/admin/content/{id}/clone` | GET, POST | `clone {type} content` (or `administer content`), plus `view` access to the source item |
 | `/admin/content/bulk` | POST | `edit any content`; plus `publish content` when the action is `publish` or `unpublish`; `delete any content` when it is `delete` |
 
 `/admin/content/add/{type}` builds its permission from the type in the path,
@@ -57,6 +58,15 @@ plugin's content types reachable from the admin UI by a role rather than only by
 a superuser. `/admin/content/bulk` is gated on the action it was asked to
 perform, so a role that may publish cannot obtain a delete by routing it through
 the bulk endpoint.
+
+`/admin/content/{id}/clone` names its permission from the source item's type,
+the same `clone {type} content` string the permission grid lists for every
+content type (provider "Content types"), held implicitly by `administer
+content` and by a superuser. Holding the permission is not enough on its own:
+the route also checks the signed-in user's ordinary `view` access to the
+source item, the same check `ItemService::check_access` applies anywhere else,
+so a role that may clone cannot use it to read an item it could not otherwise
+see.
 
 ### Publishing is its own permission
 
@@ -270,13 +280,23 @@ neither.
 | `/admin/reports/log`, the site log | GET | `administer site` |
 | `/admin/reports/timers`, the timers report | GET | `view timers` or `administer timers` |
 | `/admin/reports/timers/settings`, `/admin/reports/timers/{id}/edit` and the row actions (pause, resume, run now, cancel) | GET, POST | `administer timers` |
+<<<<<<< HEAD
 | `/admin/reports/mail`, the network mail log, a message, its Retry and Cancel | GET, POST | `administer site` |
 | `/admin/reports/mail/suppressions`, the suppressed addresses, Remove and add | GET, POST | `administer site` |
 | `/admin/mail`, a blog's own mail log | GET | `view own blog mail` and an active `user_tenant` membership of the blog |
+=======
+| `/admin/reports/page-not-found`, the 404 log's report | GET | `access site reports` or `administer site` |
+| `/admin/reports/page-not-found/settings` | GET, POST | `administer site` |
+>>>>>>> b1d29463 (Add B306 docs: inventory, permissions, UPGRADING, changelog fragment, tutorial notes)
 
 While maintenance mode is on, a signed-in user without `bypass maintenance mode`
 gets the maintenance page like an anonymous visitor. Administrators hold it
 implicitly; grant it to a role whose members must keep working during the window.
+
+While the `trovato_redirects` plugin is enabled, a row on the 404 log's report
+offers a "Create redirect" link to whoever also holds `administer redirects`;
+the link is just a prefilled `/admin/config/redirects/add`, so it checks
+nothing of its own.
 
 ## Redirects
 
