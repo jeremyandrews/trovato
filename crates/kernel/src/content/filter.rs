@@ -352,6 +352,36 @@ fn strip_dangerous_style_values(value: &str) -> String {
         .join("; ")
 }
 
+/// A `full_html` `<form action="…">` kept only when `value` is a path-relative
+/// address: starting with a single `/` (not the protocol-relative `//`, nor
+/// the equivalent `/\`), carrying no scheme of its own, once every ASCII tab,
+/// carriage return and line feed is removed first. A browser strips exactly
+/// those three characters from a URL wherever they occur, not only at its
+/// ends, before resolving it: the same trick that smuggles a `javascript:`
+/// URL past a naive filter as `java{tab}script:`. Checking `value` as written
+/// and keeping it unchanged would let `/{tab}/evil.example` through this
+/// check (it still starts with one `/`), while a browser, having stripped the
+/// tab, resolves it as `//evil.example`, a protocol-relative address that is
+/// not this site at all. Returning the cleaned string rather than `value`
+/// itself means the removed characters cannot survive into the page even if
+/// the result were read again later.
+///
+/// A relative address is the one shape of "the site's own origin" a sanitizer
+/// with no request context (no [`crate::state::AppState`], no configured
+/// `SITE_URL`) can verify on its own: it resolves against the page's own
+/// origin by definition. An absolute URL is dropped even when it happens to
+/// name this same site, since there is nothing here to compare it against.
+fn site_relative_action(value: &str) -> Option<String> {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let trimmed = cleaned.trim();
+    let safe =
+        trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\");
+    safe.then(|| trimmed.to_string())
+}
+
 /// The ammonia builder [`TrustedHtmlFilter`] cleans with: built once, not per
 /// call. Ammonia's default tag and attribute allowlist (ordinary article
 /// markup: `div`, `span`, `figure`, `table`, headings, lists, images and the
@@ -367,16 +397,36 @@ fn strip_dangerous_style_values(value: &str) -> String {
 ///   (ammonia's default already keeps `align`)
 /// - `valign`, `width`, `height`, `bgcolor`, `nowrap` on `td` and `th`
 ///   (ammonia's default already keeps `align`)
+/// - a plain GET search form (B343), so a tile or page imported from a site
+///   that drew its search box as raw HTML (Drupal's "search" block) still
+///   works once sanitized: `form` (`action`, checked by
+///   [`site_relative_action`]; `method`, kept only as `get`; `role`,
+///   `aria-label`), `input` (`name`, `value`, `placeholder`, `size`,
+///   `maxlength`, `aria-label`; `type`, kept only as `text`, `search`,
+///   `submit`, `checkbox` or `radio`), `button` (`aria-label`; `type`, kept
+///   only as `submit`), `label` (`for`, `aria-label`), and `select`,
+///   `option`, `fieldset`, `legend` with no attributes of their own beyond the
+///   ones every tag gets. `aria-label` stands in for a fuller `aria-*`: ammonia
+///   allowlists one attribute name at a time, with no per-tag prefix match, so
+///   a complete set would have to be enumerated here instead.
 ///
 /// `rel="noopener noreferrer"` is set on every link, using ammonia's default
 /// URL schemes. `script` and `style` elements and their content are always
 /// removed by ammonia's defaults, as is every `on*` attribute and a
-/// `javascript:` or `data:` URL.
+/// `javascript:` or `data:` URL, on a form's `action` exactly as on an `a`'s
+/// `href`, since ammonia treats both as URL attributes before this builder
+/// sees them at all. A POST form, an off-site `action`, or an `input` of a
+/// type not listed above loses that attribute rather than the whole element:
+/// the browser then falls back to its default (GET; a plain text box), which
+/// is always safe.
 static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
     std::sync::LazyLock::new(|| {
         let mut builder = ammonia::Builder::default();
         builder
-            .add_tags(["font"])
+            .add_tags([
+                "font", "form", "input", "button", "label", "select", "option", "fieldset",
+                "legend",
+            ])
             .add_generic_attributes(["class", "id", "style"])
             .add_tag_attributes("a", ["target", "name"])
             .add_tag_attributes("font", ["color", "face", "size"])
@@ -385,10 +435,37 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                 "table",
                 ["border", "cellpadding", "cellspacing", "width", "bgcolor"],
             )
+            .add_tag_attributes("form", ["action", "role", "aria-label"])
+            .add_tag_attribute_values("form", "method", ["get"])
+            .add_tag_attributes(
+                "input",
+                [
+                    "name",
+                    "value",
+                    "placeholder",
+                    "size",
+                    "maxlength",
+                    "aria-label",
+                ],
+            )
+            .add_tag_attribute_values(
+                "input",
+                "type",
+                ["text", "search", "submit", "checkbox", "radio"],
+            )
+            .add_tag_attributes("button", ["aria-label"])
+            .add_tag_attribute_values("button", "type", ["submit"])
+            .add_tag_attributes("label", ["for", "aria-label"])
+            .add_tag_attributes("select", ["aria-label"])
+            .add_tag_attributes("option", ["aria-label"])
+            .add_tag_attributes("fieldset", ["aria-label"])
+            .add_tag_attributes("legend", ["aria-label"])
             .filter_style_properties(TRUSTED_STYLE_PROPERTIES.iter().copied().collect())
-            .attribute_filter(|_element, attribute, value| {
+            .attribute_filter(|element, attribute, value| {
                 if attribute == "style" {
                     Some(strip_dangerous_style_values(value).into())
+                } else if element == "form" && attribute == "action" {
+                    site_relative_action(value).map(std::borrow::Cow::Owned)
                 } else {
                     Some(value.into())
                 }
@@ -404,7 +481,11 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
 /// ammonia allowlist. "Trusted" means *rich*, never *raw*: whatever the
 /// `use full_html` permission let an author write, this still strips a
 /// `<script>`, an event handler and a `javascript:`/`data:` URL, so no stored
-/// value — however it reached storage — can ever put one on a page.
+/// value — however it reached storage — can ever put one on a page. Since
+/// B343 it also keeps a plain GET search form, the one shape of `<form>` a
+/// site migrated onto the kernel is likely to have pasted into a `full_html`
+/// tile or page; a POST form, or one with an off-site `action`, still loses
+/// it (see the `TRUSTED_HTML_BUILDER` static beside this type).
 pub struct TrustedHtmlFilter;
 
 impl TextFilter for TrustedHtmlFilter {
@@ -1307,6 +1388,112 @@ mod tests {
         let output = filter.process("<p>Keep</p><iframe src=\"https://evil.example\"></iframe>");
         assert!(output.contains("<p>Keep</p>"));
         assert!(!output.contains("iframe"));
+    }
+
+    // B343: a plain GET search form survives full_html intact.
+    #[test]
+    fn trusted_html_keeps_a_plain_get_search_form() {
+        let filter = TrustedHtmlFilter;
+        let input = r#"<form action="/search" method="get"><label for="edit-keys">Search</label><input type="text" name="keys" id="edit-keys"><button type="submit">Search</button></form>"#;
+        let output = filter.process(input);
+        assert!(output.contains(r#"action="/search""#), "{output}");
+        assert!(output.contains(r#"method="get""#), "{output}");
+        assert!(
+            output.contains("<label for=\"edit-keys\">Search</label>"),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<input type="text" name="keys" id="edit-keys">"#),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<button type="submit">Search</button>"#),
+            "{output}"
+        );
+    }
+
+    // B343: a POST form keeps its fields but loses `method`, so a browser
+    // submits it as the only method this policy allows: GET.
+    #[test]
+    fn trusted_html_strips_method_post_from_a_form() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(
+            r#"<form action="/search" method="post"><input type="text" name="keys"></form>"#,
+        );
+        assert!(!output.contains("post"), "{output}");
+        assert!(output.contains(r#"action="/search""#), "{output}");
+    }
+
+    // B343: an off-site action is dropped; the sanitizer has no way to tell
+    // an absolute URL that happens to be this site's own from one that is not.
+    //
+    // The tab, carriage return and line feed cases are a browser removes
+    // exactly those three characters from a URL wherever they occur, not only
+    // at its ends, before resolving it: the same trick a `javascript:` filter
+    // that only checks the written value is smuggled past. An action that
+    // only looks site-relative once a browser has done that strip (`/\t/evil.example`
+    // collapses to the protocol-relative `//evil.example`) must still be
+    // refused.
+    #[test]
+    fn trusted_html_strips_an_off_site_form_action() {
+        let filter = TrustedHtmlFilter;
+        for action in [
+            "https://evil.example/search",
+            "http://evil.example/search",
+            "//evil.example/search",
+            "javascript:alert(1)",
+            "/\t/evil.example/search",
+            "/\r\\evil.example/search",
+            "/\n/evil.example/search",
+        ] {
+            let output = filter.process(&format!(
+                r#"<form action="{action}"><input type="text" name="q"></form>"#
+            ));
+            assert!(!output.contains("evil.example"), "{action:?}: {output}");
+            assert!(!output.contains("javascript:"), "{action:?}: {output}");
+        }
+    }
+
+    // B343: `site_relative_action` strips a tab, CR or LF before judging the
+    // value, rather than trusting a check against the raw string, and the
+    // string it returns (what gets written to the page) has them removed too.
+    #[test]
+    fn site_relative_action_strips_interior_control_characters_before_checking() {
+        assert_eq!(site_relative_action("/search"), Some("/search".to_string()));
+        assert_eq!(site_relative_action("/\t/evil.example"), None);
+        assert_eq!(site_relative_action("/\r\\evil.example"), None);
+        assert_eq!(site_relative_action("/\n/evil.example"), None);
+        // A tab elsewhere in an otherwise site-relative path does not make it
+        // unsafe on its own; it is removed, not merely a disqualifier.
+        assert_eq!(
+            site_relative_action("/search\t?q=1"),
+            Some("/search?q=1".to_string())
+        );
+    }
+
+    // B343: an event handler on a form or its fields is removed like anywhere
+    // else in full_html.
+    #[test]
+    fn trusted_html_strips_an_event_handler_from_a_form() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(
+            r#"<form action="/search" onsubmit="evil()"><input type="text" name="q" onfocus="evil()"></form>"#,
+        );
+        assert!(!output.contains("onsubmit"), "{output}");
+        assert!(!output.contains("onfocus"), "{output}");
+        assert!(!output.contains("evil"), "{output}");
+    }
+
+    // B343: an input whose type is not on the allowed list loses its type
+    // (the browser then treats it as a plain text box) rather than keeping a
+    // password, file picker or hidden field a pasted body should not get.
+    #[test]
+    fn trusted_html_strips_a_disallowed_input_type() {
+        let filter = TrustedHtmlFilter;
+        for bad_type in ["password", "file", "hidden"] {
+            let output = filter.process(&format!(r#"<input type="{bad_type}" name="q">"#));
+            assert!(!output.contains(bad_type), "{bad_type}: {output}");
+        }
     }
 
     // An unclosed tag does not panic and does not leak the rest of the
