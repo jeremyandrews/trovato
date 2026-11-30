@@ -642,28 +642,37 @@ async fn page_not_found_report(
     let query = ListQuery::from_params(&params);
     let sort = query.sort(NOT_FOUND_SORTS, ("hits", true));
 
-    let (entries, total) =
-        match crate::middleware::not_found_log::list(state.db(), Some(&sort.order_by()), PER_PAGE, query.offset())
-            .await
-        {
-            Ok(found) => found,
-            Err(e) => {
-                tracing::error!(error = %e, "failed to read the 404 log");
-                return render_server_error("The 404 log could not be read.");
-            }
-        };
+    let (entries, total) = match crate::middleware::not_found_log::list(
+        state.db(),
+        Some(&sort.order_by()),
+        PER_PAGE,
+        query.offset(),
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the 404 log");
+            return render_server_error("The 404 log could not be read.");
+        }
+    };
 
     // A "Create redirect" link per row, only while the redirects plugin is
     // enabled and the viewer may use it.
-    let offer_redirects =
-        state.redirect_cache().is_some() && viewer.can("administer redirects");
+    let offer_redirects = state.redirect_cache().is_some() && viewer.can("administer redirects");
 
     let mut context = tera::Context::new();
     context.insert("list", &query.view(total, entries.len(), Some(&sort)));
     context.insert("entries", &entries);
     context.insert("offer_redirects", &offer_redirects);
     context.insert("path", "/admin/reports/page-not-found");
-    render_admin_template(&state, &viewer, "admin/reports/page-not-found.html", context).await
+    render_admin_template(
+        &state,
+        &viewer,
+        "admin/reports/page-not-found.html",
+        context,
+    )
+    .await
 }
 
 /// The settings form's id.
@@ -673,7 +682,9 @@ const NOT_FOUND_SETTINGS_FORM_ID: &str = "not_found_log_settings_form";
 const NOT_FOUND_SETTINGS_FLASH: &str = "not_found_log_settings_flash";
 
 /// The settings form, through the kernel's form pipeline.
-fn not_found_settings_form(settings: &crate::middleware::not_found_log::NotFoundLogSettings) -> crate::form::Form {
+fn not_found_settings_form(
+    settings: &crate::middleware::not_found_log::NotFoundLogSettings,
+) -> crate::form::Form {
     crate::form::Form::new(NOT_FOUND_SETTINGS_FORM_ID)
         .action("/admin/reports/page-not-found/settings")
         .element(
@@ -743,7 +754,11 @@ async fn render_not_found_settings(
         Ok(html) => html,
         Err(response) => return response,
     };
-    let flash: Option<String> = session.remove(NOT_FOUND_SETTINGS_FLASH).await.ok().flatten();
+    let flash: Option<String> = session
+        .remove(NOT_FOUND_SETTINGS_FLASH)
+        .await
+        .ok()
+        .flatten();
 
     let mut context = tera::Context::new();
     context.insert("settings_form", &form_html);
@@ -751,7 +766,13 @@ async fn render_not_found_settings(
     context.insert("path", "/admin/reports/page-not-found/settings");
 
     let viewer = super::helpers::user_context_for(state, user).await;
-    render_admin_template(state, &viewer, "admin/reports/page-not-found-settings.html", context).await
+    render_admin_template(
+        state,
+        &viewer,
+        "admin/reports/page-not-found-settings.html",
+        context,
+    )
+    .await
 }
 
 /// POST /admin/reports/page-not-found/settings

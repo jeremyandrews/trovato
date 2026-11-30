@@ -141,7 +141,8 @@ fn a_no_page_type_answers_404_to_a_visitor_and_shows_a_warning_to_an_admin() {
         assert_eq!(admin_response.status(), StatusCode::OK);
         let html = body_string(admin_response).await;
         assert!(
-            html.contains("no standalone page") || html.to_lowercase().contains("no standalone page"),
+            html.contains("no standalone page")
+                || html.to_lowercase().contains("no standalone page"),
             "an admin sees a warning explaining why: {html}"
         );
     });
@@ -178,11 +179,7 @@ fn sitemap_leaves_out_a_type_with_no_standalone_page() {
         let shown_id = published_item(app, &shown_type, "Sitemap Shown", "x").await;
 
         let response = app
-            .request(
-                Request::get("/sitemap.xml")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .request(Request::get("/sitemap.xml").body(Body::empty()).unwrap())
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let xml = body_string(response).await;
@@ -396,7 +393,11 @@ fn config_export_and_import_carry_has_page() {
             Uuid::now_v7().simple()
         ));
         std::fs::create_dir_all(&only_type_dir).unwrap();
-        std::fs::copy(&type_file, only_type_dir.join(type_file.file_name().unwrap())).unwrap();
+        std::fs::copy(
+            &type_file,
+            only_type_dir.join(type_file.file_name().unwrap()),
+        )
+        .unwrap();
         std::fs::remove_dir_all(&dir).ok();
 
         let import_result = trovato_kernel::config_storage::yaml::import_config(
@@ -415,7 +416,10 @@ fn config_export_and_import_carry_has_page() {
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(settings.get("has_page"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(
+            settings.get("has_page"),
+            Some(&serde_json::Value::Bool(false))
+        );
     });
 }
 

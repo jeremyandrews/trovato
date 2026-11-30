@@ -120,11 +120,13 @@ async fn source_item(app: &TestApp, item_type: &str, author: Uuid, file_id: Uuid
 }
 
 async fn file_ids_of(app: &TestApp, item_id: Uuid) -> Vec<Uuid> {
-    sqlx::query_scalar::<_, Uuid>("SELECT file_id FROM file_reference WHERE item_id = $1 ORDER BY file_id")
-        .bind(item_id)
-        .fetch_all(&app.db)
-        .await
-        .unwrap()
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT file_id FROM file_reference WHERE item_id = $1 ORDER BY file_id",
+    )
+    .bind(item_id)
+    .fetch_all(&app.db)
+    .await
+    .unwrap()
 }
 
 /// Cloning copies the type, fields and file reference, prefixes the title,
@@ -372,10 +374,8 @@ fn clone_refuses_without_view_access_to_the_source_and_writes_nothing() {
             &[&format!("clone {item_type} content")],
         )
         .await;
-        let actor = UserContext::authenticated(
-            actor_id,
-            vec![format!("clone {item_type} content")],
-        );
+        let actor =
+            UserContext::authenticated(actor_id, vec![format!("clone {item_type} content")]);
 
         let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE type = $1")
             .bind(&item_type)

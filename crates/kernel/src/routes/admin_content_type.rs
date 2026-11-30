@@ -400,22 +400,19 @@ fn content_type_form(
         )
         .element(
             "visibility",
-            FormElement::fieldset()
-                .title("Visibility")
-                .weight(6)
-                .child(
-                    "has_page",
-                    FormElement::checkbox()
-                        .title("Items of this type have their own page")
-                        .description(
-                            "Unchecked, an item of this type answers 404 at its own address \
+            FormElement::fieldset().title("Visibility").weight(6).child(
+                "has_page",
+                FormElement::checkbox()
+                    .title("Items of this type have their own page")
+                    .description(
+                        "Unchecked, an item of this type answers 404 at its own address \
                              (to an administrator, its page with a warning), is left out of \
                              the sitemap, and is left out of search. It still appears where it \
                              is embedded, referenced or listed.",
-                        )
-                        .default_value(has_page)
-                        .weight(0),
-                ),
+                    )
+                    .default_value(has_page)
+                    .weight(0),
+            ),
         )
         .element(
             "publishing_options",
