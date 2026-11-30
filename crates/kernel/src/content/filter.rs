@@ -359,8 +359,8 @@ fn strip_dangerous_style_values(value: &str) -> String {
 static SITE_ORIGIN: std::sync::OnceLock<url::Origin> = std::sync::OnceLock::new();
 
 /// Record the site's own origin from `site_url` (the configured `SITE_URL`),
-/// so the `full_html` policy keeps a form `action` on that origin. The first call wins; a URL that does not
-/// parse, or has no host, records nothing.
+/// so the `full_html` policy keeps a form `action` on that origin. The first
+/// call wins; a URL that does not parse, or has no host, records nothing.
 pub fn set_site_origin(site_url: &str) {
     if let Ok(url) = url::Url::parse(site_url) {
         let origin = url.origin();
