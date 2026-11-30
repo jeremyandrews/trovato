@@ -86,14 +86,15 @@ pub struct GatherService {
     ///
     /// Not time-to-live bounded: freshness comes from the periodic background
     /// reload (`AppState::new`'s spawned task, which calls
-    /// [`Self::reload_from_db`] every `CacheConfig::ttl_gather_queries`) and from the explicit
-    /// insert/invalidate every write already does, not from expiring entries on
-    /// a clock. A query is registered at startup and read on every request to
-    /// its route; a cache that could momentarily forget it between two
-    /// deliberate updates would 404 a page that is still there (B349). The
-    /// reload itself removes an entry the instant it confirms the row is gone
-    /// from the database (`load_queries`), which is the only state change a
-    /// reader must ever see.
+    /// [`Self::reload_from_db`] every [`Self::reload_interval`]) and from the
+    /// explicit insert/invalidate every write already does, not from expiring
+    /// entries on a clock. A query is registered at startup and read on every
+    /// request to its route; a cache that could momentarily forget it between
+    /// two deliberate updates would 404 a page that is still there (B349). The
+    /// reload removes an entry once it confirms the row is gone from the
+    /// database (`load_queries`). The one other way out is `MAX_CAPACITY`
+    /// eviction, which a site with fewer registered queries than that never
+    /// reaches.
     queries: Cache<String, GatherQuery>,
     /// Cache of distinct field values per `"item_type::source_field"`.
     distinct_values_cache: Cache<String, Vec<String>>,
@@ -112,6 +113,9 @@ pub struct GatherService {
     outbound_alias_generation: std::sync::atomic::AtomicU64,
     /// Maximum per_page for query execution (from `GATHER_MAX_PAGE_SIZE`).
     max_page_size: u32,
+    /// How often the background task reloads the registry
+    /// ([`GatherConfig::ttl`], read by [`Self::reload_interval`]).
+    reload_interval: Duration,
     /// D-26 over-fetch and backfill bounds for access-filtered pages. Was a set
     /// of process-wide `LazyLock` statics reading the environment on first use;
     /// now an input, so two services in one process can differ.
@@ -250,7 +254,7 @@ pub struct GatherConfig {
     /// Not a lifetime for cached queries: [`GatherService`] never expires its
     /// registered queries on a clock (B349). The background task in
     /// `AppState::new` reloads the registry from the database at this interval,
-    /// reading the same value from `CacheConfig::ttl_gather_queries`.
+    /// read through [`GatherService::reload_interval`].
     pub ttl: Duration,
     /// Maximum `per_page` a request may ask for (`GATHER_MAX_PAGE_SIZE`).
     pub max_page_size: u32,
@@ -291,6 +295,7 @@ impl GatherService {
                 .build(),
             outbound_alias_generation: std::sync::atomic::AtomicU64::new(0),
             max_page_size: config.max_page_size,
+            reload_interval: config.ttl,
             access: config.access,
             ai_providers,
             vector_store,
@@ -1075,7 +1080,22 @@ impl GatherService {
         .await
         .context("failed to load queries")?;
 
-        let rows_ids: Vec<String> = rows.iter().map(|r| r.query_id.clone()).collect();
+        // A query deleted on another server, or by an import, leaves this one.
+        // Swept before any row is parsed: a stored row that fails to parse
+        // returns early below, and with no clock expiring entries a deleted
+        // query skipped here would be served until that row is fixed.
+        let stored: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.query_id.as_str()).collect();
+        let gone: Vec<String> = self
+            .queries
+            .iter()
+            .map(|(k, _)| (*k).clone())
+            .filter(|k| !stored.contains(k.as_str()))
+            .collect();
+        for query_id in gone {
+            self.queries.invalidate(&query_id);
+        }
+
         for row in rows {
             let definition: QueryDefinition = serde_json::from_value(row.definition).context(
                 format!("failed to parse query definition for '{}'", row.query_id),
@@ -1099,18 +1119,6 @@ impl GatherService {
             self.queries.insert(row.query_id, query);
         }
 
-        // A query deleted on another server, or by an import, leaves this one.
-        let stored: std::collections::HashSet<String> = rows_ids.into_iter().collect();
-        let gone: Vec<String> = self
-            .queries
-            .iter()
-            .map(|(k, _)| (*k).clone())
-            .filter(|k| !stored.contains(k))
-            .collect();
-        for query_id in gone {
-            self.queries.invalidate(&query_id);
-        }
-
         Ok(())
     }
 
@@ -1124,6 +1132,12 @@ impl GatherService {
         self.load_queries().await?;
         self.sync_canonical_redirects().await;
         Ok(())
+    }
+
+    /// How often the background task in `AppState::new` calls
+    /// [`Self::reload_from_db`]: [`GatherConfig::ttl`].
+    pub fn reload_interval(&self) -> Duration {
+        self.reload_interval
     }
 
     /// Read this server's queries again and drop its distinct values: what
