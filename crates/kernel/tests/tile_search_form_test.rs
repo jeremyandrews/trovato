@@ -148,6 +148,16 @@ fn attribute_after<'a>(html: &'a str, from: &str, attribute: &str) -> Option<&'a
     Some(&rest[start..end])
 }
 
+/// `attribute_after` reads the named tag's own attributes only: an attribute
+/// the tag lacks is not borrowed from the next element.
+#[test]
+fn attribute_after_reads_only_the_named_tag() {
+    let html = r#"<form id="f"><input aria-labelledby="x" id="i">"#;
+    assert_eq!(attribute_after(html, "<form", "aria-labelledby"), None);
+    assert_eq!(attribute_after(html, "<form", "id"), Some("f"));
+    assert_eq!(attribute_after(html, "<input", "id"), Some("i"));
+}
+
 /// A plain GET search form, pasted into a `full_html` tile, used to render
 /// with no form at all: `full_html`'s allowlist stripped `<form>`, `<input>`,
 /// `<button>` and `<label>` exactly like every other named policy.
@@ -200,10 +210,11 @@ fn filtered_html_still_strips_the_search_form() {
     });
 }
 
-/// A `POST` form keeps its fields but loses `method`, so a browser falls back
-/// to the one method this policy allows: GET.
+/// A `POST` form is made inert: its `method` becomes `dialog`, which outside a
+/// `<dialog>` submits nothing. Dropping `method` instead would turn it into a
+/// GET form and put the values meant for a request body into a URL.
 #[test]
-fn full_html_strips_method_post_from_a_form() {
+fn full_html_makes_a_post_form_inert() {
     run_test(async {
         let app = shared_app().await;
         let page = sidebar_page(app).await;
@@ -216,34 +227,32 @@ fn full_html_strips_method_post_from_a_form() {
 
         assert!(tile.contains("<form"), "{tile}");
         assert!(!tile.contains("post"), "{tile}");
+        assert_eq!(
+            attribute_after(tile, "<form", "method"),
+            Some("dialog"),
+            "{tile}"
+        );
     });
 }
 
-/// An `action` that does not resolve to this site's own origin is dropped:
-/// the sanitizer has no request context to compare an absolute URL against.
+/// An `action` on another origin is dropped from a stored tile body. Every
+/// other shape the policy refuses (protocol-relative, script schemes, a tab
+/// smuggled into the path) is covered by the sanitizer's own unit tests;
+/// this checks the tile path applies that policy at all.
 #[test]
 fn full_html_strips_an_off_site_form_action() {
     run_test(async {
         let app = shared_app().await;
         let page = sidebar_page(app).await;
-        for (label, action) in [
-            ("https", "https://evil.example/search"),
-            ("http", "http://evil.example/search"),
-            ("protocol_relative", "//evil.example/search"),
-            ("javascript", "javascript:alert(1)"),
-            // A tab a browser strips before resolving the URL, collapsing
-            // this to the protocol-relative "//evil.example/search".
-            ("tab_smuggled", "/\t/evil.example/search"),
-        ] {
-            let machine = format!("b343_offsite_{label}_{}", stamp());
-            let body = format!(r#"<form action="{action}"><input type="text" name="q"></form>"#);
-            custom_html_tile(app, &machine, &body, "full_html").await;
+        let machine = format!("b343_offsite_{}", stamp());
+        let body =
+            r#"<form action="https://evil.example/search"><input type="text" name="q"></form>"#;
+        custom_html_tile(app, &machine, body, "full_html").await;
 
-            let html = get(app, &page).await;
-            let tile = tile_html(&html, &machine);
-            assert!(!tile.contains("evil.example"), "{label}: {tile}");
-            assert!(!tile.contains("javascript:"), "{label}: {tile}");
-        }
+        let html = get(app, &page).await;
+        let tile = tile_html(&html, &machine);
+        assert!(tile.contains("<form"), "{tile}");
+        assert!(!tile.contains("evil.example"), "{tile}");
     });
 }
 
@@ -436,11 +445,13 @@ async fn page(app: &TestApp, slug: &str, languages: &[&str]) -> String {
     }
 
     let pool = app.db.clone();
+    let state = app.state.clone();
     defer_cleanup(move || async move {
         let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
             .bind(format!("/item/{id}"))
             .execute(&pool)
             .await;
+        let _ = state.items().delete(id, &admin()).await;
     });
 
     alias
@@ -518,6 +529,32 @@ fn search_form_tile_falls_back_to_search_with_a_blank_config() {
     });
 }
 
+/// A label or placeholder saved as nothing but spaces falls back like a blank
+/// one, rather than drawing an empty label and an empty placeholder.
+#[test]
+fn search_form_tile_falls_back_to_search_when_settings_are_only_spaces() {
+    run_test(async {
+        let app = shared_app().await;
+        let page = sidebar_page(app).await;
+        let machine = format!("b343_tile_spaces_{}", stamp());
+        search_form_tile(
+            app,
+            &machine,
+            serde_json::json!({ "label": "   ", "placeholder": " " }),
+        )
+        .await;
+
+        let html = get(app, &page).await;
+        let tile = tile_html(&html, &machine);
+        assert_eq!(label_text(tile).as_deref(), Some("Search"), "{tile}");
+        assert_eq!(
+            attribute_after(tile, "<input", "placeholder"),
+            Some("Search…"),
+            "{tile}"
+        );
+    });
+}
+
 /// The tile's action carries the viewer's language prefix, so a page read in
 /// Italian posts to `/it/search`, not `/search`.
 #[test]
@@ -589,12 +626,25 @@ fn two_search_form_tiles_on_one_page_have_distinct_ids() {
         }
         assert_ne!(input_ids[0], input_ids[1], "{input_ids:?}");
         assert_ne!(form_ids[0], form_ids[1], "{form_ids:?}");
-        for id in input_ids.iter().chain(&form_ids) {
-            assert_eq!(
-                html.matches(&format!("id=\"{id}\"")).count(),
-                1,
-                "id {id} is unique on the page"
-            );
+        // Every id inside either tile, the submit button's included, occurs
+        // once on the whole page.
+        for machine in [&first, &second] {
+            let tile = tile_html(&html, machine);
+            let ids: Vec<&str> = tile
+                .match_indices(" id=\"")
+                .filter_map(|(at, needle)| {
+                    let value = &tile[at + needle.len()..];
+                    value.find('"').map(|end| &value[..end])
+                })
+                .collect();
+            assert!(ids.len() >= 3, "form, input and button ids: {ids:?}");
+            for id in ids {
+                assert_eq!(
+                    html.matches(&format!("id=\"{id}\"")).count(),
+                    1,
+                    "id {id} is unique on the page"
+                );
+            }
         }
     });
 }

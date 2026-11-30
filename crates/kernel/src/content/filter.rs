@@ -1489,20 +1489,36 @@ mod tests {
         );
     }
 
-    // B343: a POST form keeps its fields but loses `method`, so a browser
-    // submits it as the only method this policy allows: GET.
+    // B343c: a form whose method is anything but GET is made inert with
+    // `method="dialog"`, which outside a `<dialog>` submits nothing. Dropping
+    // the method would make it a GET form and put values meant for a request
+    // body into a URL. A GET form keeps `get`, however it is written.
     #[test]
-    fn trusted_html_strips_method_post_from_a_form() {
+    fn trusted_html_makes_a_non_get_form_inert() {
         let filter = TrustedHtmlFilter;
-        let output = filter.process(
-            r#"<form action="/search" method="post"><input type="text" name="keys"></form>"#,
-        );
-        assert!(!output.contains("post"), "{output}");
-        assert!(output.contains(r#"action="/search""#), "{output}");
+        for method in ["post", "POST", " post ", "put", "dialog", ""] {
+            let output = filter.process(&format!(
+                r#"<form action="/search" method="{method}"><input type="text" name="keys"></form>"#
+            ));
+            assert!(
+                output.contains(r#"<form action="/search" method="dialog">"#),
+                "{method:?}: {output}"
+            );
+        }
+        for method in ["get", "GET", " Get "] {
+            let output = filter.process(&format!(
+                r#"<form action="/search" method="{method}"></form>"#
+            ));
+            assert!(output.contains(r#"method="get""#), "{method:?}: {output}");
+        }
+        // A form with no method is a GET form already, and stays one.
+        let output = filter.process(r#"<form action="/search"></form>"#);
+        assert_eq!(output, r#"<form action="/search"></form>"#);
     }
 
-    // B343: an off-site action is dropped; the sanitizer has no way to tell
-    // an absolute URL that happens to be this site's own from one that is not.
+    // B343: an off-site action is dropped. These run with no site origin
+    // recorded, so even an absolute URL could not be this site's own; the
+    // same-origin case is `site_action_keeps_the_sites_own_origin_as_a_path`.
     //
     // The tab, carriage return and line feed cases are a browser removes
     // exactly those three characters from a URL wherever they occur, not only
@@ -1798,6 +1814,7 @@ pub(crate) mod sanitizer_probe {
     ];
     /// Attributes probed on every tag.
     pub(crate) const PROBE_ATTRS: &[(&str, &str)] = &[
+        ("action", "/f"),
         ("align", "left"),
         ("allow", "autoplay"),
         ("allowfullscreen", ""),
@@ -1815,6 +1832,7 @@ pub(crate) mod sanitizer_probe {
         ("color", "red"),
         ("colspan", "2"),
         ("face", "x"),
+        ("for", "f"),
         ("frameborder", "0"),
         ("height", "1"),
         ("href", "/x"),
@@ -1822,6 +1840,7 @@ pub(crate) mod sanitizer_probe {
         ("id", "fn-1"),
         ("lang", "en"),
         ("loading", "lazy"),
+        ("method", "post"),
         ("name", "n"),
         ("nowrap", ""),
         ("onclick", "x()"),
@@ -1894,6 +1913,7 @@ pub(crate) mod sanitizer_probe {
                         || name == "rel"
                         || name == "id"
                         || name == "type"
+                        || name == "method"
                     {
                         format!("{name}={value}")
                     } else {
