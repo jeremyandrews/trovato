@@ -1,0 +1,36 @@
+# Replicas from the profile (set-profile.sh patches these two numbers).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: trovato
+  namespace: ${SITE}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: trovato
+  minReplicas: ${MIN_REPLICAS}
+  maxReplicas: ${MAX_REPLICAS}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+---
+# At most one pod away at a time for node replacement. maxUnavailable, not
+# minAvailable: with one replica (asleep) a node can still be drained, and a
+# write outage of a minute while it moves is the sleep profile's accepted
+# cost; minAvailable 1 would block the drain until Auto Mode forced it.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: trovato
+  namespace: ${SITE}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: trovato
+      app.kubernetes.io/component: server

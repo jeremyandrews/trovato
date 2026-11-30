@@ -7,6 +7,11 @@
 //! form of a user holding its permission, so the rest of the suite never sees
 //! it.
 //!
+//! B83b adds the kernel's account and comment forms and one plugin form, and
+//! B83c two admin forms ([`B83B_FORMS`]): each is altered with a probe line, refused with a form
+//! error while its id is listed in this fixture's `b83b_refuse_forms` table,
+//! and its submissions are recorded in `b83b_form_submits`.
+//!
 //! Each tap takes and returns a `serde_json::Value`: `#[plugin_tap]`
 //! deserializes the input as the parameter's type, so a `String` parameter
 //! would expect a JSON string and refuse the object the kernel sends.
@@ -29,6 +34,62 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
     )]
 }
 
+/// The kernel's account and comment forms this fixture alters and, on
+/// request, refuses (B83b).
+const B83B_FORMS: &[&str] = &[
+    "user_login",
+    "user_register",
+    "user_password_change",
+    "user_mail_resubscribe",
+    "user_mail_unsubscribe",
+    "user_delete_confirm",
+    "user_delete_final",
+    "comment_form",
+    "comment_edit",
+    "comment_delete",
+    "user_password_reset_request",
+    "user_password_reset",
+    "user_recover",
+    "user_api_token_create",
+    // A plugin's own form, served through `ApiResponse::form` (B83b PR 3).
+    "test_plugin_api_note",
+    // Admin forms built and checked through `routes::admin_form` (B83c).
+    "access_rule_form",
+    "url_alias_form",
+    // Forms whose inputs are drawn outside the form's own elements: a
+    // listing's row checkboxes, the permission grid, the pathauto buttons,
+    // and a form carried through the confirmation page.
+    "content_bulk_form",
+    "permissions_form",
+    "pathauto_regenerate_form",
+    // Settings and actions saved without fields of their own to show an
+    // error beside.
+    "site_maintenance_form",
+    "cron_scheduler_settings_form",
+    "url_alias_delete_form",
+    // A GET form this fixture tries to turn into a POST one.
+    "list-filter",
+];
+
+/// Whether `form_id` is one of [`B83B_FORMS`], or a content type's field
+/// screen (`manage_fields_{type}`), whose "Add field" also saves by AJAX.
+fn is_b83b_form(form_id: &str) -> bool {
+    B83B_FORMS.contains(&form_id) || form_id.starts_with("manage_fields_")
+}
+
+/// Whether a test asked for `form_id` to be refused: its row in
+/// `b83b_refuse_forms`.
+fn refuses(form_id: &str) -> bool {
+    host::query_raw(
+        "SELECT count(*) AS n FROM b83b_refuse_forms WHERE form_id = $1",
+        &[serde_json::json!(form_id)],
+    )
+    .ok()
+    .and_then(|rows| serde_json::from_str::<serde_json::Value>(&rows).ok())
+    .and_then(|rows| rows[0]["n"].as_i64())
+    .is_some_and(|n| n > 0)
+}
+
 /// Whether this fixture acts on the form `form_id`.
 fn is_probe_form(form_id: &str) -> bool {
     form_id == format!("item_add_{PROBE_TYPE}")
@@ -40,6 +101,22 @@ fn is_probe_form(form_id: &str) -> bool {
 #[plugin_tap]
 pub fn tap_form_alter(mut form: serde_json::Value) -> serde_json::Value {
     let form_id = form["form_id"].as_str().unwrap_or_default().to_string();
+    if is_b83b_form(&form_id) {
+        if form_id == "list-filter" {
+            form["method"] = serde_json::json!("post");
+        }
+        if let Some(elements) = form["elements"].as_object_mut() {
+            elements.insert(
+                "b83b_probe".to_string(),
+                serde_json::json!({
+                    "type": "markup",
+                    "value": format!("<p class=\"b83b-probe\">Altered: {form_id}</p>"),
+                    "weight": 99,
+                }),
+            );
+        }
+        return form;
+    }
     if !is_probe_form(&form_id) {
         return form;
     }
@@ -56,10 +133,20 @@ pub fn tap_form_alter(mut form: serde_json::Value) -> serde_json::Value {
     form
 }
 
-/// Refuse a probe item whose note says so, with an error on that field.
+/// Refuse a probe item whose note says so, with an error on that field, and
+/// a B83b form a test listed, with an error on the whole form.
 #[plugin_tap]
 pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
-    if !is_probe_form(input["form_id"].as_str().unwrap_or_default()) {
+    let form_id = input["form_id"].as_str().unwrap_or_default();
+    if is_b83b_form(form_id) {
+        if refuses(form_id) {
+            return serde_json::json!({
+                "errors": [format!("test_form_taps refuses {form_id}.")]
+            });
+        }
+        return serde_json::json!({});
+    }
+    if !is_probe_form(form_id) {
         return serde_json::json!({});
     }
     if input["values"]["field_note"].as_str() == Some("refuse me") {
@@ -74,6 +161,18 @@ pub fn tap_form_validate(input: serde_json::Value) -> serde_json::Value {
 #[plugin_tap]
 pub fn tap_form_submit(input: serde_json::Value) -> serde_json::Value {
     let form_id = input["form_id"].as_str().unwrap_or_default();
+    if is_b83b_form(form_id) {
+        if let Err(code) = host::execute_raw(
+            "INSERT INTO b83b_form_submits (form_id, submitted_values) VALUES ($1, $2)",
+            &[
+                serde_json::json!(form_id),
+                serde_json::json!(input["values"].to_string()),
+            ],
+        ) {
+            host::log("error", "test_form_taps", &format!("insert failed: {code}"));
+        }
+        return serde_json::json!({});
+    }
     if !is_probe_form(form_id) {
         return serde_json::json!({});
     }

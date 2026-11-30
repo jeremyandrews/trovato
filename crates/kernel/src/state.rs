@@ -20,7 +20,7 @@ use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
 use crate::db;
-use crate::file::{FileService, LocalFileStorage};
+use crate::file::FileService;
 use crate::form::FormService;
 use crate::gather::{
     CategoryService, GatherExtensionDeclaration, GatherExtensionRegistry, GatherService,
@@ -187,6 +187,9 @@ struct AppStateInner {
 
     /// Cron service for scheduled operations.
     cron: Arc<CronService>,
+
+    /// Precise timers (B278): registration and the scheduler loop.
+    timers: Arc<crate::timer::TimerService>,
 
     /// Prometheus metrics.
     metrics: Arc<Metrics>,
@@ -405,10 +408,11 @@ impl AppState {
         // Create config storage
         // File service with local storage. Created here because config storage
         // stores the bytes of `file` config entities through it.
-        let file_storage = Arc::new(LocalFileStorage::new(
+        let file_storage = crate::file::build_storage(
+            &config.file_storage,
             &config.uploads_dir,
             &config.files_url,
-        ));
+        )?;
         let files = Arc::new(FileService::new(db.clone(), file_storage));
 
         let config_storage: Arc<dyn ConfigStorage> =
@@ -953,6 +957,7 @@ impl AppState {
         // Initialize locale service (before theme engine so trans filter is available)
         let locale = if enabled_set.contains("trovato_locale") {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
+            locale_service.set_default_language(&default_language);
             if let Err(e) = locale_service.load_language(&default_language).await {
                 tracing::warn!(error = %e, "failed to pre-load locale translations");
             }
@@ -960,6 +965,7 @@ impl AppState {
         } else {
             None
         };
+        crate::i18n::set_locale(locale.clone());
 
         // Create theme engine. The search path is a `Config` field, resolved at
         // startup, so an embedder points the engine at its own templates by
@@ -1101,6 +1107,12 @@ impl AppState {
         // Late-bind the lightweight-record registry into gather (P11g / D-54), so
         // a gather naming a `record_type` resolves it to its table + field map.
         gather.set_record_types(record_types.clone());
+
+        // Late-bind the content types (B207), so a gather reads each field
+        // through the reader its kind calls for: the expression its index covers.
+        gather.set_content_types(content_types.clone());
+        // Which marked fields Gather reads from the copy column (B207).
+        gather.refresh_served().await;
 
         // Create cron service with file service for proper cleanup
         let mut cron = CronService::with_file_service(redis.clone(), db.clone(), files.clone());
@@ -1271,7 +1283,6 @@ impl AppState {
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
-                std::path::Path::new(&config.uploads_dir),
             )))
         } else {
             None
@@ -1340,6 +1351,13 @@ impl AppState {
         // used to be read from the environment inside the tasks themselves.
         cron.apply_runtime_config(&config.runtime);
         let cron = Arc::new(cron);
+        // Precise timers beside cron (B278): plugin timers reach their plugin
+        // through cron's background dispatch, with the same services.
+        crate::timer::set_env_overrides(config.runtime.timer_overrides);
+        let timers = Arc::new(crate::timer::TimerService::new(
+            db.clone(),
+            Some(cron.clone()),
+        ));
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
@@ -1417,6 +1435,7 @@ impl AppState {
                 forms,
                 files,
                 cron,
+                timers,
                 metrics,
                 rate_limiter,
                 batch,
@@ -1488,12 +1507,16 @@ impl AppState {
                 if let Err(e) = self.content_types().reload_from_db().await {
                     warn!(error = %e, "failed to reload content types after a bump");
                 }
+                // A field marked or unmarked elsewhere (another server, a config
+                // import): bring its index in line (B207).
+                self.reconcile_field_indexes();
             }
             CacheKind::Categories => self.categories().clear_local(),
             CacheKind::Gather => {
                 if let Err(e) = self.gather().refresh_local().await {
                     warn!(error = %e, "failed to reload gather queries after a bump");
                 }
+                self.reconcile_field_indexes();
             }
             CacheKind::Redirects => {
                 if let Some(redirects) = self.redirect_cache() {
@@ -1683,6 +1706,17 @@ impl AppState {
         &self.inner.content_types
     }
 
+    /// Bring the item field indexes in line with what is marked, in the
+    /// background (B207): queue and build an index for each newly marked
+    /// field, drop the index of each unmarked or deleted one.
+    pub fn reconcile_field_indexes(&self) {
+        crate::gather::field_index::spawn_reconcile(
+            self.db().clone(),
+            self.content_types().clone(),
+            self.gather().clone(),
+        );
+    }
+
     /// Get the lightweight-record type registry (P11g / D-53, D-54).
     pub fn record_types(&self) -> &Arc<RecordTypeRegistry> {
         &self.inner.record_types
@@ -1773,6 +1807,11 @@ impl AppState {
         &self.inner.cron
     }
 
+    /// Get the timer service (B278).
+    pub fn timers(&self) -> &Arc<crate::timer::TimerService> {
+        &self.inner.timers
+    }
+
     /// Get the metrics registry.
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.inner.metrics
@@ -1815,6 +1854,11 @@ impl AppState {
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
+        // The default may have changed: it is the translations' fallback.
+        if let Some(locale) = self.locale() {
+            locale.set_default_language(set.default_language());
+            locale.ensure_loaded(set.default_language()).await;
+        }
         *self.inner.languages.write() = Arc::new(set);
         Ok(())
     }

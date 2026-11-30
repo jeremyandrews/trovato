@@ -433,14 +433,20 @@ pub(crate) async fn stage_element(
         .ok()
         .and_then(|view| view.stage(item.stage_id).map(|s| s.label.clone()))
         .unwrap_or_default();
-    let mut options = vec![(String::new(), format!("Stay on {current}"))];
-    options.extend(targets.into_iter().map(|s| (s.id.to_string(), s.label)));
+    let options = targets
+        .into_iter()
+        .map(|s| (s.id.to_string(), s.label))
+        .collect();
     let mut select = FormElement::select(options)
         .title("Move to stage")
         .weight(crate::content::STATUS_WEIGHT + 10);
-    // Required, so the template offers no "- Select -" of its own: the first
-    // option, "Stay on …", is the empty answer.
-    select.required = true;
+    // Not required: staying put is a valid answer. The template draws the
+    // placeholder as the first option with an empty value, which is that answer.
+    // A required select whose first option has an empty value is one the browser
+    // refuses to submit while that option is chosen (the HTML "placeholder label
+    // option" rule), so marking it required made every save that kept the stage
+    // impossible from a browser.
+    select.placeholder = Some(format!("Stay on {current}"));
     vec![("_stage".to_string(), select)]
 }
 

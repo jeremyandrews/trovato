@@ -1,0 +1,41 @@
+variable "name" {
+  type = string
+}
+
+variable "account_id" {
+  type = string
+}
+
+variable "global" {
+  description = "Also watch the global services (IAM, STS, sign-in): true only for the us-east-1 instance."
+  type        = bool
+}
+
+variable "guardduty" {
+  description = "Route GuardDuty findings (regional instances)."
+  type        = bool
+  default     = false
+}
+
+variable "operator_role_patterns" {
+  description = "Session ARN patterns of the expected operators (the admins' Identity Center role, the bootstrap role), whose IAM changes are morning items."
+  type        = list(string)
+}
+
+variable "smtp_user_name" {
+  description = "The SES SMTP user: any AWS API use of its key pages."
+  type        = string
+  default     = "trovato-ses-smtp"
+}
+
+variable "page_emails" {
+  description = "Addresses that page: each admin's Pushover email alias set to emergency priority (README, step 9)."
+  type        = list(string)
+  default     = []
+}
+
+variable "morning_emails" {
+  description = "Addresses for morning items."
+  type        = list(string)
+  default     = []
+}

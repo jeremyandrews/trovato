@@ -17,6 +17,7 @@ mod queue;
 mod request_context;
 pub mod sql_guard;
 pub mod text_format;
+pub mod timer;
 pub(crate) mod trace;
 pub mod user;
 mod variables;
@@ -31,6 +32,8 @@ pub use ai::register_ai_functions;
 pub use cache::register_cache_functions;
 pub use crypto::register_crypto_functions;
 pub use db::register_db_functions;
+#[doc(hidden)]
+pub use http::allow_loopback_http_for_tests;
 pub use http::register_http_functions;
 pub use item::register_item_functions;
 pub use logging::register_logging_functions;
@@ -44,6 +47,7 @@ pub(crate) use queue::enqueue_kernel_job;
 pub use queue::register_queue_functions;
 pub use request_context::register_request_context_functions;
 pub use text_format::register_text_format_functions;
+pub use timer::register_timer_functions;
 pub use user::register_user_functions;
 pub use variables::register_variables_functions;
 pub use vocabulary::register_vocabulary_functions;
@@ -80,13 +84,14 @@ pub const HOST_INTERFACE_REGISTRARS: &[(&str, HostInterfaceRegistrar)] = &[
     ("text-format", register_text_format_functions),
     ("query", register_query_functions),
     ("vocabulary", register_vocabulary_functions),
+    ("timer", register_timer_functions),
 ];
 
 /// Register every known host interface with the linker.
 ///
 /// Iterates [`HOST_INTERFACE_REGISTRARS`] so the map remains the single source
 /// of truth. Behaviour is unchanged from the previous straight-line call list:
-/// all 16 interfaces are registered. The per-plugin linker uses
+/// every interface is registered. The per-plugin linker uses
 /// [`register_declared`] instead to expose only a declared subset (WASM-1).
 pub fn register_all(linker: &mut Linker<PluginState>) -> Result<()> {
     for (_iface, register) in HOST_INTERFACE_REGISTRARS {

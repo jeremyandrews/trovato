@@ -5,8 +5,11 @@
 //! uses all three at once, so this file is where they are proven to work
 //! *together* rather than one at a time:
 //!
-//! - the form posts with no JavaScript, carrying a `_token` field the kernel
-//!   minted and handed to the plugin in `ApiRequest::csrf_token`;
+//! - the form is the kernel's: the plugin describes it in `ApiResponse::form`,
+//!   the kernel builds it through `FormService` (its `_token` and
+//!   `_form_build_id`), renders it with the site's form templates, and checks
+//!   a submission before the plugin hears of it (B83b). It posts with no
+//!   JavaScript;
 //! - the page arrives inside the site's theme, with the site header and
 //!   navigation around it;
 //! - the message is delivered through the `mail` host interface to the site's
@@ -26,6 +29,7 @@ use axum::http::{Request, StatusCode, header};
 use common::TestApp;
 use common::smtp_sink::{Envelope, SmtpSink};
 use trovato_kernel::models::SiteConfig;
+use uuid::Uuid;
 
 const PLUGIN: &str = "trovato_contact";
 
@@ -38,6 +42,11 @@ const SITE_FROM: &str = "no-reply@contact-test.local";
 /// Serializes the tests that write `site_mail`, which is one site-wide key.
 static SITE_MAIL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// `access site-wide contact form` on the anonymous and authenticated roles is
+/// site-wide: every test here reads with it granted, and the one that revokes it
+/// holds this for writing.
+static GRANTS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 /// The rate-limit bucket this file's requests land in.
 ///
@@ -111,8 +120,27 @@ async fn text_body(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// GET the form: the session cookie, the page, and the token out of it.
-async fn get_form(app: &TestApp) -> (String, String) {
+/// The value of the hidden input `name` in `html`.
+fn hidden(html: &str, name: &str) -> String {
+    let needle = format!(r#"name="{name}" value=""#);
+    let start = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("no {name} in the form: {html}"))
+        + needle.len();
+    let end = start + html[start..].find('"').expect("value end");
+    html[start..end].to_string()
+}
+
+/// What a visitor holds after loading the form: the session cookie, and the
+/// form's token and build id.
+struct Loaded {
+    cookies: String,
+    token: String,
+    build_id: String,
+}
+
+/// GET the form.
+async fn get_form(app: &TestApp) -> Loaded {
     let response = app
         .request(
             Request::get("/contact")
@@ -128,13 +156,11 @@ async fn get_form(app: &TestApp) -> (String, String) {
     );
     let cookies = common::extract_cookies(&response);
     let html = text_body(response).await;
-    let needle = r#"name="_token" value=""#;
-    let start = html
-        .find(needle)
-        .unwrap_or_else(|| panic!("no _token in the form: {html}"))
-        + needle.len();
-    let end = start + html[start..].find('"').expect("token end");
-    (cookies, html[start..end].to_string())
+    Loaded {
+        cookies,
+        token: hidden(&html, "_token"),
+        build_id: hidden(&html, "_form_build_id"),
+    }
 }
 
 /// POST the form with the given body, under the given session.
@@ -155,13 +181,13 @@ async fn post_form(app: &TestApp, cookies: &str, body: String) -> (StatusCode, S
     (status, text_body(response).await)
 }
 
-/// A valid submission body carrying `token`, with a unique subject so the test
-/// can find its own message in the sink.
-fn submission(token: &str, subject: &str, attach: bool) -> String {
+/// A valid submission body carrying `token` and `build_id`, with a unique
+/// subject so the test can find its own message in the sink.
+fn submission(token: &str, build_id: &str, subject: &str, attach: bool) -> String {
     format!(
-        "_token={token}&name=Ada+Lovelace&email=ada%40example.test&subject={subject}\
-         &message=Please+get+in+touch&attach={}",
-        if attach { "1" } else { "0" }
+        "_token={token}&_form_build_id={build_id}&name=Ada+Lovelace&email=ada%40example.test\
+         &subject={subject}&message=Please+get+in+touch{}",
+        if attach { "&attach=1" } else { "" }
     )
 }
 
@@ -185,15 +211,16 @@ async fn set_site_contact(app: &TestApp) {
 #[test]
 fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
         common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
         set_site_contact(&fixture.app).await;
 
-        let (cookies, token) = get_form(&fixture.app).await;
+        let form = get_form(&fixture.app).await;
         let (status, html) = post_form(
             &fixture.app,
-            &cookies,
-            submission(&token, "AllThree", false),
+            &form.cookies,
+            submission(&form.token, &form.build_id, "AllThree", false),
         )
         .await;
 
@@ -238,6 +265,7 @@ fn a_visitor_with_no_account_sends_a_message_to_the_site_owner() {
 #[test]
 fn the_form_is_rendered_into_the_site_theme() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
 
         let response = fixture
@@ -269,12 +297,15 @@ fn the_form_is_rendered_into_the_site_theme() {
         // carries the site's own `trovato.js`, and the claim here is that *the
         // form* needs no scripting, not that the site ships none.
         assert!(
-            html.contains(r#"<form method="post" action="/contact""#),
-            "{html}"
+            html.contains(r#"<form id="trovato_contact_message" action="/contact" method="post""#),
+            "the kernel's form templates drew it: {html}"
         );
         assert!(html.contains(r#"name="message""#), "{html}");
+        assert!(html.contains(r#"name="_form_build_id""#), "{html}");
 
-        let form_start = html.find("<form method=\"post\"").expect("the form");
+        let form_start = html
+            .find("<form id=\"trovato_contact_message\"")
+            .expect("the form");
         let form_end = html[form_start..].find("</form>").expect("the form's end") + form_start;
         let form = &html[form_start..form_end];
         assert!(!form.contains("<script"), "no script in the form: {form}");
@@ -294,6 +325,7 @@ fn the_form_is_rendered_into_the_site_theme() {
 #[test]
 fn the_themed_page_renders_its_title_as_the_page_heading() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
 
         let response = fixture
@@ -316,7 +348,9 @@ fn the_themed_page_renders_its_title_as_the_page_heading() {
         // Exactly one, and it precedes the plugin's body.
         assert_eq!(html.matches("<h1").count(), 1, "one h1 per page: {html}");
         let heading = html.find("<h1").expect("the heading");
-        let form = html.find("<form method=\"post\"").expect("the form");
+        let form = html
+            .find("<form id=\"trovato_contact_message\"")
+            .expect("the form");
         assert!(heading < form, "the heading comes before the form");
     });
 }
@@ -326,13 +360,17 @@ fn the_themed_page_renders_its_title_as_the_page_heading() {
 #[test]
 fn a_submission_with_no_token_is_refused_and_sends_nothing() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
         common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
         set_site_contact(&fixture.app).await;
 
-        let (cookies, _) = get_form(&fixture.app).await;
-        let body = "name=Ada&email=ada%40example.test&subject=NoToken&message=hello".to_string();
-        let (status, _) = post_form(&fixture.app, &cookies, body).await;
+        let form = get_form(&fixture.app).await;
+        let body = format!(
+            "_form_build_id={}&name=Ada&email=ada%40example.test&subject=NoToken&message=hello",
+            form.build_id
+        );
+        let (status, _) = post_form(&fixture.app, &form.cookies, body).await;
 
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(
@@ -346,15 +384,16 @@ fn a_submission_with_no_token_is_refused_and_sends_nothing() {
 #[test]
 fn a_submission_with_a_forged_token_is_refused_and_sends_nothing() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
         common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
         set_site_contact(&fixture.app).await;
 
-        let (cookies, _) = get_form(&fixture.app).await;
+        let form = get_form(&fixture.app).await;
         let (status, _) = post_form(
             &fixture.app,
-            &cookies,
-            submission("not-a-real-token", "Forged", false),
+            &form.cookies,
+            submission("not-a-real-token", &form.build_id, "Forged", false),
         )
         .await;
 
@@ -366,24 +405,35 @@ fn a_submission_with_a_forged_token_is_refused_and_sends_nothing() {
     });
 }
 
-/// Invalid input comes back as the form, with the errors and a fresh token, and
-/// that fresh token works — which is the part that makes a rejected submission
-/// recoverable rather than a dead end.
+/// Invalid input comes back as the form, with the errors, what the visitor
+/// typed and a fresh token, and that fresh form works — which is the part that
+/// makes a rejected submission recoverable rather than a dead end. The empty
+/// message is the kernel's required check; the plugin never hears of it.
 #[test]
 fn an_invalid_submission_can_be_corrected_and_resubmitted() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
         common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
         set_site_contact(&fixture.app).await;
 
-        let (cookies, token) = get_form(&fixture.app).await;
+        let form = get_form(&fixture.app).await;
 
         // No message: understood, and not acted on.
-        let bad =
-            format!("_token={token}&name=Ada&email=ada%40example.test&subject=Retry&message=");
-        let (status, html) = post_form(&fixture.app, &cookies, bad).await;
+        let bad = format!(
+            "_token={}&_form_build_id={}&name=Ada&email=ada%40example.test&subject=Retry&message=",
+            form.token, form.build_id
+        );
+        let (status, html) = post_form(&fixture.app, &form.cookies, bad).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{html}");
-        assert!(html.contains("Please write a message."), "{html}");
+        assert!(html.contains("Message is required."), "{html}");
+        assert!(
+            html.contains(r#"value="Retry""#),
+            "what was typed stays: {html}"
+        );
+        for marker in THEME_CHROME {
+            assert!(html.contains(marker), "missing {marker}: {html}");
+        }
         assert!(
             messages_for(&fixture.sink, "Retry").is_empty(),
             "an invalid submission must not send mail"
@@ -391,16 +441,75 @@ fn an_invalid_submission_can_be_corrected_and_resubmitted() {
 
         // The re-rendered form carries a fresh token, because the submitted one
         // was spent verifying the request that failed validation.
-        let needle = r#"name="_token" value=""#;
-        let start = html.find(needle).expect("fresh token in the re-render") + needle.len();
-        let end = start + html[start..].find('"').unwrap();
-        let fresh = &html[start..end];
-        assert_ne!(fresh, token, "the re-render must not reuse a spent token");
+        let fresh = hidden(&html, "_token");
+        assert_ne!(
+            fresh, form.token,
+            "the re-render must not reuse a spent token"
+        );
+        let build_id = hidden(&html, "_form_build_id");
 
-        let (status, html) =
-            post_form(&fixture.app, &cookies, submission(fresh, "Retry", false)).await;
+        let (status, html) = post_form(
+            &fixture.app,
+            &form.cookies,
+            submission(&fresh, &build_id, "Retry", false),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(messages_for(&fixture.sink, "Retry").len(), 1);
+    });
+}
+
+/// The plugin's own rule, run by the kernel through `tap_form_validate`: an
+/// address with no `@` is refused on the form, beside its field.
+#[test]
+fn the_plugins_own_check_is_shown_on_the_form() {
+    common::run_test(async {
+        let _grants = GRANTS.read().await;
+        let fixture = fixture();
+        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        set_site_contact(&fixture.app).await;
+
+        let form = get_form(&fixture.app).await;
+        let body = format!(
+            "_token={}&_form_build_id={}&name=Ada&email=nope&subject=BadAddress&message=hi",
+            form.token, form.build_id
+        );
+        let (status, html) = post_form(&fixture.app, &form.cookies, body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{html}");
+        assert!(
+            html.contains("That email address does not look right."),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"id="error-email""#),
+            "beside its field: {html}"
+        );
+        assert!(messages_for(&fixture.sink, "BadAddress").is_empty());
+    });
+}
+
+/// A post shaped like the old hand written form (a token, no build id) is let
+/// through the token check and reaches the plugin with no checked values, and
+/// the plugin sends nothing: it acts only on what the kernel checked.
+#[test]
+fn a_post_without_the_kernels_form_sends_nothing() {
+    common::run_test(async {
+        let _grants = GRANTS.read().await;
+        let fixture = fixture();
+        common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
+        set_site_contact(&fixture.app).await;
+
+        let form = get_form(&fixture.app).await;
+        let body = format!(
+            "_token={}&name=Ada&email=ada%40example.test&subject=NoBuildId&message=hi",
+            form.token
+        );
+        let (status, html) = post_form(&fixture.app, &form.cookies, body).await;
+
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(r#"id="trovato_contact_message""#), "{html}");
+        assert!(messages_for(&fixture.sink, "NoBuildId").is_empty());
     });
 }
 
@@ -409,13 +518,18 @@ fn an_invalid_submission_can_be_corrected_and_resubmitted() {
 #[test]
 fn a_visitor_can_attach_a_copy_of_the_message() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
         common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
         set_site_contact(&fixture.app).await;
 
-        let (cookies, token) = get_form(&fixture.app).await;
-        let (status, html) =
-            post_form(&fixture.app, &cookies, submission(&token, "Attached", true)).await;
+        let form = get_form(&fixture.app).await;
+        let (status, html) = post_form(
+            &fixture.app,
+            &form.cookies,
+            submission(&form.token, &form.build_id, "Attached", true),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{html}");
 
         let messages = messages_for(&fixture.sink, "Attached");
@@ -426,23 +540,24 @@ fn a_visitor_can_attach_a_copy_of_the_message() {
     });
 }
 
-/// What a stranger types is escaped on the way back out. The plugin escapes it,
-/// because the kernel does not sanitize a plugin's HTML — so this pins the
-/// plugin's own escaping through the whole stack rather than in a unit test.
+/// What a stranger types is escaped on the way back out, by the kernel's form
+/// templates, which now draw the form.
 #[test]
 fn markup_a_visitor_types_comes_back_escaped() {
     common::run_test(async {
+        let _grants = GRANTS.read().await;
         let fixture = fixture();
         common::hold_until_cleanup(SITE_MAIL_LOCK.lock().await);
         set_site_contact(&fixture.app).await;
 
-        let (cookies, token) = get_form(&fixture.app).await;
+        let form = get_form(&fixture.app).await;
         // Invalid on purpose (no message), so the values come back in the form.
         let body = format!(
-            "_token={token}&name=%3Cscript%3Ealert(1)%3C%2Fscript%3E\
-             &email=nope&subject=Escaped&message="
+            "_token={}&_form_build_id={}&name=%3Cscript%3Ealert(1)%3C%2Fscript%3E\
+             &email=nope&subject=Escaped&message=",
+            form.token, form.build_id
         );
-        let (status, html) = post_form(&fixture.app, &cookies, body).await;
+        let (status, html) = post_form(&fixture.app, &form.cookies, body).await;
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
@@ -463,5 +578,130 @@ fn zz_leaves_the_plugin_disabled() {
             .execute(&fixture.app.db)
             .await
             .ok();
+    });
+}
+
+/// The permission both routes ask (B183), Drupal's name for it.
+const PERMISSION: &str = "access site-wide contact form";
+
+/// The well-known role ids (`roles` seed).
+const ANONYMOUS: Uuid = Uuid::from_u128(1);
+const AUTHENTICATED: Uuid = Uuid::from_u128(2);
+
+async fn set_grant(app: &TestApp, role: Uuid, granted: bool) {
+    let sql = if granted {
+        "INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM role_permissions WHERE role_id = $1 AND permission = $2"
+    };
+    sqlx::query(sql)
+        .bind(role)
+        .bind(PERMISSION)
+        .execute(&app.db)
+        .await
+        .expect("change the grant");
+    app.state.permissions().invalidate_all();
+}
+
+async fn status_of(app: &TestApp, request: Request<Body>, cookies: &str) -> StatusCode {
+    app.request_with_cookies(request, cookies).await.status()
+}
+
+/// `access site-wide contact form`: the plugin's migration grants it to the
+/// anonymous and authenticated roles, so the form is open as it always was;
+/// revoked from a role, both routes refuse that role (403 signed in, and the
+/// 401 the kernel gives every plugin route for nobody signed in).
+#[test]
+fn the_form_follows_the_access_site_wide_contact_form_permission() {
+    common::run_test(async {
+        let guard = GRANTS.write().await;
+        common::hold_until_cleanup(guard);
+        let fixture = fixture();
+        let app = &fixture.app;
+
+        // Granted by the plugin's migration, to both roles.
+        let granted: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT role_id FROM role_permissions WHERE permission = $1 ORDER BY role_id",
+        )
+        .bind(PERMISSION)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert!(
+            granted.contains(&ANONYMOUS) && granted.contains(&AUTHENTICATED),
+            "granted to anonymous and authenticated on enable: {granted:?}"
+        );
+        // Whatever happens below, the grants go back.
+        {
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                for role in [ANONYMOUS, AUTHENTICATED] {
+                    sqlx::query(
+                        "INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2) \
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(role)
+                    .bind(PERMISSION)
+                    .execute(&db)
+                    .await
+                    .expect("restore the grant");
+                }
+            });
+        }
+
+        let name = common::username("b183contact");
+        app.create_test_user(
+            &name,
+            "B183-contact-Password-1",
+            &format!("{name}@example.test"),
+        )
+        .await;
+        let id = common::user_id_of(app, &name).await;
+        {
+            let db = app.db.clone();
+            common::defer_cleanup(move || async move {
+                sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .expect("delete the account");
+            });
+        }
+        let member = app.login(&name, "B183-contact-Password-1").await;
+        let get = || {
+            Request::get("/contact")
+                .header("x-forwarded-for", common::test_ip_for(BUCKET))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let post = || {
+            Request::post("/contact")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", common::test_ip_for(BUCKET))
+                .body(Body::from("name=x&email=x%40example.test&message=x"))
+                .unwrap()
+        };
+
+        assert_eq!(status_of(app, get(), &member).await, StatusCode::OK);
+        assert_eq!(status_of(app, get(), "").await, StatusCode::OK);
+
+        // Revoked from authenticated users: a member is refused both routes,
+        // a visitor still has the form.
+        set_grant(app, AUTHENTICATED, false).await;
+        assert_eq!(status_of(app, get(), &member).await, StatusCode::FORBIDDEN);
+        assert_eq!(status_of(app, post(), &member).await, StatusCode::FORBIDDEN);
+        assert_eq!(status_of(app, get(), "").await, StatusCode::OK);
+
+        // Revoked from everyone, as jibnotes had it.
+        set_grant(app, ANONYMOUS, false).await;
+        assert_eq!(status_of(app, get(), "").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status_of(app, post(), "").await, StatusCode::UNAUTHORIZED);
+
+        // Granted back, the form renders again.
+        set_grant(app, ANONYMOUS, true).await;
+        set_grant(app, AUTHENTICATED, true).await;
+        assert_eq!(status_of(app, get(), &member).await, StatusCode::OK);
+        let form = get_form(app).await;
+        assert!(!form.token.is_empty());
     });
 }

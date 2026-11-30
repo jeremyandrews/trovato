@@ -1,0 +1,40 @@
+# Database administration (platform.sh applies this once per cluster): a
+# namespace whose SecretStore reads the RDS master secret and the sites'
+# database secrets, and nothing else runs in. Only the add-site Job uses it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trovato-dba
+  labels:
+    app.kubernetes.io/part-of: trovato
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: aws
+  namespace: trovato-dba
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: ${AWS_REGION}
+      role: ${DBA_READER_ROLE}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: rds-master
+  namespace: trovato-dba
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: aws
+  target:
+    name: rds-master
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: ${DB_MASTER_SECRET_ARN}

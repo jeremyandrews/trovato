@@ -2,7 +2,8 @@
  * Comment posting, as a progressive enhancement.
  *
  * The form works without this file: it posts form-encoded with the CSRF token in
- * a hidden `_csrf` input, and the route redirects back to the item. What this
+ * a hidden `_token` input (the forms pipeline's `comment_form`), and the route
+ * redirects back to the item. What this
  * adds is posting JSON with the `X-CSRF-Token` header instead, so the page does
  * not reload and the reader is told what happened to their comment in place —
  * including the case where the site holds comments for review.
@@ -14,17 +15,14 @@
     'use strict';
 
     var form = document.querySelector('[data-comment-form]');
-    if (!form || !window.fetch) {
+    if (!form || !window.Trovato) {
         return;
     }
 
     var status = form.querySelector('[data-comment-status]');
-    var meta = document.querySelector('meta[name="csrf-token"]');
-    var token = meta ? meta.getAttribute('content') : null;
-
-    // Without a token there is nothing to send in the header, so leave the plain
-    // form submission alone.
-    if (!token) {
+    // Without the page's token there is nothing to send in the header, so
+    // leave the plain form submission alone.
+    if (!Trovato.csrfToken()) {
         return;
     }
 
@@ -35,8 +33,13 @@
     }
 
     form.addEventListener('submit', function (event) {
-        var body = form.querySelector('#comment-body');
-        var parent = form.querySelector('#comment-parent-id');
+        // Preview is a page of its own (the reply page with the comment shown
+        // above the form), so its button posts the form normally.
+        if (event.submitter && event.submitter.name === 'preview') {
+            return;
+        }
+        var body = form.querySelector('[name="body"]');
+        var parent = form.querySelector('[name="parent_id"]');
         if (!body || !body.value.trim()) {
             return; // Let the browser's own required-field handling run.
         }
@@ -48,27 +51,13 @@
             payload.parent_id = parent.value;
         }
 
-        var button = form.querySelector('button[type="submit"]');
+        var button = form.querySelector('button[name="op"]');
         if (button) {
             button.disabled = true;
         }
         say('Posting…');
 
-        fetch(form.getAttribute('action'), {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRF-Token': token
-            },
-            body: JSON.stringify(payload),
-            credentials: 'same-origin'
-        })
-            .then(function (response) {
-                if (!response.ok) {
-                    throw new Error('request failed with ' + response.status);
-                }
-                return response.json();
-            })
+        Trovato.fetchJson(form.getAttribute('action'), { method: 'POST', json: payload })
             .then(function (comment) {
                 // 2 is CommentStatus::Pending — the comment is stored but held.
                 if (comment && comment.status === 2) {

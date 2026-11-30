@@ -15,9 +15,9 @@
     </div>
     {% else %}
     <div class="front-welcome">
-        <h2>Welcome</h2>
-        <p>This site is powered by <strong>Trovato</strong>, a modular content management system.</p>
-        <p>Visit <a href="/admin">/admin</a> to start building your site.</p>
+        <h2>{{ t(s="Welcome") }}</h2>
+        <p>{{ t(s="This site is powered by {name}, a modular content management system.", name="Trovato") }}</p>
+        <p><a href="/admin">{{ t(s="Visit {path} to start building your site.", path="/admin") }}</a></p>
     </div>
     {% endif %}
 </div>

@@ -21,7 +21,10 @@ path = "junit.xml"
 [test-groups]
 cluster = { max-threads = 1 }
 ai-send-path = { max-threads = 1 }
+anonymous-role = { max-threads = 1 }
 cron-scheduler = { max-threads = 1 }
+timer-plugin = { max-threads = 1 }
+cli-cache-clear = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = "binary(cluster_test)"
@@ -35,6 +38,14 @@ test-group = "cluster"
 filter = "binary(ai_usage_budget_test) | binary(ai_send_path_test)"
 test-group = "ai-send-path"
 
+# Two binaries take a permission away from the anonymous role for a moment
+# (`search content`, `access content`), and their other tests, and B248's
+# search pager tests, search as an anonymous visitor. Their static SERIAL
+# mutexes serialize them under libtest only; under nextest it has to be here.
+[[profile.default.overrides]]
+filter = "binary(search_query_test) | binary(item_view_access_test) | binary(search_pager_test)"
+test-group = "anonymous-role"
+
 # The B178 built-in cron scheduler tests each set the one `cron_interval_secs`
 # site_config row and run a scheduler on it, so two at once would read each
 # other's interval. Their static SERIAL mutex serializes them under libtest
@@ -42,3 +53,27 @@ test-group = "ai-send-path"
 [[profile.default.overrides]]
 filter = "binary(cron_scheduler_test)"
 test-group = "cron-scheduler"
+
+# The B278 plugin timer tests share the one `test_timer` owner, and each runs
+# a scheduler over it, so one test's scheduler would fire another's timers.
+# Their static SERIAL mutex serializes them under libtest only; under nextest
+# it has to be here.
+[[profile.default.overrides]]
+filter = "binary(timer_plugin_test)"
+test-group = "timer-plugin"
+
+# These CLI tests each tell a real running server (through the shared Redis
+# every test uses) to drop its cache, or run an import that commits a change
+# and so bumps every cache kind the same way: two running at once could see
+# the other's bump land in the window one of them measures as staleness. A
+# static CLEARING mutex in zz_operator_cli_test.rs serializes them under
+# libtest only; under nextest it has to be here.
+[[profile.default.overrides]]
+filter = '''
+binary(zz_operator_cli_test) and (
+  test(cache_clear_makes_a_running_server_serve_a_direct_write)
+  or test(cache_clear_drops_the_shared_search_settings)
+  or test(import_delete_refuses_the_site_s_last_active_superuser)
+)
+'''
+test-group = "cli-cache-clear"

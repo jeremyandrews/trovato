@@ -35,7 +35,7 @@ item_background = false
 
 `item-api`, `db`, `variables`, `request-context`, `user-api`, `cache-api`,
 `plugin-api`, `logging`, `ai-api`, `crypto-api`, `http`, `queue`, `mail`,
-`text-format`, `query`. What each holds is in `crates/wit/kernel.wit` and
+`text-format`, `query`, `vocabulary`, `timer`. What each holds is in `crates/wit/kernel.wit` and
 [plugin-development.md](plugin-development.md#host-functions).
 
 Two of them are how a plugin does ordinary website work without `raw_sql`:
@@ -50,6 +50,11 @@ Two of them are how a plugin does ordinary website work without `raw_sql`:
 
 `db` covers the plugin's own tables: `select`, `insert`, `update` and `delete`
 with conditions, `upsert`, and `insert-many` up to 500 rows.
+
+`timer` sets, reads and cancels the plugin's own precise timers, and the
+kernel calls `tap_timer` when one is due. Its table, `scheduled_timer`, is on
+the protected floor: no `raw_sql` plugin reads or writes another owner's
+timers. See [plugin-timers.md](plugin-timers.md).
 
 ## `raw_sql`
 
@@ -79,7 +84,7 @@ count per group do not: `plugins/test_site_queries` does all of them with no
 - the admin plugin listing (`/admin/plugins`), which marks each holder
   **raw SQL** and says above the table how many hold it;
 - the boot log, one warning naming every loaded holder:
-  `plugins holding raw_sql: SQL the kernel does not compile, with no viewer, stage or language applied plugins=trovato_search`.
+  `plugins holding raw_sql: SQL the kernel does not compile, with no viewer, stage or language applied plugins=trovato_scheduled_publishing`.
   It names the loaded (enabled) holders; the listing marks every holder on
   disk, enabled or not.
 

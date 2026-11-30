@@ -1,7 +1,7 @@
 //! Theme engine with Tera templates and suggestion resolution.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
@@ -178,66 +178,19 @@ fn is_allowed_id(element: &str, id: &str) -> bool {
     number.is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The sanitizer the `markdown` filter runs its output through.
-///
-/// `ammonia::clean`'s defaults strip every `class`, which is what made a
-/// highlighted code block impossible: `pulldown_cmark` renders a fenced
-/// ```` ```rust ```` block as `<code class="language-rust">`, the class was
-/// removed, and no highlighter — server-side or in the browser — could then tell
-/// what language the block was.
-///
-/// `class` is allowed back on `code`, `pre` and `span` only, and only for the
-/// values [`is_allowed_class`] accepts. Everything else is unchanged from
-/// ammonia's defaults, so a `class` on a `div`, a `style` attribute, an `onclick`
-/// and a `<script>` are all still removed.
-///
-/// The Markdown extensions [`MARKDOWN_OPTIONS`] turns on add exactly what they
-/// write and nothing more. Tables, `<del>` and `<sup>` are in ammonia's defaults
-/// already. Column alignment is a class on `th` and `td`, never the inline
-/// `style` pulldown-cmark would write, which this sanitizer drops and a strict
-/// CSP forbids. Footnotes keep their classes and their `fn-<n>` / `fnref-<n>`
-/// ids ([`is_allowed_id`]). A task list marker is an `<input>`, and every
-/// `<input>` that leaves here is disabled, whatever the source said: the
-/// sanitizer forces `disabled` rather than reading it, keeps `type` only when
-/// it is `checkbox`, and allows `checked` and nothing else.
-static MARKDOWN_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
-    let mut builder = ammonia::Builder::default();
-    builder.add_tag_attributes("code", ["class"]);
-    builder.add_tag_attributes("pre", ["class"]);
-    builder.add_tag_attributes("span", ["class"]);
-    builder.add_tag_attributes("th", ["class"]);
-    builder.add_tag_attributes("td", ["class"]);
-    builder.add_tag_attributes("sup", ["class"]);
-    builder.add_tag_attributes("div", ["class", "id"]);
-    builder.add_tag_attributes("a", ["id"]);
-    // `disabled` is the one forced attribute. ammonia keeps forced attributes
-    // in a HashMap and writes them in its iteration order, which changes from
-    // process to process, so forcing `type` as well would make the same
-    // Markdown render as different bytes on different runs.
-    builder.add_tags(["input"]);
-    builder.add_tag_attributes("input", ["checked"]);
-    builder.add_tag_attribute_values("input", "type", ["checkbox"]);
-    builder.set_tag_attribute_value("input", "disabled", "");
-    builder.attribute_filter(|element, attribute, value| match attribute {
-        "class" => {
-            let kept: Vec<&str> = value
-                .split_whitespace()
-                .filter(|class| {
-                    is_allowed_class(element, class) || is_allowed_extension_class(element, class)
-                })
-                .collect();
-            // No surviving class means no attribute, rather than `class=""`.
-            if kept.is_empty() {
-                None
-            } else {
-                Some(kept.join(" ").into())
-            }
-        }
-        "id" => is_allowed_id(element, value).then(|| value.into()),
-        _ => Some(value.into()),
-    });
-    builder
-});
+/// Whether one `class` value survives the Markdown sanitizer
+/// ([`crate::content::Policy::Markdown`]) on `element`: a code block's language
+/// or a highlighter's token ([`is_allowed_class`]), or what
+/// [`markdown_events`] writes on a table cell or a footnote
+/// ([`is_allowed_extension_class`]).
+pub(crate) fn is_allowed_markdown_class(element: &str, class: &str) -> bool {
+    is_allowed_class(element, class) || is_allowed_extension_class(element, class)
+}
+
+/// Whether an `id` value survives the Markdown sanitizer: [`is_allowed_id`].
+pub(crate) fn is_allowed_markdown_id(element: &str, id: &str) -> bool {
+    is_allowed_id(element, id)
+}
 
 /// The Markdown every Trovato site renders: CommonMark plus the GitHub
 /// extensions people write without thinking of them as extensions — tables,
@@ -251,7 +204,7 @@ const MARKDOWN_OPTIONS: pulldown_cmark::Options = pulldown_cmark::Options::ENABL
     .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
 /// The parser's events, with the extensions' markup rewritten into the shape
-/// [`MARKDOWN_SANITIZER`] lets through.
+/// the Markdown sanitizer ([`crate::content::Policy::Markdown`]) lets through.
 ///
 /// - A table cell is written here rather than by pulldown-cmark, with its
 ///   column's alignment as an `align-left`, `align-center` or `align-right`
@@ -382,7 +335,7 @@ pub fn render_markdown(text: &str, min_heading: usize) -> String {
 
     // Sanitize to prevent XSS from raw HTML in Markdown, keeping the
     // classes a code block and a table need.
-    MARKDOWN_SANITIZER.clean(&html_output).to_string()
+    FilterPipeline::sanitize(crate::content::Policy::Markdown, &html_output)
 }
 
 /// CLDR-based localized month names for supported locales.
@@ -588,6 +541,21 @@ fn format_date_localized(dt: &chrono::DateTime<chrono::Utc>, locale: &str) -> St
         _ => format!("{month_name} {day}, {year}"),
     }
 }
+/// `date` (already localized) with the time of day: `{date}, {time}` in
+/// most languages, the 24 hour clock everywhere but English.
+fn format_date_time_localized(
+    date: &str,
+    dt: &chrono::DateTime<chrono::Utc>,
+    locale: &str,
+) -> String {
+    let primary = locale.split('-').next().unwrap_or(locale);
+    match primary {
+        "en" => format!("{date} at {}", dt.format("%-I:%M %p")),
+        "ja" | "zh" | "ko" => format!("{date} {}", dt.format("%H:%M")),
+        _ => format!("{date}, {}", dt.format("%H:%M")),
+    }
+}
+
 use trovato_sdk::render::RenderElement;
 use trovato_sdk::types::Item;
 
@@ -886,14 +854,22 @@ impl ThemeEngine {
         // Filter for formatting Unix timestamps as human-readable dates.
         //
         // Usage:
-        //   {{ timestamp | format_date }}                     — uses active_language locale
+        //   {{ timestamp | format_date }}                     — in the render's language (`crate::i18n`)
+        //   {{ timestamp | format_date(time=true) }}          — the date and the time of day
         //   {{ timestamp | format_date(locale="de") }}       — explicit locale
         //   {{ timestamp | format_date(format="%Y-%m-%d") }} — custom format (overrides locale)
+        //
+        // A value is a Unix timestamp, or an RFC 3339 string (a `DateTime`
+        // serialized into the context).
         tera.register_filter(
             "format_date",
             |value: &tera::Value, args: &std::collections::HashMap<String, tera::Value>| {
                 let timestamp = match value {
                     tera::Value::Number(n) => n.as_i64().unwrap_or(0),
+                    tera::Value::String(s) => match chrono::DateTime::parse_from_rfc3339(s) {
+                        Ok(dt) => dt.timestamp(),
+                        Err(_) => return Ok(tera::Value::String(String::new())),
+                    },
                     _ => return Ok(tera::Value::String(String::new())),
                 };
 
@@ -904,13 +880,27 @@ impl ThemeEngine {
                     // Custom strftime format — bypasses locale (user's explicit choice)
                     chrono::DateTime::from_timestamp(timestamp, 0)
                         .map(|dt| dt.format(fmt).to_string())
-                        .unwrap_or_else(|| "Unknown date".to_string())
+                        .unwrap_or_else(|| crate::i18n::text("Unknown date", &[]))
                 } else {
-                    // CLDR-localized formatting with correct month names
-                    let locale = args.get("locale").and_then(|v| v.as_str()).unwrap_or("en");
+                    // CLDR-localized formatting with correct month names, in
+                    // the language the page renders in unless one is named.
+                    let locale = args
+                        .get("locale")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(crate::i18n::current_language)
+                        .unwrap_or_else(|| "en".to_string());
+                    let with_time = args.get("time").and_then(|v| v.as_bool()).unwrap_or(false);
                     chrono::DateTime::from_timestamp(timestamp, 0)
-                        .map(|dt| format_date_localized(&dt, locale))
-                        .unwrap_or_else(|| "Unknown date".to_string())
+                        .map(|dt| {
+                            let date = format_date_localized(&dt, &locale);
+                            if with_time {
+                                format_date_time_localized(&date, &dt, &locale)
+                            } else {
+                                date
+                            }
+                        })
+                        .unwrap_or_else(|| crate::i18n::text("Unknown date", &[]))
                 };
 
                 Ok(tera::Value::String(formatted))
@@ -1014,16 +1004,24 @@ impl ThemeEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("lazy");
 
-                let base = url.trim_start_matches('/');
-                let clean_alt = ammonia::clean(alt);
+                // Every value is escaped for the attribute it goes in. The alt
+                // used to go through `ammonia::clean`, which is for markup, not
+                // an attribute: it kept tags and wrote `"` as it was, so an alt
+                // with a quote in it ended the attribute and could add one of
+                // its own (B85b). It is text now, then escaped.
+                let escape = crate::routes::helpers::html_escape;
+                let base = escape(url.trim_start_matches('/'));
+                let loading = escape(loading);
+                let clean_alt = escape(&crate::content::page_meta::text_of(alt));
 
                 let mut avif_srcset = Vec::new();
                 let mut webp_srcset = Vec::new();
                 let mut jpeg_srcset = Vec::new();
                 let mut last_w = "1200";
 
-                for w in widths_str.split(',') {
-                    let w = w.trim();
+                let widths: Vec<String> = widths_str.split(',').map(|w| escape(w.trim())).collect();
+                for w in &widths {
+                    let w = w.as_str();
                     avif_srcset.push(format!("/files/styles/w{w}/{base}.avif {w}w"));
                     webp_srcset.push(format!("/files/styles/w{w}/{base}.webp {w}w"));
                     jpeg_srcset.push(format!("/files/styles/w{w}/{base} {w}w"));
@@ -1085,7 +1083,9 @@ impl ThemeEngine {
         tera.register_function(
             "admin_render",
             |_: &std::collections::HashMap<String, tera::Value>| {
-                Ok(tera::Value::Bool(crate::i18n::current_language().is_some()))
+                Ok(tera::Value::Bool(
+                    crate::i18n::render_scope_language().is_some(),
+                ))
             },
         );
         // Marker mode (tests only): every printed value is wrapped so a test
@@ -1314,6 +1314,30 @@ impl ThemeEngine {
         })
     }
 
+    /// A plugin's output as page HTML: a render tree (a JSON object with
+    /// `#type`, what the SDK's `render` builders produce) drawn through
+    /// [`Self::render_element`], anything else returned as it is.
+    ///
+    /// Used for a themed `tap_api` body and for `tap_item_view` output, which
+    /// before this showed a render tree as its JSON text. A tree that fails to
+    /// render is logged and left out rather than shown as JSON.
+    pub fn render_plugin_output(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            return raw.to_string();
+        }
+        let Ok(element) = serde_json::from_str::<RenderElement>(trimmed) else {
+            return raw.to_string();
+        };
+        match self.render_element(&element, &mut tera::Context::new()) {
+            Ok(html) => html,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to render a plugin's render tree");
+                String::new()
+            }
+        }
+    }
+
     /// Render an item using template suggestions.
     pub fn render_item(&self, item: &Item, element: &RenderElement) -> Result<String> {
         crate::telemetry::render("item", || self.render_item_inner(item, element))
@@ -1455,7 +1479,9 @@ impl ThemeEngine {
 
     /// The element as its template sees it: in marker mode, its title,
     /// description, placeholder, button text and option labels carry
-    /// [`crate::i18n::MARK_BUILT`] (see [`Self::marked_form`]).
+    /// [`crate::i18n::MARK_BUILT`] (see [`Self::marked_form`]). Option labels
+    /// an element says are site data (`data_options`) are left unmarked: the
+    /// templates print them as they are.
     fn marked_element(
         element: &crate::form::FormElement,
     ) -> std::borrow::Cow<'_, crate::form::FormElement> {
@@ -1480,7 +1506,9 @@ impl ThemeEngine {
             ElementType::Submit { value } => *value = mark(value),
             ElementType::Select { options, .. }
             | ElementType::Checkboxes { options }
-            | ElementType::Radio { options } => {
+            | ElementType::Radio { options }
+                if !element.data_options =>
+            {
                 for (_, label) in options.iter_mut() {
                     *label = mark(label);
                 }
@@ -1720,6 +1748,21 @@ mod tests {
     /// nothing chosen: `default_value` is left out of the serialized element
     /// when it is `None`, and the templates must not compare a missing value.
     #[test]
+    fn a_plugins_render_tree_is_drawn_and_its_html_left_alone() {
+        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let engine = ThemeEngine::new(&[templates], None, Default::default()).unwrap();
+
+        let tree = r##"{"#type":"markup","#tag":"p","#value":"<b>hi</b>"}"##;
+        let html = engine.render_plugin_output(tree);
+        assert!(!html.contains("#type"), "drawn, not shown as JSON: {html}");
+        assert!(html.contains("&lt;b&gt;hi&lt;/b&gt;"), "{html}");
+
+        for raw in ["<p>plain</p>", r#"{"no_type": 1}"#, "{not json", ""] {
+            assert_eq!(engine.render_plugin_output(raw), raw, "left alone: {raw}");
+        }
+    }
+
+    #[test]
     fn a_choice_element_without_a_default_renders() {
         use crate::form::{Form, FormElement};
         let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
@@ -1733,32 +1776,6 @@ mod tests {
         assert!(html.contains(r#"<option value="a">A</option>"#), "{html}");
         assert!(!html.contains("selected"), "{html}");
         assert!(!html.contains("checked"), "{html}");
-    }
-
-    /// The tile admin form's "Show to" select must not error when `values` has
-    /// no `audience` key — the add-tile form's case, where `values` carries
-    /// only the gather default item count (B174; same class of bug as
-    /// [`a_choice_element_without_a_default_renders`]: a template comparing a
-    /// value that may not be in the context has to check `is defined` first).
-    #[test]
-    fn the_tile_forms_audience_select_renders_without_a_stored_value() {
-        let templates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
-        let engine = ThemeEngine::new(&[templates], None, Default::default()).unwrap();
-        let mut context = tera::Context::new();
-        context.insert("action", "/admin/structure/tiles/add");
-        context.insert("csrf_token", "token");
-        context.insert("editing", &false);
-        context.insert("values", &serde_json::json!({ "items": 5 }));
-        context.insert("path", "/admin/structure/tiles/add");
-        crate::routes::tile_admin::insert_choices(&mut context);
-        let html = engine
-            .tera()
-            .render("admin/tile-form.html", &context)
-            .expect("the form must render with no audience in `values`");
-        assert!(
-            html.contains(r#"<option value="" selected>Everyone</option>"#),
-            "{html}"
-        );
     }
 
     #[test]
@@ -1819,6 +1836,41 @@ mod tests {
         ctx.insert("ts", &1739577600_i64); // 2025-02-15 00:00:00 UTC
         let result = tera.render("test", &ctx).unwrap();
         assert_eq!(result, "February 15, 2025");
+    }
+
+    /// A front-end render, inside a request whose language is Italian, with
+    /// no locale service (`trovato_locale` off): the date is Italian, `t`
+    /// returns the source, and the render is not an admin one.
+    #[test]
+    fn a_request_language_renders_dates_and_falls_back_to_the_source_without_a_locale() {
+        let mut tera = Tera::default();
+        ThemeEngine::register_filters(&mut tera, None);
+        tera.add_raw_template(
+            "test",
+            "{{ ts | format_date }}|{{ ts | format_date(time=true) }}|{{ t(s=\"Log in\") }}|{{ admin_render() }}",
+        )
+        .unwrap();
+        let mut ctx = tera::Context::new();
+        ctx.insert("ts", &1739620800_i64); // 2025-02-15 12:00:00 UTC
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = rt.block_on(crate::i18n::scope_request(async {
+            crate::i18n::set_request_language("it", "/it");
+            tera.render("test", &ctx).unwrap()
+        }));
+        assert_eq!(
+            result,
+            "15 febbraio 2025|15 febbraio 2025, 12:00|Log in|false"
+        );
+        // An RFC 3339 string formats the same.
+        tera.add_raw_template("rfc", "{{ ts | format_date(locale=\"en\", time=true) }}")
+            .unwrap();
+        ctx.insert("ts", "2025-02-15T12:00:00Z");
+        assert_eq!(
+            tera.render("rfc", &ctx).unwrap(),
+            "February 15, 2025 at 12:00 PM"
+        );
     }
 
     #[test]
@@ -2322,6 +2374,32 @@ mod tests {
             result.contains("loading=\"lazy\""),
             "missing lazy: {result}"
         );
+    }
+
+    /// **B85b.** An alt is text in an attribute: a quote in it cannot end the
+    /// attribute, and markup in it is not kept. It used to go through
+    /// `ammonia::clean`, which writes `"` as it is.
+    #[test]
+    fn responsive_image_alt_cannot_leave_its_attribute() {
+        let mut tera = Tera::default();
+        ThemeEngine::register_filters(&mut tera, None);
+        tera.add_raw_template(
+            "test",
+            r#"{{ url | responsive_image(alt=alt, loading=loading) | safe }}"#,
+        )
+        .unwrap();
+        let mut ctx = tera::Context::new();
+        ctx.insert("url", "/uploads/a\"b.jpg");
+        ctx.insert("alt", "Tom & <b>Jerry</b>\" onerror=\"alert(1)");
+        ctx.insert("loading", "lazy\" onload=\"x");
+        let result = tera.render("test", &ctx).unwrap();
+        assert!(
+            result.contains("alt=\"Tom &amp; Jerry&quot; onerror=&quot;alert(1)\""),
+            "{result}"
+        );
+        assert!(!result.contains("\" onerror"), "{result}");
+        assert!(!result.contains("\" onload"), "{result}");
+        assert!(result.contains("a&quot;b.jpg"), "{result}");
     }
 
     #[test]

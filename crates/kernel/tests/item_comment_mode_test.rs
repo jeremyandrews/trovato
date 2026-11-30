@@ -377,7 +377,12 @@ fn search_omits_comments_when_the_items_own_override_is_hidden() {
         let hidden_hits: Vec<Uuid> = app
             .state
             .search()
-            .search_unrecorded(&hidden_word, &[LIVE_STAGE_ID], None, 50, 0)
+            .search_unrecorded(
+                &hidden_word,
+                &trovato_kernel::search::SearchVisibility::public([LIVE_STAGE_ID]),
+                50,
+                0,
+            )
             .await
             .expect("search")
             .results
@@ -392,7 +397,12 @@ fn search_omits_comments_when_the_items_own_override_is_hidden() {
         let open_hits: Vec<Uuid> = app
             .state
             .search()
-            .search_unrecorded(&open_word, &[LIVE_STAGE_ID], None, 50, 0)
+            .search_unrecorded(
+                &open_word,
+                &trovato_kernel::search::SearchVisibility::public([LIVE_STAGE_ID]),
+                50,
+                0,
+            )
             .await
             .expect("search")
             .results

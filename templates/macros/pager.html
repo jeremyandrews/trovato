@@ -3,12 +3,12 @@
 {# Render a full pager #}
 {% macro pager(current_page, total_pages, base_url, window=2) %}
 {% if total_pages > 1 %}
-<nav class="pager" aria-label="Pagination">
+<nav class="pager" aria-label="{{ t(s="Pagination") }}">
     <ul class="pager__items">
         {# Previous link #}
         {% if current_page > 1 %}
         <li class="pager__item pager__item--previous">
-            <a href="{{ base_url }}?page={{ current_page - 1 }}" rel="prev">Previous</a>
+            <a href="{{ base_url }}?page={{ current_page - 1 }}" rel="prev">{{ t(s="Previous") }}</a>
         </li>
         {% endif %}
 
@@ -52,7 +52,7 @@
         {# Next link #}
         {% if current_page < total_pages %}
         <li class="pager__item pager__item--next">
-            <a href="{{ base_url }}?page={{ current_page + 1 }}" rel="next">Next</a>
+            <a href="{{ base_url }}?page={{ current_page + 1 }}" rel="next">{{ t(s="Next") }}</a>
         </li>
         {% endif %}
     </ul>
@@ -63,16 +63,16 @@
 {# Render mini pager (just prev/next) #}
 {% macro mini_pager(current_page, total_pages, base_url) %}
 {% if total_pages > 1 %}
-<nav class="pager pager--mini" aria-label="Pagination">
+<nav class="pager pager--mini" aria-label="{{ t(s="Pagination") }}">
     <div class="pager__items">
         {% if current_page > 1 %}
-        <a href="{{ base_url }}?page={{ current_page - 1 }}" class="pager__prev" rel="prev">Previous</a>
+        <a href="{{ base_url }}?page={{ current_page - 1 }}" class="pager__prev" rel="prev">{{ t(s="Previous") }}</a>
         {% endif %}
 
-        <span class="pager__current">Page {{ current_page }} of {{ total_pages }}</span>
+        <span class="pager__current">{{ t(s="Page {page} of {total}", page=current_page, total=total_pages) }}</span>
 
         {% if current_page < total_pages %}
-        <a href="{{ base_url }}?page={{ current_page + 1 }}" class="pager__next" rel="next">Next</a>
+        <a href="{{ base_url }}?page={{ current_page + 1 }}" class="pager__next" rel="next">{{ t(s="Next") }}</a>
         {% endif %}
     </div>
 </nav>
@@ -80,14 +80,14 @@
 {% endmacro %}
 
 {# Render load more button (for infinite scroll) #}
-{% macro load_more(next_page, total_pages, base_url, text="Load more") %}
+{% macro load_more(next_page, total_pages, base_url, text="") %}
 {% if next_page <= total_pages %}
 <div class="pager pager--load-more">
     <button type="button"
             class="button button--secondary"
             data-load-more
             data-next-url="{{ base_url }}?page={{ next_page }}">
-        {{ text }}
+        {% if text %}{{ text }}{% else %}{{ t(s="Load more") }}{% endif %}
     </button>
 </div>
 {% endif %}

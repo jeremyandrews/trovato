@@ -334,8 +334,15 @@ async fn move_with_the_bulk_action(
     target: Uuid,
 ) -> StatusCode {
     let (_, html) = get(app, "/admin/content", cookies).await;
-    let token = input_value(&html, "_token").unwrap_or_default();
-    let mut body = format!("_token={}&action=move_to_stage&stage={target}", enc(&token));
+    // The list's bulk form; a viewer offered no bulk action has none, and
+    // the page's token with no build id is refused before the form is read.
+    let fields = if common::form_in(&html, "content_bulk_form").is_some() {
+        common::form_fields(&html, "content_bulk_form")
+    } else {
+        let token = input_value(&html, "_token").unwrap_or_default();
+        format!("_token={}&_form_build_id=", enc(&token))
+    };
+    let mut body = format!("{fields}&action=move_to_stage&stage={target}");
     for id in ids {
         body.push_str(&format!("&ids%5B%5D={id}"));
     }
@@ -522,7 +529,12 @@ fn a_user_holding_the_transition_permission_moves_an_item() {
         let found_on_target = app
             .state
             .search()
-            .search(&word, &[to.id], None, 10, 0)
+            .search(
+                &word,
+                &trovato_kernel::search::SearchVisibility::public([to.id]),
+                10,
+                0,
+            )
             .await
             .expect("search the target stage");
         assert!(
@@ -532,7 +544,12 @@ fn a_user_holding_the_transition_permission_moves_an_item() {
         let found_on_source = app
             .state
             .search()
-            .search(&word, &[from.id], None, 10, 0)
+            .search(
+                &word,
+                &trovato_kernel::search::SearchVisibility::public([from.id]),
+                10,
+                0,
+            )
             .await
             .expect("search the source stage");
         assert!(
@@ -574,6 +591,32 @@ fn the_stage_selector_lists_only_the_reachable_stages() {
             "a stage whose transition the user does not hold is not listed"
         );
 
+        // Staying put is an answer the browser can submit. A required select
+        // whose first option has an empty value fails the browser's constraint
+        // check while that option is chosen, so the form could not be saved
+        // without moving the item.
+        let start = html.find("name=\"_stage\"").expect("the selector");
+        let open_end = start + html[start..].find('>').expect("the select tag ends");
+        let close = open_end
+            + html[open_end..]
+                .find("</select>")
+                .expect("the select closes");
+        assert!(
+            !html[start..open_end].contains("required"),
+            "the stage selector is not required: {}",
+            &html[start..open_end]
+        );
+        let first = html[open_end..close].trim_start_matches('>').trim_start();
+        assert!(
+            first.starts_with("<option value=\"\">Stay on "),
+            "the first option keeps the item where it is: {first}"
+        );
+        assert_eq!(
+            html[open_end..close].matches("<option").count(),
+            2,
+            "\"Stay on\" plus the one reachable stage, and no \"- Select -\""
+        );
+
         // An editor who may reach nothing gets no selector at all.
         let (other_id, other_cookies) = editor(app, &[]).await;
         let other_item = item_on(app, a.id, other_id).await;
@@ -587,6 +630,58 @@ fn the_stage_selector_lists_only_the_reachable_stages() {
             !html.contains("name=\"_stage\""),
             "no reachable stage, no selector"
         );
+    });
+}
+
+/// An edit that keeps the item on its stage saves from the form a browser
+/// sends, the "Stay on" option posting an empty `_stage`, and the revision
+/// keeps the log message the editor wrote.
+#[test]
+fn an_edit_that_stays_on_its_stage_saves_with_its_log_message() {
+    run_test(async {
+        let app = app();
+        site_wide().await;
+        let a = stage(app, "a16cstaya").await;
+        let b = stage(app, "a16cstayb").await;
+        let held = format!("a16c stay {}", unique());
+        set_workflow(app, json!([transition(&a, &b, &held)])).await;
+        let (editor_id, cookies) = editor(app, &[&held]).await;
+        let item = item_on(app, a.id, editor_id).await;
+        let before = revisions_of(app, item.id).await;
+
+        let path = format!("/admin/content/{}/edit", item.id);
+        let (_, html) = get(app, &path, &cookies).await;
+        assert!(html.contains("name=\"_stage\""), "the selector is offered");
+        let token = input_value(&html, "_token").unwrap_or_default();
+        let build = input_value(&html, "_form_build_id").unwrap_or_default();
+        let body = format!(
+            "_token={}&_form_build_id={}&title={}&_stage=&log={}",
+            enc(&token),
+            enc(&build),
+            enc(&format!("{} (fixed)", item.title)),
+            enc("Fix the title typo")
+        );
+        let status = post_form(app, &path, &cookies, body).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "the save goes through");
+
+        assert_eq!(
+            stage_of(app, item.id).await,
+            a.id,
+            "the item stayed on its stage"
+        );
+        assert_eq!(
+            revisions_of(app, item.id).await,
+            before + 1,
+            "one new revision"
+        );
+        let log: Option<String> = sqlx::query_scalar(
+            "SELECT log FROM item_revision WHERE item_id = $1 ORDER BY created DESC, id DESC LIMIT 1",
+        )
+        .bind(item.id)
+        .fetch_one(&app.db)
+        .await
+        .expect("read the revision log");
+        assert_eq!(log.as_deref(), Some("Fix the title typo"));
     });
 }
 

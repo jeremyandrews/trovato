@@ -19,11 +19,12 @@ mod record;
 mod tile;
 mod user;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufRead;
 
 use anyhow::{Context, Result};
 use sqlx::{Postgres, Transaction};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
@@ -33,7 +34,8 @@ use crate::tap::UserContext;
 pub use record::RECORD_TYPES;
 use record::Record;
 
-/// How many records of one type an import created, updated and left alone.
+/// How many records of one type an import created, updated, left alone and
+/// deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     /// Absent before, written now.
@@ -42,12 +44,15 @@ pub struct Counts {
     pub updated: usize,
     /// Stored and identical: nothing written.
     pub unchanged: usize,
+    /// Stored, and removed by a `delete` record. An id a `delete` named that
+    /// was not stored counts as `unchanged`, not here.
+    pub deleted: usize,
 }
 
 impl Counts {
     /// Records this import wrote.
     pub fn changes(&self) -> usize {
-        self.created + self.updated
+        self.created + self.updated + self.deleted
     }
 }
 
@@ -62,6 +67,13 @@ pub struct ImportReport {
     pub counts: BTreeMap<&'static str, Counts>,
     /// What telling the running servers came to, when anything changed.
     pub cache_note: Option<String>,
+    /// A `file` delete whose bytes could not be confirmed removed after the
+    /// commit (storage returned an error, or the check for a path reclaimed
+    /// since could not be answered): the uri, and why. Not a failure of the
+    /// import, which has already committed by the time this is known, but
+    /// still something the operator must see and act on, since nothing here
+    /// retries it.
+    pub file_cleanup_warnings: Vec<String>,
 }
 
 impl ImportReport {
@@ -83,8 +95,8 @@ impl ImportReport {
             .filter_map(|t| self.counts.get(t).map(|c| (t, c)))
             .map(|(t, c)| {
                 format!(
-                    "  {t}: {} created, {} updated, {} unchanged",
-                    c.created, c.updated, c.unchanged
+                    "  {t}: {} created, {} updated, {} unchanged, {} deleted",
+                    c.created, c.updated, c.unchanged, c.deleted
                 )
             })
             .collect()
@@ -121,12 +133,31 @@ pub(crate) struct Run<'a> {
     /// Every text format: the importer writes as an administrator would.
     pub(crate) formats: Vec<String>,
     /// Security events for the accounts this run creates or changes, written
-    /// only once the transaction commits: a run that rolls back (a later
+    /// in the run's transaction just before it commits: the run's changes
+    /// and their events commit together, and a run that rolls back (a later
     /// record failing, or `dry_run`) leaves no record claiming it happened.
     pub(crate) security_events: Vec<crate::audit::SecurityEvent>,
-    /// `(user, role)` grants this run made, audited as `user.roles_changed`
-    /// after the commit, as `trovato user role-add` audits one.
+    /// `(user, role)` grants this run made, recorded as `user.roles_changed`
+    /// in the same transaction, as `trovato user role-add` records one.
     pub(crate) role_grants: Vec<(Uuid, Uuid)>,
+    /// `(kind, id)` an earlier line in this run created, updated or left
+    /// unchanged. A later `delete` naming one of these fails: a delete and a
+    /// create of the same id in one file are refused, in either order.
+    touched: HashSet<(&'static str, Uuid)>,
+    /// `(kind, id)` a `delete` on an earlier line in this run removed or
+    /// found already gone. A later create or change naming one of these
+    /// fails, for the same reason.
+    deleted: HashSet<(&'static str, Uuid)>,
+    /// Storage URIs a `delete` record unregistered the `file_managed` row
+    /// for, removed from storage once the transaction has committed (never
+    /// before: storage deletion cannot be rolled back, and a `file_managed`
+    /// row restored by a rollback must still have its bytes behind it).
+    pub(crate) file_bytes_to_remove: Vec<String>,
+    /// Accounts a `delete` record removed, whose sessions are ended once the
+    /// transaction has committed: Redis cannot join the transaction, and a
+    /// rolled back import (a later line failing, or `--dry-run`) must not end
+    /// a session for an account it did not, after all, delete.
+    pub(crate) users_to_revoke_sessions: Vec<Uuid>,
 }
 
 /// What became of one record.
@@ -135,6 +166,8 @@ pub(crate) enum Outcome {
     Created,
     Updated,
     Unchanged,
+    /// Stored, and removed.
+    Deleted,
 }
 
 /// Import the records read from `input` (named `source` in messages).
@@ -162,6 +195,10 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         formats: crate::content::submission::permitted_text_formats(&operator),
         security_events: Vec::new(),
         role_grants: Vec::new(),
+        touched: HashSet::new(),
+        deleted: HashSet::new(),
+        file_bytes_to_remove: Vec::new(),
+        users_to_revoke_sessions: Vec::new(),
     };
     let mut report = ImportReport {
         dry_run,
@@ -180,16 +217,39 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             continue;
         }
         let record: Record = serde_json::from_str(text).map_err(|e| fail(e.to_string()))?;
-        let record_type = record.type_name();
+        let bucket = record.bucket().map_err(|e| fail(e.to_string()))?;
+        let key = (bucket, record.id());
+        if let Record::Delete(_) = &record {
+            if run.touched.contains(&key) {
+                return Err(fail(format!(
+                    "{bucket} {} was created or changed earlier in this import, and cannot \
+                     also be deleted",
+                    key.1
+                ))
+                .into());
+            }
+            run.deleted.insert(key);
+        } else {
+            if run.deleted.contains(&key) {
+                return Err(fail(format!(
+                    "{bucket} {} was deleted earlier in this import, and cannot also be \
+                     created or changed",
+                    key.1
+                ))
+                .into());
+            }
+            run.touched.insert(key);
+        }
         let outcome = apply(&mut run, record)
             .await
             .map_err(|e| fail(format!("{e:#}")))?;
         report.records += 1;
-        let counts = report.counts.entry(record_type).or_default();
+        let counts = report.counts.entry(bucket).or_default();
         match outcome {
             Outcome::Created => counts.created += 1,
             Outcome::Updated => counts.updated += 1,
             Outcome::Unchanged => counts.unchanged += 1,
+            Outcome::Deleted => counts.deleted += 1,
         }
     }
 
@@ -200,26 +260,99 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             .context("failed to end the import")?;
         return Ok(report);
     }
-    run.tx
-        .commit()
+    // The run's security events go in its own transaction: an import whose
+    // events cannot be written does not happen.
+    state
+        .audit_trail()
+        .security_all_in(&mut run.tx, std::mem::take(&mut run.security_events))
         .await
-        .context("failed to commit the import")?;
-
-    for event in std::mem::take(&mut run.security_events) {
-        state.audit_trail().security(event).await;
-    }
+        .context("failed to record the import's security events")?;
+    let mut grants = Vec::new();
     for (user_id, role_id) in std::mem::take(&mut run.role_grants) {
-        if let Err(e) = crate::services::role::audit_membership(
+        let name = crate::services::role::membership_event_in(
             state.audit_trail(),
-            state.db(),
+            &mut run.tx,
             user_id,
             role_id,
             "added",
         )
         .await
-        {
-            tracing::warn!(error = %e, %user_id, %role_id, "failed to audit an imported role grant");
+        .context("failed to record an imported role grant")?;
+        grants.push((user_id, role_id, name));
+    }
+    run.tx
+        .commit()
+        .await
+        .context("failed to commit the import")?;
+
+    // The `file_managed` rows are gone now, committed; remove the bytes
+    // behind them, unless some other row has since claimed the same storage
+    // path (a later `file` record in this same file, registering new bytes
+    // at a path a `delete` just freed). Neither a failed check nor a failed
+    // storage delete is turned into a failure of the import: the row is
+    // already gone, and there is nothing left to roll back to. But a check
+    // that could not be answered skips the delete rather than risking it:
+    // unknown is treated as claimed, the direction that cannot expose bytes.
+    for uri in std::mem::take(&mut run.file_bytes_to_remove) {
+        let claimed: Result<Option<i32>, _> =
+            sqlx::query_scalar("SELECT 1 FROM file_managed WHERE uri = $1")
+                .bind(&uri)
+                .fetch_optional(state.db())
+                .await;
+        match claimed {
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                if let Err(e) = state.files().storage().delete(&uri).await {
+                    warn!(
+                        uri = %uri, error = %format!("{e:#}"),
+                        "import: failed to delete a file's bytes after its delete record committed"
+                    );
+                    report.file_cleanup_warnings.push(format!(
+                        "{uri}: its bytes could not be deleted after the delete record \
+                         committed ({e:#})"
+                    ));
+                }
+            }
+            Err(e) => {
+                warn!(
+                    uri = %uri, error = %format!("{e:#}"),
+                    "import: could not check whether another file claimed this path; its bytes \
+                     were left in place rather than risk deleting a path now in use"
+                );
+                report.file_cleanup_warnings.push(format!(
+                    "{uri}: could not check whether another file had claimed this path; its \
+                     bytes were left in place rather than risk deleting a path now in use ({e:#})"
+                ));
+            }
         }
+    }
+
+    // Ending a deleted account's sessions is not transactional either
+    // (Redis), so it waits for the same reason the file bytes above do: a
+    // commit that already happened is the only thing that makes an account's
+    // deletion real.
+    for user_id in std::mem::take(&mut run.users_to_revoke_sessions) {
+        if let Err(e) = state
+            .session_registry()
+            .revoke_all_except(user_id, None)
+            .await
+        {
+            warn!(
+                user_id = %user_id, error = %format!("{e:#}"),
+                "import: failed to end a deleted account's sessions"
+            );
+        }
+    }
+
+    for (user_id, role_id, name) in grants {
+        crate::services::role::record_membership(
+            state.audit_trail(),
+            user_id,
+            role_id,
+            &name,
+            "added",
+        )
+        .await;
     }
 
     let summary: BTreeMap<&str, serde_json::Value> = report
@@ -229,7 +362,8 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             (
                 *t,
                 serde_json::json!({
-                    "created": c.created, "updated": c.updated, "unchanged": c.unchanged
+                    "created": c.created, "updated": c.updated, "unchanged": c.unchanged,
+                    "deleted": c.deleted
                 }),
             )
         })
@@ -273,6 +407,15 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::User(r) => user::import_user(run, r).await,
         Record::Tile(r) => tile::import_tile(run, r).await,
         Record::File(r) => file::import_file(run, r).await,
+        Record::Delete(r) => match record::delete_kind(&r.kind)? {
+            "item" => item::delete_item(run, r.id).await,
+            "comment" => comment::delete_comment(run, r.id).await,
+            "alias" => alias::delete_alias(run, r.id).await,
+            "tile" => tile::delete_tile(run, r.id).await,
+            "file" => file::delete_file(run, r.id).await,
+            "user" => user::delete_user(run, r.id).await,
+            other => unreachable!("record::delete_kind only returns a known kind: {other}"),
+        },
     }
 }
 

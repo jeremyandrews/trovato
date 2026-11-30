@@ -50,6 +50,18 @@ pub struct AliasMatch {
     pub own_alias: Option<String>,
 }
 
+/// What [`UrlAlias::pages_at_aliases`] found at one alias.
+#[derive(Debug, Clone)]
+pub struct AliasedPage {
+    /// The alias asked about.
+    pub alias: String,
+    /// The path it serves (`/item/{id}`, `/gather/{query_id}`, ...).
+    pub source: String,
+    /// The item at `source`, when it is one, titled in the requested
+    /// language; its `fields` are not loaded.
+    pub item: Option<crate::models::Item>,
+}
+
 /// Input for creating a URL alias.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateUrlAlias {
@@ -390,6 +402,132 @@ impl UrlAlias {
         Ok(rows.into_iter().collect())
     }
 
+    /// The address each of `ids` is actually served at: its canonical alias
+    /// across `stage_ids` (preferring `language`) when it has one, `/item/{id}`
+    /// otherwise, each prefixed for the request's active language
+    /// ([`crate::i18n::request_language_prefix`]), the one place a front-end
+    /// link adds it, instead of each template or route building its own.
+    ///
+    /// One query for the whole set of ids, never one per id. Keyed by `id`
+    /// (not by source), so a caller holding a row or an item needs no
+    /// `format!` of its own to look its address up. Every id gets an entry; a
+    /// failed lookup falls back to `/item/{id}` rather than failing the page,
+    /// the same way [`Self::canonical_aliases_for_stages`] already does for a
+    /// gather row.
+    pub async fn canonical_urls_for_ids(
+        pool: &PgPool,
+        ids: &[String],
+        stage_ids: &[Uuid],
+        language: &str,
+    ) -> std::collections::HashMap<String, String> {
+        if ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+
+        let sources: Vec<String> = ids.iter().map(|id| format!("/item/{id}")).collect();
+        let aliases = Self::canonical_aliases_for_stages(pool, &sources, stage_ids, language)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to resolve item URLs, falling back to /item/{{id}}");
+                std::collections::HashMap::new()
+            });
+
+        let prefix = crate::i18n::request_language_prefix();
+        ids.iter()
+            .map(|id| {
+                let source = format!("/item/{id}");
+                let path = aliases.get(&source).cloned().unwrap_or(source);
+                (id.clone(), format!("{prefix}{path}"))
+            })
+            .collect()
+    }
+
+    /// What each of `aliases` points at, and the item behind it when that is
+    /// an item, in one query: the lookup a breadcrumb trail makes for every
+    /// parent segment of a page's address at once
+    /// ([`crate::routes::helpers::breadcrumb_trail`]).
+    ///
+    /// Where one alias has several rows, the one chosen is the one a request
+    /// for that address is served from (`middleware::path_alias`): the
+    /// earliest stage in `stage_ids` (the active stage before Live), then
+    /// `language`, then `en`, then any, newest first. A crumb then names and
+    /// checks the very page its link opens. An item
+    /// comes with empty `fields` (the caller asks only whether the viewer may
+    /// open it and what it is called) and, when `translate_to` names a
+    /// language, with its non-empty title in that language if it has one.
+    /// `translate_to` is `None` in the default language: `item_translation`
+    /// belongs to the content translation plugin and need not exist then.
+    /// Aliases that resolve to nothing are absent.
+    pub async fn pages_at_aliases(
+        pool: &PgPool,
+        aliases: &[String],
+        stage_ids: &[Uuid],
+        language: &str,
+        translate_to: Option<&str>,
+    ) -> Result<Vec<AliasedPage>> {
+        use sqlx::{FromRow, Row};
+
+        if aliases.is_empty() || stage_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // The source is cast to a uuid only when it is exactly `/item/` and a
+        // well formed uuid, so a malformed alias source cannot fail the query.
+        let (title, translation) = if translate_to.is_some() {
+            (
+                "COALESCE(NULLIF(t.title, ''), i.title)",
+                "LEFT JOIN item_translation t ON t.item_id = i.id AND t.language = $4",
+            )
+        } else {
+            ("i.title", "")
+        };
+        let sql = format!(
+            r#"
+            SELECT a.alias AS page_alias, a.source AS page_source,
+                   i.id, i.current_revision_id, i.type, {title} AS title,
+                   i.author_id, i.status, i.created, i.changed, i.promote, i.sticky,
+                   '{{}}'::jsonb AS fields, i.stage_id, i.language, i.item_group_id,
+                   i.retention_days
+            FROM (
+                SELECT DISTINCT ON (alias) alias, source
+                FROM url_alias
+                WHERE alias = ANY($1) AND stage_id = ANY($2)
+                ORDER BY alias, array_position($2, stage_id),
+                         CASE WHEN language = $3 THEN 0 WHEN language = 'en' THEN 1 ELSE 2 END,
+                         created DESC, id DESC
+            ) a
+            LEFT JOIN item i
+                   ON i.id = CASE WHEN a.source ~ '^/item/[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$'
+                                  THEN substring(a.source FROM 7)::uuid END
+            {translation}
+            "#
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql))
+            .bind(aliases)
+            .bind(stage_ids)
+            .bind(language);
+        if let Some(target) = translate_to {
+            query = query.bind(target);
+        }
+        let rows = query
+            .fetch_all(pool)
+            .await
+            .context("failed to resolve aliases to pages")?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(AliasedPage {
+                    alias: row.try_get("page_alias")?,
+                    source: row.try_get("page_source")?,
+                    // No item behind the alias leaves every item column NULL,
+                    // which does not decode: that is the `None`.
+                    item: crate::models::Item::from_row(row).ok(),
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, sqlx::Error>>()
+            .context("failed to read aliased pages")
+    }
+
     /// Resolve many aliases back to their source paths in one query.
     ///
     /// The reverse of [`Self::canonical_aliases_for`], and it exists for the same
@@ -481,6 +619,20 @@ impl UrlAlias {
             .context("failed to delete url alias")?;
         crate::menu::invalidate_config_menus();
 
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// [`Self::delete`] inside the caller's transaction. The caller
+    /// invalidates the navigation cache once the transaction commits.
+    pub async fn delete_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM url_alias WHERE id = $1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .context("failed to delete url alias")?;
         Ok(result.rows_affected() > 0)
     }
 

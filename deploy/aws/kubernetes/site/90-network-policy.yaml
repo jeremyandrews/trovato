@@ -1,0 +1,48 @@
+# In: only the load balancer reaches the servers: its public subnets, not the
+# whole VPC, so no other site's pod can (pods are in the private subnets).
+# Nothing reaches the migrate Job. Auto Mode enforces NetworkPolicy once the cluster's
+# network policy is enabled (deploy/aws/scripts/platform.sh).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trovato
+  namespace: ${SITE}
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: ${LOAD_BALANCER_CIDR}
+      ports:
+        - port: 3000
+---
+# Out of the site's pods, only what Trovato uses: DNS, Postgres, Valkey,
+# HTTPS (S3, Secrets Manager's API, Stripe, Cloudflare), SES SMTP, and the
+# node's Pod Identity agent. Not NFS: the Pagefind volume is mounted by the
+# node, so a pod never needs the EFS file system's port, and a compromised
+# one cannot speak NFS to it past its access point into another site's
+# directory.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: trovato-egress
+  namespace: ${SITE}
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+        - port: 5432
+        - port: 6379
+        - port: 443
+        - port: 587
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+      ports:
+        - port: 80

@@ -13,18 +13,32 @@ use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::content::submission::PostedForm;
 use crate::content::{
     FieldMode, FilterPipeline, ItemRevisions, RevisionAccess, RevisionDeleted, RevisionSelection,
 };
 use crate::error::AppError;
-use crate::form::csrf::generate_csrf_token;
+use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
+use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, UpdateItem, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
-use super::helpers::{CsrfOnlyForm, html_escape};
+use super::helpers::html_escape;
+
+/// The revision list's one revert form. Each row's Revert button joins it
+/// through its `form` attribute and posts to its own revision's address with
+/// `formaction`, so the list builds one form however long the history is.
+const REVERT_FORM_ID: &str = "revision_revert_form";
+
+/// The revision list's compare form, a GET form. The rows' From and To radio
+/// buttons and the Compare button join it through their `form` attribute.
+const COMPARE_FORM_ID: &str = "revision-compare";
+
+/// The form on the page that confirms deleting one past revision.
+const REVISION_DELETE_FORM_ID: &str = "revision_delete_form";
 
 /// Response for successful item operations.
 #[derive(Debug, Serialize)]
@@ -76,7 +90,7 @@ async fn resolve_author(state: &AppState, author_id: Uuid) -> Option<AuthorRespo
         .remove(&author_id)
         .map(|user| AuthorResponse {
             id: user.id,
-            name: user.name,
+            name: user.shown_name().to_string(),
         })
 }
 
@@ -540,7 +554,11 @@ async fn view_item(
     // Every plugin's `tap_item_view` output, collected once. It reaches the
     // template on its own as `plugin_output`, for a theme that lays out its own
     // fields, and is still appended to `children` exactly as before.
-    let plugin_output: String = render_outputs.concat();
+    // A render tree (`#type`) is drawn by the theme, not shown as JSON.
+    let plugin_output: String = render_outputs
+        .iter()
+        .map(|output| state.theme().render_plugin_output(output))
+        .collect();
     children_html.push_str(&plugin_output);
 
     // Resolve forward RecordReference fields to linked item titles/URLs
@@ -812,18 +830,39 @@ async fn view_item(
     super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
         .await;
 
-    // Build breadcrumbs: Home > Content Type Label > Item Title
-    let type_label = state
-        .content_types()
-        .get(&item.item_type)
-        .map(|ct| ct.label.clone())
-        .unwrap_or_else(|| item.item_type.clone());
-    let breadcrumbs = vec![
-        serde_json::json!({"path": "/", "title": "Home"}),
-        serde_json::json!({"path": null, "title": type_label}),
-        serde_json::json!({"path": null, "title": item.title}),
-    ];
-    context.insert("breadcrumbs", &breadcrumbs);
+    // The breadcrumb trail, walked from the address the item was asked at, or
+    // from its canonical address when that was `/item/{uuid}` (so the item
+    // still gets the trail its alias gives it); none on the front page.
+    //
+    // Parents are looked up on the stages the request itself is served from
+    // (`middleware::path_alias`): the session's stage for a holder of `use
+    // stages`, then Live. A stage that does not exist has no aliases, so it
+    // needs no query to rule out.
+    let trail_path = requested
+        .as_ref()
+        .map(|Extension(crate::middleware::RequestedPath(path))| {
+            super::helpers::page_path(&state, path)
+        })
+        .filter(|path| !path.starts_with("/item/"))
+        .unwrap_or_else(|| canonical_path.clone());
+    let stage_ids = match super::helpers::session_stage(&session).await {
+        Some(stage) if stage != LIVE_STAGE_ID && user.can(crate::content::USE_STAGES) => {
+            vec![stage, LIVE_STAGE_ID]
+        }
+        _ => vec![LIVE_STAGE_ID],
+    };
+    let breadcrumbs = super::helpers::breadcrumb_trail(
+        &state,
+        &user,
+        &trail_path,
+        &item.title,
+        &stage_ids,
+        &active_language,
+    )
+    .await;
+    if !breadcrumbs.is_empty() {
+        context.insert("breadcrumbs", &breadcrumbs);
+    }
 
     // Head metadata: meta description, canonical link, Open Graph tags. Built
     // here rather than in a plugin because `<head>` is not reachable from one —
@@ -1080,11 +1119,13 @@ pub(crate) async fn render_item_fields(
                     None => value.to_string(),
                 };
                 let filtered = FilterPipeline::for_format("plain_text").process(&text);
+                // The label and the value are the site's data, marked as such
+                // in marker mode as a template's print would be.
                 children_html.push_str(&format!(
                     "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
                     html_escape(name),
-                    html_escape(&label),
-                    filtered
+                    crate::i18n::data_html(&label),
+                    crate::i18n::data_markup(filtered)
                 ));
             }
         }
@@ -1987,7 +2028,35 @@ async fn list_revisions(
         .await
         .unwrap_or(false);
 
-    let csrf_token = generate_csrf_token(&session).await;
+    // The revert form, when some row offers a Revert.
+    let revertible = revisions
+        .iter()
+        .any(|r| Some(r.id) != item.current_revision_id);
+    // Only a signed-in viewer reaches the list; its forms are built for them.
+    let account = match super::helpers::require_login(&state, &session).await {
+        Ok(account) => account,
+        Err(refusal) => return refusal,
+    };
+    let compare = crate::form::Form::new(COMPARE_FORM_ID)
+        .method("get")
+        .action(format!("/item/{id}/revisions/compare"))
+        .attribute("hidden", "hidden");
+    let compare_form =
+        match super::admin_form::render(&state, &session, &account, compare, &[]).await {
+            Ok(html) => html,
+            Err(response) => return response,
+        };
+    let revert_form = if may_revert && revertible {
+        let form = crate::form::Form::new(REVERT_FORM_ID)
+            .action(format!("/item/{id}/revisions"))
+            .attribute("hidden", "hidden");
+        match super::admin_form::render(&state, &session, &account, form, &[]).await {
+            Ok(html) => Some(html),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
 
     let mut context = tera::Context::new();
     context.insert("may_revert", &may_revert);
@@ -1996,7 +2065,10 @@ async fn list_revisions(
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
     context.insert("revisions", &rev_data);
-    context.insert("csrf_token", &csrf_token);
+    context.insert("revert_form", &revert_form);
+    context.insert("revert_form_id", REVERT_FORM_ID);
+    context.insert("compare_form", &compare_form);
+    context.insert("compare_form_id", COMPARE_FORM_ID);
 
     super::helpers::render_admin_template(
         &state,
@@ -2227,24 +2299,96 @@ async fn compare_revisions(
     .await
 }
 
-/// Revert to a previous revision.
+/// Check a submission of the revision form `form_id` from the session's
+/// user: the form pipeline's token and saved state. `Err` is the response
+/// that refuses it.
+async fn check_revision_form(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    posted: &PostedForm,
+    form_id: &str,
+) -> Result<crate::form::FormState, Response> {
+    match super::admin_form::check_as(state, session, user, posted, form_id, Vec::new()).await {
+        Ok(form_state) => Ok(form_state),
+        Err(Ok(errors)) => Err(super::admin_form::refused(&errors)),
+        Err(Err(response)) => Err(response),
+    }
+}
+
+/// Tell plugins a revision form's submission was saved (`tap_form_submit`).
+async fn revision_form_submitted(
+    state: &AppState,
+    user: &UserContext,
+    form_state: &crate::form::FormState,
+    posted: &PostedForm,
+) {
+    state
+        .forms()
+        .submitted(
+            form_state,
+            posted,
+            None,
+            &super::item_form::tap_state(state, user),
+        )
+        .await;
+}
+
+/// Revert to a previous revision, from the revision list's revert form.
 async fn revert_revision(
     State(state): State<AppState>,
     session: Session,
     Path((id, rev_id)): Path<(Uuid, Uuid)>,
-    Form(form): Form<CsrfOnlyForm>,
-) -> Result<impl IntoResponse, AppError> {
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Result<Response, AppError> {
+    let posted = PostedForm(pairs);
     let user = get_user_context(&session, &state).await;
-
-    // Verify CSRF token from form body
-    crate::routes::helpers::require_csrf(&session, &form.token)
-        .await
-        .map_err(|_| AppError::forbidden("Invalid or expired form token. Please try again."))?;
+    let form_state =
+        match check_revision_form(&state, &session, &user, &posted, REVERT_FORM_ID).await {
+            Ok(form_state) => form_state,
+            Err(refusal) => return Ok(refusal),
+        };
 
     match state.items().revert_to_revision(id, rev_id, &user).await {
-        Ok(_) => Ok(Redirect::to(&format!("/item/{id}/revisions"))),
+        Ok(_) => {
+            revision_form_submitted(&state, &user, &form_state, &posted).await;
+            Ok(Redirect::to(&format!("/item/{id}/revisions")).into_response())
+        }
         Err(e) => Err(write_error(e, "revert revision")),
     }
+}
+
+/// The gates deleting revision `rev_id` of item `id` passes, for the confirm
+/// page and the delete alike: the revision read gates of
+/// [`revisions_for_session`] (404, then 403), `delete revisions` with delete
+/// access to the item (403), and never the current revision (409). On success
+/// the item, the revision, and the session's user.
+async fn revision_delete_gate(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+    rev_id: Uuid,
+) -> Result<(ItemRevisions, UserContext), Response> {
+    let loaded =
+        revisions_for_session(state, session, id, RevisionSelection::Ids(&[rev_id])).await?;
+    if loaded.revisions.is_empty() {
+        return Err(super::helpers::render_not_found());
+    }
+    let user = get_user_context(session, state).await;
+    if !state
+        .items()
+        .may_delete_revisions(&loaded.item, &user)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(super::helpers::render_forbidden(
+            "You may not delete this item's revisions.",
+        ));
+    }
+    if loaded.item.current_revision_id == Some(rev_id) {
+        return Err(AppError::conflict("The current revision cannot be deleted.").into_response());
+    }
+    Ok((loaded, user))
 }
 
 /// Confirm deleting one past revision of an item.
@@ -2258,44 +2402,47 @@ async fn confirm_delete_revision(
     session: Session,
     Path((id, rev_id)): Path<(Uuid, Uuid)>,
 ) -> Response {
-    let ItemRevisions { item, revisions } = match revisions_for_session(
-        &state,
-        &session,
-        id,
-        RevisionSelection::Ids(&[rev_id]),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
-        Err(refusal) => return refusal,
-    };
+    let (ItemRevisions { item, revisions }, user) =
+        match revision_delete_gate(&state, &session, id, rev_id).await {
+            Ok(gated) => gated,
+            Err(refusal) => return refusal,
+        };
     let Some(revision) = revisions.first() else {
         return super::helpers::render_not_found();
     };
-    let user = get_user_context(&session, &state).await;
-    if !state
-        .items()
-        .may_delete_revisions(&item, &user)
-        .await
-        .unwrap_or(false)
-    {
-        return super::helpers::render_forbidden("You may not delete this item's revisions.");
-    }
-    if item.current_revision_id == Some(rev_id) {
-        return AppError::conflict("The current revision cannot be deleted.").into_response();
-    }
+    let account = match super::helpers::require_login(&state, &session).await {
+        Ok(account) => account,
+        Err(refusal) => return refusal,
+    };
 
     let authors = revision_authors(&state, &revisions).await;
-    let csrf_token = generate_csrf_token(&session).await;
+    let summary = revision_summary(revision, &authors, item.current_revision_id);
+    let path = format!("/item/{id}/revisions/{rev_id}/delete");
+    // The buttons are markup in the pipeline form: its action is outside
+    // `/admin`, so the form renders with the site's form templates, whose
+    // submit button takes no danger style and prints its words untranslated.
+    // The button names the revision by its date, translated here.
+    let text = super::admin_nav::AdminText::for_page(&state, &user, &path).await;
+    let date = summary["date"].as_str().unwrap_or_default().to_string();
+    let buttons = format!(
+        r#"<div class="form-actions"><button type="submit" class="button button--danger">{}</button> <a href="/item/{id}/revisions" class="button button--secondary">{}</a></div>"#,
+        text.html("Delete the revision of {date}", &[("date", &date)]),
+        text.html("Cancel", &[])
+    );
+    let form = crate::form::Form::new(REVISION_DELETE_FORM_ID)
+        .action(path.clone())
+        .attribute("novalidate", "novalidate")
+        .element("actions", FormElement::markup(buttons).weight(10));
+    let form_html = match super::admin_form::render(&state, &session, &account, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
     let mut context = tera::Context::new();
-    context.insert("path", &format!("/item/{id}/revisions/{rev_id}/delete"));
+    context.insert("path", &path);
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
-    context.insert(
-        "revision",
-        &revision_summary(revision, &authors, item.current_revision_id),
-    );
-    context.insert("csrf_token", &csrf_token);
+    context.insert("revision", &summary);
+    context.insert("form", &form_html);
 
     super::helpers::render_admin_template(
         &state,
@@ -2308,22 +2455,39 @@ async fn confirm_delete_revision(
 
 /// Delete one past revision of an item.
 ///
-/// `POST /item/{id}/revisions/{rev_id}/delete`, with the form token. The
-/// current revision is refused (409); a user who may view the item but not
-/// delete its revisions gets 403, and one who may not view it 404.
+/// `POST /item/{id}/revisions/{rev_id}/delete`, from the confirm page's form.
+/// The current revision is refused (409); a user who may view the item but
+/// not delete its revisions gets 403, and one who may not view it 404, before
+/// the form is checked, as the confirm page refuses them.
 async fn delete_revision(
     State(state): State<AppState>,
     session: Session,
     Path((id, rev_id)): Path<(Uuid, Uuid)>,
-    Form(form): Form<CsrfOnlyForm>,
+    Form(pairs): Form<Vec<(String, String)>>,
 ) -> Result<Response, AppError> {
-    let user = get_user_context(&session, &state).await;
-    crate::routes::helpers::require_csrf(&session, &form.token)
-        .await
-        .map_err(|_| AppError::forbidden("Invalid or expired form token. Please try again."))?;
+    let posted = PostedForm(pairs);
+    let user = match revision_delete_gate(&state, &session, id, rev_id).await {
+        Ok((_, user)) => user,
+        Err(refusal) => return Ok(refusal),
+    };
+    let form_state = match check_revision_form(
+        &state,
+        &session,
+        &user,
+        &posted,
+        REVISION_DELETE_FORM_ID,
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(refusal) => return Ok(refusal),
+    };
 
     match state.items().delete_revision(id, rev_id, &user).await {
-        Ok(()) => Ok(Redirect::to(&format!("/item/{id}/revisions")).into_response()),
+        Ok(()) => {
+            revision_form_submitted(&state, &user, &form_state, &posted).await;
+            Ok(Redirect::to(&format!("/item/{id}/revisions")).into_response())
+        }
         Err(RevisionDeleted::NotFound) => Err(AppError::not_found("Revision")),
         Err(RevisionDeleted::Forbidden) => Err(super::helpers::refusal_for(
             &user,
@@ -2504,7 +2668,7 @@ async fn list_items_api(
                     author_id,
                     AuthorResponse {
                         id: user.id,
-                        name: user.name,
+                        name: user.shown_name().to_string(),
                     },
                 );
             }

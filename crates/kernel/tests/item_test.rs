@@ -645,6 +645,21 @@ fn form_builder_renders_all_field_types() {
     // RecordReference -> autocomplete widget with hidden UUID field
     assert!(form.contains(r#"name="related""#));
     assert!(form.contains("record-ref-autocomplete"));
+    // The lookup URL reaches the browser as a URL. Escaped twice, the browser
+    // reads `&#x2F;api...` as a relative path and every search answers nothing.
+    let url = form
+        .split("data-autocomplete-url=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the widget names its lookup URL");
+    assert_eq!(
+        url, "/api/v1/items/autocomplete?type=",
+        "the default lookup URL is not escaped twice"
+    );
+    assert!(
+        !form.contains("&amp;#x2F;"),
+        "nothing on the form is escaped twice"
+    );
 
     // File
     assert!(form.contains(r#"name="attachment""#));

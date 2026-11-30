@@ -171,3 +171,37 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
     .context("failed to insert the file")?;
     Ok(Outcome::Created)
 }
+
+/// Import one `delete` record naming a file: unregister its `file_managed`
+/// row, through [`FileService::delete_row_in`]. A path with bytes and no row
+/// is unmanaged and served to anyone (`ItemService::file_access`'s
+/// `Unmanaged` case), so the bytes must go too, for the same reason
+/// [`FileService::delete`] removes them; unlike that path, the row goes
+/// first here (inside the transaction, so `--dry-run` and a later line's
+/// failure both leave it untouched) and the bytes are removed afterward,
+/// queued on [`Run::file_bytes_to_remove`] for [`super::import`] to remove
+/// once the transaction has committed. The gap between the commit and that
+/// removal is the one window in which the path is unmanaged and servable; it
+/// is as short as this function can make it (the removal is the first thing
+/// `import` does once the transaction returns), and a crash inside that
+/// window leaves the bytes on disk with nothing retrying their removal, the
+/// same bound every storage write here already accepts (`FileStorage::delete`
+/// has no transaction of its own either); when that happens, `import` adds it
+/// to the report's `file_cleanup_warnings` rather than leaving it only in the
+/// server log. An id that is not a stored file is unchanged, so a rerun is
+/// idempotent.
+pub(crate) async fn delete_file(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
+    require_id(id, "id")?;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the file")?;
+    let Some(uri) = stored else {
+        return Ok(Outcome::Unchanged);
+    };
+    FileService::delete_row_in(&mut run.tx, id).await?;
+    run.file_bytes_to_remove.push(uri);
+    Ok(Outcome::Deleted)
+}

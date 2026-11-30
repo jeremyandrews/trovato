@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {#- The gather listing. `list` is its filter, sort and page
@@ -10,11 +9,9 @@
 
 {% block content %}
 <div class="admin-card">
-    {{ list::filter_start(action="/admin/gather", label=t(s="Filter gather queries")) }}
-        {{ form::field(name="q", type="search", label=t(s="Label, ID, table or plugin contains"), value=list.q, width="20", wrapper="filter-item") }}
-    {{ list::filter_end(list=list, action="/admin/gather") }}
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
 </div>
-{{ list::sort_form(list=list, action="/admin/gather") }}
+{{ sort_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 
 {% if queries | length > 0 %}
 <div class="admin-card">
@@ -40,11 +37,8 @@
                     <td>{{ query.plugin }}</td>
                     <td class="operations">
                         <a href="/admin/gather/{{ query.query_id }}/edit">{{ t(s="Edit {name}", name=query.label) }}</a>
-                        <form method="post" action="/admin/gather/{{ query.query_id }}/clone" class="inline-form" novalidate>
-                            <input type="hidden" name="_token" value="{{ csrf_token }}">
-                            <button type="submit" class="link-button">{{ t(s="Clone {name}", name=query.label) }}</button>
-                        </form>
-                        {{ list::delete_button(action="/admin/gather/" ~ query.query_id ~ "/delete", label=t(s="Delete {name}", name=query.label), confirm_text=t(s="Delete the {name} query?", name=query.label), csrf_token=csrf_token) }}
+                        <button type="submit" form="{{ clone_form_id }}" formaction="/admin/gather/{{ query.query_id }}/clone" class="link-button">{{ t(s="Clone {name}", name=query.label) }}</button>
+                        <a class="link-button link-button--danger" href="/admin/gather/{{ query.query_id }}/delete">{{ t(s="Delete {name}", name=query.label) }}</a>
                     </td>
                 </tr>
                 {% endfor %}
@@ -52,6 +46,9 @@
         </table>
     </div>
     {{ list::pager(list=list, action="/admin/gather", label=t(s="Pages of gather queries")) }}
+    {#- The form every row's Clone button belongs to (form=), each posting to
+        its own query's clone address (formaction). -#}
+    {{ clone_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
 {% elif list.filtered %}
 {{ list::empty(message=t(s="No gather query matches this filter."), add_url="/admin/gather", add_label=t(s="Clear filter")) }}

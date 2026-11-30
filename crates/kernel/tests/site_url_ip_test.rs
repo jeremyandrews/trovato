@@ -141,7 +141,8 @@ fn the_login_page_explains_passkeys_are_unavailable() {
         assert_eq!(response.status(), StatusCode::OK);
         let html = body_text(response).await;
         assert!(
-            html.contains("Passkey sign-in isn't available on this site"),
+            // Through `t`, so autoescaped like any value.
+            html.contains("Passkey sign-in isn&#x27;t available on this site"),
             "the page must say plainly that passkeys are unavailable: {html}"
         );
         assert!(

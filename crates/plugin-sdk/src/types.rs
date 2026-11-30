@@ -1130,9 +1130,43 @@ pub struct ApiRequest {
     /// existed deserializes with it empty.
     #[serde(default)]
     pub files: Vec<UploadedFile>,
+    /// The values of a submitted form the kernel built for this plugin, once
+    /// the submission has passed the kernel's checks.
+    ///
+    /// `Some` only on a request that posts a form an earlier response of this
+    /// plugin carried in [`ApiResponse::form`], and only after the kernel has
+    /// checked its CSRF token, that the form was served to this visitor by
+    /// this plugin, that every `required` input has a value, and that no
+    /// plugin refused it in `tap_form_validate`. A failed submission never
+    /// reaches this callback: the kernel shows the form again with its errors.
+    ///
+    /// Holds the inputs the form rendered and nothing else, the same values
+    /// `tap_form_validate` and `tap_form_submit` see: each name once, a string,
+    /// or an array of strings for a repeated name. A checkbox left unticked is
+    /// absent. Password inputs are never included. [`Self::form_value`] reads
+    /// one as a string.
+    ///
+    /// `None` for every other request; [`Self::body`] still carries the raw
+    /// body either way.
+    ///
+    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a payload from a
+    /// kernel that does not send it deserializes with it `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_values: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ApiRequest {
+    /// One value of a submitted form ([`Self::form_values`]) as a string:
+    /// `None` when the request carries no validated form or the form posted
+    /// nothing under `name`, and the first value of a repeated name.
+    pub fn form_value(&self, name: &str) -> Option<&str> {
+        match self.form_values.as_ref()?.get(name)? {
+            serde_json::Value::String(value) => Some(value),
+            serde_json::Value::Array(values) => values.first()?.as_str(),
+            _ => None,
+        }
+    }
+
     /// Construct a request. Optional fields default to empty.
     pub fn new(
         callback: impl Into<String>,
@@ -1152,6 +1186,7 @@ impl ApiRequest {
             authenticated,
             csrf_token: String::new(),
             files: Vec::new(),
+            form_values: None,
         }
     }
 
@@ -1209,6 +1244,126 @@ pub struct ApiResponse {
     /// Ignored unless [`Self::theme`] is set.
     #[serde(default)]
     pub title: String,
+    /// A form for the kernel to build, render and check, shown after
+    /// [`Self::body`].
+    ///
+    /// The value has the shape a `tap_form_alter` implementation receives: a
+    /// `form_id`, and `elements` keyed by input name, each with a `type`
+    /// (`textfield`, `textarea`, `select`, `checkbox`, `hidden`, `input`,
+    /// `submit`, `markup`, …) and optional `title`, `description`,
+    /// `default_value`, `required`, `weight` and `attributes`. `title`,
+    /// `description`, `action` and `attributes` may be set on the form itself.
+    /// The `form_id` must start with the plugin's own name and an underscore.
+    /// The kernel fills in what a plugin cannot: the build id, the CSRF token
+    /// and, when `action` is empty, this request's path.
+    ///
+    /// ```ignore
+    /// ApiResponse::themed("Contact", "<p>Write to us.</p>").with_form(json!({
+    ///     "form_id": "my_plugin_contact",
+    ///     "elements": {
+    ///         "message": {"type": "textarea", "rows": 6, "title": "Message", "required": true},
+    ///         "send": {"type": "submit", "value": "Send", "weight": 10}
+    ///     }
+    /// }))
+    /// ```
+    ///
+    /// The kernel builds it with `FormService::build`, so `tap_form_alter`
+    /// reaches it and its state is saved for this visitor, and renders it with
+    /// the site's form templates. When it is posted, to this route or another
+    /// `api` route of the same plugin, the kernel checks the token, that the
+    /// form is this plugin's and was served to this visitor, that every
+    /// `required` input has a value, and `tap_form_validate`. A submission
+    /// that passes reaches the route's callback with
+    /// [`ApiRequest::form_values`] set, and `tap_form_submit` is dispatched
+    /// once that callback answers with a status below 400. A submission that
+    /// fails is answered by the kernel: it asks this plugin again for the page
+    /// the form was served on and shows the form there with the errors and
+    /// what the visitor typed, under status 422.
+    ///
+    /// An unthemed response carrying a form is served as HTML.
+    ///
+    /// Added after 0.105.0 (B83b); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with it `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<serde_json::Value>,
+    /// Status messages for the visitor, shown once on the next page the site
+    /// renders for them: this response itself when it is themed, otherwise
+    /// the page they go to next. The kernel shows them in the theme's
+    /// `messages` block, the same place its own "Saved." messages go, and
+    /// escapes them: they are plain text.
+    ///
+    /// ```ignore
+    /// ApiResponse::themed("Subscribed", "<p>Thanks.</p>")
+    ///     .with_message(StatusMessage::status("You are subscribed."))
+    /// ```
+    ///
+    /// Boxed so the response stays the size it was: a plugin returning
+    /// `Result<_, ApiResponse>` under clippy's `result_large_err` keeps
+    /// building. Read it with `messages()`.
+    ///
+    /// Added after 0.105.0 (B85b); `#[serde(default)]`, so a response from a
+    /// plugin built before it deserializes with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Box<Vec<StatusMessage>>>,
+}
+
+/// How a [`StatusMessage`] is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum MessageLevel {
+    /// Done, with something to look at.
+    Warning,
+    /// Something failed or nothing was done.
+    Error,
+    /// Something was done. Also what a level this SDK does not know reads as
+    /// (serde needs that variant last).
+    #[serde(other)]
+    Status,
+}
+
+/// One status message in [`ApiResponse::messages`].
+///
+/// `#[non_exhaustive]`: construct with [`Self::status`], [`Self::warning`] or
+/// [`Self::error`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StatusMessage {
+    /// How it is shown.
+    #[serde(default = "default_message_level")]
+    pub level: MessageLevel,
+    /// What it says, as plain text.
+    pub text: String,
+}
+
+fn default_message_level() -> MessageLevel {
+    MessageLevel::Status
+}
+
+impl StatusMessage {
+    /// A message saying something was done.
+    pub fn status(text: impl Into<String>) -> Self {
+        Self {
+            level: MessageLevel::Status,
+            text: text.into(),
+        }
+    }
+
+    /// A message saying something was done, with something to look at.
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self {
+            level: MessageLevel::Warning,
+            text: text.into(),
+        }
+    }
+
+    /// A message saying something failed.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            level: MessageLevel::Error,
+            text: text.into(),
+        }
+    }
 }
 
 fn default_api_content_type() -> String {
@@ -1227,6 +1382,8 @@ impl ApiResponse {
             content_type: default_api_content_type(),
             theme: false,
             title: String::new(),
+            form: None,
+            messages: None,
         })
     }
 
@@ -1238,6 +1395,8 @@ impl ApiResponse {
             content_type: default_api_content_type(),
             theme: false,
             title: String::new(),
+            form: None,
+            messages: None,
         }
     }
 
@@ -1249,6 +1408,8 @@ impl ApiResponse {
             content_type: default_api_content_type(),
             theme: false,
             title: String::new(),
+            form: None,
+            messages: None,
         }
     }
 
@@ -1268,6 +1429,8 @@ impl ApiResponse {
             content_type: "text/html; charset=utf-8".to_string(),
             theme: true,
             title: title.into(),
+            form: None,
+            messages: None,
         }
     }
 
@@ -1288,6 +1451,24 @@ impl ApiResponse {
     pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
         self.content_type = content_type.into();
         self
+    }
+
+    /// Attach a form for the kernel to build and render after the body; see
+    /// [`Self::form`].
+    pub fn with_form(mut self, form: serde_json::Value) -> Self {
+        self.form = Some(form);
+        self
+    }
+
+    /// Add a status message for the visitor; see the `messages` field.
+    pub fn with_message(mut self, message: StatusMessage) -> Self {
+        self.messages.get_or_insert_default().push(message);
+        self
+    }
+
+    /// The status messages this response carries; see the `messages` field.
+    pub fn messages(&self) -> &[StatusMessage] {
+        self.messages.as_deref().map_or(&[], Vec::as_slice)
     }
 }
 
@@ -1364,6 +1545,65 @@ pub struct QueueOptions {
     pub delay: i64,
 }
 
+/// A precise timer to set (B278), for [`crate::host::timer_set`].
+///
+/// Setting a name the plugin already holds replaces that timer. Added by
+/// B278, after 0.106.0.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TimerRequest {
+    /// Unique among this plugin's timers.
+    pub name: String,
+    /// When it fires, Unix seconds (UTC). A time already past fires at once.
+    pub run_at: i64,
+    /// Fire again every this many seconds; `None` fires once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_secs: Option<i64>,
+    /// Handed back to `tap_timer` when it fires.
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// One of this plugin's timers, as [`crate::host::timer_get`] answers.
+///
+/// Added by B278, after 0.106.0.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimerInfo {
+    pub name: String,
+    /// Next run, Unix seconds.
+    pub run_at: i64,
+    pub repeat_secs: Option<i64>,
+    pub payload: serde_json::Value,
+    /// `scheduled`, `paused`, `running` or `failed`.
+    pub status: String,
+    pub attempts: i32,
+    /// Last fired, Unix seconds.
+    pub last_fired_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// What `tap_timer` receives when one of the plugin's timers is due.
+///
+/// Return an object with an `error` string (or trap) to fail the attempt:
+/// it is retried with backoff, then left `failed` for an administrator.
+/// Added by B278, after 0.106.0.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TimerInput {
+    /// The timer's name.
+    pub name: String,
+    /// The payload it was set with.
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    /// When this attempt was due, Unix seconds.
+    pub run_at: i64,
+    /// When it was claimed, Unix seconds.
+    pub fired_at: i64,
+    /// The repeat interval, for a repeating timer.
+    #[serde(default)]
+    pub repeat_secs: Option<i64>,
+    /// This attempt, from 1.
+    pub attempt: i32,
+}
+
 /// Public facts about one of the site's users, as `host::load_users` answers
 /// them. Never an address, a password hash or the user's private `data`.
 ///
@@ -1372,8 +1612,14 @@ pub struct QueueOptions {
 pub struct UserSummary {
     /// The user's id (a UUID).
     pub id: String,
-    /// The user's name, as shown on the site.
+    /// The account's login name. Never changes meaning: use `display_name`
+    /// to show a person's name to a reader.
     pub name: String,
+    /// The name to show a reader in place of `name`, when the account set
+    /// one. Empty when not set; a plugin that needs a shown name falls back
+    /// to `name` itself, as the kernel's own reader-facing pages do.
+    #[serde(default)]
+    pub display_name: String,
     /// `"active"` or `"blocked"`.
     pub status: String,
     /// The user's timezone, if they set one.

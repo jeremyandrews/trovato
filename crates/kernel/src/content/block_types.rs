@@ -3,7 +3,7 @@
 //! Provides:
 //! - `BlockTypeDefinition`: Schema and metadata for a single block type
 //! - `BlockTypeRegistry`: Registry of all known block types with validation
-//! - `sanitize_html`: HTML sanitization via ammonia
+//! - `sanitize_html`: HTML sanitization (the kernel's `Policy::Basic`)
 //! - `sanitize_blocks`: In-place sanitization of text content across block arrays
 
 use std::collections::HashMap;
@@ -380,12 +380,13 @@ fn sanitize_value_field(data: &mut Value, field: &str) {
     }
 }
 
-/// Sanitize HTML input using ammonia with default settings.
+/// Sanitize HTML input with the kernel's
+/// [`Policy::Basic`](crate::content::Policy::Basic).
 ///
 /// Strips dangerous elements like `<script>`, event handlers, and
 /// other XSS vectors while preserving safe formatting tags.
 pub fn sanitize_html(input: &str) -> String {
-    ammonia::clean(input)
+    crate::content::FilterPipeline::sanitize(crate::content::Policy::Basic, input)
 }
 
 #[cfg(test)]
