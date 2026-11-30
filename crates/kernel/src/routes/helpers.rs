@@ -1684,6 +1684,24 @@ pub async fn render_page_builder_field(
     state.theme().render_page_builder_content(value, &resolved)
 }
 
+/// An item's own address on the live site: its canonical alias when it has
+/// one, prefixed for the request's language, or `/item/{id}`. Where a form
+/// lands after saving the item, and where the comment pages link back to it.
+pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let id = item_id.to_string();
+    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+        state.db(),
+        std::slice::from_ref(&id),
+        &[LIVE_STAGE_ID],
+        &language,
+    )
+    .await;
+    urls.get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("/item/{item_id}"))
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]

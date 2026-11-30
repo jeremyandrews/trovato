@@ -1011,6 +1011,34 @@ fn parse_authored_on(value: &str) -> Option<i64> {
         .map(|t| t.and_utc().timestamp())
 }
 
+/// A Delete link beside Save on an item's edit form, to `href` (the item's
+/// delete confirmation page), for a user who may delete the item; nothing for
+/// anyone else. Drupal's edit form offers the same.
+pub(crate) async fn delete_link_element(
+    state: &AppState,
+    user: &UserContext,
+    item: &Item,
+    href: &str,
+    label: &str,
+) -> Option<(String, FormElement)> {
+    let may = state
+        .items()
+        .check_access(item, "delete", user)
+        .await
+        .unwrap_or(false);
+    may.then(|| {
+        (
+            "delete".to_string(),
+            FormElement::markup(format!(
+                r#"<a href="{}" class="button button--danger">{}</a>"#,
+                crate::routes::helpers::html_escape(href),
+                crate::routes::helpers::html_escape(label)
+            ))
+            .weight(crate::content::SUBMIT_WEIGHT + 2),
+        )
+    })
+}
+
 #[cfg(test)]
 mod publishing_tests {
     use super::parse_authored_on;

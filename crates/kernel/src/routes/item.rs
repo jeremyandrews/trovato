@@ -382,8 +382,8 @@ pub fn router() -> Router<AppState> {
         // Edit item form and submission
         .route("/item/{id}/edit", get(edit_item_form))
         .route("/item/{id}/edit", post(update_item))
-        // Delete item
-        .route("/item/{id}/delete", post(delete_item))
+        // Delete item: a confirmation page, then the POST it sends
+        .route("/item/{id}/delete", get(delete_item_page).post(delete_item))
         // Revision history
         .route("/item/{id}/revisions", get(list_revisions))
         .route("/item/{id}/revisions/compare", get(compare_revisions))
@@ -1435,6 +1435,16 @@ async fn item_form_page(
                     .weight(crate::content::LOG_WEIGHT - 10),
             )];
             extra.extend(super::item_form::stage_element(state, user, item).await);
+            extra.extend(
+                super::item_form::delete_link_element(
+                    state,
+                    user,
+                    item,
+                    &format!("/item/{}/delete", item.id),
+                    &crate::i18n::text("Delete", &[]),
+                )
+                .await,
+            );
             (
                 format!("/item/{}/edit", item.id),
                 format!("Edit: {}", item.title),
@@ -2057,13 +2067,154 @@ async fn update_item(
     }
 }
 
+/// The form the delete confirmation page posts.
+const ITEM_DELETE_FORM_ID: &str = "item_delete";
+
+/// The signed-in viewer and the item they may delete, or the page refusing
+/// them: the login page for an anonymous visitor, a 404 for an item they may
+/// not see, a 403 for one they see but may not delete. The confirmation page
+/// and its POST both start here.
+async fn item_for_delete(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+) -> Result<(UserContext, crate::models::Item), Response> {
+    let user = super::helpers::require_login(state, session).await?;
+    let viewer = super::helpers::user_context_for(state, &user).await;
+    let Some(item) = state.items().load(id).await.ok().flatten() else {
+        return Err(super::helpers::render_not_found());
+    };
+    let items = state.items();
+    if items
+        .check_access(&item, "delete", &viewer)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok((viewer, item));
+    }
+    if items
+        .check_access(&item, "view", &viewer)
+        .await
+        .unwrap_or(false)
+    {
+        Err(super::helpers::render_forbidden(
+            "You are not authorized to delete this content.",
+        ))
+    } else {
+        Err(super::helpers::render_not_found())
+    }
+}
+
+/// The delete confirmation form for `item`: Delete, and Cancel back to the
+/// item.
+fn item_delete_form(item: &crate::models::Item, item_path: &str) -> crate::form::Form {
+    crate::form::Form::new(ITEM_DELETE_FORM_ID)
+        .action(format!("/item/{}/delete", item.id))
+        .attribute("class", "item-delete-form")
+        .element(
+            "op",
+            FormElement::submit("Delete")
+                .attribute("class", "button--danger")
+                .suffix(format!(
+                    r#"<a href="{}" class="button">{}</a>"#,
+                    html_escape(item_path),
+                    html_escape(&crate::i18n::text("Cancel", &[]))
+                ))
+                .weight(100),
+        )
+}
+
+/// Render the delete confirmation page for `item`, its form showing `errors`.
+async fn render_item_delete_page(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    item: &crate::models::Item,
+    errors: &[crate::form::ValidationError],
+) -> Response {
+    let item_path = super::helpers::item_path(state, item.id).await;
+    let form = item_delete_form(item, &item_path);
+    let form_html = match super::admin_form::render_as(state, session, viewer, form, errors).await {
+        Ok(html) => html,
+        Err(refusal) => return refusal,
+    };
+    let path = format!("/item/{}/delete", item.id);
+    let mut context = tera::Context::new();
+    context.insert(
+        "title",
+        &crate::i18n::text(
+            "Are you sure you want to delete {title}?",
+            &[("title", item.title.as_str())],
+        ),
+    );
+    context.insert("item_title", &item.title);
+    context.insert("item_path", &item_path);
+    context.insert("form_html", &form_html);
+    super::helpers::inject_site_context(state, session, &mut context, &path).await;
+    let template = state
+        .theme()
+        .resolve_template(&["item-delete"])
+        .unwrap_or_else(|| "item-delete.html".to_string());
+    let status = if errors.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    match state.theme().tera().render(&template, &context) {
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the item delete page");
+            super::helpers::render_server_error("Failed to render the page")
+        }
+    }
+}
+
+/// Ask before deleting an item: Drupal's `node/N/delete`, for the author who
+/// may delete their own post as well as for an administrator. Deleting is
+/// never one click; the page's form posts to the same address.
+///
+/// GET /item/{id}/delete
+async fn delete_item_page(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<Uuid>,
+) -> Response {
+    match item_for_delete(&state, &session, id).await {
+        Ok((viewer, item)) => render_item_delete_page(&state, &session, &viewer, &item, &[]).await,
+        Err(refusal) => refusal,
+    }
+}
+
 /// Delete an item.
+///
+/// POST /item/{id}/delete. The confirmation page's form (its own token)
+/// deletes and lands on the front page with the message; a request with the
+/// `X-CSRF-Token` header and no form body is the JSON API, answered as
+/// before.
 async fn delete_item(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    request: axum::extract::Request,
+) -> Result<Response, AppError> {
+    let is_form = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.to_ascii_lowercase()
+                .starts_with("application/x-www-form-urlencoded")
+        });
+    if is_form {
+        let Form(pairs) =
+            <Form<Vec<(String, String)>> as axum::extract::FromRequest<_>>::from_request(
+                request, &state,
+            )
+            .await
+            .map_err(|e| AppError::bad_request(format!("invalid form body: {e}")))?;
+        return Ok(delete_item_confirmed(&state, &session, id, PostedForm(pairs)).await);
+    }
+
     let user = get_user_context(&session, &state).await;
 
     // Verify CSRF token from header
@@ -2072,7 +2223,7 @@ async fn delete_item(
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
 
     match state.items().delete(id, &user).await {
-        Ok(true) => Ok(Json(serde_json::json!({"deleted": true}))),
+        Ok(true) => Ok(Json(serde_json::json!({"deleted": true})).into_response()),
         Ok(false) => Err(AppError::not_found_id("item", id)),
         Err(e) => {
             let msg = e.to_string();
@@ -2081,6 +2232,64 @@ async fn delete_item(
             } else {
                 Err(AppError::internal_ctx(e, "delete item"))
             }
+        }
+    }
+}
+
+/// The confirmation page's POST: check its form and token, delete, and land
+/// on the front page with "{type} {title} has been deleted.", as Drupal does.
+async fn delete_item_confirmed(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+    posted: PostedForm,
+) -> Response {
+    let (viewer, item) = match item_for_delete(state, session, id).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    let form_state = match super::admin_form::check_as(
+        state,
+        session,
+        &viewer,
+        &posted,
+        ITEM_DELETE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Err(refusal)) => return refusal,
+        Err(Ok(errors)) => {
+            return render_item_delete_page(state, session, &viewer, &item, &errors).await;
+        }
+    };
+    match state.items().delete(id, &viewer).await {
+        Ok(true) => {
+            state
+                .forms()
+                .submitted(
+                    &form_state,
+                    &posted,
+                    None,
+                    &super::item_form::tap_state(state, &viewer),
+                )
+                .await;
+            let label = state
+                .content_types()
+                .get(&item.item_type)
+                .map(|t| t.label.clone())
+                .unwrap_or_else(|| item.item_type.clone());
+            let msg = crate::i18n::UiMessage::new("{type} {title} has been deleted.")
+                .arg("type", label)
+                .arg("title", item.title.clone());
+            super::flash::set(session, super::flash::Level::Status, msg).await;
+            Redirect::to("/").into_response()
+        }
+        Ok(false) => super::helpers::render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "failed to delete an item");
+            super::helpers::render_server_error("Failed to delete the item.")
         }
     }
 }
