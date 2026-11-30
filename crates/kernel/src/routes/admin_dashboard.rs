@@ -231,7 +231,7 @@ async fn waiting(
                 }
             }
         }
-        let drafts = crate::models::Item::list_moderated(state.db(), &[], Some(&review_states), 200)
+        let drafts = crate::models::Item::list_moderated_for_workflows(state.db(), &[], Some(&review_states), 200)
             .await
             .unwrap_or_default();
         let ids: Vec<uuid::Uuid> = drafts.iter().map(|d| d.id).collect();
