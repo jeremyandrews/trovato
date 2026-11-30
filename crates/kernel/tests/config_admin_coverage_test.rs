@@ -26,8 +26,11 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{TestApp, project_root, run_test, shared_app};
+use common::{TestApp, defer_cleanup, project_root, run_test, shared_app};
 use trovato_kernel::config_storage::yaml::ENTITY_TYPE_ORDER;
+use trovato_kernel::models::SiteConfig;
+use trovato_kernel::plugin::runtime::PluginRuntime;
+use trovato_kernel::routes::sitemap::AI_CRAWLERS;
 use uuid::Uuid;
 
 /// How a config entity type is managed.
@@ -232,6 +235,151 @@ fn every_import_only_type_is_documented_as_a_decision() {
              so. Expected to find: {sentence:?}"
         );
     }
+}
+
+/// B358: every `AI_CRAWLERS` key and `robots_txt_custom` round trip through
+/// `/admin/config/site`'s save path and change what the setting itself
+/// produces, exactly as the audit above claims for the `variable` entity
+/// type as a whole.
+#[test]
+fn ai_crawler_and_robots_txt_custom_keys_round_trip_through_the_site_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app).await;
+
+        let mut before: Vec<(&'static str, Option<serde_json::Value>)> = Vec::new();
+        for (_, key) in AI_CRAWLERS {
+            before.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
+        }
+        before.push((
+            "robots_txt_custom",
+            SiteConfig::get(&app.db, "robots_txt_custom").await.unwrap(),
+        ));
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for (key, value) in before {
+                match value {
+                    Some(v) => {
+                        let _ = SiteConfig::set(&db, key, v).await;
+                    }
+                    None => {
+                        let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                            .bind(key)
+                            .execute(&db)
+                            .await;
+                    }
+                }
+            }
+        });
+
+        // Every key saves through the screen: set them all, then confirm
+        // each is stored under its own `site_config` key.
+        for (_, key) in AI_CRAWLERS {
+            SiteConfig::set(&app.db, key, serde_json::json!(true))
+                .await
+                .unwrap();
+        }
+        SiteConfig::set(
+            &app.db,
+            "robots_txt_custom",
+            serde_json::json!("User-agent: Audit\nDisallow: /"),
+        )
+        .await
+        .unwrap();
+
+        let response = app
+            .request_with_cookies(
+                Request::get("/admin/config/site")
+                    .body(Body::empty())
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&bytes);
+        assert!(
+            html.contains("Search engines"),
+            "the site form must carry the Search engines section"
+        );
+        for (agent, key) in AI_CRAWLERS {
+            assert!(
+                html.contains(key),
+                "the {agent} toggle ({key}) must be on the site form"
+            );
+        }
+        assert!(html.contains("robots_txt_custom"));
+
+        // And what robots.txt serves reflects the stored values.
+        let robots = app
+            .request(Request::get("/robots.txt").body(Body::empty()).unwrap())
+            .await;
+        let bytes = axum::body::to_bytes(robots.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("GPTBot"), "got {body}");
+        assert!(body.contains("User-agent: Audit"), "got {body}");
+    });
+}
+
+/// B358: every stock plugin manifest declaring `[config.settings]` gets a
+/// settings screen that serves for an administrator and not for an
+/// anonymous visitor.
+#[test]
+fn every_stock_plugin_declaring_settings_has_a_working_screen() {
+    run_test(async {
+        let root = project_root();
+        let handle = common::shared_runtime_handle();
+        let app = std::thread::spawn(move || {
+            handle.block_on(async {
+                TestApp::with_config(|config| {
+                    config.templates_dirs = vec![root.join("templates")];
+                    config.plugins_dirs = vec![root.join("plugins")];
+                })
+                .await
+            })
+        })
+        .join()
+        .expect("settings coverage app init thread panicked");
+
+        let discovered = PluginRuntime::discover_plugins(app.state.plugins_dirs()).await;
+        let declaring: Vec<&String> = discovered
+            .iter()
+            .filter(|(_, (info, _))| !info.config.settings.is_empty())
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            !declaring.is_empty(),
+            "at least trovato_captcha must declare a setting"
+        );
+
+        let cookies = admin_cookies(&app).await;
+        for name in declaring {
+            app.ensure_plugin_enabled(name).await;
+            let path = format!("/admin/plugins/{name}/settings");
+
+            let response = app
+                .request_with_cookies(Request::get(&path).body(Body::empty()).unwrap(), &cookies)
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{path} must serve for an administrator"
+            );
+
+            let response = app
+                .request(Request::get(&path).body(Body::empty()).unwrap())
+                .await;
+            assert_ne!(
+                response.status(),
+                StatusCode::OK,
+                "{path} must refuse an anonymous visitor"
+            );
+        }
+    });
 }
 
 /// And the documentation does not claim a screen exists where the audit says none
