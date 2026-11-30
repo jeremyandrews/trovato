@@ -534,6 +534,14 @@ impl TestApp {
             router
         };
         let router = router
+            // The required-action gate (B351), after both authentication
+            // layers as in `main.rs`, so a token request runs it on the
+            // ephemeral session those layers build rather than the cookie
+            // session it never touches.
+            .layer(axum::middleware::from_fn(
+                trovato_kernel::middleware::enforce_required_actions,
+            ));
+        let router = router
             // `Authorization: Bearer <api-token>` authentication, as in
             // production. Absent here until K1, which made the difference
             // observable: `routes::plugin_api` exempts a *bearer*-authenticated

@@ -254,6 +254,27 @@ its proxy passing the real address in `X-Forwarded-For`; there is no need to
 rewrite the header to a constant at the proxy, which would also put every
 visitor in one rate-limit budget. An unknown value stops the server at startup.
 
+### Password policy
+
+An administrator holding `administer site` sets the site's password policy at
+`/admin/config/people/security`: a minimum length (default 12 characters,
+never below 8; counted in characters, not bytes), which character classes a
+password must contain (lowercase, uppercase, digit, symbol, each off by
+default), and a maximum age in days (0, the default, means no limit). The
+policy is enforced everywhere a password is set: registration, a self-service
+password change, password reset, account recovery, the admin "Add user" and
+"Edit user" forms, and `trovato user reset-password`. `trovato generate` keeps
+its own fixed rule, since it runs before a site exists to hold a policy.
+
+A maximum age runs from when a password was last set or changed. Turning the
+rule on, or raising it from no limit, does not force every account to change
+at once: for an account whose password predates the rule being on, the age is
+counted from the moment the rule was switched on, not from when the password
+was actually set. A password login that finds the account's password past the
+maximum age lands on the profile page's password change form with a notice,
+and no other page is reachable until the password is changed (a browser is
+redirected there; an API or JSON caller gets a 403).
+
 ### Rate Limits
 
 Every request is counted against one bucket, chosen by its path and method. A

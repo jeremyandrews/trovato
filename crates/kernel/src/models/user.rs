@@ -57,6 +57,12 @@ pub struct User {
     /// User-requested data retention period in days.
     #[serde(default)]
     pub data_retention_days: Option<i32>,
+
+    /// When the current password was set. `None` for a row from before this
+    /// column existed (no backfill) and for an account with no password.
+    /// [`crate::models::PasswordPolicy::expired`] reads it.
+    #[serde(default, skip_serializing)]
+    pub pass_changed: Option<DateTime<Utc>>,
 }
 
 /// Input for creating a new user.
@@ -201,11 +207,12 @@ impl User {
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, input: CreateUser) -> Result<Self> {
         let id = Uuid::now_v7();
         let pass = stored_password(&input.password)?;
+        let pass_changed = pass_changed_for(&pass);
 
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, display_name)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO users (id, name, pass, mail, is_admin, display_name, pass_changed)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING *
             "#,
         )
@@ -215,6 +222,7 @@ impl User {
         .bind(&input.mail)
         .bind(input.is_admin)
         .bind(&input.display_name)
+        .bind(pass_changed)
         .fetch_one(pool)
         .await
         .context("failed to create user")?;
@@ -243,10 +251,11 @@ impl User {
         status: i16,
     ) -> Result<Self> {
         let id = Uuid::now_v7();
+        let pass_changed = pass_changed_for(pass);
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name, pass_changed)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING *
             "#,
         )
@@ -257,6 +266,7 @@ impl User {
         .bind(input.is_admin)
         .bind(status)
         .bind(&input.display_name)
+        .bind(pass_changed)
         .fetch_one(executor)
         .await
         .context("failed to create user")?;
@@ -403,7 +413,7 @@ impl User {
     pub async fn update_password(pool: &PgPool, id: Uuid, new_password: &str) -> Result<bool> {
         let pass = hash_password(new_password)?;
 
-        let result = sqlx::query("UPDATE users SET pass = $1 WHERE id = $2")
+        let result = sqlx::query("UPDATE users SET pass = $1, pass_changed = NOW() WHERE id = $2")
             .bind(&pass)
             .bind(id)
             .execute(pool)
@@ -414,7 +424,9 @@ impl User {
     }
 
     /// Store `hashed` (from [`hash_password`], made before the caller's
-    /// transaction began) as the account's password, on `conn`.
+    /// transaction began) as the account's password, on `conn`, and record
+    /// `pass_changed` as now: the password policy's maximum age runs from
+    /// here (`PasswordPolicy::expired`).
     ///
     /// Returns whether the account had a password before, read in the same
     /// statement (from the row as last committed, locked as
@@ -426,7 +438,7 @@ impl User {
         hashed: &str,
     ) -> Result<Option<bool>> {
         sqlx::query_scalar(
-            "UPDATE users SET pass = $1 \
+            "UPDATE users SET pass = $1, pass_changed = NOW() \
              FROM (SELECT id, pass <> '' AS had_password FROM users WHERE id = $2 FOR UPDATE) \
              AS before \
              WHERE users.id = before.id RETURNING before.had_password",
@@ -441,9 +453,10 @@ impl User {
     /// Clear the user's password, leaving their passkeys as the way in.
     ///
     /// Whether they may go without one is the caller's to decide
-    /// (`AccountAccess::can_remove_password`).
+    /// (`AccountAccess::can_remove_password`). Clears `pass_changed` too:
+    /// there is no password left for its age to be the age of.
     pub async fn clear_password<'e, E: sqlx::PgExecutor<'e>>(pool: E, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("UPDATE users SET pass = '' WHERE id = $1")
+        let result = sqlx::query("UPDATE users SET pass = '', pass_changed = NULL WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -794,6 +807,13 @@ pub(crate) fn stored_password(password: &str) -> Result<String> {
         return Ok(String::new());
     }
     hash_password(password)
+}
+
+/// What a new account's `pass_changed` holds for the hash it is created
+/// with: now, for a real password, or nothing for an account created with
+/// none (`stored_password`'s empty-string case).
+pub(crate) fn pass_changed_for(pass: &str) -> Option<DateTime<Utc>> {
+    (!pass.is_empty()).then(Utc::now)
 }
 
 pub(crate) fn hash_password(password: &str) -> Result<String> {

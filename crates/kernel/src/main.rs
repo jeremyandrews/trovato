@@ -452,7 +452,8 @@ enum UserAction {
     ResetPassword {
         /// Username.
         username: String,
-        /// New password (min 12 characters). If omitted, reads from stdin.
+        /// New password (checked against the site's password policy). If
+        /// omitted, reads from stdin.
         password: Option<String>,
     },
     /// Give a user a role.
@@ -1071,6 +1072,13 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::check_authenticated_rate_limit,
+        ))
+        // The required-action gate (B351): after both authentication layers,
+        // so it runs on the ephemeral session a token request carries rather
+        // than the cookie session it never touches, which is what keeps a
+        // token-authenticated request from ever being gated.
+        .layer(axum::middleware::from_fn(
+            crate::middleware::enforce_required_actions,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1735,8 +1743,11 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 None => password_prompt::read_password_from_stdin("New password: ")?,
             };
 
-            if password.len() < 12 {
-                anyhow::bail!("Password must be at least 12 characters.");
+            if let Err(msg) = models::PasswordPolicy::load(&pool)
+                .await
+                .validate(&password)
+            {
+                anyhow::bail!("{msg}");
             }
 
             let user = models::User::find_by_name(&pool, &username)

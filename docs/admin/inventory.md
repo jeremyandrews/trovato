@@ -10,7 +10,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Content: 23 routes
 - Structure: 44 routes
 - Appearance: 3 routes
-- People: 17 routes
+- People: 18 routes
 - Extend: 13 routes
 - Configuration: 28 routes
 - Reports: 8 routes
@@ -98,6 +98,7 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/appearance` | GET,POST | Appearance | `GET: appearance \| POST: appearance_submit` (GET: crates/kernel/src/routes/admin_appearance.rs:150 \| POST: crates/kernel/src/routes/admin_appearance.rs:160) | GET: admin/appearance.html \| POST: redirect (re-renders admin/appearance.html on error) | require_permission("administer themes") |
 | `/admin/appearance/{theme}/screenshot` | GET | Appearance | `screenshot` (crates/kernel/src/routes/admin_appearance.rs:221) | image file (theme screenshot bytes) | require_permission("administer themes") |
 | `/admin/appearance/overview` | GET | Appearance | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
+| `/admin/config/people/security` | GET,POST | People | `GET: security_form \| POST: security_submit` (crates/kernel/src/routes/admin_security.rs) | admin/config/security.html | require_permission("administer site") |
 | `/admin/people` | GET | People | `list_users` (crates/kernel/src/routes/admin_user.rs:203) | admin/users.html | require_permission("administer users") |
 | `/admin/people/{id}/cancel` | GET,POST | People | `GET: cancel_form \| POST: cancel_submit` (GET: crates/kernel/src/routes/admin_user.rs:1307 \| POST: crates/kernel/src/routes/admin_user.rs:1377) | GET: admin/user-cancel.html \| POST: redirect (re-renders admin/user-cancel.html on error) | require_permission("administer users"); also served at `/user/{id}/cancel` |
 | `/admin/people/{id}/delete` | GET,POST | People | `GET: delete_user_form \| POST: delete_user` (GET: crates/kernel/src/routes/admin_user.rs:1124 \| POST: crates/kernel/src/routes/admin_user.rs:1161) | GET: admin/user-delete.html \| POST: redirect | require_permission("administer users") |

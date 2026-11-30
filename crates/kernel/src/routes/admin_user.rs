@@ -585,7 +585,7 @@ pub(crate) async fn new_account_problems(
     }
 
     if let Some(password) = password
-        && let Err(msg) = validate_password(password)
+        && let Err(msg) = validate_password(state, password).await
     {
         errors.push(ValidationError::field("password", msg));
     }
@@ -944,7 +944,7 @@ async fn edit_user_submit(
 
         // Validate password if provided
         if !password.is_empty()
-            && let Err(msg) = validate_password(&password)
+            && let Err(msg) = validate_password(&state, &password).await
         {
             errors.push(ValidationError::field("password", msg));
         }
