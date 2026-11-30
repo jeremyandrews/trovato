@@ -15,6 +15,7 @@ use common::{TestApp, run_test, shared_app, user_holding};
 use tower::ServiceExt;
 use trovato_kernel::middleware::language::ResolvedLanguage;
 use trovato_kernel::middleware::not_found_log;
+use trovato_kernel::models::CreateItem;
 use uuid::Uuid;
 
 /// A tiny router: the 404 log layer wrapping a fallback that always answers
@@ -210,7 +211,12 @@ fn a_post_404_is_never_recorded() {
 /// without bound: this is the whole reason the layer uses `try_send`
 /// (`NotFoundLogState::record`) rather than an unbounded queue or an
 /// awaited send. A state of its own, not the shared app's, so this never
-/// contends with whatever another test records at the same moment.
+/// contends with another test's channel; `when` is set far in the past so
+/// the rows this writes (all `hits = 1`) always tie-break last against any
+/// other test's `hits = 1` row and never crowd it off the report's one page
+/// (`list` tests in this file read the report's top page by `hits DESC,
+/// last_seen DESC`, which runs concurrently with this one in the default
+/// parallel test runner).
 #[test]
 fn a_full_channel_drops_a_hit_rather_than_blocking() {
     run_test(async {
@@ -223,7 +229,7 @@ fn a_full_channel_drops_a_hit_rather_than_blocking() {
                 path: format!("/b306overflow-{i}"),
                 language: "en".to_string(),
                 referrer: None,
-                when: chrono::Utc::now().timestamp(),
+                when: 1,
             });
         }
         let pool = app.db.clone();
@@ -493,6 +499,68 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
         let removed = not_found_log::clear_resolved(&app.db, false).await.unwrap();
         assert!(removed >= 1);
         assert!(row(app, &alias_path, "en").await.is_none());
+    });
+}
+
+/// `clear_resolved` also removes an entry whose path is `/item/<uuid>` of an
+/// item that exists: the other half of its two unconditional clauses, not
+/// exercised by the alias case above.
+#[test]
+fn clear_resolved_removes_an_entry_an_existing_items_item_uuid_now_answers_for() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_id = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "page".to_string(),
+                    title: "b306 clear_resolved item fixture".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &trovato_kernel::tap::UserContext::administrator(
+                    Uuid::nil(),
+                    vec!["administer site".to_string()],
+                ),
+            )
+            .await
+            .expect("create a fixture item")
+            .id;
+        common::defer_cleanup({
+            let pool = app.db.clone();
+            move || async move {
+                let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                    .bind(item_id)
+                    .execute(&pool)
+                    .await;
+            }
+        });
+
+        let item_path = format!("/item/{item_id}");
+        forget(app, &item_path, "en");
+        not_found_log::insert_batch(
+            &app.db,
+            &not_found_log::coalesce(&[not_found_log::NotFoundHit {
+                path: item_path.clone(),
+                language: "en".to_string(),
+                referrer: None,
+                when: chrono::Utc::now().timestamp(),
+            }]),
+        )
+        .await
+        .unwrap();
+        assert!(row(app, &item_path, "en").await.is_some());
+
+        let removed = not_found_log::clear_resolved(&app.db, false).await.unwrap();
+        assert!(removed >= 1);
+        assert!(row(app, &item_path, "en").await.is_none());
     });
 }
 
