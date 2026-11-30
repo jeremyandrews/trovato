@@ -1,0 +1,8 @@
+{#
+  Test fixture for `comment_site_template_test`: a site's comment thread that
+  parses but fails to render, because it prints a variable the kernel never
+  gives it.
+#}
+<section class="site-comments" id="comments">
+    <h2>{{ site_comment_heading_the_kernel_never_sets }}</h2>
+</section>
