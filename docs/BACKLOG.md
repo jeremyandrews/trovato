@@ -195,7 +195,7 @@ the local test run is a stronger gate than CI, which is advice rather than a def
 |---|---|---|---|---|---|
 | BL-66 (security review) | The security findings from private development were fixed by their author and never independently re-verified. Nothing in the tree records a review; `docs/security-audit.md` is the cargo-audit suppression policy. | `KNOWN-ISSUES.md` "Security"; `ROADMAP.md` "Security review, in public" | open | post | n/a (process) |
 | BL-67 (page-builder CSS) | The page-builder sanitizer allowed the `style` attribute wholesale; the TODO was to restrict it to a property allowlist. It now allows no `style` at all (A13b): the four standard components that wrote one from a prop (Hero, Call to Action, Section, Columns) take a declared variant instead, a component's classes come only from its declared list, and the TODO is gone. What is left: the page builder's output no longer needs `'unsafe-inline'`, but the stock templates still do, so dropping it from `style-src` is BL-68's half; and if a site ever needs a CSS property per component (a custom colour), that would be a declared, validated field rendered into a class or a nonce'd sheet, not a property allowlist. `trovato_page_builder` is off by default. | `crates/kernel/src/content/page_builder.rs` (`build_sanitizer`) | partly fixed (A13b) | 1.0 | additive; may refuse stored content that uses other properties |
-| BL-68 (CSP `style-src`) | `style-src` keeps `'unsafe-inline'` for 305 inline `style=` attributes and 22 `<style>` blocks across the stock templates. KNOWN-ISSUES.md said `script-src` no longer needs an inline exception; the scripts that need one are simply blocked (BL-08). | `crates/kernel/src/middleware/security_headers.rs:37`; `templates/` | open | 1.0 | additive to the plugin contract; tightening it breaks any theme or plugin markup that carries `style=` |
+| BL-68 (CSP `style-src`) | `style-src` kept `'unsafe-inline'`. The row's count (305 attributes, 22 blocks) was never independently verified and was wrong: the real count at B134 was 179 inline `style=` attributes across the stock `templates/user/`, `templates/form/` and `templates/elements/comments.html`, 21 more built by `static/js/scolta.js`, `media-picker.js` and `ai-admin.js` as markup strings, 10 in `crates/kernel/src/routes/install.rs` and `middleware/error_page.rs`'s fallback page, and one `<style>` block (`templates/form/file-upload.html`) — the admin templates this row and BL-08 once named (`dashboard.html`, `ai-assistant.html`, `recovery.html`, `ai-providers.html`, `field-list.html`, `search-config.html`) already carried none. Every static declaration moved to the stylesheet for its area (`theme.css`, `forms.css`, `scolta.css`, `media-picker.css`, a new `install.css`); the one genuinely data-driven value (a comment thread's indent) became a class picked by a clamped depth, never a nonce; every element a script toggled visibility on took the `hidden` attribute instead of `style="display: none"` in its initial markup, which needed no change to the `.hidden`/`.style.display` CSSOM calls already toggling it (two call sites in `static/js/media-picker.js` did rely on restoring `style.display = ''` to reveal an element next to a conflicting `display` rule, which `hidden`'s UA default would have then still hidden; those became `.hidden = false` instead, matching the convention most of `static/js/` already used). `error_page.rs`'s fallback page — the one rendered when the theme itself cannot — dropped its inline style rather than gain a stylesheet dependency it is meant to survive without; it now renders unstyled instead of centered, which is the one named pixel difference. No `<style>` block varies per response, so none needed a nonce. | `crates/kernel/src/middleware/security_headers.rs` (`DEFAULT_CSP`) | fixed (B134) | closed | additive to the plugin contract: a theme or plugin fragment that still emits `style=` keeps rendering, with that attribute silently ignored, same as `CHANGELOG.md`/`UPGRADING.md` describe |
 | BL-69 (`tap_perm`) | `tap_perm` was declared and never dispatched, so the kernel knew no plugin's permissions: config import refused one no role already held, and the permission grid could not show or grant one. It is now dispatched at boot and stored in `plugin_permission`, the grid renders each with the plugin that declared it, and config import accepts a declared name. A plugin enabled while the server runs registers on the next restart, which KNOWN-ISSUES.md records. | `crates/kernel/src/plugin/permission_registry.rs`; `crates/kernel/src/state.rs`; `crates/kernel/src/config_storage/yaml.rs` | fixed (#93) | closed | n/a |
 | BL-70 (theme taps) | `tap_theme` and `tap_preprocess_item` are declared and not dispatched, each pending a decision about its semantics. The pinning test matches `dispatch("tap_theme"` only, so a `dispatch_to_plugin("tap_theme", …)` would pass it. | `crates/wit/kernel.wit:371-383`; `crates/kernel/tests/plugin_surfaces_test.rs:216-238` | open | post | additive, though the preprocess overwrite rules are permanent once shipped |
 | BL-71 (test isolation) | Some tests were said to fail on a second run against the same database. The concrete cases (fixed WebAuthn usernames) were fixed in `a4fcc7a`, and spot checks of the remaining fixed-name tests found them cleaning up after themselves. Two consecutive full runs on one database would settle it. | `ROADMAP.md` "Test isolation" | cannot reproduce | 1.0.x | n/a |
@@ -624,8 +624,11 @@ BL-109. Everything not closed — 91 rows — is what "open" means in the paragr
 above, and the five partly fixed rows are inside it, each one open on the half its
 row names.
 
-The 24: BL-01, BL-02, BL-06, BL-07, BL-08, BL-21, BL-22, BL-46, BL-57, BL-67,
-BL-68, BL-73, BL-74, BL-85, BL-87, BL-92, BL-93, BL-98, BL-99, BL-100,
+BL-68 closed at B134, which is why the fixed count moved from 30 to 31 and the
+1.0 class from 24 to 23.
+
+The 23: BL-01, BL-02, BL-06, BL-07, BL-08, BL-21, BL-22, BL-46, BL-57, BL-67,
+BL-73, BL-74, BL-85, BL-87, BL-92, BL-93, BL-98, BL-99, BL-100,
 BL-104, BL-112, BL-118, BL-120.
 
 Four of the 30 that stood here before closed in the fix series — BL-09, BL-11,
@@ -730,13 +733,10 @@ pointing `base_url` at localhost, is refused with no allowance. One policy: priv
 addresses refused everywhere unless an operator allows them, enforced at the
 resolver. That also gives BL-51 its test allowance. Medium.
 
-**BL-67 and BL-68, the page-builder allowlist and inline styles.** Neither is a day
-one problem: the page builder is off by default, and `'unsafe-inline'` for styles is
-defence in depth. They block for another reason: removing `'unsafe-inline'` after
-1.0 would break every theme and plugin fragment carrying `style=`, including the
-page builder's own output, which is why the two have to be designed together and
-before the tag. If inline styles are decided to stay, that becomes a recorded
-permanent decision and both rows move to post.
+**BL-67, the page-builder allowlist.** Not a day one problem: the page builder is
+off by default. It blocks for another reason: its own output had to stop needing
+`'unsafe-inline'` before `style-src` could drop it (BL-68, closed at B134), which is
+why the two had to be designed together and before the tag.
 
 **BL-69, `tap_perm` not dispatched.** Day one for any site with a non-admin role that
 uses a stock plugin with its own permission (comments, media, translation): the only
