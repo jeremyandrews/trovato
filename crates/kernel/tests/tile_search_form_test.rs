@@ -131,6 +131,23 @@ fn tile_html<'a>(html: &'a str, machine_name: &str) -> &'a str {
     &rest[..end]
 }
 
+/// The trimmed text of the first `<label>` in `html`.
+fn label_text(html: &str) -> Option<String> {
+    let start = html.find("<label")?;
+    let open_end = start + html[start..].find('>')? + 1;
+    let close = open_end + html[open_end..].find("</label>")?;
+    Some(html[open_end..close].trim().to_string())
+}
+
+/// The value of the first `attribute="..."` in `html` after `from`.
+fn attribute_after<'a>(html: &'a str, from: &str, attribute: &str) -> Option<&'a str> {
+    let rest = &html[html.find(from)?..];
+    let needle = format!(" {attribute}=\"");
+    let start = rest.find(&needle)? + needle.len();
+    let end = start + rest[start..].find('"')?;
+    Some(&rest[start..end])
+}
+
 /// A plain GET search form, pasted into a `full_html` tile, used to render
 /// with no form at all: `full_html`'s allowlist stripped `<form>`, `<input>`,
 /// `<button>` and `<label>` exactly like every other named policy.
@@ -269,6 +286,63 @@ fn full_html_strips_a_disallowed_input_type() {
     });
 }
 
+/// An `action` that is an absolute URL on the site's own origin (`SITE_URL`)
+/// is kept, written as the site path it names, so the form still reaches the
+/// search route rather than losing its action and submitting to whatever page
+/// it happens to be on. A migrated block often carries its old absolute URL.
+#[test]
+fn full_html_keeps_an_absolute_same_origin_action_as_a_site_path() {
+    run_test(async {
+        let app = shared_app().await;
+        let page = sidebar_page(app).await;
+        let origin = app.state.runtime().site_url.trim_end_matches('/').to_string();
+        let machine = format!("b343_sameorigin_{}", stamp());
+        let body = format!(
+            r#"<form action="{origin}/search?x=1" method="get"><input type="text" name="q"></form>"#
+        );
+        custom_html_tile(app, &machine, &body, "full_html").await;
+
+        let html = get(app, &page).await;
+        let tile = tile_html(&html, &machine);
+        assert!(tile.contains(r#"action="/search?x=1""#), "{origin}: {tile}");
+        assert!(!tile.contains(&origin), "written as a site path: {tile}");
+    });
+}
+
+/// `aria-labelledby` and `aria-describedby` survive on a form, its input and
+/// its button in `full_html`, so a form labelled by a heading elsewhere in
+/// the tile keeps its accessible name.
+#[test]
+fn full_html_keeps_aria_labelledby_and_describedby_on_a_form() {
+    run_test(async {
+        let app = shared_app().await;
+        let page = sidebar_page(app).await;
+        let machine = format!("b343_aria_{}", stamp());
+        let body = r#"<h4 id="find-head">Find</h4><p id="find-help">Words</p><form action="/search" aria-labelledby="find-head" aria-describedby="find-help"><input type="search" name="q" aria-labelledby="find-head" aria-describedby="find-help"><button type="submit" aria-describedby="find-help">Go</button></form>"#;
+        custom_html_tile(app, &machine, body, "full_html").await;
+
+        let html = get(app, &page).await;
+        let tile = tile_html(&html, &machine);
+        for tag in ["<form", "<input"] {
+            assert_eq!(
+                attribute_after(tile, tag, "aria-labelledby"),
+                Some("find-head"),
+                "{tag}: {tile}"
+            );
+            assert_eq!(
+                attribute_after(tile, tag, "aria-describedby"),
+                Some("find-help"),
+                "{tag}: {tile}"
+            );
+        }
+        assert_eq!(
+            attribute_after(tile, "<button", "aria-describedby"),
+            Some("find-help"),
+            "{tile}"
+        );
+    });
+}
+
 // -------------------------------------------------------------------------
 // The `search_form` tile itself (B343)
 // -------------------------------------------------------------------------
@@ -374,7 +448,9 @@ async fn search_form_tile(app: &TestApp, machine_name: &str, config: serde_json:
         &app.db,
         CreateTile {
             machine_name: machine_name.to_string(),
-            label: "Search".to_string(),
+            // Not "Search": the tile's heading must not supply the word a
+            // fallback test looks for.
+            label: "Sidebar finder".to_string(),
             region: Some("sidebar".to_string()),
             tile_type: Some("search_form".to_string()),
             config: Some(config),
@@ -432,7 +508,8 @@ fn search_form_tile_falls_back_to_search_with_a_blank_config() {
 
         let html = get(app, &page).await;
         let tile = tile_html(&html, &machine);
-        assert!(tile.contains("Search"), "{tile}");
+        assert_eq!(label_text(tile).as_deref(), Some("Search"), "{tile}");
+        assert!(tile.contains(r#"placeholder="Search…""#), "{tile}");
     });
 }
 
@@ -469,5 +546,46 @@ fn search_form_tile_is_not_shown_on_the_search_page() {
             !html.contains(&format!("id=\"tile-{machine}\"")),
             "no second search box on the search page:\n{html}"
         );
+    });
+}
+
+/// Two `search_form` tiles on one page each get their own form and input ids,
+/// and each label points at its own tile's input, so neither label focuses
+/// the other tile's box and the page has no duplicate id.
+#[test]
+fn two_search_form_tiles_on_one_page_have_distinct_ids() {
+    run_test(async {
+        let app = shared_app().await;
+        let page = sidebar_page(app).await;
+        let first = format!("b343_tile_twin_a_{}", stamp());
+        let second = format!("b343_tile_twin_b_{}", stamp());
+        search_form_tile(app, &first, serde_json::json!({})).await;
+        search_form_tile(app, &second, serde_json::json!({})).await;
+
+        let html = get(app, &page).await;
+        let mut input_ids = Vec::new();
+        let mut form_ids = Vec::new();
+        for machine in [&first, &second] {
+            let tile = tile_html(&html, machine);
+            let input_id = attribute_after(tile, "<input", "id").expect("input id");
+            let label_for = attribute_after(tile, "<label", "for").expect("label for");
+            assert_eq!(label_for, input_id, "{machine}: {tile}");
+            assert_eq!(
+                attribute_after(tile, "<input", "name"),
+                Some("q"),
+                "the query parameter is unchanged: {tile}"
+            );
+            input_ids.push(input_id.to_string());
+            form_ids.push(attribute_after(tile, "<form", "id").expect("form id").to_string());
+        }
+        assert_ne!(input_ids[0], input_ids[1], "{input_ids:?}");
+        assert_ne!(form_ids[0], form_ids[1], "{form_ids:?}");
+        for id in input_ids.iter().chain(&form_ids) {
+            assert_eq!(
+                html.matches(&format!("id=\"{id}\"")).count(),
+                1,
+                "id {id} is unique on the page"
+            );
+        }
     });
 }
