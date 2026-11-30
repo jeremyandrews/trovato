@@ -642,6 +642,7 @@ async fn validate_site(
     state: &AppState,
     text: &AdminText,
     values: &SiteValues,
+    robots_txt_custom: &Result<String, &'static str>,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
@@ -732,8 +733,8 @@ async fn validate_site(
         ));
     }
 
-    if let Err(message) = normalize_robots_txt(&values.robots_txt_custom) {
-        errors.push(ValidationError::field(ROBOTS_TXT_CUSTOM_KEY, message));
+    if let Err(message) = robots_txt_custom {
+        errors.push(ValidationError::field(ROBOTS_TXT_CUSTOM_KEY, *message));
     }
 
     errors
@@ -755,7 +756,8 @@ async fn site_config_submit(
     let values = SiteValues::posted(&posted);
     let viewer = super::helpers::user_context_for(&state, &user).await;
     let text = AdminText::for_page(&state, &viewer, PATH).await;
-    let errors = validate_site(&state, &text, &values).await;
+    let robots_txt_custom = normalize_robots_txt(&values.robots_txt_custom);
+    let errors = validate_site(&state, &text, &values, &robots_txt_custom).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, SITE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
