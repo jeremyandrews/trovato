@@ -5,10 +5,11 @@ other servers read before serving a cached user, but creating or
 renaming an account did not. A second server kept serving a stale or
 missing copy of the account until its own cache entry's TTL expired on
 its own. Both methods now bump `CacheKind::Users` once after their
-write commits. The CLI's own bump of `CacheKind::Users` after
-`trovato user create` is gone with it, since the service now covers
-that; the CLI still bumps `CacheKind::Permissions` for the roles it
-grants once the account exists. The B167 importer writes users with
+write commits. `trovato user create` keeps its own bump of
+`CacheKind::Users` and `CacheKind::Permissions`: the service's bump is
+sent from a background task that a command line process can exit
+before, and the command's bump waits for Redis to answer, so it is the
+one that reports whether running servers were told. The B167 importer writes users with
 its own SQL inside the run's transaction, outside `UserService`
 entirely, and was never part of this gap; it still bumps every kind
 once at commit, not once per record.

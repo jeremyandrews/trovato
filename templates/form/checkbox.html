@@ -13,12 +13,12 @@
         >
         {% if element.title %}
         <label for="{{ name }}" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
-            {{ element.title }}
+            {{ t(s=element.title) }}
         </label>
         {% endif %}
     </div>
 
     {% if element.description %}
-    <p class="form-item__description">{{ element.description }}</p>
+    <p class="form-item__description">{{ t(s=element.description) }}</p>
     {% endif %}
 </div>

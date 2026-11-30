@@ -1,0 +1,12 @@
+{% extends "page--admin.html" %}
+
+{#- Edit one timer's next run and repeat (routes::admin_timers): `timer`, and
+    `form`, built and rendered by the form pipeline. -#}
+
+{% block page_title %}{{ t(s="Edit timer {name}", name=timer.name) }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}

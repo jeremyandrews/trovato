@@ -3,7 +3,7 @@
  *
  * Provides:
  * - Provider form: dynamic model row management (add/remove operation+model pairs)
- * - Provider list: connection test via fetch
+ * - Provider list: connection test via Trovato.fetch
  *
  * For the provider form, operations are passed via a <script type="application/json">
  * element with id="ai-operations". Every word this script puts on the page
@@ -74,8 +74,12 @@
     // -------------------------------------------------------------------------
     // AI provider list: connection test
     // -------------------------------------------------------------------------
-    document.querySelectorAll('.js-test-connection').forEach(function(form) {
-        form.addEventListener('submit', function(e) {
+    // Each Test button belongs to the list's one test form (form=) and posts
+    // to its own provider's address (formaction).
+    document.querySelectorAll('.js-test-connection').forEach(function(button) {
+        button.addEventListener('click', function(e) {
+            var form = button.form;
+            if (!form) return;
             e.preventDefault();
             var resultDiv = document.getElementById('test-result');
             var msgEl = document.getElementById('test-message');
@@ -84,18 +88,19 @@
             latEl.textContent = '';
             resultDiv.style.display = 'block';
 
-            fetch(form.action, {
+            // URL-encoded, as the route reads a form: FormData would go out
+            // as multipart/form-data, which the route refuses.
+            Trovato.fetchJson(button.formAction, {
                 method: 'POST',
-                body: new FormData(form)
+                body: new URLSearchParams(new FormData(form))
             })
-            .then(function(r) { return r.json(); })
             .then(function(data) {
                 msgEl.textContent = (data.success ? '\u2705 ' : '\u274c ') + data.message;
                 latEl.textContent = fillTemplate(i18n.latency_template, { ms: data.latency_ms });
                 msgEl.style.color = data.success ? 'var(--success, green)' : 'var(--danger, red)';
             })
             .catch(function(err) {
-                msgEl.textContent = '\u274c ' + fillTemplate(i18n.request_failed_template, { error: err });
+                msgEl.textContent = '\u274c ' + fillTemplate(i18n.request_failed_template, { error: err.message });
                 msgEl.style.color = 'var(--danger, red)';
             });
         });

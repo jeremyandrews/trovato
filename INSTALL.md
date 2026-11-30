@@ -70,6 +70,12 @@ RUST_LOG=info,tower_http=debug,sqlx=warn
 | `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`; later ones win a name collision. |
 | `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. |
 | `FILES_URL` | `/files` | Base URL that uploaded files are served under |
+| `FILE_STORAGE` | `local` | Where uploads are kept: `local` (the `UPLOADS_DIR` directory) or `s3` (an S3 compatible bucket, below). Any other value refuses to start. |
+| `S3_BUCKET` | none | The bucket, required with `FILE_STORAGE=s3`. The server checks at startup that it can write, read and delete an object there: it refuses to start on a definite answer (no such bucket, access denied, wrong region), and logs the error and starts when the store does not answer, so a pod restarted during an outage does not crash loop. |
+| `S3_REGION` | `AWS_REGION` or `AWS_DEFAULT_REGION`, else `us-east-1` | The bucket's region. |
+| `S3_ENDPOINT` | AWS | A non-AWS S3 compatible store, for example `http://127.0.0.1:9000` for MinIO. The standard `AWS_ENDPOINT_URL_S3`, if set, overrides it; `AWS_ENDPOINT` is used when neither is set. |
+| `S3_PREFIX` | none | A key prefix, for a bucket shared with other sites. Everything under it (or in the whole bucket, without one) is served as this site's files, and an object with no record is served to anyone, so store nothing else there: give each site sharing a bucket its own prefix, never one inside another's (`a` and `a/b`). |
+| `S3_ALLOW_HTTP` | `false` | Allow a plain `http://` endpoint (a local MinIO only). |
 | `TEMPLATES_DIR` | `./templates` | Tera template search path. Several directories may be given, separated by `:`; later ones override templates of the same name. |
 | `THEMES_DIR` | `./themes` | Where themes are found, one directory per theme holding `theme.toml` (`name`, `description`, optional `screenshot`), `templates/` laid over the stock templates, and `static/` served at `/static/themes/<name>/`. Several directories may be given, separated by `:`; a later one's theme replaces an earlier one of the same name. Chosen at `/admin/appearance`. |
 | `STATIC_DIR` | `./static` | Static asset search path, served under `/static`. Several directories may be given, separated by `:`; later ones override assets of the same path. The generated Pagefind index is written to the first directory unless `PAGEFIND_OUTPUT_DIR` says otherwise. |
@@ -81,6 +87,10 @@ RUST_LOG=info,tower_http=debug,sqlx=warn
 | `CLIENT_IP_STORAGE` | `full` | How much of a client address is stored: `full`, `truncated` or `none`. See "Client addresses and privacy" below. |
 | `CRON_KEY` | *(none)* | Shared secret in the cron URL, `POST /cron/<CRON_KEY>`. Change it before exposing the server. |
 | `CRON_INTERVAL_SECS` | *(none)* | Seconds between the built-in scheduler's cron runs, overriding the `cron_interval_secs` site setting (default 300). `0` turns the scheduler off. Unset leaves the site setting in charge; see [Cron](#cron). |
+| `TIMER_MAX_CONCURRENT` | *(none)* | Most timers one server fires at once, overriding the timers throttle (default 4). See [Timers](#timers). |
+| `TIMER_MAX_PER_PLUGIN` | *(none)* | Most timers one plugin may hold, overriding the throttle (default 10,000). |
+| `TIMER_MIN_REPEAT_SECS` | *(none)* | Shortest repeat interval a timer may have, in seconds, overriding the throttle (default 60). |
+| `TIMER_MAX_PAYLOAD_BYTES` | *(none)* | Largest JSON payload a timer may carry, overriding the throttle (default 4096, at most 65536). |
 | `JWT_SECRET` | *(none)* | Required for OAuth2 plugin (min 32 bytes) |
 | `WEBHOOK_ENCRYPTION_KEY` | *(none)* | Encrypts webhook secrets (min 32 bytes, recommended) |
 | `UPDATE_CHECK` | `1` | Whether the kernel may check for Trovato releases. Set to `0` (or `false`/`off`/`no`) for a deployment that must make no outbound requests at all. See "Update checks" below. |
@@ -99,6 +109,20 @@ from them under `UPLOADS_DIR/styles/`. The kernel decides access for each file
 against the content that references it, so every file must be fetched through
 the kernel's `/files/` routes. A proxy in front of the kernel may cache what the
 kernel marks `public`; responses it marks `private, no-store` must not be kept.
+
+With `FILE_STORAGE=s3` the same holds for the bucket: never make it public or
+hand out its URLs. Only the servers' own credentials should be able to read it;
+files reach readers through `/files/`. The credentials are not Trovato
+settings: the S3 client reads the standard AWS sources (an EKS Pod Identity or
+IRSA role, the instance role, or `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` for a self hosted store such as MinIO). To move an
+existing site's files into a bucket, run `trovato files migrate-to-s3` (see
+[docs/cli-reference.md](docs/cli-reference.md#trovato-files-migrate-to-s3)),
+with writes stopped (every server scaled to zero and nothing calling `/cron`;
+maintenance mode is not enough, as administrators and cron still delete files)
+and into an empty bucket or prefix, then switch `FILE_STORAGE` and start the servers. Never
+run it again after the switch: a file deleted since would be copied back with no
+record, and be served to anyone as an unmanaged file.
 
 The kernel answers `/files/` with the type stored when the upload was validated
 and `X-Content-Type-Options: nosniff`; a proxy must pass `Content-Type` through
@@ -479,7 +503,7 @@ are applied automatically on startup. To see them first, run
 
 ## Cron
 
-Cron (scheduled publishing, the search index rebuild, temporary file and
+Cron (the scheduled publishing catch-up sweep, the search index rebuild, temporary file and
 session cleanup, plugins' `tap_cron`) runs on its own: the server calls it every
 300 seconds with nothing else to set up. No sidecar container, crontab or
 systemd timer is needed. Change the interval, or set it to `0` to turn the
@@ -492,14 +516,38 @@ go. Every caller takes the same lock, so two runs never overlap, and the
 scheduler skips a turn when cron ran less than an interval ago, so an external
 caller does not double the rate.
 
+## Timers
+
+Work due at a known second (an item's publish date, a plugin's own timers)
+runs on a timer, not on cron: every server runs a timer scheduler that sleeps
+until the next timer is due and fires it at that second, on exactly one server.
+It needs nothing set up: it uses the site's Postgres, with `LISTEN`/`NOTIFY` to
+wake every server when a timer is set earlier, and reads the table once a
+minute when nothing is due. The timers report at `/admin/reports/timers` lists,
+pauses, runs and edits them, and holds the throttles; the `TIMER_*` variables
+above override those from the environment. A connection pooler in transaction
+mode in front of Postgres does not pass `LISTEN`: there a timer set on one
+server for earlier than the next one due wakes that server at once, and the
+others up to a minute later. See
+[docs/plugin-timers.md](docs/plugin-timers.md).
+
 ## More Than One Server
 
 Several servers can run one site behind a load balancer, with no sticky
-sessions and no extra setting, if they share one Postgres, one Redis and one
-read-write volume for `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR`. See
+sessions and no extra setting, if they share one Postgres, one Redis, one
+file store (a read-write volume for `UPLOADS_DIR`, or an S3 bucket with
+`FILE_STORAGE=s3`) and one read-write volume for `PAGEFIND_OUTPUT_DIR`. See
 [docs/deployment/multi-server.md](docs/deployment/multi-server.md). On
 Kubernetes, migrations run as their own step; see
 [docs/deployment/upgrades.md](docs/deployment/upgrades.md).
+
+## Behind a CDN
+
+`EDGE_CACHE_MAX_AGE` and `EDGE_CACHE_S_MAXAGE` (both unset by default, so
+nothing changes on upgrade) let anonymous pages be marked
+`Cache-Control: public` for a CDN, with a tag header a purge plugin
+(`trovato_cdn_purge_http`, `trovato_cdn_purge_cloudflare`) uses to tell the
+CDN what changed. See [docs/deployment/cdn.md](docs/deployment/cdn.md).
 
 ## Configuration Export/Import
 

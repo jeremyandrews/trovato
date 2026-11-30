@@ -1,12 +1,34 @@
 //! The records of an import file, as they are read from it.
 
+use anyhow::Result;
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
 /// Every record type, in the order the report lists them.
 pub const RECORD_TYPES: &[&str] = &[
-    "user", "item", "revision", "comment", "alias", "redirect", "tile",
+    "user", "file", "item", "revision", "comment", "alias", "redirect", "tile", "delete",
 ];
+
+/// The kinds a `delete` record may name: every kind with an id of its own
+/// that an import can also create or change. Not `revision` (immutable, never
+/// deleted on its own) and not `redirect` (out of scope for this record).
+const DELETE_KINDS: &[&str] = &["item", "comment", "alias", "tile", "file", "user"];
+
+/// Check `kind` against [`DELETE_KINDS`], and return the matching literal (so
+/// a report bucket key is always one of the fixed strings [`RECORD_TYPES`]
+/// lists, not a copy of the file's own string).
+pub(crate) fn delete_kind(kind: &str) -> Result<&'static str> {
+    DELETE_KINDS
+        .iter()
+        .copied()
+        .find(|k| *k == kind)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "'{kind}' is not a kind a delete record can name ({})",
+                DELETE_KINDS.join(", ")
+            )
+        })
+}
 
 /// One line of the file, by its `type`.
 #[derive(Debug, Deserialize)]
@@ -19,6 +41,8 @@ pub(crate) enum Record {
     Redirect(RedirectRecord),
     User(UserRecord),
     Tile(TileRecord),
+    File(FileRecord),
+    Delete(DeleteRecord),
 }
 
 impl Record {
@@ -32,8 +56,48 @@ impl Record {
             Self::Redirect(_) => "redirect",
             Self::User(_) => "user",
             Self::Tile(_) => "tile",
+            Self::File(_) => "file",
+            Self::Delete(_) => "delete",
         }
     }
+
+    /// The id this line names: the record's own id, or for a `delete` record,
+    /// the id of the record it names.
+    pub(crate) fn id(&self) -> Uuid {
+        match self {
+            Self::Item(r) => r.id,
+            Self::Revision(r) => r.id,
+            Self::Comment(r) => r.id,
+            Self::Alias(r) => r.id,
+            Self::Redirect(r) => r.id,
+            Self::User(r) => r.id,
+            Self::Tile(r) => r.id,
+            Self::File(r) => r.id,
+            Self::Delete(r) => r.id,
+        }
+    }
+
+    /// The report bucket this line counts against: the kind it names, for
+    /// every type, so a `delete` is counted against the same bucket its
+    /// matching create or change would be (`report.of("item")`, not a
+    /// separate `"delete"` bucket). One line per kind in the printed
+    /// summary, each with its own `deleted` count.
+    pub(crate) fn bucket(&self) -> Result<&'static str> {
+        match self {
+            Self::Delete(r) => delete_kind(&r.kind),
+            other => Ok(other.type_name()),
+        }
+    }
+}
+
+/// A `delete` record: removes a stored record of `kind`, by the id its
+/// create used. An id that names nothing stored is unchanged, so a rerun is
+/// idempotent (`docs/design/import.md`, "Delete").
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeleteRecord {
+    pub id: Uuid,
+    pub kind: String,
 }
 
 /// An item as it is now: the item row and its current revision.
@@ -145,7 +209,13 @@ pub(crate) struct RedirectRecord {
 pub(crate) struct UserRecord {
     pub id: Uuid,
     pub name: String,
+    /// Empty, or left out, is an account with no address.
+    #[serde(default)]
     pub mail: String,
+    /// Shown to readers in place of `name`. Empty, or left out, is "not
+    /// set": readers see `name`.
+    #[serde(default)]
+    pub display_name: String,
     #[serde(default)]
     pub status: Option<i16>,
     #[serde(deserialize_with = "timestamp")]
@@ -178,6 +248,25 @@ pub(crate) struct TileRecord {
     pub created: i64,
     #[serde(deserialize_with = "timestamp")]
     pub changed: i64,
+}
+
+/// A file already copied into the files directory, registered under the id,
+/// owner and date the record gives.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FileRecord {
+    pub id: Uuid,
+    /// Who the file belongs to; a user id, stored or on an earlier line.
+    pub owner_id: Uuid,
+    /// Where the bytes already sit, relative to the files directory
+    /// (`UPLOADS_DIR`). No absolute path, no `..`, no symlink leading outside it.
+    pub path: String,
+    /// The name shown to users. Its extension must agree with `mime_type`.
+    pub filename: String,
+    /// The type the bytes are checked against, as an upload is.
+    pub mime_type: String,
+    #[serde(deserialize_with = "timestamp")]
+    pub created: i64,
 }
 
 /// A date as the file may give it: Unix seconds, or an RFC 3339 string.

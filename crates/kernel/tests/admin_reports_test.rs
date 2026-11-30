@@ -319,3 +319,115 @@ fn an_invalid_scheduler_interval_says_why_it_was_refused() {
         assert_eq!(before, after, "nothing was saved");
     });
 }
+
+/// The resident queue runner's two values, as the kernel reads them.
+async fn queue_runner_now(app: &TestApp) -> (bool, u64) {
+    let config = app.state.cron().queue_runner_config().await;
+    (config.enabled, config.poll_interval_secs)
+}
+
+/// B341: the resident queue runner is set on the cron report, through the
+/// forms pipeline, and the kernel's own reader sees what was saved. A value
+/// out of range is refused with its reason and leaves the setting alone.
+///
+/// Switching it on here changes no other test's cron runs: cron hands
+/// draining over only to a runner running in its own process, and no test
+/// process starts one. The report says so, since this server has not.
+#[test]
+fn the_queue_runner_is_set_on_the_cron_report() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_cookies(app, "b341qr").await;
+        let before = trovato_kernel::models::SiteConfig::get(&app.db, "queue_runner")
+            .await
+            .expect("read the setting");
+        let db = app.db.clone();
+        let restore = before.clone();
+        common::defer_cleanup(move || async move {
+            match restore {
+                Some(value) => trovato_kernel::models::SiteConfig::set(&db, "queue_runner", value)
+                    .await
+                    .unwrap(),
+                None => {
+                    sqlx::query("DELETE FROM site_config WHERE key = 'queue_runner'")
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let (status, html) = get(app, &cookies, "/admin/reports/cron").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Resident queue runner"), "the section");
+        let body = format!(
+            "{}&enabled=1&poll_interval_secs=17&op=Save+queue+runner+setting",
+            form_pairs(&html, "/admin/reports/cron/queue-runner")
+        );
+        let response = post_form(app, &cookies, "/admin/reports/cron/queue-runner", body).await;
+        assert!(
+            response.status().is_redirection(),
+            "a valid save goes back to the report, got {}",
+            response.status()
+        );
+        assert_eq!(
+            queue_runner_now(app).await,
+            (true, 17),
+            "the kernel reads what was saved"
+        );
+        assert!(
+            !app.state.cron().queue_runner_running(),
+            "and starts no runner until a restart"
+        );
+        let (_, html) = get(app, &cookies, "/admin/reports/cron").await;
+        assert!(html.contains("Queue runner setting saved."), "the flash");
+        assert!(
+            html.contains("Until then cron keeps draining queued jobs."),
+            "the report says the runner waits for a restart"
+        );
+        assert!(
+            input_value(&html, "poll_interval_secs").as_deref() == Some("17"),
+            "the form shows the saved interval"
+        );
+
+        // Out of range: refused on the report, nothing saved.
+        let body = format!(
+            "{}&enabled=1&poll_interval_secs=0&op=Save+queue+runner+setting",
+            form_pairs(&html, "/admin/reports/cron/queue-runner")
+        );
+        let response = post_form(app, &cookies, "/admin/reports/cron/queue-runner", body).await;
+        assert!(response.status().is_redirection());
+        let (_, html) = get(app, &cookies, "/admin/reports/cron").await;
+        assert!(
+            html.contains("Enter a whole number of seconds from 1 to 3600."),
+            "the report says why the value was refused"
+        );
+        assert_eq!(queue_runner_now(app).await, (true, 17), "nothing was saved");
+
+        // Unticked is off.
+        let body = format!(
+            "{}&poll_interval_secs=17&op=Save+queue+runner+setting",
+            form_pairs(&html, "/admin/reports/cron/queue-runner")
+        );
+        let response = post_form(app, &cookies, "/admin/reports/cron/queue-runner", body).await;
+        assert!(response.status().is_redirection());
+        assert_eq!(queue_runner_now(app).await, (false, 17), "the unticked box");
+
+        // A user who may run cron but not configure the site sees the
+        // setting, not the form, and a post from them is refused.
+        let (_, runner) = user_holding(app, "b341qrrun", &["run cron"]).await;
+        let (status, html) = get(app, &runner, "/admin/reports/cron").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Resident queue runner"));
+        assert!(!html.contains(r#"action="/admin/reports/cron/queue-runner""#));
+        let response = post_form(
+            app,
+            &runner,
+            "/admin/reports/cron/queue-runner",
+            "enabled=1&poll_interval_secs=5".into(),
+        )
+        .await;
+        assert_refused(response.status(), "a cron runner", "the queue runner save");
+        assert_eq!(queue_runner_now(app).await, (false, 17));
+    });
+}

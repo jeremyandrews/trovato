@@ -15,6 +15,7 @@ import { createRoot } from "react-dom/client";
 
 import { parseStored, puckToStored, storedToPuck, type PuckData } from "./data";
 import type { EditorContext } from "./fields";
+import { tr } from "./i18n";
 import { buildConfig } from "./puck-config";
 import type { ComponentDefinition, RegistryResponse, RootFieldDefinition } from "./registry";
 import "./editor.css";
@@ -26,7 +27,7 @@ async function mount(host: HTMLElement): Promise<void> {
   const registryUrl = host.dataset.componentsUrl ?? "/api/v1/page-builder/components";
 
   host.classList.add("pb-editor");
-  host.textContent = "Loading the page builder…";
+  host.textContent = tr("Loading the page builder…");
 
   let registry: ComponentDefinition[];
   let rootFields: RootFieldDefinition[];
@@ -37,7 +38,7 @@ async function mount(host: HTMLElement): Promise<void> {
     registry = body.data;
     rootFields = body.root_fields ?? [];
   } catch (e) {
-    host.textContent = `The page builder could not load its components (${String(e)}).`;
+    host.textContent = tr("The page builder could not load its components ({error}).", { error: String(e) });
     return;
   }
 
@@ -59,10 +60,10 @@ async function mount(host: HTMLElement): Promise<void> {
       onChange={(data) => {
         input.value = JSON.stringify(puckToStored(data as unknown as PuckData, rootNames));
       }}
-      headerTitle="Page builder"
+      headerTitle={tr("Page builder")}
       overrides={{
         // The form's own Save button saves the page; Puck's Publish is not used.
-        headerActions: () => <span className="pb-editor__hint">Saved with the form</span>,
+        headerActions: () => <span className="pb-editor__hint">{tr("Saved with the form")}</span>,
       }}
     />,
   );

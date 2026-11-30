@@ -29,7 +29,8 @@ Fine at any time (expand):
   (Postgres runs a file of several statements as one transaction block, where
   `CONCURRENTLY` fails), and without `IF NOT EXISTS`. A failed or cancelled
   build leaves an INVALID index under its name; the retry then fails on it
-  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand, then
+  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand (the name is in
+  the error), then
   `trovato migrate` again. (Plugin migrations always run in one transaction,
   so a plugin index on an existing table needs a contract marker. A `UNIQUE`
   index on an existing table is a new constraint and needs one too.)
@@ -96,6 +97,79 @@ When the newer release is fixed, upgrade again. Its migrations are already
 applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
+
+### Search needs `access content` and counts only what it shows
+
+**Who is affected:** visitors holding `search content` without
+`access content`, now refused search; and a non-superuser who searched
+internal stages, or their own unpublished items opened by a type-specific
+permission or a plugin such as the blog plugin. See
+[docs/admin-permissions.md](docs/admin-permissions.md#search).
+
+**How to find out.** Look for roles holding `search content` but not
+`access content`. The stock `anonymous user` and `authenticated user` roles
+hold both. Blog authors who should keep finding their own drafts in search
+need `view own unpublished content` on their role.
+
+### Edge caching headers (B303): private by default, public opt-in
+
+**Who is affected:** every deployment, for the private half; only one that
+sets `EDGE_CACHE_S_MAXAGE`, for the public half.
+
+**What changed.** A response to a signed-in visitor, a caller holding an
+`Authorization` header, a form POST, or anything that sets a cookie, now
+answers `Cache-Control: private, no-store` wherever the route itself set no
+`Cache-Control`. This is new: before B303 those responses carried no
+`Cache-Control` at all. Nothing else about them changed: no cookie, no
+header, no body is different, and a correct cache was never supposed to
+store a personal response anyway, so this should be invisible to every
+visitor and tightens, not loosens, what a misconfigured intermediate cache
+could have done with one of these pages.
+
+An anonymous page is unaffected until `EDGE_CACHE_S_MAXAGE` (seconds for a
+shared cache) is set above 0: that is the switch that turns on `Cache-Control:
+public` and a cache tag header (`EDGE_CACHE_TAG_HEADER`, default
+`Surrogate-Key`) for an anonymous, cookie-free `GET`/`HEAD` that answers 200
+with HTML in a language the URL alone decided. Unset, as every existing
+deployment is, nothing changes. See `docs/deployment/cdn.md` before setting
+it: it covers which pages qualify, the tag vocabulary, and how to configure
+Cloudflare (or another CDN) to respect these headers and accept a purge.
+
+**How to find out.** Nothing to grep for; this is a runtime behavior change,
+not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
+anonymous page exactly as it rendered before.
+
+### Accounts gain a `display_name` column
+
+**Who is affected:** nobody who does not use it. No action needed.
+
+**What changed.** `users` gains `display_name VARCHAR(255) NOT NULL DEFAULT ''`,
+an expand migration: every existing account's `display_name` is empty, which
+means "not set", so every page renders exactly as before until an account or
+an administrator sets one. A set display name is shown to readers in place of
+the login name (item bylines, comments, feeds, "Logged in as"); the login name
+itself never changes and stays what signs an account in.
+
+### `full_html` renders more markup than before
+
+**Who is affected:** a site with stored `full_html` content, in particular
+content migrated from an older site.
+
+**What changed.** `full_html`'s allowlist now keeps legacy presentational
+markup it used to strip: the `font` tag with `color`, `face` and `size`;
+`a[name]`; `img[border hspace vspace]`; table and cell presentation
+attributes (`border`, `cellpadding`, `cellspacing`, `width`, `bgcolor`,
+`valign`, `height`, `nowrap`; `align` was already kept); and a `style`
+attribute, limited to a small allowlist of properties (color, font and text
+styling, box layout and spacing, not `position`). A `margin`, `float` or
+`width` can still make an element overlap the content around it. This is
+presentational only: nothing that was
+dangerous before is allowed now, a `style` declaration whose value contains
+`url(`, `expression(`, a `javascript:` scheme, a backslash escape or a `/*`
+comment is still dropped regardless of its property. A site that relied on
+`full_html` silently stripping this markup, or that added its own `| safe`
+to work around the stripping, should review stored content for anything
+that now renders differently.
 
 ### `AdminNavDefinition` is `#[non_exhaustive]`, with a new `keywords` field
 
@@ -661,7 +735,7 @@ browser ranking stays as it was until the index is rebuilt.
 **What to do.** Request a rebuild and let cron run it:
 
 ```sh
-psql "$DATABASE_URL" -c "UPDATE pagefind_index_status SET rebuild_requested = true WHERE id = 1"
+trovato search rebuild
 curl -X POST http://localhost:3000/cron/<your cron key>
 ```
 
@@ -738,9 +812,9 @@ the item API, a plugin or `config import`; a reverse proxy in front of uploads.
 records a `file_reference` row for every file id an existing item's File field
 holds (read from the item type's field definitions), then promotes every
 `Temporary` file that has a reference to `Permanent`. It is additive and safe to
-rerun. Reversing it means deleting the backfilled rows
-(`DELETE FROM file_reference` for the pairs it added); no data is lost either
-way, and promoted files simply stay.
+rerun, and nothing about it needs undoing by hand, even to roll back: the rows
+it adds only record references the items already held, and promoted files
+simply stay.
 
 Behaviour changes that follow: a file in a File field is now served to every
 viewer of a published item that references it (before, only to its uploader

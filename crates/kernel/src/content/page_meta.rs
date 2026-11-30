@@ -265,7 +265,7 @@ pub(crate) fn plain_text(raw: &str) -> String {
 /// decodes each highlighted piece with it and must keep the spaces at the
 /// piece's edges.
 pub(crate) fn text_of(raw: &str) -> String {
-    let stripped = crate::content::item_service::strip_html(raw);
+    let stripped = crate::content::strip_html(raw);
     decode_basic_entities(&stripped)
 }
 

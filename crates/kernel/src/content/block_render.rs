@@ -12,10 +12,11 @@ use crate::routes::helpers::html_escape;
 
 /// Sanitize user-provided rich text, allowing only safe inline HTML.
 ///
-/// Uses ammonia to strip dangerous tags/attributes while preserving
-/// basic formatting tags (`<b>`, `<i>`, `<a>`, `<br>`, etc.).
+/// The kernel's [`Policy::Basic`](crate::content::Policy::Basic): dangerous
+/// tags and attributes stripped, ordinary formatting (`<b>`, `<i>`, `<a>`,
+/// `<br>` and the rest) kept.
 fn sanitize_text(input: &str) -> String {
-    ammonia::clean(input)
+    crate::content::FilterPipeline::sanitize(crate::content::Policy::Basic, input)
 }
 
 /// Validate that a URL uses a safe scheme (http or https).

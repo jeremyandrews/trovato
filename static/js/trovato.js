@@ -1,6 +1,30 @@
 // Trovato AJAX framework
 window.Trovato = window.Trovato || {};
 
+// The words scripts show, in the page's language: trovatoText('Close') reads
+// the translated table every page renders (templates/script-text.html, a
+// <template data-trovato-text>), and is the English source where the table
+// has no entry. {name} placeholders are filled from args. A script never sets
+// a literal word into the page (interface_text_guard_test).
+(function () {
+    var table = null;
+    window.trovatoText = function (source, args) {
+        if (table === null) {
+            table = {};
+            document.querySelectorAll('template[data-trovato-text]').forEach(function (tpl) {
+                if (!tpl.content) return;
+                tpl.content.querySelectorAll('[data-s]').forEach(function (el) {
+                    table[el.getAttribute('data-s')] = el.textContent;
+                });
+            });
+        }
+        var text = Object.prototype.hasOwnProperty.call(table, source) ? table[source] : String(source);
+        return text.replace(/\{([a-z_]+)\}/g, function (m, name) {
+            return args && Object.prototype.hasOwnProperty.call(args, name) ? String(args[name]) : m;
+        });
+    };
+})();
+
 // Announce a message to screen readers via the live region.
 // Clears after 5 seconds to allow re-announcement of the same message.
 Trovato.announce = function(message) {
@@ -9,6 +33,153 @@ Trovato.announce = function(message) {
         el.textContent = message;
         setTimeout(function() { el.textContent = ''; }, 5000);
     }
+};
+
+// ---------------------------------------------------------------------------
+// Trovato.fetch: the one way a script talks to the site (B85b).
+//
+// Every request a script makes goes through here, so each one gets the same
+// three things right:
+//
+// - The CSRF token. A state-changing request (anything but GET and HEAD)
+//   carries the page's token, read from the `csrf-token` meta tag, in the
+//   X-CSRF-Token header. Tokens are single use: the kernel answers every
+//   request whose header token it accepted with the next one in the same
+//   header, and this replaces the page's token with it, so a second request
+//   from the same page is not refused. (`options.csrfToken` sends a token of
+//   the caller's own instead; the next one then goes to
+//   `options.onCsrfToken`, not to the page.)
+// - JSON. `options.json` is sent as a JSON body with its content type.
+// - Errors. A response that is not 2xx rejects with an Error whose `message`
+//   is the server's own (`message` of the kernel's JSON error body, or of a
+//   plugin's `{"error": …}`), with `status` and `body` attached.
+//
+// Resolves to the Response. Trovato.fetchJson resolves to its parsed body.
+// ---------------------------------------------------------------------------
+
+// The page's CSRF token, from the `csrf-token` meta tag every signed-in page
+// carries. Never a form's `_token`: spending that would leave the form unable
+// to submit.
+Trovato.csrfToken = function() {
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? meta.getAttribute('content') || '' : '';
+};
+
+// Replace the page's CSRF token (the meta tag, created if missing).
+Trovato.setCsrfToken = function(token) {
+    if (!token) return;
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute('name', 'csrf-token');
+        document.head.appendChild(meta);
+    }
+    meta.setAttribute('content', token);
+};
+
+// The message to show for a failed response's parsed body.
+Trovato.errorMessage = function(body, status) {
+    if (body && typeof body === 'object') {
+        if (typeof body.message === 'string' && body.message) return body.message;
+        if (typeof body.error === 'string' && body.error) return body.error;
+        if (body.error && typeof body.error.message === 'string') return body.error.message;
+    }
+    if (typeof body === 'string' && body && body.length < 300 && body.indexOf('<') === -1) {
+        return body;
+    }
+    return 'The request failed' + (status ? ' (' + status + ')' : '') + '. Please try again.';
+};
+
+Trovato.fetch = function(url, options) {
+    options = options || {};
+    var init = {};
+    for (var key in options) {
+        if (Object.prototype.hasOwnProperty.call(options, key) &&
+            ['json', 'csrfToken', 'onCsrfToken'].indexOf(key) === -1) {
+            init[key] = options[key];
+        }
+    }
+    init.credentials = init.credentials || 'same-origin';
+    var method = (init.method || 'GET').toUpperCase();
+    var headers = new Headers(init.headers || {});
+    if (options.json !== undefined) {
+        headers.set('Content-Type', 'application/json');
+        init.body = JSON.stringify(options.json);
+        if (method === 'GET') method = init.method = 'POST';
+    }
+    if (method !== 'GET' && method !== 'HEAD' && !headers.has('X-CSRF-Token')) {
+        var token = options.csrfToken !== undefined ? options.csrfToken : Trovato.csrfToken();
+        if (token) headers.set('X-CSRF-Token', token);
+    }
+    init.headers = headers;
+
+    return window.fetch(url, init).then(function(response) {
+        var fresh = response.headers.get('X-CSRF-Token');
+        if (fresh) {
+            if (options.csrfToken !== undefined) {
+                if (typeof options.onCsrfToken === 'function') options.onCsrfToken(fresh);
+            } else {
+                Trovato.setCsrfToken(fresh);
+            }
+        }
+        if (response.ok) return response;
+        var type = response.headers.get('Content-Type') || '';
+        var read = type.indexOf('json') !== -1
+            ? response.json().catch(function() { return null; })
+            : response.text().catch(function() { return ''; });
+        return read.then(function(body) {
+            var error = new Error(Trovato.errorMessage(body, response.status));
+            error.status = response.status;
+            error.body = body;
+            error.response = response;
+            throw error;
+        });
+    }, function() {
+        throw new Error('Could not reach the site. Check your connection and try again.');
+    });
+};
+
+// Trovato.fetch, resolving to the parsed JSON body (null for an empty one).
+Trovato.fetchJson = function(url, options) {
+    return Trovato.fetch(url, options).then(function(response) {
+        return response.text().then(function(text) {
+            return text ? JSON.parse(text) : null;
+        });
+    });
+};
+
+// Show a message in the page's messages area, the way the server shows a
+// status message: `level` is "status", "warning" or "error". `container`, when
+// given, is where it goes instead (its content is replaced). Announced to
+// screen readers either way.
+Trovato.showMessage = function(text, level, container) {
+    level = level || 'status';
+    var box = document.createElement('div');
+    box.className = 'message message--' + level;
+    box.setAttribute('role', level === 'error' ? 'alert' : 'status');
+    box.textContent = text;
+    if (container) {
+        container.textContent = '';
+        container.appendChild(box);
+        container.hidden = false;
+        if (container.style && container.style.display === 'none') container.style.display = '';
+    } else {
+        var area = document.querySelector('.messages, .admin-messages');
+        if (!area) {
+            area = document.createElement('div');
+            area.className = 'messages';
+            var main = document.querySelector('main .container, main, body');
+            main.insertBefore(area, main.firstChild);
+        }
+        area.appendChild(box);
+    }
+    if (level !== 'error') Trovato.announce(text);
+    return box;
+};
+
+// Show a failed request's message (an Error from Trovato.fetch).
+Trovato.showError = function(error, container) {
+    return Trovato.showMessage(error && error.message ? error.message : String(error), 'error', container);
 };
 
 Trovato.ajax = {
@@ -48,7 +219,7 @@ Trovato.ajax = {
                 break;
 
             case 'alert':
-                alert(cmd.message);
+                Trovato.showMessage(cmd.message, 'warning');
                 break;
 
             case 'redirect':
@@ -172,33 +343,21 @@ Trovato.ajax = {
             values: Trovato.ajax.serializeForm(form)
         };
 
-        fetch('/system/ajax', {
+        Trovato.fetchJson('/system/ajax', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRF-Token': tokenInput ? tokenInput.value : ''
-            },
-            body: JSON.stringify(payload),
-            credentials: 'same-origin'
-        })
-        .then(function(response) {
-            var next = response.headers.get('X-CSRF-Token');
-            if (next && tokenInput) {
-                tokenInput.value = next;
+            json: payload,
+            csrfToken: tokenInput ? tokenInput.value : '',
+            onCsrfToken: function(next) {
+                if (tokenInput) tokenInput.value = next;
             }
-            if (!response.ok) {
-                throw new Error('AJAX request failed: ' + response.status);
-            }
-            return response.json();
         })
         .then(function(data) {
-            if (data.commands && data.commands.length > 0) {
+            if (data && data.commands && data.commands.length > 0) {
                 Trovato.ajax.executeCommands(data.commands);
             }
         })
         .catch(function(error) {
-            console.error('AJAX error:', error);
-            alert('An error occurred. Please try again.');
+            Trovato.showError(error);
         });
     }
 };
@@ -255,7 +414,8 @@ Trovato.updateFieldDelta = function(args) {
 // Announce flash/status messages to screen readers on page load.
 // Messages rendered server-side (non-AJAX) need explicit announcement
 // since they aren't created via AJAX commands.
-(function announceFlashMessages() {
+// This file loads in <head>, so it waits for the page.
+document.addEventListener('DOMContentLoaded', function announceFlashMessages() {
     var messages = document.querySelectorAll('.message, .messages .status, [role="alert"]');
     if (messages.length === 0) return;
     // Small delay so the live region is registered by assistive tech first
@@ -269,15 +429,18 @@ Trovato.updateFieldDelta = function(args) {
             Trovato.announce(texts.join('. '));
         }
     }, 100);
-})();
+});
 
 // Reset the add field form after successful submission
 Trovato.resetAddFieldForm = function() {
-    var form = document.getElementById('add-field-form');
+    // The section around the form carries the id; the form is the one its
+    // "Add field" button submits.
+    var section = document.getElementById('add-field-form');
+    var form = section && section.querySelector('form');
     if (form) {
         form.reset();
         // Clear the userEdited flag so auto-generation works again
-        var nameInput = document.getElementById('new_field_name');
+        var nameInput = form.querySelector('input[name="name"]');
         if (nameInput) {
             delete nameInput.dataset.userEdited;
         }

@@ -5,11 +5,11 @@
     class="fieldset fieldset--collapsible"{% if not element.collapsed %} open{% endif %}
     {% if element.attributes %}{% for key, value in element.attributes %} {{ key }}="{{ value }}"{% endfor %}{% endif %}
 >
-    <summary class="fieldset__summary">{{ element.title | default(value="") }}</summary>
+    <summary class="fieldset__summary">{% if element.title %}{{ t(s=element.title) }}{% endif %}</summary>
 
     <div class="fieldset__content">
         {% if element.description %}
-        <p class="form-item__description">{{ element.description }}</p>
+        <p class="form-item__description">{{ t(s=element.description) }}</p>
         {% endif %}
 
         {{ children | safe }} {# SAFE: kernel FormBuilder-generated HTML — child elements already rendered by the kernel #}
@@ -21,13 +21,13 @@
 >
     {% if element.title %}
     <legend>
-        {{ element.title }}
+        {{ t(s=element.title) }}
     </legend>
     {% endif %}
 
     <div class="fieldset__content">
         {% if element.description %}
-        <p class="form-item__description">{{ element.description }}</p>
+        <p class="form-item__description">{{ t(s=element.description) }}</p>
         {% endif %}
 
         {{ children | safe }} {# SAFE: kernel FormBuilder-generated HTML — child elements already rendered by the kernel #}

@@ -35,12 +35,16 @@ impl FormService {
     }
 
     /// Finish building `form`: mint its CSRF token, let plugins alter it, and
-    /// save `form_state` with the inputs the altered form renders.
+    /// save `form_state` with the inputs the altered form renders. A GET form
+    /// is only altered: it gets no token and nothing is saved.
     ///
     /// `tap_form_alter` runs once per implementing plugin in weight order, each
     /// receiving the previous plugin's output, so two plugins altering one form
     /// compose. An empty or unparsable answer leaves the form as it was. A
-    /// plugin cannot change the form's id, build id or token.
+    /// plugin cannot change the form's id, build id, token, method or
+    /// associated inputs: whether a token and saved state exist is decided
+    /// by the method before alteration, so a plugin turning a GET form into a
+    /// POST one would get a form that can never submit.
     ///
     /// The rendered input list ([`Form::rendered_inputs`]) is taken after
     /// alteration and kept server side in `form_state`; the submission builder
@@ -52,11 +56,18 @@ impl FormService {
         state: &RequestState,
         mut form_state: FormState,
     ) -> Result<Form> {
-        form.token = generate_csrf_token(session).await;
-        let (form_id, build_id, token) = (
+        // A GET form (a listing's filter, a search box) changes nothing, so it
+        // carries no token and no saved state: only plugins' alterations.
+        let get = form.method.eq_ignore_ascii_case("get");
+        if !get {
+            form.token = generate_csrf_token(session).await;
+        }
+        let (form_id, build_id, token, method, associated) = (
             form.form_id.clone(),
             form.form_build_id.clone(),
             form.token.clone(),
+            form.method.clone(),
+            form.associated_inputs.clone(),
         );
 
         for handler in self.dispatcher.registry().get_handlers("tap_form_alter") {
@@ -79,6 +90,8 @@ impl FormService {
                     form.form_id = form_id.clone();
                     form.form_build_id = build_id.clone();
                     form.token = token.clone();
+                    form.method = method.clone();
+                    form.associated_inputs = associated.clone();
                     form.ajax_token.clear();
                 }
                 Err(e) => {
@@ -87,6 +100,9 @@ impl FormService {
             }
         }
 
+        if get {
+            return Ok(form);
+        }
         if form.uses_ajax() {
             form.ajax_token = generate_csrf_token(session).await;
         }
@@ -156,11 +172,38 @@ impl FormService {
             Err(errors) => errors.clone(),
         };
 
+        errors.extend(
+            self.validate_values(
+                &form_state,
+                posted_values(posted, &form_state.rendered_fields),
+                state,
+            )
+            .await,
+        );
+
+        match built {
+            Ok(value) if errors.is_empty() => Ok((form_state, value)),
+            _ => Err(ProcessError::Invalid(errors)),
+        }
+    }
+
+    /// `tap_form_validate` for `values` of the form `form_state` saved: every
+    /// plugin's errors, in dispatch order. [`Self::process`] runs it on a
+    /// posted form; a submission that arrives another way (an AJAX trigger
+    /// that saves) runs it itself, with `values_of_rendered` applied, so
+    /// plugins check it as they would the post.
+    pub async fn validate_values(
+        &self,
+        form_state: &FormState,
+        values: serde_json::Map<String, Value>,
+        state: &RequestState,
+    ) -> Vec<ValidationError> {
         let validate_input = serde_json::json!({
             "form_id": form_state.form_id,
-            "values": posted_values(posted, &form_state.rendered_fields),
+            "values": values,
         });
         let input = serde_json::to_string(&validate_input).unwrap_or_default();
+        let mut errors = Vec::new();
         for result in self
             .dispatcher
             .dispatch("tap_form_validate", &input, state.clone())
@@ -178,11 +221,7 @@ impl FormService {
                 ),
             }
         }
-
-        match built {
-            Ok(value) if errors.is_empty() => Ok((form_state, value)),
-            _ => Err(ProcessError::Invalid(errors)),
-        }
+        errors
     }
 
     /// Tell plugins a submission was saved: `tap_form_submit`, once.
@@ -197,9 +236,27 @@ impl FormService {
         item_id: Option<uuid::Uuid>,
         state: &RequestState,
     ) {
+        self.submitted_values(
+            form_state,
+            posted_values(posted, &form_state.rendered_fields),
+            item_id,
+            state,
+        )
+        .await;
+    }
+
+    /// [`Self::submitted`] for `values` already taken from the submission
+    /// (an AJAX trigger that saves; see [`Self::validate_values`]).
+    pub async fn submitted_values(
+        &self,
+        form_state: &FormState,
+        values: serde_json::Map<String, Value>,
+        item_id: Option<uuid::Uuid>,
+        state: &RequestState,
+    ) {
         let input = serde_json::json!({
             "form_id": form_state.form_id,
-            "values": posted_values(posted, &form_state.rendered_fields),
+            "values": values,
             "item_id": item_id,
         });
         self.dispatcher
@@ -489,7 +546,7 @@ impl TapError {
 /// [`Form::rendered_inputs`]), so form machinery (`_token`, `_form_build_id`),
 /// anything a client added to the body, and password inputs, which that list
 /// never holds, do not reach a plugin.
-fn posted_values(
+pub(crate) fn posted_values(
     posted: &crate::content::submission::PostedForm,
     rendered: &[String],
 ) -> serde_json::Map<String, Value> {
@@ -499,7 +556,17 @@ fn posted_values(
         if out.contains_key(base) || !rendered.iter().any(|r| r == base) {
             continue;
         }
-        let values = posted.values_of(base);
+        // `name[0]`, `name[1]`… in delta order, then a bare `name`, then
+        // `name[]` (a multiple select, a listing's row checkboxes) as posted.
+        let list = format!("{base}[]");
+        let mut values = posted.values_of(base);
+        values.extend(
+            posted
+                .0
+                .iter()
+                .filter(|(k, _)| *k == list)
+                .map(|(_, v)| v.as_str()),
+        );
         let value = if name.contains('[') || values.len() > 1 {
             Value::Array(
                 values
@@ -515,11 +582,47 @@ fn posted_values(
     out
 }
 
+/// The values of an AJAX request as plugins receive them: only the inputs
+/// the form rendered (`rendered`), as [`posted_values`] keeps them for a post.
+pub(crate) fn values_of_rendered(
+    values: &serde_json::Map<String, Value>,
+    rendered: &[String],
+) -> serde_json::Map<String, Value> {
+    values
+        .iter()
+        .filter(|(name, _)| rendered.iter().any(|r| r == *name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_with_empty_brackets_is_a_list_of_its_values() {
+        use crate::content::submission::PostedForm;
+        let posted = PostedForm(vec![
+            ("ids[]".into(), "a".into()),
+            ("ids[]".into(), "b".into()),
+            ("one[]".into(), "x".into()),
+        ]);
+        let values = posted_values(&posted, &["ids".to_string(), "one".to_string()]);
+        assert_eq!(values["ids"], serde_json::json!(["a", "b"]));
+        assert_eq!(values["one"], serde_json::json!(["x"]));
+    }
+
+    #[test]
+    fn ajax_values_keep_only_the_rendered_inputs() {
+        let mut values = serde_json::Map::new();
+        values.insert("label".into(), Value::from("Body"));
+        values.insert("smuggled".into(), Value::from("x"));
+        let kept = values_of_rendered(&values, &["label".to_string()]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept["label"], "Body");
+    }
 
     #[test]
     fn plugins_see_only_the_rendered_inputs() {

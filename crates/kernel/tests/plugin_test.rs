@@ -685,6 +685,8 @@ async fn every_known_host_interface_except_pending_is_registered() {
         (func (param i32 i32 i32 i32 i32 i32) (result i32)))
       (import "trovato:kernel/vocabulary" "create-owned"
         (func (param i32 i32 i32 i32) (result i32)))
+      (import "trovato:kernel/timer" "set"
+        (func (param i32 i32) (result i32)))
       (memory (export "memory") 1))
     "#;
 
@@ -715,6 +717,7 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "text-format",
         "query",
         "vocabulary",
+        "timer",
     ]
     .into_iter()
     .collect();
@@ -970,9 +973,9 @@ async fn in_tree_plugins_load_with_declared_subsets() {
 
     // Every in-tree plugin dir that ships BOTH a manifest and a matching compiled
     // `<name>.wasm` must have loaded under its declared subset. (`ritrovo_importer`
-    // is `.wasm`-only with no in-tree manifest, so it is skipped here — its
-    // declaration lives in the ritrovo repo, which owns and builds it. It is the
-    // last in-tree ritrovo artifact; FR-25 removes it.)
+    // is `.wasm`-only with no in-tree manifest, so it is skipped here: its wasm
+    // is built from the Ritrovo repository by scripts/ci-build-plugins.sh for
+    // ritrovo_paired_consumer_test.rs, and its manifest lives in Ritrovo.)
     let mut checked = 0;
     for entry in std::fs::read_dir(&plugins_dir).expect("read plugins dir") {
         let dir = entry.expect("dir entry").path();

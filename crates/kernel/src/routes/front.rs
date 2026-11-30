@@ -27,9 +27,12 @@ use axum::{
 use tower::ServiceExt;
 use tower_sessions::Session;
 
+use uuid::Uuid;
+
 use crate::content::FilterPipeline;
 use crate::middleware::language::{ResolvedLanguage, text_direction_for_language};
-use crate::models::SiteConfig;
+use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::{SiteConfig, UrlAlias};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -63,7 +66,7 @@ async fn front_page(
     let requested_path = requested.map(|Extension(r)| r.0);
 
     let viewer = super::item::get_user_context(&session, &state).await;
-    let content = render_promoted_listing(&state, &viewer).await;
+    let content = render_promoted_listing(&state, &viewer, &active_language).await;
 
     let mut context = tera::Context::new();
     insert_language_context(&mut context, &active_language);
@@ -72,10 +75,12 @@ async fn front_page(
     }
     inject_site_context(&state, &session, &mut context, "/").await;
 
-    match state
-        .theme()
-        .render_page("/front", "Home", &content, &mut context)
-    {
+    match state.theme().render_page(
+        "/front",
+        &crate::i18n::text("Home", &[]),
+        &content,
+        &mut context,
+    ) {
         Ok(html) => Html(html).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to render the front page");
@@ -351,7 +356,14 @@ fn insert_language_context(context: &mut tera::Context, active_language: &str) {
 /// ([`crate::content::ItemService::filter_page_for_view`]), so a viewer
 /// without `access content`, or one a plugin denies an item to, is not shown
 /// it, and a field they may not view is not used for its teaser.
-async fn render_promoted_listing(state: &AppState, viewer: &UserContext) -> String {
+async fn render_promoted_listing(state: &AppState, viewer: &UserContext, language: &str) -> String {
+    // A listing of items, same as a gather query's (B303): promoting,
+    // demoting or editing any item should purge this page from a CDN, so it
+    // carries the `items` tag rather than one `item:<uuid>` tag per row
+    // (`list_promoted` is a raw query, not `ItemService::load`, so nothing
+    // else records it).
+    crate::edge_cache::tags::record_items();
+
     // Over-fetch so a few items the viewer may not see do not leave the
     // listing short.
     let candidates = state
@@ -368,13 +380,25 @@ async fn render_promoted_listing(state: &AppState, viewer: &UserContext) -> Stri
         return String::new();
     }
 
+    // Each item's address: its alias when it has one, `/item/{id}`
+    // otherwise, one query for the whole listing (never one per item), the
+    // same resolver a gather row and a search result use.
+    let ids: Vec<String> = promoted.iter().map(|item| item.id.to_string()).collect();
+    let urls = UrlAlias::canonical_urls_for_ids(state.db(), &ids, &[LIVE_STAGE_ID], language).await;
+    let url_of = |id: Uuid| -> String {
+        urls.get(&id.to_string())
+            .cloned()
+            .unwrap_or_else(|| format!("/item/{id}"))
+    };
+
     let mut html = String::from("<div class=\"front-listing\">");
 
     for item in &promoted {
+        let href = url_of(item.id);
         html.push_str("<div class=\"blog-teaser\">");
         html.push_str(&format!(
-            "<h2 class=\"blog-teaser__title\"><a href=\"/item/{}\">{}</a></h2>",
-            item.id,
+            "<h2 class=\"blog-teaser__title\"><a href=\"{}\">{}</a></h2>",
+            href,
             html_escape(&item.title)
         ));
 
@@ -400,8 +424,7 @@ async fn render_promoted_listing(state: &AppState, viewer: &UserContext) -> Stri
         }
 
         html.push_str(&format!(
-            "<a href=\"/item/{}\" class=\"blog-teaser__read-more\">Read more &rarr;</a>",
-            item.id
+            "<a href=\"{href}\" class=\"blog-teaser__read-more\">Read more &rarr;</a>"
         ));
         html.push_str("</div>");
     }

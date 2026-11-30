@@ -6,7 +6,7 @@
     {% endif %}
 
     {% if rows | length == 0 %}
-    <p class="empty">No blog posts yet.</p>
+    <p class="empty">{{ t(s="No blog posts yet.") }}</p>
     {% else %}
     <div class="blog-listing__items">
         {% for row in rows %}
@@ -21,7 +21,7 @@
             <div class="blog-teaser__meta">
                 <time>{{ row.created | format_date }}</time>
                 {% if row.author %}
-                <span class="blog-teaser__author">by {% if row.author.url %}<a href="{{ row.author.url }}">{{ row.author.name }}</a>{% else %}{{ row.author.name }}{% endif %}</span>
+                <span class="blog-teaser__author">{% if row.author.url %}{{ t(s="by", ctx="byline") }} <a href="{{ row.author.url }}">{{ row.author.name }}</a>{% else %}{{ t(s="by {name}", name=row.author.name) }}{% endif %}</span>
                 {% endif %}
             </div>
             {# `field_body` is the field `trovato_blog` defines for a blog post.
@@ -37,7 +37,7 @@
                     {% endif %}
                 {% endif %}
             {% endif %}
-            <a href="{{ row_url }}" class="blog-teaser__read-more">Read more &rarr;</a>
+            <a href="{{ row_url }}" class="blog-teaser__read-more">{{ t(s="Read more") }} &rarr;</a>
         </article>
         {% endfor %}
     </div>
