@@ -1188,6 +1188,9 @@ impl AppState {
         // before UserService, so it holds a OnceLock this fills, same as the
         // item-access seam above.
         gather.set_user_service(users.clone());
+        // And the file service (B337), so a row's File fields carry the URLs
+        // their files are served at.
+        gather.set_file_service(files.clone());
 
         // Only now is the install task handed both. This is the last of
         // gather's late bindings (item access, record types, users), and the

@@ -469,7 +469,7 @@ sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, s
 
 ["category.anonymous.cold"]
 queries = 20
-cache_gets = 22
+cache_gets = 23
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -539,7 +539,7 @@ sql = "set local statement_timeout = ?"
 
 ["category.anonymous.warm"]
 queries = 16
-cache_gets = 22
+cache_gets = 23
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -593,7 +593,7 @@ sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
 queries = 22
-cache_gets = 23
+cache_gets = 24
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -671,7 +671,7 @@ sql = "set local statement_timeout = ?"
 
 ["category.user.warm"]
 queries = 16
-cache_gets = 23
+cache_gets = 24
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -763,7 +763,7 @@ sql = "select * from users where id = $?"
 
 ["feed.anonymous.cold"]
 queries = 12
-cache_gets = 13
+cache_gets = 14
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0
@@ -821,7 +821,7 @@ sql = "set local statement_timeout = ?"
 
 ["feed.anonymous.warm"]
 queries = 9
-cache_gets = 13
+cache_gets = 14
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -867,7 +867,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.anonymous.cold"]
 queries = 17
-cache_gets = 19
+cache_gets = 20
 cache_misses = 13
 cache_sets = 0
 plugin_calls = 0
@@ -929,7 +929,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.anonymous.warm"]
 queries = 14
-cache_gets = 19
+cache_gets = 20
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -979,7 +979,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.user.cold"]
 queries = 19
-cache_gets = 20
+cache_gets = 21
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -1049,7 +1049,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.user.warm"]
 queries = 14
-cache_gets = 20
+cache_gets = 21
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
