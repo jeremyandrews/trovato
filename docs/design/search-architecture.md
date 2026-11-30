@@ -14,7 +14,7 @@ Trovato already has tsvector-based full-text search (PostgreSQL, server-side). I
 2. **Keyword-only.** Searching "performance issues" won't find an article about "site speed optimization." Users don't think in keywords; they think in concepts.
 3. **No progressive enhancement.** Results are all-or-nothing. The user waits for the server, sees results, done. No opportunity to enrich results after the initial display.
 
-The goal: instant client-side results with no server load for basic searches, AI-powered semantic understanding layered on top, and streaming AI summaries for a conversational search experience. All without requiring vector databases or embedding pipelines as a prerequisite.
+The goal: instant client-side results with no server load for basic searches, AI-powered semantic understanding layered on top, and AI summaries for a conversational search experience. All without requiring vector databases or embedding pipelines as a prerequisite.
 
 ---
 
