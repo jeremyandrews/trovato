@@ -138,7 +138,10 @@ pub struct ModeratedItem {
     pub author_id: Uuid,
     /// When the latest revision was saved, a Unix timestamp.
     pub changed: i64,
-    /// The latest revision's state: `draft` or `archived`.
+    /// The latest revision's state: a state id of the workflow the item's
+    /// type uses, never a published one (`Item::list_moderated` excludes
+    /// those). Look it up in that type's workflow for a label; the id alone
+    /// does not say which workflow produced it.
     pub state: String,
     /// Whether the latest revision is a draft ahead of the published one.
     pub ahead: bool,
@@ -675,12 +678,34 @@ impl Item {
     }
 
     /// The items of moderated types whose latest revision is not published,
-    /// newest change first: the moderated content list. `state` narrows it to
-    /// one state. A revision saved before its type was moderated reads its
-    /// state from its status, as `content::moderation::state_of` does.
+    /// newest change first: the moderated content list, for a caller that only
+    /// ever deals with the shipped editorial workflow's `published` state.
+    /// `state` narrows it to one state. A revision saved before its type was
+    /// moderated reads its state from its status, as
+    /// `content::moderation::ModerationWorkflow::state_of` does.
+    ///
+    /// A thin wrapper over [`Self::list_moderated_for_workflows`], which a
+    /// caller juggling more than one workflow's published states needs.
     pub async fn list_moderated(
         pool: &PgPool,
         state: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedItem>> {
+        let only = state.map(|s| vec![s.to_string()]);
+        Self::list_moderated_for_workflows(pool, &["published".to_string()], only.as_deref(), limit)
+            .await
+    }
+
+    /// [`Self::list_moderated`], excluding every state in `published_states`
+    /// rather than the literal `published`, and narrowed to `only` when given
+    /// (a single-state filter, or the dashboard's set of states a reviewer
+    /// should see): what a site with more than one moderation workflow in use
+    /// needs, since a workflow may name its published state something other
+    /// than `published`.
+    pub async fn list_moderated_for_workflows(
+        pool: &PgPool,
+        published_states: &[String],
+        only: Option<&[String]>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
         sqlx::query_as::<_, ModeratedItem>(
@@ -697,10 +722,11 @@ impl Item {
                      ORDER BY created DESC, id DESC LIMIT 1 \
                  ) r ON true \
              ) latest \
-             WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
-             ORDER BY changed DESC, id DESC LIMIT $2",
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             ORDER BY changed DESC, id DESC LIMIT $3",
         )
-        .bind(state)
+        .bind(published_states)
+        .bind(only)
         .bind(limit)
         .fetch_all(pool)
         .await

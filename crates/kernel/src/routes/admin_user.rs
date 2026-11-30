@@ -2224,7 +2224,7 @@ struct GridPermission {
 /// This is also the exact set the save is allowed to revoke, which is why both
 /// sides go through one function. A permission missing from here is one the
 /// screen cannot show, cannot grant, and must not take away.
-fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
+async fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
     let mut rows: Vec<GridPermission> = KERNEL_PERMISSIONS
         .iter()
         .map(|name| GridPermission {
@@ -2245,6 +2245,26 @@ fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
                 provider: "Text formats".to_string(),
                 description: format!("Use the {} text format.", format.name),
             });
+        }
+    }
+
+    // `use <workflow> transition <id>` for every transition of every stored
+    // moderation workflow (B301): the same dynamic-permission pattern as the
+    // text formats above.
+    match state.items().list_moderation_workflows().await {
+        Ok(workflows) => {
+            for derived in crate::content::moderation::derived_permissions(&workflows) {
+                if !rows.iter().any(|r| r.name == derived.name) {
+                    rows.push(GridPermission {
+                        name: derived.name,
+                        provider: "Moderation workflows".to_string(),
+                        description: derived.description,
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the moderation workflows for the permission grid");
         }
     }
 
@@ -2292,7 +2312,7 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
     // hidden permission names join this form through their `form`
     // attribute, so the form holds only the button, and declares the grid's
     // inputs so a plugin's validate and submit taps see what was posted.
-    let grid = grid_permissions(&state);
+    let grid = grid_permissions(&state).await;
     let mut form = crate::form::Form::new(PERMISSIONS_FORM_ID)
         .action("/admin/people/permissions")
         .element("op", FormElement::submit("Save permissions").weight(10));
@@ -2398,6 +2418,7 @@ async fn save_permissions(
     // it is neither granted nor revoked on any role: the grid is the
     // `plan_role_membership` rule applied one box at a time.
     let known: std::collections::HashSet<String> = grid_permissions(&state)
+        .await
         .into_iter()
         .map(|p| p.name)
         .collect();

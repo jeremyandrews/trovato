@@ -1,166 +1,352 @@
-//! Content moderation: the editorial workflow of one item (B158).
+//! Content moderation: configurable editorial workflows (B158, B301).
 //!
-//! A content type whose settings say `moderation: true` is moderated. Each of
-//! its revisions carries a state, `item_revision.moderation_state`: Draft,
-//! Published or Archived. A save is a transition from the state of the item's
-//! latest revision to the state the user asks for, and each transition is
-//! granted by its own permission, named as Drupal's Editorial workflow names
-//! it (`use editorial transition publish`), so a migrated role keeps its
-//! grants.
+//! A content type whose settings say `moderation: true` is moderated, and
+//! each of its revisions carries a state, `item_revision.moderation_state`.
+//! Which states and transitions exist is no longer compiled into the kernel:
+//! one site configuration variable, [`WORKFLOWS_KEY`] (`moderation.workflows`),
+//! holds every workflow a site has defined, each with its own states (each
+//! either published or not, and either the default revision of its item or a
+//! forward one, see below) and transitions, and a type names the workflow it
+//! uses in its own settings (`moderation_workflow`, defaulting to
+//! [`EDITORIAL`]). Each transition is granted by its own permission, named
+//! `use <workflow id> transition <transition id>`; the shipped default,
+//! [`builtin_editorial`], keeps Drupal's Editorial workflow's names exactly
+//! (`use editorial transition publish`, and so on), so an existing site's
+//! roles keep their grants and its items keep moving exactly as they did.
 //!
-//! The item row is the item's default revision, what visitors see, and stays
-//! as it is when a published item is saved as a Draft: that save writes only a
-//! revision (a forward draft), and the item row changes when a later
-//! transition publishes or archives. The read path never asks about
-//! moderation.
+//! A state's `default_revision` flag decides what a save that reaches it does
+//! to the item row, the one visitors see: `true` replaces it, as Published and
+//! Archived do today; `false` means a save into that state over a published
+//! item is a forward revision, recorded but not shown, so the item row stays
+//! the published one until a later transition reaches a `default_revision`
+//! state. A published state (`published: true`) must be a default-revision
+//! state too: an item cannot be both visible and not what the item row holds.
 //!
-//! The states and transitions are fixed, the Editorial workflow every Drupal
-//! site with content moderation starts from; a type is moderated or not. This
-//! module is pure: [`ItemService`](super::ItemService) applies it on every
-//! write path.
+//! This module is pure: [`ItemService`](super::ItemService) loads the
+//! workflow a type uses and applies it on every write path. See
+//! `docs/design/moderation-workflows.md`.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::tap::UserContext;
 
-/// A revision being worked on, not visible to visitors.
-pub const DRAFT: &str = "draft";
-/// The revision visitors see.
-pub const PUBLISHED: &str = "published";
-/// Taken down: unpublished, kept.
-pub const ARCHIVED: &str = "archived";
-
-/// Every state, in the order a form offers them.
-pub const STATES: &[&str] = &[DRAFT, PUBLISHED, ARCHIVED];
+/// The site configuration key the kernel reads every stored workflow from.
+pub const WORKFLOWS_KEY: &str = "moderation.workflows";
 
 /// The type setting that turns moderation on.
 pub const SETTING: &str = "moderation";
 
+/// The type setting naming which workflow it uses; absent means
+/// [`EDITORIAL`].
+pub const WORKFLOW_SETTING: &str = "moderation_workflow";
+
+/// The shipped workflow's id, and the default for a moderated type that names
+/// none.
+pub const EDITORIAL: &str = "editorial";
+
 /// The permission that lets a user read the latest revision of an item they
-/// may view, when it is a draft ahead of the published one, and the moderated
-/// content list (Drupal's `view latest version`).
+/// may view, when it is ahead of the one the item row holds, and the
+/// moderated content list (Drupal's `view latest version`).
 pub const VIEW_LATEST_VERSION: &str = "view latest version";
 
-/// One transition of the workflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A state a workflow's items may be in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    /// The machine name, at most 32 characters, matching `^[a-z][a-z0-9_]*$`.
+    pub id: String,
+    /// What a person calls it.
+    pub label: String,
+    /// Whether an item in this state is shown to a holder of
+    /// `access content`. A published state is always a default-revision
+    /// state: an item cannot be visible and not what the item row holds.
+    #[serde(default)]
+    pub published: bool,
+    /// Whether a save that reaches this state replaces the item row (`true`,
+    /// what Published and Archived do today) or, over a published item,
+    /// becomes a forward revision left beside it (`false`, what Draft does
+    /// today).
+    #[serde(default)]
+    pub default_revision: bool,
+}
+
+/// A move from one state to another that holders of its permission may make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transition {
     /// The machine name, which the permission carries.
-    pub id: &'static str,
+    pub id: String,
     /// What a person calls it.
-    pub label: &'static str,
+    pub label: String,
     /// The states it leaves from.
-    pub from: &'static [&'static str],
+    pub from: Vec<String>,
     /// The state it arrives at.
-    pub to: &'static str,
+    pub to: String,
 }
 
-/// The Editorial workflow's transitions.
-pub const TRANSITIONS: &[Transition] = &[
-    Transition {
-        id: "create_new_draft",
-        label: "Create New Draft",
-        from: &[DRAFT, PUBLISHED],
-        to: DRAFT,
-    },
-    Transition {
-        id: "publish",
-        label: "Publish",
-        from: &[DRAFT, PUBLISHED],
-        to: PUBLISHED,
-    },
-    Transition {
-        id: "archive",
-        label: "Archive",
-        from: &[PUBLISHED],
-        to: ARCHIVED,
-    },
-    Transition {
-        id: "archived_draft",
-        label: "Restore to Draft",
-        from: &[ARCHIVED],
-        to: DRAFT,
-    },
-    Transition {
-        id: "archived_published",
-        label: "Restore",
-        from: &[ARCHIVED],
-        to: PUBLISHED,
-    },
-];
-
-/// The permission that grants `transition`.
-pub fn permission(transition: &Transition) -> String {
-    format!("use editorial transition {}", transition.id)
+/// One site's named workflow: its states, in the order a form offers them,
+/// its transitions, and the state a new item starts in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationWorkflow {
+    /// The machine name. Carried by every transition's permission
+    /// (`use <id> transition <transition id>`).
+    pub id: String,
+    /// What a person calls it.
+    pub label: String,
+    /// The state a new item starts in.
+    pub default_state: String,
+    /// Every state, in the order a form offers them.
+    pub states: Vec<State>,
+    /// Every transition.
+    pub transitions: Vec<Transition>,
 }
 
-/// Every transition permission, for the permission list.
-pub const TRANSITION_PERMISSIONS: &[&str] = &[
-    "use editorial transition create_new_draft",
-    "use editorial transition publish",
-    "use editorial transition archive",
-    "use editorial transition archived_draft",
-    "use editorial transition archived_published",
-];
-
-/// The state named `name`, as the module's own `&'static str`, if it is one.
-pub fn state(name: &str) -> Option<&'static str> {
-    STATES.iter().copied().find(|s| *s == name)
+/// The stored shape of [`WORKFLOWS_KEY`]: every workflow the site has
+/// defined.
+#[derive(Debug, Clone, Deserialize)]
+struct Workflows {
+    workflows: Vec<ModerationWorkflow>,
 }
 
-/// What a person calls a state.
-pub fn label(state: &str) -> &'static str {
-    match state {
-        DRAFT => "Draft",
-        PUBLISHED => "Published",
-        ARCHIVED => "Archived",
-        _ => "Unknown",
+fn parse(value: &serde_json::Value) -> Result<Workflows, String> {
+    serde_json::from_value::<Workflows>(value.clone()).map_err(|e| {
+        format!(
+            "`{WORKFLOWS_KEY}` must be {{workflows: [{{id, label, default_state, states, \
+             transitions}}]}}: {e}"
+        )
+    })
+}
+
+/// The Editorial workflow: Draft, Published and Archived, with the five
+/// transitions Drupal's content moderation module ships, named exactly as it
+/// names them. Pure, and what a moderated type uses when
+/// [`WORKFLOWS_KEY`] is absent or unreadable, or names no workflow with the
+/// id the type asks for (each logged as a warning, since it is otherwise
+/// invisible to an operator).
+pub fn builtin_editorial() -> ModerationWorkflow {
+    ModerationWorkflow {
+        id: EDITORIAL.to_string(),
+        label: "Editorial".to_string(),
+        default_state: "draft".to_string(),
+        states: vec![
+            State {
+                id: "draft".to_string(),
+                label: "Draft".to_string(),
+                published: false,
+                default_revision: false,
+            },
+            State {
+                id: "published".to_string(),
+                label: "Published".to_string(),
+                published: true,
+                default_revision: true,
+            },
+            State {
+                id: "archived".to_string(),
+                label: "Archived".to_string(),
+                published: false,
+                default_revision: true,
+            },
+        ],
+        transitions: vec![
+            Transition {
+                id: "create_new_draft".to_string(),
+                label: "Create New Draft".to_string(),
+                from: vec!["draft".to_string(), "published".to_string()],
+                to: "draft".to_string(),
+            },
+            Transition {
+                id: "publish".to_string(),
+                label: "Publish".to_string(),
+                from: vec!["draft".to_string(), "published".to_string()],
+                to: "published".to_string(),
+            },
+            Transition {
+                id: "archive".to_string(),
+                label: "Archive".to_string(),
+                from: vec!["published".to_string()],
+                to: "archived".to_string(),
+            },
+            Transition {
+                id: "archived_draft".to_string(),
+                label: "Restore to Draft".to_string(),
+                from: vec!["archived".to_string()],
+                to: "draft".to_string(),
+            },
+            Transition {
+                id: "archived_published".to_string(),
+                label: "Restore".to_string(),
+                from: vec!["archived".to_string()],
+                to: "published".to_string(),
+            },
+        ],
     }
 }
 
-/// The transition from `from` to `to`, if the workflow has one.
-pub fn transition(from: &str, to: &str) -> Option<&'static Transition> {
-    TRANSITIONS
-        .iter()
-        .find(|t| t.to == to && t.from.contains(&from))
+impl ModerationWorkflow {
+    /// The state named `id`, if this workflow has one.
+    pub fn state(&self, id: &str) -> Option<&State> {
+        self.states.iter().find(|s| s.id == id)
+    }
+
+    /// What a person calls the state named `id`; "Unknown" when this workflow
+    /// has none by that name (a revision stored by a workflow this type no
+    /// longer uses).
+    pub fn label(&self, id: &str) -> String {
+        self.state(id)
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| "Unknown".to_string())
+    }
+
+    /// Whether the state named `id` is published.
+    pub fn is_published(&self, id: &str) -> bool {
+        self.state(id).is_some_and(|s| s.published)
+    }
+
+    /// The transition from `from` to `to`, if this workflow has one.
+    pub fn transition(&self, from: &str, to: &str) -> Option<&Transition> {
+        self.transitions
+            .iter()
+            .find(|t| t.to == to && t.from.iter().any(|f| f == from))
+    }
+
+    /// The permission that grants the transition named `id`.
+    pub fn permission(&self, transition_id: &str) -> String {
+        format!("use {} transition {transition_id}", self.id)
+    }
+
+    /// Whether `user` may move an item from `from` to `to`: the workflow has
+    /// the transition and the user holds its permission. An administrator
+    /// holds every permission; the kernel's background principal acts for the
+    /// site.
+    pub fn may(&self, from: &str, to: &str, user: &UserContext) -> bool {
+        self.transition(from, to)
+            .is_some_and(|t| user.is_background() || user.can(&self.permission(&t.id)))
+    }
+
+    /// The states `user` may move an item in state `from` to, in form order.
+    pub fn targets(&self, from: &str, user: &UserContext) -> Vec<String> {
+        self.states
+            .iter()
+            .map(|s| &s.id)
+            .filter(|to| self.may(from, to, user))
+            .cloned()
+            .collect()
+    }
+
+    /// The state a save goes to when it names none: the current one if the
+    /// user may stay there, else the first they may reach. `None` when they
+    /// may make no transition at all.
+    pub fn default_target(&self, from: &str, user: &UserContext) -> Option<String> {
+        let targets = self.targets(from, user);
+        targets
+            .iter()
+            .find(|t| t.as_str() == from)
+            .cloned()
+            .or_else(|| targets.first().cloned())
+    }
+
+    /// The first published state, in workflow order, reachable by a
+    /// transition from `from`: what a bare `status: 1` save maps to.
+    pub fn first_published_target(&self, from: &str) -> Option<String> {
+        self.states
+            .iter()
+            .filter(|s| s.published)
+            .find(|s| self.transition(from, &s.id).is_some())
+            .map(|s| s.id.clone())
+    }
+
+    /// The first non-published, default-revision state, in workflow order,
+    /// reachable by a transition from `from`: what a bare `status: 0` save
+    /// maps to when `from` is published (Archive, in the shipped workflow).
+    pub fn first_archival_target(&self, from: &str) -> Option<String> {
+        self.states
+            .iter()
+            .filter(|s| !s.published && s.default_revision)
+            .find(|s| self.transition(from, &s.id).is_some())
+            .map(|s| s.id.clone())
+    }
+
+    /// The first published state, in workflow order, whether or not `from`
+    /// can reach it.
+    ///
+    /// The fallback a bare `status: 1` save names when
+    /// [`Self::first_published_target`] finds no reachable one: naming the
+    /// published state itself, rather than falling back to the state already
+    /// held, is what lets `gate_transition` refuse the save by the pair it
+    /// actually asked for (`from` -> the published state) instead of quietly
+    /// approving a no-op stay a workflow's unrelated self-transition (a
+    /// "create" permission, say) happens to allow.
+    pub fn first_published_state(&self) -> Option<String> {
+        self.states
+            .iter()
+            .find(|s| s.published)
+            .map(|s| s.id.clone())
+    }
+
+    /// The first non-published, default-revision state, in workflow order,
+    /// whether or not `from` can reach it: [`Self::first_published_state`]'s
+    /// counterpart for a bare `status: 0` save from a published state.
+    pub fn first_archival_state(&self) -> Option<String> {
+        self.states
+            .iter()
+            .find(|s| !s.published && s.default_revision)
+            .map(|s| s.id.clone())
+    }
+
+    /// The state of a revision: what it stored, or for a revision saved
+    /// before the type was moderated (or by a workflow that no longer names
+    /// its stored state), Published-equivalent if it was published and the
+    /// default state if not.
+    pub fn state_of(&self, stored: Option<&str>, status: i16) -> String {
+        if let Some(state) = stored.and_then(|id| self.state(id)) {
+            return state.id.clone();
+        }
+        if status == 1 {
+            self.states
+                .iter()
+                .find(|s| s.published)
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| self.default_state.clone())
+        } else {
+            self.default_state.clone()
+        }
+    }
+
+    /// The published status an item in state `id` has.
+    pub fn status_of(&self, id: &str) -> i16 {
+        i16::from(self.is_published(id))
+    }
 }
 
-/// Whether `user` may move an item from `from` to `to`: the workflow has the
-/// transition and the user holds its permission. An administrator holds every
-/// permission; the kernel's background principal acts for the site.
-pub fn may(from: &str, to: &str, user: &UserContext) -> bool {
-    transition(from, to).is_some_and(|t| user.is_background() || user.can(&permission(t)))
-}
-
-/// The states `user` may move an item in state `from` to, in form order.
-pub fn targets(from: &str, user: &UserContext) -> Vec<&'static str> {
-    STATES
-        .iter()
-        .copied()
-        .filter(|to| may(from, to, user))
-        .collect()
-}
-
-/// The state a save goes to when it names none: the current one if the user
-/// may stay there, else the first they may reach. `None` when they may make
-/// no transition at all.
-pub fn default_target(from: &str, user: &UserContext) -> Option<&'static str> {
-    let targets = targets(from, user);
-    targets
-        .iter()
-        .copied()
-        .find(|t| *t == from)
-        .or_else(|| targets.first().copied())
-}
-
-/// The state of a revision: what it stored, or for a revision saved before
-/// the type was moderated, Published if it was published and Draft if not.
-pub fn state_of(stored: Option<&str>, status: i16) -> &'static str {
-    stored
-        .and_then(state)
-        .unwrap_or(if status == 1 { PUBLISHED } else { DRAFT })
-}
-
-/// The published status an item in `state` has.
-pub fn status_of(state: &str) -> i16 {
-    i16::from(state == PUBLISHED)
+/// The workflow named `workflow_id`, parsed from the stored
+/// [`WORKFLOWS_KEY`] value: [`builtin_editorial`] when `value` is absent,
+/// unreadable, or names no workflow with that id (each of the latter two
+/// logged, so an operator can tell why an item is moving on the shipped
+/// workflow when it should not be).
+pub fn resolve(value: Option<&serde_json::Value>, workflow_id: &str) -> ModerationWorkflow {
+    let Some(value) = value else {
+        return builtin_editorial();
+    };
+    let parsed = match parse(value) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            warn!(error = %e, "ignoring an unreadable `moderation.workflows` variable: using the built-in editorial workflow");
+            return builtin_editorial();
+        }
+    };
+    match parsed.workflows.into_iter().find(|w| w.id == workflow_id) {
+        Some(workflow) => workflow,
+        None => {
+            warn!(
+                workflow_id,
+                "a content type names a moderation workflow that does not exist: using the \
+                 built-in editorial workflow"
+            );
+            builtin_editorial()
+        }
+    }
 }
 
 /// Whether a content type's settings turn moderation on.
@@ -171,18 +357,191 @@ pub fn is_moderated(settings: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The workflow id a content type's settings name, [`EDITORIAL`] when absent.
+pub fn workflow_of(settings: &serde_json::Value) -> String {
+    settings
+        .get(WORKFLOW_SETTING)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(EDITORIAL)
+        .to_string()
+}
+
+/// Every workflow a `moderation.workflows` value names, or the parse error.
+/// Distinct from [`all_stored`], which falls back to [`builtin_editorial`]
+/// for a blank or unreadable value; `config import` wants the error itself.
+pub fn parse_workflows(value: &serde_json::Value) -> Result<Vec<ModerationWorkflow>, String> {
+    parse(value).map(|p| p.workflows)
+}
+
+/// Every workflow stored in a `moderation.workflows` value: the parsed list,
+/// or just [`builtin_editorial`] when `value` is absent, empty or unreadable,
+/// so a site never loses every moderation permission to a blank or broken
+/// variable. Used to list the workflows a site may assign a type to (the
+/// content type form, the permission grid, `config import`'s known-permission
+/// set), never on the write path, which resolves one workflow by id
+/// ([`resolve`]).
+pub fn all_stored(value: Option<&serde_json::Value>) -> Vec<ModerationWorkflow> {
+    let fallback = || vec![builtin_editorial()];
+    let Some(value) = value else {
+        return fallback();
+    };
+    match parse(value) {
+        Ok(parsed) if !parsed.workflows.is_empty() => parsed.workflows,
+        _ => fallback(),
+    }
+}
+
+/// A permission the grid and `config import` derive from a stored workflow:
+/// one per transition.
+pub struct DerivedPermission {
+    /// `use <workflow id> transition <transition id>`.
+    pub name: String,
+    /// Names the workflow and the transition, for the permission grid.
+    pub description: String,
+}
+
+/// Every permission `workflows` grants, one per transition. The caller
+/// chooses whether `workflows` is only the stored ones or also an import's
+/// incoming ones.
+pub fn derived_permissions(workflows: &[ModerationWorkflow]) -> Vec<DerivedPermission> {
+    workflows
+        .iter()
+        .flat_map(|w| {
+            w.transitions.iter().map(move |t| DerivedPermission {
+                name: w.permission(&t.id),
+                description: format!("Use the {} workflow's {} transition.", w.label, t.label),
+            })
+        })
+        .collect()
+}
+
+/// A state id: at most 32 characters, matching `^[a-z][a-z0-9_]*$`.
+fn valid_state_id(id: &str) -> bool {
+    id.len() <= 32
+        && id.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// What is wrong with a `moderation.workflows` value `config import` is about
+/// to store, one message per problem; empty when it is valid.
+///
+/// Checks only what the value says about itself: a transition naming a state
+/// the workflow does not have, a workflow with no published state, a
+/// `default_state` that is not one of its states, a state id that is too long
+/// or not machine-name shaped, a published state that is not a
+/// default-revision state, and the same state id meaning something different
+/// (a different `published` or `default_revision`) in two workflows of the
+/// same value. Whether a type names a workflow that exists, and whether a
+/// removed state is still held by a stored revision, need the database and
+/// the rest of the import set, so `config_storage::yaml` checks those itself.
+pub fn problems(value: &serde_json::Value) -> Vec<String> {
+    let parsed = match parse(value) {
+        Ok(parsed) => parsed,
+        Err(e) => return vec![e],
+    };
+    let mut problems = Vec::new();
+    let mut seen_state_flags: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut seen_workflow_ids = std::collections::HashSet::new();
+    for workflow in &parsed.workflows {
+        if !seen_workflow_ids.insert(workflow.id.as_str()) {
+            problems.push(format!("has two workflows named '{}'", workflow.id));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for state in &workflow.states {
+            if !ids.insert(state.id.as_str()) {
+                problems.push(format!(
+                    "workflow '{}': has two states named '{}'",
+                    workflow.id, state.id
+                ));
+            }
+            if !valid_state_id(&state.id) {
+                problems.push(format!(
+                    "workflow '{}': state id '{}' must be at most 32 characters and match \
+                     ^[a-z][a-z0-9_]*$",
+                    workflow.id, state.id
+                ));
+            }
+            if state.published && !state.default_revision {
+                problems.push(format!(
+                    "workflow '{}': state '{}' is published, so it must also be a \
+                     default-revision state",
+                    workflow.id, state.id
+                ));
+            }
+            match seen_state_flags.get(&state.id) {
+                Some(flags) if *flags != (state.published, state.default_revision) => {
+                    problems.push(format!(
+                        "state id '{}' is published/default_revision differently in two \
+                         workflows of the same value",
+                        state.id
+                    ));
+                }
+                _ => {
+                    seen_state_flags
+                        .insert(state.id.clone(), (state.published, state.default_revision));
+                }
+            }
+        }
+        if !workflow.states.iter().any(|s| s.published) {
+            problems.push(format!(
+                "workflow '{}': must have at least one published state",
+                workflow.id
+            ));
+        }
+        if !ids.contains(workflow.default_state.as_str()) {
+            problems.push(format!(
+                "workflow '{}': default_state '{}' is not one of its states",
+                workflow.id, workflow.default_state
+            ));
+        }
+        let mut transition_ids = std::collections::HashSet::new();
+        for t in &workflow.transitions {
+            if !transition_ids.insert(t.id.as_str()) {
+                problems.push(format!(
+                    "workflow '{}': has two transitions named '{}'",
+                    workflow.id, t.id
+                ));
+            }
+            if t.from.is_empty() {
+                problems.push(format!(
+                    "workflow '{}': transition '{}': from must name at least one state",
+                    workflow.id, t.id
+                ));
+            }
+            for from in &t.from {
+                if !ids.contains(from.as_str()) {
+                    problems.push(format!(
+                        "workflow '{}': transition '{}': from state '{}' does not exist",
+                        workflow.id, t.id, from
+                    ));
+                }
+            }
+            if !ids.contains(t.to.as_str()) {
+                problems.push(format!(
+                    "workflow '{}': transition '{}': to state '{}' does not exist",
+                    workflow.id, t.id, t.to
+                ));
+            }
+        }
+    }
+    problems
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use uuid::Uuid;
 
-    fn holding(transitions: &[&str]) -> UserContext {
+    fn holding(workflow_id: &str, transitions: &[&str]) -> UserContext {
         UserContext::authenticated(
             Uuid::now_v7(),
             transitions
                 .iter()
-                .map(|t| format!("use editorial transition {t}"))
+                .map(|t| format!("use {workflow_id} transition {t}"))
                 .collect(),
         )
     }
@@ -191,18 +550,21 @@ mod tests {
     /// every transition but Restore to Draft; an administrator all of them.
     fn roles() -> Vec<(&'static str, UserContext)> {
         vec![
-            ("author", holding(&["create_new_draft"])),
+            ("author", holding(EDITORIAL, &["create_new_draft"])),
             (
                 "editor",
-                holding(&[
-                    "create_new_draft",
-                    "publish",
-                    "archive",
-                    "archived_published",
-                ]),
+                holding(
+                    EDITORIAL,
+                    &[
+                        "create_new_draft",
+                        "publish",
+                        "archive",
+                        "archived_published",
+                    ],
+                ),
             ),
             ("admin", UserContext::administrator(Uuid::nil(), vec![])),
-            ("nobody", holding(&[])),
+            ("nobody", holding(EDITORIAL, &[])),
         ]
     }
 
@@ -210,32 +572,34 @@ mod tests {
     /// holds are allowed, and every other pair is refused.
     #[test]
     fn every_transition_is_allowed_or_refused_per_role() {
-        // (role, from, to) that are allowed; everything else is refused.
+        let workflow = builtin_editorial();
         let allowed: &[(&str, &str, &str)] = &[
-            ("author", DRAFT, DRAFT),
-            ("author", PUBLISHED, DRAFT),
-            ("editor", DRAFT, DRAFT),
-            ("editor", PUBLISHED, DRAFT),
-            ("editor", DRAFT, PUBLISHED),
-            ("editor", PUBLISHED, PUBLISHED),
-            ("editor", PUBLISHED, ARCHIVED),
-            ("editor", ARCHIVED, PUBLISHED),
-            ("admin", DRAFT, DRAFT),
-            ("admin", PUBLISHED, DRAFT),
-            ("admin", DRAFT, PUBLISHED),
-            ("admin", PUBLISHED, PUBLISHED),
-            ("admin", PUBLISHED, ARCHIVED),
-            ("admin", ARCHIVED, PUBLISHED),
-            ("admin", ARCHIVED, DRAFT),
+            ("author", "draft", "draft"),
+            ("author", "published", "draft"),
+            ("editor", "draft", "draft"),
+            ("editor", "published", "draft"),
+            ("editor", "draft", "published"),
+            ("editor", "published", "published"),
+            ("editor", "published", "archived"),
+            ("editor", "archived", "published"),
+            ("admin", "draft", "draft"),
+            ("admin", "published", "draft"),
+            ("admin", "draft", "published"),
+            ("admin", "published", "published"),
+            ("admin", "published", "archived"),
+            ("admin", "archived", "published"),
+            ("admin", "archived", "draft"),
         ];
         for (role, user) in roles() {
-            for from in STATES {
-                for to in STATES {
-                    let want = allowed.contains(&(role, *from, *to));
+            for from in &workflow.states {
+                for to in &workflow.states {
+                    let want = allowed.contains(&(role, from.id.as_str(), to.id.as_str()));
                     assert_eq!(
-                        may(from, to, &user),
+                        workflow.may(&from.id, &to.id, &user),
                         want,
-                        "{role}: {from} -> {to} should be {}",
+                        "{role}: {} -> {} should be {}",
+                        from.id,
+                        to.id,
                         if want { "allowed" } else { "refused" }
                     );
                 }
@@ -247,51 +611,253 @@ mod tests {
     /// archived and archived to archived.
     #[test]
     fn a_pair_without_a_transition_is_refused_even_to_an_administrator() {
+        let workflow = builtin_editorial();
         let admin = UserContext::administrator(Uuid::nil(), vec![]);
-        assert!(!may(DRAFT, ARCHIVED, &admin));
-        assert!(!may(ARCHIVED, ARCHIVED, &admin));
-        assert!(!may("unknown", PUBLISHED, &admin));
-        assert!(!may(DRAFT, "unknown", &admin));
+        assert!(!workflow.may("draft", "archived", &admin));
+        assert!(!workflow.may("archived", "archived", &admin));
+        assert!(!workflow.may("unknown", "published", &admin));
+        assert!(!workflow.may("draft", "unknown", &admin));
     }
 
     #[test]
     fn the_form_offers_the_reachable_states_and_defaults_to_staying() {
-        let author = holding(&["create_new_draft"]);
-        assert_eq!(targets(DRAFT, &author), vec![DRAFT]);
-        // An author's edit of a published item becomes a draft.
-        assert_eq!(default_target(PUBLISHED, &author), Some(DRAFT));
-        assert_eq!(targets(ARCHIVED, &author), Vec::<&str>::new());
-        assert_eq!(default_target(ARCHIVED, &author), None);
-
-        let editor = holding(&[
-            "create_new_draft",
-            "publish",
-            "archive",
-            "archived_published",
-        ]);
+        let workflow = builtin_editorial();
+        let author = holding(EDITORIAL, &["create_new_draft"]);
         assert_eq!(
-            targets(PUBLISHED, &editor),
-            vec![DRAFT, PUBLISHED, ARCHIVED]
+            workflow.targets("draft", &author),
+            vec!["draft".to_string()]
         );
-        assert_eq!(default_target(PUBLISHED, &editor), Some(PUBLISHED));
-        // Restore, not Restore to Draft.
-        assert_eq!(targets(ARCHIVED, &editor), vec![PUBLISHED]);
+        assert_eq!(
+            workflow.default_target("published", &author),
+            Some("draft".to_string())
+        );
+        assert_eq!(workflow.targets("archived", &author), Vec::<String>::new());
+        assert_eq!(workflow.default_target("archived", &author), None);
+
+        let editor = holding(
+            EDITORIAL,
+            &[
+                "create_new_draft",
+                "publish",
+                "archive",
+                "archived_published",
+            ],
+        );
+        assert_eq!(
+            workflow.targets("published", &editor),
+            vec![
+                "draft".to_string(),
+                "published".to_string(),
+                "archived".to_string()
+            ]
+        );
+        assert_eq!(
+            workflow.default_target("published", &editor),
+            Some("published".to_string())
+        );
+        assert_eq!(
+            workflow.targets("archived", &editor),
+            vec!["published".to_string()]
+        );
     }
 
     #[test]
     fn a_revision_saved_before_moderation_reads_from_its_status() {
-        assert_eq!(state_of(None, 1), PUBLISHED);
-        assert_eq!(state_of(None, 0), DRAFT);
-        assert_eq!(state_of(Some(ARCHIVED), 0), ARCHIVED);
-        assert_eq!(state_of(Some("bogus"), 1), PUBLISHED);
-        assert_eq!(status_of(PUBLISHED), 1);
-        assert_eq!(status_of(DRAFT), 0);
-        assert_eq!(status_of(ARCHIVED), 0);
+        let workflow = builtin_editorial();
+        assert_eq!(workflow.state_of(None, 1), "published");
+        assert_eq!(workflow.state_of(None, 0), "draft");
+        assert_eq!(workflow.state_of(Some("archived"), 0), "archived");
+        assert_eq!(workflow.state_of(Some("bogus"), 1), "published");
+        assert_eq!(workflow.status_of("published"), 1);
+        assert_eq!(workflow.status_of("draft"), 0);
+        assert_eq!(workflow.status_of("archived"), 0);
     }
 
     #[test]
     fn the_permission_names_are_drupals() {
-        let names: Vec<String> = TRANSITIONS.iter().map(permission).collect();
-        assert_eq!(names, TRANSITION_PERMISSIONS);
+        let workflow = builtin_editorial();
+        let names: Vec<String> = workflow
+            .transitions
+            .iter()
+            .map(|t| workflow.permission(&t.id))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "use editorial transition create_new_draft",
+                "use editorial transition publish",
+                "use editorial transition archive",
+                "use editorial transition archived_draft",
+                "use editorial transition archived_published",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_seeded_json_parses_to_the_builtin_workflow() {
+        let value = json!({
+            "workflows": [builtin_editorial()],
+        });
+        let parsed = parse(&value).unwrap();
+        assert_eq!(parsed.workflows, vec![builtin_editorial()]);
+    }
+
+    #[test]
+    fn problems_names_every_broken_rule() {
+        assert!(problems(&json!({"workflows": [builtin_editorial()]})).is_empty());
+
+        let unknown_from = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "draft",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                {"id": "published", "label": "Published", "published": true, "default_revision": true},
+            ],
+            "transitions": [
+                {"id": "submit", "label": "Submit", "from": ["nope"], "to": "published"},
+            ],
+        }]});
+        let found = problems(&unknown_from);
+        assert!(found.iter().any(|p| p.contains("'nope'")), "{found:?}");
+
+        let no_published = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "draft",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+            ],
+            "transitions": [],
+        }]});
+        assert!(
+            problems(&no_published)
+                .iter()
+                .any(|p| p.contains("at least one published state"))
+        );
+
+        let bad_default = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "missing",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                {"id": "published", "label": "Published", "published": true, "default_revision": true},
+            ],
+            "transitions": [],
+        }]});
+        assert!(
+            problems(&bad_default)
+                .iter()
+                .any(|p| p.contains("default_state"))
+        );
+
+        let bad_id = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "Draft-1",
+            "states": [
+                {"id": "Draft-1", "label": "Draft", "published": true, "default_revision": true},
+            ],
+            "transitions": [],
+        }]});
+        assert!(
+            problems(&bad_id)
+                .iter()
+                .any(|p| p.contains("^[a-z][a-z0-9_]*$"))
+        );
+
+        let published_not_default = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "published",
+            "states": [
+                {"id": "published", "label": "Published", "published": true, "default_revision": false},
+            ],
+            "transitions": [],
+        }]});
+        assert!(
+            problems(&published_not_default)
+                .iter()
+                .any(|p| p.contains("must also be a"))
+        );
+
+        let conflicting_flags = json!({"workflows": [
+            {
+                "id": "a", "label": "A", "default_state": "draft",
+                "states": [
+                    {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                    {"id": "published", "label": "Published", "published": true, "default_revision": true},
+                ],
+                "transitions": [],
+            },
+            {
+                "id": "b", "label": "B", "default_state": "draft",
+                "states": [
+                    {"id": "draft", "label": "Draft", "published": true, "default_revision": true},
+                ],
+                "transitions": [],
+            },
+        ]});
+        assert!(
+            problems(&conflicting_flags)
+                .iter()
+                .any(|p| p.contains("differently")),
+            "{:?}",
+            problems(&conflicting_flags)
+        );
+
+        let duplicate_workflow = json!({"workflows": [
+            {
+                "id": "review", "label": "Review", "default_state": "draft",
+                "states": [
+                    {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                    {"id": "published", "label": "Published", "published": true, "default_revision": true},
+                ],
+                "transitions": [],
+            },
+            {
+                "id": "review", "label": "Review again", "default_state": "draft",
+                "states": [
+                    {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                    {"id": "published", "label": "Published", "published": true, "default_revision": true},
+                ],
+                "transitions": [],
+            },
+        ]});
+        assert!(
+            problems(&duplicate_workflow)
+                .iter()
+                .any(|p| p.contains("two workflows named 'review'")),
+            "{:?}",
+            problems(&duplicate_workflow)
+        );
+
+        let duplicate_transition = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "draft",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                {"id": "published", "label": "Published", "published": true, "default_revision": true},
+            ],
+            "transitions": [
+                {"id": "publish", "label": "Publish", "from": ["draft"], "to": "published"},
+                {"id": "publish", "label": "Publish again", "from": ["published"], "to": "draft"},
+            ],
+        }]});
+        assert!(
+            problems(&duplicate_transition)
+                .iter()
+                .any(|p| p.contains("two transitions named 'publish'")),
+            "{:?}",
+            problems(&duplicate_transition)
+        );
+
+        let empty_from = json!({"workflows": [{
+            "id": "review", "label": "Review", "default_state": "draft",
+            "states": [
+                {"id": "draft", "label": "Draft", "published": false, "default_revision": false},
+                {"id": "published", "label": "Published", "published": true, "default_revision": true},
+            ],
+            "transitions": [
+                {"id": "publish", "label": "Publish", "from": [], "to": "published"},
+            ],
+        }]});
+        assert!(
+            problems(&empty_from)
+                .iter()
+                .any(|p| p.contains("at least one state")),
+            "{:?}",
+            problems(&empty_from)
+        );
     }
 }
