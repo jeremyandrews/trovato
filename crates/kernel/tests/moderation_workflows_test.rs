@@ -730,7 +730,8 @@ fn the_content_type_form_shows_the_stored_workflow_selected() {
         let app = shared_app().await;
         let (ty, wf) = setup(app, "cttype").await;
         let ip = test_ip_for("b301cttype");
-        let (_, admin_cookies) = common::user_holding(app, "b301cttypeadmin", &["administer site"]).await;
+        let (_, admin_cookies) =
+            common::user_holding(app, "b301cttypeadmin", &["administer site"]).await;
 
         let (status, html) = get(
             app,
