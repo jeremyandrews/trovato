@@ -203,6 +203,7 @@ pub struct PluginConfigDecl {
 /// Additive: a manifest without `[config.settings]` declares no settings, and
 /// the settings screen does not exist for a plugin that declares none.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PluginSettingDecl {
     /// What the settings screen labels the field.
     pub label: String,
@@ -269,15 +270,28 @@ impl PluginSettingDecl {
     }
 }
 
+/// A posted field name the settings form reserves for itself: `op` is the
+/// submit button, and `{secret}__clear` is the Clear checkbox of a `secret`
+/// setting named `{secret}`. A setting declared under either shape would
+/// collide with that control in the posted body — an ordinary field named
+/// `token__clear` would always look like a posted Clear for a `secret` named
+/// `token`, and one named `op` would overwrite the submit button in the
+/// form's own element map.
+fn is_reserved_setting_name(name: &str) -> bool {
+    name == "op" || name.ends_with("__clear")
+}
+
 /// Whether `name` is a valid `[config.settings]` key: lowercase letters,
 /// digits and underscores only, matching the `plugin.{plugin}.{name}`
-/// `site_config` key it becomes.
+/// `site_config` key it becomes, and not a name the settings form reserves
+/// for its own controls (see [`is_reserved_setting_name`]).
 fn is_valid_setting_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !is_reserved_setting_name(name)
 }
 
 /// A lightweight-record type declaration (P11g / D-53) — the manifest surface
@@ -1051,6 +1065,15 @@ impl PluginInfo {
         // integer, max_length only on string/text/secret, a default whose
         // shape matches its type and range, and no default on a secret.
         for (key, decl) in &self.config.settings {
+            if is_reserved_setting_name(key) {
+                anyhow::bail!(
+                    "plugin '{}': setting '{}' is a name the settings form reserves for its \
+                     own controls ('op', the submit button, and a name ending '__clear', a \
+                     secret's own Clear checkbox)",
+                    self.name,
+                    key
+                );
+            }
             if !is_valid_setting_name(key) {
                 anyhow::bail!(
                     "plugin '{}': setting '{}' is not a valid name (lowercase letters, \
@@ -1136,7 +1159,7 @@ impl PluginInfo {
                 }
                 if matches!(kind, SettingType::String | SettingType::Text)
                     && let Some(s) = default.as_str()
-                    && s.len() as u32 > decl.effective_max_length().unwrap_or(u32::MAX)
+                    && s.chars().count() as u32 > decl.effective_max_length().unwrap_or(u32::MAX)
                 {
                     anyhow::bail!(
                         "plugin '{}': setting '{}' has a default longer than its max_length",
@@ -1424,6 +1447,14 @@ type = "secret"
             "[config.settings.x]\nlabel = \"X\"\ntype = \"integer\"\nmin = 1\nmax = 5\ndefault = 9\n",
             // A default on a secret.
             "[config.settings.x]\nlabel = \"X\"\ntype = \"secret\"\ndefault = \"shh\"\n",
+            // A name reserved for the settings form's own submit button.
+            "[config.settings.op]\nlabel = \"X\"\ntype = \"string\"\n",
+            // A name that collides with a secret's own Clear checkbox, were
+            // one of that name declared alongside a secret.
+            "[config.settings.token__clear]\nlabel = \"X\"\ntype = \"string\"\n",
+            // An unknown property: a misspelled `max_length` must not be
+            // silently ignored, leaving the default limit in force.
+            "[config.settings.x]\nlabel = \"X\"\ntype = \"string\"\nmax_lenght = 10\n",
         ];
         for body in cases {
             let toml = wrap(body);
@@ -1432,6 +1463,22 @@ type = "secret"
                 "must be refused: {body}"
             );
         }
+    }
+
+    /// A `string`/`text` default is measured in characters, not bytes: a
+    /// single multibyte character counts as one toward `max_length`, not as
+    /// however many bytes it takes in UTF-8.
+    #[test]
+    fn default_length_is_counted_in_characters_not_bytes() {
+        let toml = "name = \"m\"\ndescription = \"m\"\nversion = \"0.1.0\"\n\
+             [config.settings.x]\nlabel = \"X\"\ntype = \"string\"\nmax_length = 1\n\
+             default = \"\u{e9}\"\n"; // "é", two UTF-8 bytes, one character
+        let info = PluginInfo::parse_str(toml, Path::new("test.toml"))
+            .expect("a one-character multibyte default must satisfy max_length = 1");
+        assert_eq!(
+            info.config.settings["x"].default.as_ref().unwrap().as_str(),
+            Some("\u{e9}")
+        );
     }
 
     #[test]

@@ -97,25 +97,34 @@ pub const SECRET_VARIABLE_KEYS: &[&str] = &[
 /// `secret` under `[config.settings]`.
 ///
 /// `storage.plugins()` is `None` for a [`ConfigStorage`] built with no
-/// manifests at hand; such a key is then judged by [`SECRET_VARIABLE_KEYS`]
-/// alone.
+/// manifests at hand, and a `plugin.*` key's own plugin can be missing from a
+/// `Some` set too (its manifest failed to load, or it is not on disk where
+/// this storage looks). Either way the declaration cannot be read, so the
+/// setting's own name is judged the way `redact_for_export` already judges an
+/// undeclared plugin table column
+/// ([`plugin_config::looks_like_credential`]): a name that says `secret`,
+/// `password` or similar is treated as one regardless. A manifest that is at
+/// hand and simply does not declare the setting a `secret` is trusted: the
+/// heuristic only covers what a declaration cannot be read for, not what it
+/// positively says is not one.
 pub fn is_secret_variable_key(storage: &dyn ConfigStorage, key: &str) -> bool {
     if SECRET_VARIABLE_KEYS.contains(&key) {
         return true;
     }
-    let Some(plugins) = storage.plugins() else {
-        return false;
-    };
     let Some(rest) = key.strip_prefix("plugin.") else {
         return false;
     };
     let Some((plugin, setting)) = rest.split_once('.') else {
         return false;
     };
-    plugins
-        .info(plugin)
-        .and_then(|info| info.config.settings.get(setting))
-        .is_some_and(|decl| decl.kind() == Some(crate::plugin::SettingType::Secret))
+    let declared = storage
+        .plugins()
+        .and_then(|plugins| plugins.info(plugin))
+        .and_then(|info| info.config.settings.get(setting));
+    match declared {
+        Some(decl) => decl.kind() == Some(crate::plugin::SettingType::Secret),
+        None => plugin_config::looks_like_credential(setting),
+    }
 }
 
 /// The column a variable's secret is in, for [`plugin_config::secret_env_name`].
@@ -804,9 +813,14 @@ mod tests {
     }
 
     /// `SECRET_VARIABLE_KEYS` still names a secret with no plugin manifest at
-    /// hand (`storage.plugins()` is `None`).
+    /// hand (`storage.plugins()` is `None`), and so does a `plugin.*` key
+    /// whose own name looks like a credential: a missing manifest must not
+    /// let a secret like the Turnstile key export in the clear just because
+    /// its plugin is not on disk where this storage looked. A key that does
+    /// not look like a credential is left alone, so the fallback stays
+    /// narrow rather than treating every unexplained `plugin.*` key as one.
     #[test]
-    fn smtp_password_is_secret_with_no_plugins_known() {
+    fn a_credential_shaped_key_is_secret_with_no_plugins_known() {
         struct NoPlugins;
         #[async_trait]
         impl ConfigStorage for NoPlugins {
@@ -824,9 +838,13 @@ mod tests {
             }
         }
         assert!(is_secret_variable_key(&NoPlugins, "smtp_password"));
-        assert!(!is_secret_variable_key(
+        assert!(is_secret_variable_key(
             &NoPlugins,
             "plugin.trovato_captcha.turnstile_secret_key"
+        ));
+        assert!(!is_secret_variable_key(
+            &NoPlugins,
+            "plugin.trovato_captcha.enabled"
         ));
     }
 
