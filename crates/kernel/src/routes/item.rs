@@ -1687,6 +1687,10 @@ async fn create_item(
             .map_err(|e| write_error(e, "set item comment status"))?;
     }
 
+    if let Some(posted) = request.posted.as_ref() {
+        super::item_form::apply_menu(&state, &user, &item, posted).await;
+    }
+
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
             .forms()
@@ -2030,6 +2034,10 @@ async fn update_item(
                     .set_comment_mode(item.id, mode, &user)
                     .await
                     .map_err(|e| write_error(e, "set item comment status"))?;
+            }
+
+            if let Some(posted) = request.posted.as_ref() {
+                super::item_form::apply_menu(&state, &user, &item, posted).await;
             }
 
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {

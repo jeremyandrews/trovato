@@ -781,6 +781,7 @@ async fn add_content_submit(
             {
                 tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
             }
+            super::item_form::apply_menu(&state, &user_ctx, &item, &posted).await;
 
             state
                 .forms()
@@ -1099,6 +1100,9 @@ async fn edit_content_submit(
                     .await
             {
                 tracing::error!(error = %e, item_id = %item_id, "failed to set the item's comment status");
+            }
+            if let Some(ref updated_item) = updated {
+                super::item_form::apply_menu(&state, &user_ctx, updated_item, &posted).await;
             }
 
             state
