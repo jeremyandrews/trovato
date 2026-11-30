@@ -40,7 +40,7 @@ capability can be added, and the doc fixed alongside it.
 
 | # | File : line(s) | Key / table | Why no UI/CLI exists | Recommended fix |
 | - | - | - | - | - |
-| G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | Deliberately excluded from `config import` (`RUNTIME_STATE_KEYS`, `config_storage/mod.rs:57-62`): it is per-process runtime state (whether *this* deployment runs the resident queue runner), not portable site configuration, so a settings-form or YAML path would be the wrong shape for it | A `trovato config set queue_runner <value>` or dedicated `trovato queue-runner enable/disable [--poll-interval-secs N]` CLI command, operator-only by design, named in the task as a Part 2 gap |
+| G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | **Done in Part 2.** Kept out of `config import` on purpose (`RUNTIME_STATE_KEYS`): whether a deployment runs a resident runner belongs to that deployment, not to a config set copied between sites. That is no reason to keep it from the admin, so it has both | **Reports > Cron** (`/admin/reports/cron`) gained a **Resident queue runner** form (`administer site`, checked on save: a cycle from 1 to 3600 seconds), and `trovato queue-runner enable [--poll-interval-secs N] / disable / show` saves through the same `cron::save_queue_runner_config` and writes the same site log entry. Cron now hands draining over only to a runner running in its own process, so switching it on from the admin before a restart no longer leaves the queue undrained. `plugin-queue.md` lost its SQL |
 | G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | Has no runtime-state exclusion, but `admin_embed.rs` today is a JSON-only API (`GET /admin/embed/status`, `POST /admin/embed/backfill`) with no form to read or write policy | An HTML settings section on the existing embed admin surface, through the normal form pipeline, named in the task as a Part 2 gap |
 | G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | No admin UI or CLI writes it; only read by `mail_worker.rs` | Not named in the task's Part 2 list; flagged here as a follow-up, not scheduled in this series |
 | G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | Same: no admin UI or CLI; the doc already says why ("the bounce webhook ... arrives in the second part of BG18; until then, suppress an address by hand") | Same: flagged, not scheduled here |
@@ -70,8 +70,8 @@ blocks once the replacement exists.
 
 ## What Part 2+ of this series does with this list
 
-1. G1 (`queue_runner`): a `trovato` CLI command, operator-only by design, then
-   `plugin-queue.md` loses its SQL.
+1. G1 (`queue_runner`): done in Part 2, on the cron report and as
+   `trovato queue-runner`; `plugin-queue.md` lost its SQL.
 2. G2 (`embed_policy`): a settings section on the embed admin page, then
    `plugin-queue.md` loses its other SQL block.
 3. A guard in `./scripts/pre-commit-check.sh` (or the docs lint it calls)
