@@ -1,8 +1,8 @@
 //! Scolta AI search endpoints.
 //!
 //! `POST /api/v1/search/expand` — AI query expansion (returns alternative terms).
-//! `POST /api/v1/search/summarize` — AI summary of search results (plain JSON).
-//! `POST /api/v1/search/followup` — Follow-up conversation (plain JSON).
+//! `POST /api/v1/search/summarize`: AI summary of search results (plain JSON).
+//! `POST /api/v1/search/followup`: follow-up conversation (plain JSON).
 //!
 //! All endpoints ask for the `use ai` permission, and require the `trovato_ai`
 //! plugin to be enabled and an AI provider configured for Chat operations.
@@ -17,8 +17,8 @@
 //! takes prompt text from the browser: both take `results: [{ "url": ... }]`,
 //! resolve each URL to an item (`resolve_result_url`) and run it through
 //! [`crate::content::item_service::ItemService::filter_page_for_view`] for the
-//! calling viewer, so a caller gets context built only from what they may see
-//! — not from an item that is unpublished, on a stage they cannot reach, or
+//! calling viewer, so a caller gets context built only from what they may see,
+//! not from an item that is unpublished, on a stage they cannot reach, or
 //! carrying a field their role cannot view. Every request is bounded: a 64 KiB
 //! body limit on all three routes, [`crate::search::MAX_QUERY_LENGTH`] on the
 //! query, [`SearchSettings::ai_summary_top_n`] results, each item's text cut to
@@ -99,7 +99,7 @@ struct ExpandResponse {
 /// No prompt text travels in this body: `results` names the search results the
 /// summary is about, by URL, and the server resolves and reads them itself
 /// ([`build_results_context`]). `deny_unknown_fields` so an old client sending
-/// `context` or `excerpts` — free text the server once trusted — gets a 400
+/// `context` or `excerpts` (free text the server once trusted) gets a 400
 /// instead of being silently ignored.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,7 +293,7 @@ pub fn expansion_cache_key(query: &str, site_name: &str, site_slogan: &str) -> S
 
 /// Summarize search results via AI.
 ///
-/// No CSRF required — read-only search enhancement. Takes result URLs, not
+/// No CSRF required: read-only search enhancement. Takes result URLs, not
 /// text: see the module documentation.
 async fn summarize(
     State(state): State<AppState>,
@@ -335,7 +335,7 @@ async fn summarize(
 
 /// Handle follow-up conversation via AI.
 ///
-/// No CSRF required — read-only search enhancement. Takes result URLs, not
+/// No CSRF required: read-only search enhancement. Takes result URLs, not
 /// text, exactly as `summarize` does: see the module documentation.
 async fn followup(
     State(state): State<AppState>,
@@ -475,7 +475,7 @@ fn last_exchange(body: &FollowupRequest) -> Option<(&str, &str)> {
 /// when it names nothing the kernel can find.
 ///
 /// `scolta.js` sends Pagefind's `meta.url`, which is either `/item/<uuid>`
-/// directly or an alias `/item/<uuid>` resolves to on the Live stage — never
+/// directly or an alias `/item/<uuid>` resolves to on the Live stage, never
 /// an item id by itself. Parsing `/item/<uuid>` is tried first, so an alias
 /// lookup is not spent on the common case; an alias that does not exist, or
 /// resolves to something other than `/item/<uuid>` (a plugin-owned source),
@@ -516,9 +516,9 @@ fn collect_field_strings(value: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 /// One item's AI context: its title and the text of the fields the viewer may
-/// see — `item.fields` has already been through
+/// see (`item.fields` has already been through
 /// [`crate::content::item_service::ItemService::filter_page_for_view`], so a
-/// field the viewer may not view is not here to read — tags stripped, cut to
+/// field the viewer may not view is not here to read), tags stripped, cut to
 /// `max_chars`.
 fn item_context_text(item: &Item, max_chars: usize) -> String {
     let mut parts = vec![item.title.clone()];
@@ -537,7 +537,7 @@ fn item_context_text(item: &Item, max_chars: usize) -> String {
 ///
 /// At most `ai_summary_top_n` URLs are looked at; each item's text is cut to
 /// `ai_summary_max_chars`. A URL that does not resolve, or resolves to an item
-/// the viewer may not view at all, is dropped silently — the caller gets
+/// the viewer may not view at all, is dropped silently; the caller gets
 /// context built from whatever is left, including none of it.
 ///
 /// Takes `pool` and `items` rather than the whole [`AppState`], the way

@@ -143,7 +143,7 @@ test('a search that works does not reload', async () => {
 });
 
 // B282: an AI summary can carry a planted `[text](url)` link (prompt
-// injection), so the renderer — not the model — decides what is clickable.
+// injection), so the renderer, not the model, decides what is clickable.
 // Only http(s) and same-site paths may become an <a href>; everything else,
 // a scheme that runs script or loads data, or a protocol-relative URL to
 // another origin, renders as plain text.
@@ -177,5 +177,29 @@ test('formatInline renders only http(s) and same-site links', () => {
     formatInline('[RustConf](https://rustconf.example/schedule)'),
     link({ url: 'https://rustconf.example/schedule', label: 'RustConf' }),
     'an https URL renders normally',
+  );
+});
+
+test('formatInline rejects a same-site-looking path that a browser would resolve off-site', () => {
+  // A browser's URL parser treats a backslash the same as a forward slash
+  // for http(s) URLs, so "/\evil.example" resolves exactly like
+  // "//evil.example" does: another origin, not a path on this site, even
+  // though the literal text never contains "//".
+  assert.equal(
+    formatInline('[click here](/\\evil.example/phish)'),
+    'click here',
+    'a backslash after the leading slash must not become a protocol-relative host',
+  );
+  assert.equal(
+    formatInline('[click here](/\\/evil.example)'),
+    'click here',
+    'two backslashes after the leading slash must not become a protocol-relative host',
+  );
+  // A tab between the two characters a URL parser strips it, so the literal
+  // text "/\t/evil.example" is not "//evil.example" but resolves to it.
+  assert.equal(
+    formatInline('[click here](/\t/evil.example)'),
+    'click here',
+    'a stripped control character must not turn one slash into two',
   );
 });
