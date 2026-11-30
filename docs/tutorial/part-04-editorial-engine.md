@@ -339,6 +339,17 @@ Permissions** and tick these boxes, then click **Save permissions**:
 version visitors see, and `view latest version` lets it read a draft that is
 ahead of the published version.
 
+The same edit screen's **Visibility** fieldset holds one more box, **Items of
+this type have their own page**, on by default. A type exists whose items are
+never meant to answer at their own address, only to be embedded in another
+page, referenced from one, or listed in a Gather: a speaker's bio, say, shown
+on every session it is attached to but with no page of its own. Untick the
+box and an item of that type answers "Page not found" to a visitor at its own
+address, is left out of the sitemap, and is left out of search, while it still
+shows up everywhere else it is used. An administrator who opens the item's
+own address directly still sees it, with a warning explaining why an ordinary
+visitor would not.
+
 Moderation and stages are separate. A stage says where a conference is in the
 flow; moderation says which saved version of it visitors see.
 
