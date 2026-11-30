@@ -165,13 +165,13 @@ A prompt names fields as `{field_name}`. An unset or empty variable means no rul
 
 #### 2.2 AI-Powered Search
 
-Trovato's search architecture uses progressive enhancement: instant client-side results via Pagefind, with AI query expansion and streaming summaries layered on top. See [search-architecture.md](search-architecture.md) for the full four-stage design.
+Trovato's search architecture uses progressive enhancement: instant client-side results via Pagefind, with AI query expansion and summaries layered on top. See [search-architecture.md](search-architecture.md) for the full four-stage design.
 
 **Default path: Pagefind + AI query expansion**
 
 - Pagefind (Rust/WASM) runs entirely in the browser. The search index is pre-built on content save and served as static files. Zero server load for basic search.
 - AI query expansion adds semantic understanding at read time: the LLM expands "performance issues" into related terms ("site speed", "optimization", "bottleneck"), which feed back into Pagefind on the client. Multiple fast keyword searches, merged and re-ranked.
-- AI summary generation streams a synthesized answer via SSE, with conversational follow-up.
+- AI summary generation answers a synthesized summary as plain JSON, built from server-resolved and access-checked result content, with conversational follow-up the same way.
 - tsvector remains the server-side search backbone for Gather queries, API consumers, and admin search.
 
 This requires no embedding pipeline, no vector database, no chunking strategy. Intelligence is added at read time, not index time. The `trovato_search` plugin provides all four stages; no kernel changes needed.

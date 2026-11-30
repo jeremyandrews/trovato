@@ -481,19 +481,41 @@ fn followup_refuses_a_role_outside_user_or_assistant() {
 fn followup_accepts_roles_regardless_of_case() {
     run_test(async {
         let app = shared_app().await;
+        common::hold_until_cleanup(LOCK.lock().await);
+        let (base_url, stub) = serve_stub().await;
+        configure(app, &base_url, SearchSettings::default()).await;
+        // Unlimited for this provider: this test is about role casing, not
+        // budgets (see the alias test above for why).
+        SiteConfig::set(
+            &app.db,
+            "ai_token_budgets",
+            serde_json::json!({
+                "period": "monthly",
+                "action_on_limit": "deny",
+                "defaults": {PROVIDER: {"anonymous user": 0}},
+            }),
+        )
+        .await
+        .unwrap();
         let turn =
             |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
 
+        let question = format!("first question {}", Uuid::now_v7().simple());
         let (status, body) = post_json(
             app,
             "/api/v1/search/followup",
-            serde_json::json!({"messages": [turn("User", "first question")]}),
+            serde_json::json!({"messages": [turn("User", &question)]}),
         )
         .await;
-        assert_ne!(
+        assert_eq!(
             status,
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             "a differently-cased \"User\" role must be accepted: {body}"
+        );
+        let captured = stub.captured_bodies();
+        assert!(
+            captured.iter().any(|b| b.to_string().contains(&question)),
+            "a differently-cased \"User\" turn's content must still reach the prompt: {captured:?}"
         );
 
         // Five "User"/"Assistant" turns (over the default cap of three
