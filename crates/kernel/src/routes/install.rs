@@ -76,159 +76,10 @@ fn render_installer(title: &str, step: u8, total_steps: u8, content: &str) -> Re
     <link rel="icon" type="image/png" sizes="32x32" href="/static/brand/favicon-32.png">
     <link rel="icon" type="image/png" sizes="64x64" href="/static/brand/favicon-64.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/brand/trovato-appicon-180.png">
-    <style>
-        :root {{
-            --primary: #2563eb;
-            --primary-dark: #1d4ed8;
-            --gray-50: #f9fafb;
-            --gray-100: #f3f4f6;
-            --gray-200: #e5e7eb;
-            --gray-300: #d1d5db;
-            --gray-500: #6b7280;
-            --gray-700: #374151;
-            --gray-900: #111827;
-            --red-500: #ef4444;
-            --red-100: #fee2e2;
-            --green-500: #22c55e;
-            --green-100: #dcfce7;
-        }}
-        * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        body {{
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 2rem;
-        }}
-        .installer {{
-            background: white;
-            border-radius: 1rem;
-            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
-            width: 100%;
-            max-width: 500px;
-            overflow: hidden;
-        }}
-        .installer-header {{
-            background: var(--gray-900);
-            color: white;
-            padding: 1.5rem 2rem;
-            text-align: center;
-        }}
-        .installer-header h1 {{
-            font-size: 1.5rem;
-            margin-bottom: 0.5rem;
-        }}
-        .installer-header .step {{
-            font-size: 0.875rem;
-            color: var(--gray-300);
-        }}
-        .installer-content {{
-            padding: 2rem;
-        }}
-        /* The forms are drawn by the form pipeline (templates/form). */
-        .form-item {{
-            margin-bottom: 1.5rem;
-        }}
-        .form-item__label {{
-            display: block;
-            font-weight: 500;
-            margin-bottom: 0.5rem;
-            color: var(--gray-700);
-        }}
-        .form-text {{
-            width: 100%;
-            padding: 0.75rem 1rem;
-            border: 1px solid var(--gray-300);
-            border-radius: 0.5rem;
-            font-size: 1rem;
-            transition: border-color 0.15s, box-shadow 0.15s;
-        }}
-        .form-text:focus {{
-            outline: none;
-            border-color: var(--primary);
-            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
-        }}
-        .form-text[aria-invalid="true"] {{
-            border-color: var(--red-500);
-        }}
-        .form-item__description {{
-            font-size: 0.875rem;
-            color: var(--gray-500);
-            margin-top: 0.25rem;
-        }}
-        .form-item__error {{
-            font-size: 0.875rem;
-            color: var(--red-500);
-            margin-top: 0.25rem;
-        }}
-        .form__errors {{
-            padding: 1rem;
-            border-radius: 0.5rem;
-            margin-bottom: 1.5rem;
-            background: var(--red-100);
-            color: var(--red-500);
-            list-style: none;
-        }}
-        .form__errors ul {{
-            list-style: none;
-        }}
-        .form-submit {{
-            width: 100%;
-        }}
-        .button {{
-            display: inline-block;
-            padding: 0.75rem 1.5rem;
-            background: var(--primary);
-            color: white;
-            border: none;
-            border-radius: 0.5rem;
-            font-size: 1rem;
-            font-weight: 500;
-            cursor: pointer;
-            transition: background-color 0.15s;
-            text-decoration: none;
-        }}
-        .button:hover {{
-            background: var(--primary-dark);
-        }}
-        .button--full {{
-            width: 100%;
-        }}
-        .alert {{
-            padding: 1rem;
-            border-radius: 0.5rem;
-            margin-bottom: 1.5rem;
-        }}
-        .alert--error {{
-            background: var(--red-100);
-            color: var(--red-500);
-        }}
-        .alert--success {{
-            background: var(--green-100);
-            color: var(--green-500);
-        }}
-        .requirements {{
-            list-style: none;
-            margin-bottom: 1.5rem;
-        }}
-        .requirements li {{
-            padding: 0.5rem 0;
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-        }}
-        .requirements .check {{
-            color: var(--green-500);
-            font-weight: bold;
-        }}
-        .success-icon {{
-            font-size: 4rem;
-            text-align: center;
-            margin-bottom: 1rem;
-        }}
-    </style>
+    <!-- BL-68: this page's CSS used to be a <style> block here; it never
+         varied per response, so it moved to static/css/install.css rather
+         than sitting behind a nonce. -->
+    <link rel="stylesheet" href="/static/css/install.css?v={version}">
 </head>
 <body>
     <div class="installer">
@@ -246,6 +97,7 @@ fn render_installer(title: &str, step: u8, total_steps: u8, content: &str) -> Re
         step = step,
         total_steps = total_steps,
         content = content,
+        version = crate::update_status::running_version(),
     );
 
     Html(html).into_response()
@@ -285,10 +137,10 @@ async fn install_welcome(State(state): State<AppState>) -> Response {
     }
 
     let content = r#"
-        <p style="margin-bottom: 1.5rem; color: var(--gray-700);">
+        <p class="installer-intro">
             Welcome to Trovato CMS! Let's get your site set up.
         </p>
-        <h3 style="margin-bottom: 1rem; font-size: 1rem;">Requirements Check</h3>
+        <h3 class="installer-subheading">Requirements Check</h3>
         <ul class="requirements">
             <li><span class="check">✓</span> PostgreSQL connected</li>
             <li><span class="check">✓</span> Redis connected</li>
@@ -322,7 +174,7 @@ async fn render_form_page(
             4,
             &format!(
                 r#"
-        <p style="margin-bottom: 1.5rem; color: var(--gray-700);">
+        <p class="installer-intro">
             {}
         </p>
         {form}"#,
@@ -590,7 +442,7 @@ fn site_form(ask_admin: bool, posted: Option<&PostedForm>) -> crate::form::Form 
             .element(
                 "admin_intro",
                 FormElement::markup(
-                    "<p style=\"margin-bottom: 1.5rem; color: var(--gray-700);\">\
+                    "<p class=\"installer-intro\">\
                      The administrator account was created in another browser session. \
                      Sign in as that administrator to finish.</p>",
                 )
@@ -813,13 +665,13 @@ async fn install_complete(State(state): State<AppState>) -> Response {
     let content = format!(
         r#"
         <div class="success-icon">🎉</div>
-        <h2 style="text-align: center; margin-bottom: 1rem;">Congratulations!</h2>
-        <p style="text-align: center; color: var(--gray-700); margin-bottom: 1.5rem;">
+        <h2 class="installer-success-title">Congratulations!</h2>
+        <p class="installer-success-text">
             <strong>{}</strong> has been successfully installed.
         </p>
-        <div style="display: flex; gap: 1rem;">
-            <a href="/" class="button" style="flex: 1; text-align: center;">View Site</a>
-            <a href="/admin" class="button" style="flex: 1; text-align: center; background: var(--gray-700);">Admin Dashboard</a>
+        <div class="installer-actions">
+            <a href="/" class="button">View Site</a>
+            <a href="/admin" class="button button--dark">Admin Dashboard</a>
         </div>
     "#,
         html_escape(&site_name)

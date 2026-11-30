@@ -3,29 +3,28 @@
 {% block title %}{{ t(s="My account") }}{% endblock %}
 
 {% block content %}
-<div style="max-width: 500px; margin: 60px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 1.5rem;">{{ t(s="My account") }}</h1>
+<div class="account-page account-page--sm">
+    <h1 class="account-page__title--loose">{{ t(s="My account") }}</h1>
 
     {% if success %}
-    <div style="background: #efe; border: 1px solid #0a0; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;">
+    <div class="account-page__notice account-page__notice--mb account-page__notice--success">
         {{ success | escape }}
     </div>
     {% endif %}
 
-    <h2 style="margin-top: 2rem;">{{ t(s="Profile") }}</h2>
+    <h2 class="account-page__section-title">{{ t(s="Profile") }}</h2>
     {{ profile_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
 
-    <h2 style="margin-top: 2.5rem;">{{ t(s="My data") }}</h2>
+    <h2 class="account-page__section-title--lg">{{ t(s="My data") }}</h2>
     <p>{{ t(s="Download everything this site holds that is yours: your profile, your roles, every item you wrote with its fields and dates, every comment, and the devices currently signed in.") }}</p>
     <p><strong>{{ t(s="Not included:") }}</strong> {{ t(s="The file holds nothing you only looked at, because this site keeps no reading history.") }}
     {{ t(s="It holds no session tokens or passwords either, because a file containing those would let whoever reads it sign in as you.") }}</p>
     <p>
-        <a href="/user/data-export" class="button button--secondary"
-           style="display: inline-block; padding: 0.75rem 1.5rem; font-size: 1rem;">
+        <a href="/user/data-export" class="button button--secondary account-page__button--block">
             {{ t(s="Download my data (JSON)") }}
         </a>
     </p>
-    <p style="color: #666; font-size: 0.875rem;">{{ t(s="One download per hour.") }}</p>
+    <p class="account-page__small-print">{{ t(s="One download per hour.") }}</p>
 
     {% if mail_opt_outs %}
     <section id="mail-preferences" class="mail-preferences">
@@ -42,17 +41,17 @@
     </section>
     {% endif %}
 
-    <h2 style="margin-top: 2.5rem;">{{ t(s="API tokens") }}</h2>
+    <h2 class="account-page__section-title--lg">{{ t(s="API tokens") }}</h2>
     <p>{{ t(s="A token lets a program use the site's API as you.") }}
     <a href="{{ language_prefix }}/user/tokens">{{ t(s="Manage your API tokens") }}</a></p>
 
-    <h2 style="margin-top: 2.5rem;">{{ t(s="Delete my account") }}</h2>
+    <h2 class="account-page__section-title--lg">{{ t(s="Delete my account") }}</h2>
     <p>{{ t(s="Closing your account deletes it, your password and passkeys, your API tokens and every signed-in session.") }}
     {{ t(s="Anything you wrote stays on the site attributed to Anonymous, because other people took part in those conversations.") }}</p>
     <p>{{ t(s="You will be asked to verify who you are, and shown exactly what happens, before anything is deleted.") }}
     <a href="{{ language_prefix }}/user/delete">{{ t(s="Delete my account") }}</a></p>
 
-    <h2 style="margin-top: 2.5rem;">{{ t(s="Change password") }}</h2>
+    <h2 class="account-page__section-title--lg">{{ t(s="Change password") }}</h2>
     {{ password_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
 </div>
 {% endblock %}

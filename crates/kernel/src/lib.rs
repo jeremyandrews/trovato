@@ -52,6 +52,9 @@ pub mod theme;
 pub mod timer;
 pub mod update_status;
 
+#[cfg(test)]
+mod style_src_guard_tests;
+
 // Re-export key types for testing
 pub use config::Config;
 pub use config_storage::{

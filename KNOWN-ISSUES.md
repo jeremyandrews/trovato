@@ -33,21 +33,9 @@ the `style` attribute wholesale, so a component's markup can carry any
 declaration it likes. HTML tags and non-style attributes are constrained; CSS
 properties are not.
 
-This is related to the item below and the two should be fixed together.
-
-### Content-Security-Policy still allows inline styles
-
-`style-src` keeps `'unsafe-inline'`
-(`crates/kernel/src/middleware/security_headers.rs`) because the base template
-and the admin screens carry inline `style=` attributes, 305 of them across 44
-templates. Extracting the styles allows the directive to be tightened, which is
-also what makes the page-builder allowlist above worth having.
-
-`script-src` does not carry `'unsafe-inline'`, but not because nothing needs it:
-four templates still depend on inline `<script>` blocks (account recovery,
-sessions, passkeys and the admin recovery settings) and five more on inline `on*=`
-handlers, and the enforcing policy blocks every one of them. Those have to move to
-`static/js/` as well. See BL-08 in [docs/BACKLOG.md](docs/BACKLOG.md).
+This was tracked alongside `style-src`'s own `'unsafe-inline'` exception,
+BL-68, which closed at B134: both were a CSS declaration arriving through
+markup rather than a stylesheet, and this row is what is left of the pair.
 
 ### Dependency advisories are fixed, not suppressed
 

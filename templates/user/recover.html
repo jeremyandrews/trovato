@@ -3,14 +3,14 @@
 {% block title %}{{ t(s="Recover your account") }}{% endblock %}
 
 {% block content %}
-<div style="max-width: 520px; margin: 60px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 0.5rem;">{{ t(s="Recover your account") }}</h1>
-    <p style="color: #555; margin-bottom: 1.5rem;">
+<div class="account-page account-page--narrow">
+    <h1 class="account-page__title--tight">{{ t(s="Recover your account") }}</h1>
+    <p class="account-page__lead">
         {{ t(s="Enter your username or email address.") }}
         {{ t(s="If the account exists and has a recovery method set up, we will offer you the ways back in.") }}
     </p>
 
-    <div id="recover-message" role="status" style="display: none; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;"></div>
+    <div id="recover-message" role="status" hidden class="account-page__message"></div>
 
     {% if needs_script %}
     <div class="message message--warning" role="status">
@@ -27,33 +27,31 @@
     </div>
 
     {# Step 2: choose a method. Populated from the describe answers. #}
-    <div id="step-choose" style="display: none;">
-        <h2 style="margin-top: 1.5rem;">{{ t(s="How would you like to prove it is you?") }}</h2>
+    <div id="step-choose" hidden>
+        <h2 class="account-page__section-title--sm">{{ t(s="How would you like to prove it is you?") }}</h2>
         <div id="method-list"></div>
     </div>
 
     {# Step 3: submit the challenge response. #}
-    <div id="step-verify" style="display: none;">
-        <h2 style="margin-top: 1.5rem;">{{ t(s="Enter your code") }}</h2>
-        <p id="challenge-hint" style="color: #555;"></p>
-        <input type="text" id="response" class="form-text" autocomplete="one-time-code"
-               style="width: 100%; padding: 0.5rem; font-size: 1rem; margin-bottom: 0.75rem;">
-        <button type="button" id="verify" style="padding: 0.6rem 1.2rem; cursor: pointer;">{{ t(s="Verify") }}</button>
+    <div id="step-verify" hidden>
+        <h2 class="account-page__section-title--sm">{{ t(s="Enter your code") }}</h2>
+        <p id="challenge-hint" class="account-page__muted"></p>
+        <input type="text" id="response" class="form-text account-page__input" autocomplete="one-time-code">
+        <button type="button" id="verify" class="account-page__button">{{ t(s="Verify") }}</button>
     </div>
 
     {# Step 4: spend the scoped grant. #}
-    <div id="step-reset" style="display: none;">
-        <h2 style="margin-top: 1.5rem;">{{ t(s="Set a new password") }}</h2>
-        <p style="color: #555;">
+    <div id="step-reset" hidden>
+        <h2 class="account-page__section-title--sm">{{ t(s="Set a new password") }}</h2>
+        <p class="account-page__muted">
             {{ t(s="Recovery lets you set a new password and nothing else.") }}
             {{ t(s="You will be signed in once it is set.") }}
         </p>
-        <input type="password" id="new-password" class="form-text" autocomplete="new-password"
-               style="width: 100%; padding: 0.5rem; font-size: 1rem; margin-bottom: 0.75rem;">
-        <button type="button" id="reset" style="padding: 0.6rem 1.2rem; cursor: pointer;">{{ t(s="Set password") }}</button>
+        <input type="password" id="new-password" class="form-text account-page__input" autocomplete="new-password">
+        <button type="button" id="reset" class="account-page__button">{{ t(s="Set password") }}</button>
     </div>
 
-    <p style="margin-top: 2rem;"><a href="{{ language_prefix }}/user/login">{{ t(s="Back to sign in") }}</a></p>
+    <p class="account-page__footer-link"><a href="{{ language_prefix }}/user/login">{{ t(s="Back to sign in") }}</a></p>
 </div>
 
 <script src="/static/js/account-recover.js" defer></script>

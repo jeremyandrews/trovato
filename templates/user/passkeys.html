@@ -3,112 +3,108 @@
 {% block title %}{{ t(s="Passkeys") }}{% endblock %}
 
 {% block content %}
-<div style="max-width: 720px; margin: 60px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 0.5rem;">{{ t(s="Passkeys") }}</h1>
-    <p style="color: #555; margin-bottom: 1.5rem;">
+<div class="account-page account-page--lg">
+    <h1 class="account-page__title--tight">{{ t(s="Passkeys") }}</h1>
+    <p class="account-page__lead">
         {{ t(s="A passkey lets you sign in with your device instead of a password.") }}
         {{ t(s="You can register more than one, so losing a single device does not lock you out.") }}
     </p>
 
-    <div id="passkey-message" role="status" style="display: none; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;"></div>
+    <div id="passkey-message" role="status" hidden class="account-page__message"></div>
 
     {% if not webauthn_available %}
-    <div style="background: #ffd; border: 1px solid #cc0; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;">
+    <div class="account-page__notice account-page__notice--mb account-page__notice--warning">
         {{ t(s="Passkeys aren't available on this site.") }}
         {{ t(s="It's reached by IP address, and browsers only allow passkeys on a secure address (HTTPS or a hostname).") }}
         {{ t(s="Sign in with your password instead.") }}
     </div>
     {% else %}
     <noscript>
-        <div style="background: #fee; border: 1px solid #c00; padding: 1rem; border-radius: 4px;">
+        <div class="account-page__notice account-page__notice--error">
             {{ t(s="Registering a passkey needs JavaScript, because the browser performs the cryptographic ceremony itself.") }}
         </div>
     </noscript>
 
-    <div id="passkey-unsupported" style="display: none; background: #ffd; border: 1px solid #cc0; padding: 1rem; border-radius: 4px;">
+    <div id="passkey-unsupported" hidden class="account-page__notice account-page__notice--warning">
         {{ t(s="This browser does not support passkeys.") }}
     </div>
     {% endif %}
 
     {# ── Registered passkeys ─────────────────────────────────────────────── #}
-    <h2 style="margin-top: 2rem;">{{ t(s="Your passkeys") }}</h2>
+    <h2 class="account-page__section-title">{{ t(s="Your passkeys") }}</h2>
     {% if credentials %}
-    <table style="width: 100%; border-collapse: collapse; margin-top: 0.5rem;">
+    <table class="account-table account-table--spaced account-table--nowrap-actions">
         <thead>
-            <tr style="text-align: left; border-bottom: 2px solid #ddd;">
-                <th style="padding: 0.5rem 0;">{{ t(s="Device") }}</th>
-                <th style="padding: 0.5rem 0;">{{ t(s="Registered") }}</th>
-                <th style="padding: 0.5rem 0;">{{ t(s="Last used") }}</th>
-                <th style="padding: 0.5rem 0;"></th>
+            <tr class="account-table__head-row">
+                <th>{{ t(s="Device") }}</th>
+                <th>{{ t(s="Registered") }}</th>
+                <th>{{ t(s="Last used") }}</th>
+                <th></th>
             </tr>
         </thead>
         <tbody>
         {% for credential in credentials %}
-            <tr style="border-bottom: 1px solid #eee;" data-credential-id="{{ credential.id }}">
-                <td style="padding: 0.6rem 0;">
+            <tr data-credential-id="{{ credential.id }}">
+                <td>
                     <span class="passkey-name">{{ credential.device_name | escape }}</span>
                     {% if credential.backup_state %}
-                    <span style="color: #777; font-size: 0.85em;" title="{{ t(s='Synced across your devices') }}">{{ t(s="(synced)") }}</span>
+                    <span class="account-table__badge--synced" title="{{ t(s='Synced across your devices') }}">{{ t(s="(synced)") }}</span>
                     {% endif %}
                     {% if credential.flagged %}
-                    <div style="color: #a00; font-size: 0.85em; margin-top: 0.25rem;">
+                    <div class="account-table__flag">
                         {% if credential.flag_reason %}{{ t(s="Flagged: {reason}.", reason=credential.flag_reason) }}{% else %}{{ t(s="Flagged: unusual activity.") }}{% endif %}
                         {{ t(s="This passkey has not been removed; check that it is still yours.") }}
                     </div>
                     {% endif %}
                 </td>
-                <td style="padding: 0.6rem 0; color: #555;">{{ credential.created_at }}</td>
-                <td style="padding: 0.6rem 0; color: #555;">
+                <td class="account-table__cell--muted">{{ credential.created_at }}</td>
+                <td class="account-table__cell--muted">
                     {% if credential.last_used_at %}{{ credential.last_used_at }}{% else %}{{ t(s="never") }}{% endif %}
                 </td>
-                <td style="padding: 0.6rem 0; text-align: right; white-space: nowrap;">
-                    <button type="button" class="passkey-rename" data-id="{{ credential.id }}"
-                            style="cursor: pointer;">{{ t(s="Rename") }}</button>
-                    <button type="button" class="passkey-revoke" data-id="{{ credential.id }}"
-                            style="cursor: pointer;">{{ t(s="Remove") }}</button>
+                <td>
+                    <button type="button" class="passkey-rename account-table__action" data-id="{{ credential.id }}">{{ t(s="Rename") }}</button>
+                    <button type="button" class="passkey-revoke account-table__action" data-id="{{ credential.id }}">{{ t(s="Remove") }}</button>
                 </td>
             </tr>
         {% endfor %}
         </tbody>
     </table>
     {% else %}
-    <p style="color: #777;">{{ t(s="No passkeys registered yet.") }}</p>
+    <p class="account-page__muted--light">{{ t(s="No passkeys registered yet.") }}</p>
     {% endif %}
 
     {% if webauthn_available %}
     {# ── Register a new one ──────────────────────────────────────────────── #}
-    <div style="margin: 1.5rem 0;">
+    <div class="account-page__field-group">
         <label for="new-passkey-name" class="form-item__label">{{ t(s="Name this device (optional)") }}</label>
-        <input type="text" id="new-passkey-name" class="form-text" maxlength="64"
-               placeholder="{{ t(s='e.g. Work laptop') }}"
-               style="width: 100%; padding: 0.5rem; font-size: 1rem; margin-bottom: 0.75rem;">
-        <button type="button" id="register-passkey"
-                style="padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer;">
+        <input type="text" id="new-passkey-name" class="form-text account-page__input" maxlength="64"
+               placeholder="{{ t(s='e.g. Work laptop') }}">
+        <button type="button" id="register-passkey" class="account-page__button account-page__button--sized">
             {{ t(s="Register a passkey") }}
         </button>
     </div>
     {% endif %}
 
     {# ── Passwordless ────────────────────────────────────────────────────── #}
-    <h2 style="margin-top: 2.5rem;">{{ t(s="Password") }}</h2>
+    <h2 class="account-page__section-title--lg">{{ t(s="Password") }}</h2>
     {% if has_password %}
-    <p style="color: #555;">
+    <p class="account-page__muted">
         {{ t(s="Your account still has a password.") }}
         {{ t(s="You can remove it and sign in with passkeys alone — but only once you also have a recovery method, so a lost device cannot lock you out permanently.") }}
     </p>
     {% if can_go_passwordless %}
-    <button type="button" id="remove-password" style="padding: 0.6rem 1.2rem; cursor: pointer;">
+    <button type="button" id="remove-password" class="account-page__button">
         {{ t(s="Remove my password") }}
     </button>
     {% else %}
-    <p style="color: #a60;">{{ passwordless_blocker | escape }}</p>
-    <button type="button" disabled style="padding: 0.6rem 1.2rem;">{{ t(s="Remove my password") }}</button>
+    <p class="account-page__warn-text">{{ passwordless_blocker | escape }}</p>
+    <button type="button" disabled class="account-page__button--plain">{{ t(s="Remove my password") }}</button>
     {% endif %}
     {% else %}
-    <p style="color: #555;">{{ t(s="This account has no password.") }} {{ t(s="You sign in with passkeys.") }}</p>
+    <p class="account-page__muted">{{ t(s="This account has no password.") }} {{ t(s="You sign in with passkeys.") }}</p>
     {% endif %}
 
-    <p style="margin-top: 2rem;"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
+    <p class="account-page__footer-link"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
 </div>
 
 {# The page's script (rename, revoke, remove the password, register) is

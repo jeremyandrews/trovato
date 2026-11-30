@@ -1418,6 +1418,23 @@ html {
     font-weight: 600;
 }
 
+/* The passkey sign-in control (hidden until static/js/passkey-login.js finds
+   WebAuthn support) and its status line; the note shown instead when the
+   site cannot offer passkeys (BL-68: were inline `style=` attributes). */
+.login-card__passkey-login {
+    margin-top: 1rem;
+}
+
+.login-card__passkey-login-message {
+    margin-top: 0.75rem;
+}
+
+.login-card__passkey-note {
+    margin-top: 1rem;
+    color: #777;
+    font-size: 0.9em;
+}
+
 /* ═══════════════════════════════════════════════════════════════
    MESSAGES
    ═══════════════════════════════════════════════════════════════ */
@@ -1870,7 +1887,24 @@ html {
 
 .comment--depth-0 {
     border-left-color: var(--primary);
+    margin-left: 0;
 }
+
+/* The thread nests a reply under its parent by indenting 2rem per depth
+   (BL-68: was an inline `style="margin-left: ..."`, which a `style-src`
+   without `'unsafe-inline'` drops). Tera clamps `comment.depth` to 10 before
+   building the class, so a thread nested deeper than that stops indenting
+   further instead of being squeezed to a sliver. */
+.comment--depth-1 { margin-left: 2rem; }
+.comment--depth-2 { margin-left: 4rem; }
+.comment--depth-3 { margin-left: 6rem; }
+.comment--depth-4 { margin-left: 8rem; }
+.comment--depth-5 { margin-left: 10rem; }
+.comment--depth-6 { margin-left: 12rem; }
+.comment--depth-7 { margin-left: 14rem; }
+.comment--depth-8 { margin-left: 16rem; }
+.comment--depth-9 { margin-left: 18rem; }
+.comment--depth-10 { margin-left: 20rem; }
 
 .comment__header {
     display: flex;
@@ -2252,4 +2286,271 @@ form select:focus {
 
 .search-form.form > .form-actions {
     margin: 0;
+}
+
+/* ─── Account pages (templates/user/passkeys.html, tokens.html,
+   sessions.html, recover.html, profile.html, delete.html,
+   delete-confirm.html, register.html) ───────────────────────────
+   BL-68: these pages carried their look entirely in inline `style=`
+   attributes, which a `style-src` without `'unsafe-inline'` drops. The
+   classes below reproduce the same declarations; where a page toggled an
+   element's visibility, the template now renders the `hidden` attribute
+   instead (a plain boolean attribute, not a `style=`, so the CSP change
+   does not touch it) and the existing `element.hidden = false` /
+   `element.style.display = ...` calls in static/js/*.js keep working
+   unchanged, because both are CSSOM, not markup. */
+.account-page {
+    margin: 60px auto;
+    padding: 2rem;
+}
+
+.account-page--xs {
+    max-width: 400px;
+    margin-top: 100px;
+    margin-bottom: 100px;
+}
+
+.account-page--sm {
+    max-width: 500px;
+}
+
+.account-page--md {
+    max-width: 560px;
+}
+
+.account-page--narrow {
+    max-width: 520px;
+}
+
+.account-page--lg {
+    max-width: 720px;
+}
+
+.account-page--xl {
+    max-width: 820px;
+}
+
+.account-page__title--tight {
+    margin-bottom: 0.5rem;
+}
+
+.account-page__title--loose {
+    margin-bottom: 1.5rem;
+}
+
+.account-page__title--md {
+    margin-bottom: 1rem;
+}
+
+.account-page__lead {
+    color: #555;
+    margin-bottom: 1.5rem;
+}
+
+.account-page__section-title {
+    margin-top: 2rem;
+}
+
+.account-page__section-title--lg {
+    margin-top: 2.5rem;
+}
+
+.account-page__section-title--sm {
+    margin-top: 1.5rem;
+}
+
+.account-page__section-title--compact {
+    margin-top: 1.5rem;
+    font-size: 1.1rem;
+}
+
+.account-page__message {
+    padding: 1rem;
+    margin-bottom: 1rem;
+    border-radius: 4px;
+}
+
+.account-page__notice {
+    padding: 1rem;
+    border-radius: 4px;
+}
+
+.account-page__notice--mb {
+    margin-bottom: 1rem;
+}
+
+.account-page__notice--mb-lg {
+    margin-bottom: 1.5rem;
+}
+
+.account-page__notice-heading {
+    margin-top: 0;
+}
+
+.account-page__notice-text {
+    margin-bottom: 0.75rem;
+}
+
+.account-page__notice--success {
+    background: #efe;
+    border: 1px solid #0a0;
+}
+
+.account-page__notice--error {
+    background: #fee;
+    border: 1px solid #c00;
+}
+
+.account-page__notice--warning {
+    background: #ffd;
+    border: 1px solid #cc0;
+}
+
+.account-page__muted {
+    color: #555;
+}
+
+.account-page__muted--light {
+    color: #777;
+}
+
+.account-page__warn-text {
+    color: #a60;
+}
+
+.account-page__small-print {
+    color: #666;
+    font-size: 0.875rem;
+}
+
+.account-page__footer-link {
+    margin-top: 2rem;
+}
+
+.account-page__footer-link--center {
+    margin-top: 1.5rem;
+    text-align: center;
+}
+
+.account-page__button {
+    padding: 0.6rem 1.2rem;
+    cursor: pointer;
+}
+
+.account-page__button--plain {
+    padding: 0.6rem 1.2rem;
+}
+
+.account-page__button--sm {
+    padding: 0.5rem 1rem;
+    cursor: pointer;
+}
+
+.account-page__button--sized {
+    font-size: 1rem;
+}
+
+.account-page__button--block {
+    display: inline-block;
+    padding: 0.75rem 1.5rem;
+    font-size: 1rem;
+    cursor: pointer;
+}
+
+.account-page__button--gap {
+    margin-left: 1rem;
+}
+
+.account-page__field-group {
+    margin: 1.5rem 0;
+}
+
+.account-page__field-group--top {
+    margin-top: 1.5rem;
+}
+
+.account-page__input {
+    width: 100%;
+    padding: 0.5rem;
+    font-size: 1rem;
+    margin-bottom: 0.75rem;
+}
+
+.account-page__token-display {
+    width: 100%;
+    padding: 0.5rem;
+    font-family: monospace;
+    font-size: 0.95rem;
+}
+
+.account-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.account-table--spaced {
+    margin-top: 0.5rem;
+}
+
+.account-table__head-row {
+    text-align: left;
+    border-bottom: 2px solid #ddd;
+}
+
+.account-table th {
+    padding: 0.5rem 0;
+}
+
+.account-table tbody tr {
+    border-bottom: 1px solid #eee;
+}
+
+.account-table td {
+    padding: 0.6rem 0;
+}
+
+.account-table td:last-child {
+    text-align: right;
+}
+
+.account-table--nowrap-actions td:last-child {
+    white-space: nowrap;
+}
+
+.account-table--snug td {
+    padding: 0.6rem 0.5rem 0.6rem 0;
+}
+
+.account-table--snug td:last-child {
+    padding: 0.6rem 0;
+}
+
+.account-table__cell--muted {
+    color: #555;
+}
+
+.account-table__action {
+    cursor: pointer;
+}
+
+.account-table__badge--current {
+    color: #060;
+    font-size: 0.85em;
+}
+
+.account-table__badge--synced {
+    color: #777;
+    font-size: 0.85em;
+}
+
+.account-table__flag {
+    color: #a00;
+    font-size: 0.85em;
+    margin-top: 0.25rem;
+}
+
+.account-table__subtext {
+    color: #888;
+    font-size: 0.8em;
+    margin-top: 0.2rem;
 }
