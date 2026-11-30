@@ -207,12 +207,11 @@ impl User {
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, input: CreateUser) -> Result<Self> {
         let id = Uuid::now_v7();
         let pass = stored_password(&input.password)?;
-        let pass_changed = pass_changed_for(&pass);
 
         let user = sqlx::query_as::<_, User>(
             r#"
             INSERT INTO users (id, name, pass, mail, is_admin, display_name, pass_changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END)
             RETURNING *
             "#,
         )
@@ -222,7 +221,6 @@ impl User {
         .bind(&input.mail)
         .bind(input.is_admin)
         .bind(&input.display_name)
-        .bind(pass_changed)
         .fetch_one(pool)
         .await
         .context("failed to create user")?;
@@ -251,11 +249,10 @@ impl User {
         status: i16,
     ) -> Result<Self> {
         let id = Uuid::now_v7();
-        let pass_changed = pass_changed_for(pass);
         let user = sqlx::query_as::<_, User>(
             r#"
             INSERT INTO users (id, name, pass, mail, is_admin, status, display_name, pass_changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $3 = '' THEN NULL ELSE NOW() END)
             RETURNING *
             "#,
         )
@@ -266,7 +263,6 @@ impl User {
         .bind(input.is_admin)
         .bind(status)
         .bind(&input.display_name)
-        .bind(pass_changed)
         .fetch_one(executor)
         .await
         .context("failed to create user")?;
@@ -807,13 +803,6 @@ pub(crate) fn stored_password(password: &str) -> Result<String> {
         return Ok(String::new());
     }
     hash_password(password)
-}
-
-/// What a new account's `pass_changed` holds for the hash it is created
-/// with: now, for a real password, or nothing for an account created with
-/// none (`stored_password`'s empty-string case).
-pub(crate) fn pass_changed_for(pass: &str) -> Option<DateTime<Utc>> {
-    (!pass.is_empty()).then(Utc::now)
 }
 
 pub(crate) fn hash_password(password: &str) -> Result<String> {

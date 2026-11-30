@@ -105,6 +105,12 @@ async fn flag_set(session: &Session, key: &str) -> bool {
     }
 }
 
+/// Whether this session owes a password change, as the gate itself would
+/// answer: a flag that cannot be read counts as owed.
+pub async fn password_change_required(session: &Session) -> bool {
+    flag_set(session, SESSION_PASSWORD_CHANGE_REQUIRED).await
+}
+
 /// The action that refuses this request: the first of `actions` whose flag
 /// in `flags` (one per action, in the same order) is set, unless the request
 /// is that action's own page. `None` lets the request through.

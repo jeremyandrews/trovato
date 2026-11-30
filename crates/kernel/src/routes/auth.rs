@@ -254,6 +254,12 @@ async fn login_form_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
+            // A sign in that owes a password change lands on the form that
+            // makes it, whatever it asked for: anywhere else the gate would
+            // only answer with a redirect there or a refusal.
+            if crate::middleware::password_change_required(&session).await {
+                return Redirect::to("/user/profile").into_response();
+            }
             Redirect::to(destination.as_deref().unwrap_or("/")).into_response()
         }
         Err(e) => {
@@ -605,6 +611,20 @@ async fn attempt_login(
         tracing::warn!(error = %e, user_id = %user.id, "failed to clear login attempts");
     }
 
+    // Whether the password just used has outlived the site's maximum age.
+    // Asked here, on a password login only: the one path that proves the
+    // account used the password the policy times (passkey and recovery
+    // logins reach `setup_session` through their own routes and ask nothing
+    // of it). A policy that cannot be read refuses the sign in rather than
+    // letting it through unchecked.
+    let expired = match crate::models::PasswordPolicy::load(state.db()).await {
+        Ok(policy) => policy.expired(user.pass_changed, chrono::Utc::now()),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to load the password policy");
+            return Err(LoginError::Internal("Internal server error".to_string()));
+        }
+    };
+
     // Record login (updates timestamp + dispatches tap_user_login)
     if let Err(e) = state.users().record_login(&user).await {
         tracing::warn!(error = %e, user_id = %user.id, "failed to record login");
@@ -613,35 +633,32 @@ async fn attempt_login(
     // Create session
     setup_session(session, user.id, request.remember_me).await?;
 
-    // A password login, and only a password login: the one path that proves
-    // the account used the password the policy times, so it is the one path
-    // that may find it expired (B351). Passkey and recovery logins reach
-    // `setup_session` too, through their own routes, and ask nothing of it.
-    flag_password_change_if_expired(state, session, &user).await;
+    if expired {
+        require_password_change(session, user.id).await?;
+    }
 
     info!(user_id = %user.id, "user logged in");
     Ok(())
 }
 
-/// Flag the signed-in session for a forced password change when `user`'s
-/// password has outlived the site's maximum age
-/// ([`crate::models::PasswordPolicy::expired`]). The session gate
-/// (`middleware::required_action`) reads the flag on every later request
-/// until the change succeeds; the notice (`routes::flash`) explains why the
-/// visitor landed on the change password form rather than where they asked
-/// to go.
-async fn flag_password_change_if_expired(state: &AppState, session: &Session, user: &User) {
-    let policy = crate::models::PasswordPolicy::load(state.db())
-        .await
-        .unwrap_or_default();
-    if !policy.expired(user.pass_changed, chrono::Utc::now()) {
-        return;
-    }
+/// Flag the session just signed in for a forced password change. The
+/// session gate (`middleware::required_action`) reads the flag on every later
+/// request until the change succeeds; the notice (`routes::flash`) explains
+/// why the visitor landed on the change password form rather than where they
+/// asked to go.
+///
+/// A flag that cannot be stored fails the sign in, and the session it had
+/// just established is dropped: the account is never let in unflagged.
+async fn require_password_change(session: &Session, user_id: uuid::Uuid) -> Result<(), LoginError> {
     if let Err(e) = session
         .insert(crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED, true)
         .await
     {
-        tracing::warn!(error = %e, user_id = %user.id, "failed to flag an expired password");
+        tracing::error!(error = %e, %user_id, "failed to flag an expired password");
+        if let Err(e) = session.flush().await {
+            tracing::error!(error = %e, %user_id, "failed to drop the unflagged session");
+        }
+        return Err(LoginError::Internal("Internal server error".to_string()));
     }
     super::flash::set(
         session,
@@ -649,6 +666,7 @@ async fn flag_password_change_if_expired(state: &AppState, session: &Session, us
         "Your password has expired. Choose a new one to continue.",
     )
     .await;
+    Ok(())
 }
 
 /// JSON login handler.
@@ -820,7 +838,7 @@ async fn register_form(State(state): State<AppState>, session: Session) -> Respo
 
 /// The registration form, `user_register`, showing `values` (username,
 /// mail) when it is shown again.
-fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form {
+fn build_register_form(values: Option<&serde_json::Value>, min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let text = |key: &str| {
         values
@@ -855,7 +873,7 @@ fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form 
             FormElement::password()
                 .title("Password")
                 .required()
-                .attribute("minlength", "12")
+                .attribute("minlength", min_length)
                 .attribute("autocomplete", "new-password")
                 .weight(2),
         )
@@ -864,7 +882,7 @@ fn build_register_form(values: Option<&serde_json::Value>) -> crate::form::Form 
             FormElement::password()
                 .title("Confirm password")
                 .required()
-                .attribute("minlength", "12")
+                .attribute("minlength", min_length)
                 .attribute("autocomplete", "new-password")
                 .weight(3),
         )
@@ -889,7 +907,7 @@ async fn render_register_form(
             state,
             session,
             &viewer,
-            build_register_form(values),
+            build_register_form(values, &super::helpers::password_minlength(state).await),
             errors,
         )
         .await
@@ -1748,7 +1766,8 @@ fn build_profile_form(values: &serde_json::Value, mail_required: bool) -> crate:
 
 /// The password change form on the profile page, `user_password_change`.
 /// Its inputs are all passwords, so a plugin is handed no values.
-fn build_password_form() -> crate::form::Form {
+/// `min_length` is the site's minimum, as the new password fields' `minlength`.
+fn build_password_form(min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let password = |title: &str, weight: i32, autocomplete: &str| {
         FormElement::password()
@@ -1765,11 +1784,11 @@ fn build_password_form() -> crate::form::Form {
         )
         .element(
             "new_password",
-            password("New password", 1, "new-password").attribute("minlength", "12"),
+            password("New password", 1, "new-password").attribute("minlength", min_length),
         )
         .element(
             "confirm_password",
-            password("Confirm new password", 2, "new-password").attribute("minlength", "12"),
+            password("Confirm new password", 2, "new-password").attribute("minlength", min_length),
         )
         .element("op", FormElement::submit("Change password").weight(100))
 }
@@ -1833,7 +1852,9 @@ pub(crate) async fn render_profile(
         Ok(html) => html,
         Err(refusal) => return refusal,
     };
-    let password_form = match render(build_password_form(), &page.password_errors).await {
+    let min_length = super::helpers::password_minlength(state).await;
+    let password_form = match render(build_password_form(&min_length), &page.password_errors).await
+    {
         Ok(html) => html,
         Err(refusal) => return refusal,
     };
@@ -2245,9 +2266,17 @@ async fn password_change(
         }
         errors.push("Current password is incorrect.".to_string());
     }
+    // Only a caller who proved the current password is told whether the new
+    // one matches it; anyone else would have a guess oracle that no lockout
+    // counts.
+    let current_proved = errors.is_empty();
 
     if let Err(msg) = validate_password(&state, new_password).await {
         errors.push(msg);
+    } else if current_proved && user.verify_password(new_password) {
+        // Checked against the stored hash: the same credential would stay
+        // valid while its age, and any forced change it owes, started over.
+        errors.push("The new password must be different from the current one.".to_string());
     }
 
     if new_password != confirm_password {

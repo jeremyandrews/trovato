@@ -348,7 +348,7 @@ fn typed(posted: Option<&PostedForm>, name: &str) -> String {
 
 /// The administrator account form, with what `posted` holds for its
 /// non-password fields. The passwords are never shown again.
-fn admin_form(posted: Option<&PostedForm>) -> crate::form::Form {
+fn admin_form(posted: Option<&PostedForm>, min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     Form::new(ADMIN_FORM_ID)
         .action("/install/admin")
@@ -374,9 +374,9 @@ fn admin_form(posted: Option<&PostedForm>) -> crate::form::Form {
             "password",
             FormElement::password()
                 .title("Password")
-                .description("Minimum 12 characters")
+                .description(format!("Minimum {min_length} characters"))
                 .required()
-                .attribute("minlength", "12")
+                .attribute("minlength", min_length)
                 .attribute("autocomplete", "new-password")
                 .weight(2),
         )
@@ -404,7 +404,7 @@ async fn render_admin_form(
         session,
         ("Create Admin Account", 2),
         "Create the administrator account for your site.",
-        admin_form(posted),
+        admin_form(posted, &super::helpers::password_minlength(state).await),
         errors,
     )
     .await

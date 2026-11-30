@@ -330,7 +330,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            PasswordPolicy::from_stored(Some(stored)).unwrap().min_length,
+            PasswordPolicy::from_stored(Some(stored))
+                .unwrap()
+                .min_length,
             MIN_LENGTH_FLOOR
         );
     }

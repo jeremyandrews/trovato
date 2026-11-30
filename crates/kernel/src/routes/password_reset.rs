@@ -69,14 +69,15 @@ fn build_request_form() -> crate::form::Form {
 }
 
 /// The set-password form (step 2), `user_password_reset`, posting to the
-/// link's own address.
-fn build_set_form(token: &str) -> crate::form::Form {
+/// link's own address. `min_length` is the site's minimum, as the fields'
+/// `minlength`.
+fn build_set_form(token: &str, min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     let password = |title: &str, weight: i32| {
         FormElement::password()
             .title(title)
             .required()
-            .attribute("minlength", "12")
+            .attribute("minlength", min_length)
             .attribute("autocomplete", "new-password")
             .weight(weight)
     };
@@ -381,8 +382,15 @@ async fn render_set_page(
     let mut context = tera::Context::new();
     let status = if valid {
         let viewer = super::helpers::get_user_context(session, state).await;
-        match super::admin_form::render_as(state, session, &viewer, build_set_form(token), errors)
-            .await
+        let min_length = super::helpers::password_minlength(state).await;
+        match super::admin_form::render_as(
+            state,
+            session,
+            &viewer,
+            build_set_form(token, &min_length),
+            errors,
+        )
+        .await
         {
             Ok(html) => context.insert("reset_form", &html),
             Err(refusal) => return refusal,

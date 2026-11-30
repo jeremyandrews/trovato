@@ -79,7 +79,9 @@ pub async fn create_admin(
     if email.is_empty() || !is_valid_email(email) {
         return Err(CreateAdminError::Email("Valid email is required"));
     }
-    validate_password(state, &password).await.map_err(CreateAdminError::Password)?;
+    validate_password(state, &password)
+        .await
+        .map_err(CreateAdminError::Password)?;
 
     let mut lock = state
         .db()

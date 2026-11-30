@@ -241,7 +241,14 @@ async fn security_form(State(state): State<AppState>, session: Session) -> Respo
                 "The saved password policy could not be read, so the defaults are shown. \
                  Saving this form replaces it.",
             )];
-            render_page(&state, &session, &user, &PasswordPolicy::default().into(), &errors).await
+            render_page(
+                &state,
+                &session,
+                &user,
+                &PasswordPolicy::default().into(),
+                &errors,
+            )
+            .await
         }
     }
 }
