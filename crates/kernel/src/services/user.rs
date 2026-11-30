@@ -20,8 +20,18 @@ use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::user::ANONYMOUS_USER_ID;
 use crate::models::{CreateUser, UpdateUser, User};
+use crate::routes::helpers::validate_username;
 use crate::services::audit::AuditTrail;
 use crate::tap::{RequestServices, RequestState, TapDispatcher, UserContext};
+
+/// [`validate_username`] as the `Result` every create or rename returns, so
+/// every caller refuses the same names with the same message: registration,
+/// the installer, and the admin forms already call it themselves to build a
+/// field-level error before the write; this is the backstop for any caller
+/// (CLI, a future API) that reaches the service directly without one.
+fn check_username(name: &str) -> Result<()> {
+    validate_username(name).map_err(anyhow::Error::msg)
+}
 
 /// Permission that gates a profile link beside an author's name (item page,
 /// gather row). Declared in [`crate::models::role`]; granted to no role by
@@ -146,6 +156,22 @@ pub(crate) fn account_created_event(
         .detail("path", path)
         .detail("active", active)
         .detail("by", by)
+}
+
+/// `account.deleted`, as [`UserService::delete`] writes it, for a path that
+/// writes the account's own delete in its own transaction and queues this
+/// for after commit (`import`'s `delete` record): `subject`, not `user`,
+/// since the row is gone by the time this is written; `actor_decided` for
+/// the same reason `UserService::delete` sets it, so nothing fills an actor
+/// back in from a since-erased id; no reattribution counts, because the
+/// caller refuses the delete rather than reattribute anything.
+pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
+    SecurityEvent::new(SecurityEventKind::AccountDeleted)
+        .subject(&user_id.to_string())
+        .actor_decided()
+        .detail("by", "operator")
+        .detail("items_reattributed", 0)
+        .detail("comments_reattributed", 0)
 }
 
 /// An account [`UserService::update_in`] changed: the account as it is now,
@@ -351,7 +377,10 @@ impl UserService {
         unique.dedup();
 
         let found: HashMap<Uuid, String> = match self.find_many(&unique).await {
-            Ok(users) => users.into_iter().map(|(id, u)| (id, u.name)).collect(),
+            Ok(users) => users
+                .into_iter()
+                .map(|(id, u)| (id, u.shown_name().to_string()))
+                .collect(),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to load author names");
                 HashMap::new()
@@ -428,6 +457,7 @@ impl UserService {
         acting_user: &UserContext,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         let user = User::insert_hashed(&mut *tx, input, pass, status).await?;
         self.audit_created_in(tx, &user, acting_user, path, status == 1)
             .await?;
@@ -445,6 +475,7 @@ impl UserService {
         acting_user: &UserContext,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         let pass = crate::models::user::stored_password(&input.password)?;
         let mut tx = self.inner.pool.begin().await?;
         let user = User::insert_hashed(&mut *tx, input, &pass, status).await?;
@@ -474,6 +505,7 @@ impl UserService {
         mail: impl FnOnce(&User) -> Vec<crate::services::email::NewMail>,
         path: &str,
     ) -> Result<User> {
+        check_username(&input.name)?;
         // Hash before BEGIN: Argon2 takes a while, and a pooled connection
         // must not sit idle in a transaction meanwhile.
         let pass = crate::models::user::stored_password(&input.password)?;
@@ -499,6 +531,7 @@ impl UserService {
         acting_user: &UserContext,
     ) {
         self.inner.cache.insert(user.id, user.clone());
+        bump(CacheKind::Users);
         self.dispatch_tap("tap_user_register", user.id, acting_user)
             .await;
         info!(user_id = %user.id, name = %user.name, status, "user created with status");
@@ -550,6 +583,9 @@ impl UserService {
         input: UpdateUser,
         acting_user: &UserContext,
     ) -> Result<Option<AccountUpdate>> {
+        if let Some(ref name) = input.name {
+            check_username(name)?;
+        }
         let Some((user, before)) = User::update_returning_before(&mut *tx, id, input).await? else {
             return Ok(None);
         };
@@ -576,6 +612,7 @@ impl UserService {
         let AccountUpdate { user, before } = updated;
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
+        bump(CacheKind::Users);
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");
         let before_fields = AccountFields {
@@ -1080,6 +1117,7 @@ mod tests {
             name: name.to_string(),
             pass: String::new(),
             mail: format!("{name}@test.com"),
+            display_name: String::new(),
             status: 1,
             is_admin: false,
             created: chrono::Utc::now(),

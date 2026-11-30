@@ -1,13 +1,13 @@
 {% extends "page.html" %}
 
-{% block title %}Delete my account{% endblock %}
+{% block title %}{{ t(s="Delete my account") }}{% endblock %}
 
 {% block content %}
 <div style="max-width: 560px; margin: 60px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 1rem;">Delete my account</h1>
+    <h1 style="margin-bottom: 1rem;">{{ t(s="Delete my account") }}</h1>
 
-    <p>Before anything is deleted, prove it is you. A signed-in browser is not enough
-    on its own: someone using your unlocked laptop has that.</p>
+    <p>{{ t(s="Before anything is deleted, prove it is you.") }}
+    {{ t(s="A signed-in browser is not enough on its own: someone using your unlocked laptop has that.") }}</p>
 
     {# Only for an account with no password form to show it on. #}
     {% if error %}
@@ -17,9 +17,9 @@
     {% endif %}
 
     {% if not has_password and not has_passkey %}
-    <p>This account has neither a password nor a passkey, so there is nothing to
-    verify against. <a href="/user/passkeys">Add a passkey</a> first.</p>
-    <p><a href="/user/profile">Back to my account</a></p>
+    <p>{{ t(s="This account has neither a password nor a passkey, so there is nothing to verify against.") }}
+    <a href="{{ language_prefix }}/user/passkeys">{{ t(s="Add a passkey first.") }}</a></p>
+    <p><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
     {% endif %}
 
     {% if has_password %}
@@ -27,19 +27,17 @@
     {% endif %}
 
     {% if has_passkey %}
-    {% if has_password %}<p style="margin-top: 1.5rem;">Or verify with your passkey
-    instead:</p>{% endif %}
+    {% if has_password %}<p style="margin-top: 1.5rem;">{{ t(s="Or verify with your passkey instead:") }}</p>{% endif %}
     <p>
         <button type="button" id="delete-passkey-verify" class="button button--primary"
                 style="padding: 0.75rem 1.5rem; font-size: 1rem; cursor: pointer;">
-            Verify with my passkey
+            {{ t(s="Verify with my passkey") }}
         </button>
-        {% if not has_password %}<a href="/user/profile" style="margin-left: 1rem;">Cancel</a>{% endif %}
+        {% if not has_password %}<a href="{{ language_prefix }}/user/profile" style="margin-left: 1rem;">{{ t(s="Cancel") }}</a>{% endif %}
     </p>
     <p id="delete-passkey-status" role="status"></p>
     <noscript>
-        <p><strong>The passkey option needs JavaScript</strong>, because a passkey
-        ceremony does.{% if has_password %} The password form above does not.{% endif %}</p>
+        <p><strong>{{ t(s="The passkey option needs JavaScript, because a passkey ceremony does.") }}</strong>{% if has_password %} {{ t(s="The password form above does not.") }}{% endif %}</p>
     </noscript>
     <script src="/static/js/account-delete.js" defer></script>
     {% endif %}

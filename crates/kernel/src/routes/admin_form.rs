@@ -104,6 +104,20 @@ pub async fn render_as(
         .map_err(display_failed)
 }
 
+/// Render a Log out form (`/user/logout`) carrying `token` and nothing else
+/// the endpoint would ignore.
+///
+/// Log out checks only its CSRF token: it has nothing for a plugin to
+/// validate, and `tap_user_logout` is how a plugin hears of it. So this form
+/// is drawn by the one form renderer but not built through `FormService`,
+/// and saves no form state that nothing would read: a signed-in page view
+/// would otherwise write a row for the header's Log out button every time.
+pub fn render_logout(state: &AppState, mut form: Form, token: String) -> anyhow::Result<String> {
+    form.token = token;
+    form.form_build_id.clear();
+    state.theme().render_form(&form)
+}
+
 /// `form` through `FormService::build` for `viewer`.
 async fn build_for(
     state: &AppState,
@@ -166,6 +180,27 @@ pub async fn submitted(state: &AppState, user: &User, form_state: &FormState, po
             &super::item_form::tap_state(state, &viewer),
         )
         .await;
+}
+
+/// The answer to a submission [`check`] refused with errors, for a form with
+/// no fields to show them beside (a delete, clone or row action button):
+/// a page saying what was wrong. The errors can only be a plugin's
+/// `tap_form_validate` refusal or an expired form, and the first must reach
+/// the admin as written, not as "expired", which a reload would not mend.
+pub fn refused(errors: &[ValidationError]) -> Response {
+    if errors.is_empty()
+        || errors
+            .iter()
+            .any(|e| e.field.is_none() && e.message == crate::form::FORM_EXPIRED)
+    {
+        return render_error("The form has expired. Reload the page and try again.");
+    }
+    let message = errors
+        .iter()
+        .map(|e| e.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    render_error(&message)
 }
 
 /// [`check`] for a submission from `viewer`, who may be anonymous, as

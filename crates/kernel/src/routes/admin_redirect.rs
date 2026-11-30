@@ -23,8 +23,8 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    render_admin_template, render_error, render_not_found, render_server_error,
-    require_csrf_header, require_permission, require_permission_json,
+    render_admin_template, render_not_found, render_server_error, require_csrf_header,
+    require_permission, require_permission_json,
 };
 
 /// The permission that opens the redirect list.
@@ -109,15 +109,14 @@ async fn list_redirects(
         return redirect;
     }
 
-    let page: i64 = params
-        .get("page")
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(1)
-        .max(1);
-    let per_page: i64 = 50;
-    let offset = (page - 1) * per_page;
-
-    let redirects = match RedirectModel::list_all(state.db(), per_page, offset).await {
+    let query = super::admin_list::ListQuery::from_params(&params);
+    let redirects = match RedirectModel::list_all(
+        state.db(),
+        super::admin_list::PER_PAGE,
+        query.offset(),
+    )
+    .await
+    {
         Ok(redirects) => redirects,
         Err(e) => {
             tracing::error!(error = %e, "failed to list redirects");
@@ -126,7 +125,7 @@ async fn list_redirects(
     };
 
     let total = RedirectModel::count_all(state.db()).await.unwrap_or(0);
-    let total_pages = (total as f64 / per_page as f64).ceil() as i64;
+    let list = query.view(total, redirects.len(), None);
 
     let redirects_display: Vec<RedirectDisplay> = redirects
         .into_iter()
@@ -145,8 +144,7 @@ async fn list_redirects(
     let mut context = tera::Context::new();
     context.insert("redirects", &redirects_display);
     context.insert("total", &total);
-    context.insert("page", &page);
-    context.insert("total_pages", &total_pages);
+    context.insert("list", &list);
     context.insert("path", BASE);
 
     render_admin_template(
@@ -542,9 +540,7 @@ async fn delete_redirect(
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return render_error("The form has expired. Reload the page and try again.");
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
 

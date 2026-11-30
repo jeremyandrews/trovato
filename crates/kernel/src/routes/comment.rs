@@ -316,6 +316,15 @@ async fn list_item_comments(
         return Err(not_found());
     }
 
+    // Hidden (the item's own override, or its type's, B239) shows no
+    // comments at all, as the item page's own thread does: an empty page
+    // rather than the full list this route served before this check existed.
+    if settings_for_item(&state, &item).await.mode
+        == crate::content::comment_settings::CommentMode::Hidden
+    {
+        return Ok(Json(Page::slice(Vec::new(), paging.window(50, 100))));
+    }
+
     let include_author = query
         .include
         .as_ref()
@@ -344,7 +353,7 @@ async fn list_item_comments(
             } else if let Ok(Some(user)) = state.users().find_by_id(comment.author_id).await {
                 let info = AuthorInfo {
                     id: user.id,
-                    name: user.name.clone(),
+                    name: user.shown_name().to_string(),
                 };
                 author_cache.insert(comment.author_id, info.clone());
                 Some(info)
@@ -553,15 +562,22 @@ async fn preview_page(
     .await
 }
 
-/// The item's own address, alias included when it has one, for the post-submit
-/// redirect.
+/// The item's own address, alias included when it has one and prefixed for
+/// the request's language, for the post-submit redirect and the comment
+/// page's own links back to the item.
 async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
-    let source = format!("/item/{item_id}");
-    crate::models::UrlAlias::get_canonical_alias(state.db(), &source)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(source)
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let id = item_id.to_string();
+    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
+        state.db(),
+        std::slice::from_ref(&id),
+        &[crate::models::stage::LIVE_STAGE_ID],
+        &language,
+    )
+    .await;
+    urls.get(&id)
+        .cloned()
+        .unwrap_or_else(|| format!("/item/{item_id}"))
 }
 
 /// Create a comment. Shared by both request encodings.
@@ -610,10 +626,11 @@ async fn create_comment_inner(
         ));
     }
 
-    // Only an item whose type takes comments. Closed shows the thread and
-    // takes nothing new; hidden shows nothing. The form is not offered on
-    // either, and this is what stops a post that does not come from it.
-    if settings_for_type(state, &item.item_type).await.mode
+    // Only an item effectively open: its own override if it has one
+    // (B239), otherwise its type's. Closed shows the thread and takes
+    // nothing new; hidden shows nothing. The form is not offered on either,
+    // and this is what stops a post that does not come from it.
+    if settings_for_item(state, &item).await.mode
         != crate::content::comment_settings::CommentMode::Open
     {
         return Err(AppError::with_status(
@@ -715,7 +732,7 @@ async fn create_comment_inner(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     // Notify the content author, but only if this comment is visible. A comment
@@ -825,7 +842,7 @@ async fn get_comment(
             .flatten()
             .map(|u| AuthorInfo {
                 id: u.id,
-                name: u.name,
+                name: u.shown_name().to_string(),
             })
     } else {
         None
@@ -941,7 +958,7 @@ async fn update_comment(
         .flatten()
         .map(|u| AuthorInfo {
             id: u.id,
-            name: u.name,
+            name: u.shown_name().to_string(),
         });
 
     let body_html = render_comment_body(&comment);
@@ -1035,6 +1052,29 @@ pub(crate) async fn settings_for_type(
     crate::content::comment_settings::CommentSettings::of(row.as_ref().map(|t| &t.settings))
 }
 
+/// The settings that actually govern `item`: its type's, with `mode`
+/// resolved through [`crate::content::comment_settings::effective_mode`] —
+/// the item's own override when it has one (B239), otherwise the type's.
+/// Threading, order and page size are always the type's; B239 adds no
+/// per-item override for those.
+///
+/// The one place every comment surface reads an item's comment settings
+/// through: the thread, every write route (the form and the JSON API,
+/// replies included), the comment listing API and the search index (the last
+/// through the `item_search_vector` SQL function, which reads the same
+/// column directly).
+pub(crate) async fn settings_for_item(
+    state: &AppState,
+    item: &crate::models::Item,
+) -> crate::content::comment_settings::CommentSettings {
+    let mut settings = settings_for_type(state, &item.item_type).await;
+    settings.mode = crate::content::comment_settings::effective_mode(
+        item.comment_mode.as_deref(),
+        settings.mode,
+    );
+    settings
+}
+
 /// An item's published comments in the order its type shows them: threaded
 /// (each reply under its parent) or flat (by date), oldest or newest first.
 async fn ordered_thread(
@@ -1073,7 +1113,7 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
     ) else {
         return item_path;
     };
-    let settings = settings_for_type(state, &item.item_type).await;
+    let settings = settings_for_item(state, &item).await;
     let page = ordered_thread(comments, item.id, settings)
         .await
         .ok()
@@ -1117,7 +1157,7 @@ pub(crate) async fn render_thread(
         return String::new();
     };
 
-    let settings = settings_for_type(state, &item.item_type).await;
+    let settings = settings_for_item(state, item).await;
     if settings.mode == CommentMode::Hidden {
         return String::new();
     }
@@ -1148,7 +1188,7 @@ pub(crate) async fn render_thread(
             if may_read_profiles && user.is_active() && !user.is_anonymous() {
                 linked.insert(user.id);
             }
-            names.insert(comment.author_id, user.name);
+            names.insert(comment.author_id, user.shown_name().to_string());
         }
     }
 
@@ -1295,7 +1335,7 @@ async fn comment_for_page(state: &AppState, comment: &Comment) -> serde_json::Va
         .await
         .ok()
         .flatten()
-        .map(|u| u.name);
+        .map(|u| u.shown_name().to_string());
     serde_json::json!({
         "id": comment.id,
         "created": comment.created,
@@ -1380,7 +1420,7 @@ async fn reply_page(
     if !viewer.can("post comments") {
         return comment_page_forbidden("You are not authorized to post comments.");
     }
-    if settings_for_type(state, &target.item.item_type).await.mode
+    if settings_for_item(state, &target.item).await.mode
         != crate::content::comment_settings::CommentMode::Open
     {
         return comment_page_forbidden("Comments are closed for this item.");
@@ -1398,11 +1438,14 @@ async fn reply_page(
     context.insert("mode", "reply");
     context.insert(
         "page_title",
-        if parent.is_some() {
-            "Reply to comment"
-        } else {
-            "Add new comment"
-        },
+        &crate::i18n::text(
+            if parent.is_some() {
+                "Reply to comment"
+            } else {
+                "Add new comment"
+            },
+            &[],
+        ),
     );
     if let Some(parent) = &parent {
         context.insert("comment", &comment_for_page(state, parent).await);
@@ -1562,7 +1605,7 @@ async fn render_edit_page(
 ) -> axum::response::Response {
     let mut context = tera::Context::new();
     context.insert("mode", "edit");
-    context.insert("page_title", "Edit comment");
+    context.insert("page_title", &crate::i18n::text("Edit comment", &[]));
     context.insert("comment", &comment_for_page(state, comment).await);
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);
@@ -1743,7 +1786,7 @@ async fn render_delete_page(
 ) -> axum::response::Response {
     let mut context = tera::Context::new();
     context.insert("mode", "delete");
-    context.insert("page_title", "Delete comment");
+    context.insert("page_title", &crate::i18n::text("Delete comment", &[]));
     context.insert("comment", &comment_for_page(state, comment).await);
     context.insert("item_title", &target.item.title);
     context.insert("item_path", &target.item_path);
@@ -1943,14 +1986,12 @@ pub(crate) async fn comment_mail_context(
             return None;
         }
     };
-    if author.mail.is_empty() {
-        return None;
-    }
+    let to = author.mail_address()?.to_string();
     let site_name = crate::models::SiteConfig::site_name(state.db())
         .await
         .unwrap_or_else(|_| "Trovato".to_string());
     Some(CommentMail {
-        to: author.mail,
+        to,
         site_name,
         action_url: format!("{}/item/{}", email_service.site_url(), item.id),
         item_title: item.title.clone(),

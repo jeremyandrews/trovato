@@ -23,6 +23,6 @@
     {% endif %}
 
     {% if field_error %}
-    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ field_error }}</div>
+    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>
     {% endif %}
 </div>

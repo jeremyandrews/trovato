@@ -83,10 +83,10 @@ The first `cargo build` inside the dev container downloads and compiles all depe
 cargo build --release --bin trovato
 
 # Build WASM plugins
-cargo build --target wasm32-wasip1 --release -p ritrovo_importer
+cargo build --target wasm32-wasip1 --release -p trovato_search
 
 # Install a plugin
-cargo run --release --bin trovato -- plugin install ritrovo_importer
+cargo run --release --bin trovato -- plugin install trovato_search
 
 # Run tests
 cargo test -p trovato-kernel --lib
@@ -98,18 +98,12 @@ cargo run --release --bin trovato
 
 ### Working Through the Tutorial
 
-The dev container has everything needed to follow the tutorial:
-
-> The set under `docs/tutorial/config` is a frozen snapshot. Ritrovo's content
-> model moved to the Ritrovo repository at `demo/config/`
-> ([jeremyandrews/ritrovo#11](https://github.com/jeremyandrews/ritrovo/pull/11),
-> merged as `3322075`); this copy stays because the tutorial and the released
-> image still use it.
+The [tutorial](tutorial/part-01-hello-trovato.md) runs the kernel image that
+Ritrovo pins rather than a build from this checkout, so it does not need the dev
+container. The container is still the place to poke at the database and Redis
+while you work on the kernel itself:
 
 ```bash
-# Import configuration
-cargo run --release --bin trovato -- config import docs/tutorial/config
-
 # Connect to the database
 psql $DATABASE_URL
 

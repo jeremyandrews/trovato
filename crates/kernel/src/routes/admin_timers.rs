@@ -13,6 +13,7 @@
 //! `FormService` (the page's form token and saved form state), and is
 //! recorded in the security log with who made it.
 
+use super::flash;
 use std::collections::HashMap;
 
 use axum::extract::{Path, Query, State};
@@ -52,9 +53,6 @@ const PATH: &str = "/admin/reports/timers";
 
 /// The throttles form's address.
 const SETTINGS_PATH: &str = "/admin/reports/timers/settings";
-
-/// Session key for the message after a change.
-const FLASH_KEY: &str = "timers_report_flash";
 
 /// The form the listing's pause, resume and run buttons submit: one for the
 /// whole table, each button naming its own address (`formaction`).
@@ -315,7 +313,6 @@ async fn list_timers(
     let settings = crate::timer::effective_settings(state.db())
         .await
         .unwrap_or_default();
-    let flash: Option<UiMessage> = session.remove(FLASH_KEY).await.ok().flatten();
 
     let list = query.view(total, rows.len(), Some(&sort));
     let forms = match super::admin_list::render_forms(
@@ -371,7 +368,6 @@ async fn list_timers(
     context.insert("actions_form", &actions_form);
     context.insert("actions_form_id", ACTIONS_FORM_ID);
     context.insert("settings", &settings);
-    context.insert("flash", &flash);
     context.insert("path", PATH);
     render_admin_template(&state, &viewer, "admin/reports/timers.html", context).await
 }
@@ -511,11 +507,7 @@ async fn row_action(
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, form_id, Vec::new()).await {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return super::helpers::render_error(
-                    "The form has expired. Reload the page and try again.",
-                );
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
     match state
@@ -534,7 +526,7 @@ async fn row_action(
                 AdminChange::Edit { .. } => UiMessage::new("Saved {name}."),
             }
             .arg("name", before.name.clone());
-            let _ = session.insert(FLASH_KEY, message).await;
+            flash::set(&session, flash::Level::Status, message).await;
             Redirect::to(PATH).into_response()
         }
         Err(TimerRefused::NotFound) => render_not_found(),
@@ -746,12 +738,12 @@ async fn edit_submit(
         Ok((before, _)) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             log_change(&user, "edit", &before);
-            let _ = session
-                .insert(
-                    FLASH_KEY,
-                    UiMessage::new("Saved {name}.").arg("name", before.name.clone()),
-                )
-                .await;
+            flash::set(
+                &session,
+                flash::Level::Status,
+                UiMessage::new("Saved {name}.").arg("name", before.name.clone()),
+            )
+            .await;
             Redirect::to(PATH).into_response()
         }
         Err(TimerRefused::RepeatTooShort { min }) => {
@@ -1012,9 +1004,12 @@ async fn save_settings(
         tracing::info!(user_id = %user.id, ?before, ?after, "timer settings changed");
     }
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    let _ = session
-        .insert(FLASH_KEY, UiMessage::new("Timer settings saved."))
-        .await;
+    flash::set(
+        &session,
+        flash::Level::Status,
+        UiMessage::new("Timer settings saved."),
+    )
+    .await;
     Redirect::to(PATH).into_response()
 }
 

@@ -20,6 +20,7 @@ use crate::content::{
 use crate::error::AppError;
 use crate::form::FormElement;
 use crate::middleware::language::ResolvedLanguage;
+use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, UpdateItem, UrlAlias};
 use crate::pagination::{Page, PageParams};
 use crate::state::AppState;
@@ -89,7 +90,7 @@ async fn resolve_author(state: &AppState, author_id: Uuid) -> Option<AuthorRespo
         .remove(&author_id)
         .map(|user| AuthorResponse {
             id: user.id,
-            name: user.name,
+            name: user.shown_name().to_string(),
         })
 }
 
@@ -193,6 +194,11 @@ pub struct ItemSubmission {
     /// The content moderation state asked for, on a moderated type:
     /// `moderation_state` on a form and in JSON.
     pub moderation_state: Option<String>,
+    /// The item's own comment override asked for (B239): `inherit`, `open`,
+    /// `closed` or `hidden`, `comment_override` on a form and `comment_mode`
+    /// in JSON. `None` leaves it; `ItemService::set_comment_mode` normalizes
+    /// the rest.
+    pub comment_mode: Option<String>,
 }
 
 impl ItemSubmission {
@@ -231,6 +237,7 @@ impl ItemSubmission {
             url_alias: get("url_alias"),
             stage: get("_stage"),
             moderation_state: get("moderation_state").filter(|s| !s.is_empty()),
+            comment_mode: super::item_form::requested_comment_mode(&form),
             posted: Some(form),
         }
     }
@@ -255,6 +262,10 @@ impl ItemSubmission {
                 .map(String::from),
             moderation_state: body
                 .get("moderation_state")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            comment_mode: body
+                .get("comment_mode")
                 .and_then(|v| v.as_str())
                 .map(String::from),
             posted: None,
@@ -819,18 +830,39 @@ async fn view_item(
     super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
         .await;
 
-    // Build breadcrumbs: Home > Content Type Label > Item Title
-    let type_label = state
-        .content_types()
-        .get(&item.item_type)
-        .map(|ct| ct.label.clone())
-        .unwrap_or_else(|| item.item_type.clone());
-    let breadcrumbs = vec![
-        serde_json::json!({"path": "/", "title": "Home"}),
-        serde_json::json!({"path": null, "title": type_label}),
-        serde_json::json!({"path": null, "title": item.title}),
-    ];
-    context.insert("breadcrumbs", &breadcrumbs);
+    // The breadcrumb trail, walked from the address the item was asked at, or
+    // from its canonical address when that was `/item/{uuid}` (so the item
+    // still gets the trail its alias gives it); none on the front page.
+    //
+    // Parents are looked up on the stages the request itself is served from
+    // (`middleware::path_alias`): the session's stage for a holder of `use
+    // stages`, then Live. A stage that does not exist has no aliases, so it
+    // needs no query to rule out.
+    let trail_path = requested
+        .as_ref()
+        .map(|Extension(crate::middleware::RequestedPath(path))| {
+            super::helpers::page_path(&state, path)
+        })
+        .filter(|path| !path.starts_with("/item/"))
+        .unwrap_or_else(|| canonical_path.clone());
+    let stage_ids = match super::helpers::session_stage(&session).await {
+        Some(stage) if stage != LIVE_STAGE_ID && user.can(crate::content::USE_STAGES) => {
+            vec![stage, LIVE_STAGE_ID]
+        }
+        _ => vec![LIVE_STAGE_ID],
+    };
+    let breadcrumbs = super::helpers::breadcrumb_trail(
+        &state,
+        &user,
+        &trail_path,
+        &item.title,
+        &stage_ids,
+        &active_language,
+    )
+    .await;
+    if !breadcrumbs.is_empty() {
+        context.insert("breadcrumbs", &breadcrumbs);
+    }
 
     // Head metadata: meta description, canonical link, Open Graph tags. Built
     // here rather than in a plugin because `<head>` is not reachable from one —
@@ -1189,11 +1221,13 @@ pub(crate) async fn render_item_fields(
                     None => value.to_string(),
                 };
                 let filtered = FilterPipeline::for_format("plain_text").process(&text);
+                // The label and the value are the site's data, marked as such
+                // in marker mode as a template's print would be.
                 children_html.push_str(&format!(
                     "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
                     html_escape(name),
-                    html_escape(&label),
-                    filtered
+                    crate::i18n::data_html(&label),
+                    crate::i18n::data_markup(filtered)
                 ));
             }
         }
@@ -1633,6 +1667,14 @@ async fn create_item(
         .await
         .map_err(|e| write_error(e, "create item"))?;
 
+    if let Some(mode) = request.comment_mode.as_deref() {
+        state
+            .items()
+            .set_comment_mode(item.id, mode, &user)
+            .await
+            .map_err(|e| write_error(e, "set item comment status"))?;
+    }
+
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
             .forms()
@@ -1968,6 +2010,14 @@ async fn update_item(
                 } else if let Err(e) = state.aliases().set_for_item(&item, alias_path).await {
                     tracing::warn!(error = %e, "failed to update url alias");
                 }
+            }
+
+            if let Some(mode) = request.comment_mode.as_deref() {
+                state
+                    .items()
+                    .set_comment_mode(item.id, mode, &user)
+                    .await
+                    .map_err(|e| write_error(e, "set item comment status"))?;
             }
 
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
@@ -2419,9 +2469,7 @@ async fn check_revision_form(
 ) -> Result<crate::form::FormState, Response> {
     match super::admin_form::check_as(state, session, user, posted, form_id, Vec::new()).await {
         Ok(form_state) => Ok(form_state),
-        Err(Ok(_)) => Err(super::helpers::render_error(
-            "The form has expired. Reload the page and try again.",
-        )),
+        Err(Ok(errors)) => Err(super::admin_form::refused(&errors)),
         Err(Err(response)) => Err(response),
     }
 }
@@ -2778,7 +2826,7 @@ async fn list_items_api(
                     author_id,
                     AuthorResponse {
                         id: user.id,
-                        name: user.name,
+                        name: user.shown_name().to_string(),
                     },
                 );
             }

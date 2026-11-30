@@ -1,0 +1,98 @@
+# add-site.sh renders and runs this once per site, and again to reset its
+# roles' passwords: create-site.sql as the RDS master user.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: site-${SITE}
+  namespace: trovato-dba
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: aws
+  target:
+    name: site-${SITE}
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      data:
+        owner: "{{ .owner }}"
+        owner_password: "{{ .owner_password }}"
+        app: "{{ .app }}"
+        app_password: "{{ .app_password }}"
+  data:
+    - secretKey: owner
+      remoteRef:
+        key: ${SECRET_PREFIX}/db-migrate
+        property: username
+    - secretKey: owner_password
+      remoteRef:
+        key: ${SECRET_PREFIX}/db-migrate
+        property: password
+    - secretKey: app
+      remoteRef:
+        key: ${SECRET_PREFIX}/db-app
+        property: username
+    - secretKey: app_password
+      remoteRef:
+        key: ${SECRET_PREFIX}/db-app
+        property: password
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-site-${SITE}-${RUN}
+  namespace: trovato-dba
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: postgres:16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+          command:
+            - sh
+            - -c
+            - >-
+              psql "host=${DB_HOST} dbname=postgres sslmode=verify-full sslrootcert=/etc/rds-ca/ca.pem"
+              -v db=${DB_NAME} -v owner="$OWNER" -v app="$APP"
+              -f /sql/create-site.sql
+          env:
+            - name: PGUSER
+              valueFrom: { secretKeyRef: { name: rds-master, key: username } }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: rds-master, key: password } }
+            - name: OWNER
+              valueFrom: { secretKeyRef: { name: site-${SITE}, key: owner } }
+            - name: OWNER_PASSWORD
+              valueFrom: { secretKeyRef: { name: site-${SITE}, key: owner_password } }
+            - name: APP
+              valueFrom: { secretKeyRef: { name: site-${SITE}, key: app } }
+            - name: APP_PASSWORD
+              valueFrom: { secretKeyRef: { name: site-${SITE}, key: app_password } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: sql
+              mountPath: /sql
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+      volumes:
+        - name: sql
+          configMap:
+            name: create-site-sql
+        - name: rds-ca
+          configMap:
+            name: rds-ca

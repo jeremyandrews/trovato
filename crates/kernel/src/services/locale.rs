@@ -26,6 +26,9 @@ pub struct LocaleService {
     writes: Arc<tokio::sync::Mutex<()>>,
     /// Counts translation lookups: a hit when either key finds a translation.
     metrics: Arc<Metrics>,
+    /// The site's default language: what a string with no translation in the
+    /// language asked for is shown in, before the English source.
+    default_language: Arc<parking_lot::RwLock<String>>,
 }
 
 impl LocaleService {
@@ -37,7 +40,19 @@ impl LocaleService {
             languages: Arc::default(),
             writes: Arc::default(),
             metrics,
+            default_language: Arc::new(parking_lot::RwLock::new("en".to_string())),
         }
+    }
+
+    /// Set the site's default language, the fallback for a string that has
+    /// no translation in the language asked for (`crate::i18n::translate`).
+    pub fn set_default_language(&self, language: &str) {
+        *self.default_language.write() = language.to_string();
+    }
+
+    /// The site's default language, as last set.
+    pub fn default_language(&self) -> String {
+        self.default_language.read().clone()
     }
 
     /// Load all translations for a language into the cache.

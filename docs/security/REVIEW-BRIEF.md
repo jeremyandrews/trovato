@@ -576,7 +576,9 @@ every tag, legacy presentational attributes migrated content relies on
 attributes), B308; `script`, every `on*` attribute and `javascript:`/`data:`
 URLs always removed). A `style` attribute keeps only the properties on
 `TRUSTED_STYLE_PROPERTIES` (color, font and text properties, box layout and
-spacing, no `position` or anything that can reach outside the element), and a
+spacing, no `position`; `margin`, `float` and `width` can still move an
+element over neighbouring content, so this is presentation an author with
+`use full_html` is trusted with, not confinement), and a
 declaration is dropped outright if its value contains `url(`, `expression(`,
 `javascript:`, a backslash escape or a `/*` comment regardless of its
 property. `FilterPipeline::for_format` builds a pipeline that sanitizes

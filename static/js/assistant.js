@@ -18,23 +18,17 @@
     }
 
     var conversationId = root.getAttribute('data-conversation-id');
-    var csrfToken = root.getAttribute('data-csrf-token');
     var transcript = document.getElementById('assistant-transcript');
     var composer = document.getElementById('assistant-composer');
     var textarea = composer ? composer.querySelector('textarea[name="message"]') : null;
     /* The one form every proposal card's buttons belong to (form=). */
     var proposalFormId = 'assistant_proposal_form';
 
-    /* CSRF tokens are single use. Every response to a post carries the next
-     * one in an X-CSRF-Token header; take it, and give it to the plain forms
-     * too, so the no-JavaScript fallback of a card does not post a spent one. */
-    function takeFreshToken(response) {
-        var fresh = response.headers.get('X-CSRF-Token');
-        if (!fresh) {
-            return;
-        }
-        csrfToken = fresh;
-        root.setAttribute('data-csrf-token', fresh);
+    /* CSRF tokens are single use. Trovato.fetch sends the page's token and
+     * takes the next one from every answer; give that to the plain forms too,
+     * so the no-JavaScript fallback of a card does not post a spent one. */
+    function syncFormTokens() {
+        var fresh = Trovato.csrfToken();
         var inputs = document.querySelectorAll('.assistant input[name="_token"]');
         for (var i = 0; i < inputs.length; i += 1) {
             inputs[i].value = fresh;
@@ -128,25 +122,16 @@
             var actions = button.closest('.assistant-proposal__actions');
             setBusy(actions, true);
 
-            fetch(button.formAction, {
-                method: 'POST',
-                headers: { 'X-CSRF-Token': csrfToken },
-                credentials: 'same-origin'
-            })
-                .then(function (response) {
-                    takeFreshToken(response);
-                    if (!response.ok) {
-                        throw new Error('proposal action failed');
-                    }
-                    return response.json();
-                })
+            Trovato.fetchJson(button.formAction, { method: 'POST' })
                 .then(function (body) {
+                    syncFormTokens();
                     updateCard(card, body);
                     setBusy(actions, false);
                 })
                 .catch(function () {
                     /* Let the browser do it the plain way: submit() posts the
                      * form without a submit event, to this button's address. */
+                    syncFormTokens();
                     setBusy(actions, false);
                     form.action = button.formAction;
                     form.submit();
@@ -202,24 +187,20 @@
         root.classList.add('assistant--busy');
         setComposerEnabled(false);
 
-        fetch('/api/v1/assistant/' + conversationId + '/message', {
+        Trovato.fetch('/api/v1/assistant/' + conversationId + '/message', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-CSRF-Token': csrfToken
-            },
-            credentials: 'same-origin',
-            body: JSON.stringify({ message: text })
+            json: { message: text }
         })
             .then(function (response) {
-                takeFreshToken(response);
-                if (!response.ok || !response.body) {
-                    throw new Error('the assistant could not be reached');
+                syncFormTokens();
+                if (!response.body) {
+                    throw new Error('The assistant could not be reached.');
                 }
                 return readStream(response.body.getReader(), handleEvent);
             })
-            .catch(function () {
-                addNote('Something went wrong sending that message.');
+            .catch(function (err) {
+                syncFormTokens();
+                addNote(err.message || 'Something went wrong sending that message.');
             })
             .then(function () {
                 root.classList.remove('assistant--busy');

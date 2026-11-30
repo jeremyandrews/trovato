@@ -4,8 +4,8 @@
    adds a class (comment--preview); `shown.id` is absent on a preview. #}
 <article class="comment{% if shown_class %} {{ shown_class }}{% endif %}"{% if shown.id %} id="comment-{{ shown.id }}"{% endif %}>
     <header class="comment__header">
-        <span class="comment__author">{{ shown.author_name | default(value="Anonymous") }}</span>
-        <time class="comment__date" datetime="{{ shown.created }}">{{ shown.created | date(format="%B %d, %Y at %H:%M") }}</time>
+        <span class="comment__author">{% if shown.author_name %}{{ shown.author_name }}{% else %}{{ t(s="Anonymous") }}{% endif %}</span>
+        <time class="comment__date" datetime="{{ shown.created }}">{{ shown.created | format_date(time=true) }}</time>
     </header>
     {% if shown.subject %}
     <h3 class="comment__subject">{{ shown.subject }}</h3>

@@ -214,9 +214,17 @@ fn a_batch_answers_public_fields_for_the_users_that_exist() {
                 .collect();
             assert_eq!(
                 keys,
-                ["created", "id", "language", "name", "status", "timezone"]
-                    .into_iter()
-                    .collect(),
+                [
+                    "created",
+                    "display_name",
+                    "id",
+                    "language",
+                    "name",
+                    "status",
+                    "timezone"
+                ]
+                .into_iter()
+                .collect(),
                 "public fields only: {user}"
             );
         }
@@ -306,9 +314,17 @@ fn find_by_name_answers_public_fields_case_insensitively() {
             .collect();
         assert_eq!(
             keys,
-            ["created", "id", "language", "name", "status", "timezone"]
-                .into_iter()
-                .collect(),
+            [
+                "created",
+                "display_name",
+                "id",
+                "language",
+                "name",
+                "status",
+                "timezone"
+            ]
+            .into_iter()
+            .collect(),
             "public fields only: {user}"
         );
     });

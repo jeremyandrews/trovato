@@ -19,6 +19,7 @@ use super::admin_list::{ListQuery, PER_PAGE};
 use super::helpers::{
     admin_user_context, build_local_tasks, render_admin_template, render_error, render_forbidden,
     render_not_found, render_server_error, require_permission, validate_password,
+    validate_username,
 };
 use super::user_delete::blocks_last_admin;
 
@@ -43,6 +44,7 @@ const PERMISSIONS_FORM_ID: &str = "permissions_form";
 struct UserValues {
     name: String,
     mail: String,
+    display_name: String,
     is_admin: bool,
     status: bool,
     notify: bool,
@@ -59,7 +61,14 @@ impl UserValues {
     fn posted(posted: &PostedForm) -> Self {
         Self {
             name: posted.get("name").unwrap_or_default().to_string(),
-            mail: posted.get("mail").unwrap_or_default().to_string(),
+            // Trimmed here, so the duplicate check and the save see the
+            // same address.
+            mail: posted.get("mail").unwrap_or_default().trim().to_string(),
+            display_name: posted
+                .get("display_name")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
             is_admin: posted.contains("is_admin"),
             status: posted.contains("status"),
             notify: posted.contains("notify"),
@@ -318,13 +327,13 @@ fn user_form(
         })
         .attribute("autocomplete", "new-password")
         .attribute("minlength", "12")
-        .weight(2);
+        .weight(3);
     if editing.is_none() {
         password = password.required();
     }
     let mut status = FormElement::fieldset()
         .title("Status and permissions")
-        .weight(3)
+        .weight(4)
         .child(
             "status",
             FormElement::checkbox()
@@ -372,15 +381,26 @@ fn user_form(
                 .weight(0),
         )
         .element(
+            "display_name",
+            FormElement::textfield()
+                .title("Display name")
+                .description(
+                    "Shown to readers in place of the username (item bylines, comments, \
+                     feeds). Leave blank to show the username.",
+                )
+                .default_value(values.display_name.clone())
+                .attribute("maxlength", "255")
+                .weight(1),
+        )
+        .element(
             "mail",
             FormElement::input("email")
                 .title("Email")
-                .description("A valid email address for this user.")
+                .description("Without an address this account cannot reset its password by email.")
                 .default_value(values.mail.clone())
-                .required()
                 .attribute("autocomplete", "email")
                 .attribute("spellcheck", "false")
-                .weight(1),
+                .weight(2),
         )
         .element("password", password)
         .element("status_and_permissions", status);
@@ -391,7 +411,7 @@ fn user_form(
         let mut fieldset = FormElement::fieldset()
             .title("Roles")
             .description("A role grants its permissions to every user who holds it.")
-            .weight(4)
+            .weight(5)
             .child(
                 "see_permissions",
                 FormElement::markup(links.see_permissions).weight(0),
@@ -503,28 +523,65 @@ async fn add_user_form(State(state): State<AppState>, session: Session) -> Respo
     render_user_form(&state, &session, &user, None, &UserValues::default(), &[]).await
 }
 
+/// `source` with `args` filled in, in `admin`'s admin language (the site's
+/// default without one, for `trovato user create`): a message built in Rust
+/// that carries a value is translated before the value goes in, since the
+/// form templates look a message up by its words and a filled in one matches
+/// nothing in a catalog. The language is looked up only when such a message
+/// is needed.
+async fn words(
+    state: &AppState,
+    admin: Option<&crate::models::User>,
+    source: &str,
+    args: &[(&str, &str)],
+) -> String {
+    let lang = match admin {
+        Some(user) => {
+            let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
+            super::admin_nav::admin_language(state, &prefs)
+        }
+        None => state.default_language(),
+    };
+    args.iter()
+        .fold(crate::i18n::UiMessage::new(source), |m, (k, v)| {
+            m.arg(k, *v)
+        })
+        .text(state.locale().map(|l| &**l), &lang)
+}
+
 /// Everything wrong with a new account, in the words the "Add user" form uses:
 /// empty when it may be created.
 ///
 /// The one set of rules for an account an administrator creates, on this form
-/// and with `trovato user create`. A name and an email address are required,
-/// and neither may belong to another account (compared case-insensitively). A
-/// `password` of `None` is an account created with no password at all
-/// (`--no-password`); `Some` is checked by [`validate_password`].
+/// and with `trovato user create`. A name is required; an email address is
+/// not (an account with none logs in by name, and anything that would mail it
+/// simply does not), but when one is given it may not belong to another
+/// account (compared case-insensitively). `display_name` is checked by
+/// [`super::helpers::validate_display_name`] but never compared against other
+/// accounts: it names nobody. A `password` of `None` is an account created
+/// with no password at all (`--no-password`); `Some` is checked by
+/// [`validate_password`]. Messages that name a value are in `admin`'s admin
+/// language.
 pub(crate) async fn new_account_problems(
     state: &AppState,
+    admin: Option<&crate::models::User>,
     name: &str,
     mail: &str,
+    display_name: &str,
     password: Option<&str>,
 ) -> Vec<ValidationError> {
+    // The address is saved trimmed, so it is checked trimmed.
+    let mail = mail.trim();
     let mut errors = Vec::new();
 
     if name.trim().is_empty() {
         errors.push(ValidationError::field("name", "Username is required."));
+    } else if let Err(msg) = validate_username(name.trim()) {
+        errors.push(ValidationError::field("name", msg));
     }
 
-    if mail.trim().is_empty() {
-        errors.push(ValidationError::field("mail", "Email is required."));
+    if let Err(msg) = super::helpers::validate_display_name(display_name.trim()) {
+        errors.push(ValidationError::field("display_name", msg));
     }
 
     if let Some(password) = password
@@ -540,17 +597,29 @@ pub(crate) async fn new_account_problems(
     {
         errors.push(ValidationError::field(
             "name",
-            format!("Username '{name}' is already taken."),
+            words(
+                state,
+                admin,
+                "Username '{name}' is already taken.",
+                &[("name", name)],
+            )
+            .await,
         ));
     }
 
     // Check if email already exists
-    if !mail.trim().is_empty()
+    if !mail.is_empty()
         && let Ok(Some(_)) = state.users().find_by_mail(mail).await
     {
         errors.push(ValidationError::field(
             "mail",
-            format!("Email '{mail}' is already in use."),
+            words(
+                state,
+                admin,
+                "Email '{mail}' is already in use.",
+                &[("mail", mail)],
+            )
+            .await,
         ));
     }
 
@@ -570,7 +639,7 @@ pub(crate) async fn access_rule_warning(
     let blocked = crate::services::access_rule::blocked_types(
         state.db(),
         Some(name.trim()),
-        Some(mail.trim()),
+        Some(mail.trim()).filter(|m| !m.is_empty()),
         None,
     )
     .await;
@@ -609,8 +678,15 @@ async fn add_user_submit(
     let values = UserValues::posted(&posted);
     let submitted_roles = posted_map(&posted);
     let password = posted.get("password").unwrap_or_default().to_string();
-    let errors =
-        new_account_problems(&state, &values.name, &values.mail, Some(password.as_str())).await;
+    let errors = new_account_problems(
+        &state,
+        Some(&current_user),
+        &values.name,
+        &values.mail,
+        &values.display_name,
+        Some(password.as_str()),
+    )
+    .await;
     let form_state = match admin_form::check(
         &state,
         &session,
@@ -632,7 +708,11 @@ async fn add_user_submit(
     let input = CreateUser {
         name: values.name.clone(),
         password: password.clone(),
-        mail: values.mail.clone(),
+        // Trimmed: a whitespace-only address is "no address" exactly as an
+        // empty one is, everywhere else that reads `mail` (`User::mail_address`,
+        // `User::find_by_mail`), and the stored value must agree or it would
+        // collide on the unique index no other blank account does.
+        mail: values.mail.trim().to_string(),
         // Only a superuser may create another superuser. The route gate is
         // `administer users`, which is a grantable permission; the superuser
         // flag is what that permission is granted *by*, so letting it be set
@@ -640,6 +720,7 @@ async fn add_user_submit(
         // superuser. Checked on the field rather than the route so that
         // managing ordinary users stays delegable.
         is_admin: values.is_admin && current_user.is_admin,
+        display_name: values.display_name.clone(),
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -697,6 +778,11 @@ async fn add_user_submit(
 /// Queued, the link made when it is sent. Without a mail transport the link
 /// is only logged at debug level, as the password reset's is.
 async fn send_welcome_mail(state: AppState, user: User) {
+    let Some(address) = user.mail_address() else {
+        // Nothing on file to notify: the account was created with no address,
+        // so no sign in link is made for it either.
+        return;
+    };
     let Some(email_service) = state.email() else {
         // No mail transport: make the link and log it, as the password reset
         // does, so a site without SMTP can still hand it over.
@@ -740,15 +826,11 @@ async fn send_welcome_mail(state: AppState, user: User) {
         }
     };
     // The link is made when the mail is sent, as the password reset's is.
-    let message = crate::services::email::NewMail::account(
-        "admin_created_account",
-        &user.mail,
-        &subject,
-        &text,
-    )
-    .html(html)
-    .secret(crate::services::email::MailSecret::PasswordReset { user_id: user.id })
-    .dedupe(format!("admin-created-account:{}", user.id));
+    let message =
+        crate::services::email::NewMail::account("admin_created_account", address, &subject, &text)
+            .html(html)
+            .secret(crate::services::email::MailSecret::PasswordReset { user_id: user.id })
+            .dedupe(format!("admin-created-account:{}", user.id));
     match email_service.queue_now(message).await {
         Ok(_) => tracing::info!(user_id = %user.id, "welcome mail queued"),
         Err(e) => {
@@ -790,6 +872,7 @@ async fn edit_user_form(
     let values = UserValues {
         name: target_user.name.clone(),
         mail: target_user.mail.clone(),
+        display_name: target_user.display_name.clone(),
         is_admin: target_user.is_admin,
         status: target_user.status == 1,
         notify: false,
@@ -823,10 +906,8 @@ async fn edit_user_submit(
     if let Some(existing_user) = &existing_user {
         if values.name.trim().is_empty() {
             errors.push(ValidationError::field("name", "Username is required."));
-        }
-
-        if values.mail.trim().is_empty() {
-            errors.push(ValidationError::field("mail", "Email is required."));
+        } else if let Err(msg) = validate_username(values.name.trim()) {
+            errors.push(ValidationError::field("name", msg));
         }
 
         // Check if new username is taken by someone else
@@ -835,7 +916,13 @@ async fn edit_user_submit(
         {
             errors.push(ValidationError::field(
                 "name",
-                format!("Username '{}' is already taken.", values.name),
+                words(
+                    &state,
+                    Some(&current_user),
+                    "Username '{name}' is already taken.",
+                    &[("name", &values.name)],
+                )
+                .await,
             ));
         }
 
@@ -845,7 +932,13 @@ async fn edit_user_submit(
         {
             errors.push(ValidationError::field(
                 "mail",
-                format!("Email '{}' is already in use.", values.mail),
+                words(
+                    &state,
+                    Some(&current_user),
+                    "Email '{mail}' is already in use.",
+                    &[("mail", &values.mail)],
+                )
+                .await,
             ));
         }
 
@@ -854,6 +947,10 @@ async fn edit_user_submit(
             && let Err(msg) = validate_password(&password)
         {
             errors.push(ValidationError::field("password", msg));
+        }
+
+        if let Err(msg) = super::helpers::validate_display_name(&values.display_name) {
+            errors.push(ValidationError::field("display_name", msg));
         }
     }
 
@@ -931,12 +1028,14 @@ async fn edit_user_submit(
     // Update the user
     let input = UpdateUser {
         name: Some(values.name.clone()),
-        mail: Some(values.mail.clone()),
+        // Trimmed: see the create path's own comment on this.
+        mail: Some(values.mail.trim().to_string()),
         is_admin: Some(is_admin_after),
         status: Some(status_after),
         timezone: None,
         language: None,
         data: None,
+        display_name: Some(values.display_name.clone()),
     };
 
     let user_ctx = admin_user_context(&state, &current_user).await;
@@ -1181,9 +1280,7 @@ async fn delete_user(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -1702,7 +1799,13 @@ async fn add_role_submit(
     if let Ok(Some(_)) = state.roles().find_by_name(&name).await {
         errors.push(ValidationError::field(
             "name",
-            format!("A role named '{name}' already exists."),
+            words(
+                &state,
+                Some(&user),
+                "A role named '{name}' already exists.",
+                &[("name", &name)],
+            )
+            .await,
         ));
     }
 
@@ -1778,7 +1881,13 @@ async fn edit_role_submit(
         {
             errors.push(ValidationError::field(
                 "name",
-                format!("A role named '{name}' already exists."),
+                words(
+                    &state,
+                    Some(&user),
+                    "A role named '{name}' already exists.",
+                    &[("name", &name)],
+                )
+                .await,
             ));
         }
     }
@@ -1939,9 +2048,7 @@ async fn delete_role(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
 
@@ -2183,10 +2290,18 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
 
     // The grid itself stays in the page's table: its checkboxes and the
     // hidden permission names join this form through their `form`
-    // attribute, so the form holds only the button.
-    let form = crate::form::Form::new(PERMISSIONS_FORM_ID)
+    // attribute, so the form holds only the button, and declares the grid's
+    // inputs so a plugin's validate and submit taps see what was posted.
+    let grid = grid_permissions(&state);
+    let mut form = crate::form::Form::new(PERMISSIONS_FORM_ID)
         .action("/admin/people/permissions")
         .element("op", FormElement::submit("Save permissions").weight(10));
+    for i in 0..grid.len() {
+        form = form.associated_input(format!("permname_{i}"));
+        for role in &roles {
+            form = form.associated_input(format!("perm_{i}_{}", role.id));
+        }
+    }
     let form_html = match admin_form::render(&state, &session, &user, form, &[]).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -2195,7 +2310,7 @@ async fn permissions_matrix(State(state): State<AppState>, session: Session) -> 
     let mut context = tera::Context::new();
     context.insert("roles", &roles);
     context.insert("role_permissions", &role_permissions);
-    context.insert("available_permissions", &grid_permissions(&state));
+    context.insert("available_permissions", &grid);
     context.insert("form", &form_html);
     context.insert("form_id", PERMISSIONS_FORM_ID);
     context.insert("path", "/admin/people/permissions");
@@ -2234,9 +2349,7 @@ async fn save_permissions(
     .await
     {
         Ok(form_state) => form_state,
-        Err(Ok(_)) => {
-            return render_error("The form has expired. Reload the page and try again.");
-        }
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
         Err(Err(response)) => return response,
     };
     let submitted = posted_map(&posted);

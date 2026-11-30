@@ -443,6 +443,17 @@ async fn post(
         .request_with_cookies(request.body(Body::from(body)).unwrap(), cookies)
         .await;
     let status = response.status();
+    // Follow a redirect as a browser does, so the page it lands on shows (and
+    // takes) the save's status message rather than the next page the test
+    // compares.
+    if status.is_redirection()
+        && let Some(location) = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+    {
+        get(app, cookies, location).await;
+    }
     (status, body_string(response).await)
 }
 

@@ -8,8 +8,15 @@ use tower_sessions::Session;
 /// Session key for storing CSRF tokens.
 const CSRF_SESSION_KEY: &str = "csrf_tokens";
 
-/// Maximum number of tokens to store per session.
-const MAX_TOKENS: usize = 10;
+/// Maximum number of tokens to store per session, the oldest dropped first.
+///
+/// Every form the pipeline builds mints its own single-use token, so one page
+/// view spends several: a signed-in page's meta tag and Log out form, plus
+/// each form on it (an assistant conversation spends six). The budget must
+/// let a form left open in one tab outlive a reasonable amount of browsing in
+/// another; at 10, opening three conversations or a handful of ordinary pages
+/// were enough to refuse it.
+const MAX_TOKENS: usize = 32;
 
 /// Token validity period in seconds (1 hour).
 const TOKEN_VALIDITY_SECS: i64 = 3600;
@@ -163,6 +170,60 @@ pub async fn clear_csrf_tokens(session: &Session) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("failed to clear CSRF tokens: {e}"))?;
     Ok(())
+}
+
+// ─── The next token, after a header token is spent (B85b) ───────────────
+
+/// The response header the next CSRF token travels back in.
+pub const CSRF_TOKEN_HEADER: &str = "x-csrf-token";
+
+tokio::task_local! {
+    /// Whether the request being handled has spent a token sent in the
+    /// `X-CSRF-Token` header. Set by [`note_header_token_spent`], read by
+    /// [`scope_request`].
+    static HEADER_TOKEN_SPENT: std::cell::Cell<bool>;
+}
+
+/// Say that this request spent the token in its `X-CSRF-Token` header.
+/// `routes::helpers::require_csrf_header` calls it when the token verifies.
+pub fn note_header_token_spent() {
+    let _ = HEADER_TOKEN_SPENT.try_with(|spent| spent.set(true));
+}
+
+/// Run `next`, a request, and when it spent a header token, answer with the
+/// next one in the `X-CSRF-Token` header (unless the response already
+/// carries one).
+///
+/// Tokens are single use. A page's script that posts more than once without
+/// reloading (a second chat message, a passkey's `/finish` after its
+/// `/start`) needs a fresh token for each post, and only the server can mint
+/// one. The assistant and the recovery steps used to do this each for
+/// itself; every request that passes the header check gets it now, whatever
+/// its status, since the spent token is gone either way. `Trovato.fetch`
+/// takes it into the page.
+pub async fn scope_request<F>(
+    session: Option<tower_sessions::Session>,
+    next: F,
+) -> axum::response::Response
+where
+    F: std::future::Future<Output = axum::response::Response>,
+{
+    HEADER_TOKEN_SPENT
+        .scope(std::cell::Cell::new(false), async move {
+            let mut response = next.await;
+            let spent = HEADER_TOKEN_SPENT.with(std::cell::Cell::get);
+            if spent
+                && !response.headers().contains_key(CSRF_TOKEN_HEADER)
+                && let Some(session) = session
+            {
+                let token = generate_csrf_token(&session).await;
+                if let Ok(value) = axum::http::HeaderValue::from_str(&token) {
+                    response.headers_mut().insert(CSRF_TOKEN_HEADER, value);
+                }
+            }
+            response
+        })
+        .await
 }
 
 #[cfg(test)]

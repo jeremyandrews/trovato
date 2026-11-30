@@ -1,13 +1,13 @@
 {% extends "page.html" %}
 
-{% block title %}Log in{% endblock %}
+{% block title %}{{ t(s="Log in") }}{% endblock %}
 
 {% block content %}
 <div class="login-page">
     <div class="login-card">
         <div class="login-card__header">
-            <h1 class="login-card__title">Welcome back</h1>
-            <p class="login-card__subtitle">Sign in to your account</p>
+            <h1 class="login-card__title">{{ t(s="Welcome back") }}</h1>
+            <p class="login-card__subtitle">{{ t(s="Sign in to your account") }}</p>
         </div>
 
         {% if success %}
@@ -22,20 +22,20 @@
            WebAuthn, so password login is never obstructed. #}
         <div id="passkey-login" style="display: none; margin-top: 1rem;">
             <button type="button" id="passkey-login-button" class="login-form__submit">
-                Sign in with a passkey
+                {{ t(s="Sign in with a passkey") }}
             </button>
             <div id="passkey-login-message" role="status" style="display: none; margin-top: 0.75rem;"></div>
         </div>
         <script src="/static/js/passkey-login.js" defer></script>
         {% else %}
         <p class="login-card__passkey-note" style="margin-top: 1rem; color: #777; font-size: 0.9em;">
-            Passkey sign-in isn't available on this site — it needs a secure address
-            (HTTPS or a hostname), not a bare IP address. Sign in with your password above.
+            {{ t(s="Passkey sign-in isn't available on this site — it needs a secure address (HTTPS or a hostname), not a bare IP address.") }}
+            {{ t(s="Sign in with your password above.") }}
         </p>
         {% endif %}
 
         <div class="login-card__footer">
-            Don't have an account? <a href="/user/register">Create one</a>
+            {{ t(s="Don't have an account?") }} <a href="{{ language_prefix }}/user/register">{{ t(s="Create an account") }}</a>
         </div>
     </div>
 </div>

@@ -28,6 +28,11 @@ pub struct User {
     #[serde(skip_serializing)]
     pub pass: String,
     pub mail: String,
+    /// The name shown to readers in place of `name`, when set. Never the
+    /// account's identifier: sign in, admin lists and `/user/<name>` style
+    /// paths always use `name`. See [`User::shown_name`].
+    #[serde(default)]
+    pub display_name: String,
     pub is_admin: bool,
     pub created: DateTime<Utc>,
     pub access: Option<DateTime<Utc>>,
@@ -63,6 +68,9 @@ pub struct CreateUser {
     pub password: String,
     pub mail: String,
     pub is_admin: bool,
+    /// The name to show readers in place of `name`. Empty for "not set".
+    #[serde(default)]
+    pub display_name: String,
 }
 
 /// Input for updating a user.
@@ -75,6 +83,7 @@ pub struct UpdateUser {
     pub timezone: Option<String>,
     pub language: Option<String>,
     pub data: Option<serde_json::Value>,
+    pub display_name: Option<String>,
 }
 
 /// An account's fields a change to which is a security event, as they were
@@ -170,7 +179,15 @@ impl User {
     }
 
     /// Find a user by email (case-insensitive).
+    ///
+    /// An empty or whitespace-only `mail` matches nothing: that is how "no
+    /// address" is stored (`User::mail_address`), and it is never unique, so
+    /// treating it as a lookup value would return an arbitrary account with no
+    /// address instead of the intended "not found".
     pub async fn find_by_mail(pool: &PgPool, mail: &str) -> Result<Option<Self>> {
+        if mail.trim().is_empty() {
+            return Ok(None);
+        }
         let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE LOWER(mail) = LOWER($1)")
             .bind(mail)
             .fetch_optional(pool)
@@ -187,8 +204,8 @@ impl User {
 
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO users (id, name, pass, mail, is_admin, display_name)
+            VALUES ($1, $2, $3, $4, $5, $6)
             RETURNING *
             "#,
         )
@@ -197,6 +214,7 @@ impl User {
         .bind(&pass)
         .bind(&input.mail)
         .bind(input.is_admin)
+        .bind(&input.display_name)
         .fetch_one(pool)
         .await
         .context("failed to create user")?;
@@ -227,8 +245,8 @@ impl User {
         let id = Uuid::now_v7();
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, status)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING *
             "#,
         )
@@ -238,6 +256,7 @@ impl User {
         .bind(&input.mail)
         .bind(input.is_admin)
         .bind(status)
+        .bind(&input.display_name)
         .fetch_one(executor)
         .await
         .context("failed to create user")?;
@@ -307,6 +326,10 @@ impl User {
             params.push(format!("data = ${param_idx}"));
             param_idx += 1;
         }
+        if input.display_name.is_some() {
+            params.push(format!("display_name = ${param_idx}"));
+            param_idx += 1;
+        }
 
         if params.is_empty() {
             // Nothing to update: the account as it is, unchanged.
@@ -352,6 +375,9 @@ impl User {
         }
         if let Some(ref data) = input.data {
             query_builder = query_builder.bind(data);
+        }
+        if let Some(ref display_name) = input.display_name {
+            query_builder = query_builder.bind(display_name);
         }
         query_builder = query_builder.bind(id);
 
@@ -650,6 +676,29 @@ impl User {
         .context("failed to count active administrators")?;
 
         Ok(count)
+    }
+
+    /// This account's e-mail address, or `None` when it has none.
+    ///
+    /// An empty (or whitespace-only) stored value is the one representation of
+    /// "no address"; every caller that would mail this account reads the
+    /// address through here rather than repeating the emptiness check, so none
+    /// of them can send to, or log about, an address that is not there.
+    pub fn mail_address(&self) -> Option<&str> {
+        let mail = self.mail.trim();
+        if mail.is_empty() { None } else { Some(mail) }
+    }
+
+    /// The name to show a reader for this account: `display_name` (trimmed),
+    /// when set, else `name`. Never the identifier: sign in, admin lists and
+    /// `/user/<name>` style paths use `name` directly, not this.
+    pub fn shown_name(&self) -> &str {
+        let trimmed = self.display_name.trim();
+        if trimmed.is_empty() {
+            &self.name
+        } else {
+            trimmed
+        }
     }
 
     /// Verify a password against this user's hash.

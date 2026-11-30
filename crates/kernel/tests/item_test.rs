@@ -182,6 +182,7 @@ fn form_builder_edit_form_includes_values() {
         language: "en".to_string(),
         item_group_id: Uuid::now_v7(),
         retention_days: None,
+        comment_mode: None,
     };
 
     let form = html(builder.build_edit_form(&item, "/item/123/edit"));
@@ -221,6 +222,7 @@ fn item_status_checks() {
         language: "en".to_string(),
         item_group_id: Uuid::now_v7(),
         retention_days: None,
+        comment_mode: None,
     };
 
     assert!(item.is_published());
@@ -474,6 +476,7 @@ fn sdk_item_field_access() {
         created: 0,
         changed: 0,
         language: None,
+        comment_mode: None,
     };
 
     // Get text value
@@ -506,6 +509,7 @@ fn sdk_item_set_field() {
         created: 0,
         changed: 0,
         language: None,
+        comment_mode: None,
     };
 
     item.set_field("tags", vec!["rust", "wasm"]);
@@ -641,6 +645,21 @@ fn form_builder_renders_all_field_types() {
     // RecordReference -> autocomplete widget with hidden UUID field
     assert!(form.contains(r#"name="related""#));
     assert!(form.contains("record-ref-autocomplete"));
+    // The lookup URL reaches the browser as a URL. Escaped twice, the browser
+    // reads `&#x2F;api...` as a relative path and every search answers nothing.
+    let url = form
+        .split("data-autocomplete-url=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the widget names its lookup URL");
+    assert_eq!(
+        url, "/api/v1/items/autocomplete?type=",
+        "the default lookup URL is not escaped twice"
+    );
+    assert!(
+        !form.contains("&amp;#x2F;"),
+        "nothing on the form is escaped twice"
+    );
 
     // File
     assert!(form.contains(r#"name="attachment""#));
@@ -678,6 +697,7 @@ fn form_builder_edit_form_populates_all_types() {
         language: "en".to_string(),
         item_group_id: Uuid::now_v7(),
         retention_days: None,
+        comment_mode: None,
     };
 
     let form = html(builder.build_edit_form(&item, "/item/123/edit"));
@@ -721,6 +741,7 @@ fn form_builder_escapes_html_in_values() {
         language: "en".to_string(),
         item_group_id: Uuid::now_v7(),
         retention_days: None,
+        comment_mode: None,
     };
 
     let form = html(builder.build_edit_form(&item, "/item/123/edit"));
@@ -801,6 +822,7 @@ fn item_status_unpublished() {
         language: "en".to_string(),
         item_group_id: Uuid::now_v7(),
         retention_days: None,
+        comment_mode: None,
     };
 
     assert!(!item.is_published());
@@ -962,6 +984,7 @@ fn populated_blog_item(status: i16) -> Item {
         language: "en".to_string(),
         item_group_id: Uuid::now_v7(),
         retention_days: None,
+        comment_mode: None,
     }
 }
 

@@ -1144,11 +1144,7 @@ async fn delete_link(
         match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
         {
             Ok(form_state) => form_state,
-            Err(Ok(_)) => {
-                return super::helpers::render_error(
-                    "The form has expired. Reload the page and try again.",
-                );
-            }
+            Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
         };
 

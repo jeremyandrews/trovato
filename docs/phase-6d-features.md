@@ -309,17 +309,13 @@ cargo test --test integration_test
 
 ### Search Field Configuration
 
-The search configuration is stored in the `search_field_config` table:
-
-```sql
-CREATE TABLE search_field_config (
-    id UUID PRIMARY KEY,
-    bundle VARCHAR(32) NOT NULL,
-    field_name VARCHAR(32) NOT NULL,
-    weight CHAR(1) NOT NULL DEFAULT 'C',
-    UNIQUE (bundle, field_name)
-);
-```
+Each bundle's field weights are rows the kernel keeps for itself, one per
+`(bundle, field_name)` pair, each carrying a weight letter (A to D, see the User
+Guide above). Nothing reads or writes them but the admin form at
+`/admin/structure/types/{type}/search` and `trovato config import`, which
+accepts the same settings as a `search_field_config.<id>.yml` file (`bundle`,
+`field_name`, `weight`) for a scripted setup; there is no reason to touch the
+table directly, and no supported way to.
 
 A PostgreSQL trigger (`item_search_update`) rebuilds the `search_vector` column whenever an item is inserted or updated.
 
