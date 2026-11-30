@@ -10,6 +10,6 @@ join cannot key on a value inside an item's fields.
 The files of the whole page are read in one query, however many rows and
 files it holds. A file is given to a row only when that row's item references
 it (or to an administrator). The row has already passed item access, so this
-is the same rule `/files/{path}` serves a file by, and a row is never a way to
-reach a file the viewer could not fetch. A row with no such file has no
+is a stricter form of the rule `/files/{path}` serves a file by, and a row is
+never a way to reach a file the viewer could not fetch. A row with no such file has no
 `files` key, and a gather that defines its own `files` keeps it.

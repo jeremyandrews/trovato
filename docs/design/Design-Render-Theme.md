@@ -254,14 +254,16 @@ a theme that needs it for something other than the link.
 
 ### Gather Rows Carry Their Files
 
-Every item row a gather returns carries `files`, shaped like the item page's
-`referenced_files`: `{field_name: [{id, url, filename, mime, alt}]}` for each
-`File` field of the row's type, so a teaser list prints an image and its
-alternative text with nothing but a template. The whole page of rows costs
-one query, however many rows and files it holds. A file is given to a row
-only when that row's item references it (the row already passed item access,
-so this is the rule `/files/{path}` serves the file by), and to an
-administrator. A row with no such file has no `files` key, and a gather that
+An item row a gather returns carries `files` when one of its `File` fields
+names a file it may show, shaped like the item page's `referenced_files`:
+`{field_name: [{id, url, filename, mime, alt}]}`, so a teaser list prints an
+image and its alternative text with nothing but a template. The whole page
+of rows costs one query, however many rows and files it holds. A file is
+given to a row only when that row's item references it, and to an
+administrator: the row already passed item access, so this is a stricter
+form of the rule `/files/{path}` serves a file by. A translation that names a
+file its item does not reference shows no image to anyone else, for the same
+reason. A row with no such file has no `files` key, and a gather that
 defines its own `files` (a column or an include of that name) keeps it. The
 bare file id stays in `row.fields.<field>`.
 
@@ -279,8 +281,9 @@ bare file id stays in `row.fields.<field>`.
 
 The field is read from `row.fields.<field>` when the gather selects the
 whole item (no `fields` list, the usual case), or from `row.<field>` when it
-projects `fields.<field>` on its own, unlabelled. A row's type is its `type`
-column, else the gather's `item_type`.
+projects `fields.<field>` on its own, unlabelled; such a gather must also
+project `id`. A row's type is its `type` column, else the gather's
+`item_type`.
 
 ### Breadcrumbs
 

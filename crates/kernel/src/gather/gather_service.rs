@@ -1665,12 +1665,13 @@ impl GatherService {
     /// **One query for the whole result set**, for every file every row names.
     /// A row's File fields are its type's (the row's `type`, else the gather's
     /// `item_type`), read from `fields.<name>`, or from `<name>` when the
-    /// gather projected the field on its own. A file is given to a row only
-    /// when that row's item references it, or to an administrator: the row
-    /// already passed item access, so this is the any-referencing-item rule
-    /// `/files/{path}` serves a file by, never a way round it. A row with no
-    /// such file gets no `files` key, and a gather's own `files` (a column or
-    /// an include of that name) is never replaced.
+    /// gather projected the field on its own; a row without an `id` gets
+    /// nothing. A file is given to a row only when that row's item references
+    /// it, or to an administrator. The row already passed item access, so this
+    /// is a stricter form of the rule `/files/{path}` serves a file by (any
+    /// viewable referencing item, or the uploader of an orphan), never a way
+    /// round it. A row with no such file gets no `files` key, and a gather's
+    /// own `files` (a column or an include of that name) is never replaced.
     ///
     /// A failed lookup is not fatal: the row keeps its bare file ids, which is
     /// what it carried before.
@@ -1692,11 +1693,7 @@ impl GatherService {
         let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
         let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
         for (index, row) in rows.iter().enumerate() {
-            let Some(item_id) = row
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|id| id.parse::<Uuid>().ok())
-            else {
+            let Some(item_id) = row_id(row).and_then(|id| id.parse::<Uuid>().ok()) else {
                 continue;
             };
             let Some(row_type) = row
@@ -1708,8 +1705,10 @@ impl GatherService {
             };
             if !file_fields.contains_key(row_type) {
                 let names = types
-                    .get_async(row_type)
+                    .get_or_load(row_type)
                     .await
+                    .ok()
+                    .flatten()
                     .map(|def| {
                         def.fields
                             .iter()
@@ -1763,10 +1762,8 @@ impl GatherService {
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| found.get(id))
-                    .filter(|(referenced_by, _)| {
-                        viewer.is_admin() || referenced_by.contains(&item_id)
-                    })
-                    .map(|(_, entry)| entry.clone())
+                    .filter(|file| viewer.is_admin() || file.referenced_by.contains(&item_id))
+                    .map(|file| file.entry.clone())
                     .collect();
                 if !entries.is_empty() {
                     by_field.insert(name, serde_json::Value::Array(entries));
@@ -3664,12 +3661,12 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
 /// The `author_id` of a gather row, when it carries one and it parses as a
 /// `Uuid`. A gather may project an explicit field list that omits it, same as
 /// [`row_id`] for `id`.
-/// Each File field of a row that names files, with the file ids it names.
-type NamedFiles = Vec<(String, Vec<Uuid>)>;
-
 fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
     row.get("author_id")?.as_str()?.parse().ok()
 }
+
+/// Each File field of a row that names files, with the file ids it names.
+type NamedFiles = Vec<(String, Vec<Uuid>)>;
 
 /// Remove the copy column (`item.filter_values`, B207) from rows selected
 /// as `item.*`: it repeats some of `fields` for the indexes, and is not part

@@ -180,12 +180,13 @@ simply no enrichment pass that reaches it from a row.
 `resolve_row_authors` and gives every item row `files.<field>`, the item
 page's `{id, url, filename, mime, alt}`, for each `File` field of the row's
 type. It costs one query for the whole page (5 statements for a one-row or a
-twenty-row page before, 6 for either after, measured by
-`gather_row_files_test.rs::a_page_of_twenty_photos_costs_what_one_does`),
+twenty-row page before, 6 for either after; that it does not grow with the
+files is held by
+`gather_row_files_test.rs::twenty_photos_cost_what_one_shared_photo_does`),
 not the two the sketch below estimated: the second, `servable_files`, loads
 the referencing items and checks each one's access, and a gather row has
 already passed that check. So a file is given to a row only when that row's
-item references it (or to an administrator), which is the same
+item references it (or to an administrator), a stricter form of the
 any-referencing-item rule `/files/{path}` applies. A file a row names but its
 item does not reference is left out
 (`::a_file_the_rows_item_does_not_reference_is_left_out`). The relationship

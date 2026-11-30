@@ -293,6 +293,56 @@ fn a_file_the_rows_item_does_not_reference_is_left_out() {
             "an unreferenced file is not resolved: {}",
             rows[0]
         );
+
+        // An administrator may fetch any file, so the row shows it to them.
+        let rows = gather_rows(app, &marker, admin()).await;
+        assert_eq!(
+            rows[0]["files"]["field_photo"][0]["alt"].as_str(),
+            Some("Not for this row"),
+            "{}",
+            rows[0]
+        );
+    });
+}
+
+/// A gather that defines its own `files` keeps it: the enrichment never
+/// replaces a key the gather already set.
+#[test]
+fn a_gathers_own_files_key_is_not_replaced() {
+    run_test(async {
+        let app = shared_app().await;
+        let marker = format!("rowfilesown{}", Uuid::now_v7().simple());
+        let id = photo(app, "own.png", "Own").await;
+        create_item(
+            app,
+            &marker,
+            "own",
+            serde_json::json!({ "field_photo": id.to_string() }),
+        )
+        .await;
+        let field = |name: &str, label: Option<&str>| QueryField {
+            field_name: name.to_string(),
+            table_alias: None,
+            label: label.map(str::to_string),
+        };
+        let rows = gather_fields(
+            app,
+            &marker,
+            vec![
+                field("id", None),
+                field("fields.field_photo", None),
+                field("fields.field_photo", Some("files")),
+            ],
+            reader(),
+        )
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["files"].as_str(),
+            Some(id.to_string().as_str()),
+            "the gather's own `files` column survives: {}",
+            rows[0]
+        );
     });
 }
 
@@ -348,49 +398,54 @@ async fn statement_count<F: std::future::Future<Output = T>, T>(run: F) -> (T, u
     (result, count)
 }
 
-/// One row with a photo and twenty rows with twenty photos cost the same
-/// statements: the files are read in one query for the page.
+/// Twenty rows sharing one photo and twenty rows with twenty photos cost the
+/// same statements: the files are read in one query for the page, so only
+/// the number of distinct files differs between the two, and it costs nothing.
 #[test]
-fn a_page_of_twenty_photos_costs_what_one_does() {
+fn twenty_photos_cost_what_one_shared_photo_does() {
     run_test(async {
         let app = shared_app().await;
 
-        let one = format!("rowfilescount{}", Uuid::now_v7().simple());
-        let id = photo(app, "one.png", "One").await;
-        create_item(
-            app,
-            &one,
-            "1",
-            serde_json::json!({ "field_photo": id.to_string() }),
-        )
-        .await;
-
-        let many = format!("rowfilescount{}", Uuid::now_v7().simple());
+        let shared = format!("rowfilescount{}", Uuid::now_v7().simple());
+        let id = photo(app, "shared.png", "Shared").await;
         for n in 1..=20 {
-            let id = photo(app, &format!("many-{n}.png"), &format!("Photo {n}")).await;
             create_item(
                 app,
-                &many,
+                &shared,
+                &format!("{n}"),
+                serde_json::json!({ "field_photo": id.to_string() }),
+            )
+            .await;
+        }
+
+        let distinct = format!("rowfilescount{}", Uuid::now_v7().simple());
+        for n in 1..=20 {
+            let id = photo(app, &format!("distinct-{n}.png"), &format!("Photo {n}")).await;
+            create_item(
+                app,
+                &distinct,
                 &format!("{n}"),
                 serde_json::json!({ "field_photo": id.to_string() }),
             )
             .await;
         }
         // Warm the content type cache, so neither count includes loading it.
-        gather_rows(app, &one, reader()).await;
+        gather_rows(app, &shared, reader()).await;
 
-        let (one_rows, one_count) = statement_count(gather_rows(app, &one, reader())).await;
-        assert_eq!(one_rows.len(), 1);
-        assert!(one_rows[0].get("files").is_some(), "{}", one_rows[0]);
+        let (shared_rows, shared_count) =
+            statement_count(gather_rows(app, &shared, reader())).await;
+        assert_eq!(shared_rows.len(), 20);
+        assert!(shared_rows.iter().all(|r| r.get("files").is_some()));
 
-        let (many_rows, many_count) = statement_count(gather_rows(app, &many, reader())).await;
-        assert_eq!(many_rows.len(), 20);
-        assert!(many_rows.iter().all(|r| r.get("files").is_some()));
+        let (distinct_rows, distinct_count) =
+            statement_count(gather_rows(app, &distinct, reader())).await;
+        assert_eq!(distinct_rows.len(), 20);
+        assert!(distinct_rows.iter().all(|r| r.get("files").is_some()));
 
         assert_eq!(
-            one_count, many_count,
-            "a gather's queries must not grow with its row count: {one_count} for one \
-             photo, {many_count} for twenty"
+            shared_count, distinct_count,
+            "a gather's queries must not grow with its files: {shared_count} for one \
+             shared photo, {distinct_count} for twenty"
         );
     });
 }
