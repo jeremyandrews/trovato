@@ -132,6 +132,28 @@ migration grants it to every role holding `administer site`, and an
 administrator holds it implicitly. See
 [Groups](groups.md).
 
+### Content moderation workflows
+
+| Route | Method | Permission |
+|---|---|---|
+| `/admin/content/moderated` | GET | `view latest version` or `edit any content` |
+| `/item/{id}/latest` | GET | view access to the item, and `view latest version` or `view revisions` |
+
+Which states and transitions a moderated type's items move through is site
+configuration (`moderation.workflows`, `docs/design/moderation-workflows.md`),
+not a fixed list, so the permission that gates a move is derived rather than
+fixed too: one `use <workflow id> transition <transition id>` per transition
+of every workflow a site has defined, named exactly as `use editorial
+transition publish` always was. These are not in `KERNEL_PERMISSIONS`, the
+same way `use <format>` (above) is not: `routes::admin_user::grid_permissions`
+lists one per transition, under the provider "Moderation workflows", and
+`config import`'s role validation (`config_storage::yaml::known_permissions`)
+accepts them the same way. `view latest version` (draft-ahead-of-published
+read access and the moderated list) is the one fixed permission; it stays in
+`KERNEL_PERMISSIONS` because every workflow needs it, whatever states and
+transitions it defines. An administrator holds every derived permission
+implicitly, like every permission here.
+
 ## Comments, files and media
 
 | Route | Method | Permission |

@@ -189,10 +189,12 @@ every time a forty-sixth is added.
 Two events are not already tap-dispatched and need one new call each, both
 small:
 
-- **`moderation.transition`**: `content/moderation.rs`'s `TRANSITIONS` table
-  (Draft/Published/Archived, B158) is consulted by whatever write path moves
-  `item_revision.moderation_state`, which today fires no tap at all. That call
-  site gains one `dispatcher.dispatch("tap_item_update", envelope)` call,
+- **`moderation.transition`**: `content/moderation.rs`'s `ModerationWorkflow`
+  (B158, configurable per site since B301: the shipped `editorial` workflow is
+  Draft/Published/Archived, but a site may define others) is consulted by
+  whatever write path moves `item_revision.moderation_state`, which today
+  fires no tap at all. That call site gains one
+  `dispatcher.dispatch("tap_item_update", envelope)` call,
   enriched with `moderation_from`/`moderation_to`, mirroring exactly how the
   stage selector already rides `Item::update`'s own transaction and its
   existing tap dispatch (`docs/design/stage-workflow.md` section 6).
@@ -390,7 +392,7 @@ underneath it:
 | Action | Calls | Inline-safe (sync events)? |
 |---|---|---|
 | Set a field | `ItemService::update` | yes from presave, no otherwise |
-| Publish / unpublish | the moderation transition table (`content/moderation.rs`) | no (queued) |
+| Publish / unpublish | the moderation workflow's transitions (`content/moderation.rs`) | no (queued) |
 | Move a stage | `ItemService::update` with `stage_id` | yes from presave, no otherwise |
 | Create an item (incl. from a form submission) | `ItemService::create` | no |
 | Send an email | `mail.send-to-user` / `send-to-site-contacts` host functions | no |
