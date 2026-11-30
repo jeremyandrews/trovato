@@ -90,7 +90,11 @@ async fn get_full(
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
         .expect("read body");
-    (status, String::from_utf8_lossy(&bytes).into_owned(), location)
+    (
+        status,
+        String::from_utf8_lossy(&bytes).into_owned(),
+        location,
+    )
 }
 
 async fn get(app: &TestApp, cookies: &str, uri: &str, accept: &str) -> (StatusCode, String) {
@@ -126,7 +130,12 @@ const BROWSER: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*
 
 /// Register `name`/`password` through the JSON endpoint, open to the public
 /// only while registration is open, and return the response.
-async fn register_json(app: &TestApp, name: &str, mail: &str, password: &str) -> (StatusCode, String) {
+async fn register_json(
+    app: &TestApp,
+    name: &str,
+    mail: &str,
+    password: &str,
+) -> (StatusCode, String) {
     let response = app
         .request(
             Request::post("/user/register/json")
@@ -165,7 +174,11 @@ fn forget_user(app: &TestApp, name: &str) {
 async fn admin_cookies(app: &TestApp, prefix: &str) -> (String, String) {
     let name = common::username(prefix);
     let cookies = app
-        .create_and_login_admin(&name, "correct-horse-battery-staple", &format!("{name}@test.local"))
+        .create_and_login_admin(
+            &name,
+            "correct-horse-battery-staple",
+            &format!("{name}@test.local"),
+        )
         .await;
     forget_user(app, &name);
     (name, cookies)
@@ -205,15 +218,24 @@ fn a_minimum_above_twelve_is_enforced_on_registration_change_and_admin_add() {
             body.contains("at least 16 characters"),
             "names the configured minimum: {body}"
         );
-        let (status, _) =
-            register_json(app, &name, &format!("{name}@test.local"), "sixteencharacters").await;
+        let (status, _) = register_json(
+            app,
+            &name,
+            &format!("{name}@test.local"),
+            "sixteencharacters",
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         forget_user(app, &name);
 
         // Self-service password change: the profile page's form.
         let changer = common::username("b351chg");
         let cookies = app
-            .create_and_login_user(&changer, "sixteencharacters", &format!("{changer}@test.local"))
+            .create_and_login_user(
+                &changer,
+                "sixteencharacters",
+                &format!("{changer}@test.local"),
+            )
             .await;
         forget_user(app, &changer);
         let (_, profile_html) = get(app, &cookies, "/user/profile", BROWSER).await;
@@ -313,7 +335,8 @@ fn length_counts_characters_not_bytes() {
         assert!(password.len() > 128, "the point of the fixture");
 
         let name = common::username("b351chars");
-        let (status, body) = register_json(app, &name, &format!("{name}@test.local"), &password).await;
+        let (status, body) =
+            register_json(app, &name, &format!("{name}@test.local"), &password).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -367,7 +390,11 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
         // Any other page: a browser is redirected to the change password
         // form.
         let (status, _, location) = get_full(app, &cookies, "/", BROWSER).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "an HTML caller is redirected");
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "an HTML caller is redirected"
+        );
         assert_eq!(location.as_deref(), Some("/user/profile"));
 
         // A JSON caller, and any `/api` caller whatever its `Accept`, gets a
@@ -383,7 +410,11 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
 
         // The change password form itself is reachable.
         let (status, profile_html) = get(app, &cookies, "/user/profile", BROWSER).await;
-        assert_eq!(status, StatusCode::OK, "the page that clears the flag stays reachable");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the page that clears the flag stays reachable"
+        );
         assert!(
             profile_html.contains("user_password_change"),
             "the password change form is on the page"
@@ -435,11 +466,23 @@ fn the_settings_page_needs_administer_site() {
         clear_policy(app).await;
 
         let (_, admin_cookies) = admin_cookies(app, "b351set").await;
-        let (status, _) = get(app, &admin_cookies, "/admin/config/people/security", BROWSER).await;
+        let (status, _) = get(
+            app,
+            &admin_cookies,
+            "/admin/config/people/security",
+            BROWSER,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
 
         let (_, plain_cookies) = common::user_holding(app, "b351plain", &[]).await;
-        let (status, _) = get(app, &plain_cookies, "/admin/config/people/security", BROWSER).await;
+        let (status, _) = get(
+            app,
+            &plain_cookies,
+            "/admin/config/people/security",
+            BROWSER,
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         clear_policy(app).await;

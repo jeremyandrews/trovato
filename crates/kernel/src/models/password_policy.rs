@@ -141,7 +141,12 @@ impl PasswordPolicy {
             serde_json::json!(new.require_uppercase),
         )
         .await?;
-        SiteConfig::set(pool, REQUIRE_DIGIT_KEY, serde_json::json!(new.require_digit)).await?;
+        SiteConfig::set(
+            pool,
+            REQUIRE_DIGIT_KEY,
+            serde_json::json!(new.require_digit),
+        )
+        .await?;
         SiteConfig::set(
             pool,
             REQUIRE_SYMBOL_KEY,
@@ -181,7 +186,9 @@ impl PasswordPolicy {
             ));
         }
         if length > MAX_LENGTH {
-            return Err(format!("Password must be {MAX_LENGTH} characters or fewer."));
+            return Err(format!(
+                "Password must be {MAX_LENGTH} characters or fewer."
+            ));
         }
         if self.require_lowercase && !password.chars().any(|c| c.is_lowercase()) {
             return Err("Password must contain at least one lowercase letter.".to_string());
@@ -269,7 +276,10 @@ mod tests {
     #[test]
     fn an_empty_password_is_required() {
         let policy = PasswordPolicy::default();
-        assert_eq!(policy.validate(""), Err("Password is required.".to_string()));
+        assert_eq!(
+            policy.validate(""),
+            Err("Password is required.".to_string())
+        );
     }
 
     #[test]

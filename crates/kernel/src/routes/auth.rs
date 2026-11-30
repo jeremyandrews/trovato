@@ -627,21 +627,26 @@ async fn attempt_login(
 /// password has outlived the site's maximum age
 /// ([`crate::models::PasswordPolicy::expired`]). The session gate
 /// (`middleware::required_action`) reads the flag on every later request
-/// until the change succeeds.
+/// until the change succeeds; the notice (`routes::flash`) explains why the
+/// visitor landed on the change password form rather than where they asked
+/// to go.
 async fn flag_password_change_if_expired(state: &AppState, session: &Session, user: &User) {
     let policy = crate::models::PasswordPolicy::load(state.db()).await;
     if !policy.expired(user.pass_changed, chrono::Utc::now()) {
         return;
     }
     if let Err(e) = session
-        .insert(
-            crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED,
-            true,
-        )
+        .insert(crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED, true)
         .await
     {
         tracing::warn!(error = %e, user_id = %user.id, "failed to flag an expired password");
     }
+    super::flash::set(
+        session,
+        super::flash::Level::Warning,
+        "Your password has expired. Choose a new one to continue.",
+    )
+    .await;
 }
 
 /// JSON login handler.

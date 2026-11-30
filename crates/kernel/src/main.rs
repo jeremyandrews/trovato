@@ -1566,7 +1566,10 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 None => password_prompt::read_password_from_stdin("New password: ")?,
             };
 
-            if let Err(msg) = models::PasswordPolicy::load(&pool).await.validate(&password) {
+            if let Err(msg) = models::PasswordPolicy::load(&pool)
+                .await
+                .validate(&password)
+            {
                 anyhow::bail!("{msg}");
             }
 

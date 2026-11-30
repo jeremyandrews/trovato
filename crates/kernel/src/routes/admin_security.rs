@@ -80,8 +80,14 @@ fn policy_form(values: &PolicyValues) -> crate::form::Form {
                     crate::models::password_policy::MIN_LENGTH_FLOOR
                 ))
                 .default_value(values.min_length.clone())
-                .attribute("min", crate::models::password_policy::MIN_LENGTH_FLOOR.to_string())
-                .attribute("max", crate::models::password_policy::MAX_LENGTH.to_string())
+                .attribute(
+                    "min",
+                    crate::models::password_policy::MIN_LENGTH_FLOOR.to_string(),
+                )
+                .attribute(
+                    "max",
+                    crate::models::password_policy::MAX_LENGTH.to_string(),
+                )
                 .required()
                 .weight(0),
         )
@@ -129,10 +135,7 @@ fn policy_form(values: &PolicyValues) -> crate::form::Form {
                 .required()
                 .weight(5),
         )
-        .element(
-            "op",
-            FormElement::submit("Save password policy").weight(10),
-        )
+        .element("op", FormElement::submit("Save password policy").weight(10))
 }
 
 /// Parse and check the submitted values, every problem at once. `Ok` only
@@ -277,12 +280,7 @@ async fn security_submit(
 
     tracing::info!(user_id = %user.id, ?before, ?after, "password policy changed");
     admin_form::submitted(&state, &user, &form_state, &posted).await;
-    flash::set(
-        &session,
-        flash::Level::Status,
-        "Password policy saved.",
-    )
-    .await;
+    flash::set(&session, flash::Level::Status, "Password policy saved.").await;
     Redirect::to(PATH).into_response()
 }
 

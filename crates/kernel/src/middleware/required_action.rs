@@ -52,7 +52,11 @@ fn always_exempt(path: &str, method: &Method) -> bool {
 }
 
 /// The middleware. See the module documentation for where it sits.
-pub async fn enforce_required_actions(session: Session, request: Request<Body>, next: Next) -> Response {
+pub async fn enforce_required_actions(
+    session: Session,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
