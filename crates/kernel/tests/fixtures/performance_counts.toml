@@ -4,7 +4,7 @@
 # and commit the change with the code that caused it.
 
 ["admin_content.admin.cold"]
-queries = 21
+queries = 22
 cache_gets = 16
 cache_misses = 10
 cache_sets = 0
@@ -33,6 +33,10 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select count(*) from item where ?=?"
 
+["admin_content.admin.cold".statements."select:language:cdaa767f"]
+count = 1
+sql = "select id, label, weight, is_default, direction from language order by weight, id"
+
 ["admin_content.admin.cold".statements."select:role_permissions:2e8fbc1c"]
 count = 1
 sql = "select distinct rp.permission from role_permissions rp join user_roles ur on rp.role_id = ur.role_id where ur.user_id = $?"
@@ -54,7 +58,7 @@ count = 8
 sql = "select * from users where id = $?"
 
 ["admin_content.admin.warm"]
-queries = 10
+queries = 11
 cache_gets = 16
 cache_misses = 0
 cache_sets = 0
@@ -82,6 +86,10 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 ["admin_content.admin.warm".statements."select:item:e07834b2"]
 count = 1
 sql = "select count(*) from item where ?=?"
+
+["admin_content.admin.warm".statements."select:language:cdaa767f"]
+count = 1
+sql = "select id, label, weight, is_default, direction from language order by weight, id"
 
 ["admin_content.admin.warm".statements."select:site_config:897f0424"]
 count = 3

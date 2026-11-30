@@ -1342,6 +1342,20 @@ impl ItemService {
         Ok(rows)
     }
 
+    /// The translations of every item in `item_ids`, `(item_id, language,
+    /// title)` by item and language: one query for a page of the admin content
+    /// list, which shows a row per translation.
+    pub async fn translations_of(&self, item_ids: &[Uuid]) -> Result<Vec<(Uuid, String, String)>> {
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT item_id, language, title FROM item_translation \
+             WHERE item_id = ANY($1) ORDER BY item_id, language",
+        )
+        .bind(item_ids)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to list the page's translations")
+    }
+
     /// Whether `user` may write a translation of `item`: `edit` access on it,
     /// or [`TRANSLATE_CONTENT`] and `view` access, the rule the admin
     /// translation screens apply. The background principal passes, as it does
@@ -3233,6 +3247,8 @@ impl ItemService {
         item_type: Option<&str>,
         status: Option<i16>,
         title_like: Option<&str>,
+        language: Option<&str>,
+        translations: bool,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -3242,6 +3258,8 @@ impl ItemService {
             item_type,
             status,
             title_like,
+            language,
+            translations,
             order_by,
             limit,
             offset,

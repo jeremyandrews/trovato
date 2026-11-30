@@ -121,7 +121,7 @@ fn the_translation_list_renders_each_language_and_its_state() {
         // Since B199 the link names what it adds (WCAG 2.4.4), as one
         // translatable sentence.
         assert!(
-            html.contains(">Add the he translation<"),
+            html.contains(">Add the Hebrew translation<"),
             "an untranslated language offers to add"
         );
     });
@@ -167,6 +167,67 @@ fn the_translation_page_renders_an_existing_and_a_missing_translation() {
         // The language code is a placeholder in one translatable sentence
         // since B199, no longer set in <code> mid-sentence.
         assert!(html.contains("This item has no he translation yet."));
+    });
+}
+
+/// B157b (K-admin-content-list): the translation list names each language
+/// (Italian, not it), as the language admin does.
+#[test]
+fn the_translation_list_names_the_languages() {
+    run_test(async {
+        let app = shared_app().await;
+        let (cookies, item, _) = fixture(app).await;
+        let (_, html) = get(app, &cookies, &format!("/admin/content/{item}/translate")).await;
+        assert!(html.contains("Italian <code>it</code>"), "{html}");
+        assert!(html.contains(">Edit the Italian translation<"));
+    });
+}
+
+/// B157b (K-admin-content-list): the content list has a row per translation,
+/// a language column and filter, and its title filter finds a translation's
+/// title, as Drupal's content overview does.
+#[test]
+fn the_content_list_lists_each_translation_and_filters_by_language() {
+    run_test(async {
+        let app = shared_app().await;
+        let (cookies, item, tag) = fixture(app).await;
+        let translated = format!("Tradotto {tag}");
+
+        let (status, html) = get(app, &cookies, &format!("/admin/content?q={tag}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("Original {tag}")), "the item's row");
+        assert!(
+            html.contains(&translated),
+            "the translation's own row, found by its title too"
+        );
+        assert!(
+            html.contains(&format!("/admin/content/{item}/translate/it")),
+            "the translation row links to its translation"
+        );
+        assert!(html.contains(r#"name="language""#), "the language filter");
+
+        // Filtered to Italian: the translation's row, not the English item's.
+        let (_, html) = get(
+            app,
+            &cookies,
+            &format!("/admin/content?q={tag}&language=it"),
+        )
+        .await;
+        assert!(html.contains(&translated));
+        assert!(
+            !html.contains(&format!(r#"value="{item}""#)),
+            "the English row (its bulk checkbox) is not listed under Italian"
+        );
+
+        // Filtered to Hebrew: nothing, the item has no Hebrew translation.
+        let (_, html) = get(
+            app,
+            &cookies,
+            &format!("/admin/content?q={tag}&language=he"),
+        )
+        .await;
+        assert!(!html.contains(&translated));
+        assert!(!html.contains(&format!("Original {tag}")));
     });
 }
 
