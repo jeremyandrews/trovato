@@ -42,8 +42,8 @@ capability can be added, and the doc fixed alongside it.
 | - | - | - | - | - |
 | G1 | `plugin-queue.md:124-130` | `queue_runner` in `site_config` | **Done in Part 2.** Kept out of `config import` on purpose (`RUNTIME_STATE_KEYS`): whether a deployment runs a resident runner belongs to that deployment, not to a config set copied between sites. That is no reason to keep it from the admin, so it has both | **Reports > Cron** (`/admin/reports/cron`) gained a **Resident queue runner** form (`administer site`, checked on save: a cycle from 1 to 3600 seconds), and `trovato queue-runner enable [--poll-interval-secs N] / disable / show` saves through the same `cron::save_queue_runner_config` and writes the same site log entry. Cron now hands draining over only to a runner running in its own process, so switching it on from the admin before a restart no longer leaves the queue undrained. `plugin-queue.md` lost its SQL |
 | G2 | `plugin-queue.md:217-228` | `embed_policy` (`sync_types`) in `site_config` | **Done in Part 3.** It was already importable as `variable.embed_policy.yml` (not a runtime key), but had no form | **Configuration > Search settings** (`/admin/config/search`) gained an **Embedding** form, one **Embed when saved** box per content type, saved by `POST /admin/config/search/embedding` in `admin_embed.rs` through the form pipeline (`administer site`; a type the site does not have is refused) and `EmbedPolicy::save`. `plugin-queue.md` lost its SQL and names the admin path, then the YAML file |
-| G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | No admin UI or CLI writes it; only read by `mail_worker.rs` | Not named in the task's Part 2 list; flagged here as a follow-up, not scheduled in this series |
-| G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | Same: no admin UI or CLI; the doc already says why ("the bounce webhook ... arrives in the second part of BG18; until then, suppress an address by hand") | Same: flagged, not scheduled here |
+| G3 | `docs/deployment/mail.md:86-90` | `tenant.data.mail_limits` (JSONB) | **Done in Part 4.** A network setting with no tenant admin UI to put it in: per blog limits are the network operator's, not a blog administrator's, so the scripted path is the whole surface | `trovato mail limits <blog> [--hourly N] [--daily N] [--transactional-hourly N] [--clear]`, through `mail_worker::set_blog_mail_limits` (keeps the rest of `tenant.data`), written to the site log; `mail.md` lost its SQL |
+| G4 | `docs/deployment/mail.md:106-109` | `mail_suppression` | **Done in Part 4.** Network wide, same reasoning as G3, and the bounce webhook that fills it automatically is still to come (BG18) | `trovato mail suppress <address> [--detail note]` and `trovato mail unsuppress <address>`, through `mail_worker::suppress_address` / `unsuppress_address` (address checked and lower cased as the workers compare it), written to the site log; `mail.md` lost its SQL |
 | G5 | `part-06-community.md:356-358` (before this part's fix) | `mail_outbox` count | No admin screen reports outbox size; the doc already says so in the surrounding prose | Same: flagged, not scheduled here; the tutorial passage was simplified to drop the query rather than invent one |
 
 G1 through G3 confirm the three settings named in the task description
@@ -79,5 +79,6 @@ blocks once the replacement exists.
    Markdown, with an allow list (this document's "Reviewed, left alone"
    table, machine-readable) for the cases above that are staying.
 
-G3 through G5 are not scheduled in this series; they are recorded here so the
-next person who finds them does not have to re-derive that no path exists.
+G3 and G4 were done in Part 4 as `trovato mail` commands. G5 stays a note:
+the tutorial no longer asks for the outbox count, so no doc points at SQL
+for it.

@@ -18,6 +18,8 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>]` | Set a password (read from stdin if omitted) and end the user's sessions. |
 | `trovato user role-add <user> <role>` / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. |
+| `trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]` | List the blogs, or show or set one blog's own sending limits. |
+| `trovato mail suppress <address> [--detail <note>]` / `suppressed <address>` / `unsuppress <address>` | Stop all mail to an address from every blog, say whether it is stopped, or allow it again. |
 | `trovato queue-runner enable [--poll-interval-secs <n>]` / `disable` / `show` | Turn the resident queue runner on or off, as **Reports > Cron** does. |
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
@@ -151,6 +153,32 @@ kinds they may have written.
 
 Which plugins run is not a cache: enabling or disabling one still takes a
 restart.
+
+## `trovato mail`
+
+```
+trovato mail limits [<blog>] [--hourly <n>] [--daily <n>] [--transactional-hourly <n>] [--clear]
+trovato mail suppress <address> [--detail <note>]
+trovato mail suppressed <address>
+trovato mail unsuppress <address>
+```
+
+Network mail settings, for the network's operator
+([mail](deployment/mail.md)). There is no admin page for them: they are set
+for the whole network, not by any one blog's administrators.
+
+`limits` with no blog lists the blogs by machine name. With a blog, it shows
+the limits that apply and whether each is the blog's own or the network
+default (`MAIL_BLOG_HOURLY_LIMIT` and its neighbours, as the shell running the
+command has them). Given a limit, it sets the blog's own and keeps the ones
+not given. 0 means no limit. `--clear` drops the blog's own limits, so the
+defaults apply again.
+
+`suppress` puts an address on the suppression list (reason `manual`, with the
+note), so no blog mails it; an address there for a complaint is widened to
+all mail. `suppressed` says whether an address is on the list and why.
+`unsuppress` takes it off. A malformed address is refused. Each change is
+written to the site log, with the address masked.
 
 ## `trovato queue-runner`
 

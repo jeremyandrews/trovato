@@ -1508,6 +1508,231 @@ mod interrupted_password_prompt {
 }
 
 // =============================================================================
+// trovato mail (B341)
+// =============================================================================
+
+/// `trovato mail limits` sets, merges and clears one blog's own limits in
+/// the place the mail workers read them, and leaves the rest of the blog's
+/// data alone; an unknown blog is refused.
+#[tokio::test]
+async fn mail_limits_set_merge_and_clear_a_blogs_own_limits() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_limits").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Blog', 'cli_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"theme": "kept"}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(
+        &db.url(),
+        &[
+            "mail", "limits", "cli_blog", "--hourly", "200", "--daily", "1000",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(
+        ran.stdout.contains("200 (this blog's own)"),
+        "{}",
+        ran.all()
+    );
+    let want = BlogMailLimits {
+        hourly: Some(200),
+        daily: Some(1000),
+        transactional_hourly: None,
+    };
+    assert_eq!(blog_mail_limits(db.pool(), tenant).await.unwrap(), want);
+
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "cli_blog", "--transactional-hourly", "0"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            transactional_hourly: Some(0),
+            ..want
+        },
+        "a limit not given keeps what the blog had"
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message = 'blog mail limits saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 2);
+
+    let ran = run(&db.url(), &["mail", "limits", "cli_blog", "--clear"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("(network default)"), "{}", ran.all());
+    let data: serde_json::Value = sqlx::query_scalar("SELECT data FROM tenant WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        data,
+        serde_json::json!({"theme": "kept"}),
+        "only mail_limits went"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "no_such_blog", "--hourly", "1"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stderr.contains("no blog"), "{}", ran.all());
+}
+
+/// `trovato mail suppress` and `unsuppress` change the list the workers
+/// check before every send; a malformed address is refused.
+#[tokio::test]
+async fn mail_suppress_and_unsuppress_change_the_suppression_list() {
+    let db = migrated("cli_mail_suppress").await;
+    let reason = |pool: PgPool| async move {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT reason, detail FROM mail_suppression WHERE address = 'someone@example.com'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+
+    let ran = run(
+        &db.url(),
+        &[
+            "mail",
+            "suppress",
+            "Someone@Example.com",
+            "--detail",
+            "ticket 123",
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        reason(db.pool().clone()).await,
+        Some(("manual".to_string(), Some("ticket 123".to_string()))),
+        "stored lower case, as the workers compare it"
+    );
+    let ran = run(&db.url(), &["mail", "suppress", "someone@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("already"), "{}", ran.all());
+
+    let ran = run(&db.url(), &["mail", "suppress", "not an address"], "").await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "unsuppress", "someone@example.com"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    assert_eq!(reason(db.pool().clone()).await, None);
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' AND message LIKE 'mail address %suppressed'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 2, "one suppress and one unsuppress");
+}
+
+/// A complaint stops bulk mail only; `suppress` on such an address widens it
+/// to all mail, and `suppressed` says why an address is on the list. A note
+/// with a control character is refused. The site log keeps the address
+/// masked.
+#[tokio::test]
+async fn mail_suppress_widens_a_complaint_and_suppressed_reads_the_list() {
+    let db = migrated("cli_mail_widen").await;
+    sqlx::query(
+        "INSERT INTO mail_suppression (address, reason) VALUES ('fan@example.com', 'complaint')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("complaint"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppress", "FAN@example.com"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("any mail now"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "fan@example.com"], "").await;
+    assert!(ran.stdout.contains("manual"), "{}", ran.all());
+    let ran = run(&db.url(), &["mail", "suppressed", "nobody@example.com"], "").await;
+    assert!(ran.stdout.contains("is not suppressed"), "{}", ran.all());
+
+    let ran = run(
+        &db.url(),
+        &["mail", "suppress", "x@example.com", "--detail", "a\u{7}b"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "{}", ran.all());
+
+    let logged: Vec<String> = sqlx::query_scalar(
+        "SELECT context::text FROM system_log WHERE message = 'mail address suppressed'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged.len(), 1);
+    assert!(logged[0].contains("F***@example.com"), "masked: {logged:?}");
+}
+
+/// Limits written by hand before B341 are read key by key, as the workers
+/// read them, so a merge keeps a good key beside a bad one; with no blog
+/// named, `limits` lists the blogs.
+#[tokio::test]
+async fn mail_limits_merge_keeps_a_hand_written_limit() {
+    use trovato_kernel::services::mail_worker::{BlogMailLimits, blog_mail_limits};
+    let db = migrated("cli_mail_legacy").await;
+    let tenant = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tenant (id, name, machine_name, data) VALUES ($1, 'Old blog', 'old_blog', $2)",
+    )
+    .bind(tenant)
+    .bind(serde_json::json!({"mail_limits": {"hourly": 200, "daily": "1000"}}))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let ran = run(
+        &db.url(),
+        &["mail", "limits", "old_blog", "--transactional-hourly", "5"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert_eq!(
+        blog_mail_limits(db.pool(), tenant).await.unwrap(),
+        BlogMailLimits {
+            hourly: Some(200),
+            daily: None,
+            transactional_hourly: Some(5)
+        },
+        "the enforced hourly limit survives; the unreadable daily one was never enforced"
+    );
+    let ran = run(&db.url(), &["mail", "limits"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("old_blog  (Old blog)"), "{}", ran.all());
+}
+
+// =============================================================================
 // trovato queue-runner (B341)
 // =============================================================================
 
