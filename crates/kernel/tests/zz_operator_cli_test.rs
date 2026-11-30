@@ -1272,12 +1272,23 @@ async fn concurrent_installer_admin_submissions_create_one_administrator() {
     let db = migrated("cli_installer_race").await;
     let server = Server::start(&db.url()).await;
 
-    let submit = |n: usize| {
+    // Every form is loaded before any is submitted: a page loaded after
+    // another submission had already created the administrator is the site
+    // form, and posting its token to the admin step is refused, as it should
+    // be. The race under test is between submissions, not page loads.
+    let load = |n: usize| {
         let server = &server;
         async move {
             let name = unique_name(&format!("racer{n}"));
-            let mail = format!("{name}@example.com");
             let (token, cookies) = server.form("/install/admin", "").await;
+            (name, token, cookies)
+        }
+    };
+    let forms = tokio::join!(load(0), load(1), load(2), load(3), load(4), load(5));
+    let submit = |(name, token, cookies): (String, Vec<(String, String)>, String)| {
+        let server = &server;
+        async move {
+            let mail = format!("{name}@example.com");
             server
                 .submit(
                     "/install/admin",
@@ -1294,12 +1305,12 @@ async fn concurrent_installer_admin_submissions_create_one_administrator() {
         }
     };
     let statuses = tokio::join!(
-        submit(0),
-        submit(1),
-        submit(2),
-        submit(3),
-        submit(4),
-        submit(5)
+        submit(forms.0),
+        submit(forms.1),
+        submit(forms.2),
+        submit(forms.3),
+        submit(forms.4),
+        submit(forms.5)
     );
     for status in [
         statuses.0, statuses.1, statuses.2, statuses.3, statuses.4, statuses.5,
