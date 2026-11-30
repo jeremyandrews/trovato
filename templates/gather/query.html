@@ -10,7 +10,9 @@
     {% endif %}
 
     {#- The exposed filters: a GET form built through the form pipeline
-        (routes::gather::exposed_filter_form), empty when none is exposed. -#}
+        (routes::gather::exposed_filter_form), empty when none is exposed.
+        A text filter on a List field renders as a select of its allowed
+        values there (B302), with no template-side special case needed. -#}
     {% if exposed_filter_form is defined and exposed_filter_form %}
     {{ exposed_filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     {% endif %}
