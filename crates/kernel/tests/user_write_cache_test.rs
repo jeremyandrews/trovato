@@ -50,16 +50,6 @@ async fn post_form(app: &TestApp, path: &str, cookies: &str, body: String) -> An
     answer(app.request_with_cookies(request, cookies).await).await
 }
 
-fn hidden(page: &str, name: &str) -> String {
-    let marker = format!(r#"name="{name}" value=""#);
-    let start = page
-        .find(&marker)
-        .unwrap_or_else(|| panic!("no {name}: {page}"))
-        + marker.len();
-    let end = page[start..].find('"').unwrap();
-    page[start..start + end].to_string()
-}
-
 fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
@@ -131,6 +121,7 @@ fn create_bumps_the_users_cache_once() {
             password: "test-password-123".to_string(),
             mail: format!("{name}@example.com"),
             is_admin: false,
+            display_name: String::new(),
         };
         let user = app
             .state
@@ -214,11 +205,10 @@ fn admin_add_user_form_refuses_the_same_names_registration_does() {
 
             let form = get(app, "/admin/people/add", &cookies).await;
             assert_eq!(form.status, StatusCode::OK, "{}", form.body);
-            let token = hidden(&form.body, "_token");
-
             let mail = format!("{}@example.com", username("b267-badname"));
             let body = format!(
-                "_token={token}&_form_build_id=x&name={}&mail={}&password=test-password-123",
+                "{}&name={}&mail={}&password=test-password-123",
+                common::form_fields(&form.body, "user_form"),
                 enc(bad_name),
                 enc(&mail)
             );
@@ -266,11 +256,10 @@ fn admin_edit_form_still_saves_an_existing_valid_user() {
 
         let form = get(app, &format!("/admin/people/{id}/edit"), &cookies).await;
         assert_eq!(form.status, StatusCode::OK, "{}", form.body);
-        let token = hidden(&form.body, "_token");
-
         let new_mail = format!("{name}-changed@example.com");
         let body = format!(
-            "_token={token}&_form_build_id=x&name={}&mail={}&status=1",
+            "{}&name={}&mail={}&status=1",
+            common::form_fields(&form.body, "user_form"),
             enc(&name),
             enc(&new_mail)
         );
