@@ -287,7 +287,11 @@ fn a_required_preview_withholds_save_until_previewed() {
             urlencoding::encode(&title)
         );
         let (status, page) = post_form(app, &cookies, &path, body, &ip).await;
-        assert_eq!(status, StatusCode::SEE_OTHER, "save refused: {status} {page}");
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "save refused: {status} {page}"
+        );
         assert_eq!(count_titled(app, &title).await, 1);
     });
 }
