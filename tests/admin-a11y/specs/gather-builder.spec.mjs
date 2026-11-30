@@ -17,10 +17,12 @@ import { useProjectLanguage } from './helpers.mjs';
 useProjectLanguage(test);
 
 let csrfToken;
+let formBuildId;
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/admin/gather/create');
-  csrfToken = await page.locator('input[name=_token]').inputValue();
+  csrfToken = await page.locator('#gather-form input[name=_token]').inputValue();
+  formBuildId = await page.locator('#gather-form input[name=_form_build_id]').inputValue();
 });
 
 /** Create a gather query by posting `definition`/`display` straight to the
@@ -31,7 +33,7 @@ async function createQuery(page, id, definition, display) {
   const response = await page.request.post('/admin/gather/create', {
     form: {
       _token: csrfToken,
-      _form_build_id: 'x',
+      _form_build_id: formBuildId,
       query_id: id,
       label: 'B279 gather builder spec',
       description: '',
@@ -208,4 +210,109 @@ test('an operator the builder cannot show (a plugin\'s custom operator) is read 
   const after = await getDefinition(page, id);
   await deleteQuery(page, id);
   expect(after).toEqual(before);
+});
+
+// B279c: every filter, sort, relationship and include row remembers the
+// object it was loaded from and writes it back with only the keys its
+// controls own replaced. The keys below are ones the builder has no control
+// for (some newer than the engine on this branch), so the server's types
+// may not keep them yet: the test serves them to the page directly and
+// asserts on the definition_json the builder submits, never on what is
+// stored.
+const DEFINITION_WITH_UNSHOWN_KEYS = {
+  base_table: 'item',
+  stage_aware: true,
+  fields: [],
+  filters: [
+    { field: 'title', operator: 'equals', value: 'hello', table_alias: 'n' },
+    { field: 'fields.summary', operator: 'is_null' },
+    {
+      field: 'fields.tags',
+      operator: 'has_any_tag',
+      value: { current_item_field: 'field_tags' },
+      table_alias: 't',
+      later_key: { kept: [1, 2] },
+    },
+    { field: 'fields.tags', operator: 'exists', table_alias: 't' },
+    { field: 'fields.tags', operator: 'not_exists', value: null },
+    { field: 'fields.category', operator: { custom: 'category_tag' }, value: 'news', table_alias: 'c' },
+  ],
+  sorts: [
+    { field: 'created', direction: 'desc', table_alias: 'n' },
+    { field: 'title', direction: 'asc', nulls: 'last' },
+  ],
+  relationships: [
+    {
+      name: 'author',
+      join_type: 'left',
+      target_table: 'users',
+      local_field: 'author_id',
+      foreign_field: 'id',
+      mode: 'exists',
+      conditions: [{ field: 'status', operator: 'equals', value: 1 }],
+      local_table: 'item',
+    },
+  ],
+  includes: {
+    comments: {
+      definition: {
+        base_table: 'comment',
+        filters: [{ field: 'status', operator: 'equals', value: 1 }],
+        sorts: [{ field: 'created', direction: 'asc' }],
+      },
+      parent_field: 'id',
+      child_field: 'item_id',
+      singular: false,
+      display: { items_per_page: 5, format: 'list' },
+    },
+  },
+};
+
+/** Escape `text` for a double quoted HTML attribute. */
+function escapeAttribute(text) {
+  return text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+test('Save with nothing edited submits every filter, sort, relationship and include key the builder does not show', async ({
+  page,
+}) => {
+  const id = uniqueId('unshownkeys');
+  await createQuery(page, id, {
+    base_table: 'item',
+    stage_aware: true,
+    filters: [{ field: 'title', operator: 'equals', value: 'placeholder' }],
+  });
+
+  // Serve the edit page with the definition above in its definition_json
+  // input, exactly as the server would render one it stored.
+  await page.route(`**/admin/gather/${id}/edit`, async (route) => {
+    const response = await route.fetch();
+    const html = await response.text();
+    const json = escapeAttribute(JSON.stringify(DEFINITION_WITH_UNSHOWN_KEYS));
+    const served = html.replace(/<input\b[^>]*\bname="definition_json"[^>]*>/, (tag) =>
+      tag.replace(/\bvalue="[^"]*"/, `value="${json}"`),
+    );
+    expect(served).not.toBe(html);
+    await route.fulfill({ response, body: served });
+  });
+
+  // Capture what Save submits; nothing reaches the server.
+  let submitted;
+  await page.route(`**/admin/gather/${id}/save`, async (route) => {
+    submitted = new URLSearchParams(route.request().postData() || '');
+    await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>captured</title>' });
+  });
+
+  await page.goto(`/admin/gather/${id}/edit`);
+  await expect(page.locator('.gather-block-row--filter')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.filters.length);
+  await expect(page.locator('.gather-block-row--sort')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.sorts.length);
+  await expect(page.locator('.gather-block-row--relationship')).toHaveCount(1);
+
+  await Promise.all([page.waitForURL(`**/admin/gather/${id}/save`), page.locator('#gather-form [type=submit]').click()]);
+
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await deleteQuery(page, id);
+
+  expect(submitted, 'the form was submitted').toBeTruthy();
+  expect(JSON.parse(submitted.get('definition_json'))).toEqual(DEFINITION_WITH_UNSHOWN_KEYS);
 });

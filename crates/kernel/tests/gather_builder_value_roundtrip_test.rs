@@ -34,6 +34,12 @@ fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
+/// The query editor's form id (`routes::gather_admin`).
+const QUERY_FORM_ID: &str = "gather-form";
+
+/// The listing's clone form id (`routes::gather_admin`).
+const CLONE_FORM_ID: &str = "gather_clone_form";
+
 fn query_id(marker: &str) -> String {
     format!("b279.{marker}")
 }
@@ -77,16 +83,6 @@ async fn post(
         cookies,
     )
     .await
-}
-
-fn token_in(html: &str) -> Option<String> {
-    let at = html.find(r#"name="_token""#)?;
-    let start = html[..at].rfind('<')?;
-    let end = at + html[at..].find('>')?;
-    let tag = &html[start..end];
-    let vat = tag.find(r#"value=""#)? + 7;
-    let vend = tag[vat..].find('"')? + vat;
-    Some(tag[vat..vend].to_string())
 }
 
 /// The `value="..."` of `<input id="{id}" ... value="...">`, HTML-unescaped
@@ -158,14 +154,13 @@ async fn round_trip_through_the_builder(
     id: &str,
 ) -> (Value, Value) {
     let edit = get(app, cookies, bucket, &format!("/admin/gather/{id}/edit")).await;
-    let token = token_in(&edit).expect("the edit form has a token");
     let definition_json = input_value(&edit, "definition_json").expect("definition_json input");
     let display_json = input_value(&edit, "display_json").expect("display_json input");
     let served: Value = serde_json::from_str(&definition_json).expect("served definition parses");
 
     let body = format!(
-        "_token={}&_form_build_id=x&query_id={id}&label=B279%20round%20trip&description=&definition_json={}&display_json={}",
-        urlencoding::encode(&token),
+        "{}&query_id={id}&label=B279%20round%20trip&description=&definition_json={}&display_json={}",
+        common::form_fields(&edit, QUERY_FORM_ID),
         urlencoding::encode(&definition_json),
         urlencoding::encode(&display_json),
     );
@@ -286,6 +281,168 @@ fn a_second_untouched_save_is_still_a_no_op() {
     });
 }
 
+/// The value of attribute `name` in the start tag `tag`, HTML-unescaped.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let needle = format!(" {name}=\"");
+    let at = tag.find(&needle)? + needle.len();
+    let end = tag[at..].find('"')? + at;
+    Some(html_unescape(&tag[at..end]))
+}
+
+/// Whether the start tag `tag` carries the boolean attribute `name`.
+fn has_attribute(tag: &str, name: &str) -> bool {
+    tag.contains(&format!(" {name}="))
+        || tag.contains(&format!(" {name}>"))
+        || tag.contains(&format!(" {name} "))
+}
+
+/// Every named control in `form` (an `<input>`, `<select>` or `<textarea>`)
+/// with the value a browser without script would submit for it: an input's
+/// `value`, a checked checkbox or radio only, a select's selected option (or
+/// its first), a textarea's text. Submit buttons are left out, as a browser
+/// leaves out every button but the one pressed (and the editor's has no name).
+fn rendered_controls(form: &str) -> Vec<(String, String)> {
+    let mut controls = Vec::new();
+    let mut rest = form;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt..];
+        let Some(gt) = rest.find('>') else { break };
+        let tag = &rest[..gt];
+        let kind = tag[1..]
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let after = &rest[gt + 1..];
+        if let Some(name) = attribute(tag, "name").filter(|_| !has_attribute(tag, "disabled")) {
+            match kind.as_str() {
+                "input" => {
+                    let kind = attribute(tag, "type").unwrap_or_else(|| "text".to_string());
+                    match kind.as_str() {
+                        "submit" | "button" | "image" | "reset" | "file" => {}
+                        "checkbox" | "radio" => {
+                            if has_attribute(tag, "checked") {
+                                let value = attribute(tag, "value").unwrap_or_else(|| "on".into());
+                                controls.push((name, value));
+                            }
+                        }
+                        _ => controls.push((name, attribute(tag, "value").unwrap_or_default())),
+                    }
+                }
+                "textarea" => {
+                    let end = after.find("</textarea>").expect("a closed textarea");
+                    // A browser drops one newline right after the start tag.
+                    let text = after[..end].strip_prefix('\n').unwrap_or(&after[..end]);
+                    controls.push((name, html_unescape(text)));
+                }
+                "select" => {
+                    let end = after.find("</select>").expect("a closed select");
+                    let options: Vec<(&str, String)> = after[..end]
+                        .split("<option")
+                        .skip(1)
+                        .map(|option| {
+                            let close = option.find('>').unwrap_or(option.len());
+                            let start = format!("<option{}", &option[..close]);
+                            let label_end = option.find("</option>").unwrap_or(option.len());
+                            let label = html_unescape(option[close + 1..label_end].trim());
+                            let value = attribute(&start, "value").unwrap_or(label);
+                            (option, value)
+                        })
+                        .collect();
+                    let chosen = options
+                        .iter()
+                        .find(|(option, _)| {
+                            let close = option.find('>').unwrap_or(option.len());
+                            has_attribute(&format!("<option{} ", &option[..close]), "selected")
+                        })
+                        .or_else(|| options.first());
+                    if let Some((_, value)) = chosen {
+                        controls.push((name, value.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = after;
+    }
+    controls
+}
+
+/// B222: a plain browser save, made of nothing but the fields the rendered
+/// query editor contains, posted unchanged, saves and leaves the stored
+/// definition as it was. It once answered 422 "missing field `query_id`"
+/// because the edit form did not carry the id; since B83c (commit 37f92eb8)
+/// the form renders it as a read only field.
+#[test]
+fn b222_posting_exactly_the_rendered_edit_form_saves_unchanged() {
+    run_test(async {
+        let app = shared_app().await;
+        let (_, cookies) = user_holding(app, "b279-b222", &["administer site"]).await;
+        let id = query_id(&format!(
+            "b222_{}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        ));
+        register(app, &id, every_shape_definition()).await;
+        let before = stored_definition(app, &id);
+
+        let edit = get(
+            app,
+            &cookies,
+            "b279-b222",
+            &format!("/admin/gather/{id}/edit"),
+        )
+        .await;
+        let form = common::form_in(&edit, QUERY_FORM_ID).expect("the query editor form");
+        let controls = rendered_controls(form);
+        let names: Vec<&str> = controls.iter().map(|(name, _)| name.as_str()).collect();
+        for required in [
+            "_token",
+            "_form_build_id",
+            "query_id",
+            "label",
+            "definition_json",
+            "display_json",
+        ] {
+            assert!(
+                names.contains(&required),
+                "the form renders {required}: {names:?}"
+            );
+        }
+        let body = controls
+            .iter()
+            .map(|(name, value)| {
+                format!(
+                    "{}={}",
+                    urlencoding::encode(name),
+                    urlencoding::encode(value)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let response = post(
+            app,
+            &cookies,
+            "b279-b222",
+            &format!("/admin/gather/{id}/save"),
+            body,
+        )
+        .await;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .map(|v| v.to_str().unwrap_or_default().to_string());
+        let page = body_of(response).await;
+        let after = stored_definition(app, &id);
+        forget(app, &id).await;
+
+        assert_eq!(status, axum::http::StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(location.as_deref(), Some("/admin/gather"));
+        assert_eq!(after, before, "the stored definition is unchanged");
+    });
+}
+
 /// `/admin/gather/{id}/clone` copies contextual filters unchanged: every
 /// value shape in [`every_shape_definition`] survives a clone byte for byte.
 #[test]
@@ -300,20 +457,14 @@ fn cloning_a_gather_copies_contextual_filters_unchanged() {
         register(app, &id, every_shape_definition()).await;
         let before = stored_definition(app, &id);
 
-        let edit = get(
-            app,
-            &cookies,
-            "b279-clone",
-            &format!("/admin/gather/{id}/edit"),
-        )
-        .await;
-        let token = token_in(&edit).expect("a token");
+        // The Clone button posts the listing's clone form.
+        let list = get(app, &cookies, "b279-clone", "/admin/gather").await;
         let response = post(
             app,
             &cookies,
             "b279-clone",
             &format!("/admin/gather/{id}/clone"),
-            format!("_token={}", urlencoding::encode(&token)),
+            common::form_fields(&list, CLONE_FORM_ID),
         )
         .await;
         assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
@@ -459,14 +610,13 @@ async fn create_via_form(
     extra_filters: Value,
 ) {
     let edit = get(app, cookies, bucket, "/admin/gather/create").await;
-    let token = token_in(&edit).expect("a token");
     let mut filters = vec![json!({"field": "type", "operator": "equals", "value": "b279_article"})];
     filters.extend(extra_filters.as_array().cloned().unwrap_or_default());
     let definition = json!({ "base_table": "item", "stage_aware": true, "filters": filters });
     let display = json!({ "format": "list", "items_per_page": 20 });
     let body = format!(
-        "_token={}&_form_build_id=x&query_id={id}&label=B279%20shape&description=&definition_json={}&display_json={}",
-        urlencoding::encode(&token),
+        "{}&query_id={id}&label=B279%20shape&description=&definition_json={}&display_json={}",
+        common::form_fields(&edit, QUERY_FORM_ID),
         urlencoding::encode(&definition.to_string()),
         urlencoding::encode(&display.to_string()),
     );
