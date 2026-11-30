@@ -19,7 +19,21 @@ use crate::models::Item;
 use crate::models::stage::LIVE_STAGE_ID;
 
 const ITEM_COLUMNS: &str = "id, current_revision_id, type, title, author_id, status, created, \
-     changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days";
+     changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, \
+     comment_mode";
+
+/// Check a comment mode as the item form does: `inherit` (or absent), `open`,
+/// `closed` or `hidden`. `inherit` and absent both normalise to `None`, the
+/// stored value that defers to the content type's own setting (B239).
+fn check_comment_mode(value: Option<&str>) -> Result<Option<String>> {
+    match value {
+        None | Some("inherit") => Ok(None),
+        Some(mode @ ("open" | "closed" | "hidden")) => Ok(Some(mode.to_string())),
+        Some(other) => anyhow::bail!(
+            "comment_mode must be 'inherit', 'open', 'closed' or 'hidden', not '{other}'"
+        ),
+    }
+}
 
 /// The stored item `id`, locked for the rest of the import.
 async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
@@ -57,11 +71,12 @@ fn check_title(title: &str) -> Result<()> {
 
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
-/// references they hold. `previous` is the stored fields on a change.
+/// references they hold, after putting `fields` in its canonical shape.
+/// `previous` is the stored fields on a change.
 async fn check_fields(
     run: &Run<'_>,
     item_type: &str,
-    fields: &Value,
+    fields: &mut Value,
     previous: Option<&Value>,
 ) -> Result<FileReferences> {
     let Some(content_type) = run.state.content_types().get(item_type) else {
@@ -113,10 +128,11 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .clone()
         .unwrap_or_else(|| run.default_language.clone());
     require_language(run, &language).await?;
-    let fields = r
+    let mut fields = r
         .fields
         .clone()
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let comment_mode = check_comment_mode(r.comment_mode.as_deref())?;
 
     let stored = stored_item(run, r.id).await?;
     if let Some(stored) = &stored
@@ -129,10 +145,13 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
             r.item_type
         );
     }
+    // `check_fields` also puts the values in their canonical shape (a
+    // Telephone's `e164`), as every other write path does, so the comparison
+    // with the stored item below sees what would be written.
     let refs = check_fields(
         run,
         &r.item_type,
-        &fields,
+        &mut fields,
         stored.as_ref().map(|s| &s.fields),
     )
     .await?;
@@ -147,6 +166,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         && stored.changed == r.changed
         && stored.language == language
         && stored.fields == fields
+        && stored.comment_mode == comment_mode
     {
         return Ok(Outcome::Unchanged);
     }
@@ -231,7 +251,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
 
     sqlx::query(
         "UPDATE item SET current_revision_id = $2, title = $3, author_id = $4, status = $5, \
-         promote = $6, sticky = $7, created = $8, changed = $9, language = $10, fields = $11 \
+         promote = $6, sticky = $7, created = $8, changed = $9, language = $10, fields = $11, \
+         comment_mode = $12 \
          WHERE id = $1",
     )
     .bind(r.id)
@@ -245,6 +266,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .bind(r.changed)
     .bind(&language)
     .bind(&fields)
+    .bind(&comment_mode)
     .execute(&mut *run.tx)
     .await
     .context("failed to update the item")?;
@@ -293,7 +315,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     check_title(&r.title)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
-    let fields = r
+    let mut fields = r
         .fields
         .clone()
         .unwrap_or_else(|| Value::Object(Default::default()));
@@ -349,7 +371,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     require_user(run, r.author_id, "author_id").await?;
     // A past revision's file references are not the item's: only the
     // current revision's are recorded, as a form save records them.
-    check_fields(run, &item.item_type, &fields, None).await?;
+    check_fields(run, &item.item_type, &mut fields, None).await?;
 
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \

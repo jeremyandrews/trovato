@@ -194,6 +194,11 @@ pub struct ItemSubmission {
     /// The content moderation state asked for, on a moderated type:
     /// `moderation_state` on a form and in JSON.
     pub moderation_state: Option<String>,
+    /// The item's own comment override asked for (B239): `inherit`, `open`,
+    /// `closed` or `hidden`, `comment_override` on a form and `comment_mode`
+    /// in JSON. `None` leaves it; `ItemService::set_comment_mode` normalizes
+    /// the rest.
+    pub comment_mode: Option<String>,
 }
 
 impl ItemSubmission {
@@ -232,6 +237,7 @@ impl ItemSubmission {
             url_alias: get("url_alias"),
             stage: get("_stage"),
             moderation_state: get("moderation_state").filter(|s| !s.is_empty()),
+            comment_mode: super::item_form::requested_comment_mode(&form),
             posted: Some(form),
         }
     }
@@ -256,6 +262,10 @@ impl ItemSubmission {
                 .map(String::from),
             moderation_state: body
                 .get("moderation_state")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            comment_mode: body
+                .get("comment_mode")
                 .and_then(|v| v.as_str())
                 .map(String::from),
             posted: None,
@@ -538,8 +548,14 @@ async fn view_item(
         .unwrap_or_default();
 
     // Render fields through filter pipeline
-    let (mut children_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &user, &item.fields, &content_type_fields).await;
+    let (mut children_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &user,
+        &item.fields,
+        &content_type_fields,
+        &active_language,
+    )
+    .await;
 
     // Every plugin's `tap_item_view` output, collected once. It reaches the
     // template on its own as `plugin_output`, for a theme that lays out its own
@@ -913,22 +929,127 @@ async fn view_item(
 /// builder components in it declared, for the page head, and the first page
 /// builder field's root values (`page_root`, see
 /// `content::page_builder::page_root_values`), `None` when the item has no
-/// page builder content.
+/// page builder content. `language` is the language the page is rendered
+/// in: a Link to an item is shown at that language's alias when the target
+/// has one.
 pub(crate) async fn render_item_fields(
     state: &AppState,
     viewer: &UserContext,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    language: &str,
 ) -> (String, Vec<String>, Option<serde_json::Value>) {
     let mut children_html = String::new();
     let mut stylesheets: Vec<String> = Vec::new();
     let mut page_root: Option<serde_json::Value> = None;
+
+    // Every `/item/<uuid>` a Link field in `fields` names, resolved to its
+    // Live alias in one query, so a page with several links is not one round
+    // trip per link.
+    let link_sources: Vec<String> = fields
+        .as_object()
+        .map(|fields| {
+            content_type_fields
+                .iter()
+                .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
+                .filter_map(|f| fields.get(&f.field_name))
+                .flat_map(|v| crate::content::field_value::form_values(Some(v)))
+                .filter_map(|v| v.get("uri").and_then(|u| u.as_str()))
+                .filter(|uri| uri.starts_with("/item/"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let link_aliases = if link_sources.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        UrlAlias::canonical_aliases_for(
+            state.db(),
+            &link_sources,
+            crate::models::stage::LIVE_STAGE_ID,
+            language,
+        )
+        .await
+        .unwrap_or_default()
+    };
+
     if let Some(fields) = fields.as_object() {
         for (name, value) in fields {
             // A text field's format, stored beside it as `<name>_format`, is
             // part of that field and not a field of its own (B63).
             if is_text_format_key(content_type_fields, name) {
                 continue;
+            }
+
+            if let Some(field_def) = content_type_fields.iter().find(|f| f.field_name == *name) {
+                match &field_def.field_type {
+                    trovato_sdk::types::FieldType::Link => {
+                        let label = crate::content::revision_compare::field_label(
+                            content_type_fields,
+                            name,
+                        );
+                        let links: Vec<String> =
+                            crate::content::field_value::form_values(Some(value))
+                                .into_iter()
+                                .filter_map(|v| render_link_value(v, &link_aliases))
+                                .collect();
+                        if !links.is_empty() {
+                            children_html.push_str(&format!(
+                                "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
+                                html_escape(name),
+                                html_escape(&label),
+                                links.join(", ")
+                            ));
+                        }
+                        continue;
+                    }
+                    trovato_sdk::types::FieldType::List => {
+                        let label = crate::content::revision_compare::field_label(
+                            content_type_fields,
+                            name,
+                        );
+                        let text = crate::content::field_value::form_values(Some(value))
+                            .into_iter()
+                            .filter_map(|v| v.as_str())
+                            .map(|key| {
+                                crate::content::field_value::list_label_for(field_def, key)
+                                    .unwrap_or(key)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if !text.is_empty() {
+                            let filtered = FilterPipeline::for_format("plain_text").process(&text);
+                            children_html.push_str(&format!(
+                                "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
+                                html_escape(name),
+                                html_escape(&label),
+                                filtered
+                            ));
+                        }
+                        continue;
+                    }
+                    trovato_sdk::types::FieldType::Telephone => {
+                        let label = crate::content::revision_compare::field_label(
+                            content_type_fields,
+                            name,
+                        );
+                        let links: Vec<String> =
+                            crate::content::field_value::form_values(Some(value))
+                                .into_iter()
+                                .filter_map(render_telephone_value)
+                                .collect();
+                        if !links.is_empty() {
+                            children_html.push_str(&format!(
+                                "<div class=\"field field-{}\"><strong class=\"field__label\">{}:</strong> {}</div>",
+                                html_escape(name),
+                                html_escape(&label),
+                                links.join(", ")
+                            ));
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
             }
 
             // Blocks field: flat JSON array of {type, weight, data}
@@ -1139,6 +1260,65 @@ fn is_text_format_key(
                 )
         })
     })
+}
+
+/// The HTML one stored Link value renders as: an `<a>` tag when its `uri`
+/// still passes [`crate::content::field_value::is_valid_link_uri`] (a value written straight
+/// to the database, bypassing the check, renders as escaped text instead,
+/// never as an `href`), an item reference shown at its Live alias when it has
+/// one, and `target="_blank" rel="noopener noreferrer"` only when `new_tab`.
+fn render_link_value(
+    value: &serde_json::Value,
+    aliases: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let uri = value.get("uri").and_then(|v| v.as_str())?;
+    let title = value.get("title").and_then(|v| v.as_str()).unwrap_or(uri);
+    if !crate::content::field_value::is_valid_link_uri(uri) {
+        return Some(html_escape(title));
+    }
+    let href = aliases.get(uri).map_or(uri, String::as_str);
+    let new_tab = value
+        .get("new_tab")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let attrs = if new_tab {
+        " target=\"_blank\" rel=\"noopener noreferrer\""
+    } else {
+        ""
+    };
+    Some(format!(
+        "<a href=\"{}\"{attrs}>{}</a>",
+        html_escape(href),
+        html_escape(title)
+    ))
+}
+
+/// The HTML one stored Telephone value renders as: a `tel:` link to its
+/// `e164` form, or else, when it has none (a national number, entered with no
+/// country prefix), to the entered digits as they were dialled: a `+` is
+/// kept only when the entered value began with one, since prefixing a
+/// national number such as `0583 123456` with `+` would dial a different
+/// destination from the one shown.
+fn render_telephone_value(value: &serde_json::Value) -> Option<String> {
+    let entered = value.get("value").and_then(|v| v.as_str())?;
+    let href = value
+        .get("e164")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let plus = if entered.trim_start().starts_with('+') {
+                "+"
+            } else {
+                ""
+            };
+            let digits: String = entered.chars().filter(char::is_ascii_digit).collect();
+            format!("{plus}{digits}")
+        });
+    Some(format!(
+        "<a href=\"tel:{}\">{}</a>",
+        html_escape(&href),
+        html_escape(entered)
+    ))
 }
 
 /// Render the assistant launcher for every scope that applies to this item type.
@@ -1499,6 +1679,14 @@ async fn create_item(
         .await
         .map_err(|e| write_error(e, "create item"))?;
 
+    if let Some(mode) = request.comment_mode.as_deref() {
+        state
+            .items()
+            .set_comment_mode(item.id, mode, &user)
+            .await
+            .map_err(|e| write_error(e, "set item comment status"))?;
+    }
+
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
             .forms()
@@ -1836,6 +2024,14 @@ async fn update_item(
                 }
             }
 
+            if let Some(mode) = request.comment_mode.as_deref() {
+                state
+                    .items()
+                    .set_comment_mode(item.id, mode, &user)
+                    .await
+                    .map_err(|e| write_error(e, "set item comment status"))?;
+            }
+
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
                 state
                     .forms()
@@ -2081,8 +2277,14 @@ async fn preview_revision(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &viewer,
+        &revision.fields,
+        &content_type_fields,
+        &item.language,
+    )
+    .await;
     let authors = revision_authors(&state, &revisions).await;
 
     let mut context = tera::Context::new();
@@ -2164,8 +2366,14 @@ async fn latest_version(
             .collect();
         fields.retain(|name, _| visible.contains(name));
     }
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &viewer,
+        &revision.fields,
+        &content_type_fields,
+        &item.language,
+    )
+    .await;
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
     let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
         revision.moderation_state.as_deref(),
@@ -2728,6 +2936,29 @@ mod api_gate_tests {
                 .into_response()
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_telephone_value;
+    use serde_json::json;
+
+    #[test]
+    fn a_telephone_dials_its_e164_form_when_it_has_one() {
+        assert_eq!(
+            render_telephone_value(&json!({"value": "+39 0583 123456", "e164": "+390583123456"}))
+                .as_deref(),
+            Some("<a href=\"tel:+390583123456\">+39 0583 123456</a>")
+        );
+    }
+
+    #[test]
+    fn a_national_telephone_dials_its_digits_without_a_country_prefix() {
+        assert_eq!(
+            render_telephone_value(&json!({"value": "0583 123456"})).as_deref(),
+            Some("<a href=\"tel:0583123456\">0583 123456</a>")
         );
     }
 }

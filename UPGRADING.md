@@ -98,6 +98,100 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### `Link`, `List` and `Telephone` field kinds
+
+**Who is affected:** a plugin that matches on `FieldType`.
+
+**What changed.** **API change:** `trovato_sdk::types::FieldType` has three new
+variants: `Link` (a hyperlink, stored as `{"uri", "title"?, "new_tab"?}`, its
+`uri` an absolute `http`/`https` URL or a local path, `title` omitted when
+empty and `new_tab` omitted when false), `List` (one choice from a fixed set,
+stored as the chosen key, with the allowed keys and labels in
+`FieldDefinition::settings.allowed_values`, built with the new
+`FieldDefinition::allowed_values(&[(key, label), ...])`), and `Telephone` (a
+phone number, stored as `{"value": "<as entered>", "e164": "+<digits>"?}`, its
+`e164` filled in on write when the number has a recognisable country prefix).
+As with `CategoryReference` in 0.105, this is additive: `FieldType` was already
+`#[non_exhaustive]`, so a plugin with an exhaustive `match` on it was already
+impossible to compile against this SDK, and stays that way; a plugin that only
+constructs field types, or already has a `_` arm, is unaffected.
+
+Every write path checks the three kinds the same way: the admin form, the item
+API, `save-item`, `config import` and `trovato import` all refuse a `Link`
+whose `uri` is not an absolute `http`/`https` URL or a local path (a
+`javascript:`, `data:`, `mailto:` or protocol-relative `//host` value among
+them), a `List` value that is not one of the field's allowed keys, and a
+`Telephone` value with any character other than digits, spaces and
+`+ ( ) - . /`. The item page renders a `Link` as an anchor (its scheme
+re-checked at render, never trusted from storage), a `List` as its label, and
+a `Telephone` as a `tel:` link; both search backends index a `Link`'s title and
+a `List` value's label, never a `Link`'s `uri` or a `Telephone` number. Gather
+can filter on a `List` field: a single value field compares by key with
+`equals`, a multi value field matches with the existing JSONB array
+containment condition, and an exposed filter on a `List` field, left at its
+default widget, renders as a select of the field's allowed values rather than
+a free text box.
+
+`item_search_vector` is replaced by a migration that adds these two kinds to
+what it indexes; no reindex is needed, since no field could hold either kind
+before this release.
+
+**How to find out.** Nothing to look for: `FieldType` is `#[non_exhaustive]`,
+so every match on it outside the SDK already has a `_` arm and compiles
+unchanged. A plugin that wants to handle the three new kinds itself, rather
+than let them fall into that arm, finds its matches with
+`grep -rn "FieldType::" src` in its own source.
+
+### An operator can let one plugin reach one private destination over HTTP
+
+**Who is affected:** nobody, unless you set the new `PLUGIN_HTTP_PRIVATE_ALLOW`
+server setting yourself.
+
+**What changed.** A plugin's outbound HTTP has always refused a private or
+loopback destination (the SSRF fence), with no override. A new setting,
+`PLUGIN_HTTP_PRIVATE_ALLOW`, lets an operator name one plugin, one
+private/loopback destination and one port it may reach, for example a
+self-hosted Varnish cache a purge plugin needs to reach. It is empty by
+default, which is exactly today's behaviour: no plugin reaches a private or
+loopback address, and nothing changes unless you set it. See
+[docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins)
+for the syntax and what still can never be reached this way.
+
+**How to find out.** You are unaffected unless `PLUGIN_HTTP_PRIVATE_ALLOW` is
+set in your environment.
+
+### An item's own comment override; `set item comment status` is a new permission
+
+**Who is affected:** an operator who wants a non administrator to close or
+hide comments on individual items; a plugin that reads or writes items through
+`get-item` or `save-item`.
+
+**What changed.** `item.comment_mode` is a new, nullable column: `NULL` is
+`inherit` (use the content type's own `comment_mode` setting, B159), the only
+value any existing item holds, so nothing about an existing item's comments
+changes. A non null value, `open`, `closed` or `hidden`, wins over the type's
+setting for that item alone, resolved by one function
+(`content::comment_settings::effective_mode`) that every comment surface now
+reads through: the item page's thread, every write route (the form and the
+JSON API, replies included), the comment listing API and the search index.
+
+The item form shows a "Comments" control to a holder of the new permission
+`set item comment status`, granted to no role by migration; an administrator
+holds it implicitly, as every permission does. A site that wants an editor to
+set it on their own items grants the permission to that editor's role.
+
+`get-item` and `save-item` carry `comment_mode` the same way they carry every
+other item field, so a plugin can read and set it. `trovato import`'s `item`
+record takes a `comment_mode` key too, so a site migrated from Drupal 6
+carries `node.comment` across: `0` (disabled) maps to `hidden`, `1` (read
+only) to `closed`, `2` (read and write) to `open`.
+
+**How to find out.** Nothing to check before upgrading: the column is
+nullable with no default read by any released code, so every existing item
+answers `inherit` and behaves exactly as it did. After upgrading, grant
+`set item comment status` to any role other than an administrator that should
+be able to use the new control.
+
 ### Search needs `access content` and counts only what it shows
 
 **Who is affected:** visitors holding `search content` without
@@ -170,6 +264,37 @@ comment is still dropped regardless of its property. A site that relied on
 `full_html` silently stripping this markup, or that added its own `| safe`
 to work around the stripping, should review stored content for anything
 that now renders differently.
+
+### `SERVE_UNMANAGED_FILES`, for a ported or hosted site
+
+**Who is affected:** nobody by default. A site migrated from another CMS, or
+any site whose files directory or bucket can hold an object with no
+`file_managed` row, should read this and set `SERVE_UNMANAGED_FILES=false`.
+
+**What changed.** A new setting, `SERVE_UNMANAGED_FILES` (`true` or `false`,
+default `true`). `/files/` and an image style derivative have always served a
+stored path with no `file_managed` row as a plain file (an "unmanaged" path),
+which is fine on a site where every file arrived through an upload or
+`trovato import`'s `file` record. It is not fine on a site ported from
+another CMS: a migration copies files into the store before the importer
+ever runs, and until every one of them has a `file` record, an unregistered
+file (a Drupal `private://` file, for instance) is world readable through the
+plain file route. Setting `SERVE_UNMANAGED_FILES=false` makes a path with no
+row `404`, before storage is ever read, instead. Set it back to `true` only
+once every migrated file has been imported. The default keeps every existing
+site serving exactly as it does today.
+
+`trovato import`'s `file` record (B184) now reads, measures and validates the
+file it registers through the site's own file store (`FileStorage::read`)
+rather than the local filesystem directly, so it also works on a site with
+`FILE_STORAGE=s3`. The record's input contract (a relative path, no `..`, no
+absolute path) and the row it writes are unchanged; on a local directory the
+same symlink containment check runs as before.
+
+**How to find out.** If your site was migrated from another CMS, or you are
+not certain every file in the store has a `file` record, set
+`SERVE_UNMANAGED_FILES=false` after the import finishes. The status report's
+file system section shows the setting's current value.
 
 ### `AdminNavDefinition` is `#[non_exhaustive]`, with a new `keywords` field
 

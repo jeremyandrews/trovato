@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::field_value;
 use super::field_values;
 use super::file_refs::{self, FileReferences};
 use super::moderation;
@@ -376,6 +377,14 @@ pub const USE_STAGES: &str = "use stages";
 /// site imported from Drupal keeps it on the roles that held it there.
 pub const VIEW_OWN_UNPUBLISHED: &str = "view own unpublished content";
 
+/// The permission that lets a user set an item's own comment override —
+/// `inherit`, `open`, `closed` or `hidden` — whatever its content type's
+/// comment setting is (B239). The type's own setting is behind `administer
+/// site`, which does not fit a day to day editor; this is the narrower
+/// permission `trovato_comments` declares for just this. Granted by no
+/// migration; an administrator holds it implicitly.
+pub const SET_ITEM_COMMENT_STATUS: &str = "set item comment status";
+
 /// The permission [`ItemService::check_access`]'s published fast-path reads:
 /// without it, nothing is shown to a viewer by that path at all. Named here so
 /// [`ItemService::search_visibility`] can ask for it under its own name rather
@@ -418,6 +427,9 @@ pub enum WriteDenied {
         /// The state the write asked for.
         to: String,
     },
+    /// The write would change the item's own comment override, and the user
+    /// does not hold [`SET_ITEM_COMMENT_STATUS`].
+    CommentMode,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -445,6 +457,10 @@ impl std::fmt::Display for WriteDenied {
                 "you may not move this item from {} to {}",
                 moderation::label(from),
                 moderation::label(to)
+            ),
+            Self::CommentMode => write!(
+                f,
+                "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
             ),
         }
     }
@@ -945,12 +961,12 @@ impl ItemService {
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
-        // The field values pass the one check every write runs, then the
-        // files the item will reference: any it may not attach refuse the
-        // write, and the rest are indexed and promoted in the item's own
-        // transaction.
+        // The field values are put in their canonical shape and pass the one
+        // check every write runs, then the files the item will reference: any
+        // it may not attach refuse the write, and the rest are indexed and
+        // promoted in the item's own transaction.
         let refs = self
-            .checked_file_references(&input.item_type, input.fields.as_ref(), None)
+            .checked_file_references(&input.item_type, input.fields.as_mut(), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -1004,7 +1020,7 @@ impl ItemService {
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
-        fields: &serde_json::Value,
+        fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         self.validate_page_builder_fields(item_type, Some(fields), previous)
@@ -1750,7 +1766,7 @@ impl ItemService {
         // A write that replaces `fields` has its changed values checked and
         // replaces the item's file references, in the same transaction; one
         // that leaves `fields` alone leaves them.
-        let refs = match input.fields.as_ref() {
+        let refs = match input.fields.as_mut() {
             Some(fields) => {
                 let refs = self
                     .checked_file_references(
@@ -2023,15 +2039,18 @@ impl ItemService {
     }
 
     /// The files `fields` references, for an item of `item_type`, after its
-    /// values pass the one field value check ([`field_values`]): `Err` carrying
-    /// [`field_values::InvalidFieldValues`] when they do not. `previous` is the stored field
-    /// map on an update or revert; a field the write leaves as it was is not
-    /// judged again. One read of the type's field definitions serves both, and
-    /// the tags the write names are looked up in one query. See [`file_refs`].
+    /// values are put in their canonical shape
+    /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
+    /// Link without its empty members) and pass the one field value check
+    /// ([`field_values`]): `Err` carrying [`field_values::InvalidFieldValues`]
+    /// when they do not. `previous` is the stored field map on an update or
+    /// revert; a field the write leaves as it was is not judged again. One
+    /// read of the type's field definitions serves all three, and the tags the
+    /// write names are looked up in one query. See [`file_refs`].
     async fn checked_file_references(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         let Some(fields) = fields else {
@@ -2039,6 +2058,8 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        field_value::canonicalize_field_values(fields, &definitions, previous);
+        let fields = &*fields;
         field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
@@ -3067,6 +3088,59 @@ impl ItemService {
         }
     }
 
+    /// Decide whether a write may set an item's own comment override
+    /// (B239). Only a holder of [`SET_ITEM_COMMENT_STATUS`] (or the
+    /// background principal) may; unlike [`Self::gate_promotion`] this asks
+    /// nothing about what changed, because [`Self::set_comment_mode`] is
+    /// only ever called when the caller is asking to change it.
+    pub fn gate_comment_mode(user: &UserContext) -> Result<(), WriteDenied> {
+        if user.is_background() || user.can(SET_ITEM_COMMENT_STATUS) {
+            Ok(())
+        } else {
+            Err(WriteDenied::CommentMode)
+        }
+    }
+
+    /// Set `id`'s own comment override: `"open"`, `"closed"`, `"hidden"`, or
+    /// anything else (including `"inherit"`) to clear it back to the type's
+    /// own setting (B239). `Ok(None)` when no item answers `id`; the write
+    /// gate is [`Self::gate_comment_mode`], checked after the ordinary edit
+    /// access gate every other item write checks first.
+    ///
+    /// Not a revisioned write, as `promote` and `sticky` are not: it does not
+    /// fire `tap_item_presave` or `tap_item_update`, and it is not recorded as
+    /// a new revision.
+    pub async fn set_comment_mode(
+        &self,
+        id: Uuid,
+        requested: &str,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let Some(existing) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if !self.check_access(&existing, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        Self::gate_comment_mode(user)?;
+        let normalized = match requested {
+            "open" => Some("open"),
+            "closed" => Some("closed"),
+            "hidden" => Some("hidden"),
+            _ => None,
+        };
+        Item::set_comment_mode(&self.inner.pool, id, normalized).await?;
+        self.invalidate(id);
+        self.audit(
+            "update",
+            id,
+            Some(user),
+            serde_json::json!({ "comment_mode": normalized }),
+        )
+        .await;
+        self.load(id).await
+    }
+
     /// Flush this server's field-access decision cache (design amendment α).
     ///
     /// What another server's `FieldAccess` bump does here. The writing server
@@ -3260,7 +3334,7 @@ impl ItemService {
         );
         sqlx::query_as::<_, Item>(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
              FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1 ORDER BY title LIMIT $3",
         )
         .bind(item_type)
@@ -3669,6 +3743,7 @@ mod tests {
             language: "en".to_string(),
             item_group_id: Uuid::nil(),
             retention_days: None,
+            comment_mode: None,
         }
     }
 

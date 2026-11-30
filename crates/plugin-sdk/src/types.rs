@@ -77,6 +77,15 @@ pub struct Item {
     /// language-specific behavior.
     #[serde(default)]
     pub language: Option<String>,
+
+    /// This item's own override of its content type's comment setting
+    /// (B239): `None` for `inherit` (use the type's own setting, what every
+    /// item holds before this), `Some("open" | "closed" | "hidden")` to win
+    /// over it for this item alone. Read from `get-item`; a `save-item` that
+    /// sets `"comment_mode"` applies it the same way the item routes do,
+    /// through `ItemService::set_comment_mode`, gated the same way.
+    #[serde(default)]
+    pub comment_mode: Option<String>,
 }
 
 impl Item {
@@ -269,6 +278,38 @@ pub enum FieldType {
     /// Added in 0.105 (B72). Additive: a plugin that matches on `FieldType`
     /// needs a `_` arm or this one.
     CategoryReference(String),
+    /// A hyperlink: a URI with an optional title and an optional "open in a
+    /// new tab" flag.
+    ///
+    /// Storage format: `{"uri": "<url>", "title": "<text>", "new_tab": true}`,
+    /// `title` omitted when empty and `new_tab` omitted when false. `uri` is
+    /// either an absolute `http`/`https` URL with a host, or a local path
+    /// (`/item/<uuid>` included).
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    Link,
+    /// A single choice from a fixed list of values, named by its key.
+    ///
+    /// Storage format: the chosen key as a JSON string. The allowed choices
+    /// live in `FieldDefinition::settings.allowed_values`, an ordered array of
+    /// `{"key": "...", "label": "..."}` (see
+    /// [`FieldDefinition::allowed_values`]). Single or multiple values is the
+    /// field's ordinary `cardinality`.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    List,
+    /// A telephone number, as entered, with an E.164 form when one could be
+    /// derived from it.
+    ///
+    /// Storage format: `{"value": "<as entered, trimmed>", "e164":
+    /// "+<digits>"}`, `e164` omitted when the number has no recognisable
+    /// country prefix.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    Telephone,
 }
 
 /// A content type definition returned by `tap_item_info`.
@@ -370,6 +411,23 @@ impl FieldDefinition {
 
     pub fn cardinality(mut self, n: i32) -> Self {
         self.cardinality = n;
+        self
+    }
+
+    /// The choices a `List` field offers, stored as `settings.allowed_values`:
+    /// an ordered array of `{"key": "...", "label": "..."}`, in the order
+    /// given.
+    pub fn allowed_values(mut self, values: &[(&str, &str)]) -> Self {
+        if !self.settings.is_object() {
+            self.settings = serde_json::Value::Object(Default::default());
+        }
+        if let Some(settings) = self.settings.as_object_mut() {
+            let values: Vec<serde_json::Value> = values
+                .iter()
+                .map(|(key, label)| serde_json::json!({ "key": key, "label": label }))
+                .collect();
+            settings.insert("allowed_values".into(), serde_json::Value::Array(values));
+        }
         self
     }
 }
@@ -2570,6 +2628,36 @@ impl VocabularyOwnerAccess {
     }
 }
 
+/// The JWS header fields a plugin may set when calling
+/// [`crate::host::crypto_sign_jwt_es256`] (B273).
+///
+/// `alg` is not here: the host always sets it to `ES256` and refuses to sign
+/// if the raw header JSON names anything else.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JwtHeader {
+    /// The JWS type, e.g. `"JWT"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
+    /// Key id, naming which of the operator's keys signed this JWT to a
+    /// verifier — APNs requires this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// Content type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cty: Option<String>,
+}
+
+impl JwtHeader {
+    /// A header naming only `kid`, the common case (APNs and similar
+    /// provider tokens).
+    pub fn with_kid(kid: impl Into<String>) -> Self {
+        Self {
+            kid: Some(kid.into()),
+            ..Self::default()
+        }
+    }
+}
+
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2599,10 +2687,16 @@ mod tests {
                 | FieldType::Email
                 | FieldType::Compound { .. }
                 | FieldType::Blocks
-                | FieldType::PageBuilder => {}
+                | FieldType::PageBuilder
+                | FieldType::Link
+                | FieldType::List
+                | FieldType::Telephone => {}
             }
         }
         handled(&FieldType::CategoryReference("topics".into()));
+        handled(&FieldType::Link);
+        handled(&FieldType::List);
+        handled(&FieldType::Telephone);
     }
 
     #[test]

@@ -911,6 +911,11 @@ struct WidgetPreloadData {
     category_options: HashMap<String, Vec<TagWithDepth>>,
     /// Distinct values for `DynamicOptions` widgets, keyed by source field path.
     dynamic_options: HashMap<String, Vec<String>>,
+    /// A `List` field's allowed values (key, label), keyed by the filter's
+    /// field path (`fields.<name>`), for a `Text` (the default) widget on a
+    /// `List` field of the query's `item_type`: no new `ExposedWidget`
+    /// variant, the field's own type decides the control.
+    list_options: HashMap<String, Vec<(String, String)>>,
 }
 
 /// Pre-fetch all widget data required by the exposed filters of `query`.
@@ -931,9 +936,34 @@ async fn preload_widget_data(
     let all_exposed = &query.definition.filters;
     let mut category_options: HashMap<String, Vec<TagWithDepth>> = HashMap::new();
     let mut dynamic_options: HashMap<String, Vec<String>> = HashMap::new();
+    let mut list_options: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // The type's definition, read once for every exposed field filter and
+    // only when there is one.
+    let content_type = query
+        .definition
+        .filters
+        .iter()
+        .any(|f| f.exposed && f.field.starts_with("fields."))
+        .then(|| state.content_types().get(item_type))
+        .flatten();
 
     for filter in query.definition.filters.iter().filter(|f| f.exposed) {
         match &filter.widget {
+            ExposedWidget::Text => {
+                if let Some(field_name) = filter.field.strip_prefix("fields.")
+                    && let Some(content_type) = content_type.as_ref()
+                    && let Some(def) = content_type
+                        .fields
+                        .iter()
+                        .find(|f| f.field_name == field_name)
+                    && matches!(def.field_type, trovato_sdk::types::FieldType::List)
+                {
+                    list_options.insert(
+                        filter.field.clone(),
+                        crate::content::field_value::list_options(&def.settings),
+                    );
+                }
+            }
             ExposedWidget::CategorySelect { category } => {
                 if !category_options.contains_key(category) {
                     // No options from a vocabulary the viewer may not read
@@ -1021,13 +1051,14 @@ async fn preload_widget_data(
                     dynamic_options.insert(source_field.clone(), values);
                 }
             }
-            ExposedWidget::Text | ExposedWidget::Boolean => {}
+            ExposedWidget::Boolean => {}
         }
     }
 
     WidgetPreloadData {
         category_options,
         dynamic_options,
+        list_options,
     }
 }
 
@@ -1214,11 +1245,22 @@ fn collect_exposed_filters(
                         "is_autocomplete": is_autocomplete,
                     })
                 }
-                ExposedWidget::Text => serde_json::json!({
-                    "field": f.field,
-                    "label": label,
-                    "widget_type": "text",
-                }),
+                ExposedWidget::Text => match preload.list_options.get(&f.field) {
+                    Some(options) => serde_json::json!({
+                        "field": f.field,
+                        "label": label,
+                        "widget_type": "list_select",
+                        "options": options
+                            .iter()
+                            .map(|(key, label)| serde_json::json!({ "value": key, "label": label }))
+                            .collect::<Vec<_>>(),
+                    }),
+                    None => serde_json::json!({
+                        "field": f.field,
+                        "label": label,
+                        "widget_type": "text",
+                    }),
+                },
             }
         })
         .collect()
@@ -1240,9 +1282,10 @@ const EXPOSED_FILTER_SUBMIT: &str = "op";
 /// A boolean filter is a select of Yes and No; a category select lists the
 /// category's terms indented by depth; dynamic options are a select up to
 /// their threshold and, above it, a text field the browser completes from a
-/// datalist of the values; a text filter is a text field. Each field is
-/// named for its filter, so the query string the form sends is the one the
-/// gather reads.
+/// datalist of the values; a text filter on a `List` field is a select of its
+/// allowed values (labels shown, keys submitted, B302); any other text filter
+/// is a text field. Each field is named for its filter, so the query string
+/// the form sends is the one the gather reads.
 fn exposed_filter_form(
     query: &GatherQuery,
     filter_values: &HashMap<String, String>,
@@ -1320,7 +1363,20 @@ fn exposed_filter_form(
                         .placeholder("Any")
                 }
             }
-            ExposedWidget::Text => FormElement::textfield(),
+            // A List field left at the default Text widget: a select of its
+            // allowed values (labels shown, keys submitted) rather than a
+            // free text box, the same accommodation `CategorySelect` and
+            // `DynamicOptions` get above (B302).
+            ExposedWidget::Text => match preload.list_options.get(&filter.field) {
+                Some(options) => FormElement::select(
+                    options
+                        .iter()
+                        .map(|(key, label)| (key.clone(), label.clone()))
+                        .collect(),
+                )
+                .placeholder("Any"),
+                None => FormElement::textfield(),
+            },
         };
         form = form.element(
             filter.field.clone(),
@@ -1621,6 +1677,7 @@ mod widget_tests {
         WidgetPreloadData {
             category_options: HashMap::new(),
             dynamic_options: HashMap::new(),
+            list_options: HashMap::new(),
         }
     }
 
