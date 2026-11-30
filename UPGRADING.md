@@ -98,6 +98,56 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### A site's own comment template: `csrf_token` and `_csrf` are deprecated
+
+**Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides
+`elements/comments.html` and draws its own comment form.
+
+**What changed.** When the comment form moved onto the form pipeline (B83) in
+this release, the thread context stopped carrying `csrf_token` and gained
+`comment_form`, the stock form already rendered; and the comment submit route
+stopped accepting a form encoded post whose token is in `_csrf`, wanting the
+pipeline's `_token` with its `_form_build_id`. A site template printing
+`{{ csrf_token }}` then failed to render for every signed in viewer allowed to
+post, and the thread disappeared for them while anonymous readers still saw
+it. Both names are back, as deprecated aliases, for one release:
+
+- `csrf_token` in the `elements/comments.html` context holds the comment
+  form's own `_token`. It is not a second token: posting either one spends
+  it.
+- The comment submit route (`POST /api/v1/item/{id}/comments`, and only that
+  route) accepts the token in a `_csrf` field when the post has no `_token`,
+  checked exactly as `_token` is: single use, tied to the session, an hour
+  long, and a missing or wrong value refused.
+
+A `_csrf` post without a `_form_build_id` (as a hand written form has) has
+no saved form state: a
+plugin's `tap_form_validate` and `tap_form_submit` see it as the stock
+`comment_form` with the stock fields, and a field a plugin added through
+`tap_form_alter` (which the hand written form does not draw anyway) is not
+passed on. A `_csrf` post that does carry a `_form_build_id` is checked by
+the pipeline exactly as a `_token` post is, saved state included. Another
+reason to move to `comment_form`.
+
+Both are removed in **0.107.0**. Instead, print the stock form with
+`{{ comment_form | safe }}`, which carries `_token` and `_form_build_id` and
+reaches plugins' `tap_form_alter`; or, for a form of your own, post the
+pipeline's `_token` and `_form_build_id` from it.
+
+A comment template that fails to render is no longer silent either: the site
+log gets an `error` line naming the template and Tera's message (once per
+template per process), and a viewer holding `administer site` sees "This
+site's comment template failed to render" in the thread's place. Everyone
+else sees the page without the thread, as before.
+
+The variables `elements/comments.html` is given are listed in
+`docs/tutorial/part-03-look-and-feel.md`, under "The comment thread", and a
+test fails if one is removed.
+
+**How to find out.** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
+finds a template using either name. Replace the hand written form with
+`{{ comment_form | safe }}` before upgrading to 0.107.0.
+
 ### `Link`, `List` and `Telephone` field kinds
 
 **Who is affected:** a plugin that matches on `FieldType`.
