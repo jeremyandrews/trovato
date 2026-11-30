@@ -192,13 +192,16 @@ A `moderation.workflows` value is checked twice, as the stage workflow's
 value is:
 
 - **`content::moderation::problems`**, the value's own rules: a transition
-  naming a state the workflow does not have; a workflow with no published
-  state; a `default_state` that is not one of its states; a state id longer
-  than 32 characters or not matching `^[a-z][a-z0-9_]*$`; a published state
-  that is not also a default-revision state; the same state id meaning
-  something different (a different `published` or `default_revision`) in two
-  workflows of the same value, since the moderated list and the dashboard
-  resolve a row's label by id alone, with no workflow attached.
+  naming a state the workflow does not have; a transition with no `from`
+  state at all (unreachable from anywhere, so never anything but dead
+  configuration); two states, two transitions or two workflows sharing an id;
+  a workflow with no published state; a `default_state` that is not one of
+  its states; a state id longer than 32 characters or not matching
+  `^[a-z][a-z0-9_]*$`; a published state that is not also a default-revision
+  state; the same state id meaning something different (a different
+  `published` or `default_revision`) in two workflows of the same value,
+  since the moderated list and the dashboard resolve a row's label by id
+  alone, with no workflow attached.
 - **`config_storage::yaml::validate_moderation_workflows`**, what needs the
   database and the rest of the import set: a content type, stored or
   arriving in the same import, naming a workflow that is in neither the
