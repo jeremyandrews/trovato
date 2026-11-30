@@ -292,8 +292,9 @@ pub async fn clear_resolved(pool: &PgPool, redirects_enabled: bool) -> Result<u6
     let mut removed = sqlx::query(
         "DELETE FROM not_found_log n WHERE EXISTS ( \
             SELECT 1 FROM url_alias a \
-            WHERE a.stage_id = 'live' AND a.alias = n.path AND a.language = n.language)",
+            WHERE a.stage_id = $1 AND a.alias = n.path AND a.language = n.language)",
     )
+    .bind(crate::models::stage::LIVE_STAGE_ID)
     .execute(pool)
     .await?
     .rows_affected();

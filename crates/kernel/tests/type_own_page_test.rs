@@ -373,8 +373,12 @@ fn config_export_and_import_carry_has_page() {
             "the exported type file carries has_page: {contents}"
         );
 
-        // Flip it back on in the database, then import the exported file: the
-        // import must restore has_page: false from the file, round-tripping.
+        // Flip it back on in the database, then import just this one type's
+        // exported file: the whole export directory also holds every item and
+        // translation in this shared test database, which a full import would
+        // try to replay and which is not this test's business. A second,
+        // smaller directory holding only the type's own file proves the
+        // round trip without touching anything else.
         app.state
             .content_types()
             .replace(
@@ -387,15 +391,22 @@ fn config_export_and_import_carry_has_page() {
             .expect("flip has_page back on");
         assert!(app.state.content_types().has_page(&item_type));
 
-        let import_result =
-            trovato_kernel::config_storage::yaml::import_config(
-                app.config_storage().as_ref(),
-                &app.db,
-                &dir,
-                false,
-            )
-            .await;
+        let only_type_dir = std::env::temp_dir().join(format!(
+            "trovato_b306_has_page_import_{}",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(&only_type_dir).unwrap();
+        std::fs::copy(&type_file, only_type_dir.join(type_file.file_name().unwrap())).unwrap();
         std::fs::remove_dir_all(&dir).ok();
+
+        let import_result = trovato_kernel::config_storage::yaml::import_config(
+            app.config_storage().as_ref(),
+            &app.db,
+            &only_type_dir,
+            false,
+        )
+        .await;
+        std::fs::remove_dir_all(&only_type_dir).ok();
         import_result.expect("import must succeed");
 
         let settings: serde_json::Value =

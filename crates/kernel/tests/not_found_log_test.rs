@@ -93,8 +93,11 @@ fn a_404_is_recorded_with_its_path_language_and_referrer() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
-        let written = app.state.not_found_log().flush_for_test(&app.db).await;
-        assert_eq!(written, 1);
+        // `flush_for_test` drains the one shared channel every test in this
+        // binary records to, so its count can include another test's hit in
+        // flight at the same moment: assert on this test's own row, read back
+        // by its own unique path, not on the global drain count.
+        app.state.not_found_log().flush_for_test(&app.db).await;
 
         let (hits, first_seen, last_seen, referrer) = row(app, &path, "en")
             .await
@@ -205,11 +208,12 @@ fn the_report_lists_entries_and_is_gated() {
                 &cookies,
             )
             .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .unwrap();
-        let html = String::from_utf8_lossy(&bytes);
+        let html = String::from_utf8_lossy(&bytes).replace("&#x2F;", "/");
+        assert_eq!(status, StatusCode::OK, "body: {html}");
         assert!(html.contains(&path), "the report lists the path: {html}");
 
         let (_, no_perm_cookies) = user_holding(app, "b306reportdenied", &[]).await;
@@ -376,9 +380,10 @@ fn clear_resolved_removes_entries_a_live_alias_or_item_now_answers_for() {
         .unwrap();
         sqlx::query(
             "INSERT INTO url_alias (source, alias, language, stage_id, created) \
-             VALUES ('/item/does-not-matter', $1, 'en', 'live', 0)",
+             VALUES ('/item/does-not-matter', $1, 'en', $2, 0)",
         )
         .bind(&alias_path)
+        .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
         .execute(&app.db)
         .await
         .unwrap();

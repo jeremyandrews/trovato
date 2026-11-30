@@ -11,8 +11,6 @@
 {% endblock page_actions %}
 
 {% block content %}
-{{ list::sort_form(list=list, action="/admin/reports/page-not-found") }}
-
 {% if entries %}
 <div class="admin-card">
     {{ list::count(list=list) }}

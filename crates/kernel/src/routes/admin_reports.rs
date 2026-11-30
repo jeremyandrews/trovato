@@ -631,7 +631,7 @@ async fn log_report(
 
 /// The report's sortable columns: key and SQL.
 const NOT_FOUND_SORTS: &[(&str, &str)] = &[
-    ("hits", "hits DESC"),
+    ("hits", "hits"),
     ("first_seen", "first_seen"),
     ("last_seen", "last_seen"),
 ];
