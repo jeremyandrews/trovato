@@ -806,7 +806,7 @@ async fn save_page_not_found_settings(
         ));
     }
 
-    match super::admin_form::check(
+    let form_state = match super::admin_form::check(
         &state,
         &session,
         &user,
@@ -816,7 +816,7 @@ async fn save_page_not_found_settings(
     )
     .await
     {
-        Ok(()) => {}
+        Ok(form_state) => form_state,
         Err(Ok(errors)) => {
             let current = crate::middleware::not_found_log::NotFoundLogSettings {
                 enabled: posted.contains("enabled"),
@@ -834,7 +834,7 @@ async fn save_page_not_found_settings(
             return render_not_found_settings(&state, &session, &user, &current, &errors).await;
         }
         Err(Err(response)) => return response,
-    }
+    };
 
     let settings = crate::middleware::not_found_log::NotFoundLogSettings {
         enabled: posted.contains("enabled"),
@@ -864,6 +864,7 @@ async fn save_page_not_found_settings(
     // server (this one included) picks up within `cache::generation::SETTLE`;
     // reload this server's copy at once so the save is visible immediately.
     state.not_found_log().reload_settings(state.db()).await;
+    super::admin_form::submitted(&state, &user, &form_state, &posted).await;
 
     tracing::info!(
         log_type = "config",
