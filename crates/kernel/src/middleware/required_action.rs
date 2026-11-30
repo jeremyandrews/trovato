@@ -5,8 +5,12 @@
 //! (`routes::auth::flag_password_change_if_expired` for the one flag that
 //! exists); this layer refuses every other request until the page that
 //! clears it is visited. One flag today; a second (say, enrolling a second
-//! factor) is one more entry in [`REQUIRED_ACTIONS`] plus whatever sets it —
-//! this layer does not change.
+//! factor) is one more entry in `REQUIRED_ACTIONS` plus whatever sets it,
+//! with this layer unchanged.
+//!
+//! Each action's own view and submit page are exempt only from that
+//! action's own check, so two actions flagged at once need one that clears
+//! before the other's pages open up; with one flag today that never arises.
 //!
 //! Sits after the session layer and both authentication layers
 //! (`authenticate_bearer_token`, `authenticate_api_token`): a request a
@@ -28,21 +32,28 @@ use crate::error::AppError;
 /// the account expired; cleared once the password change succeeds.
 pub const SESSION_PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
 
-/// One required action: a session flag, the paths a request may still reach
-/// while it is set (the page that shows the form and the one it submits to),
-/// and where a browser elsewhere is sent.
+/// One required action: a session flag, the one page that may still be
+/// `GET` (the page that shows the form, also where a browser elsewhere is
+/// sent) and the one that may still be `POST` (what the form submits to).
+///
+/// Exempting a *page* rather than a *path* matters here: `/user/profile` is
+/// also the full profile editor (name, mail, timezone), reachable by `POST`.
+/// Exempting that `POST` too would let a flagged session go on changing
+/// everything else about the account while never clearing the flag, so only
+/// the `GET` of `/user/profile` is let through; the `POST` that actually
+/// clears the flag goes to the different address `/user/password`.
 struct RequiredAction {
     key: &'static str,
-    pages: &'static [&'static str],
-    redirect_to: &'static str,
+    view_page: &'static str,
+    submit_page: &'static str,
     message: &'static str,
 }
 
 /// Every required action this layer enforces.
 const REQUIRED_ACTIONS: &[RequiredAction] = &[RequiredAction {
     key: SESSION_PASSWORD_CHANGE_REQUIRED,
-    pages: &["/user/profile", "/user/password"],
-    redirect_to: "/user/profile",
+    view_page: "/user/profile",
+    submit_page: "/user/password",
     message: "Your password has expired and must be changed before you can continue.",
 }];
 
@@ -71,7 +82,9 @@ pub async fn enforce_required_actions(
             .ok()
             .flatten()
             .unwrap_or(false);
-        if set && !action.pages.contains(&path.as_str()) {
+        let exempt = (method == Method::GET && path == action.view_page)
+            || (method == Method::POST && path == action.submit_page);
+        if set && !exempt {
             return refusal(&path, request.headers(), action);
         }
     }
@@ -83,13 +96,13 @@ pub async fn enforce_required_actions(
 /// everyone else, including every `/api` caller whatever it sent as `Accept`.
 fn refusal(path: &str, headers: &HeaderMap, action: &RequiredAction) -> Response {
     if !path.starts_with("/api") && wants_html(headers) {
-        Redirect::to(action.redirect_to).into_response()
+        Redirect::to(action.view_page).into_response()
     } else {
         AppError::forbidden(action.message).into_response()
     }
 }
 
-/// Whether the request's `Accept` names `text/html` — a browser, as
+/// Whether the request's `Accept` names `text/html`, a browser, as
 /// `middleware::error_page` asks the same question.
 fn wants_html(headers: &HeaderMap) -> bool {
     headers

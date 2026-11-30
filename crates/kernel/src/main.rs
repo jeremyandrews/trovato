@@ -422,7 +422,8 @@ enum UserAction {
     ResetPassword {
         /// Username.
         username: String,
-        /// New password (min 12 characters). If omitted, reads from stdin.
+        /// New password (checked against the site's password policy). If
+        /// omitted, reads from stdin.
         password: Option<String>,
     },
     /// Give a user a role.

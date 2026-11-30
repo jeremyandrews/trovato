@@ -420,6 +420,18 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
             "the password change form is on the page"
         );
 
+        // `/user/profile` is exempt for `GET` (the page above), not for
+        // `POST`: that address is also the full profile editor, and letting
+        // it through would let a flagged session go on changing its name,
+        // mail and timezone without ever clearing the flag.
+        let edit_body = common::form_fields(&profile_html, "user_profile_form");
+        let (status, _) = post_form(app, &cookies, "/user/profile", BROWSER, edit_body).await;
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "editing the profile itself must stay gated while a change is required"
+        );
+
         // Logging out still works.
         // The logout form carries no `_form_build_id` (it saves no state), so
         // `form_fields` (which requires one) does not fit it: just its token.
@@ -486,5 +498,140 @@ fn the_settings_page_needs_administer_site() {
         assert_eq!(status, StatusCode::FORBIDDEN);
 
         clear_policy(app).await;
+    });
+}
+
+/// Saving the settings page: a value under the floor is refused with the
+/// page re-shown, and a valid save persists (a later load reflects it) and
+/// is recorded as `password.policy_changed`.
+#[test]
+fn saving_the_settings_page_validates_persists_and_is_audited() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(POLICY.lock().await);
+        clear_policy(app).await;
+
+        let (admin_name, admin_cookies) = admin_cookies(app, "b351save").await;
+        let (_, page_html) = get(
+            app,
+            &admin_cookies,
+            "/admin/config/people/security",
+            BROWSER,
+        )
+        .await;
+
+        // Below the floor (8): refused, the page re-shown rather than saved.
+        let mut body = common::form_fields(&page_html, "password_policy_form");
+        body.push_str("&min_length=3&max_age_days=0&op=Save+password+policy");
+        let (status, html) = post_form(
+            app,
+            &admin_cookies,
+            "/admin/config/people/security",
+            BROWSER,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("at least 8"),
+            "names the floor rather than saving: {html}"
+        );
+        assert_eq!(
+            SiteConfig::get(&app.db, "password_min_length")
+                .await
+                .expect("read min_length"),
+            None,
+            "the refused value must not be stored"
+        );
+
+        // A valid save: persists, and a later load reflects it. Its CSRF
+        // fields come from the refused submission's own re-rendered page,
+        // not the original `GET`, in case a spent form state is not good
+        // for a second submission.
+        let mut body = common::form_fields(&html, "password_policy_form");
+        body.push_str("&min_length=20&require_digit=on&max_age_days=45&op=Save+password+policy");
+        let (status, _) = post_form(
+            app,
+            &admin_cookies,
+            "/admin/config/people/security",
+            BROWSER,
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "a valid save redirects");
+
+        let saved = PasswordPolicy::load(&app.db).await;
+        assert_eq!(saved.min_length, 20);
+        assert!(saved.require_digit);
+        assert!(!saved.require_uppercase);
+        assert_eq!(saved.max_age_days, 45);
+
+        let (_, reloaded_html) = get(
+            app,
+            &admin_cookies,
+            "/admin/config/people/security",
+            BROWSER,
+        )
+        .await;
+        assert!(
+            reloaded_html.contains(r#"value="20""#),
+            "a later load shows the saved minimum: {reloaded_html}"
+        );
+
+        // Recorded as `password.policy_changed`, with the old and new
+        // minimum in its details.
+        let event: (Option<uuid::Uuid>, serde_json::Value) = sqlx::query_as(
+            "SELECT actor_id, details FROM security_audit_log \
+             WHERE kind = 'password.policy_changed' ORDER BY created DESC, id DESC LIMIT 1",
+        )
+        .fetch_one(&app.db)
+        .await
+        .expect("read security_audit_log");
+        let (actor_id, details) = event;
+        assert_eq!(actor_id, Some(common::user_id_of(app, &admin_name).await));
+        assert_eq!(details["before"]["min_length"], 12);
+        assert_eq!(details["after"]["min_length"], 20);
+
+        clear_policy(app).await;
+    });
+}
+
+/// `pass_changed` tracks a password's own lifecycle, not the account's:
+/// set when one is chosen, cleared when it is removed, so an account with
+/// no password has no age to be expired by.
+#[test]
+fn clearing_a_password_clears_its_pass_changed_too() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("b351clear");
+        app.create_test_user(
+            &name,
+            "a-password-that-is-long-enough",
+            &format!("{name}@test.local"),
+        )
+        .await;
+        let id = common::user_id_of(app, &name).await;
+        forget_user(app, &name);
+
+        // The direct-SQL test fixture leaves `pass_changed` NULL (it does
+        // not go through `User::create`); set it so clearing has something
+        // to undo.
+        sqlx::query("UPDATE users SET pass_changed = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .expect("set pass_changed");
+
+        trovato_kernel::models::User::clear_password(&app.db, id)
+            .await
+            .expect("clear password");
+
+        let pass_changed: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT pass_changed FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .expect("read pass_changed");
+        assert_eq!(pass_changed, None, "no password left means no age for one");
     });
 }

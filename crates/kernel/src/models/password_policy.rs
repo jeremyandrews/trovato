@@ -7,7 +7,7 @@
 //! tightens the rule on one server tightens it for every server at once, with
 //! nothing to restart.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -119,7 +119,9 @@ impl PasswordPolicy {
     }
 
     /// Save the policy: every field as its own [`SiteConfig`] key, with
-    /// [`resolve_since`] deciding `max_age_since` from what was stored before.
+    /// [`resolve_since`] deciding `max_age_since` from what was stored
+    /// before, all in one transaction so the settings never land half
+    /// written.
     pub async fn save(pool: &PgPool, new: PasswordPolicyInput) -> Result<()> {
         let before = Self::load(pool).await;
         let since = resolve_since(
@@ -128,45 +130,59 @@ impl PasswordPolicy {
             new.max_age_days,
             Utc::now(),
         );
-        SiteConfig::set(pool, MIN_LENGTH_KEY, serde_json::json!(new.min_length)).await?;
-        SiteConfig::set(
-            pool,
+        let mut tx = pool.begin().await?;
+        SiteConfig::set_in(&mut *tx, MIN_LENGTH_KEY, serde_json::json!(new.min_length)).await?;
+        SiteConfig::set_in(
+            &mut *tx,
             REQUIRE_LOWER_KEY,
             serde_json::json!(new.require_lowercase),
         )
         .await?;
-        SiteConfig::set(
-            pool,
+        SiteConfig::set_in(
+            &mut *tx,
             REQUIRE_UPPER_KEY,
             serde_json::json!(new.require_uppercase),
         )
         .await?;
-        SiteConfig::set(
-            pool,
+        SiteConfig::set_in(
+            &mut *tx,
             REQUIRE_DIGIT_KEY,
             serde_json::json!(new.require_digit),
         )
         .await?;
-        SiteConfig::set(
-            pool,
+        SiteConfig::set_in(
+            &mut *tx,
             REQUIRE_SYMBOL_KEY,
             serde_json::json!(new.require_symbol),
         )
         .await?;
-        SiteConfig::set(pool, MAX_AGE_DAYS_KEY, serde_json::json!(new.max_age_days)).await?;
+        SiteConfig::set_in(
+            &mut *tx,
+            MAX_AGE_DAYS_KEY,
+            serde_json::json!(new.max_age_days),
+        )
+        .await?;
         match since {
             Some(since) => {
-                SiteConfig::set(
-                    pool,
+                SiteConfig::set_in(
+                    &mut *tx,
                     MAX_AGE_SINCE_KEY,
                     serde_json::json!(since.to_rfc3339()),
                 )
                 .await?;
             }
             None => {
-                SiteConfig::delete(pool, MAX_AGE_SINCE_KEY).await?;
+                sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    .bind(MAX_AGE_SINCE_KEY)
+                    .execute(&mut *tx)
+                    .await
+                    .context("failed to clear password_max_age_since")?;
             }
         }
+        tx.commit().await?;
+        // Every server drops its in-memory site config, as a plain
+        // `SiteConfig::set` would for any one of these keys.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
         Ok(())
     }
 

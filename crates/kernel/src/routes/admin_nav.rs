@@ -2370,7 +2370,8 @@ mod tests {
                 "/admin/people/roles",
                 "/admin/people/permissions",
                 "/admin/people/who-can",
-                "/admin/people/rules"
+                "/admin/people/rules",
+                "/admin/config/people/security"
             ],
             "sidebar or not, and not the main action, which is no tile"
         );
