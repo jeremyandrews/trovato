@@ -1,4 +1,4 @@
-<form id="{{ form.form_id }}" action="{{ form.action | escape_xml | safe }}" method="{{ form.method }}" class="form{% if form.attributes and form.attributes.class %} {{ form.attributes.class }}{% endif %}"{% if form.attributes %}{% for key, value in form.attributes %}{% if key != "class" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %} data-form-pipeline>
+<form id="{% if form.attributes and form.attributes.id %}{{ form.attributes.id }}{% else %}{{ form.form_id }}{% endif %}" action="{{ form.action | escape_xml | safe }}" method="{{ form.method }}" class="form{% if form.attributes and form.attributes.class %} {{ form.attributes.class }}{% endif %}"{% if form.attributes %}{% for key, value in form.attributes %}{% if key != "class" and key != "id" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %} data-form-pipeline>
     {# SAFE: the action is escaped by escape_xml, which leaves its slashes as they are (an attribute value needs no more) #}
     {#- `data-form-pipeline` marks a form FormService built; a GET form carries no token and no build id. #}
     {%- if form.method | lower != "get" %}

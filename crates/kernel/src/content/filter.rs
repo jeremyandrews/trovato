@@ -352,34 +352,93 @@ fn strip_dangerous_style_values(value: &str) -> String {
         .join("; ")
 }
 
-/// A `full_html` `<form action="…">` kept only when `value` is a path-relative
-/// address: starting with a single `/` (not the protocol-relative `//`, nor
-/// the equivalent `/\`), carrying no scheme of its own, once every ASCII tab,
-/// carriage return and line feed is removed first. A browser strips exactly
-/// those three characters from a URL wherever they occur, not only at its
-/// ends, before resolving it: the same trick that smuggles a `javascript:`
-/// URL past a naive filter as `java{tab}script:`. Checking `value` as written
-/// and keeping it unchanged would let `/{tab}/evil.example` through this
-/// check (it still starts with one `/`), while a browser, having stripped the
-/// tab, resolves it as `//evil.example`, a protocol-relative address that is
-/// not this site at all. Returning the cleaned string rather than `value`
-/// itself means the removed characters cannot survive into the page even if
-/// the result were read again later.
+/// The origin (scheme, host and port) of the site's own `SITE_URL`, set once
+/// at start-up by [`set_site_origin`]. [`site_relative_action`] accepts an
+/// absolute form action on this origin; unset (a unit test, a tool that never
+/// builds an `AppState`), only a site path is accepted.
+static SITE_ORIGIN: std::sync::OnceLock<url::Origin> = std::sync::OnceLock::new();
+
+/// Record the site's own origin from `site_url` (the configured `SITE_URL`),
+/// for [`site_relative_action`]. The first call wins; a URL that does not
+/// parse, or has no host, records nothing.
+pub fn set_site_origin(site_url: &str) {
+    if let Ok(url) = url::Url::parse(site_url) {
+        let origin = url.origin();
+        if origin.is_tuple() {
+            let _ = SITE_ORIGIN.set(origin);
+        }
+    }
+}
+
+/// Whether `value` is a path on this site: a single leading `/`, not the
+/// protocol-relative `//` nor the equivalent `/\`.
+fn is_site_path(value: &str) -> bool {
+    value.starts_with('/') && !value.starts_with("//") && !value.starts_with("/\\")
+}
+
+/// A `full_html` `<form action="…">`, written as a path on this site, or
+/// `None` to drop the attribute. Kept: a site path (see [`is_site_path`]), and
+/// an absolute URL whose scheme, host and port are the site's own
+/// ([`set_site_origin`]), written out as the path, query and fragment it
+/// names. Dropped: every other absolute URL, a protocol-relative address, a
+/// `javascript:` or other scheme, and a relative path with no leading `/`
+/// (`./search`, `search`), which resolves against whatever page the form is
+/// on rather than one stable search route.
 ///
-/// A relative address is the one shape of "the site's own origin" a sanitizer
-/// with no request context (no [`crate::state::AppState`], no configured
-/// `SITE_URL`) can verify on its own: it resolves against the page's own
-/// origin by definition. An absolute URL is dropped even when it happens to
-/// name this same site, since there is nothing here to compare it against.
+/// Every ASCII tab, carriage return and line feed is removed before the value
+/// is judged. A browser strips exactly those three characters from a URL
+/// wherever they occur, not only at its ends, before resolving it: the same
+/// trick that smuggles a `javascript:` URL past a naive filter as
+/// `java{tab}script:`. Checking `value` as written and keeping it unchanged
+/// would let `/{tab}/evil.example` through (it still starts with one `/`),
+/// while a browser, having stripped the tab, resolves it as `//evil.example`,
+/// a protocol-relative address that is not this site at all. Returning the
+/// cleaned string rather than `value` itself means the removed characters
+/// cannot survive into the page.
 fn site_relative_action(value: &str) -> Option<String> {
+    site_action(value, SITE_ORIGIN.get())
+}
+
+/// [`site_relative_action`] against `origin`, the site's own.
+fn site_action(value: &str, origin: Option<&url::Origin>) -> Option<String> {
     let cleaned: String = value
         .chars()
         .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
         .collect();
     let trimmed = cleaned.trim();
-    let safe =
-        trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.starts_with("/\\");
-    safe.then(|| trimmed.to_string())
+    if is_site_path(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let origin = origin.filter(|o| o.is_tuple())?;
+    let url = url::Url::parse(trimmed).ok()?;
+    if url.origin() != *origin {
+        return None;
+    }
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        path.push('#');
+        path.push_str(fragment);
+    }
+    // `https://site//evil.example` is on the site's origin, but its path
+    // alone would be read as the protocol-relative `//evil.example`.
+    is_site_path(&path).then_some(path)
+}
+
+/// Whether `value` is a list of element ids, as `aria-labelledby` and
+/// `aria-describedby` take: one or more whitespace-separated tokens of
+/// letters, digits, `-`, `_`, `:` and `.`.
+fn is_id_reference_list(value: &str) -> bool {
+    let mut tokens = value.split_ascii_whitespace().peekable();
+    tokens.peek().is_some()
+        && tokens.all(|token| {
+            token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        })
 }
 
 /// The ammonia builder [`TrustedHtmlFilter`] cleans with: built once, not per
@@ -406,9 +465,11 @@ fn site_relative_action(value: &str) -> Option<String> {
 ///   `submit`, `checkbox` or `radio`), `button` (`aria-label`; `type`, kept
 ///   only as `submit`), `label` (`for`, `aria-label`), and `select`,
 ///   `option`, `fieldset`, `legend` with no attributes of their own beyond the
-///   ones every tag gets. `aria-label` stands in for a fuller `aria-*`: ammonia
-///   allowlists one attribute name at a time, with no per-tag prefix match, so
-///   a complete set would have to be enumerated here instead.
+///   ones every tag gets. `form`, `input` and `button` also keep
+///   `aria-labelledby` and `aria-describedby`, each only when its value is a
+///   list of element ids ([`is_id_reference_list`]). Ammonia allowlists one
+///   attribute name at a time, with no per-tag prefix match, so these are the
+///   `aria-*` attributes a labelled search form uses, enumerated.
 ///
 /// `rel="noopener noreferrer"` is set on every link, using ammonia's default
 /// URL schemes. `script` and `style` elements and their content are always
@@ -435,7 +496,16 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                 "table",
                 ["border", "cellpadding", "cellspacing", "width", "bgcolor"],
             )
-            .add_tag_attributes("form", ["action", "role", "aria-label"])
+            .add_tag_attributes(
+                "form",
+                [
+                    "action",
+                    "role",
+                    "aria-label",
+                    "aria-labelledby",
+                    "aria-describedby",
+                ],
+            )
             .add_tag_attribute_values("form", "method", ["get"])
             .add_tag_attributes(
                 "input",
@@ -446,6 +516,8 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                     "size",
                     "maxlength",
                     "aria-label",
+                    "aria-labelledby",
+                    "aria-describedby",
                 ],
             )
             .add_tag_attribute_values(
@@ -453,7 +525,10 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                 "type",
                 ["text", "search", "submit", "checkbox", "radio"],
             )
-            .add_tag_attributes("button", ["aria-label"])
+            .add_tag_attributes(
+                "button",
+                ["aria-label", "aria-labelledby", "aria-describedby"],
+            )
             .add_tag_attribute_values("button", "type", ["submit"])
             .add_tag_attributes("label", ["for", "aria-label"])
             .add_tag_attributes("select", ["aria-label"])
@@ -466,6 +541,8 @@ static TRUSTED_HTML_BUILDER: std::sync::LazyLock<ammonia::Builder<'static>> =
                     Some(strip_dangerous_style_values(value).into())
                 } else if element == "form" && attribute == "action" {
                     site_relative_action(value).map(std::borrow::Cow::Owned)
+                } else if matches!(attribute, "aria-labelledby" | "aria-describedby") {
+                    is_id_reference_list(value).then(|| value.into())
                 } else {
                     Some(value.into())
                 }
@@ -1471,6 +1548,91 @@ mod tests {
         );
     }
 
+    // B343c: an absolute action on the site's own origin is written out as
+    // the site path it names; any other origin, scheme or shape is dropped.
+    #[test]
+    fn site_action_keeps_the_sites_own_origin_as_a_path() {
+        let site = url::Url::parse("https://www.example.org").unwrap().origin();
+        let site = Some(&site);
+        assert_eq!(
+            site_action("https://www.example.org/search?q=1#top", site),
+            Some("/search?q=1#top".to_string())
+        );
+        assert_eq!(
+            site_action("HTTPS://WWW.EXAMPLE.ORG:443/search", site),
+            Some("/search".to_string())
+        );
+        assert_eq!(
+            site_action("https://www.example.org", site),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            site_action("https://www.example.org/\tsearch", site),
+            Some("/search".to_string())
+        );
+        for other in [
+            "http://www.example.org/search",
+            "https://www.example.org:8443/search",
+            "https://example.org/search",
+            "https://www.example.org.evil.example/search",
+            "https://evil.example/search",
+            "//www.example.org/search",
+            "/\\www.example.org/search",
+            "https://www.example.org//evil.example/search",
+            "https://www.example.org/\t/evil.example/search",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "./search",
+            "search",
+            "?q=1",
+            "",
+        ] {
+            assert_eq!(site_action(other, site), None, "{other:?}");
+        }
+    }
+
+    // B343c: with no site origin recorded, only a site path is kept.
+    #[test]
+    fn site_action_without_an_origin_keeps_only_a_site_path() {
+        assert_eq!(site_action("/search", None), Some("/search".to_string()));
+        assert_eq!(site_action("https://www.example.org/search", None), None);
+    }
+
+    // B343c: aria-labelledby and aria-describedby are kept on a form, its
+    // input and its button only when they hold element ids.
+    #[test]
+    fn trusted_html_keeps_aria_references_that_are_ids() {
+        let filter = TrustedHtmlFilter;
+        let output = filter.process(
+            r#"<form action="/search" aria-labelledby="head" aria-describedby="help more"><input type="search" name="q" aria-labelledby="head" aria-describedby="help"><button type="submit" aria-labelledby="go">Go</button></form>"#,
+        );
+        assert!(
+            output.contains(
+                r#"<form action="/search" aria-labelledby="head" aria-describedby="help more">"#
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(
+                r#"<input type="search" name="q" aria-labelledby="head" aria-describedby="help">"#
+            ),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<button type="submit" aria-labelledby="go">"#),
+            "{output}"
+        );
+        for bad in ["", "  ", "a<b", "x\"y", "javascript:alert(1)", "a,b", "a/b"] {
+            let escaped = bad.replace('"', "&quot;").replace('<', "&lt;");
+            let output =
+                filter.process(&format!(r#"<input name="q" aria-describedby="{escaped}">"#));
+            assert!(!output.contains("aria-describedby"), "{bad:?}: {output}");
+        }
+        // Not added to any other tag.
+        let output = filter.process(r#"<div aria-describedby="help">x</div>"#);
+        assert!(!output.contains("aria-describedby"), "{output}");
+    }
+
     // B343: an event handler on a form or its fields is removed like anywhere
     // else in full_html.
     #[test]
@@ -1641,6 +1803,8 @@ pub(crate) mod sanitizer_probe {
         ("allowfullscreen", ""),
         ("alt", "a"),
         ("aria-label", "a"),
+        ("aria-describedby", "d"),
+        ("aria-labelledby", "l"),
         ("bgcolor", "red"),
         ("border", "1"),
         ("cellpadding", "1"),

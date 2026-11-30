@@ -295,7 +295,12 @@ fn full_html_keeps_an_absolute_same_origin_action_as_a_site_path() {
     run_test(async {
         let app = shared_app().await;
         let page = sidebar_page(app).await;
-        let origin = app.state.runtime().site_url.trim_end_matches('/').to_string();
+        let origin = app
+            .state
+            .runtime()
+            .site_url
+            .trim_end_matches('/')
+            .to_string();
         let machine = format!("b343_sameorigin_{}", stamp());
         let body = format!(
             r#"<form action="{origin}/search?x=1" method="get"><input type="text" name="q"></form>"#
@@ -576,7 +581,11 @@ fn two_search_form_tiles_on_one_page_have_distinct_ids() {
                 "the query parameter is unchanged: {tile}"
             );
             input_ids.push(input_id.to_string());
-            form_ids.push(attribute_after(tile, "<form", "id").expect("form id").to_string());
+            form_ids.push(
+                attribute_after(tile, "<form", "id")
+                    .expect("form id")
+                    .to_string(),
+            );
         }
         assert_ne!(input_ids[0], input_ids[1], "{input_ids:?}");
         assert_ne!(form_ids[0], form_ids[1], "{form_ids:?}");

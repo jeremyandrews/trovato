@@ -499,9 +499,15 @@ async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
 /// the action the viewer's language prefix, so a page read at `/it/...`
 /// posts to `/it/search`, not `/search`.
 ///
+/// The form and its field take their ids from the tile's id
+/// (`search-form-{id}` and `search-form-{id}-q`), not the search page's own
+/// `search_form` and `q`, so two of these tiles on one page, or one on the
+/// page-not-found page beside that page's own search form, never share an id
+/// and each label focuses its own box. The field's name stays `q`.
+///
 /// `None` on the search page itself (`render_login_tile`'s rule for
 /// `/user/login`, here for `/search`): that page already shows the same form,
-/// and a second copy of it, same id and all, would help nobody. An exact
+/// and a second copy of it would help nobody. An exact
 /// match, not a prefix: the search route takes no path segments of its own,
 /// so an ordinary page whose address merely starts with "search" (an alias
 /// such as `/search-engine-optimization-tips`) is not mistaken for it.
@@ -521,11 +527,14 @@ async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) ->
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("Search…");
+    let html_id = format!("search-form-{}", tile.id.simple());
     let form = crate::routes::search::search_form(
         crate::form::FormElement::input("search")
             .title(label)
-            .placeholder(placeholder),
-    );
+            .placeholder(placeholder)
+            .attribute("id", format!("{html_id}-q")),
+    )
+    .attribute("id", html_id);
     let html = crate::routes::admin_form::render_as(
         render.state,
         render.session,

@@ -251,10 +251,13 @@ reason to know exists.
 `full_html`'s allowlist now keeps a simple GET search form: `form`, `input`,
 `button`, `label`, `select`, `option`, `fieldset` and `legend`, each with a
 narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
-`crates/kernel/src/content/filter.rs`). A `method="post"` form, one whose
-`action` is not a same-site relative path, an event handler, or an `input` of
-a type other than `text`, `search`, `submit`, `checkbox` or `radio`, still
-loses that attribute, the same as before. Every other format is unchanged: a
+`crates/kernel/src/content/filter.rs`). A form's `action` is kept when it
+is a path on the site (`/search`) or an absolute URL on the site's own
+origin as `SITE_URL` gives it (`https://www.example.org/search`, written out
+as `/search`); any other `action`, including a relative one with no leading
+`/` such as `./search`, is dropped. A `method="post"` form, that `action`,
+an event handler, or an `input` of a type other than `text`, `search`,
+`submit`, `checkbox` or `radio` loses that attribute, the same as before. Every other format is unchanged: a
 form pasted into `filtered_html` or `plain_text` still disappears entirely.
 Which roles may use `full_html` is unchanged.
 
@@ -264,9 +267,11 @@ search_form`), which needs no text format and no HTML at all: a label and a
 placeholder are its only settings.
 
 **How to find out.** `SELECT machine_name, config->>'body' FROM tile WHERE
-tile_type = 'custom_html' AND config->>'format' != 'full_html' AND config->>
-'body' ILIKE '%<form%'` finds a tile whose form is still being stripped in a
-less permissive format.
+tile_type = 'custom_html' AND COALESCE(config->>'format', '') <> 'full_html'
+AND config->>'body' ILIKE '%<form%'` finds a tile whose form is still being
+stripped in a less permissive format, including a tile saved with no
+`format` at all (an imported one, for example), which renders as
+`filtered_html`.
 
 ### Accounts gain a `display_name` column
 

@@ -441,9 +441,11 @@ and no text format at all. Its config is `label` and `placeholder`, the
 field's visible label and placeholder text, "Search" and "Search…" when
 either is blank. Its `action` carries the viewer's language prefix
 (`i18n::request_language_prefix`), so a page read at `/it/...` posts to
-`/it/search`, not `/search`. It renders nothing on the search page itself,
-which already shows the same form (the same rule `user_login` tiles follow
-for the login page).
+`/it/search`, not `/search`. Its form and field ids come from the tile's id
+(`search-form-{id}`, `search-form-{id}-q`; the field's name stays `q`), so two
+of these tiles on one page never share an id. It renders nothing on the
+search page itself, which already shows the same form (the same rule
+`user_login` tiles follow for the login page).
 
 This is the tile a site should use instead of pasting a search form's raw
 HTML into a `custom_html` tile. Every text format's sanitizer strips a form;
