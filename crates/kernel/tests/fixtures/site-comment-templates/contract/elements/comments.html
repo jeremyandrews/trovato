@@ -1,0 +1,38 @@
+{#
+  Test fixture for `comment_site_template_test`: prints every variable the
+  kernel documents for `elements/comments.html` (docs/tutorial/
+  part-03-look-and-feel.md, "The comment thread"). Tera refuses to print a
+  variable that is not there, so removing one from the context fails the
+  render, and the test.
+
+  Rendered for a signed in viewer who may post, on an item with one comment,
+  so the values that only exist then (`comment_form`, `csrf_token`) and every
+  key of a comment are all present. `comment_outcome` and a comment's
+  `subject` and `author_url` may be null, so they are tested with `is defined`
+  rather than printed.
+#}
+<div id="contract">
+[total={{ total }}]
+[item_id={{ item_id }}]
+[comments_open={{ comments_open }}]
+[can_comment={{ can_comment }}]
+[can_reply={{ can_reply }}]
+[user_logged_in={{ user_logged_in }}]
+[current_path={{ current_path }}]
+[comment_outcome={% if comment_outcome is defined %}defined{% endif %}]
+[comment_page={{ comment_page }}]
+[comment_pages={{ comment_pages }}]
+[comment_form={{ comment_form | safe }}] {# SAFE: kernel form renderer output #}
+[csrf_token={{ csrf_token }}]
+{% for comment in comments %}
+[comment.id={{ comment.id }}]
+[comment.depth={{ comment.depth }}]
+[comment.created={{ comment.created }}]
+[comment.author_name={{ comment.author_name }}]
+[comment.author_url={% if comment.author_url is defined %}defined{% endif %}]
+[comment.subject={% if comment.subject is defined %}defined{% endif %}]
+[comment.body_html={{ comment.body_html | safe }}] {# SAFE: render_comment_body sanitizes by the comment's text format #}
+[comment.can_edit={{ comment.can_edit }}]
+[comment.can_delete={{ comment.can_delete }}]
+{% endfor %}
+</div>

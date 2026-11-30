@@ -1,0 +1,24 @@
+{#
+  Test fixture for `comment_site_template_test`: a site's own comment thread
+  in the shape sites wrote before the comment form moved onto the form
+  pipeline (B83). It prints `csrf_token` into a hidden `_csrf` input and posts
+  form encoded, as the jibnotes port's `site/templates/elements/comments.html`
+  does. Both names are deprecated aliases kept for one release.
+#}
+<section class="site-comments" id="comments">
+    <h2>Site comments ({{ total }})</h2>
+    {% for comment in comments %}
+    <article class="site-comment" id="comment-{{ comment.id }}">
+        <p class="site-comment__author">{{ comment.author_name }}</p>
+        <div class="site-comment__body">{{ comment.body_html | safe }}</div> {# SAFE: render_comment_body sanitizes by the comment's text format #}
+    </article>
+    {% endfor %}
+    {% if can_comment %}
+    <form class="site-comment-form" method="post" action="/api/v1/item/{{ item_id }}/comments">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="parent_id" value="">
+        <textarea name="body"></textarea>
+        <button type="submit">Post comment</button>
+    </form>
+    {% endif %}
+</section>
