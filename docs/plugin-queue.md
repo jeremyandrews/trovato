@@ -228,18 +228,35 @@ replaces the old silently-swallowed embed failure. Admin surface:
 
 ### Policy: async-by-default with per-type opt-out (D-51)
 
-Async is the default for every content type. A type listed in the `embed_policy`
-`site_config` key opts out and keeps the synchronous best-effort embed on the
-save path:
+Async is the default for every content type. A type can opt out and keep the
+synchronous best-effort embed on the save path: the save waits for the
+embedding, and the item is normally a similarity candidate at once. If that
+embed fails it is not retried; the item shows as `failed` until a backfill.
+Either way, embedding only happens on a site with an embedding provider (set
+under **Extend > AI providers**, `/admin/system/ai-providers`) and pgvector.
 
-```sql
--- Make the `page` type embed synchronously on save; everything else stays async.
-INSERT INTO site_config (key, value, updated)
-VALUES ('embed_policy', '{"sync_types": ["page"]}'::jsonb, NOW())
-ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated = NOW();
+In the admin, go to **Configuration > Search settings** (`/admin/config/search`).
+Below the search settings, the **Embedding** section lists every content type
+under **Embed when saved**. Tick the types that should embed synchronously and
+press **Save embedding setting**. It takes the `administer site` permission, as
+the rest of the page does, and applies from the next save on, on every server.
+
+For a scripted setup the same setting is the `embed_policy` variable: put a
+file named `variable.embed_policy.yml` in the directory you pass to
+`trovato config import <dir>`. `trovato config export` writes this file when the
+setting is set. The names are content type machine names, the ones the form
+shows in brackets:
+
+```yaml
+key: embed_policy
+value:
+  sync_types:
+    - page
 ```
 
-An absent or empty `embed_policy` means every type embeds asynchronously.
+With no types ticked, or `sync_types: []` in the file, every type embeds
+asynchronously; so does a site where the setting was never saved. Importing a
+directory without the file leaves the saved setting as it is.
 
 ## Dead-letter queue (DLQ) observability
 

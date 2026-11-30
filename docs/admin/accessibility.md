@@ -174,6 +174,12 @@ the page's one level-1 heading and its intro sentence.
   seconds..."), then its form: "Run the resident queue runner, checkbox,
   checked" and "Queue runner cycle (seconds) (required), edit text". Tree:
   [screen-reader/cron-report.yml](screen-reader/cron-report.yml).
+- **Search settings** (Configuration): the settings form's fieldsets, then a
+  second region, "Embedding", holding the group "Embed when saved": its
+  explanation, then one checkbox per content type named "Basic Page (page)"
+  and so on, announced checked or not, and the "Save embedding setting"
+  button. Tree:
+  [screen-reader/search-settings.yml](screen-reader/search-settings.yml).
 - **Command palette** (Quick search, `/`): a modal dialog "Quick search"
   holding a search landmark: "Quick search, heading level 2", then
   "Search the administration, combobox, collapsed" and the instruction
