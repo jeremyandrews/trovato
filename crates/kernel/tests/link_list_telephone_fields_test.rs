@@ -543,3 +543,229 @@ fn the_admin_field_edit_form_refuses_a_multi_value_link() {
         );
     });
 }
+
+/// A Link to an item on a page rendered in Italian shows the target's
+/// Italian alias when it has one, not its English one: the alias lookup asks
+/// for the page's own language.
+#[test]
+fn an_item_link_on_an_italian_page_shows_the_italian_alias() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let target = create(
+            app,
+            &item_type,
+            "B302 bilingual target",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("seed target");
+        forget_item(app, target.id);
+
+        let tag = Uuid::now_v7().simple().to_string();
+        let english = format!("/b302-en-{tag}");
+        let italian = format!("/b302-it-{tag}");
+        for (alias, language) in [(&english, "en"), (&italian, "it")] {
+            sqlx::query(
+                "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+                 VALUES ($1, $2, $3, $4, $5, 0, 0)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(format!("/item/{}", target.id))
+            .bind(alias)
+            .bind(language)
+            .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+            .execute(&app.db)
+            .await
+            .expect("insert alias");
+        }
+
+        let item = create(
+            app,
+            &item_type,
+            "B302 bilingual link",
+            serde_json::json!({
+                "field_link": {"uri": format!("/item/{}", target.id), "title": "See target"},
+            }),
+        )
+        .await
+        .expect("create item");
+        forget_item(app, item.id);
+
+        let response = app
+            .request(
+                Request::builder()
+                    .uri(format!("/it/item/{}", item.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body_string(response).await;
+        assert!(
+            html.contains(&format!(r#"href="{italian}">See target</a>"#)),
+            "the Italian page links the Italian alias:\n{html}"
+        );
+
+        let html = item_page(app, "", item.id).await;
+        assert!(
+            html.contains(&format!(r#"href="{english}">See target</a>"#)),
+            "the English page links the English alias:\n{html}"
+        );
+    });
+}
+
+/// Renaming a List label in the admin field edit form reindexes the type:
+/// Postgres search finds an item that was not touched by its new label, and
+/// no longer by its old one.
+#[test]
+fn renaming_a_list_label_reindexes_the_type_for_search() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let item = create(
+            app,
+            &item_type,
+            "B302 relabel probe",
+            serde_json::json!({ "field_choice": "gold" }),
+        )
+        .await
+        .expect("create item");
+        forget_item(app, item.id);
+
+        let tag: String = Uuid::now_v7()
+            .simple()
+            .to_string()
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .collect();
+        let old_word = format!("zqoldlabel{tag}");
+        let new_word = format!("zqnewlabel{tag}");
+
+        let cookies = app
+            .create_and_login_admin("b302relabel", "b302-relabel-pass", "b302relabel@test.local")
+            .await;
+        let path = format!("/admin/structure/types/{item_type}/fields/field_choice/edit");
+        for word in [&old_word, &new_word] {
+            let (status, html) = get_as(app, &path, &cookies, "b302relabel").await;
+            assert_eq!(status, StatusCode::OK, "{html}");
+            let csrf = input_value(&html, "_token").expect("csrf token");
+            let build = input_value(&html, "_form_build_id").expect("form build id");
+            let response = app
+                .request_with_cookies(
+                    Request::post(&path)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header("x-forwarded-for", test_ip_for("b302relabel"))
+                        .body(Body::from(format!(
+                            "_token={csrf}&_form_build_id={build}&label=Choice&required=&\
+                             cardinality=1&allowed_values=gold%7C{word}%0Asilver%7CSilver+Medal"
+                        )))
+                        .unwrap(),
+                    &cookies,
+                )
+                .await;
+            assert!(
+                response.status().is_redirection(),
+                "the relabel saves: {}",
+                body_string(response).await
+            );
+        }
+
+        let found = |word: String| async move {
+            app.state
+                .search()
+                .search_unrecorded(
+                    &word,
+                    &trovato_kernel::search::SearchVisibility::public([
+                        trovato_kernel::models::stage::LIVE_STAGE_ID,
+                    ]),
+                    50,
+                    0,
+                )
+                .await
+                .expect("search")
+                .results
+                .into_iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found(new_word.clone()).await,
+            vec![item.id],
+            "found by the new label"
+        );
+        assert_eq!(
+            found(old_word.clone()).await,
+            Vec::<Uuid>::new(),
+            "no longer found by the old label"
+        );
+    });
+}
+
+/// A field edit the registry refuses changes nothing: the whole edit is one
+/// write, so a valid label beside a refused cardinality is not saved alone.
+#[test]
+fn a_refused_field_edit_changes_nothing() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = fresh_type(app).await;
+        let saved = app
+            .state
+            .content_types()
+            .edit_field(
+                &item_type,
+                "field_choice",
+                trovato_kernel::content::FieldEdit {
+                    label: "Renamed Choice",
+                    required: false,
+                    cardinality: 1,
+                    category: None,
+                    allowed_values: Some(&[("bronze".to_string(), "Bronze".to_string())]),
+                    settings: &[],
+                },
+            )
+            .await;
+        assert!(saved.is_ok(), "a valid edit saves");
+
+        let refused = app
+            .state
+            .content_types()
+            .edit_field(
+                &item_type,
+                "field_link",
+                trovato_kernel::content::FieldEdit {
+                    label: "Renamed Link",
+                    required: true,
+                    cardinality: -1,
+                    category: None,
+                    allowed_values: None,
+                    settings: &[],
+                },
+            )
+            .await;
+        assert!(refused.is_err(), "a multi value Link is refused");
+
+        let stored: serde_json::Value =
+            sqlx::query_scalar("SELECT settings -> 'fields' FROM item_type WHERE type = $1")
+                .bind(&item_type)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let link = stored
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["field_name"] == "field_link")
+            .unwrap();
+        assert_eq!(link["label"], "Link", "the label was not saved alone");
+        assert_eq!(link["cardinality"].as_i64().unwrap_or(1), 1);
+        assert!(!link["required"].as_bool().unwrap_or(false));
+        let choice = stored
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["field_name"] == "field_choice")
+            .unwrap();
+        assert_eq!(choice["label"], "Renamed Choice", "the valid edit stands");
+    });
+}

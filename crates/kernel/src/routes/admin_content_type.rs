@@ -1604,47 +1604,34 @@ async fn edit_field_submit(
             Err(Err(response)) => return response,
         };
 
-    if let Some(category) = category.as_deref()
-        && let Err(e) = state
-            .content_types()
-            .set_field_category(&type_name, &field_name, category)
-            .await
-    {
-        tracing::error!(error = %e, "failed to change the field's category");
-        return render_server_error("Failed to update field.");
-    }
-
-    if let Some(values) = allowed_values
-        && let Err(e) = state
-            .content_types()
-            .set_field_allowed_values(&type_name, &field_name, &values)
-            .await
-    {
-        tracing::error!(error = %e, "failed to change the field's allowed values");
-        return render_server_error("Failed to update field.");
-    }
-
-    if filterable_offered
-        && let Err(e) = state
-            .content_types()
-            .set_field_setting(
-                &type_name,
-                &field_name,
-                crate::gather::field_index::SETTING,
-                serde_json::Value::Bool(filterable),
-            )
-            .await
-    {
-        tracing::error!(error = %e, "failed to change the field's filterable setting");
-        return render_server_error("Failed to update field.");
-    }
-
+    // The whole edit is one write: a refused part changes nothing.
+    let filterable_setting = [(
+        crate::gather::field_index::SETTING,
+        serde_json::Value::Bool(filterable),
+    )];
+    let edit = crate::content::FieldEdit {
+        label: &label,
+        required,
+        cardinality,
+        category: category.as_deref(),
+        allowed_values: allowed_values.as_deref(),
+        settings: if filterable_offered {
+            &filterable_setting
+        } else {
+            &[]
+        },
+    };
     match state
         .content_types()
-        .update_field(&type_name, &field_name, &label, required, cardinality)
+        .edit_field(&type_name, &field_name, edit)
         .await
     {
-        Ok(_) => {
+        Ok(labels_changed) => {
+            // A List label renamed or removed: the stored search text of the
+            // type's items still holds the old label until it is recomputed.
+            if labels_changed && let Err(e) = state.search().reindex_bundle(&type_name).await {
+                tracing::error!(error = %e, content_type = %type_name, "failed to reindex after a list label change");
+            }
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             // Build or drop the field's index in the background (B207).
             state.reconcile_field_indexes();

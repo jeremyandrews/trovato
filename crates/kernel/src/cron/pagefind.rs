@@ -533,17 +533,20 @@ pub async fn indexable_documents_for(
         let source_path = format!("/item/{}", item.id);
         let url = alias_map.get(&source_path).cloned().unwrap_or(source_path);
 
-        // Extract structured metadata from fields for richer result cards
+        // Extract structured metadata from fields for richer result cards.
+        // Each meta is read from a fixed field name, and none of them from a
+        // Telephone field by that name on this type: the metas are shown on
+        // the result card, so a phone number has no more business there than
+        // it does in the indexed content.
+        let item_telephones = telephone_fields
+            .get(&item.item_type)
+            .unwrap_or(&empty_telephones);
         // The long text field under either of its two names (BL-21), so a
-        // `page` item's result card is not left with no description. Not
-        // when that name is a Telephone field on this type: the description
-        // meta is shown in a result snippet, so a phone number has no more
-        // business there than it does in the indexed content.
-        let item_telephones = telephone_fields.get(&item.item_type);
-        let description = extract_field_text(&item.fields, "field_description")
+        // `page` item's result card is not left with no description.
+        let description = meta_field_text(&item.fields, "field_description", item_telephones)
             .or_else(|| {
                 let name = crate::content::body_field::body_field_name(&item.fields)?;
-                if item_telephones.is_some_and(|t| t.contains(name)) {
+                if item_telephones.contains(name) {
                     None
                 } else {
                     crate::content::body_field::body_text(&item.fields)
@@ -564,8 +567,8 @@ pub async fn indexable_documents_for(
             fields,
             comments: comments_by_item.remove(&item.id).unwrap_or_default(),
             description: truncate_meta(&description_clean, 200),
-            location: build_location_meta(&item.fields),
-            event_dates: build_date_range_meta(&item.fields),
+            location: build_location_meta(&item.fields, item_telephones),
+            event_dates: build_date_range_meta(&item.fields, item_telephones),
             created_display: format_unix_date(item.created),
         });
     }
@@ -661,10 +664,26 @@ pub fn render_fragment(document: &IndexDocument) -> String {
     )
 }
 
+/// One meta's text, read from the field `name`, unless `name` is a
+/// Telephone field on the item's type (`telephones`).
+fn meta_field_text(
+    fields: &serde_json::Value,
+    name: &str,
+    telephones: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if telephones.contains(name) {
+        return None;
+    }
+    extract_field_text(fields, name)
+}
+
 /// Build a location string from city/country fields.
-fn build_location_meta(fields: &serde_json::Value) -> String {
-    let city = extract_field_text(fields, "field_city").unwrap_or_default();
-    let country = extract_field_text(fields, "field_country").unwrap_or_default();
+fn build_location_meta(
+    fields: &serde_json::Value,
+    telephones: &std::collections::HashSet<String>,
+) -> String {
+    let city = meta_field_text(fields, "field_city", telephones).unwrap_or_default();
+    let country = meta_field_text(fields, "field_country", telephones).unwrap_or_default();
     match (city.is_empty(), country.is_empty()) {
         (true, true) => String::new(),
         (false, true) => city,
@@ -674,9 +693,12 @@ fn build_location_meta(fields: &serde_json::Value) -> String {
 }
 
 /// Build a date range string from date start/end fields.
-fn build_date_range_meta(fields: &serde_json::Value) -> String {
-    let start = extract_field_text(fields, "field_date_start").unwrap_or_default();
-    let end = extract_field_text(fields, "field_date_end").unwrap_or_default();
+fn build_date_range_meta(
+    fields: &serde_json::Value,
+    telephones: &std::collections::HashSet<String>,
+) -> String {
+    let start = meta_field_text(fields, "field_date_start", telephones).unwrap_or_default();
+    let end = meta_field_text(fields, "field_date_end", telephones).unwrap_or_default();
     match (start.is_empty(), end.is_empty()) {
         (true, true) => String::new(),
         (false, true) => start,

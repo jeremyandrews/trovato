@@ -937,12 +937,21 @@ async fn preload_widget_data(
     let mut category_options: HashMap<String, Vec<TagWithDepth>> = HashMap::new();
     let mut dynamic_options: HashMap<String, Vec<String>> = HashMap::new();
     let mut list_options: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // The type's definition, read once for every exposed field filter and
+    // only when there is one.
+    let content_type = query
+        .definition
+        .filters
+        .iter()
+        .any(|f| f.exposed && f.field.starts_with("fields."))
+        .then(|| state.content_types().get(item_type))
+        .flatten();
 
     for filter in query.definition.filters.iter().filter(|f| f.exposed) {
         match &filter.widget {
             ExposedWidget::Text => {
                 if let Some(field_name) = filter.field.strip_prefix("fields.")
-                    && let Some(content_type) = state.content_types().get(item_type)
+                    && let Some(content_type) = content_type.as_ref()
                     && let Some(def) = content_type
                         .fields
                         .iter()

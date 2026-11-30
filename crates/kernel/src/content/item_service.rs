@@ -938,22 +938,12 @@ impl ItemService {
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
-        // A Telephone value is filled in with its E.164 form, when it has
-        // one, before the write is checked: the one point this write path
-        // passes every field through.
-        if let Some(fields) = input.fields.as_mut() {
-            let mut conn = self.inner.pool.acquire().await?;
-            let definitions =
-                file_refs::load_field_definitions(&mut conn, &input.item_type).await?;
-            field_value::canonicalize_field_values(fields, &definitions, None);
-        }
-
-        // The field values pass the one check every write runs, then the
-        // files the item will reference: any it may not attach refuse the
-        // write, and the rest are indexed and promoted in the item's own
-        // transaction.
+        // The field values are put in their canonical shape and pass the one
+        // check every write runs, then the files the item will reference: any
+        // it may not attach refuse the write, and the rest are indexed and
+        // promoted in the item's own transaction.
         let refs = self
-            .checked_file_references(&input.item_type, input.fields.as_ref(), None)
+            .checked_file_references(&input.item_type, input.fields.as_mut(), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -1007,7 +997,7 @@ impl ItemService {
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
-        fields: &serde_json::Value,
+        fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         self.validate_page_builder_fields(item_type, Some(fields), previous)
@@ -1750,19 +1740,10 @@ impl ItemService {
         )
         .await?;
 
-        // A Telephone value is filled in with its E.164 form, when it has
-        // one, before the write is checked.
-        if let Some(fields) = input.fields.as_mut() {
-            let mut conn = self.inner.pool.acquire().await?;
-            let definitions =
-                file_refs::load_field_definitions(&mut conn, &existing.item_type).await?;
-            field_value::canonicalize_field_values(fields, &definitions, Some(&existing.fields));
-        }
-
         // A write that replaces `fields` has its changed values checked and
         // replaces the item's file references, in the same transaction; one
         // that leaves `fields` alone leaves them.
-        let refs = match input.fields.as_ref() {
+        let refs = match input.fields.as_mut() {
             Some(fields) => {
                 let refs = self
                     .checked_file_references(
@@ -2035,15 +2016,18 @@ impl ItemService {
     }
 
     /// The files `fields` references, for an item of `item_type`, after its
-    /// values pass the one field value check ([`field_values`]): `Err` carrying
-    /// [`field_values::InvalidFieldValues`] when they do not. `previous` is the stored field
-    /// map on an update or revert; a field the write leaves as it was is not
-    /// judged again. One read of the type's field definitions serves both, and
-    /// the tags the write names are looked up in one query. See [`file_refs`].
+    /// values are put in their canonical shape
+    /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
+    /// Link without its empty members) and pass the one field value check
+    /// ([`field_values`]): `Err` carrying [`field_values::InvalidFieldValues`]
+    /// when they do not. `previous` is the stored field map on an update or
+    /// revert; a field the write leaves as it was is not judged again. One
+    /// read of the type's field definitions serves all three, and the tags the
+    /// write names are looked up in one query. See [`file_refs`].
     async fn checked_file_references(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         let Some(fields) = fields else {
@@ -2051,6 +2035,8 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        field_value::canonicalize_field_values(fields, &definitions, previous);
+        let fields = &*fields;
         field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
