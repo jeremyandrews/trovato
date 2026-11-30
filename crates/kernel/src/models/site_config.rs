@@ -308,13 +308,26 @@ impl SiteConfig {
     /// Used when one key supersedes another, so a site is not left with two
     /// settings that can disagree.
     pub async fn delete(pool: &PgPool, key: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM site_config WHERE key = $1")
-            .bind(key)
-            .execute(pool)
-            .await
-            .context("failed to delete site config")?;
+        let deleted = Self::delete_in(pool, key).await?;
         crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
         purge_for_key(key);
+
+        Ok(deleted)
+    }
+
+    /// [`Self::delete`] on `executor` (a transaction the caller commits),
+    /// without telling the other servers: the caller bumps
+    /// `CacheKind::SiteConfig` and purges once the write has committed, as
+    /// [`Self::set_in`] documents.
+    pub(crate) async fn delete_in<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        key: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM site_config WHERE key = $1")
+            .bind(key)
+            .execute(executor)
+            .await
+            .context("failed to delete site config")?;
 
         Ok(result.rows_affected() > 0)
     }
