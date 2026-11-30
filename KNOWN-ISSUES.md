@@ -149,14 +149,25 @@ partly covered:
 |---|---|
 | `site_name`, `site_slogan`, `site_mail`, `front_page`, `items_per_page`, registration mode, the SMTP settings, `notify_admin_on_register`, `update_check` | `/admin/config/site` |
 | `pathauto_patterns` | `/admin/config/pathauto` |
-| `robots_txt_custom` | **none** |
-| Anything a plugin defines | **none** |
+| `robots_txt_custom` and the AI crawler toggles (`gptbot_blocked` and the rest of `AI_CRAWLERS`) | `/admin/config/site` |
+| Settings a plugin declares under `[config.settings]` in its manifest | `/admin/plugins/{plugin}/settings` |
 
 There is deliberately **no generic variable editor**, and there should not be one.
 A form that writes arbitrary JSON into arbitrary `site_config` keys is a form that
 can break a site in ways the kernel parses at startup, with no validation possible
 because the schema is per key. What a specific variable needs is a specific field on
-a specific screen, which is how the covered ones got there.
+a specific screen, which is how the covered ones got there. A plugin's `[config.settings]`
+declaration is what makes its own settings specific in the same sense: a label, a
+type and a server-side check, one entry per setting, rather than one form for
+every key a plugin might ever write.
+
+A plugin's `plugin.{plugin}.{name}` key that is not declared under
+`[config.settings]` is the plugin's own runtime state, such as a timer's last
+fired time, and has no screen by design: the same reasoning against a generic
+variable editor applies to it. `trovato_ai.field_rules` stays import only for
+now too: it is a structured list of rules, not a scalar setting, so it does
+not fit `[config.settings]` either; see BL-175 in
+[docs/BACKLOG.md](docs/BACKLOG.md).
 
 This list is no longer only prose. `crates/kernel/tests/config_admin_coverage_test.rs`
 holds the audit as a table: every config entity type either names an admin path that

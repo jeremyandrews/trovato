@@ -28,7 +28,8 @@ pub use dependency::{check_dependencies, resolve_load_order};
 pub use error::PluginError;
 pub use info_parser::{
     AccessDecl, KNOWN_HOST_INTERFACES, KNOWN_TAPS, MigrationConfig, PluginCapabilities,
-    PluginConfigDecl, PluginInfo, RecordTypeDecl, TapConfig, TapOptions, VocabularyOwnerDecl,
+    PluginConfigDecl, PluginInfo, PluginSettingDecl, RecordTypeDecl, SettingType, TapConfig,
+    TapOptions, VocabularyOwnerDecl,
 };
 pub(crate) use runtime::WasmtimeExt;
 pub use runtime::{CompiledPlugin, PluginConfig, PluginLoadError, PluginRuntime, PluginState};
