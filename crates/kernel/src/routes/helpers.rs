@@ -1155,6 +1155,153 @@ pub async fn read_stages(
     }
 }
 
+/// The breadcrumb trail of the page at `path` titled `title`, for the
+/// `breadcrumbs` context variable: `Home`, then a crumb for each parent
+/// segment of `path` that is a page `viewer` may open, then the page itself.
+///
+/// `path` is the page's own address without its language prefix (`/learn/part-1`,
+/// not `/it/learn/part-1`). Each parent (`/learn`) is resolved to a page: an
+/// item alias (a Live item, or any item for an administrator), a gather page
+/// (`/gather/{id}` through an alias, as a gather's `canonical_url` is served,
+/// or one of its routes with no parameters), or a plugin's page route with a
+/// title. A parent that is none of these, or that
+/// the viewer may not open (an unpublished item for an anonymous visitor, a
+/// gather or route behind a permission they lack), is left out rather than
+/// shown. Every crumb is `{path, title}`, its path carrying the request's
+/// language prefix, and the last also has `current: true`.
+///
+/// A source path (`/item/{id}`, `/gather/{id}`) has no parents worth naming,
+/// and the front page has no trail at all (an empty vector). Otherwise every
+/// parent is resolved in one query, whatever the depth.
+pub async fn breadcrumb_trail(
+    state: &AppState,
+    viewer: &UserContext,
+    path: &str,
+    title: &str,
+    stage_ids: &[Uuid],
+    language: &str,
+) -> Vec<serde_json::Value> {
+    if super::front::is_front_page_request() {
+        return Vec::new();
+    }
+
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let parents = if path.starts_with("/item/") || path.starts_with("/gather/") {
+        Vec::new()
+    } else {
+        parent_paths(path)
+    };
+
+    let mut titles: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if !parents.is_empty() {
+        // A translated title lives in the content translation plugin's table,
+        // which exists only where that plugin is on.
+        let translate_to = (language != state.default_language()
+            && state.is_plugin_enabled("trovato_content_translation"))
+        .then_some(language);
+        let pages = crate::models::UrlAlias::pages_at_aliases(
+            state.db(),
+            &parents,
+            stage_ids,
+            language,
+            translate_to,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to resolve breadcrumb parents");
+            Vec::new()
+        });
+        let mut aliased: std::collections::HashMap<String, crate::models::AliasedPage> = pages
+            .into_iter()
+            .map(|page| (page.alias.clone(), page))
+            .collect();
+        for parent in &parents {
+            let found = match aliased.remove(parent) {
+                Some(page) => match page.item {
+                    // A Live item is decided as its own page would be, and so
+                    // is any item for an administrator: neither decision
+                    // reads the database. For anyone else a staged item's
+                    // visibility costs a stage lookup per parent, more than
+                    // the one query a trail may spend, so it is left out (it
+                    // fails closed).
+                    Some(item) if item.stage_id == LIVE_STAGE_ID || viewer.is_admin() => state
+                        .items()
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false)
+                        .then_some(item.title),
+                    Some(_) => None,
+                    None => route_page_title(state, viewer, &page.source),
+                },
+                None => route_page_title(state, viewer, parent),
+            };
+            if let Some(found) = found {
+                titles.insert(parent.clone(), found);
+            }
+        }
+    }
+
+    let prefix = crate::i18n::request_language_prefix();
+    let home = if prefix.is_empty() {
+        "/".to_string()
+    } else {
+        prefix.clone()
+    };
+    let mut trail = vec![serde_json::json!({"path": home, "title": "Home"})];
+    for parent in &parents {
+        if let Some(found) = titles.get(parent) {
+            trail.push(serde_json::json!({"path": format!("{prefix}{parent}"), "title": found}));
+        }
+    }
+    trail.push(serde_json::json!({
+        "path": format!("{prefix}{path}"),
+        "title": title,
+        "current": true,
+    }));
+    trail
+}
+
+/// The address a request asked for, as an alias is stored: without its
+/// query string and language prefix, and percent-decoded. What
+/// [`breadcrumb_trail`] walks.
+pub fn page_path(state: &AppState, requested: &str) -> String {
+    let path = requested.split(['?', '#']).next().unwrap_or(requested);
+    let (path, _) =
+        crate::middleware::path_alias::strip_language_prefix(path, &state.known_languages());
+    match urlencoding::decode(&path) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => path.clone(),
+    }
+}
+
+/// Every proper prefix of `path` that ends at a segment: `/a/b/c` gives
+/// `/a` and `/a/b`.
+fn parent_paths(path: &str) -> Vec<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    (1..segments.len())
+        .map(|n| format!("/{}", segments[..n].join("/")))
+        .collect()
+}
+
+/// The title of the page the kernel or a plugin serves at `path` itself, when
+/// `viewer` may open it: a gather page, or a plugin's page route with no
+/// parameters. A gather route that takes parameters is a family of pages, not
+/// one, so it is no crumb.
+fn route_page_title(state: &AppState, viewer: &UserContext, path: &str) -> Option<String> {
+    if let Some(query) = state.gather().page_query_at(path) {
+        return crate::gather::authorize_gather(viewer, &query)
+            .is_ok()
+            .then(|| query.label.clone());
+    }
+    let menu = state.menu_registry().get(path)?;
+    let is_page = menu.handler_type == "page"
+        && menu.method.eq_ignore_ascii_case("GET")
+        && !menu.path.contains('{')
+        && !menu.path.contains(':');
+    let may_open = menu.permission.is_empty() || viewer.can(&menu.permission);
+    (is_page && may_open && !menu.title.is_empty()).then(|| menu.title.clone())
+}
+
 /// The context of a visitor with no session user: the anonymous user row with
 /// the anonymous role's real permissions.
 ///
@@ -1542,6 +1689,18 @@ pub async fn render_page_builder_field(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_has_a_parent_for_every_segment_but_its_last() {
+        assert_eq!(
+            parent_paths("/blog/2026/post"),
+            vec!["/blog".to_string(), "/blog/2026".to_string()]
+        );
+        assert_eq!(parent_paths("/learn/part-1"), vec!["/learn".to_string()]);
+        assert!(parent_paths("/news").is_empty());
+        assert!(parent_paths("/").is_empty());
+        assert_eq!(parent_paths("/a//b/"), vec!["/a".to_string()]);
+    }
 
     #[test]
     fn a_blank_temperature_is_unset_and_a_number_is_clamped() {

@@ -1731,3 +1731,166 @@ async fn mail_limits_merge_keeps_a_hand_written_limit() {
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert!(ran.stdout.contains("old_blog  (Old blog)"), "{}", ran.all());
 }
+
+// =============================================================================
+// trovato queue-runner (B341)
+// =============================================================================
+
+/// The resident queue runner's setting, as the kernel reads it.
+async fn queue_runner_config(pool: &PgPool) -> trovato_kernel::cron::QueueRunnerConfig {
+    trovato_kernel::models::SiteConfig::get(pool, "queue_runner")
+        .await
+        .unwrap()
+        .map(|v| serde_json::from_value(v).unwrap())
+        .unwrap_or_default()
+}
+
+/// `trovato queue-runner enable` and `disable` change the setting the
+/// kernel reads at boot and on every cron run, with no SQL, and write the
+/// change to the site log as the cron report's form does. A value out of
+/// range is refused and changes nothing.
+#[tokio::test]
+async fn queue_runner_enable_and_disable_change_the_kernels_setting() {
+    let db = migrated("cli_queue_runner").await;
+    assert!(
+        !queue_runner_config(db.pool()).await.enabled,
+        "off by default"
+    );
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "2"],
+        "",
+    )
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(config.enabled, "{}", ran.all());
+    assert_eq!(config.poll_interval_secs, 2);
+    assert!(
+        ran.stdout.contains("restart"),
+        "says a restart starts it: {}",
+        ran.all()
+    );
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM system_log WHERE log_type = 'config' \
+         AND message = 'queue runner setting saved'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(logged, 1, "the change is in the site log");
+
+    let ran = run(
+        &db.url(),
+        &["queue-runner", "enable", "--poll-interval-secs", "0"],
+        "",
+    )
+    .await;
+    assert_ne!(ran.code, Some(0), "0 is refused: {}", ran.all());
+    assert!(ran.stderr.contains("1 to 3600"), "{}", ran.all());
+    assert_eq!(queue_runner_config(db.pool()).await.poll_interval_secs, 2);
+
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(config.poll_interval_secs, 2, "disable keeps the interval");
+
+    let ran = run(&db.url(), &["queue-runner", "show"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(ran.stdout.contains("off"), "{}", ran.all());
+}
+
+/// One cron run on `cron`, waiting out a run another test holds the shared
+/// cron lock for.
+async fn cron_tasks(cron: &trovato_kernel::cron::CronService) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match cron.run().await {
+            trovato_kernel::cron::CronResult::Completed { tasks_run, .. } => return tasks_run,
+            other if Instant::now() > deadline => panic!("cron never ran: {other:?}"),
+            _ => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// B341: with the setting on, cron hands draining over only once a runner is
+/// running in its own process. Switched on and not yet started, which is
+/// every server between the save and its restart, cron keeps draining.
+#[tokio::test]
+async fn cron_drains_until_its_own_runner_is_running() {
+    use std::sync::Arc;
+    use trovato_kernel::cron::{CronService, QUEUE_DRAIN_LEFT_TO_RUNNER, QueueRunnerConfig};
+
+    let db = migrated("cron_runner_handoff").await;
+    let cron = Arc::new(CronService::new(
+        redis::Client::open(trovato_test_utils::env::redis_url()).unwrap(),
+        db.pool().clone(),
+    ));
+    trovato_kernel::cron::save_queue_runner_config(
+        db.pool(),
+        &QueueRunnerConfig {
+            enabled: true,
+            poll_interval_secs: 1,
+        },
+    )
+    .await
+    .unwrap();
+
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        !tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "switched on but no runner started: cron must still drain: {tasks:?}"
+    );
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let runner = tokio::spawn(cron.clone().run_queue_runner(token.clone()));
+    let started = Instant::now();
+    while !cron.queue_runner_running() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the runner never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "with this process's runner running, cron leaves draining to it: {tasks:?}"
+    );
+
+    token.cancel();
+    runner.await.unwrap();
+    assert!(
+        !cron.queue_runner_running(),
+        "a stopped runner hands draining back"
+    );
+    let tasks = cron_tasks(&cron).await;
+    assert!(
+        !tasks.iter().any(|t| t == QUEUE_DRAIN_LEFT_TO_RUNNER),
+        "{tasks:?}"
+    );
+}
+
+/// A cycle stored before B341 outside today's range (0 was taken, and ran as
+/// 1) still loads, so `disable` is not refused for it.
+#[tokio::test]
+async fn queue_runner_disable_works_with_a_legacy_cycle() {
+    let db = migrated("cli_queue_runner_legacy").await;
+    trovato_kernel::models::SiteConfig::set(
+        db.pool(),
+        "queue_runner",
+        serde_json::json!({"enabled": true, "poll_interval_secs": 0}),
+    )
+    .await
+    .unwrap();
+    let ran = run(&db.url(), &["queue-runner", "disable"], "").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    let config = queue_runner_config(db.pool()).await;
+    assert!(!config.enabled);
+    assert_eq!(
+        config.poll_interval_secs, 1,
+        "read as the nearest allowed cycle"
+    );
+}

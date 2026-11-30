@@ -12,8 +12,8 @@ Columns: the path as registered; its methods; its group; the handler and where i
 - Appearance: 3 routes
 - People: 17 routes
 - Extend: 13 routes
-- Configuration: 27 routes
-- Reports: 7 routes
+- Configuration: 28 routes
+- Reports: 8 routes
 
 <!-- kernel routes -->
 
@@ -144,12 +144,13 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/config/redirects/{id}/edit` | GET,POST | Configuration | `GET: edit_redirect_form \| POST: edit_redirect_submit` (crates/kernel/src/routes/admin_redirect.rs:194, crates/kernel/src/routes/admin_redirect.rs:247) | GET: admin/redirect-form.html \| POST: redirect (re-renders admin/redirect-form.html on error) | require_permission("administer redirects"); CSRF on POST; plugin trovato_redirects enabled |
 | `/admin/config/redirects/add` | GET,POST | Configuration | `GET: add_redirect_form \| POST: add_redirect_submit` (crates/kernel/src/routes/admin_redirect.rs:127, crates/kernel/src/routes/admin_redirect.rs:153) | GET: admin/redirect-form.html \| POST: redirect (re-renders admin/redirect-form.html on error) | require_permission("administer redirects"); CSRF on POST; plugin trovato_redirects enabled |
 | `/admin/config/performance` | GET,POST | Configuration | `GET: performance_page \| POST: clear_caches` (crates/kernel/src/routes/admin_performance.rs) | GET: admin/config/performance.html \| POST: redirect | require_any_permission("clear caches", "administer site"); CSRF on POST |
-| `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:309 \| POST: crates/kernel/src/routes/admin_search.rs:318) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
+| `/admin/config/search` | GET,POST | Configuration | `GET: show_form \| POST: save_form` (GET: crates/kernel/src/routes/admin_search.rs:638 \| POST: crates/kernel/src/routes/admin_search.rs:655) | GET: admin/config/search.html \| POST: redirect (re-renders admin/config/search.html on error) | require_permission("administer site") |
+| `/admin/config/search/embedding` | POST | Configuration | `save_embedding` (crates/kernel/src/routes/admin_embed.rs:123) | redirect | require_permission("administer site") |
 | `/admin/config/site` | GET,POST | Configuration | `GET: site_config_form \| POST: site_config_submit` (GET: crates/kernel/src/routes/admin_config.rs:81 \| POST: crates/kernel/src/routes/admin_config.rs:168) | GET: admin/config/site.html \| POST: redirect (re-renders admin/config/site.html on error) | require_permission("administer site") |
 | `/admin/config/site/maintenance` | POST | Configuration | `maintenance_submit` (crates/kernel/src/routes/admin_config.rs:523) | redirect | require_permission("administer site") |
 | `/admin/config/site/test-email` | POST | Configuration | `test_email` (crates/kernel/src/routes/admin_config.rs:374) | redirect | require_permission("administer site") |
-| `/admin/embed/backfill` | POST | Configuration | `backfill` (crates/kernel/src/routes/admin_embed.rs:66) | JSON | require_admin_json (is_admin only); CSRF header |
-| `/admin/embed/status` | GET | Configuration | `embed_status` (crates/kernel/src/routes/admin_embed.rs:40) | JSON | require_admin_json (is_admin only) |
+| `/admin/embed/backfill` | POST | Configuration | `backfill` (crates/kernel/src/routes/admin_embed.rs:203) | JSON | require_admin_json (is_admin only); CSRF header |
+| `/admin/embed/status` | GET | Configuration | `embed_status` (crates/kernel/src/routes/admin_embed.rs:177) | JSON | require_admin_json (is_admin only) |
 | `/admin/recovery` | GET,POST | Configuration | `GET: admin_recovery_page \| POST: admin_recovery_save` (GET: crates/kernel/src/routes/recovery.rs:847 \| POST: crates/kernel/src/routes/recovery.rs:894) | GET: admin/recovery.html \| POST: a form post redirects back (B199), JSON answers JSON | GET: require_permission("administer users") \| POST: require_permission_json("administer users") |
 | `/admin/stage/current` | GET | Configuration | `get_current_stage` (crates/kernel/src/routes/admin.rs:113) | JSON | require_use_stages: authenticated + can("use stages") |
 | `/admin/stage/switch` | POST | Configuration | `switch_stage` (crates/kernel/src/routes/admin.rs:66) | JSON | require_use_stages: authenticated + can("use stages") (403 AppError); CSRF header |
@@ -159,9 +160,10 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/structure/stages/add` | GET,POST | Configuration | `GET: add_stage_form \| POST: add_stage_submit` (GET: crates/kernel/src/routes/admin_stage.rs:224 \| POST: crates/kernel/src/routes/admin_stage.rs:253) | GET: admin/stage-form.html \| POST: redirect (re-renders admin/stage-form.html on error) | require_permission("administer site") |
 | `/admin/reports/audit` | GET | Reports | `audit_report` (crates/kernel/src/routes/admin_audit.rs:50) | admin/reports/audit.html | require_permission("view audit log"); plugin trovato_audit_log enabled |
 | `/admin/reports/accessibility` | GET | Reports | `accessibility_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/accessibility.html | require_permission("administer site"); file links only with "access files" |
-| `/admin/reports/cron` | GET,POST | Reports | `GET: cron_report \| POST: run_cron_now` (GET: crates/kernel/src/routes/admin_reports.rs:114 \| POST: crates/kernel/src/routes/admin_reports.rs:204) | GET: admin/reports/cron.html \| POST: redirect | require_any_permission("run cron", "administer site"); CSRF on POST |
-| `/admin/reports/cron/scheduler` | POST | Reports | `save_scheduler_settings` (crates/kernel/src/routes/admin_reports.rs:264) | redirect | require_permission("administer site") |
-| `/admin/reports/log` | GET | Reports | `log_report` (crates/kernel/src/routes/admin_reports.rs:355) | admin/reports/log.html | require_permission("administer site") |
+| `/admin/reports/cron` | GET,POST | Reports | `GET: cron_report \| POST: run_cron_now` (GET: crates/kernel/src/routes/admin_reports.rs:161 \| POST: crates/kernel/src/routes/admin_reports.rs:289) | GET: admin/reports/cron.html \| POST: redirect | require_any_permission("run cron", "administer site"); CSRF on POST |
+| `/admin/reports/cron/scheduler` | POST | Reports | `save_scheduler_settings` (crates/kernel/src/routes/admin_reports.rs:336) | redirect | require_permission("administer site") |
+| `/admin/reports/cron/queue-runner` | POST | Reports | `save_queue_runner_settings` (crates/kernel/src/routes/admin_reports.rs:417) | redirect | require_permission("administer site") |
+| `/admin/reports/log` | GET | Reports | `log_report` (crates/kernel/src/routes/admin_reports.rs:517) | admin/reports/log.html | require_permission("administer site") |
 | `/admin/reports/overview` | GET | Reports | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
 | `/admin/reports/search` | GET | Reports | `report` (crates/kernel/src/routes/admin_search_report.rs:64) | admin/reports/search.html | require_permission("administer site") |
 | `/admin/reports/status` | GET | Reports | `status_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/status.html | require_permission("administer site") |
