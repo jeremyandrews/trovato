@@ -3,24 +3,31 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      # Documentation-only commits cannot change build or test outcomes, and a
-      # full CI run costs roughly 58 job-minutes plus a Docker image build.
-      #
-      # This is safe only while `main` has no required status checks. If branch
-      # protection with required checks is ever enabled, revisit it: a skipped
-      # required check stays pending forever and blocks the merge.
-      - '**/*.md'
+    # Documentation-only commits cannot change build or test outcomes, and a
+    # full CI run costs roughly 58 job-minutes plus a Docker image build. So
+    # Markdown is excluded, except the Markdown files a test reads: a commit
+    # that changes only one of those can fail a test, and skipped on the pull
+    # request and on `main` alike, it would surface only as the next full
+    # run's failure (B371). `scripts/ci-scripts-test.sh` checks that every
+    # Markdown path the Rust code reads is listed here, in both filters.
+    # (`paths` rather than `paths-ignore`, which cannot re-include a path.)
+    #
+    # This is safe only while `main` has no required status checks. If branch
+    # protection with required checks is ever enabled, revisit it: a skipped
+    # required check stays pending forever and blocks the merge.
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'KNOWN-ISSUES.md'
+      - 'docs/admin/inventory.md'
   pull_request:
     branches: [main]
-    paths-ignore:
-      # Documentation-only commits cannot change build or test outcomes, and a
-      # full CI run costs roughly 58 job-minutes plus a Docker image build.
-      #
-      # This is safe only while `main` has no required status checks. If branch
-      # protection with required checks is ever enabled, revisit it: a skipped
-      # required check stays pending forever and blocks the merge.
-      - '**/*.md'
+    # The same filter as `push`, for the same reasons.
+    paths:
+      - '**'
+      - '!**/*.md'
+      - 'KNOWN-ISSUES.md'
+      - 'docs/admin/inventory.md'
   # Runs the whole workflow by hand, on any branch.
   workflow_dispatch:
 
@@ -277,6 +284,7 @@ jobs:
       # job that builds plugins calls; the Plugin Build Parity Guard fails a pull
       # request that builds them any other way (B235).
       - name: Build WASM plugins
+        id: plugins
         run: ./scripts/ci-build-plugins.sh
 
       # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
@@ -284,15 +292,15 @@ jobs:
       # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
       # so a failure says what it is; the unit test step reuses its build.
       - name: Migration compatibility rule
-        if: matrix.shard == 1
+        if: ${{ matrix.shard == 1 && !cancelled() && steps.plugins.outcome == 'success' }}
         run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
 
       # Unit + doc tests are cheap relative to the integration binaries, so each
-      # runs once for the whole workspace rather than on all three shards. They
-      # are split one part per shard, because each part's cost is mostly one
-      # compile of the kernel with `cfg(test)`: on one shard they were 6.7
-      # minutes that put shard 1 ten minutes behind the other two (run
-      # 45316035626). scripts/ci-test-shard.sh starts each shard's integration
+      # runs once for the whole workspace rather than on every shard. They are
+      # split one part each on shards 1 to 3 (shard 4 has none), because each
+      # part's cost is mostly one compile of the kernel with `cfg(test)`: on one
+      # shard they were 6.7 minutes that put shard 1 ten minutes behind the
+      # others (run 45316035626). scripts/ci-test-shard.sh starts each shard's integration
       # share from these, through the `@shard` lines of
       # .config/ci-test-weights.txt; move a part here and move its line there.
       #
@@ -310,26 +318,36 @@ jobs:
       # process environment, which `EnvGuard` (crates/test-utils/src/env.rs)
       # already locks and which no other test process can see.
       - name: Unit tests (library targets)
-        if: matrix.shard == 1
+        if: ${{ matrix.shard == 1 && !cancelled() && steps.plugins.outcome == 'success' }}
         run: cargo nextest run --no-fail-fast --workspace --lib --profile ci
       - name: Unit tests (binary targets)
-        if: matrix.shard == 2
+        if: ${{ matrix.shard == 2 && !cancelled() && steps.plugins.outcome == 'success' }}
         run: cargo nextest run --no-fail-fast --workspace --bins --profile ci
       # nextest does not run doc tests; cargo does. Each crate's doc tests are
       # timed together, for the budget step (scripts/ci-test-timings.awk).
       - name: Doc tests
-        if: matrix.shard == 3
+        if: ${{ matrix.shard == 3 && !cancelled() && steps.plugins.outcome == 'success' }}
         run: |
           set -euo pipefail
           mkdir -p target/ci-timings
           cargo test --no-fail-fast --all --doc 2>&1 \
             | awk -v doc=1 -v targets=target/ci-timings/doc.txt -f scripts/ci-test-timings.awk
 
+      # A failing migration rule, unit or doc step must not hide the shard's
+      # integration targets, which no other step runs (B371). So from the
+      # plugin build on, no step takes the default `success()` condition: each
+      # runs when the step before it in its own chain succeeded, the unit and
+      # doc steps after `steps.plugins`, the integration chain from the disk
+      # wait to the slow test budget one step after another. Any failed step
+      # still fails the job.
+      #
       # Here, not before the first build: the unit or doc step builds into
       # the ~14 GB the runner starts with while the deletion runs (it took
       # 74 to 108 s of waiting in run 45406677098), and is done long before
       # the 60-odd integration binaries below need the reclaimed space.
       - name: Wait for the disk space
+        id: disk
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
         run: |
           until [ -f "$RUNNER_TEMP/disk-reclaimed" ]; do sleep 2; done
           cat "$RUNNER_TEMP/disk-reclaim.log"
@@ -353,9 +371,13 @@ jobs:
       # test tool only: the kernel builds the index itself and the image has
       # no `pagefind` binary.
       - uses: actions/setup-node@v5
+        id: node
+        if: ${{ !cancelled() && steps.disk.outcome == 'success' }}
         with:
           node-version: 22
       - name: Install the pinned Pagefind CLI for the index gates
+        id: pagefind
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: |
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v1.3.0/pagefind-v1.3.0-x86_64-unknown-linux-musl.tar.gz" \
             | tar xz -C "$RUNNER_TEMP" pagefind
@@ -367,9 +389,13 @@ jobs:
       # random credentials made by the script; they fail, not skip, under CI
       # when it is missing.
       - name: Start MinIO for the S3 storage tests
+        id: minio
+        if: ${{ !cancelled() && steps.pagefind.outcome == 'success' }}
         run: ./scripts/ci-start-minio.sh
 
       - name: Run integration tests (shard ${{ matrix.shard }}/4)
+        id: pass1
+        if: ${{ !cancelled() && steps.minio.outcome == 'success' }}
         env:
           SHARD: ${{ matrix.shard }}
           TIMINGS_FILE: target/ci-timings/pass-1.txt
@@ -397,6 +423,8 @@ jobs:
       #                was what it took to show up, which is exactly why this is
       #                a guard on the growth and not on the symptom.
       - name: Snapshot the shared fixture between passes
+        id: snapshot
+        if: ${{ !cancelled() && steps.pass1.outcome == 'success' }}
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || sudo apt-get install -y -qq postgresql-client
@@ -436,6 +464,8 @@ jobs:
       # time the branch that caused it has moved on — and at three minutes a
       # shard, off the critical path, there is nothing to buy by waiting.
       - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/4)
+        id: pass2
+        if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
         env:
           SHARD: ${{ matrix.shard }}
           TIMINGS_FILE: target/ci-timings/pass-2.txt
@@ -458,6 +488,8 @@ jobs:
       # `check` calls keep an allowance argument only so that a future exception
       # has somewhere to be written down with its reason.
       - name: The shared fixture must not grow across a pass
+        id: grow
+        if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || sudo apt-get install -y -qq postgresql-client
@@ -518,6 +550,8 @@ jobs:
       # It does NOT make CI equivalent to a single-database `cargo test --all` —
       # see the note at the top of this job. That gap is documented, not closed.
       - name: Shared-fixture contamination guard
+        id: guard
+        if: ${{ !cancelled() && steps.grow.outcome == 'success' }}
         run: |
           set -euo pipefail
           # Do not assume the runner image ships psql: a missing binary here
@@ -552,6 +586,7 @@ jobs:
       # and the script fails on a missing or empty one: a report that went
       # missing would otherwise leave its tests out of the budget, unnoticed.
       - name: Slow test budget
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: |
           set -euo pipefail
           reports="target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests"
@@ -697,16 +732,7 @@ jobs:
       - name: Generate coverage report
         env:
           SHARD: ${{ matrix.shard }}
-          CARGO_TEST: cargo llvm-cov --no-report
-        run: |
-          set -euo pipefail
-          cargo llvm-cov clean --workspace
-          case "$SHARD" in
-            1) cargo llvm-cov nextest --no-report --no-fail-fast --workspace --lib ;;
-            2) cargo llvm-cov nextest --no-report --no-fail-fast --workspace --bins ;;
-          esac
-          ./scripts/ci-test-shard.sh
-          cargo llvm-cov report --lcov --output-path lcov.info
+        run: ./scripts/ci-coverage-shard.sh
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5

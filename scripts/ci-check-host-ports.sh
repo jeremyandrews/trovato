@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# Every host port a compose file publishes, including the default of a
-# `${VAR:-port}` mapping, must be below 32768.
+# No host port a compose file publishes, including the default of a
+# `${VAR:-port}` mapping, may fall in Linux's ephemeral range, 32768 to 60999.
+# Both mapping forms are read: the short `[ip:]host:container` list item,
+# unquoted or in either quotes, and the long form's `published:` field.
 #
 #   ./scripts/ci-check-host-ports.sh                    # every docker-compose*.yml
 #   ./scripts/ci-check-host-ports.sh docker-compose.cluster.yml
@@ -18,20 +20,28 @@ if [ "$#" -eq 0 ]; then
   set -- "$ROOT"/docker-compose*.yml
 fi
 
+# A host port is a number or a `${VAR:-number}` (or `${VAR-number}`) default.
+HOST='([0-9]+|\$\{[A-Za-z_][A-Za-z0-9_]*:?-([0-9]+)\})'
+Q="[\"']?"
+
 bad=0
 for file in "$@"; do
   [ -f "$file" ] || { echo "::error::no such compose file: $file"; exit 1; }
-  # A port mapping is a list item of the form [ip:]host:container, the host
-  # part either a number or ${VAR:-number}.
   while read -r port; do
-    if [ "$port" -ge 32768 ]; then
-      echo "::error file=$file::host port $port is in the ephemeral range (32768 and up); pick one below 32768"
+    case "$port" in
+      '' | *[!0-9]*)
+        echo "::error file=$file::could not read a host port from '$port'"
+        exit 1
+        ;;
+    esac
+    if [ "$port" -ge 32768 ] && [ "$port" -le 60999 ]; then
+      echo "::error file=$file::host port $port is in Linux's ephemeral range (32768 to 60999); pick another"
       bad=1
     fi
   done < <(sed -nE \
-    -e 's/^[[:space:]]*-[[:space:]]*"?([0-9.]+:)?\$\{[A-Za-z_][A-Za-z0-9_]*:-([0-9]+)\}:[0-9]+.*/\2/p' \
-    -e 's/^[[:space:]]*-[[:space:]]*"?([0-9.]+:)?([0-9]+):[0-9]+(\/[a-z]+)?"?[[:space:]]*$/\2/p' \
-    "$file")
+    -e "s/^[[:space:]]*-[[:space:]]*$Q([0-9.]+:)?$HOST:[0-9]+(\/[a-z]+)?$Q[[:space:]]*(#.*)?\$/\2/p" \
+    -e "s/^[[:space:]]*(-[[:space:]]*)?published:[[:space:]]*$Q$HOST$Q[[:space:]]*(#.*)?\$/\2/p" \
+    "$file" | sed -E 's/^\$\{[^}]*-([0-9]+)\}$/\1/')
 done
 [ "$bad" -eq 0 ] || exit 1
-echo "every published host port is below 32768."
+echo "no published host port is in the ephemeral range."
