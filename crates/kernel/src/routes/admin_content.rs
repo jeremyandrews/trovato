@@ -604,6 +604,16 @@ async fn render_content_form_page(
     )];
     if let Some(item) = item {
         extra.extend(super::item_form::stage_element(state, user_ctx, item).await);
+        extra.extend(
+            super::item_form::delete_link_element(
+                state,
+                user_ctx,
+                item,
+                &format!("/admin/content/{}/delete", item.id),
+                &text.scope(|| crate::i18n::text("Delete", &[])),
+            )
+            .await,
+        );
     }
     let mut form = match super::item_form::build(
         state,
