@@ -1801,7 +1801,7 @@ mod tests {
     /// first page of a large site reads from the index in either direction.
     #[test]
     fn the_title_sort_is_the_natural_index_expression() {
-        let index = include_str!("../../migrations/20261217000003_item_title_natural_index.sql");
+        let index = include_str!("../../migrations/20261218000003_item_title_natural_index.sql");
         let title_sql = CONTENT_SORTS
             .iter()
             .find(|(k, _)| *k == "title")

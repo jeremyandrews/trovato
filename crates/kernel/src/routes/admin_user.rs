@@ -2608,8 +2608,8 @@ mod tests {
     #[test]
     fn the_name_sort_is_the_natural_index_expression() {
         let collation =
-            include_str!("../../migrations/20261217000001_trovato_natural_collation.sql");
-        let index = include_str!("../../migrations/20261217000002_users_name_natural_index.sql");
+            include_str!("../../migrations/20261218000001_trovato_natural_collation.sql");
+        let index = include_str!("../../migrations/20261218000002_users_name_natural_index.sql");
         let name_sql = USER_SORTS
             .iter()
             .find(|(k, _)| *k == "name")

@@ -21,7 +21,7 @@ use serde::Serialize;
 
 /// A sort expression in natural order: `natural!("lower(title)")` is
 /// `lower(title) COLLATE trovato_natural`, so "Post 2" sorts before
-/// "Post 10" (the collation is migration `20261217000001`). Only in sort
+/// "Post 10" (the collation is migration `20261218000001`). Only in sort
 /// expressions, never a column's collation: the `q` filter's `ILIKE` and the
 /// name prefix index depend on the default.
 macro_rules! natural {
