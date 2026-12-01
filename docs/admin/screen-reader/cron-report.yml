@@ -86,30 +86,7 @@
       - /url: /admin/reports/timers
   - region "Last run":
     - heading "Last run" [level=2]
-    - table "Last run":
-      - caption: Last run
-      - rowgroup:
-        - row "When 2026-11-29 20:29:43 UTC":
-          - rowheader "When"
-          - cell "2026-11-29 20:29:43 UTC"
-        - row "Server web-1":
-          - rowheader "Server"
-          - cell "web-1"
-        - row "Result completed":
-          - rowheader "Result"
-          - cell "completed"
-        - row "Duration 41 ms":
-          - rowheader "Duration"
-          - cell "41 ms"
-        - 'row "Tasks cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
-          - rowheader "Tasks"
-          - 'cell "cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
-            - list:
-              - listitem: "cleanup_temp_files: 0"
-              - listitem: "cleanup_expired_sessions: 0"
-              - listitem: "cleanup_form_state_cache: 0"
-              - listitem: tap_cron:trovato_scheduled_publishing
-              - listitem: tap_cron:trovato_search
+    - paragraph: Cron has not run in the last day.
   - region "Run now":
     - heading "Run now" [level=2]
     - paragraph: Runs every cron task in this server's process, now, and records the run here.
@@ -124,14 +101,14 @@
     - button "Save scheduler setting"
   - region "Resident queue runner":
     - heading "Resident queue runner" [level=2]
-    - paragraph: "On: this server's runner drains queued jobs every 3 seconds, and its cron leaves them to it."
+    - paragraph: "Off: queued jobs, such as plugin work and search embeddings, are drained at each cron run."
     - paragraph: Turn it on when queued work should finish within seconds rather than by the next cron run. It needs a server that keeps running between requests.
-    - checkbox "Run the resident queue runner" [checked]
+    - checkbox "Run the resident queue runner"
     - text: Run the resident queue runner
     - paragraph: Drains queued jobs on its own short cycle instead of at each cron run. Turning it on takes effect when each server next starts, and cron keeps draining until then; turning it off, or changing the cycle, takes effect at the runner's next pass.
     - text: Queue runner cycle (seconds) (required)
     - paragraph: How long the runner waits between passes. From 1 to 3600; the default is 5.
-    - textbox "Queue runner cycle (seconds) (required)": "3"
+    - textbox "Queue runner cycle (seconds) (required)": "5"
     - button "Save queue runner setting"
   - paragraph:
     - link "Who can do this?":

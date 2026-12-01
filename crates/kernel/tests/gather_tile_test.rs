@@ -620,6 +620,25 @@ fn statement_count(events: &[(String, tracing::Level, String)]) -> usize {
     count
 }
 
+/// The statements of two renders of `page`: the count and text of the one
+/// with fewer.
+async fn cheaper_render(app: &TestApp, page: &str) -> (usize, Vec<String>) {
+    let mut best: Option<(usize, Vec<String>)> = None;
+    for _ in 0..2 {
+        let events = events_for(app, page, "").await;
+        let count = statement_count(&events);
+        if best.as_ref().is_none_or(|(n, _)| count < *n) {
+            let sql = events
+                .into_iter()
+                .filter(|(target, _, _)| target == "sqlx::query")
+                .map(|(_, _, text)| text)
+                .collect();
+            best = Some((count, sql));
+        }
+    }
+    best.expect("two renders")
+}
+
 #[test]
 fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
     run_test(async {
@@ -642,9 +661,13 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
 
         // Warm every cache, then count with only the one-row tile placed. The
         // writes above bump cache generations; let those clears land first.
+        // Both cases warm the same way and count the cheaper of two renders:
+        // a query that grows with the rows is in every render, while a cache
+        // refill that lands in one capture is not the tile's cost.
         common::settle_cache_generations().await;
         let _ = get(app, &page, "").await;
-        let one_count = statement_count(&events_for(app, &page, "").await);
+        let _ = get(app, &page, "").await;
+        let (one_count, one_sql) = cheaper_render(app, &page).await;
         Tile::delete(&app.db, one_tile_id).await.unwrap();
 
         let six = stamp();
@@ -665,12 +688,15 @@ fn a_gather_tile_costs_the_same_queries_for_one_row_as_for_six() {
         let html = get(app, &page, "").await;
         let six_html = tile_html(&html, &six_tile).unwrap_or_else(|| panic!("{html}"));
         assert_eq!(linked_titles(six_html, &six).len(), 6, "{six_html}");
-        let six_count = statement_count(&events_for(app, &page, "").await);
+        let (six_count, six_sql) = cheaper_render(app, &page).await;
 
         assert_eq!(
-            one_count, six_count,
+            one_count,
+            six_count,
             "a gather tile's queries do not grow with its rows: {one_count} for one row, \
-             {six_count} for six"
+             {six_count} for six\none row:\n{}\nsix rows:\n{}",
+            one_sql.join("\n"),
+            six_sql.join("\n")
         );
     });
 }

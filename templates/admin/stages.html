@@ -26,7 +26,7 @@
             {% for stage in stages %}
             <tr>
                 <th scope="row">
-                    <a href="/admin/structure/stages/{{ stage.id }}/edit">{{ stage.label }}</a>
+                    <a id="row-{{ stage.id }}" href="/admin/structure/stages/{{ stage.id }}/edit">{{ stage.label }}</a>
                     {% if stage.is_live %}<span class="badge">{{ t(s="Live") }}</span>{% endif %}
                     {% if stage.description %}<br><small>{{ stage.description }}</small>{% endif %}
                 </th>
@@ -36,11 +36,11 @@
                 <td>{{ stage.weight }}</td>
                 <td>{{ stage.references_summary }}</td>
                 <td class="operations">
-                    <a href="/admin/structure/stages/{{ stage.id }}/edit">{{ t(s="Edit {name}", name=stage.label) }}</a>
+                    {{ list::row_action(href="/admin/structure/stages/" ~ stage.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ stage.id, row_id="row-" ~ stage.id) }}
                     {% if stage.deletable %}
-                    <a class="link-button link-button--danger" href="/admin/structure/stages/{{ stage.id }}/delete">{{ t(s="Delete {name}", name=stage.label) }}</a>
+                    {{ list::delete_link(href="/admin/structure/stages/" ~ stage.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ stage.id, row_id="row-" ~ stage.id) }}
                     {% else %}
-                    <span>{{ t(s="Not deletable: the Live stage, the default stage and the public stage stay.") }}</span>
+                    <span class="operations__note">{{ t(s="Not deletable: the Live stage, the default stage and the public stage stay.") }}</span>
                     {% endif %}
                 </td>
             </tr>

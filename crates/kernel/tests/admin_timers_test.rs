@@ -429,7 +429,7 @@ fn the_listing_pages_filters_and_shows_the_viewers_time() {
         let base = format!("/admin/reports/timers?owner={owner}&sort=name");
         let (_, first) = get(app, &cookies, &base).await;
         let (_, second) = get(app, &cookies, &format!("{base}&page=2")).await;
-        let rows = |html: &str| html.matches("<th scope=\"row\"><code>").count();
+        let rows = |html: &str| html.matches("<th scope=\"row\"><code id=\"row-").count();
         assert_eq!(rows(&first), 50);
         assert_eq!(rows(&second), 6);
         assert!(first.contains("other:paused"));
@@ -466,7 +466,12 @@ fn the_listing_pages_filters_and_shows_the_viewers_time() {
             &format!("/admin/reports/timers?owner={owner}&status=paused"),
         )
         .await;
-        assert!(html.contains("2032-06-01 12:00:00"), "UTC without a zone");
+        assert!(
+            html.contains(
+                r#"<time datetime="2032-06-01T12:00:00+00:00">1 Jun 2032, 12:00:00</time>"#
+            ),
+            "UTC without a zone: {html}"
+        );
         sqlx::query("UPDATE users SET timezone = 'Asia/Tokyo' WHERE id = $1")
             .bind(admin_id)
             .execute(&app.db)
@@ -479,12 +484,13 @@ fn the_listing_pages_filters_and_shows_the_viewers_time() {
             &format!("/admin/reports/timers?owner={owner}&status=paused"),
         )
         .await;
-        assert!(html.contains("2032-06-01 21:00:00"), "Tokyo time");
-        assert!(html.contains("Asia/Tokyo"), "the zone is named");
         assert!(
-            html.contains("2032-06-01T12:00:00Z"),
-            "machine-readable UTC"
+            html.contains(
+                r#"<time datetime="2032-06-01T21:00:00+09:00">1 Jun 2032, 21:00:00</time>"#
+            ),
+            "Tokyo time, with its offset for machines: {html}"
         );
+        assert!(html.contains("Asia/Tokyo"), "the zone is named");
     });
 }
 
@@ -643,6 +649,65 @@ fn the_throttles_form_refuses_a_payload_limit_past_the_ceiling() {
             timer::saved_settings(&app.db).await.unwrap(),
             before,
             "nothing saved"
+        );
+    });
+}
+
+/// Each row action shows its verb and is named by it and the timer's name
+/// (`aria-labelledby`), whichever of Pause and Resume the row offers; the
+/// status is a pill and a firing is written as every admin date is.
+#[test]
+fn every_row_action_is_named_by_its_timer() {
+    run_test(async {
+        let app = shared_app().await;
+        let owner = owner();
+        cleanup(&app.db, &owner);
+        let (_, cookies) = admin(app, "b278names").await;
+        let scheduled = set(&app.db, &owner, "names:scheduled", None).await;
+        let failed = set(&app.db, &owner, "names:failed", None).await;
+        let fired = chrono::DateTime::parse_from_rfc3339("2031-03-04T05:06:07Z").unwrap();
+        sqlx::query(
+            "UPDATE scheduled_timer SET status = 'failed', last_fired_at = $2 WHERE id = $1",
+        )
+        .bind(failed)
+        .bind(fired)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let (status, html) = get(
+            app,
+            &cookies,
+            &format!("/admin/reports/timers?owner={owner}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for (id, name, toggle, pill) in [
+            (scheduled, "names:scheduled", "pause", "done\">Scheduled"),
+            (failed, "names:failed", "resume", "problem\">Failed"),
+        ] {
+            assert!(
+                html.contains(&format!(r#"<code id="row-{id}">{name}</code>"#)),
+                "the row's name element: {html}"
+            );
+            for verb in ["edit", toggle, "run", "cancel"] {
+                let act = format!("act-{verb}-{id}");
+                assert!(
+                    html.contains(&format!(r#"id="{act}" aria-labelledby="{act} row-{id}""#)),
+                    "{verb} is named by the row: {html}"
+                );
+            }
+            assert!(html.contains(&format!("list-status--{pill}")), "{html}");
+        }
+        assert!(
+            !html.contains("aria-label=\"Pause"),
+            "no hidden names: {html}"
+        );
+        assert!(
+            html.contains(
+                r#"<time datetime="2031-03-04T05:06:07+00:00">4 Mar 2031, 05:06:07</time>"#
+            ),
+            "the last firing: {html}"
         );
     });
 }

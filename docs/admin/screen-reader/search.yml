@@ -121,7 +121,7 @@
         - paragraph: Setting on Site settings
       - listitem:
         - link "Administration language":
-          - /url: /admin/preferences#admin-language
+          - /url: /admin/preferences#language
         - paragraph: Setting on Your admin preferences
   - region "Plugins":
     - heading "Plugins" [level=2]

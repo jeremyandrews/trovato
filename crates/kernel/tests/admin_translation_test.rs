@@ -205,6 +205,20 @@ fn the_content_list_lists_each_translation_and_filters_by_language() {
             "the translation row links to its translation"
         );
         assert!(html.contains(r#"name="language""#), "the language filter");
+        // Its Edit shows the verb and is named by the translation's title,
+        // as every row action is.
+        assert!(
+            html.contains(&format!(
+                r#"<a id="row-{item}.it" href="/admin/content/{item}/translate/it">{translated}</a>"#
+            )),
+            "the translation row's name element: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                r#"<a id="act-edit-{item}.it" aria-labelledby="act-edit-{item}.it row-{item}.it" href="/admin/content/{item}/translate/it">Edit</a>"#
+            )),
+            "the translation row's Edit: {html}"
+        );
 
         // Filtered to Italian: the translation's row, not the English item's.
         let (_, html) = get(

@@ -1,4 +1,5 @@
 {% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
 {#- One account's active sessions, for an administrator. Each Sign out is a
     button of the one pipeline form `form` (its id `form_id`), posting to its
     own revoke address through `formaction`, so it works with JavaScript off
@@ -26,14 +27,14 @@
         {% for s in sessions %}
             <tr>
                 <th scope="row">
-                    <span class="session-name">{{ s.device_name }}</span>
+                    <span class="session-name" id="row-{{ s.device_id }}">{{ s.device_name }}</span>
                     <br><small class="text-muted">{{ s.user_agent | truncate(length=90) }}</small>
                 </th>
                 <td>{{ s.ip }}</td>
-                <td>{{ s.created_at }}</td>
-                <td>{{ s.last_seen }}</td>
+                <td>{{ admin_time(ts=s.created_ts) }}</td>
+                <td>{{ admin_time(ts=s.last_seen_ts) }}</td>
                 <td class="operations">
-                    <button type="submit" form="{{ form_id }}" formaction="/admin/users/{{ user.id }}/sessions/{{ s.device_id }}/revoke" class="link-button link-button--danger">{{ t(s="Sign out {device}", device=s.device_name) }}</button>
+                    {{ list::row_button(form=form_id, formaction="/admin/users/" ~ user.id ~ "/sessions/" ~ s.device_id ~ "/revoke", text=t(s="Sign out", ctx="row action"), id="act-sign-out-" ~ s.device_id, row_id="row-" ~ s.device_id, btn_class="link-button link-button--danger") }}
                 </td>
             </tr>
         {% endfor %}
