@@ -349,7 +349,16 @@ pub async fn search(
     if may_open("/admin/content") {
         let (items, total) = state
             .items()
-            .admin_page(None, None, like.as_deref(), "changed DESC", DATA_LIMIT, 0)
+            .admin_page(
+                None,
+                None,
+                like.as_deref(),
+                None,
+                false,
+                "changed DESC",
+                DATA_LIMIT,
+                0,
+            )
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "admin search: content");
@@ -399,7 +408,7 @@ pub async fn search(
     if may_open("/admin/people") {
         let (users, total) = state
             .users()
-            .admin_page(like.as_deref(), "name ASC", DATA_LIMIT, 0)
+            .admin_page(like.as_deref(), None, None, "name ASC", DATA_LIMIT, 0)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "admin search: people");
