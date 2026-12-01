@@ -3,12 +3,12 @@
 //!
 //! `/metrics` is the probe: it is not exempt from host resolution (unlike
 //! `/health`), and a loopback caller with no forwarding header always gets a
-//! deterministic `200` once past it — so whether a request reaches the route
+//! deterministic `200` once past it, so whether a request reaches the route
 //! handler at all is exactly what each case below is testing.
 //!
 //! Requires Postgres + Redis. Builds its own app, not the shared one (it
 //! needs `TENANT_RESOLUTION_METHOD=host`, which the shared app does not use),
-//! but only once for every test in this file — see `app_with_host_mode`.
+//! but only once for every test in this file, see `app_with_host_mode`.
 
 mod common;
 
@@ -21,7 +21,7 @@ use trovato_kernel::models::{SiteConfig, Tenant, TenantDomain};
 const NETWORK_HOST: &str = "network.tenant-host-test.invalid";
 const BASE_DOMAIN: &str = "tenant-host-test.invalid";
 
-/// The one app every test in this file shares — see
+/// The one app every test in this file shares, see
 /// `recovery_plugin_flow_test`'s identical `APP` for why one app, not one per
 /// test: a second concurrently-built `AppState` races the first on plugin
 /// migrations, and a wasmtime pooling allocator per app would add up fast.
@@ -103,7 +103,7 @@ fn a_missing_host_header_is_refused_too() {
 fn the_configured_network_host_is_exempt_from_the_lookup() {
     run_test(async {
         let app = host_app();
-        // No tenant_domain row for NETWORK_HOST at all — it still gets through.
+        // No tenant_domain row for NETWORK_HOST at all, it still gets through.
         assert_eq!(
             metrics_status(app, Some(NETWORK_HOST)).await,
             StatusCode::OK

@@ -54,7 +54,7 @@ impl UrlAliasService {
 
     /// Create an alias. Both paths are stored with their leading slash.
     ///
-    /// `alias` — the path a visitor types — may not be a kernel path
+    /// `alias`, the path a visitor types, may not be a kernel path
     /// (`/user/login` and the like): see `services::reserved_path`.
     pub async fn create(&self, mut input: CreateUrlAlias) -> Result<UrlAlias> {
         input.source = normalize_path(&input.source);

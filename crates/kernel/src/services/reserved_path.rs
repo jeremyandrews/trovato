@@ -1,7 +1,7 @@
 //! A path a blog owner may never claim with a redirect or an alias (BG4 part a).
 //!
 //! Without this check, a blog owner's own redirect or alias could shadow a
-//! kernel path — `/user/login` redirected to an outside destination is a
+//! kernel path, `/user/login` redirected to an outside destination is a
 //! phishing hole, not a configuration mistake. One function, used by both
 //! `Redirect::create`/`update` and `UrlAliasService::create`/`update`, so
 //! there is one place to extend the reserved list.
@@ -24,7 +24,7 @@ const RESERVED_PREFIXES: &[&str] = &[
 
 /// Whether `path` is reserved: a kernel system path, checked after stripping
 /// a leading language prefix (`/it/user/login` counts the same as
-/// `/user/login` — a blog owner cannot route around this by adding one).
+/// `/user/login`, a blog owner cannot route around this by adding one).
 pub fn is_reserved_path(path: &str) -> bool {
     let stripped = strip_language_prefix(path);
     stripped == "/"
@@ -38,7 +38,7 @@ pub fn is_reserved_path(path: &str) -> bool {
 ///
 /// Deliberately narrower than the language-negotiation middleware's own
 /// check (`known_languages.contains`, `crates/kernel/src/middleware/
-/// language.rs`), which this context-free function cannot reach — there is
+/// language.rs`), which this context-free function cannot reach, there is
 /// no `AppState` at a `Redirect::create`/`UrlAliasService::create` call
 /// site, only a `PgPool`. Exactly two lowercase letters, optionally a `-`
 /// and two more (`it`, `es`, `pt-BR`), is loose enough to catch a real

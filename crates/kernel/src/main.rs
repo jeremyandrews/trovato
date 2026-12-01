@@ -243,7 +243,7 @@ enum Commands {
 #[derive(Subcommand)]
 enum BlogAction {
     /// Create a blog: a tenant, its primary domain under `BASE_DOMAIN` (when
-    /// configured), and an owner membership — live without a restart.
+    /// configured), and an owner membership, live without a restart.
     Create {
         /// URL-safe machine name (lowercase letters, digits, `-`, `_`); also
         /// the label under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`).
@@ -255,7 +255,7 @@ enum BlogAction {
         #[arg(long)]
         owner: String,
         /// An additional custom domain for this blog (added by a network
-        /// administrator only — see `docs/design/hosted-tenancy.md`).
+        /// administrator only, see `docs/design/hosted-tenancy.md`).
         #[arg(long)]
         domain: Option<String>,
     },

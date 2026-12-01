@@ -150,7 +150,7 @@ impl TenantDomain {
 
 /// Normalise a request's `Host` header (or an operator-supplied hostname) the
 /// one way: lowercase, no port, no trailing dot, IDNA-folded to its ASCII
-/// (punycode) form — so `café.example.com` and `xn--caf-dma.example.com`
+/// (punycode) form, so `café.example.com` and `xn--caf-dma.example.com`
 /// normalise to the same string and match the same stored row.
 ///
 /// `None` for an IP-literal host (`Host::Ipv4`/`Host::Ipv6`) or anything

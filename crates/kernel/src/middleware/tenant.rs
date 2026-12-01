@@ -45,13 +45,13 @@ pub enum TenantResolution {
     /// that already depends on trusting a header deliberately.
     Header,
     /// Map the request's `Host` header (lowercased, port and trailing dot
-    /// stripped, IDNA-folded — see [`normalize_host`]) through the in-memory
+    /// stripped, IDNA-folded, see [`normalize_host`]) through the in-memory
     /// map [`TenantDirectory`] builds from `tenant_domain`. An unknown host
     /// is refused with `404` and no tenant context at all: handlers that need
     /// a tenant must fail closed, never fall back to the default tenant.
     ///
     /// Never a database query per request: the map is read from, not
-    /// rebuilt, here. Reads `X-Forwarded-Host` never — that header is a
+    /// rebuilt, here. Reads `X-Forwarded-Host` never, that header is a
     /// reverse proxy's business, not the kernel's, and trusting it would let
     /// any passing proxy claim any tenant.
     Host,
@@ -77,7 +77,7 @@ impl TenantResolution {
 ///
 /// Built once at startup from `tenant_domain` and rebuilt on a
 /// `CacheKind::TenantDomains` bump (a domain or blog added, removed or
-/// renamed) — never queried per request. The read side is a `parking_lot`
+/// renamed), never queried per request. The read side is a `parking_lot`
 /// read-lock and a clone of the `Arc`: cheap enough that the hot path pays no
 /// measurable cost over the `Default` mode's static construction (see
 /// `docs/design/hosted-tenancy.md` "Resolution" for why this is a lock rather
@@ -170,7 +170,7 @@ pub async fn resolve_tenant(
 
 /// [`TenantResolution::Host`]'s lookup: the configured network host first
 /// (always the default tenant, whatever `tenant_domain` says), then the
-/// in-memory directory. `None` means refuse the request — an unresolved host
+/// in-memory directory. `None` means refuse the request, an unresolved host
 /// never falls back to the default tenant.
 fn resolve_from_host(state: &AppState, request: &Request<Body>) -> Option<TenantContext> {
     let host = request.headers().get(header::HOST)?.to_str().ok()?;

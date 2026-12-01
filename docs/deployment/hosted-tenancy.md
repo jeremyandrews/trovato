@@ -4,7 +4,7 @@ This is the operator half of [`docs/design/hosted-tenancy.md`](../design/hosted-
 Part (a) of that design is built: resolution, the `tenant_domain` table, and
 per-blog settings. Content, file and cache scoping by tenant, per-blog roles,
 and the admin screen for blog creation are not built yet (the CLI is the
-only way to create a blog today) — do not point real traffic from several
+only way to create a blog today), do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
 
@@ -19,11 +19,11 @@ unset and everything below is inert.
 | `BASE_DOMAIN` | The domain blogs are created under, e.g. `trovato.blog`. A new blog's primary domain is `{machine_name}.{BASE_DOMAIN}`. |
 | `NETWORK_HOST` | The one hostname that always serves the default tenant: network administration, signup, incoming webhooks. Exempt from the `tenant_domain` lookup entirely. |
 | `DOMAIN_CHECK_SECRET` | Bearer token gating `GET /_tenant/domain-allowed` (below). Unset: only a loopback caller sees it, the same rule `/metrics` uses. |
-| `TRUSTED_PROXIES` | Must name the reverse proxy's address. Unset, every `X-Forwarded-For` is ignored and every request appears to come from the proxy's one IP — which collapses every per-IP rate limit onto one bucket, for every blog at once. |
+| `TRUSTED_PROXIES` | Must name the reverse proxy's address. Unset, every `X-Forwarded-For` is ignored and every request appears to come from the proxy's one IP, which collapses every per-IP rate limit onto one bucket, for every blog at once. |
 
 ## TLS: two cases
 
-Trovato's kernel never terminates TLS or speaks to a certificate authority —
+Trovato's kernel never terminates TLS or speaks to a certificate authority,
 that stays in a reverse proxy in front of it, the same shape as
 [running more than one server](multi-server.md).
 
@@ -36,7 +36,7 @@ once; no on-demand issuance is needed or triggered for these.
 
 ### Custom domains
 
-A custom domain (added only by a network administrator — see
+A custom domain (added only by a network administrator, see
 `trovato blog create --domain`) needs its own certificate, since it is not
 covered by the wildcard. Configure the proxy for on-demand issuance (for
 example Caddy's `on_demand_tls`) pointed at:
@@ -46,7 +46,7 @@ GET /_tenant/domain-allowed?domain={hostname}
 ```
 
 served by the kernel itself, answered purely from its in-memory tenant
-directory — no database query per check. It answers `200` only for a
+directory, no database query per check. It answers `200` only for a
 hostname that has an administrator-added `tenant_domain` row *and* is not
 itself a subdomain of `BASE_DOMAIN` (already covered by the wildcard, so
 never worth an on-demand certificate); every other hostname, including one a

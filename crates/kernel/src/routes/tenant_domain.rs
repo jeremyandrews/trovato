@@ -4,11 +4,11 @@
 //! A Caddy-style `on_demand_tls` reverse proxy asks this before issuing a
 //! certificate for a hostname it has not seen. Answered purely from the
 //! in-memory tenant directory (no query), reachable only by an operator
-//! (loopback, or `DOMAIN_CHECK_SECRET` as a bearer token — the same gate
+//! (loopback, or `DOMAIN_CHECK_SECRET` as a bearer token, the same gate
 //! `/metrics` uses, `crate::routes::health::is_operator`), so a signup
 //! cannot cause on-demand issuance: see `docs/design/hosted-tenancy.md`
 //! "TLS". A subdomain of the base domain is refused too, even if it has a
-//! `tenant_domain` row — it is already covered by the wildcard certificate,
+//! `tenant_domain` row, it is already covered by the wildcard certificate,
 //! so on-demand issuance for it is never needed and never granted.
 
 use axum::Router;

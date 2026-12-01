@@ -282,7 +282,7 @@ impl SiteConfig {
     /// start with `env:`, so a blog role can never read a process
     /// environment variable by typing the right prefix into a per-blog
     /// field. A non-default tenant with no row of its own still falls back
-    /// to the default tenant's value (via [`Self::get_for_tenant`]) — which
+    /// to the default tenant's value (via [`Self::get_for_tenant`]), which
     /// is a network setting, so it is resolved, exactly as
     /// [`Self::get_resolved`] resolves it directly.
     pub async fn get_resolved_for_tenant(
@@ -338,7 +338,7 @@ impl SiteConfig {
     }
 
     /// Check if the site is installed.
-    /// Delete a setting (default tenant only — every caller today deletes a
+    /// Delete a setting (default tenant only, every caller today deletes a
     /// network-only key; a blog's own row, if one could exist, is untouched).
     ///
     /// Used when one key supersedes another, so a site is not left with two

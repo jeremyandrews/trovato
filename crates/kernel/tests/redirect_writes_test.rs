@@ -173,7 +173,7 @@ fn a_reserved_path_cannot_be_redirected_away_from() {
             .expect_err("a language-prefixed /user/login must still be refused");
         // `RedirectService::create` wraps `Redirect::create`'s own error in an
         // extra `.context`, so the top-level `Display` (what `{error}` or
-        // `to_string()` shows) is just "failed to create redirect" — the
+        // `to_string()` shows) is just "failed to create redirect", the
         // reserved-path reason is still in the chain, found with `{:#}`.
         assert!(format!("{error:#}").contains("kernel path"), "{error:#}");
         assert_eq!(count_with_source(app, "/it/user/login").await, 0);

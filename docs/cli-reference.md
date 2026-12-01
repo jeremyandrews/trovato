@@ -192,7 +192,7 @@ trovato blog create <machine_name> --owner <user> [--name <name>] [--domain <hos
 Creates a blog (BG4 part a, hosted tenancy): a tenant row, its primary domain
 under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`, when `BASE_DOMAIN` is
 set), an optional custom domain, and a membership for `--owner` (an existing
-username). Serves at once, with no restart — see
+username). Serves at once, with no restart, see
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md). Only
 meaningful once `TENANT_RESOLUTION_METHOD=host`; a single-site install never
 needs this command.

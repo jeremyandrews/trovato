@@ -508,7 +508,7 @@ impl DirectConfigStorage {
     // ---- Variable helpers ----
 
     // Config export/import is a network-wide administrative operation
-    // (there is no per-blog config sync in this design — see
+    // (there is no per-blog config sync in this design, see
     // `docs/design/hosted-tenancy.md` "Per-blog settings"), so every query
     // here is explicitly pinned to the default tenant. Explicit, not relying
     // on "no other tenant happens to use this key": once `site_config`'s

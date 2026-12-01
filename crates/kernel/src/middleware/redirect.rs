@@ -157,7 +157,7 @@ pub async fn check_redirect(
     // visitor to a blog owner's own redirect destination instead of the
     // kernel's login page. See `services::reserved_path`, which refuses a
     // blog owner from ever storing a redirect or alias source here in the
-    // first place — this skip is the second half of that fix, for any row
+    // first place, this skip is the second half of that fix, for any row
     // written before the refusal existed.
     if path.starts_with("/admin")
         || path.starts_with("/api")
