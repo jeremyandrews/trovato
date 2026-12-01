@@ -112,19 +112,19 @@ fn a_row_action_shows_its_verb_and_is_named_by_the_row() {
         );
         assert!(
             html.contains(&format!(
-                r#"<a id="act-edit-{id}" aria-labelledby="act-edit-{id} row-{id}" href="&#x2F;admin&#x2F;content&#x2F;{id}&#x2F;edit">Edit</a>"#
+                r#"<a id="act-edit-{id}" aria-labelledby="act-edit-{id} row-{id}" href="/admin/content/{id}/edit">Edit</a>"#
             )),
             "Edit shows its verb and is named by the row"
         );
         assert!(
             html.contains(&format!(
-                r#"<a id="act-revisions-{id}" aria-labelledby="act-revisions-{id} row-{id}" href="&#x2F;item&#x2F;{id}&#x2F;revisions">Revisions</a>"#
+                r#"<a id="act-revisions-{id}" aria-labelledby="act-revisions-{id} row-{id}" href="/item/{id}/revisions">Revisions</a>"#
             )),
             "Revisions shows its verb and is named by the row"
         );
         assert!(
             html.contains(&format!(
-                r#"<a id="act-delete-{id}" aria-labelledby="act-delete-{id} row-{id}" class="link-button link-button--danger" href="&#x2F;admin&#x2F;content&#x2F;{id}&#x2F;delete">Delete</a>"#
+                r#"<a id="act-delete-{id}" aria-labelledby="act-delete-{id} row-{id}" class="link-button link-button--danger" href="/admin/content/{id}/delete">Delete</a>"#
             )),
             "Delete is named by the row"
         );

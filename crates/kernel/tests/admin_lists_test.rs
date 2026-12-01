@@ -247,7 +247,7 @@ fn a_delete_asks_on_its_own_page_before_it_deletes() {
         .await;
         assert!(
             page.contains(&format!(
-                r#"<a class="link-button link-button--danger" href="/admin/content/{id}/delete">Delete {title}</a>"#
+                r#"<a id="act-delete-{id}" aria-labelledby="act-delete-{id} row-{id}" class="link-button link-button--danger" href="/admin/content/{id}/delete">Delete</a>"#
             )),
             "the row's Delete is a link to the delete page"
         );
