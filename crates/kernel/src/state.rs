@@ -141,6 +141,9 @@ struct AppStateInner {
     /// Item service.
     items: Arc<ItemService>,
 
+    /// Groups (B298a): types, groups, content and members.
+    groups: Arc<crate::group::GroupService>,
+
     /// Category service.
     categories: Arc<CategoryService>,
 
@@ -1134,6 +1137,11 @@ impl AppState {
             Some(vector_store.clone()),
             metrics.clone(),
         ));
+        let groups = Arc::new(crate::group::GroupService::new(
+            db.clone(),
+            items.clone(),
+            content_types.clone(),
+        ));
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
 
@@ -1437,6 +1445,26 @@ impl AppState {
             });
         }
         {
+            // Group types (B298a): loaded now, so no request asks for them,
+            // then reloaded with the content types, for a bump this server
+            // missed.
+            let rules = items.group_rules().clone();
+            if let Err(e) = rules.reload().await {
+                warn!(error = %e, "failed to load group types");
+            }
+            let interval = cache_config.ttl_content_types;
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                tick.tick().await; // skip immediate first tick
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = rules.reload().await {
+                        warn!(error = %e, "failed to reload group types from database");
+                    }
+                }
+            });
+        }
+        {
             let gq = gather.clone();
             let interval = gq.reload_interval();
             tokio::spawn(async move {
@@ -1481,6 +1509,7 @@ impl AppState {
                 content_types,
                 record_types,
                 items,
+                groups,
                 categories,
                 gather,
                 feed_links,
@@ -1637,6 +1666,13 @@ impl AppState {
                 ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
                 {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
+                }
+            }
+            CacheKind::GroupTypes => {
+                let rules = self.inner.items.group_rules();
+                if let Err(e) = rules.reload().await {
+                    warn!(error = %e, "failed to reload group types after a bump");
+                    rules.clear();
                 }
             }
         }
@@ -1812,6 +1848,11 @@ impl AppState {
     /// Get the item service.
     pub fn items(&self) -> &Arc<ItemService> {
         &self.inner.items
+    }
+
+    /// Get the group service (B298a).
+    pub fn groups(&self) -> &Arc<crate::group::GroupService> {
+        &self.inner.groups
     }
 
     /// Get the category service.

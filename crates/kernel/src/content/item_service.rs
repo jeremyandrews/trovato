@@ -187,6 +187,21 @@ struct ItemServiceInner {
     audit: std::sync::OnceLock<crate::services::audit::AuditTrail>,
     /// The item view counter (B160), with its cached on/off setting.
     view_counter: crate::content::view_counter::ViewCounter,
+    /// The group access rule source (B298a), with this server's copy of the
+    /// group types.
+    groups: crate::group::GroupRules,
+}
+
+/// The group facts for a batch of items, fetched once for a page of rows
+/// ([`ItemService::group_prefetch`]).
+pub enum GroupPrefetch {
+    /// Group rules cannot affect any item of the batch, or the viewer
+    /// bypasses them.
+    Nothing,
+    /// The types and facts the batch is decided from.
+    Facts(Arc<crate::group::GroupTypeSet>, crate::group::GroupFacts),
+    /// The facts could not be read: every governed item is denied.
+    Failed,
 }
 
 /// A translation record for an item in a specific language.
@@ -643,8 +658,10 @@ impl ItemService {
         // host path can flush the very cache these read paths consult (amendment
         // α). `AppState` sets the one shared instance on the tap_services template.
         let field_access_cache = tap_services.field_access_cache.clone();
+        let groups = crate::group::GroupRules::new(pool.clone());
         Self {
             inner: Arc::new(ItemServiceInner {
+                groups,
                 pool,
                 dispatcher,
                 tap_services,
@@ -2557,6 +2574,67 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<bool> {
+        self.check_access_inner(item, operation, user, None).await
+    }
+
+    /// The group access rule source (B298a) this service checks with.
+    pub fn group_rules(&self) -> &crate::group::GroupRules {
+        &self.inner.groups
+    }
+
+    /// The group facts for a batch of items about to be checked for
+    /// `operation`, in at most one query: none when group rules cannot
+    /// affect any of them. `None` entries (rows that could not be read as
+    /// items) are skipped.
+    pub async fn group_prefetch(
+        &self,
+        items: &[Option<Item>],
+        operation: &str,
+        user: &UserContext,
+    ) -> GroupPrefetch {
+        if crate::group::bypasses(user) {
+            return GroupPrefetch::Nothing;
+        }
+        let set = match self.inner.groups.types().await {
+            Ok(set) => set,
+            Err(e) => {
+                warn!(error = %e, "group types could not be loaded; denying grouped items");
+                return GroupPrefetch::Failed;
+            }
+        };
+        if set.is_empty() {
+            return GroupPrefetch::Nothing;
+        }
+        let refs: Vec<&Item> = items.iter().flatten().collect();
+        match self.inner.groups.facts(&set, &refs, operation, user).await {
+            Ok(facts) => GroupPrefetch::Facts(set, facts),
+            Err(e) => {
+                warn!(error = %e, "group facts could not be loaded; denying grouped items");
+                GroupPrefetch::Failed
+            }
+        }
+    }
+
+    /// [`Self::check_access`] with the group facts of the batch `item` came
+    /// in already fetched by [`Self::group_prefetch`].
+    pub async fn check_access_prefetched(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+        groups: &GroupPrefetch,
+    ) -> Result<bool> {
+        self.check_access_inner(item, operation, user, Some(groups))
+            .await
+    }
+
+    async fn check_access_inner(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+        groups: Option<&GroupPrefetch>,
+    ) -> Result<bool> {
         // 1. Admin always has access, and so does the kernel-internal background
         //    principal, for the reason given in [`Self::gate_field_writes`]: it
         //    holds no permissions, and only cron and the queue worker carry it.
@@ -2604,6 +2682,40 @@ impl ItemService {
         // Anonymous users cannot access items on internal stages
         if is_internal && !user.authenticated {
             return Ok(false);
+        }
+
+        // 2b. Group rules (B298a). Once an item is in a group whose type
+        //     governs the operation, group permissions decide it, before the
+        //     published fast path: a private group's published item is not
+        //     public. Ungrouped items, and operations no group type governs,
+        //     fall through to the site rules below unchanged.
+        let decision = match groups {
+            None => match self.inner.groups.decide(item, operation, user).await {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!(item_id = %item.id, error = %e, "group access check failed, denying");
+                    return Ok(false);
+                }
+            },
+            Some(GroupPrefetch::Nothing) => crate::group::GroupDecision::Ungoverned,
+            Some(GroupPrefetch::Facts(set, facts)) => self
+                .inner
+                .groups
+                .decide_with(set, item, operation, user, facts),
+            Some(GroupPrefetch::Failed) => match self.inner.groups.types().await {
+                Ok(set)
+                    if crate::group::normalize_operation(operation)
+                        .is_none_or(|op| !set.may_govern(&item.item_type, op)) =>
+                {
+                    crate::group::GroupDecision::Ungoverned
+                }
+                _ => return Ok(false),
+            },
+        };
+        match decision {
+            crate::group::GroupDecision::Allow => return Ok(true),
+            crate::group::GroupDecision::Deny => return Ok(false),
+            crate::group::GroupDecision::Ungoverned => {}
         }
 
         // 3. Published content on public/live stages is viewable by anyone
@@ -3584,6 +3696,37 @@ impl ItemService {
 
         info!(item_id = %item_id, revision_id = %revision_id, "item reverted");
         Ok(updated)
+    }
+
+    /// An item joined or left a group (B298a). The item is not re-saved:
+    /// its cached copy and cache tags are invalidated, `event_json` goes to
+    /// `tap_group_relationship`, and `tap_item_update_index` lets search
+    /// indexers refresh its entry.
+    pub(crate) async fn grouping_changed(&self, item_id: Uuid, event_json: &str) {
+        self.invalidate(item_id);
+        self.group_event(event_json).await;
+        let background = UserContext::background();
+        match self.load(item_id).await {
+            Ok(Some(item)) => match serde_json::to_string(&item) {
+                Ok(json) => {
+                    self.dispatch_write_tap("tap_item_update_index", &json, &background)
+                        .await;
+                }
+                Err(e) => warn!(item_id = %item_id, error = %e, "serialize item for index tap"),
+            },
+            Ok(None) => {}
+            Err(e) => warn!(item_id = %item_id, error = %e, "load grouped item for index tap"),
+        }
+    }
+
+    /// Dispatch `tap_group_relationship` (B298a) with `event_json`: a
+    /// notification, its answers unread.
+    pub(crate) async fn group_event(&self, event_json: &str) {
+        let state = self.tap_state(&UserContext::background());
+        self.inner
+            .dispatcher
+            .dispatch("tap_group_relationship", event_json, state)
+            .await;
     }
 
     /// Invalidate a cached item, here and on every other server (which clear

@@ -1493,9 +1493,26 @@ impl GatherService {
             _ => (HashSet::new(), false),
         };
 
+        // Group rules (B298a) inside the query, from the same rule source the
+        // post fetch `check_access` pass reads. `None` when no group type
+        // governs the queried item types: the SQL is then what it was.
+        let group_predicate = match self.item_access.get() {
+            Some(items)
+                if record_ctx.is_none() && !plain_rows && builder_def.base_table == "item" =>
+            {
+                let queried = builder_def.item_type.clone().map(|t| vec![t]);
+                items
+                    .group_rules()
+                    .predicate_expr("view", &viewer, queried.as_deref())
+                    .await?
+            }
+            _ => None,
+        };
+
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
         let builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec())
+            .with_group_predicate(group_predicate)
             .with_extensions(self.extensions.clone())
             .with_language(context.language.clone())
             .with_viewer(context.viewer.clone())
@@ -1946,11 +1963,18 @@ impl GatherService {
         .fetch_all(&mut **tx)
         .await
         .context("failed to execute access count query")?;
+        // One batch check: the group facts for every candidate come from one
+        // query (B298a), not one per row.
+        let candidate_items: Vec<Option<crate::models::Item>> = candidates
+            .iter()
+            .map(access::access_item_from_row)
+            .collect();
+        let groups = items.group_prefetch(&candidate_items, "view", viewer).await;
         let mut visible_positions: Vec<u64> = Vec::new();
-        for (position, row) in candidates.iter().enumerate() {
-            if let Some(item) = access::access_item_from_row(row)
+        for (position, item) in candidate_items.iter().enumerate() {
+            if let Some(item) = item
                 && items
-                    .check_access(&item, "view", viewer)
+                    .check_access_prefetched(item, "view", viewer, &groups)
                     .await
                     .unwrap_or(false)
             {
@@ -1986,23 +2010,24 @@ impl GatherService {
             let got = batch.len() as u64;
             scanned += got;
 
-            for row in batch {
+            // A row we cannot reconstruct cannot be access-checked → drop
+            // (deny). The authoritative check_access catches plugin denies,
+            // the authenticated role tier the SQL predicate omits, and group
+            // rules again, as defence in depth.
+            let batch_items: Vec<Option<crate::models::Item>> =
+                batch.iter().map(access::access_item_from_row).collect();
+            let groups = items.group_prefetch(&batch_items, "view", viewer).await;
+            for (row, item) in batch.into_iter().zip(&batch_items) {
                 if visible.len() >= page_size {
                     break;
                 }
-                // A row we cannot reconstruct cannot be access-checked → drop
-                // (deny). The authoritative check_access catches plugin denies
-                // and the authenticated role tier the SQL predicate omits.
-                match access::access_item_from_row(&row) {
-                    Some(item)
-                        if items
-                            .check_access(&item, "view", viewer)
-                            .await
-                            .unwrap_or(false) =>
-                    {
-                        visible.push(row);
-                    }
-                    _ => {}
+                if let Some(item) = item
+                    && items
+                        .check_access_prefetched(item, "view", viewer, &groups)
+                        .await
+                        .unwrap_or(false)
+                {
+                    visible.push(row);
                 }
             }
 

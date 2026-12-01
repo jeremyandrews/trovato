@@ -516,6 +516,9 @@ pub const KNOWN_TAPS: &[&str] = &[
     // Owned vocabularies (added by B108, after 0.104.0): resolve an owner
     // route's `{owner}` and decide who administers its terms.
     "tap_vocabulary_owner_access",
+    // Groups (B298a): an item or a user joined, left, or changed state or
+    // individual roles in a group. A notification.
+    "tap_group_relationship",
 ];
 
 /// Host interface names a plugin may declare under `[capabilities].host_interfaces`.

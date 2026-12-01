@@ -23,6 +23,7 @@ pub mod file;
 pub mod form;
 pub mod gather;
 pub mod generate;
+pub mod group;
 pub mod host;
 pub mod i18n;
 pub mod import;
