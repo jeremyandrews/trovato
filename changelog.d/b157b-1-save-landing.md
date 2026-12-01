@@ -23,3 +23,10 @@ it was read and ignored.
 add forms, and an image upload from the item form followed by the save: the
 widget sends the page's token, so the form's own token is still good (the
 single-use form token was spent by the upload before #366).
+
+An alias can no longer name another site. `normalize_path` kept `//host/x`
+as written, and a browser reads that as another host, so an item's alias was
+an open redirect wherever the item's address is a redirect target: after a
+comment is posted, and now after a save. A new alias has its leading slashes
+and backslashes collapsed to one, and `helpers::item_path` does not follow a
+stored alias that is not a path on this site, falling back to `/item/{id}`.

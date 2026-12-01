@@ -266,6 +266,58 @@ fn an_alias_given_on_the_add_form_is_where_the_item_lives() {
     });
 }
 
+/// The landing is the item's alias, so an alias must not name another site:
+/// `//host/x` is stored as `/host/x`, and one already stored that way (from
+/// before, or written to the table directly) is not followed off the site.
+#[test]
+fn a_save_never_lands_on_another_site() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = admin_session(app, "b157b_offsite").await;
+        let title = unique("B157b offsite");
+        let host = format!(
+            "b157b-{}.example",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+
+        let response = submit(
+            app,
+            &cookies,
+            "/item/add/page",
+            &format!(
+                "title={}&body=x&url_alias={}",
+                urlencoding::encode(&title),
+                urlencoding::encode(&format!("//{host}/x"))
+            ),
+        )
+        .await;
+        let id = item_titled(app, &title).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&response), format!("/{host}/x"));
+
+        // An alias already stored with two slashes.
+        sqlx::query("UPDATE url_alias SET alias = $1 WHERE source = $2")
+            .bind(format!("//{host}/x"))
+            .bind(format!("/item/{id}"))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let response = submit(
+            app,
+            &cookies,
+            &format!("/item/{id}/edit"),
+            &format!(
+                "title={}&body=y&url_alias={}",
+                urlencoding::encode(&title),
+                urlencoding::encode(&format!("//{host}/x"))
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&response), format!("/item/{id}"));
+    });
+}
+
 /// The admin add and edit forms land on the item, and the admin add form
 /// carries the alias input too.
 #[test]

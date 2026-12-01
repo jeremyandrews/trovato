@@ -1713,8 +1713,17 @@ pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
     )
     .await;
     urls.get(&id)
+        .filter(|url| is_local_path(url))
         .cloned()
         .unwrap_or_else(|| format!("/item/{item_id}"))
+}
+
+/// Whether `url` is a path on this site, safe as a redirect target: one
+/// leading `/` and no second `/` or `\` after it, which a browser would read
+/// as another host. An alias stored before `normalize_path` refused them
+/// (or written straight to the table) is not followed off the site.
+fn is_local_path(url: &str) -> bool {
+    url.starts_with('/') && !url[1..].starts_with(['/', '\\'])
 }
 
 #[cfg(test)]
@@ -1722,6 +1731,17 @@ pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_path_on_this_site_is_a_landing() {
+        assert!(is_local_path("/about"));
+        assert!(is_local_path("/es/about"));
+        assert!(is_local_path("/"));
+        assert!(!is_local_path("//evil.example/x"));
+        assert!(!is_local_path("/\\evil.example"));
+        assert!(!is_local_path("https://evil.example"));
+        assert!(!is_local_path(""));
+    }
 
     #[test]
     fn a_path_has_a_parent_for_every_segment_but_its_last() {
