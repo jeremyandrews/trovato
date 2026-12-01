@@ -47,7 +47,7 @@
       '  </div>',
       '  <div class="media-picker-content">',
       '    <div class="media-picker-grid" id="media-picker-grid"></div>',
-      '    <div class="media-picker-upload-zone" id="media-picker-upload" style="display:none;">',
+      '    <div class="media-picker-upload-zone" id="media-picker-upload" hidden>',
       '      <div class="media-picker-dropzone">',
       '        <p>' + escapeHtml(tr('Drag files here or click to upload')) + '</p>',
       '        <input type="file" class="media-picker-file-input" multiple>',
@@ -55,7 +55,7 @@
       '    </div>',
       '  </div>',
       '  <div class="media-picker-footer">',
-      '    <button class="media-picker-load-more" style="display:none;">' + escapeHtml(tr('Load more')) + '</button>',
+      '    <button class="media-picker-load-more" hidden>' + escapeHtml(tr('Load more')) + '</button>',
       '    <div class="media-picker-selected-info"></div>',
       '    <button class="media-picker-insert button button--primary" disabled>' + escapeHtml(tr('Insert')) + '</button>',
       '  </div>',
@@ -90,8 +90,7 @@
         var tabName = tab.getAttribute('data-tab');
         document.getElementById('media-picker-grid').style.display =
           tabName === 'browse' ? '' : 'none';
-        document.getElementById('media-picker-upload').style.display =
-          tabName === 'upload' ? '' : 'none';
+        document.getElementById('media-picker-upload').hidden = tabName !== 'upload';
         overlay.querySelector('.media-picker-toolbar').style.display =
           tabName === 'browse' ? '' : 'none';
       });
@@ -164,7 +163,7 @@
     var grid = document.getElementById('media-picker-grid');
     if (replace) {
       grid.innerHTML =
-        '<p style="text-align:center;padding:2rem;color:#999;">' + escapeHtml(tr('Loading...')) + '</p>';
+        '<p class="media-picker-grid-message">' + escapeHtml(tr('Loading...')) + '</p>';
     }
 
     var params = new URLSearchParams();
@@ -179,7 +178,7 @@
 
         if (data.data.length === 0 && currentPage === 1) {
           grid.innerHTML =
-            '<p style="text-align:center;padding:2rem;color:#999;">' + escapeHtml(tr('No media found.')) + '</p>';
+            '<p class="media-picker-grid-message">' + escapeHtml(tr('No media found.')) + '</p>';
           return;
         }
 
@@ -219,12 +218,12 @@
 
         // Show/hide "Load more" button
         var loadMore = modal.querySelector('.media-picker-load-more');
-        loadMore.style.display = data.data.length >= 24 ? '' : 'none';
+        loadMore.hidden = data.data.length < 24;
       })
       .catch(function() {
         if (replace) {
           grid.innerHTML =
-            '<p style="color:red;text-align:center;">' + escapeHtml(tr('Failed to load media.')) + '</p>';
+            '<p class="media-picker-grid-message--error">' + escapeHtml(tr('Failed to load media.')) + '</p>';
         }
       });
   }
@@ -242,7 +241,7 @@
       });
       modal.querySelector('[data-tab="browse"]').classList.add('media-picker-tab--active');
       document.getElementById('media-picker-grid').style.display = '';
-      document.getElementById('media-picker-upload').style.display = 'none';
+      document.getElementById('media-picker-upload').hidden = true;
       modal.querySelector('.media-picker-toolbar').style.display = '';
       currentPage = 1;
       loadMedia(true);
@@ -320,7 +319,7 @@
       });
       modal.querySelector('[data-tab="browse"]').classList.add('media-picker-tab--active');
       document.getElementById('media-picker-grid').style.display = '';
-      document.getElementById('media-picker-upload').style.display = 'none';
+      document.getElementById('media-picker-upload').hidden = true;
       modal.querySelector('.media-picker-toolbar').style.display = '';
 
       modal.style.display = '';

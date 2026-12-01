@@ -372,6 +372,12 @@
   animation: scolta-shimmer 1.5s infinite;
   margin-bottom: 0.4rem;
 }
+/* Three loading-skeleton bars of decreasing width, always built in this
+   order by static/js/scolta.js (BL-68: were per-bar inline `style="width:
+   ..."` strings). */
+.scolta-ai-shimmer:nth-child(1) { width: 95%; }
+.scolta-ai-shimmer:nth-child(2) { width: 88%; }
+.scolta-ai-shimmer:nth-child(3) { width: 72%; }
 .scolta-ai-summary.error {
   background: #fff8f0;
   border-color: #f0d0a0;
@@ -410,3 +416,36 @@
   transition: background 0.15s;
 }
 .scolta-expanded-term:hover { background: #d0e2f7; }
+
+/* Markup built by static/js/scolta.js, before this element's JS-driven
+   `.hidden`/`.style.display` toggle has run for the first time (BL-68: these
+   were inline `style=` strings in the JS template literals). `hidden` is a
+   plain boolean attribute, not a `style=`, so a `style-src` without
+   `'unsafe-inline'` does not touch it; the explicit `display: none` below is
+   only needed where this stylesheet already sets a conflicting `display` on
+   the same class, which would otherwise win over the `hidden` attribute's
+   default. */
+.scolta-layout[hidden],
+.scolta-load-more[hidden],
+.scolta-expanded-terms[hidden] {
+  display: none;
+}
+
+.scolta-expanded-terms__label {
+  font-size: 0.8rem;
+  color: #666;
+  margin-right: 0.2rem;
+}
+
+.scolta-ai-followup-counter--full {
+  width: 100%;
+  text-align: center;
+}
+
+.scolta-no-results__title {
+  font-size: 1.2rem;
+}
+
+.scolta-no-results__hint {
+  margin-top: 0.5rem;
+}

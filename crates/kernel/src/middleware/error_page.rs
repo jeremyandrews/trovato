@@ -335,7 +335,7 @@ pub fn fallback_page(marker: &ErrorPage, (home, home_label): (&str, &str)) -> St
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title></head>
 <body>
-<main style="max-width: 600px; margin: 100px auto; text-align: center; font-family: sans-serif;">
+<main>
 <h1>{title}</h1>
 <p>{message}</p>
 <p><a href="{home}">{home_label}</a></p>

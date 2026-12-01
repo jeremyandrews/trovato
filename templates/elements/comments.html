@@ -24,7 +24,7 @@
     {% if comments %}
     <div class="comments__list">
         {% for comment in comments %}
-        <article class="comment comment--depth-{{ comment.depth }}" id="comment-{{ comment.id }}" style="margin-left: {{ comment.depth * 2 }}rem;">
+        <article class="comment comment--depth-{% if comment.depth > 10 %}10{% else %}{{ comment.depth }}{% endif %}" id="comment-{{ comment.id }}">
             <header class="comment__header">
                 <span class="comment__author">{% if comment.author_url %}<a href="{{ comment.author_url }}">{{ comment.author_name }}</a>{% elif comment.author_name %}{{ comment.author_name }}{% else %}{{ t(s="Anonymous") }}{% endif %}</span>
                 <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | format_date(time=true) }}</time>
