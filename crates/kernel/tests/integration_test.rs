@@ -901,9 +901,8 @@ fn e2e_cron_status_requires_admin() {
 
 /// `/cron/status` reports the queues the kernel actually has: background jobs
 /// in `plugin_queue` and mail in `mail_outbox`, each counted by status. It
-/// used to report the length of two Redis lists, `email:send` and
-/// `search:reindex`, that nothing filled, so an operator read zero there
-/// whatever the real queues held.
+/// used to report the length of two Redis lists of the v1 queue that nothing
+/// filled, so an operator read zero there whatever the real queues held.
 #[test]
 fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
     run_test(async {
