@@ -166,7 +166,8 @@ pub async fn check_redirect(
         || path.starts_with("/file")
         || path.starts_with("/install")
         || path.starts_with("/oauth")
-        || path.starts_with("/user")
+        || path == "/user"
+        || path.starts_with("/user/")
         || crate::routes::health::is_probe_path(path)
         || path == "/"
     {
