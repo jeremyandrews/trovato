@@ -530,3 +530,43 @@ fn the_redirects_listing_uses_the_shared_pager() {
         assert!(second.contains("rel=\"prev\""), "{second}");
     });
 }
+
+/// The admin form refuses a reserved source as a form error on the source
+/// field, not a server error, and writes nothing.
+#[test]
+fn the_admin_form_shows_a_reserved_source_as_a_form_error() {
+    run_test(async {
+        let app = app().await;
+        let (_, cookies) = user_holding(
+            app,
+            "bg4c-form",
+            &[
+                "access administration pages",
+                "view redirects",
+                "administer redirects",
+            ],
+        )
+        .await;
+        let fields = common::form_fields(&add_form(app, &cookies).await, "redirect_form");
+        let body = format!(
+            "{fields}&source=%2Fit%2Fuser%2Flogin&destination=https%3A%2F%2Fevil.example%2F&status_code=301&language="
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/config/redirects/add")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        assert!(
+            status != StatusCode::SEE_OTHER && !status.is_server_error(),
+            "{status}"
+        );
+        let html = body_text(response).await;
+        assert!(html.contains("is a kernel path"), "{html}");
+        assert_eq!(count_with_source(app, "/it/user/login").await, 0);
+    });
+}
