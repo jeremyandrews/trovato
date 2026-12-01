@@ -1621,7 +1621,13 @@ impl AppState {
                 }
             }
             CacheKind::TenantDomains => {
-                if let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await {
+                // As at startup: only host resolution reads the directory, so
+                // no other mode pays a query for a bump.
+                if matches!(
+                    self.runtime().tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
+                {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
                 }
             }

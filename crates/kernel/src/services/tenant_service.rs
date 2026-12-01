@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::models::tenant::{Tenant, is_reserved_domain, normalize_host};
+use crate::models::tenant::{RESERVED_LABELS, Tenant, is_reserved_domain, normalize_host};
 
 /// A blog just created: enough for a caller to report it or link to it.
 #[derive(Debug, Clone)]
@@ -43,25 +43,33 @@ pub async fn create_blog(
         );
     }
 
-    if crate::models::User::find_by_id(pool, owner_user_id)
-        .await?
-        .is_none()
+    if RESERVED_LABELS.contains(&machine_name) {
+        bail!("{machine_name} is reserved and cannot name a blog");
+    }
+    let primary_domain = base_domain.map(|base| format!("{machine_name}.{base}"));
+    if let (Some(primary), Some(network_host)) = (&primary_domain, network_host)
+        && primary == network_host
     {
-        bail!("no such user: {owner_user_id}");
+        bail!("{primary} is the network host and cannot be a blog's domain");
     }
 
     let custom_domain = custom_domain
         .map(|d| {
             let normalized =
                 normalize_host(d).with_context(|| format!("{d} is not a valid hostname"))?;
-            if let Some(base) = base_domain
-                && is_reserved_domain(&normalized, base, network_host)
-            {
+            if is_reserved_domain(&normalized, base_domain, network_host) {
                 bail!("{normalized} cannot be used as a custom domain");
             }
             Ok::<_, anyhow::Error>(normalized)
         })
         .transpose()?;
+
+    if crate::models::User::find_by_id(pool, owner_user_id)
+        .await?
+        .is_none()
+    {
+        bail!("no such user: {owner_user_id}");
+    }
 
     let mut tx = pool.begin().await?;
 
@@ -78,7 +86,6 @@ pub async fn create_blog(
     .await
     .context("failed to create tenant (machine_name already taken?)")?;
 
-    let primary_domain = base_domain.map(|base| format!("{machine_name}.{base}"));
     if let Some(hostname) = &primary_domain {
         sqlx::query(
             r#"

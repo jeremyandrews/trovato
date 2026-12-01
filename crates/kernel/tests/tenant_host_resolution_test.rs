@@ -203,3 +203,106 @@ fn a_blogs_env_prefixed_setting_is_returned_literally() {
         );
     });
 }
+
+/// A browser asking for a host no blog claims gets the same bare `404` as a
+/// script: never the network site's themed error page, with its name, menus
+/// and the viewer's session, drawn on a hostname it does not own.
+#[test]
+fn an_unknown_host_gets_a_bare_404_even_for_a_browser() {
+    run_test(async {
+        let app = host_app();
+        let response = app
+            .request(
+                Request::get("/")
+                    .header("host", "nobody-routes-here.invalid")
+                    .header("accept", "text/html,application/xhtml+xml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"not found");
+    });
+}
+
+/// Only the certificate check itself is exempt from host resolution, not
+/// everything under `/_tenant/`.
+#[test]
+fn only_the_domain_check_path_is_exempt() {
+    run_test(async {
+        let app = host_app();
+        let response = app
+            .request(
+                Request::get("/_tenant/anything-else")
+                    .header("host", "nobody-routes-here.invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"not found");
+    });
+}
+
+/// A reserved machine name, a primary domain equal to the network host, and
+/// a reserved custom domain are refused before anything is written, whether
+/// or not `BASE_DOMAIN` is set.
+#[test]
+fn blog_creation_refuses_reserved_names() {
+    run_test(async {
+        let app = host_app();
+        let owner = uuid::Uuid::nil();
+        use trovato_kernel::services::tenant_service::create_blog;
+
+        let error = create_blog(&app.db, "W", "www", owner, Some(BASE_DOMAIN), None, None)
+            .await
+            .expect_err("www is reserved");
+        assert!(error.to_string().contains("reserved"), "{error}");
+
+        let error = create_blog(
+            &app.db,
+            "N",
+            "network",
+            owner,
+            Some(BASE_DOMAIN),
+            Some(NETWORK_HOST),
+            None,
+        )
+        .await
+        .expect_err("network.{base} is the network host here");
+        assert!(error.to_string().contains("network host"), "{error}");
+
+        for (base, domain) in [
+            (None, "localhost"),
+            (None, NETWORK_HOST),
+            (Some(BASE_DOMAIN), "admin"),
+        ] {
+            let error = create_blog(
+                &app.db,
+                "C",
+                "bg4c-reserved-custom",
+                owner,
+                base,
+                Some(NETWORK_HOST),
+                Some(domain),
+            )
+            .await
+            .expect_err("a reserved custom domain");
+            assert!(error.to_string().contains("custom domain"), "{error}");
+        }
+
+        let made: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM tenant WHERE machine_name IN ('www', 'network', 'bg4c-reserved-custom')",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(made, 0);
+    });
+}

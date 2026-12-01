@@ -281,10 +281,11 @@ impl SiteConfig {
     /// blog's own value is returned exactly as stored, even if it happens to
     /// start with `env:`, so a blog role can never read a process
     /// environment variable by typing the right prefix into a per-blog
-    /// field. A non-default tenant with no row of its own still falls back
-    /// to the default tenant's value (via [`Self::get_for_tenant`]), which
-    /// is a network setting, so it is resolved, exactly as
-    /// [`Self::get_resolved`] resolves it directly.
+    /// field. A non-default tenant with no row of its own falls back to the
+    /// default tenant's value (via [`Self::get_for_tenant`]), and that is
+    /// returned unresolved too: a network secret reference is never resolved
+    /// into a blog's read (`docs/design/hosted-tenancy.md`, "Per-blog
+    /// settings"). Network-only keys are read through [`Self::get_resolved`].
     pub async fn get_resolved_for_tenant(
         pool: &PgPool,
         key: &str,

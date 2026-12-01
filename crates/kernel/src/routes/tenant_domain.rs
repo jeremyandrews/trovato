@@ -12,6 +12,7 @@
 //! so on-demand issuance for it is never needed and never granted.
 
 use axum::Router;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -32,13 +33,19 @@ struct DomainQuery {
 
 async fn domain_allowed(
     State(state): State<AppState>,
-    Query(query): Query<DomainQuery>,
+    query: Result<Query<DomainQuery>, QueryRejection>,
     request: Request,
 ) -> Response {
+    // The operator gate first, before the query is even looked at, so a
+    // stranger cannot tell this route from any other missing page by
+    // leaving `?domain=` off and getting a `400`.
     if !crate::routes::health::is_operator(&request, state.runtime().domain_check_secret.as_deref())
     {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let Ok(Query(query)) = query else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
 
     let Some(hostname) = normalize_host(&query.domain) else {
         return StatusCode::NOT_FOUND.into_response();

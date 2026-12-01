@@ -311,6 +311,11 @@ zero-downtime deploy. Rolling back after this migration has run means
 redeploying the previous binary on the *new* schema, which it cannot write
 to; restore from backup instead, as with any `_incompatible_` migration.
 
+Your own SQL that writes `site_config` with `ON CONFLICT (key)` (a deploy
+script, a seed file) fails the same way after this migration; change it to
+`ON CONFLICT (tenant_id, key)`. A bare `WHERE key = ...` read still works on
+a single-site install, which has only the network's rows.
+
 ### Accounts gain a `display_name` column
 
 **Who is affected:** nobody who does not use it. No action needed.

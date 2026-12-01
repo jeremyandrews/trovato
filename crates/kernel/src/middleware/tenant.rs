@@ -137,7 +137,7 @@ impl TenantDirectory {
 /// endpoint, which answers from the directory itself and never reaches a
 /// handler that needs a resolved tenant.
 fn is_exempt_path(path: &str) -> bool {
-    crate::routes::health::is_probe_path(path) || path.starts_with("/_tenant/")
+    crate::routes::health::is_probe_path(path) || path == "/_tenant/domain-allowed"
 }
 
 /// Resolve the tenant for the current request.
@@ -158,7 +158,7 @@ pub async fn resolve_tenant(
             } else {
                 match resolve_from_host(&state, &request) {
                     Some(context) => context,
-                    None => return (StatusCode::NOT_FOUND, "not found").into_response(),
+                    None => return unknown_host(),
                 }
             }
         }
@@ -166,6 +166,19 @@ pub async fn resolve_tenant(
 
     request.extensions_mut().insert(tenant_context);
     next.run(request).await
+}
+
+/// The answer for a host no blog claims: a bare `404`. Marked
+/// [`PluginBody`](crate::middleware::PluginBody) so the error-page layer
+/// outside this one leaves the body alone rather than drawing the network
+/// site's themed 404 (its name, menus and the viewer's session) on any
+/// hostname that happens to point at this server.
+fn unknown_host() -> Response {
+    let mut response = (StatusCode::NOT_FOUND, "not found").into_response();
+    response
+        .extensions_mut()
+        .insert(crate::middleware::PluginBody);
+    response
 }
 
 /// [`TenantResolution::Host`]'s lookup: the configured network host first
@@ -291,6 +304,7 @@ mod tests {
         assert!(is_exempt_path("/health"));
         assert!(is_exempt_path("/health/live"));
         assert!(is_exempt_path("/_tenant/domain-allowed"));
+        assert!(!is_exempt_path("/_tenant/anything-else"));
         assert!(!is_exempt_path("/"));
         assert!(!is_exempt_path("/admin"));
     }

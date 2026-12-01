@@ -195,9 +195,15 @@ fn strip_port(host: &str) -> &str {
 ///
 /// Lives in one place so there is one place to extend the reserved list, as
 /// both the CLI and the admin screen call through it (`TenantService`).
-pub fn is_reserved_domain(hostname: &str, base_domain: &str, network_host: Option<&str>) -> bool {
-    const RESERVED: &[&str] = &["localhost", "www"];
-    if hostname == base_domain || hostname.ends_with(&format!(".{base_domain}")) {
+pub fn is_reserved_domain(
+    hostname: &str,
+    base_domain: Option<&str>,
+    network_host: Option<&str>,
+) -> bool {
+    const RESERVED: &[&str] = &["localhost", "www", "admin"];
+    if let Some(base_domain) = base_domain
+        && (hostname == base_domain || hostname.ends_with(&format!(".{base_domain}")))
+    {
         return true;
     }
     if let Some(network_host) = network_host
@@ -207,6 +213,11 @@ pub fn is_reserved_domain(hostname: &str, base_domain: &str, network_host: Optio
     }
     RESERVED.contains(&hostname) || hostname.ends_with(".localhost") || hostname.ends_with(".local")
 }
+
+/// Labels a blog's machine name may not take, because `{label}.{BASE_DOMAIN}`
+/// is a name a visitor reads as the network's own (`docs/design/
+/// hosted-tenancy.md`, "`tenant_domain` table and domain management").
+pub const RESERVED_LABELS: &[&str] = &["www", "admin"];
 
 /// Tenant context resolved per request by the tenant middleware.
 ///

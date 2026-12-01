@@ -792,3 +792,27 @@ fn test_e2e_reserved_path_cannot_be_aliased() {
         );
     });
 }
+
+/// A first segment that is not a language of the site is not stripped:
+/// `/tv/search/...` is an ordinary path on a site with no `tv` language, and
+/// a single-site install can still alias it, as it always could.
+#[test]
+fn test_e2e_a_non_language_prefix_is_not_stripped() {
+    run_test(async {
+        let app = shared_app().await;
+        let alias = format!("/tv/search/{}", uuid::Uuid::now_v7().simple());
+        let made = app
+            .state
+            .aliases()
+            .create(CreateUrlAlias {
+                source: "/item/bg4c-not-a-language".to_string(),
+                alias: alias.clone(),
+                language: None,
+                stage_id: None,
+            })
+            .await
+            .expect("/tv/search/... is not a kernel path when tv is not a language");
+        app.state.aliases().delete(made.id).await.unwrap();
+        assert_eq!(made.alias, alias);
+    });
+}

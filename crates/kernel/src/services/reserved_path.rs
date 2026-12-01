@@ -2,76 +2,101 @@
 //!
 //! Without this check, a blog owner's own redirect or alias could shadow a
 //! kernel path, `/user/login` redirected to an outside destination is a
-//! phishing hole, not a configuration mistake. One function, used by both
-//! `Redirect::create`/`update` and `UrlAliasService::create`/`update`, so
-//! there is one place to extend the reserved list.
+//! phishing hole, not a configuration mistake. One function, [`is_reserved`],
+//! used by `Redirect::create`/`update` and `UrlAliasService::create`,
+//! `update` and `set_for_item`, so there is one place to extend the reserved
+//! list. Operator-only writers (the Drupal importer, config import, pathauto
+//! patterns an administrator sets, gather's canonical redirects) do not call
+//! it: they are not a blog owner's input.
 //!
 //! This is an explicit reserved-prefix list, not "every path a registered
 //! route answers": the kernel's routers are built once at startup and have
 //! no index a plain function can query without a `Router` reference (see
 //! `docs/design/hosted-tenancy.md` "Startup-only routers", a later part's
 //! work). The prefixes below are exactly `check_redirect`'s own system-path
-//! skip list (`crates/kernel/src/middleware/redirect.rs`) plus `/user` and
-//! `/search`, so a write can never create a redirect or alias this run's own
-//! `check_redirect` would have ignored anyway.
+//! skip list (`crates/kernel/src/middleware/redirect.rs`) plus `/user`,
+//! `/search`, `/cron` and `/_tenant`, so a write can never create a redirect
+//! or alias `check_redirect` would have ignored anyway.
 
 /// The path prefixes a stored source or alias may never start with, after
 /// stripping a language prefix.
 const RESERVED_PREFIXES: &[&str] = &[
     "/user", "/admin", "/api", "/static", "/files", "/file", "/install", "/oauth", "/health",
-    "/search", "/cron",
+    "/search", "/cron", "/_tenant",
 ];
 
-/// Whether `path` is reserved: a kernel system path, checked after stripping
-/// a leading language prefix (`/it/user/login` counts the same as
-/// `/user/login`, a blog owner cannot route around this by adding one).
+/// Whether `path` itself, taken literally, is a kernel system path.
+///
+/// No language prefix is stripped here; [`is_reserved`] does that, against
+/// the site's real languages.
 pub fn is_reserved_path(path: &str) -> bool {
-    let stripped = strip_language_prefix(path);
-    stripped == "/"
-        || RESERVED_PREFIXES
-            .iter()
-            .any(|p| stripped == *p || stripped.starts_with(&format!("{p}/")))
+    path == "/"
+        || RESERVED_PREFIXES.iter().any(|p| {
+            path == *p
+                || path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
-/// Strip a two-letter (or `xx-XX`) language prefix: `/it/user/login` →
-/// `/user/login`, `/user/login` → `/user/login` unchanged.
+/// Whether `path` is reserved, either as written or once a leading language
+/// prefix is stripped (`/it/user/login` counts the same as `/user/login`, so
+/// a blog owner cannot route around the check by adding one).
 ///
-/// Deliberately narrower than the language-negotiation middleware's own
-/// check (`known_languages.contains`, `crates/kernel/src/middleware/
-/// language.rs`), which this context-free function cannot reach, there is
-/// no `AppState` at a `Redirect::create`/`UrlAliasService::create` call
-/// site, only a `PgPool`. Exactly two lowercase letters, optionally a `-`
-/// and two more (`it`, `es`, `pt-BR`), is loose enough to catch a real
-/// language code and tight enough that no reserved segment is ever this
-/// shape: `/user`, `/admin`, `/api`, `/search` and the rest are all three
-/// letters or more.
-fn strip_language_prefix(path: &str) -> &str {
-    let Some(rest) = path.strip_prefix('/') else {
-        return path;
+/// The prefix is stripped only when it names a language of the site, as the
+/// language-negotiation middleware strips it before a redirect or alias is
+/// looked up (`crates/kernel/src/middleware/language.rs`,
+/// `UrlPrefixNegotiator`), so `/tv/search` on a site with no `tv` language
+/// stays an ordinary path. One `language` lookup, made only when the rest of
+/// the path would be reserved; never on the request path.
+pub async fn is_reserved(pool: &sqlx::PgPool, path: &str) -> anyhow::Result<bool> {
+    if is_reserved_path(path) {
+        return Ok(true);
+    }
+    let Some((candidate, rest)) = split_first_segment(path) else {
+        return Ok(false);
     };
-    let Some((first, remainder)) = rest.split_once('/') else {
-        return path;
-    };
-    let is_two_lowercase_letters =
-        |s: &str| s.len() == 2 && s.chars().all(|c| c.is_ascii_lowercase());
-    let is_language_like = is_two_lowercase_letters(first)
-        || first
-            .split_once('-')
-            .is_some_and(|(lang, region)| is_two_lowercase_letters(lang) && region.len() == 2);
-    if is_language_like {
-        // Keep the leading slash so the remainder still looks like a path.
-        match remainder.is_empty() {
-            true => "/",
-            false => {
-                // Safe: `rest` is `path` minus its first byte ('/'), and
-                // `first` is a prefix of `rest`, so `remainder` starts right
-                // after `first` plus the separating '/'. Re-slicing from
-                // `path` keeps the leading slash the stripped form needs.
-                &path[first.len() + 1..]
-            }
-        }
-    } else {
-        path
+    if !is_reserved_path(rest) {
+        return Ok(false);
+    }
+    Ok(crate::models::Language::find_by_id(pool, candidate)
+        .await?
+        .is_some())
+}
+
+/// For an admin form: push a validation error on `field` when `path` is
+/// reserved, so the form shows why it was refused rather than a server
+/// error. `path` is a submitted alias or redirect source; a query string is
+/// ignored and a missing leading slash added, as the services do before
+/// their own (authoritative) check.
+pub async fn check_form_field(
+    pool: &sqlx::PgPool,
+    field: &str,
+    path: &str,
+    errors: &mut Vec<crate::form::ValidationError>,
+) {
+    let path = path.trim();
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    if path.is_empty() {
+        return;
+    }
+    let path = crate::services::url_alias::normalize_path(path);
+    if is_reserved(pool, &path).await.unwrap_or(false) {
+        errors.push(crate::form::ValidationError::field(
+            field,
+            format!("{path} is a kernel path and cannot be used here."),
+        ));
+    }
+}
+
+/// `/it/user/login` → `("it", "/user/login")`, `/it` → `("it", "/")`.
+/// `None` for a path with no first segment.
+fn split_first_segment(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.strip_prefix('/')?;
+    match trimmed.find('/') {
+        Some(pos) => Some((&trimmed[..pos], &trimmed[pos..])),
+        None if !trimmed.is_empty() => Some((trimmed, "/")),
+        None => None,
     }
 }
 
@@ -89,29 +114,42 @@ mod tests {
             "/api/v1/items",
             "/search",
             "/health",
+            "/_tenant/domain-allowed",
         ] {
             assert!(is_reserved_path(path), "{path} should be reserved");
         }
     }
 
     #[test]
-    fn a_language_prefix_does_not_bypass_the_check() {
-        assert!(is_reserved_path("/it/user/login"));
-        assert!(is_reserved_path("/es/admin/config"));
-        assert!(is_reserved_path("/pt-BR/user/login"));
+    fn a_language_prefix_splits_off_for_the_language_lookup() {
+        assert_eq!(
+            split_first_segment("/it/user/login"),
+            Some(("it", "/user/login"))
+        );
+        assert_eq!(
+            split_first_segment("/pt-BR/admin/config"),
+            Some(("pt-BR", "/admin/config"))
+        );
+        assert_eq!(split_first_segment("/it"), Some(("it", "/")));
+        assert_eq!(split_first_segment("/"), None);
     }
 
     #[test]
     fn a_reserved_word_is_not_mistaken_for_a_language_code() {
-        // "user" is 4 letters: long enough that the language-prefix check
-        // must not treat it as one and strip it down to "/login" (which
-        // is not reserved), masking the real reserved path "/user/login".
+        // The literal check runs first, so "/user/login" is reserved before
+        // any language lookup could consider "user" as a prefix.
         assert!(is_reserved_path("/user/login"));
     }
 
     #[test]
     fn ordinary_blog_paths_are_not_reserved() {
-        for path in ["/my-first-post", "/about", "/it/my-first-post"] {
+        for path in [
+            "/my-first-post",
+            "/about",
+            "/it/my-first-post",
+            "/tv/search",
+            "/usermanual",
+        ] {
             assert!(!is_reserved_path(path), "{path} should not be reserved");
         }
     }
