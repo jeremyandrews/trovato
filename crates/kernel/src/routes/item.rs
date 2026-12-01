@@ -1700,7 +1700,7 @@ async fn create_item(
     }
 
     if let Some(posted) = request.posted.as_ref() {
-        super::item_form::apply_menu(&state, &user, &item, posted).await;
+        super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
     }
     super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true).await;
 
@@ -2051,7 +2051,7 @@ async fn update_item(
             }
 
             if let Some(posted) = request.posted.as_ref() {
-                super::item_form::apply_menu(&state, &user, &item, posted).await;
+                super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
 
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
