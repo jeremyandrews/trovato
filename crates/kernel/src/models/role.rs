@@ -50,6 +50,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // permission.
     "access administration pages",
     "access content",
+    // Skip group rules (B298a): see grouped content as site access alone
+    // would. A migration grants it to every role holding `administer site`;
+    // an administrator holds it implicitly.
+    "bypass group access",
     // `/search` and the JSON search (B160). Drupal's permission of the same
     // name, so a migrated site can withhold search from a role. A migration
     // grants it to every role that held `access content`, so an existing site

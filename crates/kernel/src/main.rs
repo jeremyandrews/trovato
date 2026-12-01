@@ -24,6 +24,7 @@ mod file;
 mod form;
 mod gather;
 mod generate;
+mod group;
 mod host;
 mod i18n;
 mod import;

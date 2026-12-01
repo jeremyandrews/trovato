@@ -6,7 +6,10 @@
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
 # scripts/ci-check-pinned-images.sh), and the compose host port check
-# (scripts/ci-check-host-ports.sh). Fed made-up cargo output, reports,
+# (scripts/ci-check-host-ports.sh), the Markdown inputs check
+# (scripts/ci-check-md-inputs.sh), the Coverage shard script
+# (scripts/ci-coverage-shard.sh) and the Test job's step conditions. Fed
+# made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
 #
@@ -759,7 +762,102 @@ expect "ports: a plain host port in the ephemeral range fails" 1 ports '      - 
 expect "ports: one bound to an address fails too" 1 ports '      - "127.0.0.1:33000:9000"'
 expect "ports: 32767 passes" 0 ports '      - "${P:-32767}:5432"'
 expect "ports: a plain low port passes" 0 ports '      - 8095:80'
+expect "ports: a single-quoted mapping in the range fails" 1 ports "      - '56432:5432'"
+expect "ports: an unquoted one with a protocol fails" 1 ports '      - 127.0.0.1:40000:80/tcp'
+expect "ports: 60999, the top of the range, fails" 1 ports '      - "60999:80"'
+expect "ports: 61000, above the range, passes" 0 ports '      - "61000:80"'
+long() { printf 'services:\n  s:\n    ports:\n      - target: 5432\n        published: %s\n' "$1" > "$WORK/compose.yml"; "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/compose.yml"; }
+expect "ports: a long-form published port in the range fails" 1 long '56432'
+expect "ports: a quoted long-form one fails" 1 long '"56432"'
+expect "ports: a long-form default in the range fails" 1 long '${P:-56432}'
+expect "ports: a long-form low port passes" 0 long '25432'
 expect "ports: a missing file fails" 1 "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/no-such-compose.yml"
+
+# ── ci-check-md-inputs.sh (B371) ────────────────────────────────────────────
+# A Markdown file a test reads must trigger CI, in both filters.
+
+expect "md inputs: this repository's workflow lists what its tests read" 0 "$ROOT/scripts/ci-check-md-inputs.sh"
+mkdir -p "$WORK/md/crates/k/tests"
+printf 'fn t() { std::fs::read_to_string(project_root().join("NOTES.md")); }\n' > "$WORK/md/crates/k/tests/t.rs"
+trig() { # trig <push list> <pull_request list>
+  printf 'on:\n  push:\n    paths:\n      - '"'"'**'"'"'\n      - '"'"'!**/*.md'"'"'\n%s  pull_request:\n    paths:\n      - '"'"'**'"'"'\n%s\nenv:\n  A: 1\n' "$1" "$2" > "$WORK/md/ci.yml"
+  "$ROOT/scripts/ci-check-md-inputs.sh" "$WORK/md" "$WORK/md/ci.yml"
+}
+expect "md inputs: a read file in neither filter fails" 1 trig '' ''
+expect "md inputs: a read file in one filter only fails" 1 trig "      - 'NOTES.md'
+" ''
+expect "md inputs: a read file in both filters passes" 0 trig "      - 'NOTES.md'
+" "      - 'NOTES.md'"
+printf 'fn t() { tokio::fs::write(dir.join("README.md"), "x"); }\n' > "$WORK/md/crates/k/tests/t.rs"
+expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
+
+# ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
+# A failing unit part must not keep the shard's integration targets from
+# running, and either part failing fails the shard.
+
+mkdir -p "$WORK/cov/bin"
+cat > "$WORK/cov/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$COV_LOG"
+case "$*" in
+  *nextest*) exit "${UNIT_EXIT:-0}" ;;
+esac
+exit 0
+STUB
+cat > "$WORK/cov/shard" <<'STUB'
+#!/usr/bin/env bash
+echo "integration with $CARGO_TEST" >> "$COV_LOG"
+exit "${INTEGRATION_EXIT:-0}"
+STUB
+chmod +x "$WORK/cov/bin/cargo" "$WORK/cov/shard"
+cov() { # cov <shard> <unit exit> <integration exit>
+  rm -f "$WORK/cov/log"
+  (cd "$WORK/cov" && COV_LOG="$WORK/cov/log" PATH="$WORK/cov/bin:$PATH" SHARD=$1 \
+    UNIT_EXIT=$2 INTEGRATION_EXIT=$3 CI_TEST_SHARD="$WORK/cov/shard" \
+    "$ROOT/scripts/ci-coverage-shard.sh")
+}
+expect "coverage: a failing unit part fails the shard" 1 cov 1 1 0
+has "coverage: and the integration targets still run" "$WORK/cov/log" "integration with cargo llvm-cov --no-report"
+if grep -q "llvm-cov report" "$WORK/cov/log"; then fail "coverage: no report after a failure"; else pass "coverage: no report after a failure"; fi
+expect "coverage: a failing integration part fails the shard" 1 cov 2 0 1
+expect "coverage: both passing writes the report" 0 cov 3 0 0
+has "coverage: the report is written" "$WORK/cov/log" "cargo llvm-cov report --lcov --output-path lcov.info"
+if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit part"; else pass "coverage: shard 3 runs no unit part"; fi
+
+# ── the Test job's step conditions (B371) ───────────────────────────────────
+# From the plugin build on, no step of the Test job may take the default
+# `success()` condition, or a failing unit or doc step would skip the
+# integration passes. Each must say `!cancelled()` (or `always()`).
+
+default_condition_steps() {
+  awk '
+    /^  test:/ { job = 1; next }
+    job && /^  [a-z]/ { job = 0 }
+    !job { next }
+    /^      - (name|uses):/ {
+      if (open && !guarded) print step
+      step = $0; sub(/^      - (name|uses):[[:space:]]*/, "", step)
+      open = started; guarded = 0
+      if (step == "Build WASM plugins") started = 1
+      next
+    }
+    open && /^        if:/ && /(!cancelled\(\)|always\(\))/ { guarded = 1 }
+    END { if (open && !guarded) print step }
+  ' "$1"
+}
+default_condition_steps "$ROOT/.github/workflows/ci.yml" > "$WORK/unguarded"
+if [ -s "$WORK/unguarded" ]; then
+  fail "test job: every step after the plugin build has its own condition"
+  sed 's/^/     unguarded: /' "$WORK/unguarded"
+else
+  pass "test job: every step after the plugin build has its own condition"
+fi
+git -C "$ROOT" show origin/main:.github/workflows/ci.yml > "$WORK/main-ci.yml" 2> /dev/null || true
+if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.yml" \
+  && ! grep -q "id: pass1" "$WORK/main-ci.yml"; then
+  default_condition_steps "$WORK/main-ci.yml" > "$WORK/unguarded-main"
+  if [ -s "$WORK/unguarded-main" ]; then pass "test job: the check finds the unguarded steps of the old workflow"; else fail "test job: the check finds the unguarded steps of the old workflow"; fi
+fi
 
 echo
 if [ "$FAILS" -ne 0 ]; then

@@ -1,5 +1,6 @@
-`main`'s CI is green again, and a pull request now runs every job that can turn
-it red (B371). Each root cause below names the commit that introduced it.
+The causes of `main`'s failed CI runs from 2026-11-28 to 2026-11-30 are fixed,
+and a pull request now runs every job that can turn `main` red (B371). Each
+root cause below names the commit that introduced it.
 
 The Coverage job failed on every push to `main` from 3996973c (BG16) on,
 unseen, because it ran only after a merge. It built and linked every

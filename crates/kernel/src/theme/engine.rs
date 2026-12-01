@@ -680,6 +680,8 @@ pub struct ThemeEngine {
     /// generation bump could read the stored choice, lose the race to a save
     /// on this server, and then apply the older choice over the saved one.
     applying: tokio::sync::Mutex<()>,
+    /// How many callers are waiting for `applying`.
+    applying_waiters: std::sync::atomic::AtomicUsize,
     /// Cache mapping suggestion lists to resolved template names.
     suggestion_cache: DashMap<String, String>,
     /// Counts `suggestion_cache` hits and misses.
@@ -773,6 +775,7 @@ impl ThemeEngine {
             refused: Vec::new(),
             active: std::sync::RwLock::new(ActiveThemes::default()),
             applying: tokio::sync::Mutex::new(()),
+            applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -832,6 +835,7 @@ impl ThemeEngine {
             refused: Vec::new(),
             active: std::sync::RwLock::new(ActiveThemes::default()),
             applying: tokio::sync::Mutex::new(()),
+            applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -1173,7 +1177,29 @@ impl ThemeEngine {
     /// The lock that orders reading or storing the theme choice with applying
     /// it; see the `applying` field.
     pub(crate) async fn lock_applying(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::sync::atomic::Ordering;
+        if let Ok(guard) = self.applying.try_lock() {
+            return guard;
+        }
+        // Counted down on drop, so a caller dropped while it waits is not
+        // counted forever.
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.applying_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.applying_waiters);
         self.applying.lock().await
+    }
+
+    /// How many reloads and saves are waiting to read or store the theme
+    /// choice while another one applies it: a test's signal that a save is
+    /// held behind a reload, which no timing can give.
+    pub fn waiting_to_apply(&self) -> usize {
+        self.applying_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Switch themes. A name that is not a loaded theme is the stock theme.

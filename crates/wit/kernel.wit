@@ -759,6 +759,11 @@ world plugin {
     // deny, neutral. Dispatched only to the plugin that declared the owner type.
     export tap-vocabulary-owner-access: func(request-json: string) -> string;
 
+    // Groups (B298a): `{event, kind, group_id, group_type, target_type,
+    // target_id, state?, roles?}` in, `event` one of insert, update, delete,
+    // `kind` member or content. A notification: the answer is not read.
+    export tap-group-relationship: func(event-json: string) -> string;
+
     // AI governance (dispatch pending) — `tap-ai-request` decides allow/modify/
     // deny for an outbound AI request (AiRequestContext in, AiRequestDecision
     // out); `tap-chat-actions` returns the plugin's chat action definitions.
