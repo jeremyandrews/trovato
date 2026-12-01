@@ -32,8 +32,7 @@ use trovato_kernel::gather::{
     QueryDefinition, QueryDisplay, QueryFilter,
 };
 use trovato_kernel::group::{
-    GroupContentType, GroupDecision, GroupRole, GroupType, GroupVisibility, MemberState,
-    RoleScope,
+    GroupContentType, GroupDecision, GroupRole, GroupType, GroupVisibility, MemberState, RoleScope,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateItem, Item, ItemType};
@@ -44,7 +43,13 @@ const OPS: [&str; 3] = ["view", "update", "delete"];
 const AUTH: &str = "authenticated user";
 const ANON: &str = "anonymous user";
 
-fn role(name: &str, scope: RoleScope, site_roles: &[&str], admin: bool, perms: &[&str]) -> GroupRole {
+fn role(
+    name: &str,
+    scope: RoleScope,
+    site_roles: &[&str],
+    admin: bool,
+    perms: &[&str],
+) -> GroupRole {
     GroupRole {
         name: name.to_string(),
         label: name.to_string(),
@@ -101,10 +106,20 @@ async fn gather_ids(app: &common::TestApp, viewer: &UserContext, marker: &str) -
     let result = app
         .state
         .gather()
-        .execute_definition(&definition, &display(), 1, HashMap::new(), LIVE_STAGE_ID, &ctx)
+        .execute_definition(
+            &definition,
+            &display(),
+            1,
+            HashMap::new(),
+            LIVE_STAGE_ID,
+            &ctx,
+        )
         .await
         .expect("gather executes");
-    assert!(!result.access_capped, "the gather page is never capped here");
+    assert!(
+        !result.access_capped,
+        "the gather page is never capped here"
+    );
     result
         .items
         .iter()
@@ -170,6 +185,34 @@ async fn make_item(
         .id
 }
 
+/// A real `users` row, deleted at cleanup (with the items it authored),
+/// because `item.author_id` references `users`.
+async fn real_user(app: &common::TestApp) -> Uuid {
+    let id = Uuid::now_v7();
+    let name = format!("b298u{}", id.simple());
+    sqlx::query("INSERT INTO users (id, name, pass, mail) VALUES ($1, $2, '', $3)")
+        .bind(id)
+        .bind(&name)
+        .bind(format!("{name}@example.invalid"))
+        .execute(&app.db)
+        .await
+        .expect("insert user");
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item WHERE author_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .ok();
+    });
+    id
+}
+
 #[test]
 fn group_rule_check_and_predicate_agree() {
     run_test(async {
@@ -192,12 +235,11 @@ fn group_rule_check_and_predicate_agree() {
             let groups = app.state.groups().clone();
             defer_cleanup(move || async move {
                 let like = format!("%{marker}%");
-                let ids: Vec<Uuid> =
-                    sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
-                        .bind(&like)
-                        .fetch_all(&db)
-                        .await
-                        .unwrap_or_default();
+                let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
+                    .bind(&like)
+                    .fetch_all(&db)
+                    .await
+                    .unwrap_or_default();
                 for t in &types[1..] {
                     let _ = groups.delete_type(t).await;
                 }
@@ -235,27 +277,48 @@ fn group_rule_check_and_predicate_agree() {
         let mut pub_type = GroupType::new(&pub_t, "Public", GroupVisibility::Public);
         pub_type.content_types = content.clone();
         pub_type.roles = vec![
-            role("visitor", RoleScope::Outsider, &[ANON, AUTH], false, &["view group", "view content"]),
+            role(
+                "visitor",
+                RoleScope::Outsider,
+                &[ANON, AUTH],
+                false,
+                &["view group", "view content"],
+            ),
             role(
                 "member",
                 RoleScope::Insider,
                 &[AUTH],
                 false,
-                &["view group", "view content", "view own unpublished content", "update own content"],
+                &[
+                    "view group",
+                    "view content",
+                    "view own unpublished content",
+                    "update own content",
+                ],
             ),
             role(
                 "editor",
                 RoleScope::Individual,
                 &[],
                 false,
-                &["view unpublished content", "update any content", "delete any content"],
+                &[
+                    "view unpublished content",
+                    "update any content",
+                    "delete any content",
+                ],
             ),
         ];
         // A private type: its outsider role is ignored whatever it grants.
         let mut priv_type = GroupType::new(&priv_t, "Private", GroupVisibility::Private);
         priv_type.content_types = content.clone();
         priv_type.roles = vec![
-            role("visitor", RoleScope::Outsider, &[ANON, AUTH], false, &["view group", "view content"]),
+            role(
+                "visitor",
+                RoleScope::Outsider,
+                &[ANON, AUTH],
+                false,
+                &["view group", "view content"],
+            ),
             role(
                 "member",
                 RoleScope::Insider,
@@ -284,7 +347,13 @@ fn group_rule_check_and_predicate_agree() {
         club_type.content_types = content.clone();
         club_type.governs = vec!["view".to_string()];
         club_type.roles = vec![
-            role("visitor", RoleScope::Outsider, &[ANON, AUTH], false, &["view group"]),
+            role(
+                "visitor",
+                RoleScope::Outsider,
+                &[ANON, AUTH],
+                false,
+                &["view group"],
+            ),
             role(
                 "member",
                 RoleScope::Insider,
@@ -294,30 +363,40 @@ fn group_rule_check_and_predicate_agree() {
             ),
         ];
         for t in [&pub_type, &priv_type, &club_type] {
-            app.state.groups().save_type(t).await.expect("save group type");
+            app.state
+                .groups()
+                .save_type(t)
+                .await
+                .expect("save group type");
         }
 
         // Users.
         let site = |extra: &[&str]| {
-            let mut p = vec!["access content".to_string(), "update any content".to_string()];
+            let mut p = vec![
+                "access content".to_string(),
+                "update any content".to_string(),
+            ];
             p.extend(extra.iter().map(|s| s.to_string()));
             p
         };
-        let auth = |perms: Vec<String>| {
-            UserContext::authenticated(Uuid::now_v7(), perms).with_roles(vec![AUTH.to_string()])
+        let auth = |id: Uuid, perms: Vec<String>| {
+            UserContext::authenticated(id, perms).with_roles(vec![AUTH.to_string()])
         };
         let mut anonymous = UserContext::anonymous();
         anonymous.permissions = vec!["access content".to_string()];
         let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
         let bypass = UserContext::authenticated(
             Uuid::now_v7(),
-            vec!["access content".to_string(), "bypass group access".to_string()],
+            vec![
+                "access content".to_string(),
+                "bypass group access".to_string(),
+            ],
         )
         .with_roles(vec![AUTH.to_string()]);
-        let outsider = auth(site(&[]));
-        let insider = auth(site(&[]));
-        let individual = auth(site(&[]));
-        let pending = auth(site(&[]));
+        let outsider = auth(real_user(app).await, site(&[]));
+        let insider = auth(real_user(app).await, site(&[]));
+        let individual = auth(real_user(app).await, site(&[]));
+        let pending = auth(real_user(app).await, site(&[]));
         let users: Vec<(&str, &UserContext)> = vec![
             ("anonymous", &anonymous),
             ("admin", &admin),
@@ -329,7 +408,7 @@ fn group_rule_check_and_predicate_agree() {
         ];
 
         // Groups, created by someone outside the matrix.
-        let creator = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let creator = UserContext::administrator(real_user(app).await, vec![]);
         let groups = app.state.groups();
         let ga = groups
             .create_group(&pub_t, &format!("{marker} group A"), 1, &creator)
@@ -359,7 +438,16 @@ fn group_rule_check_and_predicate_agree() {
         let i9 = make_item(app, &doc, t("A and B published"), nobody, 1).await;
         let i10 = make_item(app, &doc, t("C published"), nobody, 1).await;
         let i11 = make_item(app, &doc, t("B published by individual"), individual.id, 1).await;
-        for (g, i) in [(ga, i5), (ga, i6), (gb, i7), (gb, i8), (ga, i9), (gb, i9), (gc, i10), (gb, i11)] {
+        for (g, i) in [
+            (ga, i5),
+            (ga, i6),
+            (gb, i7),
+            (gb, i8),
+            (ga, i9),
+            (gb, i9),
+            (gc, i10),
+            (gb, i11),
+        ] {
             groups.add_content(g, i).await.expect("add content");
         }
         let items: Vec<(&str, Uuid)> = vec![
@@ -460,7 +548,11 @@ fn group_rule_check_and_predicate_agree() {
             }
         }
         assert!(cells >= 6 * 12 * 3, "matrix has {cells} cells");
-        assert!(failures.is_empty(), "disagreements:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "disagreements:\n{}",
+            failures.join("\n")
+        );
 
         // Pinned answers from the design.
         let pins: &[(&str, Uuid, &str, bool)] = &[
@@ -521,7 +613,7 @@ fn group_agreement_fixture_leaves_nothing() {
             .save_type(&GroupType::new(&gt, "Leftover", GroupVisibility::Private))
             .await
             .expect("save type");
-        let creator = UserContext::administrator(Uuid::now_v7(), vec![]);
+        let creator = UserContext::administrator(real_user(app).await, vec![]);
         let g = groups
             .create_group(&gt, &title, 1, &creator)
             .await
@@ -533,9 +625,15 @@ fn group_agreement_fixture_leaves_nothing() {
             .await
             .expect("member");
 
-        app.state.items().delete(g, &creator).await.expect("delete group item");
+        app.state
+            .items()
+            .delete(g, &creator)
+            .await
+            .expect("delete group item");
         groups.delete_type(&gt).await.expect("delete type");
-        ItemType::delete(&app.db, &gt).await.expect("delete item type");
+        ItemType::delete(&app.db, &gt)
+            .await
+            .expect("delete item type");
 
         let left: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM group_relationship WHERE group_id = $1 OR target_id = $2) \
