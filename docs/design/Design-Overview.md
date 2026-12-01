@@ -1,6 +1,6 @@
 # Trovato: Complete Design Document (v2.1)
 
-**Rebuilding Drupal 6 in Rust**
+**A content management system in Rust**
 
 *February 2026 — Tag1 Consulting*
 
@@ -8,29 +8,27 @@
 
 ## What This Is
 
-This document describes how to build a content management system in Rust that replicates the core behavior of Drupal 6. Not a port — a reimagining that keeps what made Drupal 6 good (simple mental model, flexible content types, composable plugins) while replacing the implementation with modern, high-performance foundations (Rust, WASM, Actor-like concurrency).
+This document describes how to build Trovato, a content management system in Rust with a simple mental model, flexible content types, and composable plugins, on modern, high-performance foundations (Rust, WASM, Actor-like concurrency).
 
 **Version 2.1** incorporates the Pooled Instantiation Model for WASM concurrency, a strict Render Tree pipeline to prevent XSS, Stage-based content staging from day one, and a structured DB API to prevent SQL injection from untrusted plugins.
 
-The target audience is a developer who knows Rust and wants to understand what Drupal 6 actually did under the hood, and how each piece maps to a Rust implementation.
+The target audience is a developer who knows Rust and wants to understand how each piece of Trovato fits together under the hood.
 
-## What Made Drupal 6 Good
+## The Core Model
 
-If you never used Drupal 6, here's the pitch: everything was a "node." A blog post was an item. A page was an item. A product listing was an item. Each item had a type, and you could bolt on extra fields to any type using CCK (Content Construction Kit). Then you could query those items using Gather — a visual SQL query builder for non-developers. Plugins could tap into any part of the system by implementing specially-named functions. You could build surprisingly complex sites without writing code.
-
-The whole thing ran on PHP, MySQL, and hope. It scaled badly, the security model was an afterthought, and loading a single item with 20 custom fields meant 20 JOINs. But the mental model was elegant.
+Everything is an item. A blog post is an item. A page is an item. A product listing is an item. Each item has a type, and you can add extra fields to any type. You can query those items using Gather, a visual SQL query builder for non-developers. Plugins can tap into any part of the system through taps. You can build complex sites without writing code.
 
 ## What We're Building
 
 A Rust binary (the "Kernel") that:
 
-- Serves HTTP via **Axum** with **Gander-style observability**
+- Serves HTTP via **Axum** with **Gander profiling** middleware
 - Stores content in **PostgreSQL** using a hybrid relational/JSONB schema with **UUIDv7** primary keys
 - Loads plugins as **WebAssembly (WASM)** binaries at runtime (no recompilation)
 - Isolates plugin state **per-request** (Pooled Stores) to ensure thread safety
 - Uses a **Render Tree** (JSON) pipeline to ensure alterability and security (no opaque HTML strings from plugins)
-- Supports dynamic content types with custom fields (CCK equivalent)
-- Supports dynamic query building (Gather equivalent)
+- Supports dynamic content types with custom fields
+- Supports dynamic query building through Gather
 - Supports **Stages** (content staging) natively
 - Manages sessions via **Redis** for multi-server deployments
 - Handles file uploads with pluggable storage backends (local/S3)
@@ -41,7 +39,7 @@ A Rust binary (the "Kernel") that:
 
 - A visual UI for Gather configuration (we build the query engine; the UI is a later project)
 - Multilingual support
-- A migration tool from actual Drupal 6 databases (design sketched in Section 17; implementation deferred)
+- A migration tool from existing legacy databases (design sketched in Section 17; implementation deferred)
 - Draft/published workflow *logic* (the Stage schema supports it, but complex moderation UIs are deferred)
 - Revision moderation and approval queues
 - Search across *draft* stages (Search is Live-only for MVP)
@@ -114,9 +112,9 @@ This design is split into focused documents for easier navigation:
 - [Web Layer & Sessions](Design-Web-Layer.md) — HTTP routing, middleware, sessions, authentication (Sections 1-2)
 - [Plugin & Tap System](Design-Plugin-System.md) — WASM plugin loading, tap dispatch, SDK (Sections 3-4)
 - [Render Tree & Forms](Design-Render-Theme.md) — JSON render pipeline, Form API (Sections 5, 10)
-- [Content Model](Design-Content-Model.md) — Items/CCK, stages, revisions, categories (Sections 6-8)
+- [Content Model](Design-Content-Model.md) — Items, fields, stages, revisions, categories (Sections 6-8)
 - [Gather Query Engine](Design-Query-Engine.md) — Dynamic query builder (Section 9)
 - [Infrastructure](Design-Infrastructure.md) — Files, cron, search, caching, error handling (Sections 11-15)
 - [Project Meta](Design-Project-Meta.md) — Benchmarks, migration, project structure, dependencies, roadmap, decisions, gaps (Sections 16-23)
 - [Plugin SDK Spec](Design-Plugin-SDK.md) — Types, macros, host functions, WIT interface, mutation model, complete examples
-- [Terminology](Terminology.md) — Drupal → Trovato naming map
+- [Terminology](Terminology.md) — A glossary of Trovato's terms

@@ -175,7 +175,7 @@ The 40-55 week range gets you a working system that proves the architecture. It 
 | Inter-plugin `invoke_plugin` | Edge-case escape hatch. Most communication via taps + shared DB. | Low — remove the host function if unused. |
 | UUIDv7 for all entity IDs | Eliminates enumeration attacks, enables safe stage merging, follows Sitter precedent. Time-sortable (unlike v4) preserves B-tree index locality. | High — changes every table schema and struct. |
 | Stage as staging replacement | Single instance serves both staging and production. Edit in stages, preview safely, publish atomically. Eliminates staging environment overhead. | High — stage_id column on items, stage_deletion table, stage-scoped cache/queries. |
-| `is_admin` boolean replaces User 1 magic | Explicit admin flag instead of Drupal's "User ID 1 is god." Survives UUID migration, is self-documenting. | Low — single column change. |
+| `is_admin` boolean | An explicit admin flag rather than a magic user id. Survives UUID migration, is self-documenting. | Low — single column change. |
 
 ### Decisions Evaluated and Rejected
 
@@ -209,7 +209,7 @@ Even with pooling, moving large JSON objects across the WASM boundary burns CPU.
 
 **Phase: 4 — RESOLVED**
 
-The WIT interface defines how the Kernel talks to plugins, but not how plugins talk to each other. In Drupal 6, plugin A could call `plugin_invoke('pluginB', 'some_function', $args)`.
+The WIT interface defines how the Kernel talks to plugins, but not how plugins talk to each other. Without a defined path, a plugin that needs to call another plugin's logic, such as a blog plugin delegating to a comments plugin, has no supported way to do so.
 
 **Resolution:** `invoke_plugin` host function in the WIT interface, routed through the `RequestState` using the same per-request store pool. The SDK spec (§6) includes the `plugin-api` interface with `invoke` and `plugin-exists` functions. See [Plugin System §5](Design-Plugin-System.md). Implemented in Phase 4. Most inter-plugin communication happens through taps and shared DB state already; `invoke_plugin` handles the edge cases.
 
@@ -217,12 +217,12 @@ The WIT interface defines how the Kernel talks to plugins, but not how plugins t
 
 **Phase: 3 — OPEN, needs design work**
 
-The permission system checks `user_has_permission(state, user, "access content")` but there's no item-level access control. Drupal 6 had `tap_access` (later `tap_item_access`) that let plugins grant or deny access per item. Without this, you can't build "users can only edit their own content" or "unpublished content is only visible to admins."
+The permission system checks `user_has_permission(state, user, "access content")` but there's no item-level access control. No tap lets a plugin grant or deny access per item. Without this, you can't build "users can only edit their own content" or "unpublished content is only visible to admins."
 
 **What's needed:** Design the access check flow and grant/deny aggregation model during Phase 3 (content CRUD). Specifically:
 
 1. Add `tap_item_access` to the WIT interface exports (the SDK spec §3 already defines `AccessResult` as `{Neutral, Allow, Deny}`)
-2. Define the aggregation rule: **Drupal's model** — any `Allow` grants access unless there's an explicit `Deny`. `Neutral` defers to the next plugin. If all return `Neutral`, fall back to the role-based permission check.
+2. Define the aggregation rule: any `Grant` grants access unless there's an explicit `Deny`. `Neutral` defers to the next plugin. If all return `Neutral`, fall back to the role-based permission check.
 3. Wire `tap_item_access` into `item_load` and `item_view` handlers so every item load respects per-item grants.
 4. The blog and page reference plugins should demonstrate basic "edit own content" access logic.
 

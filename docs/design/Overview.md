@@ -16,7 +16,7 @@ Trovato's core model (everything is an item, fields can be added to any item typ
 - **Stages** for content staging baked into the schema from the start
 - **Redis** for sessions, cache, distributed locks
 - **SeaQuery** for type-safe Gather query building
-- **OpenTelemetry-based observability** middleware
+- **Gander profiling** middleware
 
 ## Key Design Decisions
 
