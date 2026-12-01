@@ -59,6 +59,10 @@ static AI_PERMISSION_LOCK: Mutex<()> = Mutex::const_new(());
 /// Tests that modify AI chat configuration in `site_config`.
 static AI_CHAT_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// Tests that run cron, which drains `plugin_queue`, and tests that count the
+/// queue's rows by status and need no drain to move them in between.
+static CRON_RUN_LOCK: Mutex<()> = Mutex::const_new(());
+
 // =============================================================================
 // Health Check Tests
 // =============================================================================
@@ -857,6 +861,7 @@ fn e2e_cron_invalid_key_rejected() {
 #[test]
 fn e2e_cron_valid_key_runs() {
     run_test(async {
+        let _cron = CRON_RUN_LOCK.lock().await;
         let app = shared_app().await;
 
         // Use the default key (tests don't set CRON_KEY env var)
@@ -906,13 +911,15 @@ fn e2e_cron_status_requires_admin() {
 ///
 /// The test adds a different number of rows in each of several statuses and
 /// checks that each count moved by exactly its own number, so a handler that
-/// answered constants or swapped two statuses fails. It uses statuses no other
-/// test in this binary writes and that nothing moves on its own: claimed jobs
-/// with a lease far in the future, dead jobs, and mail that is already failed,
-/// suppressed or cancelled.
+/// answered constants or swapped two statuses fails. It holds the cron lock of
+/// this file, since a cron run drains the queue, and uses statuses nothing
+/// else moves: claimed jobs with a lease far in the future, dead jobs, and
+/// mail that is already failed, suppressed or cancelled.
 #[test]
 fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
     run_test(async {
+        // A cron run in between would claim and dead-letter jobs of its own.
+        let _cron = CRON_RUN_LOCK.lock().await;
         let app = shared_app().await;
         let cookies = app
             .create_and_login_admin("admin_cron_status", "password123", "cron_status@test.com")
