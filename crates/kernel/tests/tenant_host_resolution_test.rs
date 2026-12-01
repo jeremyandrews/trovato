@@ -16,10 +16,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::{TestApp, defer_cleanup, run_test};
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::{SiteConfig, Tenant, TenantDomain};
+use trovato_kernel::models::SiteConfig;
 
 const NETWORK_HOST: &str = "network.tenant-host-test.invalid";
 const BASE_DOMAIN: &str = "tenant-host-test.invalid";
+const DOMAIN_CHECK_SECRET: &str = "tenant-host-test-domain-check-secret-0123456789";
 
 /// The one app every test in this file shares, see
 /// `recovery_plugin_flow_test`'s identical `APP` for why one app, not one per
@@ -35,6 +36,7 @@ fn host_app() -> &'static TestApp {
                 config.runtime.tenant_resolution = TenantResolution::Host;
                 config.runtime.network_host = Some(NETWORK_HOST.to_string());
                 config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                config.runtime.domain_check_secret = Some(DOMAIN_CHECK_SECRET.to_string());
             }))
         })
         .join()
@@ -42,32 +44,88 @@ fn host_app() -> &'static TestApp {
     })
 }
 
-/// Seed one blog hostname, reload the directory, and return it.
-async fn seed_blog(app: &TestApp, label: &str) -> String {
-    let hostname = format!("{label}-{}.{BASE_DOMAIN}", uuid::Uuid::now_v7().simple());
-    let tenant = Tenant::create(&app.db, label, &hostname.replace(['.', '-'], "_"))
-        .await
-        .expect("create tenant");
-    TenantDomain::create(&app.db, tenant.id, &hostname, true)
-        .await
-        .expect("create tenant_domain");
-    app.state
-        .tenant_domains()
-        .reload_from_db(&app.db)
-        .await
-        .expect("reload tenant directory");
+/// Wait until the running directory routes `hostname` to `tenant` (or, with
+/// `None`, to nothing), the way a request would see it: only through the
+/// generation watcher a write's bump reaches, never a manual reload.
+async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Option<uuid::Uuid>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let routed = app.state.tenant_domains().lookup(hostname).map(|t| t.id);
+        if routed == tenant {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{hostname} routed to {routed:?}, expected {tenant:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
 
-    // Cascades to the tenant_domain row too (its FK is ON DELETE CASCADE).
+/// Create a blog through the production service (the one `trovato blog
+/// create` calls), wait until the running directory routes its hostname to
+/// it, and return `(hostname, tenant id)`. The blog, its domains and its
+/// owner are removed when the test ends.
+async fn seed_blog(app: &TestApp, label: &str) -> (String, uuid::Uuid) {
+    seed_blog_with(app, label, None).await
+}
+
+async fn seed_blog_with(
+    app: &TestApp,
+    label: &str,
+    custom_domain: Option<&str>,
+) -> (String, uuid::Uuid) {
+    let suffix = &uuid::Uuid::now_v7().simple().to_string()[16..];
+    let machine_name = format!("{label}-{suffix}");
+    let owner_name = format!("bg4c-owner-{suffix}");
+    app.create_test_user(
+        &owner_name,
+        "test-password-123",
+        &format!("{owner_name}@example.com"),
+    )
+    .await;
+    let owner: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+        .bind(&owner_name)
+        .fetch_one(&app.db)
+        .await
+        .expect("owner id");
+    let created = trovato_kernel::services::tenant_service::create_blog(
+        &app.db,
+        label,
+        &machine_name,
+        owner,
+        Some(BASE_DOMAIN),
+        Some(NETWORK_HOST),
+        custom_domain,
+    )
+    .await
+    .expect("create blog");
+    let tenant_id = created.tenant.id;
+
+    // Cascades to the tenant_domain and user_tenant rows too.
     let db = app.db.clone();
-    let tenant_id = tenant.id;
     defer_cleanup(move || async move {
         let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
             .bind(tenant_id)
             .execute(&db)
             .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(owner)
+            .execute(&db)
+            .await;
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
     });
 
-    hostname
+    let hostname = created
+        .primary_domain
+        .expect("a primary domain under BASE_DOMAIN");
+    wait_for_route(app, &hostname, Some(tenant_id)).await;
+    if let Some(custom) = custom_domain {
+        wait_for_route(app, custom, Some(tenant_id)).await;
+    }
+    (hostname, tenant_id)
 }
 
 async fn metrics_status(app: &TestApp, host: Option<&str>) -> StatusCode {
@@ -115,7 +173,7 @@ fn the_configured_network_host_is_exempt_from_the_lookup() {
 fn a_seeded_blog_hostname_resolves_and_reaches_the_route() {
     run_test(async {
         let app = host_app();
-        let hostname = seed_blog(app, "resolves").await;
+        let (hostname, _) = seed_blog(app, "resolves").await;
 
         assert_eq!(metrics_status(app, Some(&hostname)).await, StatusCode::OK);
 
@@ -136,7 +194,7 @@ fn a_seeded_blog_hostname_resolves_and_reaches_the_route() {
 fn removing_a_domain_and_bumping_the_generation_closes_it_again() {
     run_test(async {
         let app = host_app();
-        let hostname = seed_blog(app, "removed").await;
+        let (hostname, _) = seed_blog(app, "removed").await;
         assert_eq!(metrics_status(app, Some(&hostname)).await, StatusCode::OK);
 
         sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
@@ -144,11 +202,10 @@ fn removing_a_domain_and_bumping_the_generation_closes_it_again() {
             .execute(&app.db)
             .await
             .expect("delete tenant_domain");
-        app.state
-            .tenant_domains()
-            .reload_from_db(&app.db)
-            .await
-            .expect("reload tenant directory");
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
+        wait_for_route(app, &hostname, None).await;
 
         assert_eq!(
             metrics_status(app, Some(&hostname)).await,
@@ -167,15 +224,7 @@ fn removing_a_domain_and_bumping_the_generation_closes_it_again() {
 fn a_blogs_env_prefixed_setting_is_returned_literally() {
     run_test(async {
         let app = host_app();
-        let hostname = seed_blog(app, "env-setting").await;
-        let tenant_id: uuid::Uuid = sqlx::query_scalar(
-            "SELECT t.id FROM tenant t JOIN tenant_domain td ON td.tenant_id = t.id \
-             WHERE td.hostname = $1",
-        )
-        .bind(&hostname)
-        .fetch_one(&app.db)
-        .await
-        .expect("tenant id for the seeded hostname");
+        let (_, tenant_id) = seed_blog(app, "env-setting").await;
 
         const KEY: &str = "bg4-part-a-env-prefixed-test-key";
         let literal_value = serde_json::json!("env:BG4_PART_A_SHOULD_NOT_RESOLVE");
@@ -260,6 +309,20 @@ fn blog_creation_refuses_reserved_names() {
         let owner = uuid::Uuid::nil();
         use trovato_kernel::services::tenant_service::create_blog;
 
+        // `_` cannot be in a public DNS label, so it cannot name a hostname.
+        let error = create_blog(
+            &app.db,
+            "U",
+            "has_underscore",
+            owner,
+            Some(BASE_DOMAIN),
+            None,
+            None,
+        )
+        .await
+        .expect_err("an underscore cannot be in the blog's hostname");
+        assert!(error.to_string().contains("may not contain `_`"), "{error}");
+
         let error = create_blog(&app.db, "W", "www", owner, Some(BASE_DOMAIN), None, None)
             .await
             .expect_err("www is reserved");
@@ -298,11 +361,168 @@ fn blog_creation_refuses_reserved_names() {
         }
 
         let made: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM tenant WHERE machine_name IN ('www', 'network', 'bg4c-reserved-custom')",
+            "SELECT count(*) FROM tenant WHERE machine_name IN \
+             ('www', 'network', 'bg4c-reserved-custom', 'has_underscore')",
         )
         .fetch_one(&app.db)
         .await
         .unwrap();
         assert_eq!(made, 0);
+    });
+}
+
+async fn bare_404(response: axum::response::Response) {
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], b"not found");
+}
+
+/// An unknown host is refused before any credential is looked at: a bearer
+/// token that is no one's still gets the bare `404`, never a `401` (or the
+/// themed login page a browser would be shown for one).
+#[test]
+fn an_unknown_host_is_refused_before_credentials_are_checked() {
+    run_test(async {
+        let app = host_app();
+        let response = app
+            .request(
+                Request::get("/")
+                    .header("host", "nobody-routes-here.invalid")
+                    .header("accept", "text/html")
+                    .header("authorization", "Bearer not-anybodys-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        bare_404(response).await;
+    });
+}
+
+/// Only a read of an exempt path skips host resolution: another method on
+/// `/health` from an unknown host gets the bare `404`, not a themed `405`.
+#[test]
+fn another_method_on_an_exempt_path_is_resolved_like_any_request() {
+    run_test(async {
+        let app = host_app();
+        let response = app
+            .request(
+                Request::post("/health")
+                    .header("host", "nobody-routes-here.invalid")
+                    .header("accept", "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        bare_404(response).await;
+    });
+}
+
+async fn domain_allowed(app: &TestApp, domain: &str, headers: &[(&str, &str)]) -> StatusCode {
+    let mut request = Request::get(format!("/_tenant/domain-allowed?domain={domain}"))
+        .header("host", "proxy-asks-from-anywhere.invalid");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    app.request(request.body(Body::empty()).unwrap())
+        .await
+        .status()
+}
+
+/// The certificate check end to end, through the same middleware as
+/// production: a registered custom domain is allowed for the proxy on the
+/// same host and for a remote proxy with the secret, refused for a remote
+/// caller without it, and a subdomain of the base domain (already covered by
+/// the wildcard certificate) and an unknown domain are always refused.
+#[test]
+fn the_domain_check_answers_operators_only() {
+    run_test(async {
+        let app = host_app();
+        let custom = format!(
+            "blog-{}.custom-domain-test.invalid",
+            &uuid::Uuid::now_v7().simple().to_string()[16..]
+        );
+        let (primary, _) = seed_blog_with(app, "domain-check", Some(&custom)).await;
+        let bearer = format!("Bearer {DOMAIN_CHECK_SECRET}");
+        let remote = ("x-forwarded-for", "203.0.113.9");
+
+        // The proxy on the same host.
+        assert_eq!(domain_allowed(app, &custom, &[]).await, StatusCode::OK);
+        // A remote proxy with the secret.
+        assert_eq!(
+            domain_allowed(app, &custom, &[remote, ("authorization", bearer.as_str())]).await,
+            StatusCode::OK
+        );
+        // A remote caller without it, or with a wrong one.
+        assert_eq!(
+            domain_allowed(app, &custom, &[remote]).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            domain_allowed(app, &custom, &[remote, ("authorization", "Bearer wrong")]).await,
+            StatusCode::NOT_FOUND
+        );
+        // Covered by the wildcard, or nobody's: never.
+        assert_eq!(
+            domain_allowed(app, &primary, &[]).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            domain_allowed(app, "nobody-routes-here.invalid", &[]).await,
+            StatusCode::NOT_FOUND
+        );
+    });
+}
+
+/// The timed refresh converges on what the table holds with no bump at all,
+/// which is what covers a bump missed at startup or a reload that failed.
+#[test]
+fn the_directory_refreshes_without_a_bump() {
+    run_test(async {
+        let app = host_app();
+        let (_, tenant_id) = seed_blog(app, "refresh").await;
+        let directory = std::sync::Arc::new(trovato_kernel::middleware::TenantDirectory::default());
+        directory
+            .clone()
+            .spawn_refresh(app.db.clone(), std::time::Duration::from_millis(100));
+
+        let extra = format!(
+            "extra-{}.refresh-test.invalid",
+            &uuid::Uuid::now_v7().simple().to_string()[16..]
+        );
+        sqlx::query(
+            "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
+             VALUES (gen_random_uuid(), $1, $2, FALSE, 0)",
+        )
+        .bind(tenant_id)
+        .bind(&extra)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let wait = |want: bool| {
+            let directory = directory.clone();
+            let extra = extra.clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while directory.contains(&extra) != want {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{extra} routed != {want}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        wait(true).await;
+        assert_eq!(directory.lookup(&extra).map(|t| t.id), Some(tenant_id));
+
+        sqlx::query("DELETE FROM tenant_domain WHERE hostname = $1")
+            .bind(&extra)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        wait(false).await;
     });
 }

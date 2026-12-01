@@ -4,6 +4,8 @@
 //! sites on a single Trovato instance. Single-tenant installations use
 //! the `DEFAULT_TENANT_ID` constant, which is seeded during installation.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -98,44 +100,6 @@ pub struct TenantDomain {
 }
 
 impl TenantDomain {
-    /// Every row, for building the in-memory host map at startup or on a
-    /// `CacheKind::TenantDomains` bump.
-    pub async fn list_all(pool: &PgPool) -> Result<Vec<Self>> {
-        sqlx::query_as::<_, TenantDomain>(
-            "SELECT id, tenant_id, hostname, is_primary, created FROM tenant_domain",
-        )
-        .fetch_all(pool)
-        .await
-        .context("failed to list tenant domains")
-    }
-
-    /// Add a hostname for a tenant. Refuses a hostname already routed
-    /// anywhere (the table's own unique index would refuse it too; this
-    /// reports it as a normal error rather than a constraint violation).
-    pub async fn create(
-        pool: &PgPool,
-        tenant_id: Uuid,
-        hostname: &str,
-        is_primary: bool,
-    ) -> Result<Self> {
-        if Self::find_by_hostname(pool, hostname).await?.is_some() {
-            anyhow::bail!("{hostname} is already routed to a blog");
-        }
-        sqlx::query_as::<_, TenantDomain>(
-            r#"
-            INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created)
-            VALUES (gen_random_uuid(), $1, $2, $3, EXTRACT(EPOCH FROM NOW())::BIGINT)
-            RETURNING id, tenant_id, hostname, is_primary, created
-            "#,
-        )
-        .bind(tenant_id)
-        .bind(hostname)
-        .bind(is_primary)
-        .fetch_one(pool)
-        .await
-        .context("failed to create tenant domain")
-    }
-
     /// Find the row for an already-normalised hostname, if any.
     pub async fn find_by_hostname(pool: &PgPool, hostname: &str) -> Result<Option<Self>> {
         sqlx::query_as::<_, TenantDomain>(
@@ -228,19 +192,25 @@ pub struct TenantContext {
     pub id: Uuid,
 
     /// Human-readable name.
-    pub name: String,
+    pub name: Arc<str>,
 
     /// Machine name.
-    pub machine_name: String,
+    pub machine_name: Arc<str>,
 }
 
 impl TenantContext {
     /// Create the default tenant context for single-tenant installations.
+    ///
+    /// Built once; every call after the first clones two `Arc`s, so the
+    /// per-request cost is a reference count, not an allocation.
     pub fn default_tenant() -> Self {
-        Self {
-            id: DEFAULT_TENANT_ID,
-            name: "Default".to_string(),
-            machine_name: "default".to_string(),
-        }
+        static DEFAULT: std::sync::OnceLock<TenantContext> = std::sync::OnceLock::new();
+        DEFAULT
+            .get_or_init(|| Self {
+                id: DEFAULT_TENANT_ID,
+                name: Arc::from("Default"),
+                machine_name: Arc::from("default"),
+            })
+            .clone()
     }
 }
