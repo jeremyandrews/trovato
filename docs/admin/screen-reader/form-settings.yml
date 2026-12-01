@@ -125,10 +125,7 @@
   - group "Session cookie":
     - text: Session cookie
     - term: Secure flag (COOKIE_SECURE)
-    - definition: never
-    - status:
-      - strong: "Warning:"
-      - text: The session cookie is not Secure. COOKIE_SECURE=never sends the login cookie over plain HTTP, where anyone on the network path can read it and take over the session. Use it only for a plain HTTP LAN or development site, never on the internet.
+    - definition: always
     - paragraph: Set in the server environment and read at startup; change it there and restart the server.
   - group "Notifications":
     - text: Notifications

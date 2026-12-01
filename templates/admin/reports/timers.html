@@ -2,8 +2,9 @@
 {% import "admin/macros/list.html" as list %}
 
 {#- Precise timers (routes::admin_timers). `list` is the filter, sort and
-    page; `timers` the rows, each with its next run in the viewer's zone
-    (`zone`) and as a relative time; `may_administer` shows the row actions
+    page; `timers` the rows, each with its next run and last firing as Unix
+    seconds, written by `admin_time` in the viewer's zone (`zone`), and the
+    next run as a relative time; `may_administer` shows the row actions
     and the links to edit and to the throttles; its pause, resume and run
     buttons belong to `actions_form` (one pipeline form for the table) and
     name their own address. The shell renders `flash`. -#}
@@ -39,12 +40,12 @@
                 <tr>
                     <th scope="row"><code id="row-{{ timer.id }}">{{ timer.name }}</code><br><span class="form-item__description">{{ t(s="Owner: {owner}", owner=timer.owner) }}</span></th>
                     <td>
-                        <time class="timer-when" datetime="{{ timer.next_utc }}">{{ timer.next_local }}</time><br>
+                        <span class="timer-when">{{ admin_time(ts=timer.next_at, seconds=true) }}</span><br>
                         <span class="form-item__description">{% set r = timer.next_relative %}{% if r.future %}{% if r.unit == "second" %}{{ t(s="in {count} second", plural="in {count} seconds", count=r.count) }}{% elif r.unit == "minute" %}{{ t(s="in {count} minute", plural="in {count} minutes", count=r.count) }}{% elif r.unit == "hour" %}{{ t(s="in {count} hour", plural="in {count} hours", count=r.count) }}{% else %}{{ t(s="in {count} day", plural="in {count} days", count=r.count) }}{% endif %}{% else %}{% if r.unit == "second" %}{{ t(s="{count} second ago", plural="{count} seconds ago", count=r.count) }}{% elif r.unit == "minute" %}{{ t(s="{count} minute ago", plural="{count} minutes ago", count=r.count) }}{% elif r.unit == "hour" %}{{ t(s="{count} hour ago", plural="{count} hours ago", count=r.count) }}{% else %}{{ t(s="{count} day ago", plural="{count} days ago", count=r.count) }}{% endif %}{% endif %}</span>
                     </td>
                     <td>{% if timer.repeat %}{% set e = timer.repeat %}{% if e.unit == "day" %}{{ t(s="every {count} day", plural="every {count} days", count=e.count) }}{% elif e.unit == "hour" %}{{ t(s="every {count} hour", plural="every {count} hours", count=e.count) }}{% elif e.unit == "minute" %}{{ t(s="every {count} minute", plural="every {count} minutes", count=e.count) }}{% else %}{{ t(s="every {count} second", plural="every {count} seconds", count=e.count) }}{% endif %}{% else %}{{ t(s="once") }}{% endif %}</td>
                     <td>{{ list::status(label=t(s=timer.state.label), kind=timer.state.kind) }}{% if timer.attempts > 0 %}<br><span class="form-item__description">{{ t(s="{count} attempt", plural="{count} attempts", count=timer.attempts) }}</span>{% endif %}{% if timer.last_error %}<br><span class="form-item__description">{{ t(s="Last error: {error}", error=timer.last_error) }}</span>{% endif %}</td>
-                    <td>{% if timer.last_fired_local %}<span class="timer-when">{{ timer.last_fired_local }}</span>{% if timer.last_lateness_ms is number %}<br><span class="form-item__description">{{ t(s="{ms} ms late", ms=timer.last_lateness_ms) }}</span>{% endif %}{% else %}{{ t(s="Never") }}{% endif %}</td>
+                    <td>{% if timer.last_fired_at is number %}<span class="timer-when">{{ admin_time(ts=timer.last_fired_at, seconds=true) }}</span>{% if timer.last_lateness_ms is number %}<br><span class="form-item__description">{{ t(s="{ms} ms late", ms=timer.last_lateness_ms) }}</span>{% endif %}{% else %}{{ t(s="Never") }}{% endif %}</td>
                     {% if may_administer %}
                     <td class="operations">
                         {{ list::row_action(href="/admin/reports/timers/" ~ timer.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ timer.id, row_id="row-" ~ timer.id) }}

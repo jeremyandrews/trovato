@@ -75,7 +75,7 @@
       - listitem:
         - link "JWT_SECRET is not configured; OAuth2 disabled":
           - /url: /admin/reports/log?level=error&q=JWT_SECRET%20is%20not%20configured%3B%20OAuth2%20disabled
-        - text: state, Today, 12:34
+        - text: state, Today, 13:21
     - paragraph:
       - link "All errors in the log":
         - /url: /admin/reports/log?level=error
@@ -123,11 +123,14 @@
     - heading "Create" [level=3]
     - list:
       - listitem:
-        - link "Add Blog Post":
-          - /url: /item/add/blog
+        - link "Add Media":
+          - /url: /item/add/media
       - listitem:
         - link "Add Basic Page":
           - /url: /item/add/page
+      - listitem:
+        - link "Add Blog Post":
+          - /url: /item/add/blog
   - region "You":
     - heading "You" [level=3]
     - paragraph: Signed in as gen_admin.

@@ -111,7 +111,7 @@ the page's one level-1 heading and its intro sentence.
   own time, said as written ("31 Dec 2025, 23:59", "Today, 14:05"). Each
   action shows only its verb, and is heard as the verb then the row's
   name: "Edit Post 3, link", "Revisions Post 3, link", "Delete Post 3,
-  button". A screen reader's list of links therefore names every item,
+  link" (Delete opens a page that asks first). A screen reader's list of links therefore names every item,
   and a voice-control user says the visible word ("click Edit") and is
   offered one per row. The row itself is read as its cells in order,
   ending with "Edit Revisions Delete". Last comes the "Pages of content"

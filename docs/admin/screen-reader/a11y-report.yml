@@ -60,6 +60,9 @@
           - link "Cron":
             - /url: /admin/reports/cron
         - listitem:
+          - link "Timers":
+            - /url: /admin/reports/timers
+        - listitem:
           - link "Search report":
             - /url: /admin/reports/search
         - listitem:

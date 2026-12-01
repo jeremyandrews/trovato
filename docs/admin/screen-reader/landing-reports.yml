@@ -60,6 +60,9 @@
           - link "Cron":
             - /url: /admin/reports/cron
         - listitem:
+          - link "Timers":
+            - /url: /admin/reports/timers
+        - listitem:
           - link "Search report":
             - /url: /admin/reports/search
         - listitem:
@@ -97,6 +100,11 @@
           - /url: /admin/reports/cron
       - paragraph: Scheduled background tasks, when each last ran and whether it worked.
       - paragraph: No run in the last 24 hours
+    - listitem:
+      - heading "Timers" [level=2]:
+        - link "Timers":
+          - /url: /admin/reports/timers
+      - paragraph: "Work set to run at an exact second, once or repeating: when each runs next, and whether it worked."
     - listitem:
       - heading "Search report" [level=2]:
         - link "Search report":
