@@ -582,6 +582,12 @@ fn get_pipeline_form<'a>(html: &'a str, form_id: &str, what: &str) -> &'a str {
 fn the_content_listings_filter_through_pipeline_get_forms() {
     run_test(async {
         let app = shared_app().await;
+        // The comments listing answers only while its plugin is on, and reads
+        // tables that, on a fresh database, exist only once the plugin's
+        // migrations have run: switch it on here rather than rely on a test
+        // that ran earlier in the same database.
+        common::ensure_plugin_tables(app, "trovato_comments");
+        app.ensure_plugin_enabled("trovato_comments").await;
         let cookies = admin(app, "b83cpr5content").await;
 
         let (status, page) = get(app, &cookies, "/admin/content?type=page&status=1&q=kept").await;
