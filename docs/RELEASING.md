@@ -78,7 +78,7 @@ scripts/security-audit.sh --live        # live fetch: a release gates on today
 cargo semver-checks check-release --manifest-path crates/plugin-sdk/Cargo.toml
 ```
 
-CI runs the suite in three shards against a database each, so **CI green does
+CI runs the suite in four shards against a database each, so **CI green does
 not imply `cargo test --all` green**: two tests that contend for one fixture can
 land in different shards and never meet. Run the whole suite locally before
 tagging.

@@ -440,6 +440,86 @@ fn switching_the_default_theme_applies_without_a_restart() {
     });
 }
 
+/// What every server does when it sees a `Themes` bump (reload the stored
+/// choice), racing a save on the same server, never leaves the older choice
+/// active once both are done. The reload here gets its own one-connection
+/// pool that holds it between reading the default theme and reading the admin
+/// theme, which is where a reload waiting for a connection in CI sat while a
+/// save stored and applied stock; it then applied the Lakeside it had read,
+/// and `switching_the_default_theme_applies_without_a_restart` saw Lakeside
+/// right after switching back to stock.
+#[test]
+fn a_reload_racing_a_save_never_undoes_it() {
+    run_test(async {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Semaphore;
+        let app = themed_app();
+        common::hold_until_cleanup(THEMES.lock().await);
+        restore_stock_on_exit(app);
+        let lakeside = ActiveThemes {
+            default: "lakeside".into(),
+            admin: "stock".into(),
+        };
+        registry::save_active(&app.db, app.state.theme(), &lakeside)
+            .await
+            .unwrap();
+
+        // The reload's first read returns its connection and stops there
+        // until `go`, so its second read waits for the connection.
+        let (paused, go) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let pool = {
+            let (paused, go, releases) = (paused.clone(), go.clone(), releases.clone());
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .after_release(move |_, _| {
+                    let (paused, go, releases) = (paused.clone(), go.clone(), releases.clone());
+                    Box::pin(async move {
+                        if releases.fetch_add(1, Ordering::SeqCst) == 0 {
+                            paused.add_permits(1);
+                            go.acquire().await.unwrap().forget();
+                        }
+                        Ok(true)
+                    })
+                })
+                .connect_with((*app.db.connect_options()).clone())
+                .await
+                .unwrap()
+        };
+        let reload = tokio::spawn({
+            let pool = pool.clone();
+            async move { registry::load_active(&pool, app.state.theme()).await }
+        });
+        paused.acquire().await.unwrap().forget();
+
+        // The reload has read Lakeside. Save stock while it is held; without
+        // the engine ordering the two the save returns at once, and either
+        // way it is let go after a moment.
+        let stock = ActiveThemes::default();
+        let save =
+            tokio::spawn(
+                async move { registry::save_active(&app.db, app.state.theme(), &stock).await },
+            );
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while !save.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        go.add_permits(1);
+        reload.await.unwrap();
+        save.await.unwrap().unwrap();
+
+        assert_eq!(
+            app.state.theme().active().default,
+            "stock",
+            "the reload that read Lakeside before the save applied it after"
+        );
+        pool.close().await;
+    });
+}
+
 /// A stored theme is applied when a server starts, and a stored name that is
 /// no longer installed falls back to the stock theme.
 #[test]

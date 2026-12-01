@@ -582,6 +582,10 @@ fn get_pipeline_form<'a>(html: &'a str, form_id: &str, what: &str) -> &'a str {
 fn the_content_listings_filter_through_pipeline_get_forms() {
     run_test(async {
         let app = shared_app().await;
+        // The comment listing is a route of the comments plugin, which a
+        // fresh database does not enable. This test relied on a target that
+        // ran before it in the same database having enabled it (B371).
+        app.ensure_plugin_enabled("trovato_comments").await;
         let cookies = admin(app, "b83cpr5content").await;
 
         let (status, page) = get(app, &cookies, "/admin/content?type=page&status=1&q=kept").await;

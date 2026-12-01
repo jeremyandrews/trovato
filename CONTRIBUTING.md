@@ -57,7 +57,7 @@ Or the steps by hand:
 
 ### The local gate is stronger than CI
 
-CI splits the integration tests across three shards with three separate
+CI splits the integration tests across four shards with four separate
 databases, to keep any one runner from exhausting its disk. A local
 `cargo test --all` runs every target against **one** database, so interference
 between test files through shared fixtures is visible locally and can be
