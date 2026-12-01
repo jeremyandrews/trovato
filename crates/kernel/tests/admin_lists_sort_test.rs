@@ -106,6 +106,11 @@ const LISTINGS: &[(&str, &str, &[&str])] = &[
         "/admin/gather",
         &["label", "id", "table", "plugin"],
     ),
+    (
+        "TIMER_SORTS",
+        "/admin/reports/timers",
+        &["next", "owner", "name", "status", "fired"],
+    ),
 ];
 
 /// Every `*_SORTS` list in the route sources and its keys, read from the

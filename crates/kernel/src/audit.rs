@@ -34,6 +34,44 @@
 //! [`SecurityEvent`] builder has no field that takes one, which is the point:
 //! the API makes the mistake awkward rather than merely forbidden.
 //!
+//! # Events commit with the change they record
+//!
+//! An event that records a change to stored state (an account created,
+//! updated or deleted, a password set, changed or removed, a passkey
+//! registered, renamed or revoked, an API token issued or revoked, a role or
+//! a role membership changed, an import) is written inside the database
+//! transaction that makes the change, with [`SecurityAudit::record_in`] (or
+//! as part of the one statement that makes it). The change and its event
+//! persist together or not at all: when the event cannot be written, the
+//! change rolls back and the request fails as a failed change would. A
+//! change in this list therefore always has its event, which is what lets
+//! the stream be cited as complete.
+//!
+//! One submission that makes several changes makes them in one transaction:
+//! the administrator's account form (the account's fields, its roles, its
+//! password and, for a block, the deletion of its API tokens) and the
+//! permission grid (every role's grants). When any event cannot be written,
+//! nothing the submission asked for changes. The completed recovery is
+//! recorded with the password it sets, `recovery.completed` committing with
+//! that password and its `password.changed`.
+//!
+//! Each event describes what its own write changed: whether a role was
+//! granted or removed, and which permissions a role gained or lost, is the
+//! answer of the statement that made the change, and the earlier values of
+//! an account are read from its row as last committed, locked. A change
+//! another transaction made meanwhile is that transaction's to record.
+//!
+//! Work that cannot roll back (mail, a session ended in Redis, a cache
+//! invalidation, a plugin tap) runs only after the commit. Deleting an
+//! account ends its sessions just before its transaction opens, so that
+//! `account.deleted` can count the sessions actually ended.
+//!
+//! An event with no stored change behind it (a login success or failure, a
+//! refused deletion or credential removal, a rate limit hit, a recovery step
+//! before the password is set, or a session whose whole state is in Redis)
+//! has nothing to be atomic with. It is written best effort with [`SecurityAudit::emit`], and a
+//! failed write is logged, never turned into a failed request.
+//!
 //! # Retention
 //!
 //! One bounded policy for the whole stream:
@@ -154,10 +192,12 @@ pub enum SecurityEventKind {
 
     // ── Account lifecycle ───────────────────────────────────────────────────
     /// An account was created. `details.path` names where (`registration`,
-    /// `admin`, `installer`, `cli`), `details.active` says whether it starts
-    /// usable, and `details.by` is the acting account's id, or `"self"`
-    /// (public registration) or `"operator"` (no site is running: the
-    /// installer or the command line).
+    /// `admin`, `installer`, `cli`, `import`, `generate`), `details.active`
+    /// says whether it starts usable, and `details.by` is the acting
+    /// account's id, or `"self"` (public registration) or `"operator"` (no
+    /// site is running: the installer, the command line, an import or
+    /// `trovato generate`). `trovato generate` adds `details.admin` for the
+    /// administrator it writes.
     ///
     /// Emitted after the insert succeeds, so a failed attempt leaves no record
     /// claiming an account exists.
@@ -197,6 +237,22 @@ pub enum SecurityEventKind {
     /// A role's permission grants changed. `details.granted` and
     /// `details.revoked` list what changed.
     RolePermissionsChanged,
+
+    // ── Timers (B278) ─────────────────────────────────────────────────────
+    /// An administrator changed a timer on `/admin/reports/timers`:
+    /// `details.action` is `pause`, `resume`, `run_now`, `cancel` or `edit`;
+    /// `details.owner` and `details.name` name the timer, and `details.before`
+    /// and `details.after` hold its next run, repeat and status either side.
+    TimerChanged,
+    /// An administrator changed the timer throttles. `details.before` and
+    /// `details.after` are the settings either side.
+    TimerSettingsChanged,
+
+    // ── Password policy (B351) ──────────────────────────────────────────────
+    /// An administrator changed the site's password policy on
+    /// `/admin/config/people/security`. `details.before` and `details.after`
+    /// hold the policy either side.
+    PasswordPolicyChanged,
 }
 
 impl SecurityEventKind {
@@ -239,6 +295,9 @@ impl SecurityEventKind {
             Self::RoleChanged => "role.changed",
             Self::RoleDeleted => "role.deleted",
             Self::RolePermissionsChanged => "role.permissions_changed",
+            Self::TimerChanged => "timer.changed",
+            Self::TimerSettingsChanged => "timer.settings_changed",
+            Self::PasswordPolicyChanged => "password.policy_changed",
         }
     }
 }
@@ -473,14 +532,89 @@ pub struct SecurityAuditRow {
     pub created: i64,
 }
 
+/// The columns a security event is written to, in the order
+/// [`EventRow::bind_to`] binds them.
+pub(crate) const EVENT_COLUMNS: &str =
+    "kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id";
+
+/// One event as the row it is written as ([`SecurityAudit::row`]).
+#[derive(Debug, Clone)]
+pub(crate) struct EventRow {
+    kind: &'static str,
+    user_id: Option<Uuid>,
+    actor_id: Option<Uuid>,
+    subject_hash: Option<String>,
+    outcome: &'static str,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+    details: serde_json::Value,
+    id: Uuid,
+}
+
+impl EventRow {
+    /// Bind the row's nine values after whatever `query` has bound already,
+    /// in [`EVENT_COLUMNS`] order.
+    pub(crate) fn bind_to<'q, Q: BindEvent<'q>>(&'q self, query: Q) -> Q {
+        query
+            .bind_value(self.kind)
+            .bind_value(self.user_id)
+            .bind_value(self.actor_id)
+            .bind_value(&self.subject_hash)
+            .bind_value(self.outcome)
+            .bind_value(&self.ip_address)
+            .bind_value(&self.user_agent)
+            .bind_value(&self.details)
+            .bind_value(self.id)
+    }
+}
+
+/// A sqlx query an [`EventRow`] can be bound to: a plain query, or one that
+/// reads its result back as a type.
+pub(crate) trait BindEvent<'q>: Sized {
+    /// `.bind(value)`.
+    fn bind_value<T>(self, value: T) -> Self
+    where
+        T: 'q + sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>;
+}
+
+impl<'q> BindEvent<'q> for sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    fn bind_value<T>(self, value: T) -> Self
+    where
+        T: 'q + sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    {
+        self.bind(value)
+    }
+}
+
+impl<'q, O> BindEvent<'q>
+    for sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>
+{
+    fn bind_value<T>(self, value: T) -> Self
+    where
+        T: 'q + sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    {
+        self.bind(value)
+    }
+}
+
 /// The append-only security audit stream.
 ///
-/// Writes are best-effort at the call site: an audit failure must never break
-/// the security operation it is recording (refusing a login because the audit
-/// table is unreachable would turn an observability outage into an availability
-/// outage). Use [`SecurityAudit::record`] when the caller can handle an error,
-/// and [`SecurityAudit::emit`] at the many call sites that just want the event
-/// written and a loud log line if it could not be.
+/// Two kinds of event, written two ways:
+///
+/// - **An event that records a stored change** (an account created, updated
+///   or deleted, a password, a passkey, an API token, a role, a recovery
+///   step) is written with [`SecurityAudit::record_in`] inside the
+///   transaction that makes the change, so the change and its event commit
+///   together or not at all. A failed event write fails the change: the log
+///   is complete for every change it records.
+/// - **An event with no stored change behind it** (a login success or
+///   failure, a refusal, a rate limit hit, a session that lives only in
+///   Redis) has nothing to be atomic with. It is written best effort with
+///   [`SecurityAudit::emit`]: an audit failure must never break the
+///   operation it is recording (refusing a login because the audit table is
+///   unreachable would turn an observability outage into an availability
+///   outage). [`SecurityAudit::record`] is the same write, returning the
+///   error.
 #[derive(Clone)]
 pub struct SecurityAudit {
     pool: PgPool,
@@ -501,44 +635,77 @@ impl SecurityAudit {
         Self { pool, ip_storage }
     }
 
-    /// Append one event, returning an error if the write failed.
+    /// Append one event on the pool, returning an error if the write failed.
+    ///
+    /// For an event with no stored change behind it (a login, a refusal, a
+    /// rate limit hit) and for a change that writes no rows of its own (a
+    /// session revoked in Redis). An event that records a stored change is
+    /// written with [`Self::record_in`], in that change's transaction.
     pub async fn record(&self, event: SecurityEvent) -> Result<()> {
-        // Anything that is not an address is stored as `"invalid"`, never verbatim.
-        let ip = event
-            .ip_address
-            .as_deref()
-            .and_then(|ip| self.ip_storage.apply(ip));
+        self.insert(&self.pool, &event).await
+    }
 
-        sqlx::query(
-            r#"
-            INSERT INTO security_audit_log
-                (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            "#,
-        )
-        .bind(event.kind.as_str())
-        .bind(event.user_id)
-        .bind(event.actor_id)
-        .bind(&event.subject_hash)
-        .bind(event.outcome.as_str())
-        .bind(&ip)
-        .bind(&event.user_agent)
-        .bind(&event.details)
-        // A v7 id, so events in the same second read back in the order they
-        // happened (`created` is whole seconds).
-        .bind(Uuid::now_v7())
-        .execute(&self.pool)
+    /// Append one event on `conn`, inside the transaction that makes the
+    /// change it records, so the two commit together or not at all.
+    ///
+    /// The row is the one [`Self::record`] writes: the same address handling
+    /// and the same v7 id. An error here must fail the caller's transaction:
+    /// a change whose event cannot be written does not happen.
+    pub async fn record_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        event: SecurityEvent,
+    ) -> Result<()> {
+        self.insert(conn, &event).await
+    }
+
+    /// The one insert both entry points run.
+    async fn insert<'e, E: sqlx::PgExecutor<'e>>(
+        &self,
+        executor: E,
+        event: &SecurityEvent,
+    ) -> Result<()> {
+        let row = self.row(event);
+        row.bind_to(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO security_audit_log ({EVENT_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+        ))))
+        .execute(executor)
         .await
         .context("failed to append security audit event")?;
 
         Ok(())
     }
 
+    /// `event` as the row it is written as: its address reduced as
+    /// `CLIENT_IP_STORAGE` says and its v7 id drawn. For a statement that
+    /// makes a change and appends the event recording it in one (a data
+    /// modifying `WITH`), which needs no transaction around the two.
+    pub(crate) fn row(&self, event: &SecurityEvent) -> EventRow {
+        EventRow {
+            kind: event.kind.as_str(),
+            user_id: event.user_id,
+            actor_id: event.actor_id,
+            subject_hash: event.subject_hash.clone(),
+            outcome: event.outcome.as_str(),
+            // Anything that is not an address is stored as `"invalid"`, never verbatim.
+            ip_address: event
+                .ip_address
+                .as_deref()
+                .and_then(|ip| self.ip_storage.apply(ip)),
+            user_agent: event.user_agent.clone(),
+            details: event.details.clone(),
+            // A v7 id, so events in the same second read back in the order
+            // they happened (`created` is whole seconds).
+            id: Uuid::now_v7(),
+        }
+    }
+
     /// Append one event, logging loudly on failure instead of propagating.
     ///
-    /// This is the shape almost every call site wants: the security operation
-    /// has already happened, and losing its audit row is serious enough to log
-    /// at `error` but never serious enough to fail the request.
+    /// For an event with no stored change behind it: the attempt or refusal
+    /// has already happened, and losing its audit row is serious enough to
+    /// log at `error` but never serious enough to fail the request.
     pub async fn emit(&self, event: SecurityEvent) {
         let kind = event.kind;
         if let Err(e) = self.record(event).await {
@@ -609,6 +776,48 @@ impl SecurityAudit {
 
         Ok(result.rows_affected())
     }
+}
+
+/// A v7 id as a SQL expression, one per row it is evaluated for: the clock's
+/// milliseconds in the first 48 bits over a random v4 id, its version bits
+/// turned from 4 to 7. The id [`SecurityAudit::record`] writes with
+/// `Uuid::now_v7`, for a write made in Postgres. Rows written by one
+/// statement in the same millisecond are in no particular order among
+/// themselves.
+const UUID_V7_SQL: &str = "encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid()) \
+     placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) \
+     FROM 3) FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid";
+
+/// Append `event` once for each account `accounts` selects, in one statement
+/// on `conn`, so a bulk write can put its events in its own transaction
+/// instead of making one round trip per account.
+///
+/// `accounts` is crate-written SQL selecting one `uuid` column of account
+/// ids; each row's `user_id` is that id, whatever account `event` names.
+/// Every other column is `event`'s, as [`SecurityAudit::record`] writes it,
+/// except the address: a bulk write has no request, so `ip_address` is NULL.
+/// Returns how many events were written.
+pub(crate) async fn record_for_each_account(
+    conn: &mut sqlx::PgConnection,
+    event: &SecurityEvent,
+    accounts: &str,
+) -> Result<u64> {
+    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO security_audit_log \
+             (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) \
+         SELECT $1, account.id, $2, $3, $4, NULL, $5, $6, {UUID_V7_SQL} \
+         FROM ({accounts}) AS account (id)"
+    )))
+    .bind(event.kind.as_str())
+    .bind(event.actor_id)
+    .bind(&event.subject_hash)
+    .bind(event.outcome.as_str())
+    .bind(&event.user_agent)
+    .bind(&event.details)
+    .execute(conn)
+    .await
+    .context("failed to append security audit events")?;
+    Ok(result.rows_affected())
 }
 
 impl std::fmt::Debug for SecurityAudit {
@@ -695,6 +904,8 @@ mod tests {
             SecurityEventKind::RoleChanged,
             SecurityEventKind::RoleDeleted,
             SecurityEventKind::RolePermissionsChanged,
+            SecurityEventKind::TimerChanged,
+            SecurityEventKind::TimerSettingsChanged,
         ];
         let mut seen = std::collections::HashSet::new();
         for k in kinds {

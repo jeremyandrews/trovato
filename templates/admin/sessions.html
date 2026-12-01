@@ -1,9 +1,10 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
-{#- One account's active sessions, for an administrator. Each Sign out is an
-    ordinary form, so it works with JavaScript off (routes::sessions accepts
-    the form beside the JSON a script sends). Context: user, sessions,
-    csrf_token, flash. -#}
+{#- One account's active sessions, for an administrator. Each Sign out is a
+    button of the one pipeline form `form` (its id `form_id`), posting to its
+    own revoke address through `formaction`, so it works with JavaScript off
+    (routes::sessions accepts the form beside the JSON a script sends).
+    Context: user, sessions, form, form_id, flash. -#}
 
 {% block page_title %}{{ t(s="Active sessions for {name}", name=user.name) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="Every device currently signed in to this account. Signing one out ends its session on its next request.") }}</p>{% endblock page_intro %}
@@ -33,13 +34,14 @@
                 <td>{{ admin_time(ts=s.created_ts) }}</td>
                 <td>{{ admin_time(ts=s.last_seen_ts) }}</td>
                 <td class="operations">
-                    {{ list::row_button(action="/admin/users/" ~ user.id ~ "/sessions/" ~ s.device_id ~ "/revoke", text=t(s="Sign out", ctx="row action"), id="act-sign-out-" ~ s.device_id, row_id="row-" ~ s.device_id, csrf_token=csrf_token, btn_class="link-button link-button--danger") }}
+                    {{ list::row_button(form=form_id, formaction="/admin/users/" ~ user.id ~ "/sessions/" ~ s.device_id ~ "/revoke", text=t(s="Sign out", ctx="row action"), id="act-sign-out-" ~ s.device_id, row_id="row-" ~ s.device_id, btn_class="link-button link-button--danger") }}
                 </td>
             </tr>
         {% endfor %}
         </tbody>
     </table>
 </div>
+{{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% else %}
 <div class="empty-state"><p>{{ t(s="No active sessions are recorded for this account.") }}</p></div>
 {% endif %}

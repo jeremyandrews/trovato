@@ -1,6 +1,5 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
-{% import "admin/macros/pager.html" as pager %}
 
 {% block page_actions %}{{ list::add_link(url="/admin/config/redirects/add", label=t(s="Add redirect")) }}{% endblock page_actions %}
 
@@ -29,14 +28,14 @@
                 <td>{{ admin_time(ts=redirect.created) }}</td>
                 <td class="operations">
                     {{ list::row_action(href="/admin/config/redirects/" ~ redirect.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ redirect.id, row_id="row-" ~ redirect.id) }}
-                    {{ list::delete_button(action="/admin/config/redirects/" ~ redirect.id ~ "/delete", label=t(s="Delete the redirect from {source}", source=redirect.source), confirm_text=t(s="Delete the redirect from {source}?", source=redirect.source), csrf_token=csrf_token, text=t(s="Delete", ctx="row action"), id="act-delete-" ~ redirect.id, row_id="row-" ~ redirect.id) }}
+                    {{ list::delete_link(href="/admin/config/redirects/" ~ redirect.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ redirect.id, row_id="row-" ~ redirect.id) }}
                 </td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
 </div>
-{{ pager::pager(current_page=page, total_pages=total_pages, base_url="/admin/config/redirects") }}
+{{ list::pager(list=list, action="/admin/config/redirects", label=t(s="Pages of redirects")) }}
 {% else %}
 {{ list::empty(message=t(s="No redirects yet."), add_url="/admin/config/redirects/add", add_label=t(s="Add a redirect")) }}
 {% endif %}

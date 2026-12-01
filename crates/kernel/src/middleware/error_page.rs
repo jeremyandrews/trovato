@@ -232,24 +232,38 @@ async fn themed_page(
 
     let mut context = tera::Context::new();
     context.insert("status", &marker.status.as_u16());
-    context.insert("error_title", title);
-    context.insert("message", &marker.message);
     context.insert("home", home);
-    context.insert("home_label", home_label);
     // An access-denied page offers nobody signed in the login form, posting to
     // `/user/login` with the page they asked for as its destination.
+    // The form is the login page's own (`user_login`), built through the
+    // forms pipeline, so the one route that takes it checks it the one way.
     if marker.status == StatusCode::FORBIDDEN && !viewer.authenticated {
-        let destination = destination.filter(|d| crate::routes::auth::is_safe_destination(d));
-        context.insert(
-            "login",
-            &serde_json::json!({
-                "csrf_token": crate::form::csrf::generate_csrf_token(session).await,
-                "destination": destination,
-            }),
-        );
+        let mut form = crate::routes::auth::build_login_form(destination);
+        form = form
+            .attribute("class", "error-page__login login-form")
+            .element("op", crate::form::FormElement::submit("Log in").weight(100));
+        form.elements.remove("remember_me");
+        match crate::routes::admin_form::render_as(state, session, &viewer, form, &[]).await {
+            Ok(html) => context.insert("login_form", &html),
+            Err(_) => tracing::warn!("the access-denied page's login form could not be built"),
+        }
     }
     let admin_path = crate::theme::ThemeEngine::is_admin_path(path);
     context.insert("admin_path", &admin_path);
+    // A page that was not found offers the site search, outside the admin:
+    // the search form, through the forms pipeline (a GET form, so building
+    // it saves nothing).
+    if marker.status == StatusCode::NOT_FOUND && !admin_path {
+        let form = crate::routes::search::search_form(
+            crate::form::FormElement::input("search").title("Search this site"),
+        )
+        .attribute("class", "error-page__search")
+        .attribute("role", "search");
+        match crate::routes::admin_form::render_as(state, session, &viewer, form, &[]).await {
+            Ok(html) => context.insert("search_form", &html),
+            Err(_) => tracing::warn!("the page-not-found page's search form could not be built"),
+        }
+    }
     crate::routes::helpers::inject_site_context_for(state, session, &viewer, &mut context, path)
         .await;
     let shell = if admin_path {
@@ -257,6 +271,34 @@ async fn themed_page(
     } else {
         None
     };
+
+    // The heading, the message and the link in the page's language: the
+    // viewer's admin language on an admin path, the request's elsewhere. A
+    // message is its English source, so one a handler assembled with
+    // `format!` has no translation and shows as written.
+    let lang = match &shell {
+        Some(shell) => shell.lang.clone(),
+        None => crate::i18n::current_language().unwrap_or_else(|| state.default_language()),
+    };
+    let text = |source: &str| {
+        crate::i18n::translate(
+            state.locale().map(|l| l.as_ref()),
+            &lang,
+            &crate::i18n::Message::new(source),
+            &[],
+        )
+    };
+    let title = text(title);
+    context.insert("error_title", &title);
+    context.insert(
+        "message",
+        &if marker.message == title_for(marker.status) {
+            title.clone()
+        } else {
+            text(&marker.message)
+        },
+    );
+    context.insert("home_label", &text(home_label));
 
     let specific = format!("error--{}", marker.status.as_u16());
     let theme = state.theme();
@@ -278,7 +320,7 @@ async fn themed_page(
             return None;
         }
     };
-    match in_shell(&mut || theme.render_page(path, title, &content, &mut context.clone())) {
+    match in_shell(&mut || theme.render_page(path, &title, &content, &mut context.clone())) {
         Ok(html) => Some(html),
         Err(e) => {
             tracing::error!(error = %e, "failed to render the error page wrapper");

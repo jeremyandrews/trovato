@@ -624,6 +624,26 @@ fn the_moderation_control_list_and_latest_version_pages() {
         let (status, html) = get(app, &editor_cookies, "/admin/content/moderated", &ip).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Page probe draft"), "the draft is not listed");
+        // Its Edit link is the admin edit form, which a browser can save and
+        // which answers with a page. The front-end `/item/{id}/edit` form
+        // answers a save with JSON, which a person clicking from an admin
+        // list cannot use.
+        let admin_edit = format!("/admin/content/{}/edit", item.id);
+        assert!(
+            html.contains(&format!("href=\"{admin_edit}\"")),
+            "the moderated list's Edit link is the admin edit form"
+        );
+        assert!(
+            !html.contains(&format!("href=\"/item/{}/edit\"", item.id)),
+            "the moderated list does not send an editor to the front-end form"
+        );
+        let (status, html) = get(app, &editor_cookies, &admin_edit, &ip).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            input_value(&html, "title").as_deref(),
+            Some("Page probe draft"),
+            "the admin edit form opens the draft"
+        );
         let (status, _) = get(app, &author_cookies, "/admin/content/moderated", &ip).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = get(app, "", "/admin/content/moderated", &ip).await;

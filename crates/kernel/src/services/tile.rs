@@ -24,6 +24,10 @@ use crate::tap::UserContext;
 pub struct TileRenderContext<'a> {
     /// The application, for the theme engine and the services tiles read.
     pub state: &'a AppState,
+    /// The request's session, for a tile that renders a form (`user_login`):
+    /// the form's CSRF token is issued into it only when such a tile is drawn,
+    /// so a page without one starts no session for an anonymous visitor.
+    pub session: &'a tower_sessions::Session,
     /// Who is looking.
     pub viewer: &'a UserContext,
     /// The language the page is rendered in.
@@ -88,6 +92,7 @@ impl TileService {
     /// taps.
     pub async fn create(&self, input: CreateTile) -> Result<Tile> {
         let tile = Tile::create(&self.db, input).await?;
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.audit("create", &tile).await;
         Ok(tile)
     }
@@ -96,6 +101,7 @@ impl TileService {
     pub async fn update(&self, id: uuid::Uuid, input: UpdateTile) -> Result<Option<Tile>> {
         let tile = Tile::update(&self.db, id, input).await?;
         if let Some(tile) = &tile {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit("update", tile).await;
         }
         Ok(tile)
@@ -105,6 +111,7 @@ impl TileService {
     pub async fn delete(&self, id: uuid::Uuid) -> Result<bool> {
         let deleted = Tile::delete(&self.db, id).await?;
         if deleted {
+            crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit
                 .record("delete", "tile", id, None, serde_json::json!({}))
                 .await;
@@ -173,6 +180,8 @@ async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option
         "menu" => render_menu_tile(tile, render),
         "gather_query" => render_gather_tile(tile, render).await?,
         "language_switcher" => render_language_switcher_tile(tile, render)?,
+        "user_login" => render_login_tile(tile, render).await?,
+        "search_form" => render_search_form_tile(tile, render).await?,
         "chat" => chat_widget(&tile.machine_name),
         _ => "<p>Unknown tile type</p>".to_string(),
     };
@@ -448,6 +457,106 @@ fn language_front_page(language: &str, default_language: &str, prefix_default: b
     } else {
         format!("/{language}")
     }
+}
+
+/// A `user_login` tile: the login form itself, for a visitor who is not
+/// signed in. The form is the login page's own (`auth::build_login_form`,
+/// form id `user_login`), built through the forms pipeline so it carries a
+/// `_token` issued into this visitor's session, and it posts to `/user/login`,
+/// whose one handler checks it and shows the login page with its error when a
+/// sign in fails. A successful sign in returns to the page the tile was on.
+///
+/// `None`, and so no tile, for a signed-in viewer, and on the login page
+/// itself, which already shows the same form.
+async fn render_login_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    if render.viewer.authenticated || render.current_path.starts_with("/user/login") {
+        return None;
+    }
+    let mut form = crate::routes::auth::build_login_form(Some(render.current_path));
+    form = form.attribute("class", "login-form login-form--tile");
+    let html = crate::routes::admin_form::render_as(
+        render.state,
+        render.session,
+        render.viewer,
+        form,
+        &[],
+    )
+    .await
+    .ok()?;
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    context.insert("login_form", &html);
+    Some(render_tile_template(tile, render, &context))
+}
+
+/// A `search_form` tile (B343): a site search box without writing any HTML,
+/// built through the same forms pipeline the search page's own box is
+/// (`routes::search::search_form`, posted through `admin_form::render_as`),
+/// a GET form that needs no `_token` and saves nothing, so it can be dropped
+/// anywhere a page is rendered. `label` and `placeholder` in its config
+/// become the field's title (its visible `<label>`) and placeholder text,
+/// "Search" and "Search…" when either is blank or only spaces.
+/// `search_form` itself gives the action the viewer's language prefix, so a
+/// page read at `/it/...` posts to `/it/search`, not `/search`.
+///
+/// The form, its field and its button take their ids from the tile's id
+/// (`search-form-{id}`, `search-form-{id}-q` and `search-form-{id}-op`), not
+/// the search page's own `search_form`, `q` and `op`, so two of these tiles
+/// on one page, or one on the page-not-found page beside that page's own
+/// search form, never share an id, and each label focuses its own box. The
+/// field's name stays `q`.
+///
+/// `None` on the search page itself (`render_login_tile`'s rule for
+/// `/user/login`, here for `/search`): that page already shows the same form,
+/// and a second copy of it would help nobody. An exact match, not a prefix:
+/// the search route takes no path segments of its own, so an ordinary page
+/// whose address merely starts with "search" (an alias such as
+/// `/search-engine-optimization-tips`) is not mistaken for it.
+async fn render_search_form_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    if render.current_path == "/search" {
+        return None;
+    }
+    let label = tile
+        .config
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Search");
+    let placeholder = tile
+        .config
+        .get("placeholder")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Search…");
+    let html_id = format!("search-form-{}", tile.id.simple());
+    let mut form = crate::routes::search::search_form(
+        crate::form::FormElement::input("search")
+            .title(label)
+            .placeholder(placeholder)
+            .attribute("id", format!("{html_id}-q")),
+    )
+    .attribute("id", html_id.clone());
+    if let Some(button) = form.elements.remove("op") {
+        form.elements.insert(
+            "op".to_string(),
+            button.attribute("id", format!("{html_id}-op")),
+        );
+    }
+    let html = crate::routes::admin_form::render_as(
+        render.state,
+        render.session,
+        render.viewer,
+        form,
+        &[],
+    )
+    .await
+    .ok()?;
+    let mut context = tera::Context::new();
+    context.insert("tile", tile);
+    context.insert("search_form", &html);
+    Some(render_tile_template(tile, render, &context))
 }
 
 /// A `menu` tile: the links of the config menu it names (`menu_name`, default

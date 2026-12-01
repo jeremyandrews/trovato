@@ -2,7 +2,7 @@
 {# Comment section for displaying on item pages.
    Rendered by routes::comment::render_thread, which the item route calls. #}
 <section class="comments" id="comments">
-    <h2 class="comments__title">Comments{% if total %} ({{ total }}){% endif %}</h2>
+    <h2 class="comments__title">{% if total %}{{ t(s="Comments ({count})", count=total) }}{% else %}{{ t(s="Comments") }}{% endif %}</h2>
 
     {# What happened to a comment just posted, edited or deleted. A form
        submission redirects here with ?comment=...; comment-post.js goes to
@@ -10,15 +10,15 @@
        here the same way, and reports a held one in place. A held comment has
        to say so, or it looks like it vanished. #}
     {% if comment_outcome == "pending" %}
-    <p class="message message--warning comments__notice">Your comment was submitted and is awaiting review.</p>
+    <p class="message message--warning comments__notice">{{ t(s="Your comment was submitted and is awaiting review.") }}</p>
     {% elif comment_outcome == "posted" %}
-    <p class="message message--success comments__notice">Your comment was posted.</p>
+    <p class="message message--success comments__notice">{{ t(s="Your comment was posted.") }}</p>
     {% elif comment_outcome == "updated" %}
-    <p class="message message--success comments__notice">Your comment has been updated.</p>
+    <p class="message message--success comments__notice">{{ t(s="Your comment has been updated.") }}</p>
     {% elif comment_outcome == "deleted" %}
-    <p class="message message--success comments__notice">The comment and all its replies have been deleted.</p>
+    <p class="message message--success comments__notice">{{ t(s="The comment and all its replies have been deleted.") }}</p>
     {% elif comment_outcome == "error" %}
-    <p class="message message--error comments__notice">Your comment could not be posted. Please try again.</p>
+    <p class="message message--error comments__notice">{{ t(s="Your comment could not be posted. Please try again.") }}</p>
     {% endif %}
 
     {% if comments %}
@@ -26,8 +26,8 @@
         {% for comment in comments %}
         <article class="comment comment--depth-{{ comment.depth }}" id="comment-{{ comment.id }}" style="margin-left: {{ comment.depth * 2 }}rem;">
             <header class="comment__header">
-                <span class="comment__author">{% if comment.author_url %}<a href="{{ comment.author_url }}">{{ comment.author_name }}</a>{% else %}{{ comment.author_name | default(value="Anonymous") }}{% endif %}</span>
-                <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | date(format="%B %d, %Y at %H:%M") }}</time>
+                <span class="comment__author">{% if comment.author_url %}<a href="{{ comment.author_url }}">{{ comment.author_name }}</a>{% elif comment.author_name %}{{ comment.author_name }}{% else %}{{ t(s="Anonymous") }}{% endif %}</span>
+                <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | format_date(time=true) }}</time>
             </header>
             {% if comment.subject %}
             <h3 class="comment__subject">{{ comment.subject }}</h3>
@@ -40,13 +40,13 @@
                    comment-reply.js turns Reply into the form below instead. #}
                 <ul class="comment__links links inline">
                 {% if can_reply %}
-                <li><a href="/comment/reply/{{ item_id }}/{{ comment.id }}" class="comment__reply-link" data-parent-id="{{ comment.id }}">Reply</a></li>
+                <li><a href="{{ language_prefix | default(value="") }}/comment/reply/{{ item_id }}/{{ comment.id }}" class="comment__reply-link" data-parent-id="{{ comment.id }}">{{ t(s="Reply") }}</a></li>
                 {% endif %}
                 {% if comment.can_edit %}
-                <li><a href="/comment/{{ comment.id }}/edit" class="comment__edit-link">Edit</a></li>
+                <li><a href="{{ language_prefix | default(value="") }}/comment/{{ comment.id }}/edit" class="comment__edit-link">{{ t(s="Edit") }}</a></li>
                 {% endif %}
                 {% if comment.can_delete %}
-                <li><a href="/comment/{{ comment.id }}/delete" class="comment__delete-link">Delete</a></li>
+                <li><a href="{{ language_prefix | default(value="") }}/comment/{{ comment.id }}/delete" class="comment__delete-link">{{ t(s="Delete") }}</a></li>
                 {% endif %}
                 </ul>
             </footer>
@@ -56,45 +56,24 @@
     {# A long thread is paged at the content type's count. #}
     {{ pager::pager(current_page=comment_page, total_pages=comment_pages, base_url=current_path) }}
     {% else %}
-    {% if comments_open %}<p class="comments__empty">No comments yet. Be the first to comment!</p>{% endif %}
+    {% if comments_open %}<p class="comments__empty">{{ t(s="No comments yet. Be the first to comment!") }}</p>{% endif %}
     {% endif %}
 
     {% if can_comment %}
     <div class="comment-form-wrapper" id="comment-form">
-        <h3 class="comment-form__title">Add a Comment</h3>
-        {# Posts form-encoded with the token in `_csrf`, which works with no
+        <h3 class="comment-form__title">{{ t(s="Add a Comment") }}</h3>
+        {# The form `comment_form`, built through the forms pipeline. It posts
+           form-encoded with its token in `_token`, which works with no
            JavaScript at all; comment-post.js upgrades it to a JSON post with the
            X-CSRF-Token header and updates the page in place. The route accepts
            both encodings. #}
-        <form class="comment-form" method="post" action="/api/v1/item/{{ item_id }}/comments" data-comment-form>
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-            <input type="hidden" name="parent_id" id="comment-parent-id" value="">
-
-            <div class="form-group">
-                <label for="comment-subject" class="sr-only">Subject (optional)</label>
-                <input type="text" id="comment-subject" name="subject" placeholder="Subject (optional)" maxlength="255">
-            </div>
-
-            <div class="form-group">
-                <label for="comment-body" class="sr-only">Your comment</label>
-                <textarea id="comment-body" name="body" rows="4" placeholder="Write your comment..." required></textarea>
-            </div>
-
-            <div class="form-actions">
-                <button type="submit" class="button button--primary">Post Comment</button>
-                <span id="replying-to" class="replying-indicator" style="display: none;">
-                    Replying to comment <span id="reply-parent-id"></span>
-                    <button type="button" class="cancel-reply">Cancel</button>
-                </span>
-            </div>
-            <p class="comment-form__status" data-comment-status role="status" aria-live="polite"></p>
-        </form>
+        {{ comment_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
     </div>
     {% elif not comments_open %}
-    <p class="comments__closed">Comments are closed.</p>
+    <p class="comments__closed">{{ t(s="Comments are closed.") }}</p>
     {% elif not user_logged_in %}
     <p class="comments__login-prompt">
-        <a href="/user/login?destination={{ current_path | urlencode }}">Log in</a> to post a comment.
+        <a href="{{ language_prefix | default(value="") }}/user/login?destination={{ current_path | urlencode }}">{{ t(s="Log in to post a comment.") }}</a>
     </p>
     {% endif %}
 </section>

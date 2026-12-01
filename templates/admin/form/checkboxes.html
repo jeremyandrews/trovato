@@ -8,4 +8,6 @@
 {%- if errors is defined %}{% set errs = errors %}{% else %}{% set errs = [] %}{% endif -%}
 {%- if element.default_value is defined %}{% set dv = element.default_value %}{% else %}{% set dv = "" %}{% endif -%}
 {%- if dv is iterable %}{% set vals = dv %}{% else %}{% set vals = [] %}{% endif -%}
-{{ f::choices(name=name, legend=label, options=element.options, values=vals, type="checkbox", translate_options=true, hint=hint, required=element.required, disabled=element.disabled, errors=errs) }}
+{#- Option labels are English words from Rust to translate, unless the element says they are site data (`data_options`). -#}
+{%- if element.data_options is defined and element.data_options %}{% set translate = false %}{% else %}{% set translate = true %}{% endif -%}
+{{ f::choices(name=name, legend=label, options=element.options, values=vals, type="checkbox", translate_options=translate, hint=hint, required=element.required, disabled=element.disabled, errors=errs) }}

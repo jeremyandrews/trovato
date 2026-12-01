@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {#- The comment moderation listing. `list` is its filter, sort and page
@@ -10,17 +9,15 @@
 
 {% block content %}
 <div class="admin-card">
-    {{ list::filter_start(action="/admin/content/comments", label=t(s="Filter comments")) }}
-        {{ form::field(name="q", type="search", label=t(s="Comment or author contains"), value=list.q, width="20", wrapper="filter-item") }}
-        {#- Options come from CommentStatus, so the filter cannot drift from
-            the statuses the model actually stores. -#}
-        {{ form::select(name="status", label=t(s="Status"), options=status_options, value=status_filter, empty=t(s="- Any -"), translate_options=true, wrapper="filter-item") }}
-    {{ list::filter_end(list=list, action="/admin/content/comments") }}
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
 </div>
-{{ list::sort_form(list=list, action="/admin/content/comments") }}
+{{ sort_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 
 {% if comments %}
 <div class="admin-card">
+    {#- The row buttons below belong to this one form through their `form`
+        attribute; each posts to its own action. -#}
+    {{ actions_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     {{ list::count(list=list) }}
     <div class="table-scroll" role="region" aria-labelledby="comments-caption" tabindex="0">
         <table class="table table--stack">
@@ -68,16 +65,16 @@
                     <td>{{ admin_time(ts=comment.created) }}</td>
                     <td class="operations">
                         {% if comment.can_approve %}
-                        {{ list::row_button(action="/admin/content/comments/" ~ comment.id ~ "/approve", text=t(s="Approve", ctx="row action"), id="act-approve-" ~ comment.id, row_id="row-" ~ comment.id, csrf_token=csrf_token) }}
+                        {{ list::row_button(form="comment_actions_form", formaction="/admin/content/comments/" ~ comment.id ~ "/approve", text=t(s="Approve", ctx="row action"), id="act-approve-" ~ comment.id, row_id="row-" ~ comment.id) }}
                         {% endif %}
                         {% if comment.can_unpublish %}
-                        {{ list::row_button(action="/admin/content/comments/" ~ comment.id ~ "/unpublish", text=t(s="Unpublish", ctx="row action"), id="act-unpublish-" ~ comment.id, row_id="row-" ~ comment.id, csrf_token=csrf_token) }}
+                        {{ list::row_button(form="comment_actions_form", formaction="/admin/content/comments/" ~ comment.id ~ "/unpublish", text=t(s="Unpublish", ctx="row action"), id="act-unpublish-" ~ comment.id, row_id="row-" ~ comment.id) }}
                         {% endif %}
                         {% if comment.can_mark_spam %}
-                        {{ list::row_button(action="/admin/content/comments/" ~ comment.id ~ "/spam", text=t(s="Mark as spam", ctx="row action"), id="act-spam-" ~ comment.id, row_id="row-" ~ comment.id, csrf_token=csrf_token) }}
+                        {{ list::row_button(form="comment_actions_form", formaction="/admin/content/comments/" ~ comment.id ~ "/spam", text=t(s="Mark as spam", ctx="row action"), id="act-spam-" ~ comment.id, row_id="row-" ~ comment.id) }}
                         {% endif %}
                         {{ list::row_action(href="/admin/content/comments/" ~ comment.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ comment.id, row_id="row-" ~ comment.id) }}
-                        {{ list::delete_button(action="/admin/content/comments/" ~ comment.id ~ "/delete", label=t(s="Delete {name}", name=name), confirm_text=t(s="Are you sure you want to delete this comment?"), csrf_token=csrf_token, text=t(s="Delete", ctx="row action"), id="act-delete-" ~ comment.id, row_id="row-" ~ comment.id) }}
+                        {{ list::delete_link(href="/admin/content/comments/" ~ comment.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ comment.id, row_id="row-" ~ comment.id) }}
                     </td>
                 </tr>
                 {% endfor %}
@@ -93,18 +90,8 @@
 {% endif %}
 
 {# `GET /admin/content/comments/settings` serves this page; the id is the anchor for links to the form. #}
-<section class="admin-card" aria-labelledby="comment-settings-heading">
+<section id="comment-settings" class="admin-card" aria-labelledby="comment-settings-heading">
     <h2 id="comment-settings-heading">{{ t(s="Comment settings") }}</h2>
-    <form id="comment-settings" class="filter-form settings-form" method="post" action="/admin/content/comments/settings" novalidate>
-        <input type="hidden" name="_token" value="{{ csrf_token }}">
-        <div class="filter-row">
-            {% if default_status_pending %}{% set default_status = "pending" %}{% else %}{% set default_status = "published" %}{% endif %}
-            {{ form::select(name="default_status", label=t(s="New comments"), options=default_status_options, value=default_status, translate_options=true, wrapper="filter-item") }}
-            <div class="filter-item">
-                <button type="submit" class="button button--secondary">{{ t(s="Save") }}</button>
-            </div>
-        </div>
-        {{ form::effect(text=t(s="Whether a comment posted from now on is shown at once or waits in this list for approval. Comments already posted keep their status.")) }}
-    </form>
+    {{ settings_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </section>
 {% endblock content %}

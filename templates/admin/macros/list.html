@@ -33,36 +33,16 @@
 {#- A row action that is a link. -#}
 {% macro row_action(href, text, id, row_id) %}<a id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" href="{{ href }}">{{ text }}</a>{% endmacro row_action %}
 
+{#- A row's Delete: a link to the page that names what will be deleted and
+    asks first (the handler's GET), named as `row_action` names a link. -#}
+{% macro delete_link(href, text, id, row_id) %}<a id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" class="link-button link-button--danger" href="{{ href }}">{{ text }}</a>{% endmacro delete_link %}
+
 {#- A row action that posts at once, without asking first (Approve, Enable,
-    Clone): an inline POST form holding the form token and `fields`, a flat
-    list of hidden field names and values (`[name, value, name, value]`),
-    and a button named as `row_action` names a link. -#}
-{% macro row_button(action, text, id, row_id, csrf_token, fields="", btn_class="link-button") %}
-<form method="post" action="{{ action }}" class="inline-form" novalidate>
-    <input type="hidden" name="_token" value="{{ csrf_token }}">
-    {% if fields %}{% for name in fields %}{% if loop.index0 is even %}{% set value_index = loop.index0 + 1 %}<input type="hidden" name="{{ name }}" value="{{ fields[value_index] }}">{% endif %}{% endfor %}{% endif %}
-    <button type="submit" id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" class="{{ btn_class }}">{{ text }}</button>
-</form>
-{% endmacro row_button %}
-
-{#- A delete button that asks first, with or without JavaScript.
-
-    `label` names the object ("Delete About us"): the confirmation page's
-    button says it, and it is the button's own text when the macro is not
-    given `text`. In a listing row, pass `text` (the bare verb, "Delete"),
-    `id` and `row_id`: the button then shows the verb and is named as
-    `row_action` names a link. `confirm_text` is the question the
-    confirmation page asks (routes::admin_confirm): the form's action carries
-    `?confirm`, so posting it leads to a page that names what will be deleted
-    and offers the real button. All arrive translated. -#}
-{% macro delete_button(action, label, confirm_text, btn_class="link-button link-button--danger", csrf_token="", text="", id="", row_id="") %}
-<form method="post" action="{{ action }}?confirm" class="inline-form" novalidate>
-    <input type="hidden" name="_token" value="{{ csrf_token }}">
-    <input type="hidden" name="_confirm" value="{{ confirm_text }}">
-    <input type="hidden" name="_confirm_label" value="{{ label }}">
-    {% if text and id and row_id %}<button type="submit" id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" class="{{ btn_class }}">{{ text }}</button>{% else %}<button type="submit" class="{{ btn_class }}">{{ label }}</button>{% endif %}
-</form>
-{% endmacro delete_button %}
+    Clone): a button that submits the page's pipeline form `form` through
+    its `form` attribute, so no form sits in the table. `formaction` sends it
+    to the row's own address; `name` and `value`, when given, say which row
+    to a form with one address. Named as `row_action` names a link. -#}
+{% macro row_button(form, text, id, row_id, formaction="", name="", value="", btn_class="link-button") %}<button type="submit" form="{{ form }}"{% if formaction %} formaction="{{ formaction }}"{% endif %}{% if name %} name="{{ name }}" value="{{ value }}"{% endif %} id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" class="{{ btn_class }}">{{ text }}</button>{% endmacro row_button %}
 
 {#- A row's state, as one quiet pill (docs/admin/design.md, "Icons and
     status"). `label` arrives translated; `kind` is the state's
@@ -74,36 +54,9 @@
 {#- The listing pattern (docs/admin/design.md section 9). A handler gives its
     template `list`, a routes::admin_list::ListView; these draw the parts that
     are the same on every listing. Everything is a GET form or a link, so it
-    works without JavaScript and every address can be shared. -#}
-
-{#- Open a listing's filter form. Its fields follow (the text filter is a
-    `form::field` named `q`, then the listing's selects); `filter_end`
-    closes it. `label` names the form, for example "Filter content". -#}
-{% macro filter_start(action, label) %}
-<form class="filter-form" method="get" action="{{ action }}" id="list-filter" role="search" aria-label="{{ label }}">
-    <div class="filter-row">
-{% endmacro filter_start %}
-
-{#- Close the filter form: the Filter button, a link that clears the filter
-    when one is applied, and the current sort, kept. -#}
-{% macro filter_end(list, action) %}
-        <div class="filter-item filter-item--actions">
-            {% if list.sort_param %}<input type="hidden" name="sort" value="{{ list.sort_param }}">{% endif %}
-            <button type="submit" class="button button--secondary">{{ t(s="Filter") }}</button>
-            {% if list.filtered %}<a class="filter-clear" href="{{ action }}">{{ t(s="Clear filter") }}</a>{% endif %}
-        </div>
-    </div>
-</form>
-{% endmacro filter_end %}
-
-{#- The form a sort button submits: the filters now applied, kept as they
-    are, so sorting never loses them. Put it once on the page, outside any
-    other form; the buttons reach it through their `form` attribute. -#}
-{% macro sort_form(list, action) %}
-<form id="list-sort" method="get" action="{{ action }}" hidden>
-    {% for pair in list.keep_for_sort %}<input type="hidden" name="{{ pair.0 }}" value="{{ pair.1 }}">{% endfor %}
-</form>
-{% endmacro sort_form %}
+    works without JavaScript and every address can be shared. The filter and
+    sort forms themselves are pipeline forms (routes::admin_list::render_forms);
+    a sort button reaches the sort form through its `form` attribute. -#}
 
 {#- A sortable column header: a button inside the `th`, which carries
     `aria-sort` when the listing is sorted by it. Pressing it sorts by this

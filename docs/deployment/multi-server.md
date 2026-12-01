@@ -11,12 +11,13 @@ sticky sessions. A single server needs none of this and none of its settings.
 |---|---|---|
 | One Postgres | All content, configuration, users, plugin status and the cron lock | `DATABASE_URL`, the same on every server |
 | One Redis | Sessions, rate limit counters, the shared cache, queues, cron locks and the cache generations | `REDIS_URL`, the same on every server |
-| One shared directory | Uploads and their image derivatives, and the Pagefind index | `UPLOADS_DIR` and `PAGEFIND_OUTPUT_DIR` pointing into it |
+| One file store | Uploads and their image derivatives | `UPLOADS_DIR` on the shared directory, or an S3 bucket: `FILE_STORAGE=s3` and the `S3_*` settings, the same on every server |
+| One shared directory | The Pagefind index, and uploads when they are not in a bucket | `PAGEFIND_OUTPUT_DIR` (and `UPLOADS_DIR`) pointing into it |
 
 The shared directory is a filesystem every server mounts read-write: a
 Kubernetes `PersistentVolumeClaim` with access mode `ReadWriteMany`, an NFS
-export, or Amazon EFS. Object storage is not supported. Mount the volume one
-level above the directories Trovato writes, for example at `/shared`, and set:
+export, or Amazon EFS. Mount the volume one level above the directories
+Trovato writes, for example at `/shared`, and set:
 
 ```sh
 UPLOADS_DIR=/shared/uploads
@@ -27,6 +28,38 @@ Each server checks the uploads directory when it starts: it writes, reads back
 and deletes a uniquely named file there, and refuses to start, naming the
 directory, if it cannot. A broken mount fails the deploy, not the first
 upload.
+
+### Uploads in an S3 bucket
+
+Instead of the shared directory, uploads and their image derivatives can live
+in any S3 compatible bucket (AWS S3, MinIO, or another provider's S3 API):
+
+```sh
+FILE_STORAGE=s3
+S3_BUCKET=example-files
+S3_REGION=eu-south-1
+# S3_ENDPOINT=http://minio:9000 and S3_ALLOW_HTTP=true for a local MinIO
+```
+
+Every server reads and writes the same objects, so a derivative one server
+made is served by all of them, and only the Pagefind index still needs the
+shared directory. Files are still served only through the kernel's `/files/`
+routes, which check access first: keep the bucket private. Each server checks
+the bucket when it starts (writes, reads back and deletes a uniquely named
+object). It refuses to start, naming the bucket, on a definite answer (no
+such bucket, access denied, wrong region); a store that does not answer is
+logged and the server starts, so check the status report after a rollout. An existing
+directory is copied in with `trovato files migrate-to-s3`
+([command line reference](../cli-reference.md#trovato-files-migrate-to-s3)).
+The design is [docs/design/production-hosting.md](../design/production-hosting.md).
+
+A site ported from another CMS, rather than moved between Trovato's own
+stores, copies its files into the bucket before `trovato import` runs, and
+every one of them is served to anyone until it has a `file` record. Set
+`SERVE_UNMANAGED_FILES=false` until the import finishes: `/files/` and a
+derivative then refuse a path with no `file_managed` row instead of falling
+back to serving it. See [INSTALL.md](../../INSTALL.md) and
+[docs/design/production-hosting.md](../design/production-hosting.md).
 
 Each server's built-in cron scheduler (`cron_interval_secs` in site settings,
 default 300 seconds) calls cron on its own cadence, and an external caller to
@@ -116,6 +149,13 @@ menus and taps exist on some and not others. Keep the window short.
 A plugin's `tap_install` runs once per site, not once per server: the first
 server to start after the plugin is enabled claims it in `plugin_status`
 before running it, and the others skip it.
+
+## Behind a CDN
+
+The edge cache purge drain (B303) runs on every server; each one dispatches
+its own pending tags once a second to whichever purge plugin is enabled, so
+no coordination between servers is needed. See
+[docs/deployment/cdn.md](cdn.md).
 
 ## Testing it locally
 

@@ -20,7 +20,7 @@ use crate::config_storage::{ConfigStorage, DirectConfigStorage};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
 use crate::cron::CronService;
 use crate::db;
-use crate::file::{FileService, LocalFileStorage};
+use crate::file::FileService;
 use crate::form::FormService;
 use crate::gather::{
     CategoryService, GatherExtensionDeclaration, GatherExtensionRegistry, GatherService,
@@ -188,6 +188,9 @@ struct AppStateInner {
     /// Cron service for scheduled operations.
     cron: Arc<CronService>,
 
+    /// Precise timers (B278): registration and the scheduler loop.
+    timers: Arc<crate::timer::TimerService>,
+
     /// Prometheus metrics.
     metrics: Arc<Metrics>,
 
@@ -329,6 +332,9 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        // The `full_html` sanitizer keeps a form action on this origin.
+        crate::content::set_site_origin(&config.site_url);
+
         // Load cache configuration from environment
         let cache_config = CacheConfig::from_env();
 
@@ -405,10 +411,11 @@ impl AppState {
         // Create config storage
         // File service with local storage. Created here because config storage
         // stores the bytes of `file` config entities through it.
-        let file_storage = Arc::new(LocalFileStorage::new(
+        let file_storage = crate::file::build_storage(
+            &config.file_storage,
             &config.uploads_dir,
             &config.files_url,
-        ));
+        )?;
         let files = Arc::new(FileService::new(db.clone(), file_storage));
 
         let config_storage: Arc<dyn ConfigStorage> =
@@ -426,8 +433,37 @@ impl AppState {
         let lockout =
             LockoutService::new(redis.clone()).with_ip_storage(config.runtime.client_ip_storage);
 
-        // Discover plugins on disk (parse info.toml without compiling WASM)
+        // Discover plugins on disk (parse info.toml without compiling WASM).
+        // Done before the operator allowlist below so its startup log can
+        // tell a known plugin's entry from one naming a plugin nobody
+        // installed, rather than announcing every configured entry as active
+        // before that is known.
         let discovered = PluginRuntime::discover_plugins(&config.plugins_dirs).await;
+
+        // The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`): one client per
+        // entry, built once here and shared (behind an `Arc`) by every
+        // dispatch path that issues plugin-influenced HTTP: the request
+        // path's `tap_services` below, `tap_install`, and `CronService`'s
+        // `tap_cron`/`tap_queue_worker` dispatch.
+        let plugin_http_allow = Arc::new(crate::host::http::build_plugin_http_allow_runtime(
+            &config.plugin_http_private_allow,
+            |name| discovered.contains_key(name),
+        ));
+
+        // An allowlist entry naming a plugin that was never discovered on
+        // disk is inert rather than an error: the plugin may simply not be
+        // installed on this deployment yet. One warning per start, naming
+        // every such entry, so an operator sees a typo rather than silently
+        // wondering why the plugin never reaches its destination.
+        let allow_unknown_plugins = config
+            .plugin_http_private_allow
+            .unknown_plugins(|name| discovered.contains_key(name));
+        if !allow_unknown_plugins.is_empty() {
+            warn!(
+                plugins = ?allow_unknown_plugins,
+                "PLUGIN_HTTP_PRIVATE_ALLOW names a plugin that is not installed; the entry is inert"
+            );
+        }
 
         // Auto-install any new plugins into plugin_status table.
         // Compute per-plugin should_enable from default_enabled and DISABLED_PLUGINS.
@@ -630,6 +666,7 @@ impl AppState {
             let tap_install_dispatcher = tap_dispatcher.clone();
             let tap_install_limiter = rate_limiter.clone();
             let tap_install_email = email.clone();
+            let tap_install_http_allow = plugin_http_allow.clone();
             tokio::spawn(async move {
                 let http = crate::host::http::build_outbound_client();
                 // The sender drops only when `AppState::new` failed before
@@ -669,7 +706,8 @@ impl AppState {
                         http.clone(),
                     )
                     .with_plugin_runtime(tap_install_dispatcher.runtime().clone())
-                    .with_rate_limiter(tap_install_limiter.clone());
+                    .with_rate_limiter(tap_install_limiter.clone())
+                    .with_http_allow(tap_install_http_allow.clone());
                     if let Some(ref email) = tap_install_email {
                         install_services = install_services.with_email(email.clone());
                     }
@@ -953,6 +991,7 @@ impl AppState {
         // Initialize locale service (before theme engine so trans filter is available)
         let locale = if enabled_set.contains("trovato_locale") {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
+            locale_service.set_default_language(&default_language);
             if let Err(e) = locale_service.load_language(&default_language).await {
                 tracing::warn!(error = %e, "failed to pre-load locale translations");
             }
@@ -960,6 +999,7 @@ impl AppState {
         } else {
             None
         };
+        crate::i18n::set_locale(locale.clone());
 
         // Create theme engine. The search path is a `Config` field, resolved at
         // startup, so an embedder points the engine at its own templates by
@@ -1056,7 +1096,13 @@ impl AppState {
         .with_field_access_cache(field_access_cache)
         // Arms the per-plugin `mail` bucket on every request-path dispatch; the
         // cron and queue-worker paths get it from `CronService` below.
-        .with_rate_limiter(rate_limiter.clone());
+        .with_rate_limiter(rate_limiter.clone())
+        .with_http_allow(plugin_http_allow.clone())
+        // One registry for the whole process, so its parsed-key cache (B273)
+        // is shared across every request-path plugin call.
+        .with_crypto_keys(Arc::new(services::crypto_keys::CryptoKeyRegistry::new(
+            db.clone(),
+        )));
         if let Some(ref email) = email {
             tap_services = tap_services.with_email(email.clone());
         }
@@ -1102,6 +1148,12 @@ impl AppState {
         // a gather naming a `record_type` resolves it to its table + field map.
         gather.set_record_types(record_types.clone());
 
+        // Late-bind the content types (B207), so a gather reads each field
+        // through the reader its kind calls for: the expression its index covers.
+        gather.set_content_types(content_types.clone());
+        // Which marked fields Gather reads from the copy column (B207).
+        gather.refresh_served().await;
+
         // Create cron service with file service for proper cleanup
         let mut cron = CronService::with_file_service(redis.clone(), db.clone(), files.clone());
 
@@ -1112,6 +1164,10 @@ impl AppState {
         // And the gather service, so `query` from `tap_cron` and
         // `tap_queue_worker` runs on the same one request dispatch binds above.
         cron.set_gather_service(gather.clone());
+        // Same allowlist runtime `tap_services` carries, so `tap_cron` and
+        // `tap_queue_worker` dispatch honor the same per-plugin grants a
+        // request-path call does.
+        cron.set_http_allow(plugin_http_allow.clone());
 
         // Create batch service
         let batch = Arc::new(BatchService::new(redis.clone()));
@@ -1135,6 +1191,9 @@ impl AppState {
         // before UserService, so it holds a OnceLock this fills, same as the
         // item-access seam above.
         gather.set_user_service(users.clone());
+        // And the file service (B337), so a row's File fields carry the URLs
+        // their files are served at.
+        gather.set_file_service(files.clone());
 
         // Only now is the install task handed both. This is the last of
         // gather's late bindings (item access, record types, users), and the
@@ -1271,7 +1330,6 @@ impl AppState {
         let image_styles = if enabled_set.contains("trovato_image_styles") {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
-                std::path::Path::new(&config.uploads_dir),
             )))
         } else {
             None
@@ -1340,6 +1398,13 @@ impl AppState {
         // used to be read from the environment inside the tasks themselves.
         cron.apply_runtime_config(&config.runtime);
         let cron = Arc::new(cron);
+        // Precise timers beside cron (B278): plugin timers reach their plugin
+        // through cron's background dispatch, with the same services.
+        crate::timer::set_env_overrides(config.runtime.timer_overrides);
+        let timers = Arc::new(crate::timer::TimerService::new(
+            db.clone(),
+            Some(cron.clone()),
+        ));
 
         // Spawn background cache reload tasks for collection caches.
         // These periodically reload all entries from the database so that
@@ -1361,7 +1426,7 @@ impl AppState {
         }
         {
             let gq = gather.clone();
-            let interval = cache_config.ttl_gather_queries;
+            let interval = gq.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1417,6 +1482,7 @@ impl AppState {
                 forms,
                 files,
                 cron,
+                timers,
                 metrics,
                 rate_limiter,
                 batch,
@@ -1488,12 +1554,16 @@ impl AppState {
                 if let Err(e) = self.content_types().reload_from_db().await {
                     warn!(error = %e, "failed to reload content types after a bump");
                 }
+                // A field marked or unmarked elsewhere (another server, a config
+                // import): bring its index in line (B207).
+                self.reconcile_field_indexes();
             }
             CacheKind::Categories => self.categories().clear_local(),
             CacheKind::Gather => {
                 if let Err(e) = self.gather().refresh_local().await {
                     warn!(error = %e, "failed to reload gather queries after a bump");
                 }
+                self.reconcile_field_indexes();
             }
             CacheKind::Redirects => {
                 if let Some(redirects) = self.redirect_cache() {
@@ -1683,6 +1753,17 @@ impl AppState {
         &self.inner.content_types
     }
 
+    /// Bring the item field indexes in line with what is marked, in the
+    /// background (B207): queue and build an index for each newly marked
+    /// field, drop the index of each unmarked or deleted one.
+    pub fn reconcile_field_indexes(&self) {
+        crate::gather::field_index::spawn_reconcile(
+            self.db().clone(),
+            self.content_types().clone(),
+            self.gather().clone(),
+        );
+    }
+
     /// Get the lightweight-record type registry (P11g / D-53, D-54).
     pub fn record_types(&self) -> &Arc<RecordTypeRegistry> {
         &self.inner.record_types
@@ -1773,6 +1854,11 @@ impl AppState {
         &self.inner.cron
     }
 
+    /// Get the timer service (B278).
+    pub fn timers(&self) -> &Arc<crate::timer::TimerService> {
+        &self.inner.timers
+    }
+
     /// Get the metrics registry.
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.inner.metrics
@@ -1815,6 +1901,11 @@ impl AppState {
         let set = LanguageSet::load(self.db())
             .await
             .context("failed to reload languages")?;
+        // The default may have changed: it is the translations' fallback.
+        if let Some(locale) = self.locale() {
+            locale.set_default_language(set.default_language());
+            locale.ensure_loaded(set.default_language()).await;
+        }
         *self.inner.languages.write() = Arc::new(set);
         Ok(())
     }

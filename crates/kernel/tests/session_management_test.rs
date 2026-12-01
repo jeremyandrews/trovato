@@ -558,7 +558,7 @@ fn the_session_index_survives_a_cycle_id() {
             )
             .await;
         let html = html_of(profile).await;
-        let csrf = csrf_from(&html);
+        let fields = common::form_fields(&html, "user_password_change");
 
         let changed = app
             .request_with_cookies(
@@ -566,7 +566,7 @@ fn the_session_index_survives_a_cycle_id() {
                     .header("content-type", "application/x-www-form-urlencoded")
                     .header("user-agent", UA_CHROME)
                     .body(Body::from(format!(
-                        "_token={csrf}&current_password=test-password-123\
+                        "{fields}&current_password=test-password-123\
                          &new_password=cycled-password-456&confirm_password=cycled-password-456"
                     )))
                     .unwrap(),
@@ -670,14 +670,6 @@ async fn profile_status(app: &TestApp, cookies: &str, ua: &str) -> StatusCode {
     .status()
 }
 
-/// The `_token` value of the first form on `html`.
-fn form_token_from(html: &str) -> String {
-    let marker = r#"name="_token" value=""#;
-    let start = html.find(marker).expect("a CSRF form field") + marker.len();
-    let end = start + html[start..].find('"').unwrap();
-    html[start..end].to_string()
-}
-
 /// The cookies a response re-issued, or the ones the request carried.
 fn cookies_after(response: &axum::response::Response, before: &str) -> String {
     let issued = common::extract_cookies(response);
@@ -710,10 +702,9 @@ async fn admin_edit(
         .request_with_cookies(Request::get(&path).body(Body::empty()).unwrap(), admin)
         .await;
     assert_eq!(page.status(), StatusCode::OK, "the edit form renders");
-    let token = form_token_from(&html_of(page).await);
+    let fields = common::form_fields(&html_of(page).await, "user_form");
     let mut body = format!(
-        "_token={}&_form_build_id=x&name={}&mail={}",
-        urlencoding::encode(&token),
+        "{fields}&name={}&mail={}",
         urlencoding::encode(target_name),
         urlencoding::encode(&format!("{target_name}@example.com")),
     );
@@ -755,16 +746,15 @@ fn a_password_change_ends_other_sessions_and_keeps_the_callers() {
             )
             .await;
         assert_eq!(profile.status(), StatusCode::OK);
-        let token = form_token_from(&html_of(profile).await);
+        let fields = common::form_fields(&html_of(profile).await, "user_password_change");
         let change = app
             .request_with_cookies(
                 Request::post("/user/password")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .header("user-agent", UA_CHROME)
                     .body(Body::from(format!(
-                        "_token={}&current_password=test-password-123&new_password={NEW_PASSWORD}\
-                         &confirm_password={NEW_PASSWORD}",
-                        urlencoding::encode(&token)
+                        "{fields}&current_password=test-password-123&new_password={NEW_PASSWORD}\
+                         &confirm_password={NEW_PASSWORD}"
                     )))
                     .unwrap(),
                 &here,
@@ -848,56 +838,44 @@ fn a_recovery_reset_ends_prior_sessions() {
             .await
             .ok();
 
-        let post = |path: &'static str, body: serde_json::Value, cookies: String| {
-            let ip = ip.clone();
-            async move {
-                app.request_with_cookies(
-                    Request::post(path)
-                        .header("content-type", "application/json")
-                        .header("x-forwarded-for", ip)
-                        .body(Body::from(body.to_string()))
-                        .unwrap(),
-                    &cookies,
-                )
-                .await
-            }
-        };
-
-        let start = post(
-            "/user/recover/start",
-            serde_json::json!({ "identifier": username }),
-            String::new(),
-        )
-        .await;
+        let mut flow = common::RecoveryVisit::open(app, &ip).await;
+        let start = flow
+            .post(
+                app,
+                "/user/recover/start",
+                serde_json::json!({ "identifier": username }).to_string(),
+            )
+            .await;
         assert_eq!(start.status(), StatusCode::OK);
-        let cookies = common::extract_cookies(&start);
-        let choose = post(
-            "/user/recover/choose",
-            serde_json::json!({ "method_id": "trovato_recovery_codes:code" }),
-            cookies.clone(),
-        )
-        .await;
+        let choose = flow
+            .post(
+                app,
+                "/user/recover/choose",
+                serde_json::json!({ "method_id": "trovato_recovery_codes:code" }).to_string(),
+            )
+            .await;
         assert_eq!(choose.status(), StatusCode::OK);
-        let verify = post(
-            "/user/recover/verify",
-            serde_json::json!({ "response": codes[0] }),
-            cookies.clone(),
-        )
-        .await;
+        let verify = flow
+            .post(
+                app,
+                "/user/recover/verify",
+                serde_json::json!({ "response": codes[0] }).to_string(),
+            )
+            .await;
         assert_eq!(verify.status(), StatusCode::OK);
-        let cookies = cookies_after(&verify, &cookies);
-        let reset = post(
-            "/user/recover/reset",
-            serde_json::json!({ "new_password": NEW_PASSWORD }),
-            cookies.clone(),
-        )
-        .await;
+        let reset = flow
+            .post(
+                app,
+                "/user/recover/reset",
+                serde_json::json!({ "new_password": NEW_PASSWORD }).to_string(),
+            )
+            .await;
         assert_eq!(
             reset.status(),
             StatusCode::OK,
             "the recovery reset succeeds"
         );
-        let recovered = cookies_after(&reset, &cookies);
+        let recovered = flow.cookies.clone();
 
         assert_eq!(
             profile_status(app, &prior, UA_CHROME).await,

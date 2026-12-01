@@ -17,6 +17,7 @@ pub mod config_storage;
 pub mod content;
 pub mod cron;
 pub mod db;
+pub mod edge_cache;
 pub mod error;
 pub mod file;
 pub mod form;
@@ -36,6 +37,7 @@ pub(crate) mod net_policy;
 pub mod pagination;
 pub mod permissions;
 pub mod plugin;
+pub(crate) mod plugin_http_allow;
 pub mod recovery;
 pub mod redis_conn;
 pub mod routes;
@@ -48,6 +50,7 @@ pub mod system_log;
 pub mod tap;
 pub mod telemetry;
 pub mod theme;
+pub mod timer;
 pub mod update_status;
 
 // Re-export key types for testing

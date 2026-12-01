@@ -21,7 +21,7 @@ use serde::Serialize;
 
 /// A sort expression in natural order: `natural!("lower(title)")` is
 /// `lower(title) COLLATE trovato_natural`, so "Post 2" sorts before
-/// "Post 10" (the collation is migration `20261211000001`). Only in sort
+/// "Post 10" (the collation is migration `20261217000001`). Only in sort
 /// expressions, never a column's collation: the `q` filter's `ILIKE` and the
 /// name prefix index depend on the default.
 macro_rules! natural {
@@ -30,6 +30,9 @@ macro_rules! natural {
     };
 }
 pub(crate) use natural;
+
+/// The name of a listing filter form's submit button.
+const FILTER_SUBMIT: &str = "op";
 
 /// Rows per page on a paged admin listing.
 pub const PER_PAGE: i64 = 50;
@@ -66,9 +69,12 @@ impl ListQuery {
             .and_then(|p| p.parse::<i64>().ok())
             .filter(|p| *p >= 1)
             .unwrap_or(1);
+        // The filter form's own button (`op`, see `render_forms`) is not a
+        // filter: pressing it with nothing set is an unfiltered listing, and
+        // links need not carry it on.
         let mut params: Vec<(String, String)> = params
             .iter()
-            .filter(|(_, v)| !v.is_empty())
+            .filter(|(k, v)| !v.is_empty() && k.as_str() != FILTER_SUBMIT)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         params.sort();
@@ -319,11 +325,15 @@ pub enum ListState {
     LogError,
     LogWarn,
     LogInfo,
+    TimerScheduled,
+    TimerPaused,
+    TimerRunning,
+    TimerFailed,
 }
 
 impl ListState {
     /// Every state, once.
-    pub const ALL: [ListState; 16] = [
+    pub const ALL: [ListState; 20] = [
         ListState::Published,
         ListState::Unpublished,
         ListState::PendingReview,
@@ -340,6 +350,10 @@ impl ListState {
         ListState::LogError,
         ListState::LogWarn,
         ListState::LogInfo,
+        ListState::TimerScheduled,
+        ListState::TimerPaused,
+        ListState::TimerRunning,
+        ListState::TimerFailed,
     ];
 
     /// The English word the listings show (the source a template passes to
@@ -363,6 +377,10 @@ impl ListState {
             ListState::LogError => "error",
             ListState::LogWarn => "warn",
             ListState::LogInfo => "info",
+            ListState::TimerScheduled => "Scheduled",
+            ListState::TimerPaused => "Paused",
+            ListState::TimerRunning => "Running",
+            ListState::TimerFailed => "Failed",
         }
     }
 
@@ -372,6 +390,8 @@ impl ListState {
             ListState::Blocked => StatusKind::Problem,
             ListState::Spam => StatusKind::Problem,
             ListState::LogError => StatusKind::Problem,
+            ListState::TimerFailed => StatusKind::Problem,
+            ListState::TimerPaused => StatusKind::Attention,
             ListState::Unpublished => StatusKind::Attention,
             ListState::PendingReview => StatusKind::Attention,
             ListState::Temporary => StatusKind::Attention,
@@ -385,6 +405,8 @@ impl ListState {
             ListState::Allow => StatusKind::Done,
             ListState::Deny => StatusKind::Done,
             ListState::LogInfo => StatusKind::Done,
+            ListState::TimerScheduled => StatusKind::Done,
+            ListState::TimerRunning => StatusKind::Done,
         }
     }
 
@@ -464,6 +486,18 @@ impl ListState {
         }
     }
 
+    /// A precise timer's status: a failed timer is a problem, and a paused
+    /// one waits for somebody to resume it.
+    pub fn of_timer(status: crate::timer::TimerStatus) -> Self {
+        use crate::timer::TimerStatus;
+        match status {
+            TimerStatus::Scheduled => ListState::TimerScheduled,
+            TimerStatus::Paused => ListState::TimerPaused,
+            TimerStatus::Running => ListState::TimerRunning,
+            TimerStatus::Failed => ListState::TimerFailed,
+        }
+    }
+
     /// What a template draws: `{{ list::status(label=t(s=state.label), kind=state.kind) }}`.
     pub fn view(self) -> StateView {
         StateView {
@@ -490,6 +524,114 @@ pub fn page_of<T: Clone>(rows: &[T], query: &ListQuery) -> Vec<T> {
         .take(usize::try_from(PER_PAGE).unwrap_or(50))
         .cloned()
         .collect()
+}
+
+/// A listing's filter and sort forms, drawn through the form pipeline: what
+/// the handler puts in its template's context as `filter_form` and
+/// `sort_form`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListForms {
+    /// The filter form: the text filter, the listing's own `fields`, the
+    /// sort kept, and Filter (with Clear filter beside it once a filter is
+    /// applied).
+    pub filter_form: String,
+    /// The hidden form each sort button submits through its `form`
+    /// attribute, keeping the filters.
+    pub sort_form: String,
+}
+
+impl ListForms {
+    /// Put both forms in `context`.
+    pub fn insert_into(&self, context: &mut tera::Context) {
+        context.insert("filter_form", &self.filter_form);
+        context.insert("sort_form", &self.sort_form);
+    }
+}
+
+/// Build and render `list`'s filter and sort forms for `user` on the
+/// listing at `action`. `label` names the filter form ("Filter content"),
+/// `q_label` labels its text filter ("Title contains"); both are English
+/// source strings, translated here. `fields` are the listing's own filters
+/// (a type or status select), in order after the text filter; a select's
+/// placeholder is its empty choice ("- Any -").
+pub async fn render_forms(
+    state: &crate::state::AppState,
+    session: &tower_sessions::Session,
+    user: &crate::models::User,
+    list: &ListView,
+    action: &str,
+    label: &str,
+    q_label: &str,
+    fields: Vec<(&str, crate::form::FormElement)>,
+) -> Result<ListForms, axum::response::Response> {
+    use crate::form::{Form, FormElement};
+
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text = super::admin_nav::AdminText::for_page(state, &viewer, action).await;
+    let label = crate::i18n::UiMessage::new(label).text(state.locale().map(|l| &**l), &text.lang);
+    let clear = if list.filtered {
+        format!(
+            r#"<a class="filter-clear" href="{}">{}</a>"#,
+            tera::escape_html(action),
+            text.html("Clear filter", &[])
+        )
+    } else {
+        String::new()
+    };
+    let mut filter = Form::new("list-filter")
+        .method("get")
+        .action(action)
+        .attribute("class", "filter-form")
+        .attribute("role", "search")
+        .attribute("aria-label", label)
+        .element(
+            "q",
+            FormElement::input("search")
+                .title(q_label)
+                .default_value(list.q.clone())
+                .weight(0),
+        );
+    for (weight, (name, field)) in (1..).zip(fields) {
+        filter = filter.element(name, field.weight(weight));
+    }
+    if !list.sort_param.is_empty() {
+        filter = filter.element(
+            "sort",
+            FormElement::hidden()
+                .default_value(list.sort_param.clone())
+                .weight(98),
+        );
+    }
+    let filter = filter.element(
+        FILTER_SUBMIT,
+        FormElement::submit("Filter")
+            .attribute("class", "button--secondary")
+            .suffix(clear)
+            .weight(99),
+    );
+    // The filters now applied, kept as they came: several may share a name,
+    // which form elements cannot, so they are one markup element.
+    let kept: String = list
+        .keep_for_sort
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                r#"<input type="hidden" name="{}" value="{}">"#,
+                tera::escape_html(k),
+                tera::escape_html(v)
+            )
+        })
+        .collect();
+    let sort = Form::new("list-sort")
+        .method("get")
+        .action(action)
+        .attribute("hidden", "hidden")
+        .element("kept", FormElement::markup(kept));
+    Ok(ListForms {
+        filter_form: super::admin_form::render_in(state, session, &viewer, &text, filter, &[])
+            .await?,
+        sort_form: super::admin_form::render_in(state, session, &viewer, &text, sort, &[]).await?,
+    })
 }
 
 #[cfg(test)]
@@ -561,8 +703,10 @@ mod tests {
         for state in ListState::ALL {
             assert!(!state.label().is_empty(), "{state:?}");
             let expected = match state.label() {
-                "Blocked" | "Spam" | "error" => StatusKind::Problem,
-                "Unpublished" | "Pending review" | "Temporary" | "warn" => StatusKind::Attention,
+                "Blocked" | "Spam" | "error" | "Failed" => StatusKind::Problem,
+                "Unpublished" | "Pending review" | "Temporary" | "warn" | "Paused" => {
+                    StatusKind::Attention
+                }
                 _ => StatusKind::Done,
             };
             assert_eq!(state.kind(), expected, "{state:?}");
@@ -577,6 +721,10 @@ mod tests {
         assert_eq!(ListState::of_item(1), ListState::Published);
         assert_eq!(ListState::of_account(0), ListState::Blocked);
         assert_eq!(ListState::of_plugin(false, true), ListState::NotInstalled);
+        assert_eq!(
+            ListState::of_timer(crate::timer::TimerStatus::Failed),
+            ListState::TimerFailed
+        );
     }
 
     /// `ListState::ALL` lists every variant exactly once: the match below
@@ -602,13 +750,17 @@ mod tests {
                 ListState::LogError => 13,
                 ListState::LogWarn => 14,
                 ListState::LogInfo => 15,
+                ListState::TimerScheduled => 16,
+                ListState::TimerPaused => 17,
+                ListState::TimerRunning => 18,
+                ListState::TimerFailed => 19,
             }
         }
-        let mut seen = [0usize; 16];
+        let mut seen = [0usize; 20];
         for state in ListState::ALL {
             seen[index(state)] += 1;
         }
-        assert_eq!(seen, [1; 16]);
+        assert_eq!(seen, [1; 20]);
     }
 
     /// Natural order: numbers by value, case and accents ignored, ties by
@@ -642,6 +794,21 @@ mod tests {
         assert!(natural_key("040001\u{0}9") > natural_key("040000\u{0}99"));
         assert!(natural_key("000000\u{0}a") < natural_key("039999\u{0}a"));
         assert_eq!(natural_key("Æble 007"), natural_key("aeble 7"));
+    }
+
+    #[test]
+    fn the_filter_button_alone_is_not_a_filter() {
+        let s = q(&[("q", ""), ("op", "Filter")]);
+        let view = s.view(0, 0, None);
+        assert!(
+            !view.filtered,
+            "an empty filter press is an unfiltered list"
+        );
+        assert_eq!(view.query, "");
+        let s = q(&[("q", "news"), ("op", "Filter")]);
+        let view = s.view(1, 1, None);
+        assert!(view.filtered);
+        assert_eq!(view.query, "q=news");
     }
 
     #[test]

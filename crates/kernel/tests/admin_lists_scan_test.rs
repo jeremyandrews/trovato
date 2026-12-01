@@ -124,7 +124,7 @@ fn a_row_action_shows_its_verb_and_is_named_by_the_row() {
         );
         assert!(
             html.contains(&format!(
-                r#"form="delete-{id}" id="act-delete-{id}" aria-labelledby="act-delete-{id} row-{id}""#
+                r#"<a id="act-delete-{id}" aria-labelledby="act-delete-{id} row-{id}" class="link-button link-button--danger" href="&#x2F;admin&#x2F;content&#x2F;{id}&#x2F;delete">Delete</a>"#
             )),
             "Delete is named by the row"
         );
@@ -138,12 +138,14 @@ fn a_row_action_shows_its_verb_and_is_named_by_the_row() {
         assert!(!html.contains(&format!(">Revisions of {title}<")), "{html}");
         assert!(!html.contains(&format!(">Delete {title}<")), "{html}");
         // The confirmation still names the item in full.
-        assert!(html.contains(&format!(r#"name="_confirm_label" value="Delete {title}""#)));
+        let (status, confirm) = get(app, &cookies, &format!("/admin/content/{id}/delete")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(confirm.contains(&title), "{confirm}");
     });
 }
 
-/// The Test button's form keeps the class `ai-admin.js` finds it by; only
-/// the button changed. No test presses it: that would send a request to the
+/// The Test button keeps the class `ai-admin.js` finds it by; only its
+/// words and name changed. No test presses it: that would send a request to the
 /// provider's address.
 #[test]
 fn the_ai_provider_test_form_keeps_its_script_hook() {
@@ -176,13 +178,10 @@ fn the_ai_provider_test_form_keeps_its_script_hook() {
         assert_eq!(status, StatusCode::OK);
         assert!(
             html.contains(&format!(
-                r#"action="/admin/system/ai-providers/{id}/test" class="inline-form js-test-connection" data-provider-id="{id}""#
+                r#"formaction="/admin/system/ai-providers/{id}/test" id="act-test-{id}" aria-labelledby="act-test-{id} row-{id}" class="link-button js-test-connection" data-provider-id="{id}">Test</button>"#
             )),
             "{html}"
         );
-        assert!(html.contains(&format!(
-            r#"id="act-test-{id}" aria-labelledby="act-test-{id} row-{id}" class="link-button">Test</button>"#
-        )));
         assert!(html.contains(&format!(
             r#"<span id="row-{id}">B246 listing provider</span>"#
         )));
@@ -313,5 +312,5 @@ fn every_positional_row_key_is_prefixed() {
                 .count();
         }
     }
-    assert!(prefixed >= 10, "{prefixed}");
+    assert!(prefixed >= 9, "{prefixed}");
 }

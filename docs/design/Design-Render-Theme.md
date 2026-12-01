@@ -193,7 +193,7 @@ unchanged, beside one more page template key:
 | Key | What it holds |
 |---|---|
 | `user_authenticated` | Whether the viewer is signed in. |
-| `user_name` | The signed-in viewer's account name (`users.name`, the name `/user/profile` shows). Set only when the viewer is signed in; an anonymous visitor's context has no `user_name` key at all, so test it with `is defined`. |
+| `user_name` | The name shown for the signed-in viewer: their display name when they set one, else their account name (`users.name`). Set only when the viewer is signed in; an anonymous visitor's context has no `user_name` key at all, so test it with `is defined`. |
 | `user_can_access_admin` | Whether the viewer may open `/admin`. |
 | `csrf_token` | The session's form token, for the logout form; signed-in only. |
 
@@ -203,8 +203,9 @@ unchanged, beside one more page template key:
 
 `user_name` is a key of its own and stays one: it is not a field of `viewer`. It
 comes from the user record the viewer was built from, so it costs no query, and it
-is the account name and nothing else; no other account field reaches a template
-this way. It is user input, so print it with autoescape on, never with `| safe`.
+is the name shown for the account and nothing else; no other account field
+reaches a template this way. It is user input, so print it with autoescape on,
+never with `| safe`.
 It is set wherever `user_authenticated` is, which is every page template rendered
 through `inject_site_context`; an item template gets neither.
 
@@ -218,7 +219,7 @@ print it:
 
 | Key | What it holds |
 |---|---|
-| `author.name` | The author's display name (`users.name`). A deleted account's content is reattributed to the kernel's anonymous sentinel account, which has its own row and its own name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
+| `author.name` | The name shown for the author: their display name when they set one, else their account name (`users.name`). A deleted account's content is reattributed to the kernel's anonymous sentinel account, which has its own row and its own name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
 | `author.url` | `/user/{id}`, present only when this viewer holds `access user profiles`. Absent — not an empty string — otherwise, and always absent for the anonymous sentinel: there is no profile to send a visitor to. |
 
 ```jinja
@@ -236,8 +237,67 @@ holds cost no query; the rest of the page's authors load in one query together
 `gather/row.html` and `gather/query--blog_listing.html`. A gather that defines its own include named
 `author` keeps it: the byline never replaces a key the gather already set. Only the display name and this
 access-checked URL ever reach either template: no mail address, no other
-`User` field, and no distinction between a login name and a display name (the
-kernel has one name, not two).
+`User` field, and no login name when a display name is set: `author.name` is
+always the one name to show a reader, never both.
+
+### Every Item Row and Search Result Carries `url`
+
+Every item row a gather returns, and every row `templates/search.html` lists,
+carries `url`: its URL alias when it has one, `/item/{id}` otherwise, already
+prefixed for the page's language. Both are resolved by the same helper,
+[`UrlAlias::canonical_urls_for_ids`], once for the whole page of rows or
+results, never one lookup per row. A theme must link `row.url` or
+`result.url` and never build `/item/{id}` itself: that address works, but it
+throws away the friendly one the site actually wants shown, and it leaves the
+language prefix for the template to get wrong. `id` stays on the row too, for
+a theme that needs it for something other than the link.
+
+### Gather Rows Carry Their Files
+
+An item row a gather returns carries `files` when one of its `File` fields
+names a file it may show, shaped like the item page's `referenced_files`:
+`{field_name: [{id, url, filename, mime, alt}]}`, so a teaser list prints an
+image and its alternative text with nothing but a template. The whole page
+of rows costs one query, however many rows and files it holds. A file is
+given to a row only when that row's item references it, and to an
+administrator: the row already passed item access, so this is a stricter
+form of the rule `/files/{path}` serves a file by. A translation that names a
+file its item does not reference shows no image to anyone else, for the same
+reason. A row with no such file has no `files` key, and a gather that
+defines its own `files` (a column or an include of that name) keeps it. The
+bare file id stays in `row.fields.<field>`.
+
+```jinja
+{% for row in rows %}
+  <article class="teaser">
+    {% set photo = row.files.field_photo | default(value=[]) | first %}
+    {% if photo %}
+      <img src="{{ photo.url }}" alt="{{ photo.alt | default(value='') }}">
+    {% endif %}
+    <h2><a href="{{ row.url }}">{{ row.title }}</a></h2>
+  </article>
+{% endfor %}
+```
+
+The field is read from `row.fields.<field>` when the gather selects the
+whole item (no `fields` list, the usual case), or from `row.<field>` when it
+projects `fields.<field>` on its own, unlabelled; such a gather must also
+project `id`. A row's type is its `type` column, else the gather's
+`item_type`.
+
+### Breadcrumbs
+
+An item page and a gather page get `breadcrumbs`, a list of `{path, title}`
+built from the address the page was asked at (an item asked for at
+`/item/{uuid}` uses its alias): `Home`, then each parent segment of that
+address that is a page the viewer may open (an item alias, a gather page
+reached through its alias, a plugin's page route), titled as that page is,
+then the page itself, which
+also carries `current: true`. A segment that is no page, or one the viewer may
+not see, is left out, so `/blog/2026/post` under a `/blog` page is
+`Home › Blog › Post`; every path already has the language prefix, and the
+front page has no trail. The kernel's `page.html` links every crumb but the
+last and marks the last `aria-current="page"`.
 
 ### Plugin Output on the Item Template
 
@@ -268,7 +328,7 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.id` | The comment's id. |
 | `comment.depth` | Thread depth, for indentation; absent on the single-comment pages. |
 | `comment.created` | Unix timestamp. |
-| `comment.author_name` | The author's account name, or absent for one the kernel could not look up. |
+| `comment.author_name` | The name shown for the author: their display name when they set one, else their account name, or absent for one the kernel could not look up. |
 | `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe` — the one field here that is the exception `body_html` already is for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
@@ -370,6 +430,28 @@ would list nothing.
 A tile with nothing it may show is left off the page, not drawn empty: when
 the viewer may not run the gather, silently; when the gather does not exist,
 the config is invalid or the query fails, with a warning naming the tile.
+
+### Search Form Tile
+
+**A search form tile** (`tile_type: search_form`, B343) is the site's own
+search box, built through the forms pipeline the same way the search page's
+own box is (`routes::search::search_form`, `admin_form::render_as`): a GET
+form that carries no CSRF token and saves nothing, so it needs no stored HTML
+and no text format at all. Its config is `label` and `placeholder`, the
+field's visible label and placeholder text, "Search" and "Search…" when
+either is blank or only spaces. Its `action` carries the viewer's language prefix
+(`i18n::request_language_prefix`), so a page read at `/it/...` posts to
+`/it/search`, not `/search`. Its form, field and button ids come from the
+tile's id (`search-form-{id}`, `search-form-{id}-q`, `search-form-{id}-op`;
+the names stay `q` and `op`), so two of these tiles on one page never share
+an id. It renders nothing on the
+search page itself, which already shows the same form (the same rule
+`user_login` tiles follow for the login page).
+
+This is the tile a site should use instead of pasting a search form's raw
+HTML into a `custom_html` tile. Every text format's sanitizer strips a form;
+`full_html` keeps a plain GET one (see `UPGRADING.md`), so migrated content
+still renders, but a new search box has no reason to go through HTML at all.
 
 ### Item Template Variables
 

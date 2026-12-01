@@ -294,7 +294,7 @@ Systematic mapping of Drupal 6 + CCK + Views subsystems to their Trovato equival
 | Menu tree hierarchy | Parent-child in MenuDefinition | Aligned |
 | Menu weight ordering | Weight field | Aligned |
 | Access callback / permission | Permission field per menu item | Aligned |
-| Breadcrumbs from menu | Not auto-generated from hierarchy | Partial |
+| Breadcrumbs from menu | Built from the page address, not the menu (each parent path that is a page) | Partial |
 | Custom menu links (admin-created) | Not implemented | Missing |
 | Primary / secondary links | Not implemented | Missing |
 | Local tasks (tabs) | Not implemented | Missing |
@@ -354,16 +354,15 @@ Systematic mapping of Drupal 6 + CCK + Views subsystems to their Trovato equival
 | `hook_cron` | `tap_cron` | Aligned |
 | `drupal_cron_run()` | `CronService::run()` | Aligned |
 | Cron key | `/cron/{key}` endpoint | Aligned |
-| `DrupalQueue` | `Queue` trait + `RedisQueue` | Aligned |
+| `DrupalQueue` | `plugin_queue` table, drained by cron or the resident queue runner | Aligned |
 | `hook_queue_info` | `tap_queue_info` | Aligned |
 | Queue worker | `tap_queue_worker` | Aligned |
 | Poor man's cron (on page request) | Not implemented (external scheduler) | Missing |
 | Distributed cron locking | Redis SET NX EX with heartbeat | Aligned |
 
 **Key files:**
-- `crates/kernel/src/cron/mod.rs` -- CronService, distributed locking
+- `crates/kernel/src/cron/mod.rs` -- CronService, distributed locking, plugin queue drain
 - `crates/kernel/src/cron/tasks.rs` -- task implementations
-- `crates/kernel/src/cron/queue.rs` -- Queue trait, RedisQueue
 
 ---
 
@@ -424,13 +423,25 @@ Systematic mapping of Drupal 6 + CCK + Views subsystems to their Trovato equival
 | Comment threading | Threaded display | Aligned |
 | Comment moderation | Admin moderation UI | Aligned |
 | Per-content-type comment settings | Plugin configuration | Aligned |
+| `node.comment` (per node override) | `item.comment_mode` (B239) | Aligned |
 | `hook_comment` | Plugin-handled | Aligned |
 | Comment subscriptions/notifications | Not implemented | Missing |
+
+D6's `node.comment` is per node, 0, 1 or 2; Trovato's `item.comment_mode`
+maps it directly, `NULL` being the row a site that never imported comments
+on a node holds:
+
+| D6 `node.comment` | Trovato `item.comment_mode` |
+|---|---|
+| 0 (disabled) | `hidden` |
+| 1 (read only) | `closed` |
+| 2 (read and write) | `open` |
 
 **Key files:**
 - `plugins/trovato_comments/` -- Comments WASM plugin (permissions, menu)
 - `crates/kernel/src/models/comment.rs` -- Comment model with `parent_id`, `depth`, recursive CTE for threaded listing
 - `crates/kernel/src/routes/comment.rs` -- comment CRUD routes
+- `crates/kernel/src/content/comment_settings.rs` -- the type's four settings and the item's override, resolved by `effective_mode`
 
 ---
 

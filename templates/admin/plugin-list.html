@@ -1,6 +1,10 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
 
+{#- The plugins (routes::plugin_admin): `plugins`, one row each. Every
+    enable and disable button belongs to `toggle_form`, one pipeline form for
+    the table, and posts its action as its name and the plugin as its value. -#}
+
 {% block page_title %}{{ t(s="Plugins") }}{% endblock page_title %}
 
 {% block content %}
@@ -45,9 +49,9 @@
                 <td class="operations">
                     {% if plugin.is_installed %}
                         {% if plugin.status == "Enabled" %}
-                        {{ list::row_button(action="/admin/plugins/toggle", text=t(s="Disable", ctx="row action"), id="act-disable-" ~ key, row_id="row-" ~ key, csrf_token=csrf_token, fields=["plugin_name", plugin.name, "action", "disable"]) }}
+                        {{ list::row_button(form=toggle_form_id, name="disable", value=plugin.name, text=t(s="Disable", ctx="row action"), id="act-disable-" ~ key, row_id="row-" ~ key) }}
                         {% else %}
-                        {{ list::row_button(action="/admin/plugins/toggle", text=t(s="Enable", ctx="row action"), id="act-enable-" ~ key, row_id="row-" ~ key, csrf_token=csrf_token, fields=["plugin_name", plugin.name, "action", "enable"]) }}
+                        {{ list::row_button(form=toggle_form_id, name="enable", value=plugin.name, text=t(s="Enable", ctx="row action"), id="act-enable-" ~ key, row_id="row-" ~ key) }}
                         {% endif %}
                     {% else %}
                     <span class="plugin-install-hint operations__note">{{ t(s="Use CLI to install") }}</span>
@@ -58,6 +62,7 @@
         </tbody>
     </table>
 </div>
+{{ toggle_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% else %}
 <div class="empty-state"><p>{{ t(s="No plugins found.") }}</p></div>
 {% endif %}

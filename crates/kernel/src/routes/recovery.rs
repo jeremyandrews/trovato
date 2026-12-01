@@ -14,6 +14,9 @@
 //!                                (so cycle_id fires) and burn the nonce
 //! ```
 //!
+//! Every step is a POST from the recovery page and checks its `X-CSRF-Token`
+//! header (`recovery_csrf`); each answer carries the next token.
+//!
 //! # Why a plugin cannot skip a step
 //!
 //! Each transition is gated on kernel state a plugin never sees: the flow nonce
@@ -30,6 +33,7 @@
 //! blocked one, and is rate-limited per-IP before it looks anything up. What the
 //! method chooser reveals, it reveals only *after* the kernel's own gate.
 
+use super::flash;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -87,7 +91,7 @@ pub async fn active_recovery_path_count(state: &AppState, user: &crate::models::
         flow_id: Uuid::new_v4().to_string(),
         account: crate::recovery::RecoveryAccount {
             user_id: user.id,
-            email_present: !user.mail.trim().is_empty(),
+            email_present: user.mail_address().is_some(),
         },
         locale: None,
     };
@@ -217,11 +221,11 @@ async fn notify(state: &AppState, user_id: Uuid, subject: &str, body: &str) {
     let Ok(Some(user)) = crate::models::User::find_by_id(state.db(), user_id).await else {
         return;
     };
-    if user.mail.trim().is_empty() {
+    let Some(address) = user.mail_address() else {
         return;
-    }
+    };
     let message =
-        crate::services::email::NewMail::account("recovery_notice", &user.mail, subject, body);
+        crate::services::email::NewMail::account("recovery_notice", address, subject, body);
     if let Err(e) = email_service.queue_now(message).await {
         warn!(error = %e, "failed to queue a recovery notification");
     }
@@ -229,20 +233,105 @@ async fn notify(state: &AppState, user_id: Uuid, subject: &str, body: &str) {
 
 // ─── The flow ────────────────────────────────────────────────────────────────
 
+/// The first step's form, `user_recover`: which account. `account-recover.js`
+/// takes its submission and posts the JSON steps; without script it posts
+/// to `POST /user/recover`.
+fn build_identify_form() -> crate::form::Form {
+    use crate::form::{Form, FormElement};
+    Form::new("user_recover")
+        .action("/user/recover")
+        .element(
+            "identifier",
+            FormElement::textfield()
+                .title("Username or email")
+                .required()
+                .attribute("autofocus", "autofocus")
+                .attribute("autocomplete", "username")
+                .weight(0),
+        )
+        .element("start", FormElement::submit("Continue").weight(100))
+}
+
 /// `GET /user/recover` — the recovery entry page.
 async fn recover_page(State(state): State<AppState>, session: Session) -> Response {
-    let csrf_token = crate::form::csrf::generate_csrf_token(&session).await;
+    render_recover_page(&state, &session, &[], false).await
+}
+
+/// The recovery page, its first form showing `errors`. `needs_script` says
+/// the form was posted without script, which the rest of the flow needs.
+async fn render_recover_page(
+    state: &AppState,
+    session: &Session,
+    errors: &[crate::form::ValidationError],
+    needs_script: bool,
+) -> Response {
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    let form =
+        match super::admin_form::render_as(state, session, &viewer, build_identify_form(), errors)
+            .await
+        {
+            Ok(html) => html,
+            Err(refusal) => return refusal,
+        };
+    // The token the page's script sends in `X-CSRF-Token` for its first step;
+    // each answer carries the next.
+    let csrf_token = crate::form::csrf::generate_csrf_token(session).await;
     let mut context = tera::Context::new();
     context.insert("csrf_token", &csrf_token);
-    crate::routes::helpers::inject_site_context(&state, &session, &mut context, "/user/recover")
-        .await;
+    context.insert("identify_form", &form);
+    context.insert("needs_script", &needs_script);
+    context.insert(
+        "password_min_length",
+        &crate::routes::helpers::password_minlength(state).await,
+    );
+    crate::routes::helpers::inject_site_context_for(
+        state,
+        session,
+        &viewer,
+        &mut context,
+        "/user/recover",
+    )
+    .await;
 
+    let status = if errors.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
     match state.theme().tera().render("user/recover.html", &context) {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => (status, Html(html)).into_response(),
         Err(e) => {
             tracing::error!(error = %e, "failed to render the recovery page");
             render_server_error("Could not render the recovery page.")
         }
+    }
+}
+
+/// `POST /user/recover` — the first form, posted without script.
+///
+/// Checked through the forms pipeline like any form. The flow itself is the
+/// JSON steps the page's script drives, so nothing is started here: the page
+/// comes back saying so.
+async fn recover_submit(
+    State(state): State<AppState>,
+    session: Session,
+    axum::Form(pairs): axum::Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = crate::content::submission::PostedForm(pairs);
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    match super::admin_form::check_as(
+        &state,
+        &session,
+        &viewer,
+        &posted,
+        "user_recover",
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(_) => render_recover_page(&state, &session, &[], true).await,
+        Err(Err(refusal)) => refusal,
+        Err(Ok(errors)) => render_recover_page(&state, &session, &errors, false).await,
     }
 }
 
@@ -330,7 +419,7 @@ async fn recover_start(
     }
 
     let now = chrono::Utc::now().timestamp();
-    let email_present = !user.mail.trim().is_empty();
+    let email_present = user.mail_address().is_some();
     let flow = match state
         .recovery_flows()
         .start(user.id, email_present, now)
@@ -694,7 +783,7 @@ async fn recover_reset(
         .into_response();
     }
 
-    if let Err(message) = validate_password(&body.new_password) {
+    if let Err(message) = validate_password(&state, &body.new_password).await {
         return crate::error::AppError::with_status(StatusCode::BAD_REQUEST, message)
             .into_response();
     }
@@ -724,9 +813,23 @@ async fn recover_reset(
             crate::tap::UserContext::authenticated(grant.user_id, vec![])
         }
     };
+    // The recovery's stored change is this password: `recovery.completed`
+    // commits with it and its `password.changed`, or none of them happens.
+    let completed = SecurityEvent::new(SecurityEventKind::RecoveryCompleted)
+        .user(grant.user_id)
+        .subject(&grant.flow_id)
+        .ip(ip)
+        .user_agent(ua)
+        .detail("granted", "scoped_credential_reset");
     match state
         .users()
-        .update_password(grant.user_id, &body.new_password, &user_ctx, "recovery")
+        .update_password_recorded(
+            grant.user_id,
+            &body.new_password,
+            &user_ctx,
+            "recovery",
+            vec![completed],
+        )
         .await
     {
         Ok(true) => {}
@@ -771,17 +874,6 @@ async fn recover_reset(
     }
 
     info!(user_id = %grant.user_id, "recovery completed");
-    state
-        .security_audit()
-        .emit(
-            SecurityEvent::new(SecurityEventKind::RecoveryCompleted)
-                .user(grant.user_id)
-                .subject(&grant.flow_id)
-                .ip(ip)
-                .user_agent(ua)
-                .detail("granted", "scoped_credential_reset"),
-        )
-        .await;
 
     notify(
         &state,
@@ -843,13 +935,77 @@ pub struct RecoveryConfigRequest {
     pub codes_enabled: bool,
 }
 
+/// The admin recovery settings form.
+const ADMIN_RECOVERY_FORM_ID: &str = "admin_recovery_form";
+
+/// The admin recovery settings form, showing the two switches as stored.
+/// Without SMTP the emailed code's switch is shown disabled; a disabled
+/// checkbox is not sent, so its value travels in a hidden field and saving
+/// the form cannot switch the path off by accident. `effect` is the
+/// translated sentence above the button saying what saving changes.
+fn admin_recovery_form(
+    email_enabled: bool,
+    codes_enabled: bool,
+    smtp_configured: bool,
+    effect: String,
+) -> crate::form::Form {
+    use crate::form::FormElement;
+
+    let mut email = FormElement::checkbox()
+        .title("Emailed recovery code")
+        .default_value(email_enabled)
+        .weight(0);
+    email = if smtp_configured {
+        email.description("Sends a one-time code to the address on the account. Phishable.")
+    } else {
+        email
+            .description(
+                "SMTP is not configured, so this path is inert regardless of this setting.",
+            )
+            .disabled()
+    };
+    let mut paths = FormElement::fieldset()
+        .title("Recovery paths offered")
+        .weight(0)
+        .child("email_enabled", email)
+        .child(
+            "codes_enabled",
+            FormElement::checkbox()
+                .title("Saved recovery codes")
+                .description("Users generate codes and keep them. No email, no second device.")
+                .default_value(codes_enabled)
+                .weight(2),
+        );
+    if !smtp_configured && email_enabled {
+        paths = paths.child(
+            "email_enabled_kept",
+            FormElement::markup(r#"<input type="hidden" name="email_enabled" value="1">"#)
+                .weight(1),
+        );
+    }
+    crate::form::Form::new(ADMIN_RECOVERY_FORM_ID)
+        .action("/admin/recovery")
+        .attribute("class", "admin-card")
+        .element("paths", paths)
+        .element("effect", FormElement::markup(effect).weight(1))
+        .element(
+            "op",
+            FormElement::submit("Save recovery settings").weight(10),
+        )
+}
+
 /// `GET /admin/recovery` — the recovery configuration page.
 async fn admin_recovery_page(State(state): State<AppState>, session: Session) -> Response {
-    if let Err(resp) =
-        crate::routes::helpers::require_permission(&state, &session, "administer users").await
+    let user = match crate::routes::helpers::require_permission(
+        &state,
+        &session,
+        "administer users",
+    )
+    .await
     {
-        return resp;
-    }
+        Ok(user) => user,
+        Err(resp) => return resp,
+    };
 
     let email_enabled = crate::models::SiteConfig::get(
         state.db(),
@@ -870,37 +1026,41 @@ async fn admin_recovery_page(State(state): State<AppState>, session: Session) ->
     .and_then(|v| v.as_bool())
     .unwrap_or(true);
 
-    let csrf_token = crate::form::csrf::generate_csrf_token(&session).await;
-    let mut context = tera::Context::new();
-    context.insert("csrf_token", &csrf_token);
-    let flash: Option<String> = session.remove(RECOVERY_FLASH).await.ok().flatten();
-    context.insert("flash", &flash);
-    context.insert("path", "/admin/recovery");
-    context.insert("email_enabled", &email_enabled);
-    context.insert("codes_enabled", &codes_enabled);
-    // An admin needs to know that email recovery is the weakest link, at the
-    // moment they are deciding whether to leave it on.
-    context.insert("smtp_configured", &state.email().is_some());
     // In the admin shell, like every other admin page: it used to render into
     // the front end `page.html`, with no sidebar and no admin styles.
     let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    let text = super::admin_nav::AdminText::for_page(&state, &viewer, "/admin/recovery").await;
+    let effect = format!(
+        r#"<p class="form__effect"><strong class="form__effect-label">{}</strong> {}</p>"#,
+        text.html("What this changes:", &[]),
+        text.html(
+            "which ways back into an account the sign-in page offers to everyone who has lost access.",
+            &[]
+        )
+    );
+    // An admin needs to know that email recovery is the weakest link, at the
+    // moment they are deciding whether to leave it on.
+    let form = admin_recovery_form(
+        email_enabled,
+        codes_enabled,
+        state.email().is_some(),
+        effect,
+    );
+    let form_html = match super::admin_form::render(&state, &session, &user, form, &[]).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("form", &form_html);
+    // For the admin layout's `csrf-token` meta tag, which a script saving
+    // the JSON body sends back in `X-CSRF-Token`; the form carries its own.
+    context.insert(
+        "csrf_token",
+        &crate::form::csrf::generate_csrf_token(&session).await,
+    );
+    context.insert("path", "/admin/recovery");
     crate::routes::helpers::render_admin_template(&state, &viewer, "admin/recovery.html", context)
         .await
-}
-
-/// Session key for the saved message.
-const RECOVERY_FLASH: &str = "admin_recovery_flash";
-
-/// The form the page posts with JavaScript off: an unchecked checkbox is
-/// absent, so both fields are optional.
-#[derive(Deserialize)]
-struct RecoveryConfigForm {
-    #[serde(rename = "_token", default)]
-    token: String,
-    #[serde(default)]
-    email_enabled: Option<String>,
-    #[serde(default)]
-    codes_enabled: Option<String>,
 }
 
 /// `POST /admin/recovery` — save the recovery configuration: an ordinary
@@ -948,59 +1108,49 @@ async fn admin_recovery_save(
     }
 }
 
-/// The form half of [`admin_recovery_save`]: the HTML permission and CSRF
+/// The form half of [`admin_recovery_save`]: the permission and the pipeline
 /// checks every admin form makes, then a redirect back with a message.
 async fn admin_recovery_save_form(state: &AppState, session: &Session, body: &[u8]) -> Response {
-    if let Err(refusal) =
-        crate::routes::helpers::require_permission(state, session, "administer users").await
+    let user = match crate::routes::helpers::require_permission(state, session, "administer users")
+        .await
     {
-        return refusal;
-    }
-    // Parsed by axum's own form extractor, so the encoding rules are the
-    // ones every other admin form is read with. The method must be POST:
-    // for any other the extractor reads the query string, not the body.
-    let request = axum::http::Request::builder()
-        .method(axum::http::Method::POST)
-        .header(
-            axum::http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(axum::body::Body::from(body.to_vec()));
-    let parsed = match request {
-        Ok(request) => {
-            <axum::Form<RecoveryConfigForm> as axum::extract::FromRequest<()>>::from_request(
-                request,
-                &(),
-            )
-            .await
-            .ok()
-        }
-        Err(_) => None,
+        Ok(user) => user,
+        Err(refusal) => return refusal,
     };
-    let Some(axum::Form(form)) = parsed else {
-        return crate::routes::helpers::render_error(
-            "The form could not be read. Please try again.",
-        );
+    let posted = crate::content::submission::PostedForm(
+        url::form_urlencoded::parse(body).into_owned().collect(),
+    );
+    let form_state = match super::admin_form::check(
+        state,
+        session,
+        &user,
+        &posted,
+        ADMIN_RECOVERY_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return super::admin_form::refused(&errors),
+        Err(Err(refusal)) => return refusal,
     };
-    if let Err(refusal) = crate::routes::helpers::require_csrf(session, &form.token).await {
-        return refusal;
-    }
     if save_recovery_config(
         state,
-        form.email_enabled.is_some(),
-        form.codes_enabled.is_some(),
+        posted.contains("email_enabled"),
+        posted.contains("codes_enabled"),
     )
     .await
     .is_err()
     {
         return render_server_error("Could not save the recovery settings.");
     }
-    if let Err(e) = session
-        .insert(RECOVERY_FLASH, "The recovery settings were saved.")
-        .await
-    {
-        warn!(error = %e, "failed to set the recovery settings message");
-    }
+    super::admin_form::submitted(state, &user, &form_state, &posted).await;
+    flash::set(
+        session,
+        flash::Level::Status,
+        "The recovery settings were saved.",
+    )
+    .await;
     axum::response::Redirect::to("/admin/recovery").into_response()
 }
 
@@ -1020,14 +1170,35 @@ async fn save_recovery_config(state: &AppState, email: bool, codes: bool) -> Res
     Ok(())
 }
 
+/// The CSRF gate on the four steps of the flow.
+///
+/// `GET /user/recover` mints a token and the page posts each step with it in
+/// `X-CSRF-Token`. Tokens are single use: every answer past the gate, a
+/// refusal included, carries the next one in the same header (the shared
+/// check does it, `form::csrf::scope_request`), and the page takes it for its
+/// next step.
+async fn recovery_csrf(
+    session: Session,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(refusal) = require_csrf_header(&session, request.headers()).await {
+        return refusal.into_response();
+    }
+    next.run(request).await
+}
+
 /// The recovery router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/user/recover", get(recover_page))
+    let steps = Router::new()
         .route("/user/recover/start", post(recover_start))
         .route("/user/recover/choose", post(recover_choose))
         .route("/user/recover/verify", post(recover_verify))
         .route("/user/recover/reset", post(recover_reset))
+        .route_layer(axum::middleware::from_fn(recovery_csrf));
+    Router::new()
+        .route("/user/recover", get(recover_page).post(recover_submit))
+        .merge(steps)
         .route(
             "/user/recovery-codes/generate",
             post(generate_recovery_codes),

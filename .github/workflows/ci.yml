@@ -348,6 +348,12 @@ jobs:
           echo "PAGEFIND_BIN=$RUNNER_TEMP/pagefind" >> "$GITHUB_ENV"
           echo "TROVATO_REQUIRE_PAGEFIND_CLI=1" >> "$GITHUB_ENV"
 
+      # The S3 file storage tests (BG16) run against a throwaway MinIO with
+      # random credentials made by the script; they fail, not skip, under CI
+      # when it is missing.
+      - name: Start MinIO for the S3 storage tests
+        run: ./scripts/ci-start-minio.sh
+
       - name: Run integration tests (shard ${{ matrix.shard }}/3)
         env:
           SHARD: ${{ matrix.shard }}
@@ -645,6 +651,9 @@ jobs:
       # request that builds them any other way (B235).
       - name: Build WASM plugins
         run: ./scripts/ci-build-plugins.sh
+
+      - name: Start MinIO for the S3 storage tests
+        run: ./scripts/ci-start-minio.sh
 
       # The same split as the Test job, in one database: the unit tests under
       # nextest, one process each and in parallel; the integration targets
@@ -1335,6 +1344,34 @@ jobs:
           tar xzf kubeconform-linux-amd64.tar.gz kubeconform
       - name: Validate
         run: '"$RUNNER_TEMP/kubeconform" -strict -summary deploy/kubernetes/'
+
+  # deploy/aws (BG16): tofu fmt and validate, tflint, trivy config with zero
+  # findings, the rendered EKS manifests through kubeconform, shellcheck, no
+  # static AWS key in a workflow, pinned base images. Nothing is planned or
+  # applied, and the job has no AWS credentials at all.
+  infrastructure:
+    name: Infrastructure
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install OpenTofu and kubeconform
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSLO https://github.com/opentofu/opentofu/releases/download/v1.13.10/tofu_1.13.10_linux_amd64.tar.gz
+          echo "f606b6117ee03177374806d56d580bde7b512aff69f86d2b9f3148dced4ca375  tofu_1.13.10_linux_amd64.tar.gz" | sha256sum -c
+          tar xzf tofu_1.13.10_linux_amd64.tar.gz tofu
+          curl -sSLO https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          echo "95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73  kubeconform-linux-amd64.tar.gz" | sha256sum -c
+          tar xzf kubeconform-linux-amd64.tar.gz kubeconform
+      - name: Check
+        env:
+          TOFU: ${{ runner.temp }}/tofu
+          KUBECONFORM: ${{ runner.temp }}/kubeconform
+          # tflint downloads its AWS ruleset from GitHub releases.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/ci-infra-check.sh
 
   changelog:
     name: Changelog Fragment

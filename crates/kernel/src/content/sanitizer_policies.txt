@@ -1,0 +1,431 @@
+# What each of the kernel's HTML sanitizers keeps (B85b).
+#
+# One section per caller, as it was before the sanitizers were folded onto
+# FilterPipeline's named policies. Each line is a probed tag the caller keeps,
+# then the probed attributes it keeps on it (see `sanitizer_probe` in
+# filter.rs). A caller whose section is empty keeps no tag at all.
+#
+# `responsive_image`'s alt used ammonia's defaults too; it is not here because
+# that was the bug B85b fixed: an alt is text, escaped for its attribute.
+#
+# The test `every_caller_keeps_what_it_kept` fails when a policy changes. If
+# the change is meant, update the section and say why in the commit.
+=== filtered_html
+a: href lang rel=noopener noreferrer target title
+b: lang title
+blockquote: lang title
+br: lang title
+code: lang title
+em: lang title
+h1: lang title
+h2: lang title
+h3: lang title
+h4: lang title
+h5: lang title
+h6: lang title
+hr: lang title
+i: lang title
+img: alt height lang src title width
+li: lang title
+ol: lang title
+p: lang title
+pre: lang title
+s: lang title
+strong: lang title
+table: lang title
+tbody: lang title
+td: colspan lang rowspan title
+th: colspan lang rowspan title
+thead: lang title
+tr: lang title
+u: lang title
+ul: lang title
+=== trusted_html
+a: class=c language-rust align-left footnote-reference href id=fn-1 lang name rel=noopener noreferrer style=color:red target title
+abbr: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+acronym: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+area: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+article: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+aside: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+b: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+bdi: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+bdo: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+blockquote: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+br: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+button: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+caption: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+center: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+cite: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+code: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+colgroup: align class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+data: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+dd: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+del: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+details: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+dfn: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+div: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+dl: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+dt: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+em: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+fieldset: aria-label class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+figcaption: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+figure: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+font: class=c language-rust align-left footnote-reference color face id=fn-1 lang size style=color:red title
+footer: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+form: action aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang method=dialog role style=color:red title
+h1: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+h2: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+h3: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+h4: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+h5: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+h6: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+header: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+hgroup: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+hr: align class=c language-rust align-left footnote-reference id=fn-1 lang size style=color:red title width
+i: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+img: align alt border class=c language-rust align-left footnote-reference height hspace id=fn-1 lang src style=color:red title vspace width
+input: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang name size style=color:red title type=checkbox
+ins: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+kbd: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+label: aria-label class=c language-rust align-left footnote-reference for id=fn-1 lang style=color:red title
+li: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+map: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+mark: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+nav: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+ol: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+p: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+pre: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+q: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+rp: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+rt: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+rtc: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+ruby: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+s: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+samp: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+select: aria-label class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+small: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+span: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+strike: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+strong: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+sub: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+summary: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+sup: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+table: align bgcolor border cellpadding cellspacing class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title width
+tbody: align class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+td: align bgcolor class=c language-rust align-left footnote-reference colspan height id=fn-1 lang nowrap rowspan style=color:red title valign width
+th: align bgcolor class=c language-rust align-left footnote-reference colspan height id=fn-1 lang nowrap rowspan style=color:red title valign width
+thead: align class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+time: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+tr: align class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+tt: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+u: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+ul: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+var: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+wbr: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+=== page_builder
+a: aria-label class=c language-rust align-left footnote-reference href lang rel=noopener noreferrer role target title
+abbr: aria-label class=c language-rust align-left footnote-reference lang role title
+acronym: aria-label class=c language-rust align-left footnote-reference lang role title
+area: aria-label class=c language-rust align-left footnote-reference lang role title
+article: aria-label class=c language-rust align-left footnote-reference lang role title
+aside: aria-label class=c language-rust align-left footnote-reference lang role title
+b: aria-label class=c language-rust align-left footnote-reference lang role title
+bdi: aria-label class=c language-rust align-left footnote-reference lang role title
+bdo: aria-label class=c language-rust align-left footnote-reference lang role title
+blockquote: aria-label cite class=c language-rust align-left footnote-reference lang role title
+br: aria-label class=c language-rust align-left footnote-reference lang role title
+caption: aria-label class=c language-rust align-left footnote-reference lang role title
+center: aria-label class=c language-rust align-left footnote-reference lang role title
+cite: aria-label class=c language-rust align-left footnote-reference lang role title
+code: aria-label class=c language-rust align-left footnote-reference lang role title
+colgroup: align aria-label class=c language-rust align-left footnote-reference lang role title
+data: aria-label class=c language-rust align-left footnote-reference lang role title
+dd: aria-label class=c language-rust align-left footnote-reference lang role title
+del: aria-label cite class=c language-rust align-left footnote-reference lang role title
+details: aria-label class=c language-rust align-left footnote-reference lang name role title
+dfn: aria-label class=c language-rust align-left footnote-reference lang role title
+div: aria-label class=c language-rust align-left footnote-reference lang role title
+dl: aria-label class=c language-rust align-left footnote-reference lang role title
+dt: aria-label class=c language-rust align-left footnote-reference lang role title
+em: aria-label class=c language-rust align-left footnote-reference lang role title
+figcaption: aria-label class=c language-rust align-left footnote-reference lang role title
+figure: aria-label class=c language-rust align-left footnote-reference lang role title
+footer: aria-label class=c language-rust align-left footnote-reference lang role title
+h1: aria-label class=c language-rust align-left footnote-reference lang role title
+h2: aria-label class=c language-rust align-left footnote-reference lang role title
+h3: aria-label class=c language-rust align-left footnote-reference lang role title
+h4: aria-label class=c language-rust align-left footnote-reference lang role title
+h5: aria-label class=c language-rust align-left footnote-reference lang role title
+h6: aria-label class=c language-rust align-left footnote-reference lang role title
+header: aria-label class=c language-rust align-left footnote-reference lang role title
+hgroup: aria-label class=c language-rust align-left footnote-reference lang role title
+hr: align aria-label class=c language-rust align-left footnote-reference lang role size title width
+i: aria-label class=c language-rust align-left footnote-reference lang role title
+iframe: allow allowfullscreen aria-label class=c language-rust align-left footnote-reference frameborder lang loading role src title
+img: align alt aria-label class=c language-rust align-left footnote-reference height lang loading role src title width
+ins: aria-label cite class=c language-rust align-left footnote-reference lang role title
+kbd: aria-label class=c language-rust align-left footnote-reference lang role title
+li: aria-label class=c language-rust align-left footnote-reference lang role title
+map: aria-label class=c language-rust align-left footnote-reference lang role title
+mark: aria-label class=c language-rust align-left footnote-reference lang role title
+nav: aria-label class=c language-rust align-left footnote-reference lang role title
+ol: aria-label class=c language-rust align-left footnote-reference lang role title
+p: aria-label class=c language-rust align-left footnote-reference lang role title
+pre: aria-label class=c language-rust align-left footnote-reference lang role title
+q: aria-label cite class=c language-rust align-left footnote-reference lang role title
+rp: aria-label class=c language-rust align-left footnote-reference lang role title
+rt: aria-label class=c language-rust align-left footnote-reference lang role title
+rtc: aria-label class=c language-rust align-left footnote-reference lang role title
+ruby: aria-label class=c language-rust align-left footnote-reference lang role title
+s: aria-label class=c language-rust align-left footnote-reference lang role title
+samp: aria-label class=c language-rust align-left footnote-reference lang role title
+section: aria-label class=c language-rust align-left footnote-reference lang role title
+small: aria-label class=c language-rust align-left footnote-reference lang role title
+span: aria-label class=c language-rust align-left footnote-reference lang role title
+strike: aria-label class=c language-rust align-left footnote-reference lang role title
+strong: aria-label class=c language-rust align-left footnote-reference lang role title
+sub: aria-label class=c language-rust align-left footnote-reference lang role title
+summary: aria-label class=c language-rust align-left footnote-reference lang role title
+sup: aria-label class=c language-rust align-left footnote-reference lang role title
+table: align aria-label class=c language-rust align-left footnote-reference lang role title
+tbody: align aria-label class=c language-rust align-left footnote-reference lang role title
+td: align aria-label class=c language-rust align-left footnote-reference colspan lang role rowspan title
+th: align aria-label class=c language-rust align-left footnote-reference colspan lang role rowspan title
+thead: align aria-label class=c language-rust align-left footnote-reference lang role title
+time: aria-label class=c language-rust align-left footnote-reference lang role title
+tr: align aria-label class=c language-rust align-left footnote-reference lang role title
+tt: aria-label class=c language-rust align-left footnote-reference lang role title
+u: aria-label class=c language-rust align-left footnote-reference lang role title
+ul: aria-label class=c language-rust align-left footnote-reference lang role title
+var: aria-label class=c language-rust align-left footnote-reference lang role title
+wbr: aria-label class=c language-rust align-left footnote-reference lang role title
+=== markdown
+a: href lang rel=noopener noreferrer title
+abbr: lang title
+acronym: lang title
+area: lang title
+article: lang title
+aside: lang title
+b: lang title
+bdi: lang title
+bdo: lang title
+blockquote: cite lang title
+br: lang title
+caption: lang title
+center: lang title
+cite: lang title
+code: class=language-rust lang title
+colgroup: align lang title
+data: lang title
+dd: lang title
+del: cite lang title
+details: lang title
+dfn: lang title
+div: id=fn-1 lang title
+dl: lang title
+dt: lang title
+em: lang title
+figcaption: lang title
+figure: lang title
+footer: lang title
+h1: lang title
+h2: lang title
+h3: lang title
+h4: lang title
+h5: lang title
+h6: lang title
+header: lang title
+hgroup: lang title
+hr: align lang size title width
+i: lang title
+img: align alt height lang src title width
+input: checked disabled lang title type=checkbox
+ins: cite lang title
+kbd: lang title
+li: lang title
+map: lang title
+mark: lang title
+nav: lang title
+ol: lang title
+p: lang title
+pre: class=language-rust lang title
+q: cite lang title
+rp: lang title
+rt: lang title
+rtc: lang title
+ruby: lang title
+s: lang title
+samp: lang title
+small: lang title
+span: lang title
+strike: lang title
+strong: lang title
+sub: lang title
+summary: lang title
+sup: class=footnote-reference lang title
+table: align lang title
+tbody: align lang title
+td: align class=align-left colspan lang rowspan title
+th: align class=align-left colspan lang rowspan title
+thead: align lang title
+time: lang title
+tr: align lang title
+tt: lang title
+u: lang title
+ul: lang title
+var: lang title
+wbr: lang title
+=== block_render
+a: href lang rel=noopener noreferrer title
+abbr: lang title
+acronym: lang title
+area: lang title
+article: lang title
+aside: lang title
+b: lang title
+bdi: lang title
+bdo: lang title
+blockquote: cite lang title
+br: lang title
+caption: lang title
+center: lang title
+cite: lang title
+code: lang title
+colgroup: align lang title
+data: lang title
+dd: lang title
+del: cite lang title
+details: lang title
+dfn: lang title
+div: lang title
+dl: lang title
+dt: lang title
+em: lang title
+figcaption: lang title
+figure: lang title
+footer: lang title
+h1: lang title
+h2: lang title
+h3: lang title
+h4: lang title
+h5: lang title
+h6: lang title
+header: lang title
+hgroup: lang title
+hr: align lang size title width
+i: lang title
+img: align alt height lang src title width
+ins: cite lang title
+kbd: lang title
+li: lang title
+map: lang title
+mark: lang title
+nav: lang title
+ol: lang title
+p: lang title
+pre: lang title
+q: cite lang title
+rp: lang title
+rt: lang title
+rtc: lang title
+ruby: lang title
+s: lang title
+samp: lang title
+small: lang title
+span: lang title
+strike: lang title
+strong: lang title
+sub: lang title
+summary: lang title
+sup: lang title
+table: align lang title
+tbody: align lang title
+td: align colspan lang rowspan title
+th: align colspan lang rowspan title
+thead: align lang title
+time: lang title
+tr: align lang title
+tt: lang title
+u: lang title
+ul: lang title
+var: lang title
+wbr: lang title
+=== block_types
+a: href lang rel=noopener noreferrer title
+abbr: lang title
+acronym: lang title
+area: lang title
+article: lang title
+aside: lang title
+b: lang title
+bdi: lang title
+bdo: lang title
+blockquote: cite lang title
+br: lang title
+caption: lang title
+center: lang title
+cite: lang title
+code: lang title
+colgroup: align lang title
+data: lang title
+dd: lang title
+del: cite lang title
+details: lang title
+dfn: lang title
+div: lang title
+dl: lang title
+dt: lang title
+em: lang title
+figcaption: lang title
+figure: lang title
+footer: lang title
+h1: lang title
+h2: lang title
+h3: lang title
+h4: lang title
+h5: lang title
+h6: lang title
+header: lang title
+hgroup: lang title
+hr: align lang size title width
+i: lang title
+img: align alt height lang src title width
+ins: cite lang title
+kbd: lang title
+li: lang title
+map: lang title
+mark: lang title
+nav: lang title
+ol: lang title
+p: lang title
+pre: lang title
+q: cite lang title
+rp: lang title
+rt: lang title
+rtc: lang title
+ruby: lang title
+s: lang title
+samp: lang title
+small: lang title
+span: lang title
+strike: lang title
+strong: lang title
+sub: lang title
+summary: lang title
+sup: lang title
+table: align lang title
+tbody: align lang title
+td: align colspan lang rowspan title
+th: align colspan lang rowspan title
+thead: align lang title
+time: lang title
+tr: align lang title
+tt: lang title
+u: lang title
+ul: lang title
+var: lang title
+wbr: lang title
+=== strip_html
+
+=== ai_chat
+

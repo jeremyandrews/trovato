@@ -281,8 +281,10 @@ pub fn context_from_permissions(
         UserContext::authenticated(user.id, permissions)
     };
     // The account name rides on the user record already loaded, so a page can
-    // say who is signed in without a query of its own.
-    ctx.with_name(user.name.clone())
+    // say who is signed in without a query of its own. The name shown to the
+    // user is the same one shown to readers: display name when set, else the
+    // login name.
+    ctx.with_name(user.shown_name().to_string())
 }
 
 #[cfg(test)]
@@ -297,6 +299,7 @@ mod tests {
             name: "u".to_string(),
             pass: String::new(),
             mail: "u@example.com".to_string(),
+            display_name: String::new(),
             is_admin,
             created: chrono::Utc::now(),
             access: None,
@@ -309,6 +312,7 @@ mod tests {
             consent_date: None,
             consent_version: None,
             data_retention_days: None,
+            pass_changed: None,
         }
     }
 

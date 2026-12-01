@@ -50,6 +50,16 @@ Content-Type: application/json
 The `Set-Cookie` header contains the session ID. Include `credentials: "include"`
 in fetch requests to send it cross-origin (requires specific CORS origins).
 
+### CSRF Tokens
+
+A request signed in by session cookie that changes something (any method but
+`GET` and `HEAD`) carries a CSRF token in an `X-CSRF-Token` header. A page gives
+its scripts one in `<meta name="csrf-token">`. Tokens are single use, so every
+answer to a request whose header token was accepted, an error answer included,
+carries the next one in its own `X-CSRF-Token` header; send that one next.
+`Trovato.fetch` in `static/js/trovato.js` does both. A request authenticated by
+a bearer token needs no CSRF token.
+
 ### Bearer Tokens
 
 For external frontends, Bearer tokens avoid cookie/CORS complexity.
@@ -320,6 +330,9 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 The one JSON search: `/api/search` is its deprecated alias. An empty `q`
 answers an empty page.
 
+Needs `search content` and `access content`; what it returns and counts is in
+[admin-permissions.md](admin-permissions.md#search).
+
 **Response (200):**
 ```json
 {
@@ -441,6 +454,41 @@ same rules, and a definition that breaks them is refused before any SQL runs.
   whatever it names them as.
 - A field, filter or sort may not name a column called `pass`, `password`,
   `secret` or `token`, or one ending in `_hash`, `_secret` or `_token`.
+
+### Filters that use the page
+
+A filter's `value` is usually a fixed number, string, boolean, UUID or list,
+compared against as written. It can instead name something read off the page
+at query time (`ContextualValue`, `crates/kernel/src/gather/types.rs`):
+
+| Reads                                  | JSON spelling                             |
+|-----------------------------------------|--------------------------------------------|
+| The signed-in viewer's id (or anonymous) | `"current_user"`                           |
+| The current Unix timestamp              | `"current_time"`                           |
+| Today's date, `YYYY-MM-DD`              | `"current_date"`                           |
+| A URL query-string argument              | `{"url_arg": "cat"}`                       |
+| The id of the item the page shows       | `"current_item"`                           |
+| A field of the item the page shows       | `{"current_item_field": "tags"}` (also written `"current_item.fields.tags"`) |
+
+`current_item`/`current_item_field` resolve against the item a page is
+showing (an item view, most often), which a tile placed in its sidebar can
+read without a copy per item:
+
+- **Other articles.** `{"field": "id", "operator": "not_equals", "value": "current_item"}`
+  lists every other article, never the one shown.
+- **Related by tag.** `{"field": "fields.tags", "operator": "has_any_tag", "value": {"current_item_field": "tags"}}`
+  lists items sharing one of the shown item's tags. Combine it with the
+  `not_equals` filter above to drop the item itself from its own "related"
+  list.
+
+A gather naming `current_item`/`current_item_field` on a page with no item in
+view (a gather's own listing, the front page) is never left unconstrained: it
+renders nothing rather than every row. The admin gather builder's value
+source select writes and reads every one of these spellings; a fixed value
+typed exactly as one of the bare keywords above (`current_item`,
+`current_user`, `current_time`, `current_date`) is refused, since that exact
+spelling always reads back as the matching value source, never as literal
+text.
 
 ---
 

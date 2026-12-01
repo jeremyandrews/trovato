@@ -131,7 +131,7 @@ async fn render_account(
         "account",
         &serde_json::json!({
             "id": target.id,
-            "name": target.name,
+            "name": target.shown_name(),
             "member_for": member_for(target.created, chrono::Utc::now()),
             "created": target.created.timestamp(),
             "blocked": !target.is_active(),

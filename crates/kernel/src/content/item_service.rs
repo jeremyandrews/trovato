@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::field_value;
 use super::field_values;
 use super::file_refs::{self, FileReferences};
 use super::moderation;
@@ -94,7 +95,7 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
             if let Some(t) = text
                 && !t.is_empty()
             {
-                parts.push(strip_html(t));
+                parts.push(crate::content::strip_html(t));
             }
         }
     }
@@ -104,21 +105,6 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Strip all HTML tags from a string, keeping only text content. Uses
-/// `ammonia` with an empty allowed-tag set so unclosed tags, comments, and
-/// self-closing tags are handled correctly.
-///
-/// `pub(crate)` so [`crate::content::page_meta`] derives its meta description
-/// from the same text extraction the embedding text uses. Note that the output
-/// is HTML-escaped, as it comes back through a serializer: a caller putting it
-/// somewhere that escapes again has to decode first.
-pub(crate) fn strip_html(s: &str) -> String {
-    ammonia::Builder::default()
-        .tags(std::collections::HashSet::new())
-        .clean(s)
-        .to_string()
 }
 
 /// Maximum entries in the item cache.
@@ -391,6 +377,20 @@ pub const USE_STAGES: &str = "use stages";
 /// site imported from Drupal keeps it on the roles that held it there.
 pub const VIEW_OWN_UNPUBLISHED: &str = "view own unpublished content";
 
+/// The permission that lets a user set an item's own comment override —
+/// `inherit`, `open`, `closed` or `hidden` — whatever its content type's
+/// comment setting is (B239). The type's own setting is behind `administer
+/// site`, which does not fit a day to day editor; this is the narrower
+/// permission `trovato_comments` declares for just this. Granted by no
+/// migration; an administrator holds it implicitly.
+pub const SET_ITEM_COMMENT_STATUS: &str = "set item comment status";
+
+/// The permission [`ItemService::check_access`]'s published fast-path reads:
+/// without it, nothing is shown to a viewer by that path at all. Named here so
+/// [`ItemService::search_visibility`] can ask for it under its own name rather
+/// than a repeated string literal.
+pub const ACCESS_CONTENT: &str = "access content";
+
 /// A write refused by one of the two item write gates.
 ///
 /// Returned inside `anyhow::Error` so every caller finds it the same way —
@@ -427,6 +427,9 @@ pub enum WriteDenied {
         /// The state the write asked for.
         to: String,
     },
+    /// The write would change the item's own comment override, and the user
+    /// does not hold [`SET_ITEM_COMMENT_STATUS`].
+    CommentMode,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -454,6 +457,10 @@ impl std::fmt::Display for WriteDenied {
                 "you may not move this item from {} to {}",
                 moderation::label(from),
                 moderation::label(to)
+            ),
+            Self::CommentMode => write!(
+                f,
+                "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
             ),
         }
     }
@@ -540,6 +547,29 @@ struct ManagedFileRefs {
     filemime: String,
     alt_text: Option<String>,
     item_ids: Vec<Uuid>,
+}
+
+/// A managed file as [`ItemService::files_for_rows`] gives it.
+#[derive(Debug, Clone)]
+pub struct RowFile {
+    /// The items that reference the file.
+    pub referenced_by: Vec<Uuid>,
+    /// The file as [`ItemService::referenced_files`] gives it to a template:
+    /// `{id, url, filename, mime, alt}`.
+    pub entry: serde_json::Value,
+}
+
+impl ManagedFileRefs {
+    /// The file as a template reads it: `{id, url, filename, mime, alt}`.
+    fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "url": public_url(&self.uri),
+            "filename": self.filename,
+            "mime": self.filemime,
+            "alt": self.alt_text,
+        })
+    }
 }
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
@@ -931,12 +961,12 @@ impl ItemService {
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
-        // The field values pass the one check every write runs, then the
-        // files the item will reference: any it may not attach refuse the
-        // write, and the rest are indexed and promoted in the item's own
-        // transaction.
+        // The field values are put in their canonical shape and pass the one
+        // check every write runs, then the files the item will reference: any
+        // it may not attach refuse the write, and the rest are indexed and
+        // promoted in the item's own transaction.
         let refs = self
-            .checked_file_references(&input.item_type, input.fields.as_ref(), None)
+            .checked_file_references(&input.item_type, input.fields.as_mut(), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -952,6 +982,13 @@ impl ItemService {
         .await?;
 
         self.write_alias(&item, true).await;
+
+        // The CDN purge: a new item is a page a visitor had never asked for,
+        // but it can appear on every listing page that already is one.
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(item.id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
 
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
@@ -983,7 +1020,7 @@ impl ItemService {
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
-        fields: &serde_json::Value,
+        fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         self.validate_page_builder_fields(item_type, Some(fields), previous)
@@ -1136,6 +1173,7 @@ impl ItemService {
     pub async fn load(&self, id: Uuid) -> Result<Option<Item>> {
         // Check cache first
         if let Some(item) = self.cached_item(id) {
+            crate::edge_cache::tags::record_item(id);
             return Ok(Some(item));
         }
 
@@ -1145,6 +1183,7 @@ impl ItemService {
         // Cache if found
         if let Some(ref i) = item {
             self.inner.cache.insert(id, i.clone());
+            crate::edge_cache::tags::record_item(id);
         }
 
         Ok(item)
@@ -1163,6 +1202,7 @@ impl ItemService {
         if let Some(item) = self.cached_item(id) {
             // Verify the item's stage is in our overlay list
             if stage_ids.contains(&item.stage_id) {
+                crate::edge_cache::tags::record_item(id);
                 return Ok(Some(item));
             }
         }
@@ -1174,6 +1214,7 @@ impl ItemService {
             // Only return if the item is in one of the visible stages
             if stage_ids.contains(&i.stage_id) {
                 self.inner.cache.insert(id, i.clone());
+                crate::edge_cache::tags::record_item(id);
                 return Ok(Some(i.clone()));
             }
         }
@@ -1725,7 +1766,7 @@ impl ItemService {
         // A write that replaces `fields` has its changed values checked and
         // replaces the item's file references, in the same transaction; one
         // that leaves `fields` alone leaves them.
-        let refs = match input.fields.as_ref() {
+        let refs = match input.fields.as_mut() {
             Some(fields) => {
                 let refs = self
                     .checked_file_references(
@@ -1998,15 +2039,18 @@ impl ItemService {
     }
 
     /// The files `fields` references, for an item of `item_type`, after its
-    /// values pass the one field value check ([`field_values`]): `Err` carrying
-    /// [`field_values::InvalidFieldValues`] when they do not. `previous` is the stored field
-    /// map on an update or revert; a field the write leaves as it was is not
-    /// judged again. One read of the type's field definitions serves both, and
-    /// the tags the write names are looked up in one query. See [`file_refs`].
+    /// values are put in their canonical shape
+    /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
+    /// Link without its empty members) and pass the one field value check
+    /// ([`field_values`]): `Err` carrying [`field_values::InvalidFieldValues`]
+    /// when they do not. `previous` is the stored field map on an update or
+    /// revert; a field the write leaves as it was is not judged again. One
+    /// read of the type's field definitions serves all three, and the tags the
+    /// write names are looked up in one query. See [`file_refs`].
     async fn checked_file_references(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         let Some(fields) = fields else {
@@ -2014,6 +2058,8 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        field_value::canonicalize_field_values(fields, &definitions, previous);
+        let fields = &*fields;
         field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
@@ -2178,17 +2224,38 @@ impl ItemService {
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| by_id.get(id))
-                    .map(|f| {
-                        serde_json::json!({
-                            "id": f.id,
-                            "url": public_url(&f.uri),
-                            "filename": f.filename,
-                            "mime": f.filemime,
-                            "alt": f.alt_text,
-                        })
-                    })
+                    .map(|f| f.entry(&public_url))
                     .collect();
                 (!entries.is_empty()).then(|| (name.to_string(), entries))
+            })
+            .collect())
+    }
+
+    /// The managed files `ids` name, for a gather's rows, keyed by file id.
+    /// One query, however many rows and files. Which rows may show which file
+    /// is the caller's to decide, from the items each row already passed
+    /// access for.
+    pub async fn files_for_rows(
+        &self,
+        ids: &[Uuid],
+        public_url: impl Fn(&str) -> String,
+    ) -> Result<HashMap<Uuid, RowFile>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .managed_file_refs(&[], ids)
+            .await?
+            .into_iter()
+            .map(|f| {
+                let entry = f.entry(&public_url);
+                (
+                    f.id,
+                    RowFile {
+                        referenced_by: f.item_ids,
+                        entry,
+                    },
+                )
             })
             .collect())
     }
@@ -2285,12 +2352,13 @@ impl ItemService {
 
     /// FR-8 Story 3.7 — route search results through the shared access seam.
     ///
-    /// Search's own SQL applies only a coarse `status`/`author`/`stage` filter
-    /// and builds `ts_headline` snippets from the raw long text field, with no
-    /// field-level access. This runs each result row through the same seam
-    /// REST/SSR/gather use: (1) drop any result the viewer cannot see at the
-    /// item level (`check_access("view")`) — this catches plugin `tap_item_access`
-    /// denies the coarse SQL filter misses; (2) **redact the snippet** (the
+    /// Search's SQL decides which rows a viewer may see from
+    /// [`Self::search_visibility`] and builds `ts_headline` snippets from the
+    /// raw long text field, with no field-level access. This runs each result
+    /// row through the same seam REST/SSR/gather use: (1) drop any result the
+    /// viewer cannot see at the item level (`check_access("view")`), as
+    /// defence in depth: a drop means the predicate and `check_access` have
+    /// drifted, and is logged; (2) **redact the snippet** (the
     /// `ts_headline` source) for any result whose type denies the viewer that
     /// field under either of its two names, so a restricted field cannot leak
     /// through the highlight.
@@ -2309,18 +2377,40 @@ impl ItemService {
         viewer: &UserContext,
     ) -> Vec<crate::search::SearchResult> {
         // Tier 1 — item-level access over each result (bounded to the page).
+        // Since B248 the SQL predicate (`search_visibility`) is built to agree
+        // with `check_access` by construction, so this loop should never drop
+        // a row in ordinary operation; a drop it logs below, because that
+        // means the two have drifted apart (or the caller handed in a
+        // `SearchVisibility` resolved for a different viewer).
         let mut visible: Vec<crate::search::SearchResult> = Vec::with_capacity(results.len());
         for r in results {
             match self.load(r.id).await {
-                Ok(Some(item))
+                Ok(Some(item)) => {
                     if self
                         .check_access(&item, "view", viewer)
                         .await
-                        .unwrap_or(false) =>
-                {
-                    visible.push(r);
+                        .unwrap_or(false)
+                    {
+                        visible.push(r);
+                    } else {
+                        warn!(
+                            item_id = %r.id,
+                            item_type = %r.item_type,
+                            reason = "check_access denied view",
+                            "search predicate drift: the search SQL returned a row \
+                             check_access denies this viewer; dropping it from the page"
+                        );
+                    }
                 }
-                _ => {} // missing or denied — absent from results entirely
+                Ok(None) => {} // deleted between the query and this load — not a drift
+                Err(e) => {
+                    warn!(
+                        item_id = %r.id,
+                        reason = "load failed",
+                        error = %e,
+                        "search result could not be loaded for its access check; dropping it"
+                    );
+                }
             }
         }
 
@@ -2352,6 +2442,83 @@ impl ItemService {
         }
 
         visible
+    }
+
+    /// What `viewer` may be shown by search (B248) — the single statement the
+    /// count query and the page query are both built from, so a total can
+    /// never count a row the page does not show. `requested_stage_ids` is
+    /// [`crate::routes::helpers::read_stages`]'s answer for the request.
+    ///
+    /// Mirrors [`Self::check_access`]'s "view" rule for the rows search's SQL
+    /// can actually produce, with the simplification the docs state: a row
+    /// only a plugin's `tap_item_access` or an internal-visibility stage would
+    /// open is left out for everyone but an administrator (or the background
+    /// principal) — search decides once per request, before the query, and
+    /// never asks a plugin per candidate row.
+    ///
+    /// - An administrator or the background principal bypasses every rule
+    ///   below, as [`Self::check_access`]'s own first step does: every status,
+    ///   on every requested stage.
+    /// - Otherwise, a requested stage of Internal visibility is dropped: only
+    ///   Public and Accessible stages (Live is always Public) reach the query,
+    ///   so an internal-stage item is never a search candidate.
+    /// - The viewer's own unpublished items are included only when they hold
+    ///   [`VIEW_OWN_UNPUBLISHED`], `view own content` or `view any content`,
+    ///   the generic grants `check_access`'s fallback reads for that case.
+    ///   A plugin `tap_item_access` can still deny one of them; the per-page
+    ///   check in [`Self::filter_search_results`] then drops it and logs the
+    ///   drift.
+    pub async fn search_visibility(
+        &self,
+        viewer: &UserContext,
+        requested_stage_ids: &[Uuid],
+    ) -> crate::search::SearchVisibility {
+        use crate::search::SearchVisibility;
+
+        if viewer.is_admin() || viewer.is_background() {
+            return SearchVisibility {
+                admin_bypass: true,
+                stage_ids: requested_stage_ids.to_vec(),
+                own_unpublished_author: None,
+            };
+        }
+
+        // LIVE_STAGE_ID is always Public (`Stage::update` refuses to change
+        // it), so a request for Live alone never needs the lookup.
+        let stage_ids = if requested_stage_ids.iter().all(|id| *id == LIVE_STAGE_ID) {
+            requested_stage_ids.to_vec()
+        } else {
+            match self.stage_view().await {
+                Ok(view) => requested_stage_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        view.stage(*id)
+                            .is_some_and(|s| s.visibility != StageVisibility::Internal)
+                    })
+                    .collect(),
+                Err(e) => {
+                    warn!(error = %e, "stage lookup failed for search, restricting to Live");
+                    vec![LIVE_STAGE_ID]
+                }
+            }
+        };
+
+        // Each of these makes `check_access` show a signed-in author their own
+        // unpublished item of any type (its step 5). A type-specific grant
+        // (`view own article`) is not read here: it would need the predicate
+        // to name types, so such an author finds their drafts by browsing.
+        let own_unpublished_author = (viewer.authenticated
+            && [VIEW_OWN_UNPUBLISHED, "view own content", "view any content"]
+                .iter()
+                .any(|p| viewer.has_permission(p)))
+        .then_some(viewer.id);
+
+        SearchVisibility {
+            admin_bypass: false,
+            stage_ids,
+            own_unpublished_author,
+        }
     }
 
     /// Check if a user has access to perform an operation on an item.
@@ -2921,6 +3088,59 @@ impl ItemService {
         }
     }
 
+    /// Decide whether a write may set an item's own comment override
+    /// (B239). Only a holder of [`SET_ITEM_COMMENT_STATUS`] (or the
+    /// background principal) may; unlike [`Self::gate_promotion`] this asks
+    /// nothing about what changed, because [`Self::set_comment_mode`] is
+    /// only ever called when the caller is asking to change it.
+    pub fn gate_comment_mode(user: &UserContext) -> Result<(), WriteDenied> {
+        if user.is_background() || user.can(SET_ITEM_COMMENT_STATUS) {
+            Ok(())
+        } else {
+            Err(WriteDenied::CommentMode)
+        }
+    }
+
+    /// Set `id`'s own comment override: `"open"`, `"closed"`, `"hidden"`, or
+    /// anything else (including `"inherit"`) to clear it back to the type's
+    /// own setting (B239). `Ok(None)` when no item answers `id`; the write
+    /// gate is [`Self::gate_comment_mode`], checked after the ordinary edit
+    /// access gate every other item write checks first.
+    ///
+    /// Not a revisioned write, as `promote` and `sticky` are not: it does not
+    /// fire `tap_item_presave` or `tap_item_update`, and it is not recorded as
+    /// a new revision.
+    pub async fn set_comment_mode(
+        &self,
+        id: Uuid,
+        requested: &str,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        let Some(existing) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if !self.check_access(&existing, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        Self::gate_comment_mode(user)?;
+        let normalized = match requested {
+            "open" => Some("open"),
+            "closed" => Some("closed"),
+            "hidden" => Some("hidden"),
+            _ => None,
+        };
+        Item::set_comment_mode(&self.inner.pool, id, normalized).await?;
+        self.invalidate(id);
+        self.audit(
+            "update",
+            id,
+            Some(user),
+            serde_json::json!({ "comment_mode": normalized }),
+        )
+        .await;
+        self.load(id).await
+    }
+
     /// Flush this server's field-access decision cache (design amendment α).
     ///
     /// What another server's `FieldAccess` bump does here. The writing server
@@ -3114,7 +3334,7 @@ impl ItemService {
         );
         sqlx::query_as::<_, Item>(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-             promote, sticky, fields, stage_id, language, item_group_id, retention_days \
+             promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
              FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1 ORDER BY title LIMIT $3",
         )
         .bind(item_type)
@@ -3353,6 +3573,10 @@ impl ItemService {
     pub fn invalidate(&self, id: Uuid) {
         self.inner.cache.invalidate(&id);
         bump(CacheKind::Items);
+        crate::edge_cache::purge([
+            crate::edge_cache::tags::item_tag(id),
+            crate::edge_cache::tags::ITEMS.to_string(),
+        ]);
     }
 
     /// Clear all cached items, here and on every other server.
@@ -3519,6 +3743,7 @@ mod tests {
             language: "en".to_string(),
             item_group_id: Uuid::nil(),
             retention_days: None,
+            comment_mode: None,
         }
     }
 

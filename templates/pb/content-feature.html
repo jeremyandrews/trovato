@@ -9,7 +9,7 @@
     {% if title %}<h{{ hlevel }} class="pb-feature__title">{{ title }}</h{{ hlevel }}>{% endif %}
     {% if body %}<div class="pb-feature__body">{{ body }}</div>{% endif %}
     {% if linkUrl %}
-    <a href="{{ linkUrl }}" class="pb-feature__link">{{ linkText | default(value="Learn more") }}</a>
+    <a href="{{ linkUrl }}" class="pb-feature__link">{% if linkText %}{{ linkText }}{% else %}{{ t(s="Learn more") }}{% endif %}</a>
     {% endif %}
   </div>
 </div>

@@ -318,6 +318,52 @@ gather. A lightweight-record gather that declares no permission requires
 the rows of a gather the viewer may run. The plugin author's view is in
 [Gathers that require a permission](../plugin-development.md#gathers-that-require-a-permission).
 
+### What a Gather May Read
+
+A site gather's `base_table` is `item`, a registered lightweight record type
+(named by `record_type`), or one of the admin entity tables in
+`GATHER_ENTITY_TABLES` (`gather/types.rs`). Anything else is refused before a
+query runs, and a table on `GATHER_DENIED_TABLES` (accounts, credentials,
+tokens, permissions, secrets and the logs that record them) is refused
+whichever list names it.
+
+An admin entity table is read only by a viewer holding the permission its own
+admin screen takes. That permission is checked when the gather runs, so it
+applies to a gather's page, its includes and its tiles alike, and
+`authorize_gather` asks for it before then, so a page or API request without
+it is refused rather than failed. A declared `access.permission` is required
+as well, never instead of it:
+
+| `base_table` | Permission | Has stages |
+|---|---|---|
+| `comment` | `administer comments` | no |
+| `url_alias` | `administer site` | yes |
+| `category` | `administer categories` | no |
+| `redirect` | `administer redirects` | no |
+| `audit_log` | `view audit log` | no |
+
+An entity row has no item access of its own (a pending comment is not an
+unpublished item), so the permission is the whole grant: the rows are read
+like a plugin's own table, counted in SQL, with no item access pass and no
+row `url` or `author`. For the same reason an entity table may not join
+`item` or `item_translation`, whose rows that pass would have filtered. A
+table with no stages is read whole whatever `stage_aware` says; `url_alias`
+has stages and honours it (the shipped `core.url_aliases` sets it to `false`
+to list every stage's aliases). These listings are for the people who
+administer the table; a public "recent comments" list is not one of them.
+The comment moderation queue, for example:
+
+```json
+{
+  "base_table": "comment",
+  "filters": [
+    {"field": "status", "operator": "equals", "value": null,
+     "exposed": true, "exposed_label": "Status"}
+  ],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
+```
+
 ### Plugin Queries
 
 A plugin runs a definition through the `query` host interface

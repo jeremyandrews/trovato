@@ -29,7 +29,8 @@ Fine at any time (expand):
   (Postgres runs a file of several statements as one transaction block, where
   `CONCURRENTLY` fails), and without `IF NOT EXISTS`. A failed or cancelled
   build leaves an INVALID index under its name; the retry then fails on it
-  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand, then
+  loudly, and the fix is `DROP INDEX CONCURRENTLY <name>;` by hand (the name is in
+  the error), then
   `trovato migrate` again. (Plugin migrations always run in one transaction,
   so a plugin index on an existing table needs a contract marker. A `UNIQUE`
   index on an existing table is a new constraint and needs one too.)
@@ -97,6 +98,322 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### A site's own comment template: `csrf_token` and `_csrf` are deprecated
+
+**Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides
+`elements/comments.html` and draws its own comment form.
+
+**What changed.** When the comment form moved onto the form pipeline (B83) in
+this release, the thread context stopped carrying `csrf_token` and gained
+`comment_form`, the stock form already rendered; and the comment submit route
+stopped accepting a form encoded post whose token is in `_csrf`, wanting the
+pipeline's `_token` with its `_form_build_id`. A site template printing
+`{{ csrf_token }}` then failed to render for every signed in viewer allowed to
+post, and the thread disappeared for them while anonymous readers still saw
+it. Both names are back, as deprecated aliases, for one release:
+
+- `csrf_token` in the `elements/comments.html` context holds the comment
+  form's own `_token`. It is not a second token: posting either one spends
+  it.
+- The comment submit route (`POST /api/v1/item/{id}/comments`, and only that
+  route) accepts the token in a `_csrf` field when the post has no `_token`,
+  checked exactly as `_token` is: single use, tied to the session, an hour
+  long, and a missing or wrong value refused.
+
+A `_csrf` post without a `_form_build_id` (as a hand written form has) has
+no saved form state: a
+plugin's `tap_form_validate` and `tap_form_submit` see it as the stock
+`comment_form` with the stock fields, and a field a plugin added through
+`tap_form_alter` (which the hand written form does not draw anyway) is not
+passed on. A `_csrf` post that does carry a `_form_build_id` is checked by
+the pipeline exactly as a `_token` post is, saved state included. Another
+reason to move to `comment_form`.
+
+Both are removed in **0.107.0**. Instead, print the stock form with
+`{{ comment_form | safe }}`, which carries `_token` and `_form_build_id` and
+reaches plugins' `tap_form_alter`; or, for a form of your own, post the
+pipeline's `_token` and `_form_build_id` from it.
+
+A comment template that fails to render is no longer silent either: the site
+log gets an `error` line naming the template and Tera's message (once per
+template per process), and a viewer holding `administer site` sees "This
+site's comment template failed to render" in the thread's place. Everyone
+else sees the page without the thread, as before.
+
+The variables `elements/comments.html` is given are listed in
+`docs/tutorial/part-03-look-and-feel.md`, under "The comment thread", and a
+test fails if one is removed.
+
+**How to find out.** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
+finds a template using either name. Replace the hand written form with
+`{{ comment_form | safe }}` before upgrading to 0.107.0.
+
+### `Link`, `List` and `Telephone` field kinds
+
+**Who is affected:** a plugin that matches on `FieldType`.
+
+**What changed.** **API change:** `trovato_sdk::types::FieldType` has three new
+variants: `Link` (a hyperlink, stored as `{"uri", "title"?, "new_tab"?}`, its
+`uri` an absolute `http`/`https` URL or a local path, `title` omitted when
+empty and `new_tab` omitted when false), `List` (one choice from a fixed set,
+stored as the chosen key, with the allowed keys and labels in
+`FieldDefinition::settings.allowed_values`, built with the new
+`FieldDefinition::allowed_values(&[(key, label), ...])`), and `Telephone` (a
+phone number, stored as `{"value": "<as entered>", "e164": "+<digits>"?}`, its
+`e164` filled in on write when the number has a recognisable country prefix).
+As with `CategoryReference` in 0.105, this is additive: `FieldType` was already
+`#[non_exhaustive]`, so a plugin with an exhaustive `match` on it was already
+impossible to compile against this SDK, and stays that way; a plugin that only
+constructs field types, or already has a `_` arm, is unaffected.
+
+Every write path checks the three kinds the same way: the admin form, the item
+API, `save-item`, `config import` and `trovato import` all refuse a `Link`
+whose `uri` is not an absolute `http`/`https` URL or a local path (a
+`javascript:`, `data:`, `mailto:` or protocol-relative `//host` value among
+them), a `List` value that is not one of the field's allowed keys, and a
+`Telephone` value with any character other than digits, spaces and
+`+ ( ) - . /`. The item page renders a `Link` as an anchor (its scheme
+re-checked at render, never trusted from storage), a `List` as its label, and
+a `Telephone` as a `tel:` link; both search backends index a `Link`'s title and
+a `List` value's label, never a `Link`'s `uri` or a `Telephone` number. Gather
+can filter on a `List` field: a single value field compares by key with
+`equals`, a multi value field matches with the existing JSONB array
+containment condition, and an exposed filter on a `List` field, left at its
+default widget, renders as a select of the field's allowed values rather than
+a free text box.
+
+`item_search_vector` is replaced by a migration that adds these two kinds to
+what it indexes; no reindex is needed, since no field could hold either kind
+before this release.
+
+**How to find out.** Nothing to look for: `FieldType` is `#[non_exhaustive]`,
+so every match on it outside the SDK already has a `_` arm and compiles
+unchanged. A plugin that wants to handle the three new kinds itself, rather
+than let them fall into that arm, finds its matches with
+`grep -rn "FieldType::" src` in its own source.
+
+### An operator can let one plugin reach one private destination over HTTP
+
+**Who is affected:** nobody, unless you set the new `PLUGIN_HTTP_PRIVATE_ALLOW`
+server setting yourself.
+
+**What changed.** A plugin's outbound HTTP has always refused a private or
+loopback destination (the SSRF fence), with no override. A new setting,
+`PLUGIN_HTTP_PRIVATE_ALLOW`, lets an operator name one plugin, one
+private/loopback destination and one port it may reach, for example a
+self-hosted Varnish cache a purge plugin needs to reach. It is empty by
+default, which is exactly today's behaviour: no plugin reaches a private or
+loopback address, and nothing changes unless you set it. See
+[docs/plugin-development.md](docs/plugin-development.md#reaching-private-addresses-from-plugins)
+for the syntax and what still can never be reached this way.
+
+**How to find out.** You are unaffected unless `PLUGIN_HTTP_PRIVATE_ALLOW` is
+set in your environment.
+
+### An item's own comment override; `set item comment status` is a new permission
+
+**Who is affected:** an operator who wants a non administrator to close or
+hide comments on individual items; a plugin that reads or writes items through
+`get-item` or `save-item`.
+
+**What changed.** `item.comment_mode` is a new, nullable column: `NULL` is
+`inherit` (use the content type's own `comment_mode` setting, B159), the only
+value any existing item holds, so nothing about an existing item's comments
+changes. A non null value, `open`, `closed` or `hidden`, wins over the type's
+setting for that item alone, resolved by one function
+(`content::comment_settings::effective_mode`) that every comment surface now
+reads through: the item page's thread, every write route (the form and the
+JSON API, replies included), the comment listing API and the search index.
+
+The item form shows a "Comments" control to a holder of the new permission
+`set item comment status`, granted to no role by migration; an administrator
+holds it implicitly, as every permission does. A site that wants an editor to
+set it on their own items grants the permission to that editor's role.
+
+`get-item` and `save-item` carry `comment_mode` the same way they carry every
+other item field, so a plugin can read and set it. `trovato import`'s `item`
+record takes a `comment_mode` key too, so a site migrated from Drupal 6
+carries `node.comment` across: `0` (disabled) maps to `hidden`, `1` (read
+only) to `closed`, `2` (read and write) to `open`.
+
+**How to find out.** Nothing to check before upgrading: the column is
+nullable with no default read by any released code, so every existing item
+answers `inherit` and behaves exactly as it did. After upgrading, grant
+`set item comment status` to any role other than an administrator that should
+be able to use the new control.
+
+### Search needs `access content` and counts only what it shows
+
+**Who is affected:** visitors holding `search content` without
+`access content`, now refused search; and a non-superuser who searched
+internal stages, or their own unpublished items opened by a type-specific
+permission or a plugin such as the blog plugin. See
+[docs/admin-permissions.md](docs/admin-permissions.md#search).
+
+**How to find out.** Look for roles holding `search content` but not
+`access content`. The stock `anonymous user` and `authenticated user` roles
+hold both. Blog authors who should keep finding their own drafts in search
+need `view own unpublished content` on their role.
+
+### Edge caching headers (B303): private by default, public opt-in
+
+**Who is affected:** every deployment, for the private half; only one that
+sets `EDGE_CACHE_S_MAXAGE`, for the public half.
+
+**What changed.** A response to a signed-in visitor, a caller holding an
+`Authorization` header, a form POST, or anything that sets a cookie, now
+answers `Cache-Control: private, no-store` wherever the route itself set no
+`Cache-Control`. This is new: before B303 those responses carried no
+`Cache-Control` at all. Nothing else about them changed: no cookie, no
+header, no body is different, and a correct cache was never supposed to
+store a personal response anyway, so this should be invisible to every
+visitor and tightens, not loosens, what a misconfigured intermediate cache
+could have done with one of these pages.
+
+An anonymous page is unaffected until `EDGE_CACHE_S_MAXAGE` (seconds for a
+shared cache) is set above 0: that is the switch that turns on `Cache-Control:
+public` and a cache tag header (`EDGE_CACHE_TAG_HEADER`, default
+`Surrogate-Key`) for an anonymous, cookie-free `GET`/`HEAD` that answers 200
+with HTML in a language the URL alone decided. Unset, as every existing
+deployment is, nothing changes. See `docs/deployment/cdn.md` before setting
+it: it covers which pages qualify, the tag vocabulary, and how to configure
+Cloudflare (or another CDN) to respect these headers and accept a purge.
+
+**How to find out.** Nothing to grep for; this is a runtime behavior change,
+not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
+anonymous page exactly as it rendered before.
+
+### A `custom_html` tile is sanitized by its text format; `full_html` keeps a plain search form
+
+**Who is affected:** a site with a `custom_html` tile whose body is a form,
+in particular a sidebar search box migrated from another site.
+
+**What changed.** Since the sanitizer was folded onto one pipeline
+(`FilterPipeline`, B85b), every `custom_html` tile body is cleaned by its text
+format exactly like any other stored HTML, and every format's allowlist,
+`full_html` included, stripped `<form>`, `<input>`, `<button>`, `<label>` and
+`<select>`. A tile body that held a plain HTML search form, such as a Drupal
+site's "search" block carried over by an import, rendered with no form at
+all, and the only way around it was a per-tile template override
+(`elements/tile--custom_html--{machine_name}`), which a migrated site has no
+reason to know exists.
+
+`full_html`'s allowlist now keeps a simple GET search form: `form`, `input`,
+`button`, `label`, `select`, `option`, `fieldset` and `legend`, each with a
+narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
+`crates/kernel/src/content/filter.rs`). A form's `action` is kept when it
+is a path on the site (`/search`) or an absolute URL on the site's own
+origin as `SITE_URL` gives it (`https://www.example.org/search`, written out
+as `/search`); any other `action`, including a relative one with no leading
+`/` such as `./search`, is dropped. A form whose method is anything but GET
+(a pasted login or sign-up form) keeps its markup but is made inert with
+`method="dialog"`, so it submits nothing rather than sending its fields in a
+URL. An event handler, or an `input` of a type other than `text`, `search`,
+`submit`, `checkbox` or `radio`, loses that attribute. Every other format is
+unchanged: a form pasted into `filtered_html` or `plain_text` still
+disappears entirely.
+Which roles may use `full_html` is unchanged.
+
+A site whose search box is a hand-written form in a `custom_html` tile should
+replace it with the new built-in "Search form" tile instead (`tile_type:
+search_form`), which needs no text format and no HTML at all: a label and a
+placeholder are its only settings.
+
+**How to find out.** `SELECT machine_name, config->>'body' FROM tile WHERE
+tile_type = 'custom_html' AND COALESCE(config->>'format', '') <> 'full_html'
+AND config->>'body' ILIKE '%<form%'` finds a tile whose form is still being
+stripped in a less permissive format, including a tile saved with no
+`format` at all (an imported one, for example), which renders as
+`filtered_html`.
+
+### Accounts gain a `display_name` column
+
+**Who is affected:** nobody who does not use it. No action needed.
+
+**What changed.** `users` gains `display_name VARCHAR(255) NOT NULL DEFAULT ''`,
+an expand migration: every existing account's `display_name` is empty, which
+means "not set", so every page renders exactly as before until an account or
+an administrator sets one. A set display name is shown to readers in place of
+the login name (item bylines, comments, feeds, "Logged in as"); the login name
+itself never changes and stays what signs an account in.
+
+### The password minimum now counts characters, and a maximum age can be set
+
+**Who is affected:** sites whose members set passwords in a script that uses
+more than one byte per character (most non Latin scripts, and accented
+letters). No action is needed on upgrade: existing passwords keep signing in,
+since the rule is checked only when a password is set.
+
+**What changed.** The fixed rule was 12 to 128 *bytes*. The site's password
+policy (`/admin/config/people/security`, `administer site`) now sets the
+minimum, 12 by default, and both limits count *characters*. A password of six
+two byte characters is 12 bytes, so it passed before and is refused now; a
+password of more than 128 bytes but at most 128 characters was refused before
+and is accepted now. The policy also offers required character classes and a
+maximum age in days, all off by default. It is stored as one site setting,
+`password_policy`.
+
+`users` gains `pass_changed TIMESTAMPTZ`, an expand migration, nullable with
+no backfill: nobody knows when an existing password was actually set, so every
+existing account's `pass_changed` is `NULL` until it next sets or changes a
+password. A maximum age counts from `pass_changed`. Only an account whose
+`pass_changed` is `NULL` counts from the moment the maximum age was switched
+on instead; an account that has changed its password since the upgrade counts
+from that change, and is expired at its next password sign in if that change
+is already older than the maximum age.
+
+### `full_html` renders more markup than before
+
+**Who is affected:** a site with stored `full_html` content, in particular
+content migrated from an older site.
+
+**What changed.** `full_html`'s allowlist now keeps legacy presentational
+markup it used to strip: the `font` tag with `color`, `face` and `size`;
+`a[name]`; `img[border hspace vspace]`; table and cell presentation
+attributes (`border`, `cellpadding`, `cellspacing`, `width`, `bgcolor`,
+`valign`, `height`, `nowrap`; `align` was already kept); and a `style`
+attribute, limited to a small allowlist of properties (color, font and text
+styling, box layout and spacing, not `position`). A `margin`, `float` or
+`width` can still make an element overlap the content around it. This is
+presentational only: nothing that was
+dangerous before is allowed now, a `style` declaration whose value contains
+`url(`, `expression(`, a `javascript:` scheme, a backslash escape or a `/*`
+comment is still dropped regardless of its property. A site that relied on
+`full_html` silently stripping this markup, or that added its own `| safe`
+to work around the stripping, should review stored content for anything
+that now renders differently.
+
+### `SERVE_UNMANAGED_FILES`, for a ported or hosted site
+
+**Who is affected:** nobody by default. A site migrated from another CMS, or
+any site whose files directory or bucket can hold an object with no
+`file_managed` row, should read this and set `SERVE_UNMANAGED_FILES=false`.
+
+**What changed.** A new setting, `SERVE_UNMANAGED_FILES` (`true` or `false`,
+default `true`). `/files/` and an image style derivative have always served a
+stored path with no `file_managed` row as a plain file (an "unmanaged" path),
+which is fine on a site where every file arrived through an upload or
+`trovato import`'s `file` record. It is not fine on a site ported from
+another CMS: a migration copies files into the store before the importer
+ever runs, and until every one of them has a `file` record, an unregistered
+file (a Drupal `private://` file, for instance) is world readable through the
+plain file route. Setting `SERVE_UNMANAGED_FILES=false` makes a path with no
+row `404`, before storage is ever read, instead. Set it back to `true` only
+once every migrated file has been imported. The default keeps every existing
+site serving exactly as it does today.
+
+`trovato import`'s `file` record (B184) now reads, measures and validates the
+file it registers through the site's own file store (`FileStorage::read`)
+rather than the local filesystem directly, so it also works on a site with
+`FILE_STORAGE=s3`. The record's input contract (a relative path, no `..`, no
+absolute path) and the row it writes are unchanged; on a local directory the
+same symlink containment check runs as before.
+
+**How to find out.** If your site was migrated from another CMS, or you are
+not certain every file in the store has a `file` record, set
+`SERVE_UNMANAGED_FILES=false` after the import finishes. The status report's
+file system section shows the setting's current value.
+
 ### `AdminNavDefinition` is `#[non_exhaustive]`, with a new `keywords` field
 
 **Who is affected:** a plugin that builds `trovato_sdk::types::AdminNavDefinition`
@@ -125,6 +442,47 @@ in the log, and the page keeps its link and card.
 
 **How to find out.** `grep -rn "AdminNavDefinition {" plugins/*/src` in an
 out of tree plugin finds both kinds.
+
+### The Redis v1 queue is gone, and `/cron/status` changed shape
+
+**Who is affected:** anyone who reads `/cron/status`, or who looks after the
+site's Redis.
+
+**What changed.** The kernel no longer has a Redis backed job queue. Every
+cron run used to pop from two Redis lists, `queue:email:send` and
+`queue:search:reindex`; nothing in the kernel or its plugins has written to
+either since mail moved to the outbox. Cron no longer reads them, and the
+`process_queues` entry is gone from the cron report's task list. Background
+jobs are in the `plugin_queue` table and mail in `mail_outbox`, as before.
+
+The two keys can be deleted. On each site's Redis database:
+
+```sh
+redis-cli -u "$REDIS_URL" DEL queue:email:send queue:search:reindex
+```
+
+Nothing else in Redis changes: sessions, rate limits, the cache and cron
+locks stay where they are.
+
+**API change: `/cron/status`.** The response lost `queue_lengths` (the
+lengths of those two lists, which nothing has filled since the mail outbox
+landed) and gained
+the counts of the two real queues, each by status:
+
+```json
+{
+  "last_run": { "timestamp": 1764600000, "hostname": "web-1", "result": "...", "time_ago": "3 minutes ago" },
+  "plugin_queue": { "ready": 0, "claimed": 0, "dead": 0 },
+  "mail_outbox": { "queued": 0, "sending": 0, "sent": 12, "failed": 0, "suppressed": 0, "cancelled": 0 }
+}
+```
+
+`plugin_queue` or `mail_outbox` is `null` when its count could not be read,
+so a database error never reads as an empty queue. The route still needs
+`administer site`. A monitor that watched `queue_lengths` for a backlog
+should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
+on work that will not be retried, watch `plugin_queue.dead` and
+`mail_outbox.failed`.
 
 ## v0.105.0 — 2026-11-25
 
@@ -661,7 +1019,7 @@ browser ranking stays as it was until the index is rebuilt.
 **What to do.** Request a rebuild and let cron run it:
 
 ```sh
-psql "$DATABASE_URL" -c "UPDATE pagefind_index_status SET rebuild_requested = true WHERE id = 1"
+trovato search rebuild
 curl -X POST http://localhost:3000/cron/<your cron key>
 ```
 
@@ -738,9 +1096,9 @@ the item API, a plugin or `config import`; a reverse proxy in front of uploads.
 records a `file_reference` row for every file id an existing item's File field
 holds (read from the item type's field definitions), then promotes every
 `Temporary` file that has a reference to `Permanent`. It is additive and safe to
-rerun. Reversing it means deleting the backfilled rows
-(`DELETE FROM file_reference` for the pairs it added); no data is lost either
-way, and promoted files simply stay.
+rerun, and nothing about it needs undoing by hand, even to roll back: the rows
+it adds only record references the items already held, and promoted files
+simply stay.
 
 Behaviour changes that follow: a file in a File field is now served to every
 viewer of a published item that references it (before, only to its uploader

@@ -2040,17 +2040,26 @@ async fn previous_release_serves_on_this_schema() {
     old.stop().await;
 }
 
-/// Run the web installer: an administrator, then the site name.
+/// Run the web installer: an administrator, then the site name, each form
+/// fetched first for its CSRF token, its build id and the session cookie that
+/// holds the token.
 async fn install(base: &str, admin: &str, password: &str) {
     let client = http();
+    let mut cookies = String::new();
+    let (mut body, jar) = installer_form(&client, base, "/install/admin", &cookies).await;
+    cookies = jar;
+    for (name, value) in [
+        ("username", admin),
+        ("email", "admin@rollback.test"),
+        ("password", password),
+        ("password_confirm", password),
+    ] {
+        body.push((name.to_string(), value.to_string()));
+    }
     let response = client
         .post(format!("{base}/install/admin"))
-        .form(&[
-            ("username", admin),
-            ("email", "admin@rollback.test"),
-            ("password", password),
-            ("password_confirm", password),
-        ])
+        .header("cookie", &cookies)
+        .form(&body)
         .send()
         .await
         .unwrap();
@@ -2059,9 +2068,12 @@ async fn install(base: &str, admin: &str, password: &str) {
         "install admin: {}",
         response.status()
     );
+    let (mut body, _) = installer_form(&client, base, "/install/site", &cookies).await;
+    body.push(("site_name".to_string(), "Rollback".to_string()));
     let response = client
         .post(format!("{base}/install/site"))
-        .form(&[("site_name", "Rollback")])
+        .header("cookie", &cookies)
+        .form(&body)
         .send()
         .await
         .unwrap();
@@ -2070,4 +2082,49 @@ async fn install(base: &str, admin: &str, password: &str) {
         "install site: {}",
         response.status()
     );
+}
+
+/// GET an installer form: its hidden `_token` and `_form_build_id`, as the
+/// pairs a browser posts back (those it has), and the cookies to send with
+/// it, `cookies` updated by any the answer set. The session cookie is
+/// `Secure`, so a reqwest cookie store would not send it back over plain
+/// HTTP; it is carried by hand.
+async fn installer_form(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    cookies: &str,
+) -> (Vec<(String, String)>, String) {
+    let response = client
+        .get(format!("{base}{path}"))
+        .header("cookie", cookies)
+        .send()
+        .await
+        .unwrap();
+    let set: Vec<String> = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next())
+        .map(str::to_string)
+        .collect();
+    let jar = if set.is_empty() {
+        cookies.to_string()
+    } else {
+        set.join("; ")
+    };
+    let html = response.text().await.unwrap();
+    let hidden = ["_token", "_form_build_id"]
+        .into_iter()
+        .filter_map(|name| {
+            let marker = format!("name=\"{name}\" value=\"");
+            let value = html
+                .find(&marker)
+                .map(|at| &html[at + marker.len()..])
+                .and_then(|rest| rest.split('"').next())?;
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect();
+    (hidden, jar)
 }

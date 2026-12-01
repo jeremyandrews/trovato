@@ -431,6 +431,31 @@ pub struct RuntimeConfig {
     /// `0`, which turns the scheduler off): this wins outright, the same
     /// precedence `UPDATE_CHECK` gives the environment over a site setting.
     pub cron_interval_override: Option<u64>,
+
+    /// Edge caching headers (B303): `EDGE_CACHE_MAX_AGE`,
+    /// `EDGE_CACHE_S_MAXAGE` and `EDGE_CACHE_TAG_HEADER`. See
+    /// `crate::middleware::edge_cache`.
+    pub edge_cache: crate::middleware::EdgeCacheConfig,
+
+    /// Process-level overrides of the timer throttles (B278):
+    /// `TIMER_MAX_CONCURRENT`, `TIMER_MAX_PER_PLUGIN`, `TIMER_MIN_REPEAT_SECS`
+    /// and `TIMER_MAX_PAYLOAD_BYTES`. Each one set wins over the
+    /// `timer_settings` `site_config` row edited on `/admin/reports/timers`,
+    /// as `CRON_INTERVAL_SECS` wins over the cron interval.
+    pub timer_overrides: crate::timer::TimerOverrides,
+
+    /// Whether `/files/` and an image style derivative may serve a stored
+    /// path that has no `file_managed` row (`SERVE_UNMANAGED_FILES`, default
+    /// `true`, which serves exactly as every site has so far).
+    ///
+    /// A ported site's files are copied into the store ahead of the importer,
+    /// so between the copy and the last `file` record some, or on a flawed
+    /// migration all, of them have no row, and with no row there is no
+    /// ownership or reference check to refuse a private one with. Set to
+    /// `false`, a path with no row is `404` before storage is ever read, so a
+    /// migration that failed to register every file can never leak one; set it
+    /// back to `true` only once every migrated file has a `file` record.
+    pub serve_unmanaged_files: bool,
 }
 
 /// The SMTP configuration mail is sent with, as an administrator may see it.
@@ -483,6 +508,10 @@ pub struct Config {
     /// Base URL for serving uploaded files (default: /files).
     pub files_url: String,
 
+    /// Where uploaded files are stored: `FILE_STORAGE=local` (the default,
+    /// `UPLOADS_DIR`) or `FILE_STORAGE=s3` with the `S3_*` settings.
+    pub file_storage: crate::file::StorageConfig,
+
     /// CORS allowed origins (comma-separated, default: "*").
     pub cors_allowed_origins: Vec<String>,
 
@@ -491,6 +520,12 @@ pub struct Config {
 
     /// Plugin names to force-disable on first install (from DISABLED_PLUGINS env var).
     pub disabled_plugins: Vec<String>,
+
+    /// The one named plugin, one named private/loopback destination, one named
+    /// port each entry grants (`PLUGIN_HTTP_PRIVATE_ALLOW`). Empty (the
+    /// default) is today's behaviour: no plugin reaches a private or loopback
+    /// address. See [`crate::plugin_http_allow`].
+    pub(crate) plugin_http_private_allow: crate::plugin_http_allow::PluginHttpAllow,
 
     /// SMTP host for email delivery. When None, email is disabled.
     pub smtp_host: Option<String>,
@@ -815,6 +850,8 @@ impl Config {
 
         let files_url = get("FILES_URL").unwrap_or_else(|| "/files".to_string());
 
+        let file_storage = file_storage_from(get)?;
+
         // Note the empty default: no configured origins means no cross-origin
         // allowance, which `build_cors_layer` turns into a same-origin policy.
         let cors_allowed_origins = settings.csv("CORS_ALLOWED_ORIGINS", &[]);
@@ -824,6 +861,16 @@ impl Config {
             .to_lowercase();
 
         let disabled_plugins = settings.csv("DISABLED_PLUGINS", &[]);
+
+        // The operator override letting one named plugin reach one named
+        // private/loopback destination. Empty ⇒ no plugin reaches one, as
+        // before. A bad entry is a hard error, the same reasoning
+        // TRUSTED_PROXIES below gets: a dropped entry would silently leave an
+        // operator believing a plugin can reach a destination it cannot.
+        let plugin_http_private_allow = crate::plugin_http_allow::PluginHttpAllow::parse(
+            &get("PLUGIN_HTTP_PRIVATE_ALLOW").unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!("PLUGIN_HTTP_PRIVATE_ALLOW: {e}"))?;
 
         let smtp_host = get("SMTP_HOST");
 
@@ -886,6 +933,18 @@ impl Config {
             None | Some("" | "1" | "true" | "yes" | "on") => true,
             Some("0" | "false" | "no" | "off") => false,
             Some(other) => anyhow::bail!("MIGRATE_ON_START must be true or false, not {other:?}"),
+        };
+        // Strict, as `MIGRATE_ON_START` is: a typo here must not quietly leave
+        // a ported site's unregistered files servable to anyone.
+        let serve_unmanaged_files = match get("SERVE_UNMANAGED_FILES")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("" | "1" | "true" | "yes" | "on") => true,
+            Some("0" | "false" | "no" | "off") => false,
+            Some(other) => {
+                anyhow::bail!("SERVE_UNMANAGED_FILES must be true or false, not {other:?}")
+            }
         };
         let default_drain = if get("KUBERNETES_SERVICE_HOST").is_some() {
             5
@@ -963,6 +1022,9 @@ impl Config {
                 .map(|raw| raw.trim().parse::<u64>())
                 .transpose()
                 .context("CRON_INTERVAL_SECS must be a valid non-negative integer")?,
+            edge_cache: crate::middleware::EdgeCacheConfig::from_lookup(get)?,
+            timer_overrides: crate::timer::TimerOverrides::from_lookup(get)?,
+            serve_unmanaged_files,
         };
 
         Ok(Self {
@@ -973,9 +1035,11 @@ impl Config {
             plugins_dirs,
             uploads_dir,
             files_url,
+            file_storage,
             cors_allowed_origins,
             cookie_same_site,
             disabled_plugins,
+            plugin_http_private_allow,
             smtp_host,
             smtp_port,
             smtp_username,
@@ -1010,6 +1074,43 @@ impl Config {
             username_set: self.smtp_username.as_deref().is_some_and(|u| !u.is_empty()),
             password_set: self.smtp_password.as_deref().is_some_and(|p| !p.is_empty()),
         }
+    }
+}
+
+/// `FILE_STORAGE` and, for `s3`, the `S3_*` settings.
+///
+/// Unset or `local` keeps files in `UPLOADS_DIR`. `s3` requires `S3_BUCKET`;
+/// any other value is refused, because a typo silently falling back to a
+/// local directory would store uploads on one server's disk.
+fn file_storage_from(get: Lookup<'_>) -> Result<crate::file::StorageConfig> {
+    use crate::file::{S3Config, StorageConfig};
+    let set = |name: &str| {
+        get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    match set("FILE_STORAGE")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("local") => Ok(StorageConfig::Local),
+        Some("s3") => {
+            let bucket = set("S3_BUCKET").context("FILE_STORAGE=s3 requires S3_BUCKET")?;
+            let allow_http = match set("S3_ALLOW_HTTP").as_deref() {
+                None | Some("false" | "0") => false,
+                Some("true" | "1") => true,
+                Some(other) => anyhow::bail!("S3_ALLOW_HTTP must be true or false, not {other:?}"),
+            };
+            Ok(StorageConfig::S3(S3Config {
+                bucket,
+                region: set("S3_REGION"),
+                endpoint: set("S3_ENDPOINT"),
+                prefix: set("S3_PREFIX"),
+                allow_http,
+            }))
+        }
+        Some(other) => anyhow::bail!("FILE_STORAGE must be local or s3, not {other:?}"),
     }
 }
 
@@ -1232,6 +1333,67 @@ mod config_tests {
             PathBuf::from("/shared/pagefind")
         );
         assert_eq!(config.runtime.static_dirs, vec![PathBuf::from("./static")]);
+    }
+
+    /// BG16: files stay in `UPLOADS_DIR` unless `FILE_STORAGE=s3` says
+    /// otherwise, and a store that cannot be what was meant refuses to start.
+    #[test]
+    fn file_storage_defaults_to_local_and_reads_the_s3_settings() {
+        use crate::file::{S3Config, StorageConfig};
+        assert_eq!(with_db(&[]).file_storage, StorageConfig::Local);
+        assert_eq!(
+            with_db(&[("FILE_STORAGE", "local")]).file_storage,
+            StorageConfig::Local
+        );
+        let config = with_db(&[
+            ("FILE_STORAGE", "S3"),
+            ("S3_BUCKET", "trovato-files"),
+            ("S3_REGION", "eu-central-1"),
+            ("S3_ENDPOINT", "http://127.0.0.1:9000"),
+            ("S3_PREFIX", "site-a"),
+            ("S3_ALLOW_HTTP", "true"),
+        ]);
+        assert_eq!(
+            config.file_storage,
+            StorageConfig::S3(S3Config {
+                bucket: "trovato-files".into(),
+                region: Some("eu-central-1".into()),
+                endpoint: Some("http://127.0.0.1:9000".into()),
+                prefix: Some("site-a".into()),
+                allow_http: true,
+            })
+        );
+        let bare = with_db(&[("FILE_STORAGE", "s3"), ("S3_BUCKET", "b")]);
+        assert_eq!(
+            bare.file_storage,
+            StorageConfig::S3(S3Config {
+                bucket: "b".into(),
+                region: None,
+                endpoint: None,
+                prefix: None,
+                allow_http: false,
+            })
+        );
+    }
+
+    #[test]
+    fn file_storage_refuses_what_it_cannot_honour() {
+        let db = ("DATABASE_URL", "postgres://localhost/x");
+        let err = |pairs: &[(&str, &str)]| {
+            let mut all = vec![db];
+            all.extend_from_slice(pairs);
+            format!("{:#}", config_from(&all).expect_err("must refuse"))
+        };
+        assert!(err(&[("FILE_STORAGE", "s3")]).contains("S3_BUCKET"));
+        assert!(err(&[("FILE_STORAGE", "s33")]).contains("FILE_STORAGE"));
+        assert!(
+            err(&[
+                ("FILE_STORAGE", "s3"),
+                ("S3_BUCKET", "b"),
+                ("S3_ALLOW_HTTP", "yes")
+            ])
+            .contains("S3_ALLOW_HTTP")
+        );
     }
 
     #[test]
@@ -1540,5 +1702,104 @@ mod config_tests {
             config.runtime.static_dirs,
             vec![PathBuf::from("/srv/from_env_probe")]
         );
+    }
+
+    /// `PLUGIN_HTTP_PRIVATE_ALLOW` unset keeps the allowlist empty: today's
+    /// behaviour, no plugin reaches a private or loopback address (test h).
+    #[test]
+    fn plugin_http_private_allow_defaults_empty() {
+        assert!(with_db(&[]).plugin_http_private_allow.is_empty());
+    }
+
+    /// A well-formed entry resolves and is carried on the config.
+    #[test]
+    fn plugin_http_private_allow_parses_a_valid_entry() {
+        let config = with_db(&[(
+            "PLUGIN_HTTP_PRIVATE_ALLOW",
+            "trovato_cdn_purge@10.0.0.5:6081",
+        )]);
+        assert_eq!(config.plugin_http_private_allow.entries().len(), 1);
+        assert_eq!(
+            config.plugin_http_private_allow.entries()[0].plugin,
+            "trovato_cdn_purge"
+        );
+    }
+
+    /// A malformed entry refuses startup naming the variable and the entry
+    /// (as `COOKIE_SECURE` does), rather than silently dropping it.
+    #[test]
+    fn plugin_http_private_allow_malformed_entry_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_HTTP_PRIVATE_ALLOW", "not-even-an-entry"),
+        ])
+        .expect_err("a malformed entry must fail startup");
+        let message = err.to_string();
+        assert!(
+            message.contains("PLUGIN_HTTP_PRIVATE_ALLOW"),
+            "got: {message}"
+        );
+        assert!(message.contains("not-even-an-entry"), "got: {message}");
+    }
+
+    /// A missing port is refused, naming the variable.
+    #[test]
+    fn plugin_http_private_allow_missing_port_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_HTTP_PRIVATE_ALLOW", "p1@10.0.0.5"),
+        ])
+        .expect_err("a missing port must fail startup");
+        assert!(err.to_string().contains("PLUGIN_HTTP_PRIVATE_ALLOW"));
+    }
+
+    /// An unknown destination shape (neither an IP literal, a CIDR, nor a
+    /// hostname) is refused, naming the variable.
+    #[test]
+    fn plugin_http_private_allow_unknown_shape_refuses_startup() {
+        let err = config_from(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("PLUGIN_HTTP_PRIVATE_ALLOW", "p1@not a hostname!!:80"),
+        ])
+        .expect_err("an unknown destination shape must fail startup");
+        assert!(err.to_string().contains("PLUGIN_HTTP_PRIVATE_ALLOW"));
+    }
+
+    /// Point (g): a destination in link-local (including the cloud-metadata
+    /// address), multicast, broadcast or unspecified space is refused at
+    /// startup, naming the variable, whether named as a literal or a CIDR.
+    #[test]
+    fn plugin_http_private_allow_never_allowable_destinations_refuse_startup() {
+        for bad in [
+            "p1@169.254.169.254:80", // cloud metadata
+            "p1@169.254.0.0/16:80",  // link-local CIDR
+            "p1@224.0.0.1:80",       // multicast
+            "p1@255.255.255.255:80", // broadcast
+            "p1@0.0.0.0:80",         // unspecified
+        ] {
+            let err = config_from(&[
+                ("DATABASE_URL", "postgres://x"),
+                ("PLUGIN_HTTP_PRIVATE_ALLOW", bad),
+            ])
+            .expect_err(&format!("{bad} must fail startup"));
+            let message = err.to_string();
+            assert!(
+                message.contains("PLUGIN_HTTP_PRIVATE_ALLOW"),
+                "{bad}: got {message}"
+            );
+        }
+    }
+
+    /// Loopback and RFC 1918 destinations, in contrast, are exactly what the
+    /// setting exists to allow, and must not be refused at startup.
+    #[test]
+    fn plugin_http_private_allow_loopback_and_private_destinations_start_up() {
+        for good in ["p1@127.0.0.1:80", "p1@10.0.0.5:80", "p1@[fd00::1]:80"] {
+            config_from(&[
+                ("DATABASE_URL", "postgres://x"),
+                ("PLUGIN_HTTP_PRIVATE_ALLOW", good),
+            ])
+            .unwrap_or_else(|e| panic!("{good} must start up, got: {e}"));
+        }
     }
 }

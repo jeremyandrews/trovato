@@ -34,11 +34,7 @@
                 <td class="operations">
                     {{ list::row_action(href="/admin/people/roles/" ~ role.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ role.id, row_id="row-" ~ role.id) }}
                     {% if not role.built_in %}
-                    {% if role.members > 0 %}
-                    {{ list::delete_button(action="/admin/people/roles/" ~ role.id ~ "/delete", label=t(s="Delete {name}", name=role.name), confirm_text=t(s="Delete the {name} role? {count} user(s) hold it and will lose it. Their accounts are not deleted, and no other role is affected.", name=role.name, count=role.members), csrf_token=csrf_token, text=t(s="Delete", ctx="row action"), id="act-delete-" ~ role.id, row_id="row-" ~ role.id) }}
-                    {% else %}
-                    {{ list::delete_button(action="/admin/people/roles/" ~ role.id ~ "/delete", label=t(s="Delete {name}", name=role.name), confirm_text=t(s="Delete the {name} role? Nobody holds it.", name=role.name), csrf_token=csrf_token, text=t(s="Delete", ctx="row action"), id="act-delete-" ~ role.id, row_id="row-" ~ role.id) }}
-                    {% endif %}
+                    {{ list::delete_link(href="/admin/people/roles/" ~ role.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ role.id, row_id="row-" ~ role.id) }}
                     {% else %}
                     <span class="operations__note">{{ t(s="Not deletable: the kernel refers to the anonymous and authenticated roles by id.") }}</span>
                     {% endif %}

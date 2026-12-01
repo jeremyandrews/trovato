@@ -1,5 +1,4 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/form.html" as form %}
 {% import "admin/macros/list.html" as list %}
 
 {% block page_title %}{{ t(s="AI Providers") }}{% endblock page_title %}
@@ -50,19 +49,19 @@
                 </td>
                 <td class="operations">
                     {{ list::row_action(href="/admin/system/ai-providers/" ~ provider.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ provider.id, row_id="row-" ~ provider.id) }}
-                    <form method="post" action="/admin/system/ai-providers/{{ provider.id }}/test" class="inline-form js-test-connection" data-provider-id="{{ provider.id }}" novalidate>
-                        {{ form::csrf(csrf_token=csrf_token) }}
-                        {#- This form stays as it is: static/js/ai-admin.js finds it by
-                            `js-test-connection` and its address answers JSON. -#}
-                        <button type="submit" id="act-test-{{ provider.id }}" aria-labelledby="act-test-{{ provider.id }} row-{{ provider.id }}" class="link-button">{{ t(s="Test", ctx="row action") }}</button>
-                    </form>
-                    {{ list::delete_button(action="/admin/system/ai-providers/" ~ provider.id ~ "/delete", label=t(s="Delete {name}", name=provider.label), confirm_text=t(s="Delete the {name} provider?", name=provider.label), csrf_token=csrf_token, text=t(s="Delete", ctx="row action"), id="act-delete-" ~ provider.id, row_id="row-" ~ provider.id) }}
+                    {#- static/js/ai-admin.js finds this button by `js-test-connection`;
+                        its address answers JSON. -#}
+                    <button type="submit" form="{{ test_form_id }}" formaction="/admin/system/ai-providers/{{ provider.id }}/test" id="act-test-{{ provider.id }}" aria-labelledby="act-test-{{ provider.id }} row-{{ provider.id }}" class="link-button js-test-connection" data-provider-id="{{ provider.id }}">{{ t(s="Test", ctx="row action") }}</button>
+                    {{ list::delete_link(href="/admin/system/ai-providers/" ~ provider.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ provider.id, row_id="row-" ~ provider.id) }}
                 </td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
 </div>
+{#- The form every row's Test button belongs to (form=), each posting to its
+    own provider's test address (formaction). -#}
+{{ test_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% else %}
 {{ list::empty(message=t(s="No AI providers configured."), add_url="/admin/system/ai-providers/add", add_label=t(s="Add a provider")) }}
 {% endif %}
@@ -84,21 +83,7 @@
     <h2 id="default-providers-heading">{{ t(s="Default Providers") }}</h2>
     <p>{{ t(s="Assign a default provider for each operation type. Plugins will use these unless they specify an override.") }}</p>
 
-    <form method="post" action="/admin/system/ai-providers/defaults" novalidate>
-        {{ form::hidden_fields(csrf_token=csrf_token, form_build_id=form_build_id) }}
-
-        {#- The enabled providers, as [id, label] pairs. -#}
-        {% set_global provider_options = [] %}
-        {% for provider in providers %}{% if provider.enabled %}{% set pair = [provider.id, provider.label] %}{% set_global provider_options = provider_options | concat(with=[pair]) %}{% endif %}{% endfor %}
-
-        {{ form::fieldset_start(legend=t(s="Default provider for each operation")) }}
-            {% for op in operation_defaults %}
-            {{ form::select(name="default_" ~ op.key, label=t(s=op.label), options=provider_options, value=op.default_provider | default(value=""), empty=t(s="— None —")) }}
-            {% endfor %}
-        {{ form::fieldset_end() }}
-
-        {{ form::actions(submit_label=t(s="Save defaults"), cancel_url="/admin/system/ai-providers") }}
-    </form>
+    {{ defaults_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </section>
 {% endif %}
 {% endblock content %}

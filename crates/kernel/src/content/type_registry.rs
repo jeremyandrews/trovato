@@ -46,6 +46,24 @@ struct ContentTypeRegistryInner {
     metrics: Arc<Metrics>,
 }
 
+/// One edit of a field from the admin field form, applied in one write by
+/// [`ContentTypeRegistry::edit_field`].
+pub struct FieldEdit<'a> {
+    /// The field's label.
+    pub label: &'a str,
+    /// Whether the field is required.
+    pub required: bool,
+    /// How many values it holds; `-1` for unlimited.
+    pub cardinality: i32,
+    /// A `CategoryReference` field's category, which must exist.
+    pub category: Option<&'a str>,
+    /// A `List` field's allowed values, as `(key, label)`, replacing what it
+    /// held.
+    pub allowed_values: Option<&'a [(String, String)]>,
+    /// Other `settings` keys to set, keeping the rest.
+    pub settings: &'a [(&'a str, serde_json::Value)],
+}
+
 /// Why a field could not be added to a content type.
 ///
 /// The first two are things a person does at the admin screen, so both admin
@@ -140,9 +158,11 @@ fn merge_settings_sql(patch_param: &str) -> String {
 /// `field_name` the plugin declares is replaced whole by the declared one,
 /// each existing field it does not declare (one an admin added, or one a newer
 /// plugin version stopped declaring) stays unchanged, and declared fields the
-/// row lacks are appended in declared order. A column that is not an object,
-/// or a `fields` that is not an array, is read as no fields, so a fresh or
-/// unreadable row gets the declared list as it is.
+/// row lacks are appended in declared order. One key of an existing field
+/// survives its replacement: `settings.filterable`, the site's "Filterable and
+/// sortable" choice (B207), which is the site's to make, not the plugin's. A
+/// column that is not an object, or a `fields` that is not an array, is read as
+/// no fields, so a fresh or unreadable row gets the declared list as it is.
 ///
 /// SQL for the same reason as [`merge_settings_sql`]: it reads the row as it
 /// stands when the statement writes it.
@@ -157,7 +177,12 @@ fn merge_declared_fields_sql(declared_param: &str) -> String {
     format!(
         "COALESCE((SELECT jsonb_agg(m.field ORDER BY m.grp, m.ord) FROM ( \
            SELECT COALESCE( \
-                    (SELECT d.field FROM jsonb_array_elements({declared}) \
+                    (SELECT d.field || jsonb_build_object('settings', \
+                              (CASE WHEN jsonb_typeof(d.field -> 'settings') = 'object' \
+                               THEN d.field -> 'settings' ELSE '{{}}'::jsonb END) \
+                              || jsonb_strip_nulls(jsonb_build_object('filterable', \
+                                   e.field -> 'settings' -> 'filterable'))) \
+                     FROM jsonb_array_elements({declared}) \
                        WITH ORDINALITY AS d(field, ord) \
                      WHERE d.field ->> 'field_name' = e.field ->> 'field_name' \
                      ORDER BY d.ord LIMIT 1), \
@@ -198,6 +223,9 @@ fn parse_field_type(field_type: &str) -> Option<trovato_sdk::types::FieldType> {
             max_items: None,
         },
         "blocks" => FieldType::Blocks,
+        "link" => FieldType::Link,
+        "list" => FieldType::List,
+        "telephone" => FieldType::Telephone,
         _ => return None,
     })
 }
@@ -317,6 +345,14 @@ impl ContentTypeRegistry {
     /// every other saved key and every admin-added field, and reset the title
     /// label to "Title".
     async fn register_type(&self, def: &ContentTypeDefinition, plugin_name: &str) -> Result<()> {
+        // A declaration the kernel cannot hold is refused whole, as the admin
+        // field form and a config import refuse it, rather than registered
+        // with a field its forms would lose on every save.
+        for field in &def.fields {
+            if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+                anyhow::bail!("field '{}': {problem}", field.field_name);
+            }
+        }
         let input = CreateItemType {
             type_name: def.machine_name.clone(),
             label: def.label.clone(),
@@ -473,6 +509,7 @@ impl ContentTypeRegistry {
     fn cache_written(&self, row: &ItemType) {
         self.cache_row(row);
         crate::cache::generation::bump(crate::cache::generation::CacheKind::ContentTypes);
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     }
 
     /// The row input `create` and `replace` both write.
@@ -699,6 +736,17 @@ impl ContentTypeRegistry {
     /// cannot carry a "fields" key, and leaving it alone is how a field edit
     /// used to report success while writing nothing.
     async fn persist_fields(&self, type_name: &str, def: &ContentTypeDefinition) -> Result<()> {
+        // Held from the write to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        self.persist_fields_locked(type_name, def).await
+    }
+
+    /// [`Self::persist_fields`] for a caller already holding `writes`.
+    async fn persist_fields_locked(
+        &self,
+        type_name: &str,
+        def: &ContentTypeDefinition,
+    ) -> Result<()> {
         let patch = serde_json::json!({
             "fields": serde_json::to_value(&def.fields).context("serialize fields")?,
         });
@@ -707,8 +755,6 @@ impl ContentTypeRegistry {
             "UPDATE item_type SET settings = {merge} WHERE type = $1 {RETURNING_ITEM_TYPE}",
             merge = merge_settings_sql("$2"),
         );
-        // Held from the write to the cache update; see `writes`.
-        let _write = self.inner.writes.lock().await;
         let row = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)
             .bind(&patch)
@@ -750,16 +796,15 @@ impl ContentTypeRegistry {
         Ok(())
     }
 
-    /// Point a `CategoryReference` field at another category, which must
-    /// exist. Values already stored are not rewritten; the next write of the
-    /// field is checked against the new category.
-    pub async fn set_field_category(
+    /// Set one key of a field's `settings` (B207: `filterable`), keeping the
+    /// rest.
+    pub async fn set_field_setting(
         &self,
         type_name: &str,
         field_name: &str,
-        category: &str,
-    ) -> Result<(), AddFieldError> {
-        let category = self.existing_category(category.trim()).await?;
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<()> {
         let mut def = self
             .get_or_load(type_name)
             .await?
@@ -769,16 +814,99 @@ impl ContentTypeRegistry {
             .iter_mut()
             .find(|f| f.field_name == field_name)
             .context("field not found")?;
-        let FieldType::CategoryReference(current) = &mut field.field_type else {
-            return Err(anyhow::anyhow!("field '{field_name}' is not a category reference").into());
-        };
-        if *current == category {
-            return Ok(());
+        if !field.settings.is_object() {
+            field.settings = serde_json::Value::Object(serde_json::Map::new());
         }
-        *current = category;
+        if let Some(settings) = field.settings.as_object_mut() {
+            settings.insert(key.to_string(), value);
+        }
         self.persist_fields(type_name, &def).await?;
-        info!(type_name = %type_name, field = %field_name, "field category changed");
+        info!(type_name = %type_name, field = %field_name, key, "field setting updated");
         Ok(())
+    }
+
+    /// Apply the admin field form's whole edit to one field in one write:
+    /// its label, required flag and cardinality, and, when given, its
+    /// category (a `CategoryReference` field, which must exist), its allowed
+    /// values (a `List` field, replacing what it held) and its other
+    /// `settings` keys.
+    ///
+    /// The type is read and written while `writes` is held, so a refused edit
+    /// changes nothing and two edits on this server never write over each
+    /// other from the same stale read. Values already stored are not
+    /// rewritten: the next write of the field is checked against its new
+    /// definition, and the item page shows the escaped key for a List value
+    /// no longer on the list.
+    ///
+    /// Returns whether a `List` field's labels changed for a key it already
+    /// had or lost a key, the change that leaves stored search text stale:
+    /// the caller reindexes the type ([`crate::search::SearchService::reindex_bundle`]).
+    pub async fn edit_field(
+        &self,
+        type_name: &str,
+        field_name: &str,
+        edit: FieldEdit<'_>,
+    ) -> Result<bool, AddFieldError> {
+        let category = match edit.category {
+            Some(category) => Some(self.existing_category(category.trim()).await?),
+            None => None,
+        };
+
+        // Held from the read to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        let row = ItemType::find_by_type(&self.inner.pool, type_name)
+            .await?
+            .context("content type not found")?;
+        let mut def = self.definition_from_row(&row);
+        let field = def
+            .fields
+            .iter_mut()
+            .find(|f| f.field_name == field_name)
+            .context("field not found")?;
+
+        field.label = edit.label.to_string();
+        field.required = edit.required;
+        field.cardinality = edit.cardinality;
+        if let Some(category) = category {
+            let FieldType::CategoryReference(current) = &mut field.field_type else {
+                return Err(
+                    anyhow::anyhow!("field '{field_name}' is not a category reference").into(),
+                );
+            };
+            *current = category;
+        }
+        if !field.settings.is_object() {
+            field.settings = serde_json::Value::Object(serde_json::Map::new());
+        }
+        let mut labels_changed = false;
+        if let Some(values) = edit.allowed_values {
+            if !matches!(field.field_type, FieldType::List) {
+                return Err(anyhow::anyhow!("field '{field_name}' is not a list").into());
+            }
+            let before = crate::content::field_value::list_options(&field.settings);
+            labels_changed = before
+                .iter()
+                .any(|(key, label)| !values.iter().any(|(k, l)| k == key && l == label));
+            let array: Vec<serde_json::Value> = values
+                .iter()
+                .map(|(key, label)| serde_json::json!({ "key": key, "label": label }))
+                .collect();
+            if let Some(settings) = field.settings.as_object_mut() {
+                settings.insert("allowed_values".into(), serde_json::Value::Array(array));
+            }
+        }
+        if let Some(settings) = field.settings.as_object_mut() {
+            for (key, value) in edit.settings {
+                settings.insert((*key).to_string(), value.clone());
+            }
+        }
+        if let Some(problem) = crate::content::field_values::field_definition_problem(field) {
+            return Err(anyhow::anyhow!("field '{field_name}': {problem}").into());
+        }
+
+        self.persist_fields_locked(type_name, &def).await?;
+        info!(type_name = %type_name, field = %field_name, "field updated");
+        Ok(labels_changed)
     }
 
     /// `category` if a category with that machine name exists.

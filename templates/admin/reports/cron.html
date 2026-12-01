@@ -4,6 +4,8 @@
 {% block page_title %}{{ t(s="Cron") }}{% endblock page_title %}
 
 {% block content %}
+<p>{{ t(s="Cron runs routine sweeps on an interval. Work due at a known second, such as a scheduled publish, is a timer.") }} <a href="/admin/reports/timers">{{ t(s="Timers") }}</a></p>
+
 <section class="admin-card" aria-labelledby="cron-last-run">
     <h2 id="cron-last-run" class="report-heading">{{ t(s="Last run") }}</h2>
     {% if last_run %}
@@ -53,6 +55,25 @@
     <p>{{ t(s="Set by the CRON_INTERVAL_SECS environment variable, which overrides the site setting. Change or unset it and restart to change this.") }}</p>
     {% elif may_configure_scheduler %}
     {{ scheduler_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% else %}
+    <p>{{ t(s='Changing this needs "administer site".') }}</p>
+    {% endif %}
+</section>
+
+<section class="admin-card" aria-labelledby="cron-queue-runner">
+    <h2 id="cron-queue-runner" class="report-heading">{{ t(s="Resident queue runner") }}</h2>
+    {% if queue_runner_enabled and queue_runner_running %}
+    <p>{{ t(s="On: this server's runner drains queued jobs every {secs} seconds, and its cron leaves them to it.", secs=queue_runner_interval_secs) }}</p>
+    {% elif queue_runner_enabled %}
+    <p>{{ t(s="Saved as on, but this server has not started the runner: it starts when this server restarts. Until then cron keeps draining queued jobs.") }}</p>
+    {% elif queue_runner_running %}
+    <p>{{ t(s="Off: this server's runner is idle and queued jobs are drained at each cron run.") }}</p>
+    {% else %}
+    <p>{{ t(s="Off: queued jobs, such as plugin work and search embeddings, are drained at each cron run.") }}</p>
+    {% endif %}
+    <p>{{ t(s="Turn it on when queued work should finish within seconds rather than by the next cron run. It needs a server that keeps running between requests.") }}</p>
+    {% if queue_runner_form %}
+    {{ queue_runner_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     {% else %}
     <p>{{ t(s='Changing this needs "administer site".') }}</p>
     {% endif %}

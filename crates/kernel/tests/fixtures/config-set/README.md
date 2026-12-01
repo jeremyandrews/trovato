@@ -12,8 +12,9 @@ to the Ritrovo repository, so the kernel's tests would have been asserting on
 files another repository is free to change. A test that fails because a downstream
 project renamed a field is a test about the wrong thing.
 
-So the kernel keeps its own, here. `docs/tutorial/config/` stays where it is,
-because the released image ships it and the tutorial still imports it.
+So the kernel keeps its own, here. A16 deleted `docs/tutorial/config/` and the
+image no longer ships it: the tutorial imports Ritrovo's set from a Ritrovo
+checkout.
 
 ## What it covers, and why each file is in it
 

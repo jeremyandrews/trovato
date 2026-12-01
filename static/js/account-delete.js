@@ -10,16 +10,15 @@
   var status = document.getElementById("delete-passkey-status");
   if (!button) { return; }
 
-  function show(message) { if (status) { status.textContent = message; } }
+  function show(message, level) {
+    if (status) { Trovato.showMessage(message, level || "status", status); }
+  }
 
   if (!window.PublicKeyCredential) {
     button.disabled = true;
     show("This browser does not support passkeys.");
     return;
   }
-
-  var meta = document.querySelector('meta[name="csrf-token"]');
-  var csrf = meta ? meta.getAttribute("content") : "";
 
   // WebAuthn speaks ArrayBuffers; the JSON wire format uses base64url.
   function b64urlToBuffer(value) {
@@ -38,16 +37,10 @@
     return window.btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
   }
 
+  // Trovato.fetch sends the page's CSRF token and takes the next one from
+  // the answer, so /finish has a live token after /start spent the first.
   function post(url, body) {
-    return window.fetch(url, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        "X-CSRF-Token": csrf
-      },
-      body: body ? JSON.stringify(body) : "{}"
-    });
+    return Trovato.fetchJson(url, { method: "POST", json: body || {} });
   }
 
   button.addEventListener("click", function () {
@@ -55,10 +48,6 @@
     show("Follow your device's prompt…");
 
     post("/user/delete/passkey/start")
-      .then(function (response) {
-        if (!response.ok) { throw new Error("Could not start verification."); }
-        return response.json();
-      })
       .then(function (started) {
         var pk = started.publicKey;
         pk.challenge = b64urlToBuffer(pk.challenge);
@@ -87,12 +76,11 @@
           }
         });
       })
-      .then(function (response) {
-        if (!response.ok) { throw new Error("That passkey was not accepted."); }
+      .then(function () {
         window.location.href = "/user/delete/confirm";
       })
       .catch(function (err) {
-        show(err.message || "Verification failed.");
+        show(err.message || "Verification failed.", "error");
         button.disabled = false;
       });
   });
