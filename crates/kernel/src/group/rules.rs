@@ -275,6 +275,22 @@ impl GroupTypeSet {
         v
     }
 
+    /// The SQL predicate for `op` and `user` over the `item` row from these
+    /// types, or `None` when group rules cannot affect the result. What
+    /// [`GroupRules::predicate`] returns for the server's current types.
+    pub fn predicate_for(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<String> {
+        let op = normalize_operation(op)?;
+        if bypasses(user) {
+            return None;
+        }
+        predicate_sql(self, op, &Viewer::of(user), item_types)
+    }
+
     /// Whether group rules may decide `op` on an item of `item_type`: it is a
     /// governing group type, or a governing type lists it as content.
     pub fn may_govern(&self, item_type: &str, op: &str) -> bool {
@@ -703,14 +719,11 @@ impl GroupRules {
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Result<Option<String>> {
-        let Some(op) = normalize_operation(op) else {
-            return Ok(None);
-        };
-        if bypasses(user) {
+        if normalize_operation(op).is_none() || bypasses(user) {
             return Ok(None);
         }
         let set = self.types().await?;
-        Ok(predicate_sql(&set, op, &Viewer::of(user), item_types))
+        Ok(set.predicate_for(op, user, item_types))
     }
 }
 
