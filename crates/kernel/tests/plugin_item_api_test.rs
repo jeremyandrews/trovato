@@ -1280,9 +1280,10 @@ async fn save_item_create_gets_its_pathauto_alias() {
     let item_type = "b87b_plugin_alias";
     ensure_type(&pool, item_type).await;
     sqlx::query(
-        "INSERT INTO site_config (key, value) VALUES ('pathauto_patterns', $1) \
-         ON CONFLICT (key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
+        "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'pathauto_patterns', $2) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
     )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
     .bind(json!({ item_type: "plugin-made/[title]" }))
     .execute(&pool)
     .await

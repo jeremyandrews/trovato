@@ -737,3 +737,58 @@ fn the_alias_forms_go_through_the_pipeline() {
         assert_eq!(count().await, 0, "deleted");
     });
 }
+
+/// `/user/login` (even behind a language prefix) and `/search` are kernel
+/// paths: aliasing either away is refused at write time, nothing is written,
+/// and the real `/user/login` route still answers rather than being shadowed
+/// (BG4 part a, `services::reserved_path`).
+#[test]
+fn test_e2e_reserved_path_cannot_be_aliased() {
+    run_test(async {
+        let app = shared_app().await;
+        let aliases = app.state.aliases();
+
+        let error = aliases
+            .create(CreateUrlAlias {
+                source: "/item/some-item".to_string(),
+                alias: "/it/user/login".to_string(),
+                language: None,
+                stage_id: None,
+            })
+            .await
+            .expect_err("a language-prefixed /user/login must still be refused");
+        assert!(error.to_string().contains("kernel path"), "{error}");
+        assert!(
+            UrlAlias::find_by_alias(&app.db, "/it/user/login")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let error = aliases
+            .create(CreateUrlAlias {
+                source: "/item/some-other-item".to_string(),
+                alias: "/search".to_string(),
+                language: None,
+                stage_id: None,
+            })
+            .await
+            .expect_err("/search is a kernel path");
+        assert!(error.to_string().contains("kernel path"), "{error}");
+        assert!(
+            UrlAlias::find_by_alias(&app.db, "/search")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let response = app
+            .request(Request::get("/user/login").body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the real login page should still answer"
+        );
+    });
+}

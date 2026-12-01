@@ -216,7 +216,17 @@ impl SiteConfig {
 
     /// Set a configuration value (default tenant).
     pub async fn set(pool: &PgPool, key: &str, value: serde_json::Value) -> Result<()> {
-        Self::set_in(pool, key, value).await?;
+        Self::set_for_tenant(pool, key, value, crate::models::tenant::DEFAULT_TENANT_ID).await
+    }
+
+    /// Set a configuration value for a specific tenant.
+    pub async fn set_for_tenant(
+        pool: &PgPool,
+        key: &str,
+        value: serde_json::Value,
+        tenant_id: uuid::Uuid,
+    ) -> Result<()> {
+        Self::set_in(pool, key, value, tenant_id).await?;
         // Every server drops its in-memory site config (the front page path).
         crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
         purge_for_key(key);
@@ -231,14 +241,16 @@ impl SiteConfig {
         executor: E,
         key: &str,
         value: serde_json::Value,
+        tenant_id: uuid::Uuid,
     ) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO site_config (key, value, updated)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT (key) DO UPDATE SET value = $2, updated = NOW()
+            INSERT INTO site_config (tenant_id, key, value, updated)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (tenant_id, key) DO UPDATE SET value = $3, updated = NOW()
             "#,
         )
+        .bind(tenant_id)
         .bind(key)
         .bind(value)
         .execute(executor)
@@ -261,6 +273,29 @@ impl SiteConfig {
     pub async fn get_resolved(pool: &PgPool, key: &str) -> Result<Option<serde_json::Value>> {
         let value = Self::get(pool, key).await?;
         Ok(value.map(Self::resolve_secret_refs))
+    }
+
+    /// [`Self::get_resolved`] for a specific tenant.
+    ///
+    /// `env:`/`literal:` resolution applies only for the default tenant: a
+    /// blog's own value is returned exactly as stored, even if it happens to
+    /// start with `env:`, so a blog role can never read a process
+    /// environment variable by typing the right prefix into a per-blog
+    /// field. A non-default tenant with no row of its own still falls back
+    /// to the default tenant's value (via [`Self::get_for_tenant`]) — which
+    /// is a network setting, so it is resolved, exactly as
+    /// [`Self::get_resolved`] resolves it directly.
+    pub async fn get_resolved_for_tenant(
+        pool: &PgPool,
+        key: &str,
+        tenant_id: uuid::Uuid,
+    ) -> Result<Option<serde_json::Value>> {
+        let value = Self::get_for_tenant(pool, key, tenant_id).await?;
+        if tenant_id == crate::models::tenant::DEFAULT_TENANT_ID {
+            Ok(value.map(Self::resolve_secret_refs))
+        } else {
+            Ok(value)
+        }
     }
 
     /// Resolve secret references in a JSON value.
@@ -303,13 +338,15 @@ impl SiteConfig {
     }
 
     /// Check if the site is installed.
-    /// Delete a setting.
+    /// Delete a setting (default tenant only — every caller today deletes a
+    /// network-only key; a blog's own row, if one could exist, is untouched).
     ///
     /// Used when one key supersedes another, so a site is not left with two
     /// settings that can disagree.
     pub async fn delete(pool: &PgPool, key: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM site_config WHERE key = $1")
+        let result = sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(key)
+            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
             .execute(pool)
             .await
             .context("failed to delete site config")?;
@@ -381,15 +418,23 @@ impl SiteConfig {
         Self::set(pool, "site_front_page", serde_json::json!(path)).await
     }
 
-    /// Get all configuration as a map.
+    /// Get all configuration as a map (default tenant).
+    ///
+    /// Explicitly scoped rather than an unfiltered `SELECT`: once a second
+    /// tenant can hold a row for the same key (the composite `(tenant_id,
+    /// key)` primary key), an unfiltered read would mix every tenant's rows
+    /// into one map keyed by `key` alone, silently dropping whichever row a
+    /// `HashMap` collected last.
     pub async fn all(
         pool: &PgPool,
     ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
-        let configs =
-            sqlx::query_as::<_, SiteConfig>("SELECT key, value, updated FROM site_config")
-                .fetch_all(pool)
-                .await
-                .context("failed to get all site configs")?;
+        let configs = sqlx::query_as::<_, SiteConfig>(
+            "SELECT key, value, updated FROM site_config WHERE tenant_id = $1",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(pool)
+        .await
+        .context("failed to get all site configs")?;
 
         Ok(configs.into_iter().map(|c| (c.key, c.value)).collect())
     }

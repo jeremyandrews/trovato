@@ -346,6 +346,23 @@ pub struct RuntimeConfig {
     /// Tenant resolution strategy for each request.
     pub tenant_resolution: crate::middleware::TenantResolution,
 
+    /// A hostname that always carries the default tenant, exempt from
+    /// host-mode resolution: network administration, signup, incoming
+    /// webhooks (`NETWORK_HOST`). Only meaningful once
+    /// `TENANT_RESOLUTION_METHOD=host`.
+    pub network_host: Option<String>,
+
+    /// The base domain host-mode subdomains are created under (`BASE_DOMAIN`,
+    /// e.g. `trovato.blog`). A custom domain may not equal it or be a
+    /// subdomain of it. Only meaningful once `TENANT_RESOLUTION_METHOD=host`.
+    pub base_domain: Option<String>,
+
+    /// Bearer token gating `GET /_tenant/domain-allowed`
+    /// (`DOMAIN_CHECK_SECRET`), the reverse-proxy on-demand-TLS authorization
+    /// endpoint. Unset: only a loopback caller sees it, the same rule
+    /// `/metrics` uses (see `crate::routes::health::is_operator`).
+    pub domain_check_secret: Option<String>,
+
     /// Request duration above which a request is logged as slow, and above five
     /// times which it is logged as an error.
     pub slow_request_threshold_ms: u128,
@@ -982,6 +999,13 @@ impl Config {
             cron_key: get("CRON_KEY").unwrap_or_else(|| "default-cron-key".to_string()),
             security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
+            network_host: get("NETWORK_HOST")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty()),
+            base_domain: get("BASE_DOMAIN")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty()),
+            domain_check_secret: get("DOMAIN_CHECK_SECRET").filter(|t| !t.trim().is_empty()),
             slow_request_threshold_ms: parse_or(get, "QUERY_SLOW_THRESHOLD_MS", 100),
             server_timing: crate::middleware::ServerTimingDetail::from_setting(
                 get("SERVER_TIMING").as_deref(),

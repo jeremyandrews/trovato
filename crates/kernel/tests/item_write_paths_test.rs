@@ -38,9 +38,10 @@ async fn ensure_type_with_pattern(app: &TestApp) {
     .await
     .expect("seed item type");
     sqlx::query(
-        "INSERT INTO site_config (key, value) VALUES ('pathauto_patterns', $1) \
-         ON CONFLICT (key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
+        "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'pathauto_patterns', $2) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = site_config.value || EXCLUDED.value",
     )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
     .bind(serde_json::json!({ TYPE: "b87b/[title]" }))
     .execute(&app.db)
     .await
