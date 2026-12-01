@@ -51,7 +51,7 @@ impl BoundedRedis for Client {
     fn bounded_connection(
         &self,
     ) -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send {
-        connect(self, REDIS_RESPONSE_TIMEOUT)
+        connect(self)
     }
 }
 
@@ -62,12 +62,9 @@ pub fn connection_config(response_timeout: Duration) -> AsyncConnectionConfig {
         .set_response_timeout(response_timeout)
 }
 
-async fn connect(
-    client: &Client,
-    response_timeout: Duration,
-) -> RedisResult<MultiplexedConnection> {
+async fn connect(client: &Client) -> RedisResult<MultiplexedConnection> {
     client
-        .get_multiplexed_async_connection_with_config(&connection_config(response_timeout))
+        .get_multiplexed_async_connection_with_config(&connection_config(REDIS_RESPONSE_TIMEOUT))
         .await
 }
 

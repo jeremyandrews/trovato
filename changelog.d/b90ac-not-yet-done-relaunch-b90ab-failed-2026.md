@@ -8,7 +8,7 @@ legacy mail and reindex handlers are gone; background jobs live in
 `queue:email:send` and `queue:search:reindex` are no longer read and may be
 deleted (`UPGRADING.md`).
 
-**API change:** `/cron/status` no longer has `queue_lengths`, whose two counts
-were always zero. It reports `plugin_queue` (ready, claimed, dead) and
+**API change:** `/cron/status` no longer has `queue_lengths`, the lengths of
+two lists nothing filled. It reports `plugin_queue` (ready, claimed, dead) and
 `mail_outbox` (queued, sending, sent, failed, suppressed, cancelled), each from
 one grouped query, under the same `administer site` permission.

@@ -254,10 +254,9 @@ async fn cron_status(State(state): State<AppState>, session: Session) -> Respons
         }
     };
 
-    let (plugin_queue, mail_outbox) = tokio::join!(
-        plugin_queue_counts(state.db()),
-        mail_outbox_counts(state.db())
-    );
+    // One after the other, so a poll holds at most one pooled connection.
+    let plugin_queue = plugin_queue_counts(state.db()).await;
+    let mail_outbox = mail_outbox_counts(state.db()).await;
 
     Json(CronStatusResponse {
         last_run,

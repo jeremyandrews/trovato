@@ -396,8 +396,9 @@ redis-cli -u "$REDIS_URL" DEL queue:email:send queue:search:reindex
 Nothing else in Redis changes: sessions, rate limits, the cache and cron
 locks stay where they are.
 
-**API change: `/cron/status`.** The response lost `queue_lengths` (with its
-`email_send` and `search_reindex` counts, which were always zero) and gained
+**API change: `/cron/status`.** The response lost `queue_lengths` (the
+lengths of those two lists, which nothing has filled since the mail outbox
+landed) and gained
 the counts of the two real queues, each by status:
 
 ```json
@@ -410,8 +411,10 @@ the counts of the two real queues, each by status:
 
 `plugin_queue` or `mail_outbox` is `null` when its count could not be read,
 so a database error never reads as an empty queue. The route still needs
-`administer site`. A monitor that read `queue_lengths` should read
-`plugin_queue.dead` and `mail_outbox.failed` instead.
+`administer site`. A monitor that watched `queue_lengths` for a backlog
+should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
+on work that will not be retried, watch `plugin_queue.dead` and
+`mail_outbox.failed`.
 
 ## v0.105.0 — 2026-11-25
 

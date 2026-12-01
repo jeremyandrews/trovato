@@ -903,6 +903,13 @@ fn e2e_cron_status_requires_admin() {
 /// in `plugin_queue` and mail in `mail_outbox`, each counted by status. It
 /// used to report the length of two Redis lists of the v1 queue that nothing
 /// filled, so an operator read zero there whatever the real queues held.
+///
+/// The test adds a different number of rows in each of several statuses and
+/// checks that each count moved by exactly its own number, so a handler that
+/// answered constants or swapped two statuses fails. It uses statuses no other
+/// test in this binary writes and that nothing moves on its own: claimed jobs
+/// with a lease far in the future, dead jobs, and mail that is already failed,
+/// suppressed or cancelled.
 #[test]
 fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
     run_test(async {
@@ -911,33 +918,118 @@ fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
             .create_and_login_admin("admin_cron_status", "password123", "cron_status@test.com")
             .await;
 
-        let response = app
-            .request_with_cookies(
-                Request::get("/cron/status").body(Body::empty()).unwrap(),
-                &cookies,
-            )
-            .await;
-        let status = response.status();
-        let body = response_json(response).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        async fn status_body(app: &TestApp, cookies: &str) -> Value {
+            let response = app
+                .request_with_cookies(
+                    Request::get("/cron/status").body(Body::empty()).unwrap(),
+                    cookies,
+                )
+                .await;
+            let status = response.status();
+            let body = response_json(response).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+        fn keys(v: &Value) -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("expected an object: {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        }
+        fn count(body: &Value, table: &str, status: &str) -> u64 {
+            body[table][status]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{table}.{status} must be a count: {body}"))
+        }
 
-        for key in ["ready", "claimed", "dead"] {
-            assert!(
-                body["plugin_queue"][key].is_u64(),
-                "plugin_queue.{key} must be a count: {body}"
-            );
+        let before = status_body(app, &cookies).await;
+        // Exactly these keys: the v1 queue's `queue_lengths` is gone.
+        assert_eq!(
+            keys(&before),
+            ["last_run", "mail_outbox", "plugin_queue"],
+            "{before}"
+        );
+        assert_eq!(
+            keys(&before["plugin_queue"]),
+            ["claimed", "dead", "ready"],
+            "{before}"
+        );
+        assert_eq!(
+            keys(&before["mail_outbox"]),
+            [
+                "cancelled",
+                "failed",
+                "queued",
+                "sending",
+                "sent",
+                "suppressed"
+            ],
+            "{before}"
+        );
+
+        let marker = format!("cron_status_{}", uuid::Uuid::new_v4().simple());
+        let pool = app.db.clone();
+        let cleanup_marker = marker.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM plugin_queue WHERE queue_name = $1")
+                .bind(&cleanup_marker)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM mail_outbox WHERE category = $1")
+                .bind(&cleanup_marker)
+                .execute(&pool)
+                .await;
+        });
+
+        let far = Utc::now().timestamp() + 86_400;
+        for (status, n) in [("claimed", 2), ("dead", 3)] {
+            for _ in 0..n {
+                sqlx::query(
+                    "INSERT INTO plugin_queue \
+                     (plugin_name, queue_name, payload, created_at, status, locked_until) \
+                     VALUES ('cron_status_fixture', $1, '{}'::jsonb, $2, $3, $4)",
+                )
+                .bind(&marker)
+                .bind(Utc::now().timestamp())
+                .bind(status)
+                .bind(far)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
         }
-        for key in ["queued", "sending", "failed"] {
-            assert!(
-                body["mail_outbox"][key].is_u64(),
-                "mail_outbox.{key} must be a count: {body}"
-            );
+        for (status, n) in [("failed", 4), ("suppressed", 5), ("cancelled", 6)] {
+            for _ in 0..n {
+                sqlx::query(
+                    "INSERT INTO mail_outbox \
+                     (tenant_id, kind, category, recipient, subject, status, finished_at) \
+                     VALUES ($1, 'transactional', $2, 'nobody@example.invalid', 'fixture', $3, now())",
+                )
+                .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+                .bind(&marker)
+                .bind(status)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
         }
-        let text = body.to_string();
-        for gone in ["queue_lengths", "email_send", "search_reindex"] {
-            assert!(
-                !text.contains(gone),
-                "the Redis v1 queue is gone, so `{gone}` must not be reported: {body}"
+
+        let after = status_body(app, &cookies).await;
+        for (table, status, added) in [
+            ("plugin_queue", "claimed", 2),
+            ("plugin_queue", "dead", 3),
+            ("mail_outbox", "failed", 4),
+            ("mail_outbox", "suppressed", 5),
+            ("mail_outbox", "cancelled", 6),
+        ] {
+            assert_eq!(
+                count(&after, table, status),
+                count(&before, table, status) + added,
+                "{table}.{status} must count the {added} rows added: before {before}, after {after}"
             );
         }
     });

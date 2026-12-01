@@ -80,9 +80,10 @@ fn a_stuck_task_is_timed_out_and_the_next_run_proceeds() {
         cron.set_task_timeout(Duration::from_secs(1));
         let cron = Arc::new(cron);
 
-        // Nothing can delete from form_state_cache while this is held.
+        // Nothing can delete from form_state_cache while this is held; readers
+        // still can, so only the cleanup waits.
         let mut blocker = app.db.begin().await.unwrap();
-        sqlx::query("LOCK TABLE form_state_cache IN ACCESS EXCLUSIVE MODE")
+        sqlx::query("LOCK TABLE form_state_cache IN SHARE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();

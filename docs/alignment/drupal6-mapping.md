@@ -361,9 +361,8 @@ Systematic mapping of Drupal 6 + CCK + Views subsystems to their Trovato equival
 | Distributed cron locking | Redis SET NX EX with heartbeat | Aligned |
 
 **Key files:**
-- `crates/kernel/src/cron/mod.rs` -- CronService, distributed locking
+- `crates/kernel/src/cron/mod.rs` -- CronService, distributed locking, plugin queue drain
 - `crates/kernel/src/cron/tasks.rs` -- task implementations
-- `crates/kernel/src/cron/mod.rs` -- plugin queue drain (`drain_plugin_queues`)
 
 ---
 
