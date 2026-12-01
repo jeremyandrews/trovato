@@ -229,7 +229,8 @@ async fn list_aliases(
     };
 
     let query = ListQuery::from_params(&params);
-    let sort = query.sort(ALIAS_SORTS, ("created", true));
+    // By alias, as Drupal lists them, so a page is found where it reads.
+    let sort = query.sort(ALIAS_SORTS, ("alias", false));
     let like = query.like();
 
     let (aliases, total) = match UrlAlias::admin_page(

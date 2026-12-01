@@ -28,6 +28,7 @@
                     {{ list::sort_th(label=t(s="Username"), key="name", list=list) }}
                     {{ list::sort_th(label=t(s="Email"), key="email", list=list) }}
                     {{ list::sort_th(label=t(s="Status"), key="status", list=list) }}
+                    <th scope="col">{{ t(s="Roles") }}</th>
                     <th scope="col">{{ t(s="Admin") }}</th>
                     <th scope="col" class="operations">{{ t(s="Operations") }}</th>
                 </tr>
@@ -42,6 +43,7 @@
                     <td>
                         {% set state = states[user.id] %}{{ list::status(label=t(s=state.label), kind=state.kind) }}
                     </td>
+                    <td>{{ user_roles[user.id] | default(value=[]) | join(sep=", ") }}</td>
                     <td>{% if user.is_admin %}{{ t(s="Yes") }}{% else %}{{ t(s="No") }}{% endif %}</td>
                     <td class="operations">
                         {{ list::row_action(href="/admin/people/" ~ user.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ user.id, row_id="row-" ~ user.id) }}

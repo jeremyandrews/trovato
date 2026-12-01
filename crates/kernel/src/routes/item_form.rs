@@ -79,6 +79,7 @@ pub(crate) async fn build(
     }
     extra.push(url_alias_element(state, item).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
+    extra.extend(menu_element(state, user, item).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
     let mode = preview_mode(state, type_name).await;
     if mode != PreviewMode::Disabled {
@@ -1010,6 +1011,226 @@ fn parse_authored_on(value: &str) -> Option<i64> {
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, AUTHORED_ON_SECONDS_FORMAT))
         .ok()
         .map(|t| t.and_utc().timestamp())
+}
+
+/// The menus the item form offers a link in: the two the theme renders.
+const ITEM_MENUS: [(&str, &str); 2] = [("main", "<Main navigation>"), ("footer", "<Footer>")];
+
+/// Posted beside the menu settings when the form rendered them: an unchecked
+/// "Provide a menu link" posts nothing, so without it "remove the link" and
+/// "never offered" are the same request.
+pub(crate) const MENU_RENDERED: &str = "_menu_rendered";
+
+/// Who may set an item's menu link from its form: whoever may edit the menus.
+const MENU_PERMISSION: &str = "administer site";
+
+/// The Live links of the menus the form offers, in menu then weight order.
+async fn offered_menu_links(state: &AppState) -> Vec<crate::models::MenuLink> {
+    let mut links = Vec::new();
+    for (menu, _) in ITEM_MENUS {
+        match crate::models::MenuLink::find_by_menu_and_stage(
+            state.db(),
+            menu,
+            crate::models::stage::LIVE_STAGE_ID,
+        )
+        .await
+        {
+            Ok(found) => links.extend(found),
+            Err(e) => tracing::warn!(error = %e, menu, "menu links for the item form failed"),
+        }
+    }
+    links
+}
+
+/// The kernel menu link that points at `item`, if it has one.
+fn item_link<'a>(
+    links: &'a [crate::models::MenuLink],
+    item: Option<&Item>,
+) -> Option<&'a crate::models::MenuLink> {
+    let item = item?;
+    let path = format!("/item/{}", item.id);
+    links.iter().find(|l| l.plugin == "core" && l.path == path)
+}
+
+/// The "Menu settings" section of the item form, as Drupal's node form has
+/// it: "Provide a menu link", the link's title, its parent (a menu, or a link
+/// in it) and its weight. Offered to a user who may edit the menus; an
+/// existing link to the item fills it in.
+pub(crate) async fn menu_element(
+    state: &AppState,
+    user: &UserContext,
+    item: Option<&Item>,
+) -> Vec<(String, FormElement)> {
+    if !user.can(MENU_PERMISSION) {
+        return Vec::new();
+    }
+    let links = offered_menu_links(state).await;
+    let current = item_link(&links, item);
+    // The item's own link and everything under it cannot be its parent.
+    let own_subtree = current
+        .map(|c| super::admin_menu::descendants_of(&links, c.id))
+        .unwrap_or_default();
+
+    let mut parents: Vec<(String, String)> = Vec::new();
+    for (menu, label) in ITEM_MENUS {
+        parents.push((format!("{menu}:"), label.to_string()));
+        for link in links.iter().filter(|l| l.menu_name == menu) {
+            if own_subtree.contains(&link.id) {
+                continue;
+            }
+            let depth = if link.parent_id.is_some() {
+                "-- --"
+            } else {
+                "--"
+            };
+            parents.push((
+                format!("{menu}:{}", link.id),
+                format!("{depth} {}", link.title),
+            ));
+        }
+    }
+    let parent_value = current.map_or_else(
+        || "main:".to_string(),
+        |c| {
+            format!(
+                "{}:{}",
+                c.menu_name,
+                c.parent_id.map(|p| p.to_string()).unwrap_or_default()
+            )
+        },
+    );
+
+    let fieldset = FormElement::fieldset()
+        .title("Menu settings")
+        .weight(crate::content::STATUS_WEIGHT + 7)
+        .attribute("id", "menu-settings")
+        .child(
+            "menu_enabled",
+            FormElement::checkbox()
+                .title("Provide a menu link")
+                .default_value(current.is_some())
+                .weight(0),
+        )
+        .child(
+            "menu_title",
+            FormElement::textfield()
+                .title("Menu link title")
+                .description("Leave empty to use the title.")
+                .default_value(current.map(|c| c.title.clone()).unwrap_or_default())
+                .weight(1),
+        )
+        .child(
+            "menu_parent",
+            FormElement::select(parents)
+                .data_options()
+                .title("Parent link")
+                .default_value(parent_value)
+                .weight(2),
+        )
+        .child(
+            "menu_weight",
+            FormElement::input("number")
+                .title("Weight")
+                .description("Links with a lower weight are listed first.")
+                .default_value(current.map(|c| c.weight).unwrap_or(0).to_string())
+                .weight(3),
+        )
+        .child(
+            MENU_RENDERED,
+            FormElement::hidden().default_value("1").weight(4),
+        );
+    vec![("menu".to_string(), fieldset)]
+}
+
+/// Apply the menu settings a saved form asked for to `item`: create or update
+/// its link (pointing at `/item/{id}`, which the menus show at the item's
+/// alias) when "Provide a menu link" is checked, remove it when unchecked.
+/// Nothing when the form did not offer the settings, or the user may not edit
+/// the menus. A failed write is logged; the item is already saved.
+pub(crate) async fn apply_menu(
+    state: &AppState,
+    user: &UserContext,
+    item: &Item,
+    posted: &PostedForm,
+) {
+    if !posted.contains(MENU_RENDERED) || !user.can(MENU_PERMISSION) {
+        return;
+    }
+    let links = offered_menu_links(state).await;
+    let current = item_link(&links, Some(item)).cloned();
+
+    if !posted.contains("menu_enabled") {
+        if let Some(link) = current
+            && let Err(e) = state.menu_links().delete(link.id).await
+        {
+            tracing::warn!(error = %e, item_id = %item.id, "failed to remove the item's menu link");
+        }
+        return;
+    }
+
+    let title = posted
+        .get("menu_title")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| item.title.clone(), str::to_string);
+    let (menu, parent) = posted
+        .get("menu_parent")
+        .and_then(|v| v.split_once(':'))
+        .unwrap_or(("main", ""));
+    let Some((menu, _)) = ITEM_MENUS.iter().find(|(m, _)| *m == menu) else {
+        return;
+    };
+    // A parent must be a link of the chosen menu, and neither the item's own
+    // link nor one under it, which would make a cycle (the menu admin refuses
+    // the same).
+    let own_subtree = current
+        .as_ref()
+        .map(|c| super::admin_menu::descendants_of(&links, c.id))
+        .unwrap_or_default();
+    let parent_id = Uuid::parse_str(parent).ok().filter(|p| {
+        !own_subtree.contains(p) && links.iter().any(|l| l.id == *p && l.menu_name == *menu)
+    });
+    let weight = posted
+        .get("menu_weight")
+        .and_then(|w| w.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+
+    let result = match current {
+        Some(link) => state
+            .menu_links()
+            .update(
+                link.id,
+                crate::models::UpdateMenuLink {
+                    menu_name: Some((*menu).to_string()),
+                    path: None,
+                    title: Some(title),
+                    parent_id: Some(parent_id),
+                    weight: Some(weight),
+                    hidden: None,
+                    plugin: None,
+                    stage_id: None,
+                },
+            )
+            .await
+            .map(|_| ()),
+        None => state
+            .menu_links()
+            .create(crate::models::CreateMenuLink {
+                menu_name: Some((*menu).to_string()),
+                path: format!("/item/{}", item.id),
+                title,
+                parent_id,
+                weight: Some(weight),
+                hidden: None,
+                plugin: None,
+                stage_id: None,
+            })
+            .await
+            .map(|_| ()),
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, item_id = %item.id, "failed to save the item's menu link");
+    }
 }
 
 /// A Delete link beside Save on an item's edit form, to `href` (the item's

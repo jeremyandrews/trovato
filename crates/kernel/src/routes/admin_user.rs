@@ -244,10 +244,34 @@ async fn list_users(
     let query = ListQuery::from_params(&params);
     let sort = query.sort(USER_SORTS, ("name", false));
     let like = query.like();
+    // The role and status filters, as Drupal's people list has them. The
+    // anonymous and authenticated roles are everyone's, so they filter
+    // nothing and are not offered.
+    let roles: Vec<crate::models::Role> = crate::models::Role::list(state.db())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.id != ANONYMOUS_ROLE_ID && r.id != AUTHENTICATED_ROLE_ID)
+        .collect();
+    let role_filter = params
+        .get("role")
+        .and_then(|r| uuid::Uuid::parse_str(r).ok())
+        .filter(|r| roles.iter().any(|role| role.id == *r));
+    let status_filter = params
+        .get("status")
+        .and_then(|s| s.parse::<i16>().ok())
+        .filter(|s| *s == 0 || *s == 1);
 
     let (users, total) = match state
         .users()
-        .admin_page(like.as_deref(), &sort.order_by(), PER_PAGE, query.offset())
+        .admin_page(
+            like.as_deref(),
+            role_filter,
+            status_filter,
+            &sort.order_by(),
+            PER_PAGE,
+            query.offset(),
+        )
         .await
     {
         Ok(page) => page,
@@ -256,8 +280,30 @@ async fn list_users(
             return render_server_error("Failed to load users.");
         }
     };
+    // Each listed account's roles, in one query, for the Roles column.
+    let ids: Vec<uuid::Uuid> = users.iter().map(|u| u.id).collect();
+    let mut user_roles: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !ids.is_empty() {
+        for (id, name) in crate::models::Role::names_for_users(state.db(), &ids)
+            .await
+            .unwrap_or_default()
+        {
+            if name != "authenticated user" && name != "anonymous user" {
+                user_roles.entry(id.to_string()).or_default().push(name);
+            }
+        }
+    }
 
     let list = query.view(total, users.len(), Some(&sort));
+    let role_options: Vec<(String, String)> = roles
+        .iter()
+        .map(|r| (r.id.to_string(), r.name.clone()))
+        .collect();
+    let status_options = vec![
+        ("1".to_string(), "Active".to_string()),
+        ("0".to_string(), "Blocked".to_string()),
+    ];
     let forms = match super::admin_list::render_forms(
         &state,
         &session,
@@ -266,7 +312,23 @@ async fn list_users(
         "/admin/people",
         "Filter users",
         "Name or email contains",
-        Vec::new(),
+        vec![
+            (
+                "role",
+                FormElement::select(role_options)
+                    .data_options()
+                    .title("Role")
+                    .placeholder("- Any -")
+                    .default_value(role_filter.map(|r| r.to_string()).unwrap_or_default()),
+            ),
+            (
+                "status",
+                FormElement::select(status_options)
+                    .title("Status")
+                    .placeholder("- Any -")
+                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+            ),
+        ],
     )
     .await
     {
@@ -289,6 +351,7 @@ async fn list_users(
         })
         .collect();
     context.insert("states", &states);
+    context.insert("user_roles", &user_roles);
     context.insert("list", &list);
     forms.insert_into(&mut context);
     context.insert("path", "/admin/people");

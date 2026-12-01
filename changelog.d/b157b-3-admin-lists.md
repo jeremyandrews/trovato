@@ -1,0 +1,10 @@
+The admin content list now shows a row for each translation and can be filtered by language, the people list can be filtered by role and status, and the alias list is in alias order. On a site with more than one language, the content list could not say which language an item was written in or show its translations. Drupal's content overview shows both, so the Spanish titles of a bilingual site never appeared there. `Item::admin_page` already filtered by type, status and title. It now also filters by language, and when `trovato_content_translation` is enabled, the title and language filters also match an item's translations. The list has a Language column and filter, and shows a row under each item for every translation, linking to the translation's edit screen. When the list is filtered to one language, it shows only the rows in that language. A site in one language sees no change and runs no extra query. On a multilingual site the list runs one more query for the language names, and one more for the page's translations when content translation is enabled (`admin_content` in `performance_counts.toml` goes from 21 to 22 queries cold and 10 to 11 warm).
+
+The people list only filtered by name or email address. It now has role and status (Active or Blocked) filters and a Roles column. `User::admin_page` takes the two filters, and the page's roles are read in one query by `Role::names_for_users`. The list now runs 2 more queries: the role list and the page's roles.
+
+The URL alias list defaulted to newest first, so an alias such as `/about-umami` was on a later page. It now defaults to alias order, as Drupal does. The translations page now names each language ("Italian") next to its code, using the names from the language admin. `admin_list_filters_test` and new tests in `admin_translation_test` cover these changes.
+
+`edge_cache_test` now removes the items and the sidebar tile it creates. Left
+behind, they showed on every page of later tests sharing the database, and
+`admin_i18n_test`'s front-end crawl failed on their untranslated titles
+once the new test files moved the two targets into the same CI shard.
