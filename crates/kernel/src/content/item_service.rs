@@ -549,6 +549,29 @@ struct ManagedFileRefs {
     item_ids: Vec<Uuid>,
 }
 
+/// A managed file as [`ItemService::files_for_rows`] gives it.
+#[derive(Debug, Clone)]
+pub struct RowFile {
+    /// The items that reference the file.
+    pub referenced_by: Vec<Uuid>,
+    /// The file as [`ItemService::referenced_files`] gives it to a template:
+    /// `{id, url, filename, mime, alt}`.
+    pub entry: serde_json::Value,
+}
+
+impl ManagedFileRefs {
+    /// The file as a template reads it: `{id, url, filename, mime, alt}`.
+    fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "url": public_url(&self.uri),
+            "filename": self.filename,
+            "mime": self.filemime,
+            "alt": self.alt_text,
+        })
+    }
+}
+
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
 const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, \
@@ -2201,17 +2224,38 @@ impl ItemService {
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| by_id.get(id))
-                    .map(|f| {
-                        serde_json::json!({
-                            "id": f.id,
-                            "url": public_url(&f.uri),
-                            "filename": f.filename,
-                            "mime": f.filemime,
-                            "alt": f.alt_text,
-                        })
-                    })
+                    .map(|f| f.entry(&public_url))
                     .collect();
                 (!entries.is_empty()).then(|| (name.to_string(), entries))
+            })
+            .collect())
+    }
+
+    /// The managed files `ids` name, for a gather's rows, keyed by file id.
+    /// One query, however many rows and files. Which rows may show which file
+    /// is the caller's to decide, from the items each row already passed
+    /// access for.
+    pub async fn files_for_rows(
+        &self,
+        ids: &[Uuid],
+        public_url: impl Fn(&str) -> String,
+    ) -> Result<HashMap<Uuid, RowFile>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .managed_file_refs(&[], ids)
+            .await?
+            .into_iter()
+            .map(|f| {
+                let entry = f.entry(&public_url);
+                (
+                    f.id,
+                    RowFile {
+                        referenced_by: f.item_ids,
+                        entry,
+                    },
+                )
             })
             .collect())
     }

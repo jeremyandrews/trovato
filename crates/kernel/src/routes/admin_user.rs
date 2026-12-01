@@ -313,6 +313,7 @@ fn user_form(
     values: &UserValues,
     roles: &[crate::models::Role],
     links: UserFormLinks,
+    min_length: &str,
 ) -> crate::form::Form {
     let action = match editing {
         Some(id) => format!("/admin/people/{id}/edit"),
@@ -321,12 +322,12 @@ fn user_form(
     let mut password = FormElement::password()
         .title("Password")
         .description(if editing.is_some() {
-            "Leave blank to keep the current password. Minimum 12 characters."
+            format!("Leave blank to keep the current password. Minimum {min_length} characters.")
         } else {
-            "Minimum 12 characters."
+            format!("Minimum {min_length} characters.")
         })
         .attribute("autocomplete", "new-password")
-        .attribute("minlength", "12")
+        .attribute("minlength", min_length)
         .weight(3);
     if editing.is_none() {
         password = password.required();
@@ -485,7 +486,8 @@ async fn render_user_form(
             None => String::new(),
         },
     };
-    let form = user_form(editing, values, &roles, links);
+    let min_length = super::helpers::password_minlength(state).await;
+    let form = user_form(editing, values, &roles, links, &min_length);
     let form_html = match admin_form::render(state, session, actor, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -585,7 +587,7 @@ pub(crate) async fn new_account_problems(
     }
 
     if let Some(password) = password
-        && let Err(msg) = validate_password(password)
+        && let Err(msg) = validate_password(state, password).await
     {
         errors.push(ValidationError::field("password", msg));
     }
@@ -944,7 +946,7 @@ async fn edit_user_submit(
 
         // Validate password if provided
         if !password.is_empty()
-            && let Err(msg) = validate_password(&password)
+            && let Err(msg) = validate_password(&state, &password).await
         {
             errors.push(ValidationError::field("password", msg));
         }
@@ -1053,6 +1055,13 @@ async fn edit_user_submit(
         let hashed = new_password
             .map(crate::models::user::hash_password)
             .transpose()?;
+        // Setting the password the account already has keeps its age.
+        let same_password = match new_password {
+            Some(password) => {
+                crate::models::User::has_password(state.db(), user_id, password).await?
+            }
+            None => false,
+        };
         let plan =
             plan_role_membership(&state, &current_user, user_id, false, &submitted_roles).await?;
         let mut tx = state.db().begin().await?;
@@ -1068,7 +1077,14 @@ async fn edit_user_submit(
             Some(hashed) => {
                 state
                     .users()
-                    .update_password_in(&mut tx, user_id, &hashed, &user_ctx, "admin")
+                    .update_password_in(
+                        &mut tx,
+                        user_id,
+                        &hashed,
+                        same_password,
+                        &user_ctx,
+                        "admin",
+                    )
                     .await?
             }
             None => false,

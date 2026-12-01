@@ -280,6 +280,10 @@ async fn render_recover_page(
     context.insert("csrf_token", &csrf_token);
     context.insert("identify_form", &form);
     context.insert("needs_script", &needs_script);
+    context.insert(
+        "password_min_length",
+        &crate::routes::helpers::password_minlength(state).await,
+    );
     crate::routes::helpers::inject_site_context_for(
         state,
         session,
@@ -779,7 +783,7 @@ async fn recover_reset(
         .into_response();
     }
 
-    if let Err(message) = validate_password(&body.new_password) {
+    if let Err(message) = validate_password(&state, &body.new_password).await {
         return crate::error::AppError::with_status(StatusCode::BAD_REQUEST, message)
             .into_response();
     }

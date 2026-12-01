@@ -1,0 +1,23 @@
+type: recipe
+label: Recipe
+description: A recipe, tagged with the site's tags
+has_title: true
+title_label: Title
+plugin: core
+settings:
+  fields:
+  - cardinality: 1
+    field_name: field_body
+    field_type: TextLong
+    label: Method
+    personal_data: false
+    required: false
+    settings: {}
+  - cardinality: -1
+    field_name: field_tags
+    field_type:
+      RecordReference: category_term
+    label: Tags
+    personal_data: false
+    required: false
+    settings: {}

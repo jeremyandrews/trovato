@@ -1419,22 +1419,7 @@ async fn item_form_page(
 ) -> Result<Response, AppError> {
     let (action, heading, extra) = match item {
         Some(item) => {
-            // The URL alias, inside the form so it is submitted.
-            let source = format!("/item/{}", item.id);
-            let current_alias = UrlAlias::get_canonical_alias(state.db(), &source)
-                .await
-                .unwrap_or(None)
-                .unwrap_or_default();
-            let mut extra = vec![(
-                "url_alias".to_string(),
-                crate::form::FormElement::textfield()
-                    .title("URL Alias")
-                    .placeholder("/about-us")
-                    .description("Human-readable URL path. Leave empty for default (/item/id)")
-                    .default_value(current_alias)
-                    .weight(crate::content::LOG_WEIGHT - 10),
-            )];
-            extra.extend(super::item_form::stage_element(state, user, item).await);
+            let mut extra = super::item_form::stage_element(state, user, item).await;
             extra.extend(
                 super::item_form::delete_link_element(
                     state,
@@ -1612,6 +1597,23 @@ fn check_json_fields(
     }
 }
 
+/// Where a browser lands after saving an item through a form: the item's own
+/// page, at its alias when it has one, with `message` (`{type}` and `{title}`
+/// filled in) shown there. Drupal lands on the saved post the same way.
+pub(crate) async fn saved_landing(
+    state: &AppState,
+    session: &Session,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+    item: &crate::models::Item,
+    message: &'static str,
+) -> Response {
+    let msg = crate::i18n::UiMessage::new(message)
+        .arg("type", content_type.label.clone())
+        .arg("title", item.title.clone());
+    super::flash::set(session, super::flash::Level::Status, msg).await;
+    axum::response::Redirect::to(&super::helpers::item_path(state, item.id).await).into_response()
+}
+
 /// Create a new item.
 async fn create_item(
     State(state): State<AppState>,
@@ -1697,6 +1699,8 @@ async fn create_item(
             .map_err(|e| write_error(e, "set item comment status"))?;
     }
 
+    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true).await;
+
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
             .forms()
@@ -1707,6 +1711,19 @@ async fn create_item(
                 &super::item_form::tap_state(&state, &user),
             )
             .await;
+    }
+
+    // A browser's form lands on the new item with the message; an API
+    // client gets the item as JSON, as it always has.
+    if request.posted.is_some() {
+        return Ok(saved_landing(
+            &state,
+            &session,
+            &content_type,
+            &item,
+            "{type} {title} has been created.",
+        )
+        .await);
     }
 
     Ok(Json(ItemResponse {
@@ -2019,20 +2036,8 @@ async fn update_item(
     {
         Ok(Some(item)) => {
             release_edit_lock(&state, &user, id).await;
-            // An alias the form names replaces the one `update` derived from
-            // the pathauto pattern, if any, on the item's stage and in its
-            // language.
-            if let Some(ref alias_path) = request.url_alias {
-                let alias_path = alias_path.trim();
-                if alias_path.is_empty() {
-                    // A cleared field removes the item's aliases.
-                    if let Err(e) = state.aliases().clear_for_item(&item).await {
-                        tracing::warn!(error = %e, "failed to delete url alias");
-                    }
-                } else if let Err(e) = state.aliases().set_for_item(&item, alias_path).await {
-                    tracing::warn!(error = %e, "failed to update url alias");
-                }
-            }
+            super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), false)
+                .await;
 
             if let Some(mode) = request.comment_mode.as_deref() {
                 state
@@ -2052,6 +2057,19 @@ async fn update_item(
                         &super::item_form::tap_state(&state, &user),
                     )
                     .await;
+            }
+
+            if request.posted.is_some()
+                && let Some(content_type) = state.content_types().get(&item.item_type)
+            {
+                return Ok(saved_landing(
+                    &state,
+                    &session,
+                    &content_type,
+                    &item,
+                    "{type} {title} has been updated.",
+                )
+                .await);
             }
 
             Ok(Json(ItemResponse {

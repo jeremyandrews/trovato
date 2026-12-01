@@ -952,21 +952,36 @@ pub fn build_local_tasks(
     serde_json::Value::Array(tabs)
 }
 
-/// Validate a password meets length requirements.
+/// Validate a password against the site's [`crate::models::PasswordPolicy`]
+/// (B351): length and, when the site asks for them, character classes.
 ///
-/// Checks: non-empty, minimum 12 characters, maximum 128 characters.
-/// Returns `Ok(())` on success, or `Err` with a human-readable error message.
-pub fn validate_password(password: &str) -> Result<(), &'static str> {
-    if password.is_empty() {
-        return Err("Password is required.");
+/// Loads the policy fresh from `state`, so every caller enforces whatever an
+/// administrator has configured at `/admin/config/people/security` with no
+/// cache to go stale. A policy that cannot be read refuses the password: a
+/// failed read never lets one through under a weaker rule. [`crate::generate`]
+/// keeps its own fixed rule rather than calling this: it runs before a site
+/// (and so a policy) exists.
+pub async fn validate_password(state: &AppState, password: &str) -> Result<(), String> {
+    match crate::models::PasswordPolicy::load(state.db()).await {
+        Ok(policy) => policy.validate(password),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the password policy");
+            Err(POLICY_UNAVAILABLE.to_string())
+        }
     }
-    if password.len() < 12 {
-        return Err("Password must be at least 12 characters.");
-    }
-    if password.len() > 128 {
-        return Err("Password must be 128 characters or fewer.");
-    }
-    Ok(())
+}
+
+/// What a password check says when the site's password policy cannot be read.
+pub const POLICY_UNAVAILABLE: &str =
+    "The password could not be checked against the site's password policy. Try again later.";
+
+/// The `minlength` a password field carries: the site's minimum
+/// ([`crate::models::PasswordPolicy::form_min_length`]), as an attribute
+/// value.
+pub async fn password_minlength(state: &AppState) -> String {
+    crate::models::PasswordPolicy::form_min_length(state.db())
+        .await
+        .to_string()
 }
 
 /// Validate a username meets format requirements.
@@ -1698,8 +1713,17 @@ pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
     )
     .await;
     urls.get(&id)
+        .filter(|url| is_local_path(url))
         .cloned()
         .unwrap_or_else(|| format!("/item/{item_id}"))
+}
+
+/// Whether `url` is a path on this site, safe as a redirect target: one
+/// leading `/` and no second `/` or `\` after it, which a browser would read
+/// as another host. An alias stored before `normalize_path` refused them
+/// (or written straight to the table) is not followed off the site.
+fn is_local_path(url: &str) -> bool {
+    url.starts_with('/') && !url[1..].starts_with(['/', '\\'])
 }
 
 #[cfg(test)]
@@ -1707,6 +1731,17 @@ pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_path_on_this_site_is_a_landing() {
+        assert!(is_local_path("/about"));
+        assert!(is_local_path("/es/about"));
+        assert!(is_local_path("/"));
+        assert!(!is_local_path("//evil.example/x"));
+        assert!(!is_local_path("/\\evil.example"));
+        assert!(!is_local_path("https://evil.example"));
+        assert!(!is_local_path(""));
+    }
 
     #[test]
     fn a_path_has_a_parent_for_every_segment_but_its_last() {
@@ -1875,19 +1910,6 @@ mod tests {
         assert!(!is_valid_timezone("America/New York"));
         assert!(!is_valid_timezone("<script>"));
         assert!(!is_valid_timezone("a".repeat(65).as_str()));
-    }
-
-    #[test]
-    fn test_validate_password_valid() {
-        assert!(validate_password("abcdefghijkl").is_ok());
-        assert!(validate_password("a".repeat(128).as_str()).is_ok());
-    }
-
-    #[test]
-    fn test_validate_password_invalid() {
-        assert!(validate_password("").is_err());
-        assert!(validate_password("short").is_err());
-        assert!(validate_password("a".repeat(129).as_str()).is_err());
     }
 
     #[test]

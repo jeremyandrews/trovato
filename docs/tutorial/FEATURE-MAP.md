@@ -174,6 +174,7 @@ it.
 | `menu` tile rendered on the server | user | `templates/elements/tile--menu.html` | no | not taught: Ritrovo draws menus in page.html |
 | Language switcher tile | user | `templates/elements/tile--language_switcher.html` | no | not taught: Ritrovo's conference template draws its own switcher (P7.3) |
 | Login form tile (`user_login`) | user | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo has no login tile |
+| Search form tile (`search_form`), and `full_html` keeping a plain GET search form | user/admin | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo draws no search box |
 | Tile visibility (roles, paths, audience, content types) | admin | `crates/kernel/src/models/tile.rs` | yes: tile ...0009.yml (roles, paths_exclude) | P3.5 |
 | Menus admin (tree editing of menu links) | admin | `crates/kernel/src/routes/admin_menu.rs` | yes: demo/config/menu_link.*.yml | P3.5 |
 | Menu links filtered by access and localized with the language prefix | user | `crates/kernel/src/menu/navigation.rs` | yes: menu_link.*.yml on an en/it site | P7.5 |
@@ -403,7 +404,7 @@ it.
 | Built-in cron scheduler (`CRON_INTERVAL_SECS`, default 300) | operator | `crates/kernel/src/cron/mod.rs` | no: demo-cron.sh:5 says the kernel has no scheduler (stale) | P2.3; P2.6 |
 | Cron report and Run now, scheduler settings | admin | `crates/kernel/src/routes/admin_reports.rs` | no | P2.6; P8.3; P8.4 |
 | Cron locks, heartbeat, task timeouts, bounded Redis | operator | `crates/kernel/src/redis_conn.rs` | no | not taught: internal (no user or developer action) |
-| Plugin queue v2 (per-queue width, max_attempts, reaper, drain budget, outcome logs) | operator/developer | `crates/kernel/src/cron/queue.rs` | yes: ritrovo_importer (tap_queue_worker) | P2.6 |
+| Plugin queue v2 (per-queue width, max_attempts, reaper, drain budget, outcome logs) | operator/developer | `crates/kernel/src/cron/mod.rs` | yes: ritrovo_importer (tap_queue_worker) | P2.6 |
 | Dead letter queue admin and API | admin | `crates/kernel/src/routes/admin_queue.rs` | no | not taught: no import job fails in the story |
 | Precise timers admin (list, edit, cancel, settings) | admin | `crates/kernel/src/routes/admin_timers.rs` | no | not taught: Ritrovo sets no timer |
 | Batch API (create, poll, cancel) | developer | `crates/kernel/src/batch/service.rs` | no | not taught: nothing in the kernel runs a batch |
