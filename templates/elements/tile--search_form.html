@@ -1,0 +1,7 @@
+{#
+  A `search_form` tile (B343): the site's own search box, built through the
+  forms pipeline like the search page's own. `search_form` is the rendered
+  form; `tile` is the tile. Override per tile with
+  `elements/tile--search_form--{machine_name}.html`.
+#}
+{{ search_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
