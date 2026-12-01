@@ -37,8 +37,14 @@ B371, and so failed on every push to `main` for two days while every pull
 request showed green. Each shard runs the same part of the unit tests as the
 Test shard of its number (no doc tests) and the same integration targets,
 through `scripts/ci-test-shard.sh` with `CARGO_TEST="cargo llvm-cov
---no-report"`, once. Sharded for disk as much as for time: one runner holding
-every instrumented test binary ran out of space.
+--no-report"`, once: `SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-coverage-shard.sh`
+is the whole step. Both parts always run, so a failing unit test does not
+hide the integration targets. Sharded for disk as much as for time: one
+runner holding every instrumented test binary ran out of space.
+
+In the Test job too, a failing unit, doc or migration rule step does not skip
+the integration passes: those steps run on the outcome of the setup step
+before them, not on the default `success()`.
 
 ### Unit tests under nextest, integration targets under libtest
 

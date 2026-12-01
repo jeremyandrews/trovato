@@ -1,0 +1,972 @@
+//! The group access rule (B298a): one rule source, two outputs.
+//!
+//! The same clause table (`content_clauses`, `group_clauses`) and the same
+//! role resolution (`Viewer`) answer both questions:
+//!
+//! - the item check, [`GroupRules::decide`]: may this user view, update or
+//!   delete this item, as far as groups are concerned;
+//! - the SQL predicate, [`GroupRules::predicate`]: the same answer as a
+//!   boolean expression over the `item` row, which Gather puts inside its
+//!   query so grouped rows the viewer may not see are never fetched.
+//!
+//! The rule itself:
+//!
+//! - An item in no group, or only in groups whose type does not govern the
+//!   operation, is [`GroupDecision::Ungoverned`]: site access decides it, as
+//!   before groups existed.
+//! - Grouped content of a governing type is default deny: it is allowed when
+//!   at least one governing group it is in grants the operation to the user
+//!   in their scope there.
+//! - The group item itself is decided by its own type's rules.
+//! - A user's scope in one group: an active member holds the insider roles
+//!   mapped from their site roles, plus the individual roles assigned to
+//!   them in that group; anyone else (anonymous, a pending or invited
+//!   member) holds the outsider roles mapped from their site roles, and
+//!   nothing at all when the type is private.
+//! - `bypass group access`, the site administrator and the kernel's
+//!   background principal skip group rules entirely.
+//!
+//! Every list the predicate needs (governing types, the types whose outsider
+//! or insider roles grant a permission, the individual roles that grant it)
+//! comes from config and the viewer's site roles. Nothing per membership is
+//! inlined, so its size depends on the site's configuration, not on how many
+//! groups the viewer is in.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use sea_query::{Expr, PostgresQueryBuilder, Query, SimpleExpr, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::types::{GroupType, RoleScope, normalize_operation};
+use crate::models::Item;
+use crate::models::role::well_known::{ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_NAME};
+use crate::tap::UserContext;
+
+/// The site permission that skips group rules.
+pub const BYPASS_GROUP_ACCESS: &str = "bypass group access";
+
+/// What group rules say about one item, one operation and one user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupDecision {
+    /// Groups have no say: site access decides.
+    Ungoverned,
+    /// A governing group grants the operation.
+    Allow,
+    /// Governed, and no governing group grants it.
+    Deny,
+}
+
+/// Whether `user` skips group rules.
+pub fn bypasses(user: &UserContext) -> bool {
+    user.is_admin() || user.is_background() || user.has_permission(BYPASS_GROUP_ACCESS)
+}
+
+// ---------------------------------------------------------------------------
+// The clause table: the rule, written once
+// ---------------------------------------------------------------------------
+
+/// A condition on the item row a clause needs besides the permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cond {
+    /// `status = 1`.
+    Published,
+    /// `status <> 1`.
+    Unpublished,
+    /// The signed in viewer authored it.
+    Own,
+}
+
+/// One way to be allowed: every condition holds and the scope grants the
+/// permission.
+struct Clause {
+    conds: &'static [Cond],
+    permission: &'static str,
+}
+
+const fn clause(conds: &'static [Cond], permission: &'static str) -> Clause {
+    Clause { conds, permission }
+}
+
+/// What allows `op` on an item in a group.
+fn content_clauses(op: &str) -> &'static [Clause] {
+    use Cond::*;
+    const VIEW: &[Clause] = &[
+        clause(&[Published], "view content"),
+        clause(&[Unpublished], "view unpublished content"),
+        clause(&[Unpublished, Own], "view own unpublished content"),
+    ];
+    const UPDATE: &[Clause] = &[
+        clause(&[], "update any content"),
+        clause(&[Own], "update own content"),
+    ];
+    const DELETE: &[Clause] = &[
+        clause(&[], "delete any content"),
+        clause(&[Own], "delete own content"),
+    ];
+    match op {
+        "view" => VIEW,
+        "update" => UPDATE,
+        "delete" => DELETE,
+        _ => &[],
+    }
+}
+
+/// What allows `op` on the group item itself.
+fn group_clauses(op: &str) -> &'static [Clause] {
+    use Cond::*;
+    const VIEW: &[Clause] = &[
+        clause(&[Published], "view group"),
+        clause(&[Unpublished], "view unpublished group"),
+    ];
+    const UPDATE: &[Clause] = &[clause(&[], "update group")];
+    const DELETE: &[Clause] = &[clause(&[], "delete group")];
+    match op {
+        "view" => VIEW,
+        "update" => UPDATE,
+        "delete" => DELETE,
+        _ => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Roles: the viewer's scope
+// ---------------------------------------------------------------------------
+
+/// The viewer as group roles see them: their id, whether signed in, and their
+/// site role names (with the implied `anonymous user` or
+/// `authenticated user`).
+struct Viewer {
+    id: Uuid,
+    authenticated: bool,
+    site_roles: HashSet<String>,
+}
+
+impl Viewer {
+    fn of(user: &UserContext) -> Self {
+        let mut site_roles: HashSet<String> = user.roles().iter().cloned().collect();
+        site_roles.insert(
+            if user.authenticated {
+                AUTHENTICATED_ROLE_NAME
+            } else {
+                ANONYMOUS_ROLE_NAME
+            }
+            .to_string(),
+        );
+        Self {
+            id: user.id,
+            authenticated: user.authenticated,
+            site_roles,
+        }
+    }
+
+    /// The roles of `scope` in `t` mapped from this viewer's site roles.
+    fn mapped<'t>(
+        &self,
+        t: &'t GroupType,
+        scope: RoleScope,
+    ) -> impl Iterator<Item = &'t super::GroupRole> {
+        t.roles.iter().filter(move |r| {
+            r.scope == scope && r.site_roles.iter().any(|s| self.site_roles.contains(s))
+        })
+    }
+
+    /// Whether this viewer, as an outsider of a group of type `t`, holds
+    /// `permission` there.
+    fn outsider_has(&self, t: &GroupType, permission: &str) -> bool {
+        !t.is_private()
+            && self
+                .mapped(t, RoleScope::Outsider)
+                .any(|r| r.grants(permission))
+    }
+
+    /// Whether this viewer, as an active member, holds `permission` through
+    /// the type's insider roles.
+    fn insider_has(&self, t: &GroupType, permission: &str) -> bool {
+        self.mapped(t, RoleScope::Insider)
+            .any(|r| r.grants(permission))
+    }
+
+    /// The scope check: `member` and `individual` are this viewer's standing
+    /// in one group of type `t`.
+    fn has(&self, t: &GroupType, member: bool, individual: &[String], permission: &str) -> bool {
+        if !member {
+            return self.outsider_has(t, permission);
+        }
+        self.insider_has(t, permission)
+            || individual.iter().any(|name| {
+                t.role(name)
+                    .is_some_and(|r| r.scope == RoleScope::Individual && r.grants(permission))
+            })
+    }
+
+    /// Whether `item` meets `cond` for this viewer.
+    fn meets(&self, item: &Item, cond: Cond) -> bool {
+        match cond {
+            Cond::Published => item.is_published(),
+            Cond::Unpublished => !item.is_published(),
+            // The anonymous visitor is nobody's author, whatever `author_id`
+            // a migrated item carries.
+            Cond::Own => self.authenticated && item.author_id == self.id,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The configured types
+// ---------------------------------------------------------------------------
+
+/// Every group type, as one server holds them.
+#[derive(Debug, Default)]
+pub struct GroupTypeSet {
+    types: HashMap<String, GroupType>,
+}
+
+impl GroupTypeSet {
+    /// Build from loaded types.
+    pub fn new(types: impl IntoIterator<Item = GroupType>) -> Self {
+        Self {
+            types: types
+                .into_iter()
+                .map(|t| (t.machine_name.clone(), t))
+                .collect(),
+        }
+    }
+
+    /// The type named `name`.
+    pub fn get(&self, name: &str) -> Option<&GroupType> {
+        self.types.get(name)
+    }
+
+    /// Whether the site has no group types.
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
+    /// Every type, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = &GroupType> {
+        self.types.values()
+    }
+
+    /// The types whose rules decide `op`, sorted by name so the SQL built
+    /// from them is stable.
+    fn governing(&self, op: &str) -> Vec<&GroupType> {
+        let mut v: Vec<&GroupType> = self.types.values().filter(|t| t.governs(op)).collect();
+        v.sort_by(|a, b| a.machine_name.cmp(&b.machine_name));
+        v
+    }
+
+    /// The item types a type governing `op` lists as content, sorted.
+    fn content_types(&self, op: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .governing(op)
+            .iter()
+            .flat_map(|t| t.content_types.iter().map(|c| c.item_type.clone()))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The SQL predicate for `op` and `user` over the `item` row from these
+    /// types, or `None` when group rules cannot affect the result. What
+    /// [`GroupRules::predicate`] returns for the server's current types.
+    pub fn predicate_for(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<String> {
+        self.predicate_expr_for(op, user, item_types)
+            .map(|p| p.to_sql())
+    }
+
+    /// [`Self::predicate_for`] with its values bound, for a query builder.
+    pub fn predicate_expr_for(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<GroupPredicate> {
+        let op = normalize_operation(op)?;
+        if bypasses(user) {
+            return None;
+        }
+        predicate_sql(self, op, &Viewer::of(user), item_types)
+    }
+
+    /// Whether group rules may decide `op` on an item of `item_type`: it is a
+    /// governing group type, or a governing type lists it as content.
+    pub fn may_govern(&self, item_type: &str, op: &str) -> bool {
+        self.types.get(item_type).is_some_and(|t| t.governs(op))
+            || self
+                .types
+                .values()
+                .any(|t| t.governs(op) && t.content_type(item_type).is_some())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Facts: what the database says about the items and the viewer
+// ---------------------------------------------------------------------------
+
+/// One group an item is in (or, `is_self`, the group the item is), with the
+/// viewer's standing there.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct GroupFact {
+    /// The item asked about.
+    pub item_id: Uuid,
+    /// The group's type.
+    pub group_type: String,
+    /// The fact is about the group item itself, not a group it is in.
+    pub is_self: bool,
+    /// The viewer is an active member of that group.
+    pub member: bool,
+    /// The individual roles the viewer holds there.
+    pub roles: Vec<String>,
+}
+
+/// The facts for a batch of items, fetched in one query.
+#[derive(Debug, Default)]
+pub struct GroupFacts {
+    by_item: HashMap<Uuid, Vec<GroupFact>>,
+}
+
+impl GroupFacts {
+    fn for_item(&self, id: Uuid) -> &[GroupFact] {
+        self.by_item.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// The rule, applied in Rust to one item with its facts.
+fn evaluate(
+    set: &GroupTypeSet,
+    item: &Item,
+    op: &str,
+    viewer: &Viewer,
+    facts: &[GroupFact],
+) -> GroupDecision {
+    let allowed_by = |t: &GroupType, fact: &GroupFact, clauses: &[Clause]| {
+        clauses.iter().any(|c| {
+            c.conds.iter().all(|cond| viewer.meets(item, *cond))
+                && viewer.has(t, fact.member, &fact.roles, c.permission)
+        })
+    };
+
+    // The group item: its own type decides.
+    if let Some(t) = set.get(&item.item_type) {
+        if !t.governs(op) {
+            return GroupDecision::Ungoverned;
+        }
+        let standing = facts.iter().find(|f| f.is_self);
+        let allowed = match standing {
+            Some(f) => allowed_by(t, f, group_clauses(op)),
+            None => allowed_by(
+                t,
+                &GroupFact {
+                    item_id: item.id,
+                    group_type: t.machine_name.clone(),
+                    is_self: true,
+                    member: false,
+                    roles: Vec::new(),
+                },
+                group_clauses(op),
+            ),
+        };
+        return if allowed {
+            GroupDecision::Allow
+        } else {
+            GroupDecision::Deny
+        };
+    }
+
+    // Grouped content: governed by every governing type that lists its item
+    // type and holds it; allowed when any of them allows.
+    if !set.content_types(op).contains(&item.item_type) {
+        return GroupDecision::Ungoverned;
+    }
+    let mut governed = false;
+    for fact in facts.iter().filter(|f| !f.is_self) {
+        let Some(t) = set.get(&fact.group_type).filter(|t| t.governs(op)) else {
+            continue;
+        };
+        governed = true;
+        if allowed_by(t, fact, content_clauses(op)) {
+            return GroupDecision::Allow;
+        }
+    }
+    if governed {
+        GroupDecision::Deny
+    } else {
+        GroupDecision::Ungoverned
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQL
+// ---------------------------------------------------------------------------
+
+/// The predicate as SQL over the `item` row, its values bound (`$1`, `$2`,
+/// ...) rather than written into the text: every type and role name and the
+/// viewer's id are values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupPredicate {
+    template: String,
+    values: Vec<Value>,
+}
+
+impl GroupPredicate {
+    /// The expression Gather adds to its query.
+    pub fn expr(&self) -> SimpleExpr {
+        Expr::cust_with_values(self.template.clone(), self.values.clone())
+    }
+
+    /// The expression rendered as one SQL string, its values inlined and
+    /// escaped by the query builder, for a caller that runs plain SQL.
+    pub fn to_sql(&self) -> String {
+        let rendered = Query::select()
+            .expr(self.expr())
+            .to_string(PostgresQueryBuilder);
+        rendered
+            .strip_prefix("SELECT ")
+            .unwrap_or(&rendered)
+            .to_string()
+    }
+}
+
+/// The values a predicate binds, in order.
+#[derive(Default)]
+struct Params {
+    values: Vec<Value>,
+}
+
+impl Params {
+    fn bind(&mut self, value: impl Into<Value>) -> String {
+        self.values.push(value.into());
+        format!("${}", self.values.len())
+    }
+
+    /// A parenthesized list of bound names, for `IN` and `NOT IN`. (The
+    /// query builder does not bind a placeholder inside `ARRAY[...]`.)
+    fn list(&mut self, names: &[String]) -> String {
+        let placeholders: Vec<String> = names.iter().map(|n| self.bind(n.clone())).collect();
+        format!("({})", placeholders.join(", "))
+    }
+}
+
+/// What every fragment needs: the viewer, and the placeholder of their id.
+struct Sql<'a> {
+    viewer: &'a Viewer,
+    uid: String,
+    params: Params,
+}
+
+impl Sql<'_> {
+    /// The membership join: `gm` is the viewer's active membership of the
+    /// group `group_col` names, or NULL.
+    fn member_join(&self, group_col: &str) -> String {
+        format!(
+            "LEFT JOIN group_relationship gm ON gm.group_id = {group_col} AND gm.kind = 'member' \
+             AND gm.target_type = 'user' AND gm.target_id = {}::uuid AND gm.state = 'active'",
+            self.uid
+        )
+    }
+
+    /// The scope check over the group `g` and the membership `gm`, for the
+    /// types in `types`: [`Viewer::has`] as a predicate. `None` when no type
+    /// grants `permission` in any scope.
+    fn has(&mut self, types: &[&GroupType], permission: &str) -> Option<String> {
+        let viewer = self.viewer;
+        let outsider: Vec<String> = types
+            .iter()
+            .filter(|t| viewer.outsider_has(t, permission))
+            .map(|t| t.machine_name.clone())
+            .collect();
+        let insider: Vec<String> = types
+            .iter()
+            .filter(|t| viewer.insider_has(t, permission))
+            .map(|t| t.machine_name.clone())
+            .collect();
+        let individual: Vec<String> = types
+            .iter()
+            .flat_map(|t| {
+                t.roles
+                    .iter()
+                    .filter(|r| r.scope == RoleScope::Individual && r.grants(permission))
+                    .map(|r| format!("{}/{}", t.machine_name, r.name))
+            })
+            .collect();
+
+        let mut parts = Vec::new();
+        if !outsider.is_empty() {
+            let list = self.params.list(&outsider);
+            parts.push(format!("(gm.id IS NULL AND g.type IN {list})"));
+        }
+        if !insider.is_empty() {
+            let list = self.params.list(&insider);
+            parts.push(format!("(gm.id IS NOT NULL AND g.type IN {list})"));
+        }
+        if !individual.is_empty() {
+            let list = self.params.list(&individual);
+            parts.push(format!(
+                "(gm.id IS NOT NULL AND EXISTS (SELECT 1 FROM group_membership_role r \
+                 WHERE r.relationship_id = gm.id AND (g.type || '/' || r.role) IN {list}))"
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("({})", parts.join(" OR ")))
+    }
+
+    /// The clauses: [`evaluate`]'s `allowed_by` as a predicate.
+    fn clauses(&mut self, clauses: &[Clause], types: &[&GroupType]) -> String {
+        let mut parts = Vec::new();
+        for c in clauses {
+            let mut terms = Vec::new();
+            let mut possible = true;
+            for cond in c.conds {
+                match cond {
+                    Cond::Published => terms.push("item.status = 1".to_string()),
+                    Cond::Unpublished => terms.push("item.status <> 1".to_string()),
+                    Cond::Own if self.viewer.authenticated => {
+                        terms.push(format!("item.author_id = {}::uuid", self.uid));
+                    }
+                    Cond::Own => possible = false,
+                }
+            }
+            if !possible {
+                continue;
+            }
+            let Some(has) = self.has(types, c.permission) else {
+                continue;
+            };
+            terms.push(has);
+            parts.push(format!("({})", terms.join(" AND ")));
+        }
+        if parts.is_empty() {
+            "FALSE".to_string()
+        } else {
+            format!("({})", parts.join(" OR "))
+        }
+    }
+}
+
+/// The predicate for `op` (normalized) and `viewer` over the `item` row, or
+/// `None` when no group type governs `op`, or none governs `item_types`.
+fn predicate_sql(
+    set: &GroupTypeSet,
+    op: &str,
+    viewer: &Viewer,
+    item_types: Option<&[String]>,
+) -> Option<GroupPredicate> {
+    let governing = set.governing(op);
+    if governing.is_empty() {
+        return None;
+    }
+    let group_types: Vec<String> = governing.iter().map(|t| t.machine_name.clone()).collect();
+    let content_types = set.content_types(op);
+    if let Some(queried) = item_types
+        && !queried
+            .iter()
+            .any(|t| group_types.contains(t) || content_types.contains(t))
+    {
+        return None;
+    }
+
+    let mut params = Params::default();
+    let uid = params.bind(viewer.id);
+    let mut sql = Sql {
+        viewer,
+        uid,
+        params,
+    };
+    let mut parts = Vec::new();
+    if !content_types.is_empty() {
+        let listed = sql.params.list(&content_types);
+        let governing_list = sql.params.list(&group_types);
+        let in_group = format!(
+            "FROM group_relationship gc JOIN item g ON g.id = gc.group_id {{join}}\
+             WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
+             AND g.type IN {governing_list}"
+        );
+        let ungoverned = format!("NOT EXISTS (SELECT 1 {})", in_group.replace("{join}", ""));
+        let join = format!("{} ", sql.member_join("gc.group_id"));
+        let allowed_by = sql.clauses(content_clauses(op), &governing);
+        let allowed = format!(
+            "EXISTS (SELECT 1 {} AND {allowed_by})",
+            in_group.replace("{join}", &join)
+        );
+        parts.push(format!(
+            "(item.type NOT IN {listed} OR {ungoverned} OR {allowed})"
+        ));
+    }
+    let governing_list = sql.params.list(&group_types);
+    let join = sql.member_join("g.id");
+    let allowed_by = sql.clauses(group_clauses(op), &governing);
+    parts.push(format!(
+        "(item.type NOT IN {governing_list} OR EXISTS (SELECT 1 FROM item g {join} \
+         WHERE g.id = item.id AND {allowed_by}))"
+    ));
+    Some(GroupPredicate {
+        template: format!("({})", parts.join(" AND ")),
+        values: sql.params.values,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The service face: cached types, decide, predicate
+// ---------------------------------------------------------------------------
+
+/// The group rule source, with this server's copy of the group types.
+///
+/// Shared by [`crate::content::ItemService`] (the item check) and
+/// [`super::GroupService`] (writes, which clear the copy).
+#[derive(Clone)]
+pub struct GroupRules {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    pool: PgPool,
+    /// This server's copy, with the epoch of the load that read it (or of
+    /// the clear that dropped it).
+    cached: RwLock<(Option<Arc<GroupTypeSet>>, u64)>,
+    /// Counts loads and clears: a load's epoch is newer than every load
+    /// begun before it, so what it reads is at least as fresh as theirs.
+    epoch: AtomicU64,
+}
+
+impl GroupRules {
+    /// A rule source reading types from `pool`.
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                pool,
+                cached: RwLock::new((None, 0)),
+                epoch: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Read the group types from the database into this server's copy: at
+    /// startup, on a `GroupTypes` cache bump, after this server's own writes,
+    /// and periodically, so the request path never asks the database for
+    /// them. Once it returns, the copy is at least as fresh as what it read.
+    pub async fn reload(&self) -> Result<Arc<GroupTypeSet>> {
+        let epoch = self.begin_load();
+        let set = Arc::new(GroupTypeSet::new(load_types(&self.inner.pool).await?));
+        self.store(epoch, set.clone());
+        Ok(set)
+    }
+
+    /// Start a load (or a clear): its epoch, newer than every one before it.
+    fn begin_load(&self) -> u64 {
+        self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Keep `set`, read by the load that began at `epoch`, unless the copy
+    /// held comes from a newer load or a newer clear. An older load that
+    /// finishes late never puts a staler copy back, and a load never leaves
+    /// a copy older than its own behind.
+    fn store(&self, epoch: u64, set: Arc<GroupTypeSet>) {
+        if let Ok(mut c) = self.inner.cached.write()
+            && epoch > c.1
+        {
+            *c = (Some(set), epoch);
+        }
+    }
+
+    /// Forget this server's copy, so the next read loads it: what a failed
+    /// reload falls back to. A load begun before the clear does not bring
+    /// its copy back.
+    pub fn clear(&self) {
+        if let Ok(mut c) = self.inner.cached.write() {
+            *c = (None, self.begin_load());
+        }
+    }
+
+    /// Every group type: this server's copy, loaded once if there is none.
+    pub async fn types(&self) -> Result<Arc<GroupTypeSet>> {
+        if let Ok(c) = self.inner.cached.read()
+            && let Some(set) = c.0.as_ref()
+        {
+            return Ok(set.clone());
+        }
+        self.reload().await
+    }
+
+    /// What group rules say about `op` on `item` for `user`.
+    pub async fn decide(&self, item: &Item, op: &str, user: &UserContext) -> Result<GroupDecision> {
+        let Some(op) = normalize_operation(op) else {
+            return Ok(GroupDecision::Ungoverned);
+        };
+        if bypasses(user) {
+            return Ok(GroupDecision::Ungoverned);
+        }
+        let set = self.types().await?;
+        if !set.may_govern(&item.item_type, op) {
+            return Ok(GroupDecision::Ungoverned);
+        }
+        let facts = self.facts(&set, &[item], op, user).await?;
+        Ok(self.decide_with(&set, item, op, user, &facts))
+    }
+
+    /// [`Self::decide`] with the facts already fetched by [`Self::facts`] for
+    /// a batch the item is in, so a page of rows costs one query.
+    pub fn decide_with(
+        &self,
+        set: &GroupTypeSet,
+        item: &Item,
+        op: &str,
+        user: &UserContext,
+        facts: &GroupFacts,
+    ) -> GroupDecision {
+        let Some(op) = normalize_operation(op) else {
+            return GroupDecision::Ungoverned;
+        };
+        if bypasses(user) || !set.may_govern(&item.item_type, op) {
+            return GroupDecision::Ungoverned;
+        }
+        evaluate(set, item, op, &Viewer::of(user), facts.for_item(item.id))
+    }
+
+    /// The facts for every item in `items` group rules may govern for `op`,
+    /// in one query (none when no item needs any).
+    pub async fn facts(
+        &self,
+        set: &GroupTypeSet,
+        items: &[&Item],
+        op: &str,
+        user: &UserContext,
+    ) -> Result<GroupFacts> {
+        let Some(op) = normalize_operation(op) else {
+            return Ok(GroupFacts::default());
+        };
+        let mut content_ids = Vec::new();
+        let mut group_ids = Vec::new();
+        for item in items {
+            if !set.may_govern(&item.item_type, op) {
+                continue;
+            }
+            if set.get(&item.item_type).is_some() {
+                group_ids.push(item.id);
+            } else {
+                content_ids.push(item.id);
+            }
+        }
+        if content_ids.is_empty() && group_ids.is_empty() {
+            return Ok(GroupFacts::default());
+        }
+        let rows: Vec<GroupFact> = sqlx::query_as(
+            "SELECT gc.target_id AS item_id, g.type AS group_type, FALSE AS is_self, \
+                    gm.id IS NOT NULL AS member, \
+                    ARRAY(SELECT r.role::text FROM group_membership_role r \
+                          WHERE r.relationship_id = gm.id) AS roles \
+             FROM group_relationship gc \
+             JOIN item g ON g.id = gc.group_id \
+             LEFT JOIN group_relationship gm ON gm.group_id = gc.group_id \
+                  AND gm.kind = 'member' AND gm.target_type = 'user' \
+                  AND gm.target_id = $3 AND gm.state = 'active' \
+             WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = ANY($1) \
+             UNION ALL \
+             SELECT g.id, g.type, TRUE, gm.id IS NOT NULL, \
+                    ARRAY(SELECT r.role::text FROM group_membership_role r \
+                          WHERE r.relationship_id = gm.id) \
+             FROM item g \
+             LEFT JOIN group_relationship gm ON gm.group_id = g.id \
+                  AND gm.kind = 'member' AND gm.target_type = 'user' \
+                  AND gm.target_id = $3 AND gm.state = 'active' \
+             WHERE g.id = ANY($2)",
+        )
+        .bind(&content_ids)
+        .bind(&group_ids)
+        .bind(user.id)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("load group access facts")?;
+        let mut facts = GroupFacts::default();
+        for row in rows {
+            facts.by_item.entry(row.item_id).or_default().push(row);
+        }
+        Ok(facts)
+    }
+
+    /// The SQL predicate for `op` and `user` over the `item` row, or `None`
+    /// when group rules cannot affect the result: the user bypasses them, no
+    /// group type governs `op`, or none governs any of `item_types` (`None`
+    /// meaning every type).
+    pub async fn predicate(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .predicate_expr(op, user, item_types)
+            .await?
+            .map(|p| p.to_sql()))
+    }
+
+    /// [`Self::predicate`] with its values bound: what Gather adds.
+    pub async fn predicate_expr(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Result<Option<GroupPredicate>> {
+        if normalize_operation(op).is_none() || bypasses(user) {
+            return Ok(None);
+        }
+        let set = self.types().await?;
+        Ok(set.predicate_expr_for(op, user, item_types))
+    }
+}
+
+/// Read every group type.
+pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<GroupType>> {
+    let rows: Vec<(String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT machine_name, label, config FROM group_type")
+            .fetch_all(pool)
+            .await
+            .context("load group types")?;
+    let mut types = Vec::with_capacity(rows.len());
+    for (machine_name, label, config) in rows {
+        let mut config = config;
+        if let Some(obj) = config.as_object_mut() {
+            obj.insert("machine_name".into(), machine_name.clone().into());
+            obj.insert("label".into(), label.into());
+        }
+        match serde_json::from_value::<GroupType>(config) {
+            Ok(t) => types.push(t),
+            // A type that cannot be read must not open its groups: fail the
+            // load, and with it every governed decision (which denies).
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "group type '{machine_name}' has unreadable config: {e}"
+                ));
+            }
+        }
+    }
+    Ok(types)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::group::{GroupRole, GroupVisibility};
+
+    fn role(name: &str, scope: RoleScope, site: &[&str], perms: &[&str]) -> GroupRole {
+        GroupRole {
+            name: name.into(),
+            label: name.into(),
+            scope,
+            site_roles: site.iter().map(|s| s.to_string()).collect(),
+            admin: false,
+            permissions: perms.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn set() -> GroupTypeSet {
+        let mut t = GroupType::new("team", "Team", GroupVisibility::Private);
+        t.content_types.push(crate::group::GroupContentType {
+            item_type: "page".into(),
+            cardinality: 1,
+        });
+        t.roles = vec![
+            role(
+                "visitor",
+                RoleScope::Outsider,
+                &[AUTHENTICATED_ROLE_NAME],
+                &["view content"],
+            ),
+            role(
+                "member",
+                RoleScope::Insider,
+                &[AUTHENTICATED_ROLE_NAME],
+                &["view content"],
+            ),
+        ];
+        GroupTypeSet::new([t])
+    }
+
+    #[test]
+    fn no_group_types_means_no_predicate() {
+        let viewer = Viewer::of(&UserContext::anonymous());
+        assert!(predicate_sql(&GroupTypeSet::default(), "view", &viewer, None).is_none());
+    }
+
+    #[test]
+    fn ungoverned_item_types_mean_no_predicate() {
+        let viewer = Viewer::of(&UserContext::anonymous());
+        let other = vec!["article".to_string()];
+        assert!(predicate_sql(&set(), "view", &viewer, Some(&other)).is_none());
+        let page = vec!["page".to_string()];
+        assert!(predicate_sql(&set(), "view", &viewer, Some(&page)).is_some());
+    }
+
+    #[test]
+    fn private_outsider_roles_never_reach_the_predicate() {
+        let user = UserContext::authenticated(Uuid::nil(), vec![]);
+        let sql = predicate_sql(&set(), "view", &Viewer::of(&user), None)
+            .unwrap()
+            .to_sql();
+        assert!(!sql.contains("gm.id IS NULL AND"), "{sql}");
+        assert!(
+            sql.contains("gm.id IS NOT NULL AND g.type IN ('team')"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn names_are_bound_values_not_sql() {
+        let mut t = GroupType::new("team", "Team", GroupVisibility::Public);
+        t.content_types.push(crate::group::GroupContentType {
+            item_type: "a'b".into(),
+            cardinality: 1,
+        });
+        let set = GroupTypeSet::new([t]);
+        let p = predicate_sql(&set, "view", &Viewer::of(&UserContext::anonymous()), None).unwrap();
+        assert!(!p.template.contains("a'b"), "{}", p.template);
+        assert!(p.values.contains(&Value::from("a'b".to_string())));
+        assert!(
+            p.to_sql().contains("a''b") || p.to_sql().contains("a\\'b"),
+            "{}",
+            p.to_sql()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_load_that_started_first_never_overwrites_a_later_one() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let rules = GroupRules::new(pool);
+        let first = rules.begin_load();
+        let second = rules.begin_load();
+        // The later load finishes first, then the earlier, staler one.
+        rules.store(second, Arc::new(set()));
+        rules.store(first, Arc::new(GroupTypeSet::default()));
+        let kept = rules.types().await.unwrap();
+        assert!(
+            kept.get("team").is_some(),
+            "the older load overwrote the newer"
+        );
+        // A load that finishes before a newer one stores its copy rather
+        // than leave an older one in place until the newer one finishes.
+        let fourth = rules.begin_load();
+        let _fifth = rules.begin_load();
+        rules.store(fourth, Arc::new(GroupTypeSet::default()));
+        assert!(
+            rules.types().await.unwrap().is_empty(),
+            "the finished load was dropped"
+        );
+        // A clear after a load began wins over that load.
+        let third = rules.begin_load();
+        rules.clear();
+        rules.store(third, Arc::new(set()));
+        assert!(rules.inner.cached.read().unwrap().0.is_none());
+    }
+}
