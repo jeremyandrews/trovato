@@ -1,8 +1,11 @@
 # Running many blogs behind one proxy (host-based tenancy)
 
 This is the operator half of [`docs/design/hosted-tenancy.md`](../design/hosted-tenancy.md).
-Part (a) of that design is built: resolution, the `tenant_domain` table, and
-per-blog settings. Content, file and cache scoping by tenant, per-blog roles,
+Part 1 of that design is built: resolution, the `tenant_domain` table, and
+per-blog settings storage. A blog's own value for a setting (its site name,
+say) is stored and read through `SiteConfig::get_resolved_for_tenant`, but
+pages still render the network's values until a later part reads the
+request's blog when building them. Content, file and cache scoping by tenant, per-blog roles,
 and the admin screen for blog creation are not built yet (the CLI is the
 only way to create a blog today), do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
@@ -15,10 +18,10 @@ unset and everything below is inert.
 
 | Setting | What it does |
 |---|---|
-| `TENANT_RESOLUTION_METHOD=host` | Turns on host-based resolution. Unset, or any other value, is the single-tenant default. |
+| `TENANT_RESOLUTION_METHOD` | `host` turns on host-based resolution. `header` trusts an `X-Tenant-ID` request header and is only for a proxy that sets it itself and strips it from clients (see below). Unset, or any other value, is the single-tenant default. |
 | `BASE_DOMAIN` | The domain blogs are created under, e.g. `trovato.blog`. A new blog's primary domain is `{machine_name}.{BASE_DOMAIN}`. |
 | `NETWORK_HOST` | The one hostname that always serves the default tenant: network administration, signup, incoming webhooks. Exempt from the `tenant_domain` lookup entirely. |
-| `DOMAIN_CHECK_SECRET` | Bearer token gating `GET /_tenant/domain-allowed` (below). Unset: only a loopback caller sees it, the same rule `/metrics` uses. |
+| `DOMAIN_CHECK_SECRET` | Bearer token for `GET /_tenant/domain-allowed` (below) from anywhere. With or without it, a loopback caller that sends no forwarding header is answered too, the same rule `/metrics` uses. |
 | `TRUSTED_PROXIES` | Must name the reverse proxy's address. Unset, every `X-Forwarded-For` is ignored and every request appears to come from the proxy's one IP, which collapses every per-IP rate limit onto one bucket, for every blog at once. |
 
 ## TLS: two cases
@@ -55,13 +58,16 @@ flood of signups from burning your certificate authority's rate limits: a
 stranger cannot make the kernel say yes to a hostname nobody administratively
 added.
 
-Reach the endpoint only from the proxy itself (loopback, if the proxy and
-the kernel share a host or a pod) or set `DOMAIN_CHECK_SECRET` and configure
-the proxy to send it as `Authorization: Bearer {secret}`. The loopback rule
-trusts a request with no `X-Forwarded-For` as coming from the machine
-itself, so a proxy on the same host that does not add that header makes the
-endpoint answerable by anyone it forwards: set `DOMAIN_CHECK_SECRET` in that
-setup. (The worst a stranger learns is which custom domains are routed,
+The endpoint answers two callers: a loopback peer that sends no
+`X-Forwarded-For`, `Forwarded` or `X-Real-IP` (the proxy asking on its own
+behalf, when it shares a host or a pod with the kernel), and anyone sending
+`Authorization: Bearer {DOMAIN_CHECK_SECRET}`. The loopback rule holds
+whether or not the secret is set, so a proxy on the same host must add
+`X-Forwarded-For` to every request it forwards from a visitor; otherwise a
+visitor's request for this path arrives looking like the proxy's own, and
+setting the secret does not change that. Most proxies add the header by
+default; with it, a forwarded visitor needs the secret like any remote
+caller. (The worst a stranger learns is which custom domains are routed,
 which DNS already tells them; it cannot cause a certificate to be issued.)
 
 Use `TENANT_RESOLUTION_METHOD=host` for a hosted network, never `header`:

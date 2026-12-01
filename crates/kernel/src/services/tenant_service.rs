@@ -43,6 +43,14 @@ pub async fn create_blog(
         );
     }
 
+    // The primary hostname is `{machine_name}.{base_domain}`, and `_` is not
+    // allowed in a public DNS label (a certificate authority refuses it).
+    if base_domain.is_some() && machine_name.contains('_') {
+        bail!(
+            "machine_name {machine_name:?} names the blog's hostname and may not contain `_` \
+             (use `-`)"
+        );
+    }
     if RESERVED_LABELS.contains(&machine_name) {
         bail!("{machine_name} is reserved and cannot name a blog");
     }

@@ -32,6 +32,30 @@ use crate::middleware::language::ResolvedLanguage;
 use crate::services::redirect::validate_redirect_destination;
 use crate::state::AppState;
 
+/// System paths `check_redirect` never redirects, whether asked for directly
+/// or through a Drupal `?q=`.
+///
+/// `/user` closes a phishing hole: this middleware runs ahead of route
+/// matching, so a stored redirect whose source is `/user/login` would
+/// otherwise win over the real route and send a visitor to someone's own
+/// redirect destination instead of the kernel's login page. See
+/// `services::reserved_path`, which refuses storing a redirect or alias
+/// source here in the first place; this skip is the second half of that fix,
+/// for any row written before the refusal existed.
+fn skips_redirects(path: &str) -> bool {
+    path.starts_with("/admin")
+        || path.starts_with("/api")
+        || path.starts_with("/static")
+        || path.starts_with("/files")
+        || path.starts_with("/file")
+        || path.starts_with("/install")
+        || path.starts_with("/oauth")
+        || path == "/user"
+        || path.starts_with("/user/")
+        || crate::routes::health::is_probe_path(path)
+        || path == "/"
+}
+
 /// The path a Drupal non-clean URL names (`/?q=node/96` → `/node/96`), and the
 /// rest of its query string, for a request at the site root.
 ///
@@ -134,7 +158,11 @@ pub async fn check_redirect(
     if at_root && let Some((old_path, rest)) = drupal_q_path(query) {
         // The path's own redirect, in one hop, when there is one; otherwise
         // the path itself, where routing and aliases take over.
-        if let Some(cache) = state.redirect_cache()
+        // A kernel path is never redirected through this entry point either:
+        // `/?q=user/login` reaches the real login route, whatever an older
+        // stored redirect for `/user/login` says.
+        if !skips_redirects(&old_path)
+            && let Some(cache) = state.redirect_cache()
             && let Ok(Some(redirect)) = cache.find(state.db(), &old_path, language).await
             && validate_redirect_destination(&redirect.destination)
         {
@@ -150,27 +178,7 @@ pub async fn check_redirect(
     }
 
     // Skip system paths that don't need redirect checking.
-    //
-    // `/user` closes a phishing hole (BG4 part a): this middleware runs
-    // ahead of route matching, so a stored redirect whose source is
-    // `/user/login` would otherwise win over the real route and send a
-    // visitor to a blog owner's own redirect destination instead of the
-    // kernel's login page. See `services::reserved_path`, which refuses a
-    // blog owner from ever storing a redirect or alias source here in the
-    // first place, this skip is the second half of that fix, for any row
-    // written before the refusal existed.
-    if path.starts_with("/admin")
-        || path.starts_with("/api")
-        || path.starts_with("/static")
-        || path.starts_with("/files")
-        || path.starts_with("/file")
-        || path.starts_with("/install")
-        || path.starts_with("/oauth")
-        || path == "/user"
-        || path.starts_with("/user/")
-        || crate::routes::health::is_probe_path(path)
-        || path == "/"
-    {
+    if skips_redirects(path) {
         return next.run(request).await;
     }
 

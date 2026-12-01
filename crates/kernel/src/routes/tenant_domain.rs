@@ -59,7 +59,7 @@ async fn domain_allowed(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if state.tenant_domains().lookup(&hostname).is_some() {
+    if state.tenant_domains().contains(&hostname) {
         StatusCode::OK.into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
