@@ -8,9 +8,12 @@
 // browser would echo back). This spec is the one that actually runs the
 // script.
 //
-// Each test creates its own gather query, through the real create form
-// (never a direct API/DB write), and deletes it when done: the database is
-// shared with every other check in this harness.
+// The first test stores a gather through the real create form (never a
+// direct API or database write), saves it through the builder and deletes
+// it, so the whole round trip runs once. The others only need the script:
+// they serve their definition to the create page and capture what Save
+// submits, writing nothing. Form posts are rate limited per address (30 a
+// minute), and every spec in this harness shares that budget.
 import { test, expect } from '@playwright/test';
 import { useProjectLanguage } from './helpers.mjs';
 
@@ -58,6 +61,61 @@ async function deleteQuery(page, id) {
     page.waitForURL('**/admin/gather'),
     page.locator('#gather_delete_form [type=submit]').click(),
   ]);
+}
+
+/** Escape `text` for a double quoted HTML attribute. */
+function escapeAttribute(text) {
+  return text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * Open the builder on `definition` without storing anything: the create
+ * page is served with `definition` in its definition_json input, exactly as
+ * the server renders a stored one, and Save is captured instead of sent.
+ * Returns a function giving the submitted definition_json, parsed, or
+ * `undefined` when nothing was submitted.
+ */
+async function openBuilderWith(page, definition) {
+  let submitted;
+  await page.route('**/admin/gather/create', async (route) => {
+    if (route.request().method() === 'POST') {
+      submitted = new URLSearchParams(route.request().postData() || '');
+      await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>captured</title>' });
+      return;
+    }
+    const response = await route.fetch();
+    const html = await response.text();
+    const json = escapeAttribute(JSON.stringify(definition));
+    const served = html.replace(/<input\b[^>]*\bname="definition_json"[^>]*>/, (tag) =>
+      tag.replace(/\bvalue="[^"]*"/, `value="${json}"`),
+    );
+    expect(served, 'the create page has a definition_json input').not.toBe(html);
+    await route.fulfill({ response, body: served });
+  });
+  await page.goto('/admin/gather/create');
+  return () => (submitted ? JSON.parse(submitted.get('definition_json')) : undefined);
+}
+
+/** Press Save and wait for the captured submission. */
+async function save(page) {
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith('/admin/gather/create') && r.request().method() === 'POST'),
+    page.locator('#gather-form [type=submit]').click(),
+  ]);
+}
+
+/** `filters` as a whole definition, every key the builder writes present. */
+function wholeDefinition(filters, extra) {
+  return {
+    base_table: 'item',
+    stage_aware: true,
+    fields: [],
+    filters,
+    sorts: [],
+    relationships: [],
+    includes: {},
+    ...extra,
+  };
 }
 
 function uniqueId(marker) {
@@ -134,18 +192,12 @@ test('opening a gather and pressing Save without touching anything leaves every 
 test('the value source select shows a field of this item for current_item_field, and This item (id) for current_item', async ({
   page,
 }) => {
-  const id = uniqueId('related');
-  const definition = {
-    base_table: 'item',
-    stage_aware: true,
-    filters: [
-      { field: 'id', operator: 'not_equals', value: 'current_item' },
-      { field: 'fields.tags', operator: 'has_any_tag', value: { current_item_field: 'field_tags' } },
-    ],
-  };
-  await createQuery(page, id, definition);
+  const definition = wholeDefinition([
+    { field: 'id', operator: 'not_equals', value: 'current_item' },
+    { field: 'fields.tags', operator: 'has_any_tag', value: { current_item_field: 'field_tags' } },
+  ]);
+  const submitted = await openBuilderWith(page, definition);
 
-  await page.goto(`/admin/gather/${id}/edit`);
   const rows = page.locator('.gather-block-row--filter');
   await expect(rows).toHaveCount(2);
 
@@ -158,61 +210,42 @@ test('the value source select shows a field of this item for current_item_field,
   await expect(fieldInput).toHaveValue('field_tags');
   await expect(fieldInput).toBeVisible();
 
-  // Nothing touched: saving still round-trips both filters unchanged.
-  const before = await getDefinition(page, id);
-  await Promise.all([page.waitForURL('**/admin/gather'), page.locator('#gather-form [type=submit]').click()]);
-  const after = await getDefinition(page, id);
-  await deleteQuery(page, id);
-  expect(after).toEqual(before);
+  // Nothing touched: Save submits both filters unchanged.
+  await save(page);
+  expect(submitted()).toEqual(definition);
 });
 
 test('a fixed value spelled exactly like a contextual keyword is refused, not silently stored as contextual', async ({
   page,
 }) => {
-  const id = uniqueId('reserved');
-  await createQuery(page, id, {
-    base_table: 'item',
-    stage_aware: true,
-    filters: [{ field: 'title', operator: 'equals', value: 'placeholder' }],
-  });
+  const submitted = await openBuilderWith(page, wholeDefinition([{ field: 'title', operator: 'equals', value: 'placeholder' }]));
 
-  await page.goto(`/admin/gather/${id}/edit`);
   const row = page.locator('.gather-block-row--filter').first();
   await row.locator('[data-role="value-fixed"]').fill('current_user');
 
   await page.locator('#gather-form [type=submit]').click();
-  // Blocked client-side: still on the edit page, with a visible error.
-  await expect(page).toHaveURL(new RegExp(`/admin/gather/${id}/edit$`));
+  // Blocked client-side: still on the page, with a visible error, and
+  // nothing submitted.
   await expect(row.locator('.gather-filter-row__error')).toBeVisible();
-
-  const stored = await getDefinition(page, id);
-  expect(stored.filters[0].value).toBe('placeholder');
-
-  await deleteQuery(page, id);
+  await expect(page).toHaveURL(/\/admin\/gather\/create$/);
+  expect(submitted()).toBeUndefined();
 });
 
 test('an operator the builder cannot show (a plugin\'s custom operator) is read only and kept verbatim', async ({
   page,
 }) => {
-  const id = uniqueId('customop');
-  const definition = {
-    base_table: 'item',
-    stage_aware: true,
-    filters: [{ field: 'fields.category', operator: { custom: 'category_tag' }, value: 'news' }],
-  };
-  await createQuery(page, id, definition);
-  const before = await getDefinition(page, id);
+  const definition = wholeDefinition([
+    { field: 'fields.category', operator: { custom: 'category_tag' }, value: 'news' },
+  ]);
+  const submitted = await openBuilderWith(page, definition);
 
-  await page.goto(`/admin/gather/${id}/edit`);
   const row = page.locator('.gather-block-row--filter').first();
   await expect(row).toHaveClass(/gather-filter-row--unknown/);
   await expect(row.locator('select').first()).toBeDisabled();
   await expect(row.locator('.gather-filter-row__hint')).toBeVisible();
 
-  await Promise.all([page.waitForURL('**/admin/gather'), page.locator('#gather-form [type=submit]').click()]);
-  const after = await getDefinition(page, id);
-  await deleteQuery(page, id);
-  expect(after).toEqual(before);
+  await save(page);
+  expect(submitted()).toEqual(definition);
 });
 
 // B279c: every filter, sort, relationship and include row remembers the
@@ -271,51 +304,14 @@ const DEFINITION_WITH_UNSHOWN_KEYS = {
   },
 };
 
-/** Escape `text` for a double quoted HTML attribute. */
-function escapeAttribute(text) {
-  return text.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
 test('Save with nothing edited submits every filter, sort, relationship and include key the builder does not show', async ({
   page,
 }) => {
-  const id = uniqueId('unshownkeys');
-  await createQuery(page, id, {
-    base_table: 'item',
-    stage_aware: true,
-    filters: [{ field: 'title', operator: 'equals', value: 'placeholder' }],
-  });
-
-  // Serve the edit page with the definition above in its definition_json
-  // input, exactly as the server would render one it stored.
-  await page.route(`**/admin/gather/${id}/edit`, async (route) => {
-    const response = await route.fetch();
-    const html = await response.text();
-    const json = escapeAttribute(JSON.stringify(DEFINITION_WITH_UNSHOWN_KEYS));
-    const served = html.replace(/<input\b[^>]*\bname="definition_json"[^>]*>/, (tag) =>
-      tag.replace(/\bvalue="[^"]*"/, `value="${json}"`),
-    );
-    expect(served).not.toBe(html);
-    await route.fulfill({ response, body: served });
-  });
-
-  // Capture what Save submits; nothing reaches the server.
-  let submitted;
-  await page.route(`**/admin/gather/${id}/save`, async (route) => {
-    submitted = new URLSearchParams(route.request().postData() || '');
-    await route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>captured</title>' });
-  });
-
-  await page.goto(`/admin/gather/${id}/edit`);
+  const submitted = await openBuilderWith(page, DEFINITION_WITH_UNSHOWN_KEYS);
   await expect(page.locator('.gather-block-row--filter')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.filters.length);
   await expect(page.locator('.gather-block-row--sort')).toHaveCount(DEFINITION_WITH_UNSHOWN_KEYS.sorts.length);
   await expect(page.locator('.gather-block-row--relationship')).toHaveCount(1);
 
-  await Promise.all([page.waitForURL(`**/admin/gather/${id}/save`), page.locator('#gather-form [type=submit]').click()]);
-
-  await page.unrouteAll({ behavior: 'ignoreErrors' });
-  await deleteQuery(page, id);
-
-  expect(submitted, 'the form was submitted').toBeTruthy();
-  expect(JSON.parse(submitted.get('definition_json'))).toEqual(DEFINITION_WITH_UNSHOWN_KEYS);
+  await save(page);
+  expect(submitted(), 'the form was submitted').toEqual(DEFINITION_WITH_UNSHOWN_KEYS);
 });
