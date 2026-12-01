@@ -136,8 +136,11 @@ impl PasswordPolicy {
             .await
             .context("failed to lock the password policy")?;
         let stored: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+            // The network's (default tenant's) row: `site_config`'s key is
+            // `(tenant_id, key)`, and the policy is network-wide.
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2")
                 .bind(POLICY_KEY)
+                .bind(crate::models::tenant::DEFAULT_TENANT_ID)
                 .fetch_optional(&mut *tx)
                 .await
                 .context("failed to read the password policy")?;
@@ -164,6 +167,7 @@ impl PasswordPolicy {
             &mut *tx,
             POLICY_KEY,
             serde_json::to_value(after).context("failed to encode the password policy")?,
+            crate::models::tenant::DEFAULT_TENANT_ID,
         )
         .await?;
         tx.commit().await?;

@@ -317,7 +317,14 @@ async fn add_alias_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, errors) = read_alias(&posted);
+    let (values, mut errors) = read_alias(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "alias",
+        &values.alias,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -384,7 +391,14 @@ async fn edit_alias_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, errors) = read_alias(&posted);
+    let (values, mut errors) = read_alias(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "alias",
+        &values.alias,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,

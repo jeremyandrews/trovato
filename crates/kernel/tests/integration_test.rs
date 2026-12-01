@@ -4935,7 +4935,8 @@ fn e2e_installer_redirects_when_installed() {
         let app = shared_app().await;
 
         // Ensure site is marked as installed
-        sqlx::query("INSERT INTO site_config (key, value) VALUES ('installed', 'true'::jsonb) ON CONFLICT (key) DO UPDATE SET value = 'true'::jsonb")
+        sqlx::query("INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'installed', 'true'::jsonb) ON CONFLICT (tenant_id, key) DO UPDATE SET value = 'true'::jsonb")
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .execute(&app.db)
         .await
         .ok();
@@ -4989,7 +4990,8 @@ fn e2e_installer_admin_form_accessible() {
         let app = shared_app().await;
 
         // Mark as NOT installed
-        sqlx::query("INSERT INTO site_config (key, value) VALUES ('installed', 'false'::jsonb) ON CONFLICT (key) DO UPDATE SET value = 'false'::jsonb")
+        sqlx::query("INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'installed', 'false'::jsonb) ON CONFLICT (tenant_id, key) DO UPDATE SET value = 'false'::jsonb")
+        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
         .execute(&app.db)
         .await
         .ok();

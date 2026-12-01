@@ -149,7 +149,16 @@ pub async fn check_redirect(
         );
     }
 
-    // Skip system paths that don't need redirect checking
+    // Skip system paths that don't need redirect checking.
+    //
+    // `/user` closes a phishing hole (BG4 part a): this middleware runs
+    // ahead of route matching, so a stored redirect whose source is
+    // `/user/login` would otherwise win over the real route and send a
+    // visitor to a blog owner's own redirect destination instead of the
+    // kernel's login page. See `services::reserved_path`, which refuses a
+    // blog owner from ever storing a redirect or alias source here in the
+    // first place, this skip is the second half of that fix, for any row
+    // written before the refusal existed.
     if path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/static")
@@ -157,6 +166,8 @@ pub async fn check_redirect(
         || path.starts_with("/file")
         || path.starts_with("/install")
         || path.starts_with("/oauth")
+        || path == "/user"
+        || path.starts_with("/user/")
         || crate::routes::health::is_probe_path(path)
         || path == "/"
     {

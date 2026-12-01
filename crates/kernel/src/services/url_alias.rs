@@ -52,9 +52,15 @@ impl UrlAliasService {
     }
 
     /// Create an alias. Both paths are stored with their leading slash.
+    ///
+    /// `alias`, the path a visitor types, may not be a kernel path
+    /// (`/user/login` and the like): see `services::reserved_path`.
     pub async fn create(&self, mut input: CreateUrlAlias) -> Result<UrlAlias> {
         input.source = normalize_path(&input.source);
         input.alias = normalize_path(&input.alias);
+        if crate::services::reserved_path::is_reserved(&self.pool, &input.alias).await? {
+            anyhow::bail!("{} is a kernel path and cannot be aliased", input.alias);
+        }
         let alias = UrlAlias::create(&self.pool, input).await?;
         self.audit("create", &alias).await;
         Ok(alias)
@@ -64,6 +70,11 @@ impl UrlAliasService {
     pub async fn update(&self, id: Uuid, mut input: UpdateUrlAlias) -> Result<Option<UrlAlias>> {
         input.source = input.source.as_deref().map(normalize_path);
         input.alias = input.alias.as_deref().map(normalize_path);
+        if let Some(alias) = &input.alias
+            && crate::services::reserved_path::is_reserved(&self.pool, alias).await?
+        {
+            anyhow::bail!("{alias} is a kernel path and cannot be aliased");
+        }
         let alias = UrlAlias::update(&self.pool, id, input).await?;
         if let Some(alias) = &alias {
             self.audit("update", alias).await;
@@ -84,11 +95,16 @@ impl UrlAliasService {
 
     /// Set `item`'s alias to `alias`, on the item's stage and in its language,
     /// replacing the one it has there.
+    /// A kernel path is refused here exactly as in [`Self::create`].
     pub async fn set_for_item(&self, item: &Item, alias: &str) -> Result<UrlAlias> {
+        let alias = normalize_path(alias);
+        if crate::services::reserved_path::is_reserved(&self.pool, &alias).await? {
+            anyhow::bail!("{alias} is a kernel path and cannot be aliased");
+        }
         let alias = UrlAlias::upsert_for_source(
             &self.pool,
             &format!("/item/{}", item.id),
-            &normalize_path(alias),
+            &alias,
             item.stage_id,
             &item.language,
         )
