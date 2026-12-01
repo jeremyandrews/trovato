@@ -948,11 +948,22 @@ impl UserService {
     pub async fn admin_page(
         &self,
         like: Option<&str>,
+        role: Option<Uuid>,
+        status: Option<i16>,
         order_by: &str,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<User>, i64)> {
-        User::admin_page(&self.inner.pool, like, order_by, limit, offset).await
+        User::admin_page(
+            &self.inner.pool,
+            like,
+            role,
+            status,
+            order_by,
+            limit,
+            offset,
+        )
+        .await
     }
 
     /// List users with pagination.

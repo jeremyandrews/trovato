@@ -959,15 +959,20 @@ impl Item {
 
     /// One page of the admin content listing, and how many items match.
     ///
-    /// The filters are optional: the type, the status, and `title_like`, an
-    /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`).
+    /// The filters are optional: the type, the status, `title_like`, an
+    /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`), and a
+    /// language. With `translations` (`trovato_content_translation` keeps its
+    /// table) the title and the language match an item's translations too.
     /// `order_by` must come from the listing's own allowed columns, never from
     /// the request; ties fall back to the newest change, then the id.
+    #[allow(clippy::too_many_arguments)]
     pub async fn admin_page(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         title_like: Option<&str>,
+        language: Option<&str>,
+        translations: bool,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -984,7 +989,25 @@ impl Item {
         }
         if title_like.is_some() {
             n += 1;
-            conditions.push_str(&format!(" AND title ILIKE ${n}"));
+            if translations {
+                conditions.push_str(&format!(
+                    " AND (title ILIKE ${n} OR EXISTS (SELECT 1 FROM item_translation t \
+                     WHERE t.item_id = item.id AND t.title ILIKE ${n}))"
+                ));
+            } else {
+                conditions.push_str(&format!(" AND title ILIKE ${n}"));
+            }
+        }
+        if language.is_some() {
+            n += 1;
+            if translations {
+                conditions.push_str(&format!(
+                    " AND (language = ${n} OR EXISTS (SELECT 1 FROM item_translation t \
+                     WHERE t.item_id = item.id AND t.language = ${n}))"
+                ));
+            } else {
+                conditions.push_str(&format!(" AND language = ${n}"));
+            }
         }
         // Ties fall back to the newest first, then the id, so a page is
         // stable; a sort by `changed` needs only the id after it.
@@ -1016,6 +1039,10 @@ impl Item {
         if let Some(l) = title_like {
             list = list.bind(l);
             count = count.bind(l);
+        }
+        if let Some(code) = language {
+            list = list.bind(code);
+            count = count.bind(code);
         }
         let items = list
             .bind(limit)

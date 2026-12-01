@@ -194,6 +194,15 @@ async fn translation_list(
     context.insert("languages", languages);
     context.insert("default_language", default_lang);
     context.insert("translations", &translations);
+    // The languages by name (Spanish, not es), as the language admin names them.
+    let language_names: std::collections::BTreeMap<String, String> =
+        crate::models::Language::list_all(state.db())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| (l.id, l.label))
+            .collect();
+    context.insert("language_names", &language_names);
     context.insert("item_id", &id.to_string());
     // `page--admin.html` reads `path` to mark the active admin menu entry.
     context.insert("path", &format!("/admin/content/{id}/translate"));

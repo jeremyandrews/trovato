@@ -86,7 +86,8 @@ async fn ensure_item_type(app: &TestApp) {
 /// Create a published item of [`ITEM_TYPE`] and return its id.
 async fn create_published_item(app: &TestApp, title: &str, promote: i16) -> Uuid {
     ensure_item_type(app).await;
-    app.state
+    let id = app
+        .state
         .items()
         .create(
             CreateItem {
@@ -105,7 +106,22 @@ async fn create_published_item(app: &TestApp, title: &str, promote: i16) -> Uuid
         )
         .await
         .expect("create item")
-        .id
+        .id;
+    // Published and sometimes promoted, so left behind it is on the front
+    // page of every later test sharing the database (a front-end crawl then
+    // finds its title and teaser).
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+            .bind(format!("/item/{id}"))
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    id
 }
 
 /// The item's address under the `it` language prefix: a `UrlPrefix` language
@@ -352,6 +368,17 @@ fn a_gather_listing_carries_the_items_tag() {
             .await
             .expect("create conference item")
             .id;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(format!("/item/{id}"))
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        });
 
         let query_id = format!("edge_cache_test_gather_{}", Uuid::now_v7().simple());
         app.state
@@ -796,6 +823,16 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
             })
             .await
             .expect("create tile");
+        // A sidebar tile on every page, for any later test sharing the
+        // database, unless removed.
+        let pool = app.db.clone();
+        let tile_id = tile.id;
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tile WHERE id = $1")
+                .bind(tile_id)
+                .execute(&pool)
+                .await;
+        });
         // Drain and clear what the tile's own creation already purged (also
         // `site`), so the assertion after the update below can only pass
         // because the update's own purge call ran, not because creation's

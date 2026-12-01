@@ -474,6 +474,20 @@ impl Role {
         Ok(roles)
     }
 
+    /// The role names each of `user_ids` holds, `(user_id, name)` by name: one
+    /// query for a page of the people list.
+    pub async fn names_for_users(pool: &PgPool, user_ids: &[Uuid]) -> Result<Vec<(Uuid, String)>> {
+        sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT ur.user_id, r.name FROM user_roles ur \
+             JOIN roles r ON r.id = ur.role_id \
+             WHERE ur.user_id = ANY($1) ORDER BY r.name",
+        )
+        .bind(user_ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to list the roles of a page of users")
+    }
+
     /// Assign a role to a user. Returns whether this assigned it (`false`
     /// when the user already held it).
     pub async fn assign_to_user<'e, E: sqlx::PgExecutor<'e>>(
