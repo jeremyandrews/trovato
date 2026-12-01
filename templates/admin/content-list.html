@@ -37,6 +37,7 @@
                     <th scope="col" class="th-check"><input type="checkbox" id="select-all" form="{{ bulk_form_id }}" data-select-all><label class="visually-hidden" for="select-all">{{ t(s="Select all items") }}</label></th>
                     {{ list::sort_th(label=t(s="Title"), key="title", list=list) }}
                     {{ list::sort_th(label=t(s="Type"), key="type", list=list) }}
+                    {% if multilingual %}<th scope="col">{{ t(s="Language") }}</th>{% endif %}
                     <th scope="col">{{ t(s="Author") }}</th>
                     {{ list::sort_th(label=t(s="Status"), key="status", list=list) }}
                     {{ list::sort_th(label=t(s="Updated"), key="changed", list=list) }}
@@ -47,12 +48,16 @@
                 {% for item in items %}
                 {% set author = authors[item.author_id] | default(value="") %}
                 {% set ops = operations[item.id] %}
+                {#- Filtered by a language, an item written in another is listed
+                    only through its translation rows below. -#}
+                {% if not language_filter or item.language == language_filter %}
                 <tr>
                     <td class="th-check"><input type="checkbox" name="ids[]" value="{{ item.id }}" id="select-{{ item.id }}" form="{{ bulk_form_id }}" data-select-row><label class="visually-hidden" for="select-{{ item.id }}">{{ t(s="Select {title}", title=item.title) }}</label></td>
                     <th scope="row">
                         <a href="{% if ops.edit == "admin" %}/admin/content/{{ item.id }}/edit{% elif ops.edit == "item" %}/item/{{ item.id }}/edit{% else %}/item/{{ item.id }}{% endif %}">{{ item.title }}</a>
                     </th>
                     <td>{{ item.type }}</td>
+                    {% if multilingual %}<td>{{ language_names[item.language] | default(value=item.language) }}</td>{% endif %}
                     <td>{% if author %}{{ author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
                     <td>
                         {% if item.status == 1 %}
@@ -72,6 +77,21 @@
                         {% endif %}
                     </td>
                 </tr>
+                {% endif %}
+                {#- One row per translation (trovato_content_translation), as
+                    Drupal's content overview lists each translation. -#}
+                {% for tr in translations[item.id] | default(value=[]) %}
+                <tr class="content-row--translation">
+                    <td class="th-check"></td>
+                    <th scope="row">{% if ops.edit == "admin" %}<a href="/admin/content/{{ item.id }}/translate/{{ tr.language }}">{{ tr.title }}</a>{% else %}<a href="/{{ tr.language }}/item/{{ item.id }}">{{ tr.title }}</a>{% endif %}</th>
+                    <td>{{ item.type }}</td>
+                    <td>{{ language_names[tr.language] | default(value=tr.language) }}</td>
+                    <td>{% if author %}{{ author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
+                    <td>{% if item.status == 1 %}<span class="status status--published">{{ t(s="Published") }}</span>{% else %}<span class="status status--unpublished">{{ t(s="Unpublished") }}</span>{% endif %}</td>
+                    <td>{{ item.changed | date(format="%Y-%m-%d %H:%M") }}</td>
+                    <td class="operations">{% if ops.edit == "admin" %}<a href="/admin/content/{{ item.id }}/translate/{{ tr.language }}">{{ t(s="Edit {title}", title=tr.title) }}</a>{% endif %}</td>
+                </tr>
+                {% endfor %}
                 {% endfor %}
             </tbody>
         </table>

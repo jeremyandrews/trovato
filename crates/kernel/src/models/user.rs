@@ -501,22 +501,35 @@ impl User {
     /// One page of the admin people listing, and how many accounts match.
     ///
     /// `like` is an `ILIKE` pattern matched against the name and the email
-    /// address, bound as a parameter. `order_by` must come from the listing's
-    /// own list of sortable columns (see `routes::admin_list`), never from the
-    /// request.
+    /// address, bound as a parameter; `role` keeps the holders of one role and
+    /// `status` the active (1) or blocked (0) accounts. `order_by` must come
+    /// from the listing's own list of sortable columns (see
+    /// `routes::admin_list`), never from the request.
     pub async fn admin_page(
         pool: &PgPool,
         like: Option<&str>,
+        role: Option<Uuid>,
+        status: Option<i16>,
         order_by: &str,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Self>, i64)> {
-        let condition = if like.is_some() {
-            " WHERE (name ILIKE $1 OR mail ILIKE $1)"
-        } else {
-            ""
-        };
-        let n = usize::from(like.is_some());
+        let mut condition = String::from(" WHERE 1=1");
+        let mut n = 0;
+        if like.is_some() {
+            n += 1;
+            condition.push_str(&format!(" AND (name ILIKE ${n} OR mail ILIKE ${n})"));
+        }
+        if role.is_some() {
+            n += 1;
+            condition.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = users.id AND ur.role_id = ${n})"
+            ));
+        }
+        if status.is_some() {
+            n += 1;
+            condition.push_str(&format!(" AND status = ${n}"));
+        }
         // Ties: by name, then the id; a sort by name needs only the id.
         let ties = if order_by.starts_with("lower(name) ") {
             "id"
@@ -536,6 +549,14 @@ impl User {
         if let Some(l) = like {
             list = list.bind(l);
             count = count.bind(l);
+        }
+        if let Some(r) = role {
+            list = list.bind(r);
+            count = count.bind(r);
+        }
+        if let Some(s) = status {
+            list = list.bind(s);
+            count = count.bind(s);
         }
         let users = list
             .bind(limit)
