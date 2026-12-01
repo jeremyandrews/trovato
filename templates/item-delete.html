@@ -1,0 +1,15 @@
+{% extends "page.html" %}
+
+{# The item delete confirmation (/item/{id}/delete), rendered by
+   routes::item::delete_item_page. `form_html` is the Delete button with a
+   Cancel link back to the item. A theme overrides it with its own
+   item-delete.html. #}
+
+{% block content %}
+<div class="item-delete">
+    <h1>{{ title }}</h1>
+    <p><a href="{{ item_path }}">{{ item_title }}</a></p>
+    <p>{{ t(s="This action cannot be undone.") }}</p>
+    {{ form_html | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
+</div>
+{% endblock %}

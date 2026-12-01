@@ -343,6 +343,21 @@ pub async fn path_alias_fallback(
         }
     }
 
+    // An item's task under its alias: `/blog/my-post/edit`, or an imported
+    // site's old `/<n>/delete` address kept as an alias of the item. Only a
+    // path nothing else answered reaches here, so a page view pays nothing.
+    // Only for a viewer who may see the item: to anyone else the address is
+    // as missing as the alias itself, and the item's id is not given away.
+    if let Some(target) =
+        item_task_target(&state, &session, &path, active_stage, lookup_language).await
+    {
+        let location = match request.uri().query() {
+            Some(query) => format!("{asked_prefix}{target}?{query}"),
+            None => format!("{asked_prefix}{target}"),
+        };
+        return axum::response::Redirect::temporary(&location).into_response();
+    }
+
     // No alias found. The stripped path may still name a real route, so forward
     // it to the inner router rather than 404 here: `/it/search` is `/search`
     // read in Italian, not a missing page.
@@ -380,6 +395,42 @@ pub async fn path_alias_fallback(
     crate::routes::helpers::render_not_found()
 }
 
+/// The item tasks reachable under an item's alias, as Drupal's `/<path>/edit`,
+/// `/<path>/delete` and `/<path>/revisions` are under its system path.
+const ITEM_TASKS: [&str; 3] = ["edit", "delete", "revisions"];
+
+/// The item task page `path` stands for, when it is an item's alias followed
+/// by one of [`ITEM_TASKS`]: `/blog/my-post/edit` is `/item/{id}/edit` when
+/// `/blog/my-post` is that item's alias and the session's user may view the
+/// item. `None` for anything else, without a query unless the last segment
+/// is a task.
+async fn item_task_target(
+    state: &AppState,
+    session: &Session,
+    path: &str,
+    stage_id: Uuid,
+    language: &str,
+) -> Option<String> {
+    let (parent, task) = task_split(path)?;
+    let found = lookup_alias(state.db(), parent, stage_id, language).await?;
+    let source = found.alias.source;
+    let id: Uuid = source.strip_prefix("/item/")?.parse().ok()?;
+    let item = state.items().load(id).await.ok().flatten()?;
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    state
+        .items()
+        .check_access(&item, "view", &viewer)
+        .await
+        .unwrap_or(false)
+        .then(|| format!("/item/{id}/{task}"))
+}
+
+/// `path` split into its parent and a trailing item task, if it ends in one.
+fn task_split(path: &str) -> Option<(&str, &str)> {
+    let (parent, task) = path.rsplit_once('/')?;
+    (parent.len() > 1 && ITEM_TASKS.contains(&task)).then_some((parent, task))
+}
+
 /// Strip a language prefix from the path if it matches a known language, the
 /// default included (`/en/about` is `/about` in English; whether that address
 /// is served or redirected is `negotiate_language`'s decision).
@@ -411,6 +462,16 @@ pub(crate) fn strip_language_prefix(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_task_is_split_off_an_alias() {
+        assert_eq!(task_split("/blog/post/edit"), Some(("/blog/post", "edit")));
+        assert_eq!(task_split("/96/delete"), Some(("/96", "delete")));
+        assert_eq!(task_split("/a/revisions"), Some(("/a", "revisions")));
+        assert_eq!(task_split("/edit"), None);
+        assert_eq!(task_split("/blog/post"), None);
+        assert_eq!(task_split("/blog/post/view"), None);
+    }
 
     #[test]
     fn test_rewrite_uri_simple() {
