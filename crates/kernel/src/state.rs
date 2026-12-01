@@ -1423,7 +1423,7 @@ impl AppState {
         }
         {
             let gq = gather.clone();
-            let interval = cache_config.ttl_gather_queries;
+            let interval = gq.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
