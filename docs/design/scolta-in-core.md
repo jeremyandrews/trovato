@@ -75,8 +75,9 @@ subprocess or hold the AI send path, so the plugin never served a request.
 
 ## 2. Scolta today
 
-Scolta is eleven packages. All of them are MIT except scolta-drupal, which is
-GPL-2.0-or-later. Each package is versioned independently with semver, and
+Scolta ships as a core engine plus bindings for several platforms, each its
+own package. All but one are MIT; one binding is GPL-2.0-or-later. Each
+package is versioned independently with semver, and
 compatibility between packages is expressed only through dependency constraints
 (`scolta-core/VERSIONING.md`). Here is what matters for Trovato.
 
@@ -140,23 +141,21 @@ The bundle contains no `eval` and no inline `<script>`. It does write inline
 `style=` attributes.
 
 **How sites get the bundle.** The WordPress, Node and Python packages each commit
-a copy. The Drupal and Laravel packages read it from scolta-php in `vendor/` and
-deploy it at run time (`scolta-core/ASSETS.md`).
+a copy. The Laravel package, and at least one other binding, read it from
+scolta-php in `vendor/` and deploy it at run time (`scolta-core/ASSETS.md`).
 
-**Drupal (`scolta-drupal`), the closest analogue to Trovato.**
+**Lessons from an existing binding close to Trovato's shape.**
 
-- Content writes (`hook_entity_insert`, `_update`, `_delete`) queue an
-  incremental rebuild on the `scolta_rebuild` queue, which an external
-  `drush queue:run` processes.
-- `hook_rebuild` redeploys the bundle to `public://scolta-assets`.
-- The AI routes require `use scolta ai`, which only authenticated users get by
-  default, and are flood limited per IP and site-wide.
-- The API key comes only from the environment or `settings.php`.
-- **Its access control is weaker than Trovato's.** `ScoltaContentGatherer`
-  queries with `accessCheck(FALSE)` and decides what is indexed by published
-  status alone. It renders the body as anonymous but takes the title and mapped
-  fields straight from storage, and it never consults node access grants. Its
-  README says so (`README.md:429`).
+- One binding queues an incremental rebuild on content writes, processed by an
+  external worker command.
+- Its AI routes require an explicit permission, and are flood limited per IP
+  and site-wide.
+- The API key comes only from the environment or site configuration.
+- **Its access control is weaker than Trovato's.** Its content gatherer runs
+  with access checks disabled and decides what is indexed by published status
+  alone. It renders the body as anonymous but takes the title and mapped
+  fields straight from storage, and it never consults the host system's own
+  access grants. Its README says so.
 
 Trovato should not copy that gatherer. Its own `indexable_documents` is already
 stricter.
@@ -277,7 +276,7 @@ Scolta never decides what that is.**
 - **Scolta reads the index; it never writes it.** Under D, no Scolta code runs
   server side except pure functions over a query and its text. The browser
   bundle can only fetch files the kernel already chose to publish. That is the
-  difference from scolta-drupal, whose gatherer decides by status alone.
+  difference from a binding whose gatherer decides by status alone.
 - **No per-role indexes.** A static index cannot be partly private. Pagefind
   fetches chunks with plain GETs, so a role index would need authenticated
   serving of every chunk, a second build per role, and invalidation on every
@@ -433,7 +432,6 @@ The demo repositories were read for their README only.
 |---|---|
 | scolta-core | `8b3a8f6c3ab6ed25daa35eee36ab168a696778e4` |
 | scolta-php | `c11f6a32e29092e398c53752ec0dc6c3b0af9354` |
-| scolta-drupal | `476497ba7e44c41d12390aa092a20e4457665341` |
 | scolta-wp | `17760f53dd7add188933961ecaf874d1da577eda` |
 | scolta-laravel | `3a0aa7c8e7e89a6282783deb84bfe7f340e184f6` |
 | scolta-python | `f6e39f002f15f16d6075633df6dfd5f974748295` |

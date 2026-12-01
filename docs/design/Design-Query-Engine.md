@@ -8,7 +8,7 @@
 
 ### What Gather Actually Does
 
-In Drupal 6, Gather is a plugin that lets you build database queries through a UI. Under the hood, it's a SQL query builder that starts with a base table, adds SELECT columns, WHERE clauses, ORDER BY, JOINs, contextual filters from the URL, LIMIT/OFFSET, then passes results through a style plugin for rendering.
+Gather is a query engine that lets you build database queries through a UI. Under the hood, it's a SQL query builder that starts with a base table, adds SELECT columns, WHERE clauses, ORDER BY, JOINs, contextual filters from the URL, LIMIT/OFFSET, then passes results through a style plugin for rendering.
 
 We use SeaQuery because it builds SQL as an AST rather than string concatenation — safe and dialect-agnostic.
 

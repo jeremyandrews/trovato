@@ -4,11 +4,11 @@
 
 ---
 
-## 6. Items and the Content Type System (CCK)
+## 6. Items and the Content Type System
 
 ### The Core Problem
 
-In Drupal 6, each CCK field created a separate database table, and loading an item meant joining all those tables together. An item type with 15 fields meant 15 JOINs. This was the single biggest performance bottleneck.
+A content system that lets you add custom fields to any item type needs somewhere to store those fields. Storing each field in its own table means loading an item requires joining every table that holds one of its fields. An item type with 15 fields would mean 15 JOINs just to load one item, and that join cost grows with every field the item type gains.
 
 ### The Solution: JSONB
 
@@ -643,7 +643,7 @@ The `@>` containment operator uses GIN indexes efficiently, unlike the path-base
 
 ### Hierarchical Queries
 
-Drupal 6's categories hierarchy is a DAG because terms can have multiple parents. For "all items tagged with term X or any children," use a recursive CTE:
+Trovato's category hierarchy is a DAG because terms can have multiple parents. For "all items tagged with term X or any children," use a recursive CTE:
 
 ```sql
 WITH RECURSIVE term_tree AS (

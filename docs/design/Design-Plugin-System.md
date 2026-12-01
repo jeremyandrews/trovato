@@ -143,7 +143,7 @@ plugins/
     blog.wasm            # compiled plugin
 ```
 
-The `info.toml` file (replaces Drupal's `.info` files):
+The `info.toml` file (the plugin's metadata manifest):
 
 ```toml
 name = "blog"
@@ -230,7 +230,7 @@ A plugin only exports ONE variant — whichever its code uses. The routing works
 
 The `RequestState` keys stores by plugin name (see `get_or_create_store` above). This means:
 
-- **Within a single request**, if the same plugin handles two different taps (e.g., `tap_item_view` and `tap_menu`), the same `Store` and `Instance` are reused. The plugin's WASM linear memory persists across tap calls within that request. Plugins can use global variables for per-request state — similar to Drupal's `static` function variables.
+- **Within a single request**, if the same plugin handles two different taps (e.g., `tap_item_view` and `tap_menu`), the same `Store` and `Instance` are reused. The plugin's WASM linear memory persists across tap calls within that request. Plugins can use global variables for per-request state that persists across tap calls within a request.
 - **Between requests**, Stores are dropped and returned to the pool. No state carries over. Every request starts clean.
 - **Between plugins**, Stores are separate. Plugin A cannot access Plugin B's WASM memory. Communication between plugins uses host functions (`invoke_plugin`) or shared database state.
 
@@ -432,13 +432,9 @@ fn visit(
 
 ## 4. The Tap System
 
-### How Drupal 6 Taps Worked
-
-In Drupal 6, taps were "magic functions." If you named a function `blog_node_view()` in your `blog.plugin` file, Drupal would call it when any item was viewed. The discovery mechanism was literally `function_exists()` at runtime.
-
-We can't do that in Rust/WASM. Instead, plugins declare their taps in `.info.toml`, and the Kernel builds a registry at startup.
-
 ### The Tap Registry
+
+Plugins declare their taps in `.info.toml`, and the Kernel builds a registry at startup.
 
 ```rust
 use std::collections::HashMap;
