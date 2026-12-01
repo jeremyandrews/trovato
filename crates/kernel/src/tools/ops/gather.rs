@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::models::stage::LIVE_STAGE_ID;
 use crate::gather::authorize_gather;
 use crate::gather::types::{FilterValue, QueryContext};
+use crate::models::stage::LIVE_STAGE_ID;
 use crate::pagination::Page;
 use crate::routes::helpers::is_valid_machine_name;
 use crate::tools::{Effect, ToolDef};
@@ -80,7 +80,13 @@ pub(super) fn definition() -> ToolDef {
         let result = ctx
             .state
             .gather()
-            .execute(&input.query_id, page, exposed_filters, LIVE_STAGE_ID, &context)
+            .execute(
+                &input.query_id,
+                page,
+                exposed_filters,
+                LIVE_STAGE_ID,
+                &context,
+            )
             .await?;
 
         Ok(Page {

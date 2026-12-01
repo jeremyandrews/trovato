@@ -118,8 +118,13 @@ fn post_calls_the_tool_through_the_invoker() {
             common::user_holding(app, "b419a_tools_call", &["access content"]).await;
         let token = mint(app, user_id).await;
 
-        let (status, body) =
-            bearer_post(app, "/api/v1/tools/content_type_list", &token, serde_json::json!({})).await;
+        let (status, body) = bearer_post(
+            app,
+            "/api/v1/tools/content_type_list",
+            &token,
+            serde_json::json!({}),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         // No `create content`: calling the write tool is forbidden, not merely

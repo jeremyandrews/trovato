@@ -109,7 +109,16 @@ async fn call_tool(
     } else {
         Channel::HttpSession
     };
-    match tools::invoke(&state, &principal, channel, &name, input, InvokeMode::Normal).await {
+    match tools::invoke(
+        &state,
+        &principal,
+        channel,
+        &name,
+        input,
+        InvokeMode::Normal,
+    )
+    .await
+    {
         Ok(InvokeOutcome::Ok(output)) => Ok(Json(output)),
         Err(e) => Err(app_error_for(e)),
     }
@@ -120,13 +129,13 @@ async fn call_tool(
 fn app_error_for(e: ToolError) -> AppError {
     match e {
         ToolError::NotFound => AppError::not_found("tool"),
-        ToolError::InvalidInput { pointer, message } => AppError::validation(vec![
-            crate::error::FieldError {
+        ToolError::InvalidInput { pointer, message } => {
+            AppError::validation(vec![crate::error::FieldError {
                 field: pointer,
                 code: "invalid_input",
                 message,
-            },
-        ]),
+            }])
+        }
         ToolError::Unauthenticated => AppError::unauthorized("Sign in to use this tool"),
         ToolError::Forbidden { permission } => {
             AppError::forbidden(format!("Permission required: {permission}"))

@@ -118,7 +118,10 @@ fn calling_a_tool_without_the_permission_is_refused() {
                 json!({"content_type": "page", "title": "nope"}),
             )
             .await;
-        assert!(result.is_err(), "an unprivileged caller may not create items");
+        assert!(
+            result.is_err(),
+            "an unprivileged caller may not create items"
+        );
     });
 }
 

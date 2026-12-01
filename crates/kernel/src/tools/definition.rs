@@ -229,7 +229,7 @@ impl ToolDef {
     pub fn validate_input(&self, input: &Value) -> Result<(), ToolError> {
         if let Some(error) = self.input_validator.iter_errors(input).next() {
             return Err(ToolError::InvalidInput {
-                pointer: error.instance_path.to_string(),
+                pointer: pointer_for(&error),
                 message: error.to_string(),
             });
         }
@@ -415,7 +415,9 @@ where
             effect: self.effect,
             idempotent: self.idempotent,
             permission: self.permission,
-            execute: self.execute.expect("a tool must declare an execute handler"),
+            execute: self
+                .execute
+                .expect("a tool must declare an execute handler"),
             describe: self.describe,
         }
     }
@@ -439,6 +441,21 @@ fn map_handler_error(e: anyhow::Error) -> ToolError {
     }
     tracing::error!(error = %e, "tool handler failed");
     ToolError::Internal
+}
+
+/// The JSON Pointer naming what failed. For most keywords that is simply the
+/// instance path `jsonschema` already found the error at; a missing
+/// `required` property has nothing at its own location to point to (there is
+/// no value there), so its pointer is the instance path with the missing
+/// property's name appended, which is what names the actual problem.
+fn pointer_for(error: &jsonschema::ValidationError<'_>) -> String {
+    let base = error.instance_path.to_string();
+    if let jsonschema::error::ValidationErrorKind::Required { property } = &error.kind
+        && let Some(name) = property.as_str()
+    {
+        return format!("{base}/{name}");
+    }
+    base
 }
 
 /// A JSON Schema 2020-12 object for `T`, with `"additionalProperties": false`

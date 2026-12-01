@@ -21,11 +21,15 @@ use uuid::Uuid;
 /// A throwaway write tool with no `describe`, for the registry validation
 /// tests: it must never reach a running registry.
 fn write_tool_without_describe(name: &'static str) -> ToolDef {
-    ToolDef::builder::<serde_json::Value, serde_json::Value>(name, "A tool", "A tool with no describe")
-        .effect(Effect::Write)
-        .permission("administer site")
-        .execute(|_ctx, input: serde_json::Value| async move { Ok(input) })
-        .build()
+    ToolDef::builder::<serde_json::Value, serde_json::Value>(
+        name,
+        "A tool",
+        "A tool with no describe",
+    )
+    .effect(Effect::Write)
+    .permission("administer site")
+    .execute(|_ctx, input: serde_json::Value| async move { Ok(input) })
+    .build()
 }
 
 // =============================================================================
@@ -97,7 +101,10 @@ fn a_bad_tool_name_is_refused() {
             .register(def)
             .build()
             .expect_err(&format!("'{bad}' must be refused"));
-        assert!(matches!(err, RegistryError::InvalidName(_)), "{bad}: {err:?}");
+        assert!(
+            matches!(err, RegistryError::InvalidName(_)),
+            "{bad}: {err:?}"
+        );
     }
 }
 
@@ -152,10 +159,19 @@ fn the_real_registry_has_the_ten_registered_operations() {
         let tool = tools::registry()
             .get(name)
             .unwrap_or_else(|| panic!("'{name}' must be registered"));
-        assert!(!tool.input_schema().is_null(), "{name} needs an input schema");
-        assert!(!tool.output_schema().is_null(), "{name} needs an output schema");
+        assert!(
+            !tool.input_schema().is_null(),
+            "{name} needs an input schema"
+        );
+        assert!(
+            !tool.output_schema().is_null(),
+            "{name} needs an output schema"
+        );
         if matches!(tool.effect(), Effect::Write | Effect::Destructive) {
-            assert!(tool.has_describe(), "{name} is a write/destructive tool and needs describe");
+            assert!(
+                tool.has_describe(),
+                "{name} is a write/destructive tool and needs describe"
+            );
         }
     }
 }
@@ -246,7 +262,10 @@ fn an_anonymous_caller_is_unauthenticated_not_forbidden() {
             InvokeMode::Normal,
         )
         .await;
-        assert!(matches!(result, Err(ToolError::Unauthenticated)), "{result:?}");
+        assert!(
+            matches!(result, Err(ToolError::Unauthenticated)),
+            "{result:?}"
+        );
     });
 }
 
@@ -254,7 +273,8 @@ fn an_anonymous_caller_is_unauthenticated_not_forbidden() {
 fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it() {
     run_test(async {
         let app = shared_app().await;
-        let principal = UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
+        let principal =
+            UserContext::authenticated(Uuid::now_v7(), vec!["access content".to_string()]);
 
         let visible: Vec<&str> = tools::registry()
             .visible_to(&principal)
@@ -329,22 +349,22 @@ fn one_tool_invocation_row_is_written_per_call() {
         .await;
         assert!(result.is_ok(), "{result:?}");
 
-        let after: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM tool_invocation WHERE tool = $1")
-                .bind("content_type_list")
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM tool_invocation WHERE tool = $1")
+            .bind("content_type_list")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         assert_eq!(after, before + 1, "exactly one row per invocation");
 
-        let (channel, effect, outcome, user_id): (String, String, String, Option<Uuid>) = sqlx::query_as(
-            "SELECT channel, effect, outcome, user_id FROM tool_invocation \
+        let (channel, effect, outcome, user_id): (String, String, String, Option<Uuid>) =
+            sqlx::query_as(
+                "SELECT channel, effect, outcome, user_id FROM tool_invocation \
              WHERE tool = $1 ORDER BY created DESC LIMIT 1",
-        )
-        .bind("content_type_list")
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+            )
+            .bind("content_type_list")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
         assert_eq!(channel, "http_token");
         assert_eq!(effect, "read");
         assert_eq!(outcome, "ok");

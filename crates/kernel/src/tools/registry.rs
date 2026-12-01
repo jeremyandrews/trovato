@@ -10,9 +10,7 @@ use crate::tools::definition::ToolDef;
 pub enum RegistryError {
     /// A tool's name is not `[a-z][a-z0-9_]*`, or is longer than 64
     /// characters.
-    #[error(
-        "tool name '{0}' is invalid: must match [a-z][a-z0-9_]*, at most 64 characters"
-    )]
+    #[error("tool name '{0}' is invalid: must match [a-z][a-z0-9_]*, at most 64 characters")]
     InvalidName(String),
 
     /// Two tools were registered under the same name.

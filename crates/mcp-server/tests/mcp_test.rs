@@ -147,7 +147,10 @@ fn search_returns_results() {
 
         let json = ctx
             .mcp_server()
-            .call_registered_tool("content_search", serde_json::json!({"query": "test", "per_page": 5}))
+            .call_registered_tool(
+                "content_search",
+                serde_json::json!({"query": "test", "per_page": 5}),
+            )
             .await
             .expect("content_search should succeed");
         assert!(json["data"].is_array());
@@ -165,7 +168,10 @@ fn list_content_types_returns_schema() {
             .call_registered_tool("content_type_list", serde_json::json!({}))
             .await
             .expect("content_type_list should succeed");
-        assert!(json["data"].is_array(), "should return a page of content types");
+        assert!(
+            json["data"].is_array(),
+            "should return a page of content types"
+        );
     });
 }
 
@@ -212,7 +218,10 @@ fn permission_denied_delete_without_permission() {
 
         let server = ctx.mcp_server_for(ctx.unprivileged_user_ctx.clone());
         let result = server
-            .call_registered_tool("item_delete", serde_json::json!({"id": item.id.to_string()}))
+            .call_registered_tool(
+                "item_delete",
+                serde_json::json!({"id": item.id.to_string()}),
+            )
             .await;
         assert!(result.is_err(), "should deny delete without permission");
 
@@ -477,7 +486,10 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
                 "every tool input defaults closed, got {tool}"
             );
             assert!(tool["outputSchema"].is_object(), "got {tool}");
-            assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "got {tool}");
+            assert!(
+                tool["annotations"]["readOnlyHint"].is_boolean(),
+                "got {tool}"
+            );
         }
 
         drop(client_write);

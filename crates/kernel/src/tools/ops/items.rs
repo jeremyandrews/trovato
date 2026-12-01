@@ -253,11 +253,18 @@ fn create() -> ToolDef {
         };
         // `ItemService::create` runs the field and publish gates itself, so
         // this tool cannot drift from the HTTP write path.
-        let item = ctx.state.items().create(create_input, &ctx.principal).await?;
+        let item = ctx
+            .state
+            .items()
+            .create(create_input, &ctx.principal)
+            .await?;
         Ok(ItemOutput::from(item))
     })
     .describe(|_ctx, input: ItemCreateInput| async move {
-        let summary = format!("Create a new {} titled \"{}\"", input.content_type, input.title);
+        let summary = format!(
+            "Create a new {} titled \"{}\"",
+            input.content_type, input.title
+        );
         Ok(Description {
             summary,
             details: serde_json::json!({
@@ -295,7 +302,9 @@ fn update() -> ToolDef {
             promote: None,
             sticky: None,
             fields: input.fields,
-            log: input.log.or_else(|| Some("Updated via the tool registry".to_string())),
+            log: input
+                .log
+                .or_else(|| Some("Updated via the tool registry".to_string())),
         };
         // `ItemService::update` checks edit access via `check_access`
         // (`tap_item_access` + role fallback); denial and "missing" both

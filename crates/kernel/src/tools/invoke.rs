@@ -48,7 +48,11 @@ fn credential_grants(_principal: &UserContext, _channel: Channel, _permission: &
 /// the in-site AI will answer `true` for a `Write`/`Destructive` tool there;
 /// today every write runs directly, the way the ten tools this part replaces
 /// always did.
-fn should_propose(_principal: &UserContext, _channel: Channel, _effect: crate::tools::Effect) -> bool {
+fn should_propose(
+    _principal: &UserContext,
+    _channel: Channel,
+    _effect: crate::tools::Effect,
+) -> bool {
     false
 }
 
@@ -58,7 +62,10 @@ fn should_propose(_principal: &UserContext, _channel: Channel, _effect: crate::t
 /// # Errors
 ///
 /// See [`ToolError`].
-#[tracing::instrument(skip(state, input), fields(tool = name, channel = channel.as_str(), outcome))]
+#[tracing::instrument(
+    skip(state, input),
+    fields(tool = name, channel = channel.as_str(), outcome = tracing::field::Empty)
+)]
 pub async fn invoke(
     state: &AppState,
     principal: &UserContext,

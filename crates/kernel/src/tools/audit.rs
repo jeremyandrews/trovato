@@ -6,8 +6,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::tap::UserContext;
-use crate::tools::definition::Effect;
 use crate::tools::definition::Channel;
+use crate::tools::definition::Effect;
 use crate::tools::registry;
 
 /// How an invocation ended, for the `outcome` column.
