@@ -346,7 +346,11 @@ pub async fn path_alias_fallback(
     // An item's task under its alias: `/blog/my-post/edit`, or an imported
     // site's old `/<n>/delete` address kept as an alias of the item. Only a
     // path nothing else answered reaches here, so a page view pays nothing.
-    if let Some(target) = item_task_target(state.db(), &path, active_stage, lookup_language).await {
+    // Only for a viewer who may see the item: to anyone else the address is
+    // as missing as the alias itself, and the item's id is not given away.
+    if let Some(target) =
+        item_task_target(&state, &session, &path, active_stage, lookup_language).await
+    {
         let location = match request.uri().query() {
             Some(query) => format!("{asked_prefix}{target}?{query}"),
             None => format!("{asked_prefix}{target}"),
@@ -397,19 +401,28 @@ const ITEM_TASKS: [&str; 3] = ["edit", "delete", "revisions"];
 
 /// The item task page `path` stands for, when it is an item's alias followed
 /// by one of [`ITEM_TASKS`]: `/blog/my-post/edit` is `/item/{id}/edit` when
-/// `/blog/my-post` is that item's alias. `None` for anything else, without a
-/// query unless the last segment is a task.
+/// `/blog/my-post` is that item's alias and the session's user may view the
+/// item. `None` for anything else, without a query unless the last segment
+/// is a task.
 async fn item_task_target(
-    pool: &sqlx::PgPool,
+    state: &AppState,
+    session: &Session,
     path: &str,
     stage_id: Uuid,
     language: &str,
 ) -> Option<String> {
     let (parent, task) = task_split(path)?;
-    let found = lookup_alias(pool, parent, stage_id, language).await?;
+    let found = lookup_alias(state.db(), parent, stage_id, language).await?;
     let source = found.alias.source;
-    let id = source.strip_prefix("/item/")?;
-    (!id.is_empty() && !id.contains('/')).then(|| format!("{source}/{task}"))
+    let id: Uuid = source.strip_prefix("/item/")?.parse().ok()?;
+    let item = state.items().load(id).await.ok().flatten()?;
+    let viewer = crate::routes::helpers::get_user_context(session, state).await;
+    state
+        .items()
+        .check_access(&item, "view", &viewer)
+        .await
+        .unwrap_or(false)
+        .then(|| format!("/item/{id}/{task}"))
 }
 
 /// `path` split into its parent and a trailing item task, if it ends in one.

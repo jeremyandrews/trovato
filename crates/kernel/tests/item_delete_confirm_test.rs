@@ -281,5 +281,17 @@ fn an_alias_with_a_task_after_it_reaches_the_items_task() {
                 .status(),
             StatusCode::NOT_FOUND
         );
+
+        // To a visitor who may not see the item, the task address is as
+        // missing as the alias: no redirect naming the item's id.
+        sqlx::query("UPDATE item SET status = 0 WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(id);
+        let response = get(app, "", &format!("{alias}/edit")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!location(&response).contains(&id.to_string()));
     });
 }

@@ -21,3 +21,7 @@ work as they did on the original. The lookup runs in the alias fallback,
 which only sees paths that nothing else answered, so it adds no query to
 viewing a page. `item_delete_confirm_test` covers the page, its refusals, the
 tokenless post, the unchanged JSON delete and the task redirects.
+
+The alias task redirect is only for a visitor who may view the item. To
+anyone else `<alias>/edit` is a 404, as the alias itself is, so the
+redirect does not give away the id of an item they cannot see.
