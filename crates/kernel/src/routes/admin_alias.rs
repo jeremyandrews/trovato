@@ -228,7 +228,8 @@ async fn list_aliases(
     };
 
     let query = ListQuery::from_params(&params);
-    let sort = query.sort(ALIAS_SORTS, ("created", true));
+    // By alias, as Drupal lists them, so a page is found where it reads.
+    let sort = query.sort(ALIAS_SORTS, ("alias", false));
     let like = query.like();
 
     let (aliases, total) = match UrlAlias::admin_page(
@@ -316,7 +317,14 @@ async fn add_alias_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, errors) = read_alias(&posted);
+    let (values, mut errors) = read_alias(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "alias",
+        &values.alias,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -383,7 +391,14 @@ async fn edit_alias_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, errors) = read_alias(&posted);
+    let (values, mut errors) = read_alias(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "alias",
+        &values.alias,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,

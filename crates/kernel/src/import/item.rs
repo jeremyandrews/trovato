@@ -71,11 +71,12 @@ fn check_title(title: &str) -> Result<()> {
 
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
-/// references they hold. `previous` is the stored fields on a change.
+/// references they hold, after putting `fields` in its canonical shape.
+/// `previous` is the stored fields on a change.
 async fn check_fields(
     run: &Run<'_>,
     item_type: &str,
-    fields: &Value,
+    fields: &mut Value,
     previous: Option<&Value>,
 ) -> Result<FileReferences> {
     let Some(content_type) = run.state.content_types().get(item_type) else {
@@ -144,20 +145,13 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
             r.item_type
         );
     }
-    // A Telephone value is filled in with its E.164 form, when it has one,
-    // before the write is checked: the same canonicalisation every other
-    // write path runs.
-    if let Some(content_type) = run.state.content_types().get(&r.item_type) {
-        crate::content::field_value::canonicalize_field_values(
-            &mut fields,
-            &content_type.fields,
-            stored.as_ref().map(|s| &s.fields),
-        );
-    }
+    // `check_fields` also puts the values in their canonical shape (a
+    // Telephone's `e164`), as every other write path does, so the comparison
+    // with the stored item below sees what would be written.
     let refs = check_fields(
         run,
         &r.item_type,
-        &fields,
+        &mut fields,
         stored.as_ref().map(|s| &s.fields),
     )
     .await?;
@@ -321,7 +315,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     check_title(&r.title)?;
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
-    let fields = r
+    let mut fields = r
         .fields
         .clone()
         .unwrap_or_else(|| Value::Object(Default::default()));
@@ -377,7 +371,7 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, r: RevisionRecord) -> Res
     require_user(run, r.author_id, "author_id").await?;
     // A past revision's file references are not the item's: only the
     // current revision's are recorded, as a form save records them.
-    check_fields(run, &item.item_type, &fields, None).await?;
+    check_fields(run, &item.item_type, &mut fields, None).await?;
 
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \

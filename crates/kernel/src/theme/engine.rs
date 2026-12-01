@@ -621,7 +621,7 @@ impl std::error::Error for TemplateParseError {}
 
 /// A Tera error and every error under it, as one string: Tera puts the
 /// parse message with its line in a source error, under a generic one.
-fn tera_error_text(e: &tera::Error) -> String {
+pub(crate) fn tera_error_text(e: &tera::Error) -> String {
     let mut text = e.to_string();
     let mut source = std::error::Error::source(e);
     while let Some(inner) = source {

@@ -549,6 +549,29 @@ struct ManagedFileRefs {
     item_ids: Vec<Uuid>,
 }
 
+/// A managed file as [`ItemService::files_for_rows`] gives it.
+#[derive(Debug, Clone)]
+pub struct RowFile {
+    /// The items that reference the file.
+    pub referenced_by: Vec<Uuid>,
+    /// The file as [`ItemService::referenced_files`] gives it to a template:
+    /// `{id, url, filename, mime, alt}`.
+    pub entry: serde_json::Value,
+}
+
+impl ManagedFileRefs {
+    /// The file as a template reads it: `{id, url, filename, mime, alt}`.
+    fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "url": public_url(&self.uri),
+            "filename": self.filename,
+            "mime": self.filemime,
+            "alt": self.alt_text,
+        })
+    }
+}
+
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
 const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, \
@@ -938,22 +961,12 @@ impl ItemService {
         self.validate_owned_terms(&input.item_type, input.fields.as_ref(), None)
             .await?;
 
-        // A Telephone value is filled in with its E.164 form, when it has
-        // one, before the write is checked: the one point this write path
-        // passes every field through.
-        if let Some(fields) = input.fields.as_mut() {
-            let mut conn = self.inner.pool.acquire().await?;
-            let definitions =
-                file_refs::load_field_definitions(&mut conn, &input.item_type).await?;
-            field_value::canonicalize_field_values(fields, &definitions, None);
-        }
-
-        // The field values pass the one check every write runs, then the
-        // files the item will reference: any it may not attach refuse the
-        // write, and the rest are indexed and promoted in the item's own
-        // transaction.
+        // The field values are put in their canonical shape and pass the one
+        // check every write runs, then the files the item will reference: any
+        // it may not attach refuse the write, and the rest are indexed and
+        // promoted in the item's own transaction.
         let refs = self
-            .checked_file_references(&input.item_type, input.fields.as_ref(), None)
+            .checked_file_references(&input.item_type, input.fields.as_mut(), None)
             .await?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -1007,7 +1020,7 @@ impl ItemService {
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
-        fields: &serde_json::Value,
+        fields: &mut serde_json::Value,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         self.validate_page_builder_fields(item_type, Some(fields), previous)
@@ -1350,6 +1363,20 @@ impl ItemService {
         .await
         .context("failed to list translations")?;
         Ok(rows)
+    }
+
+    /// The translations of every item in `item_ids`, `(item_id, language,
+    /// title)` by item and language: one query for a page of the admin content
+    /// list, which shows a row per translation.
+    pub async fn translations_of(&self, item_ids: &[Uuid]) -> Result<Vec<(Uuid, String, String)>> {
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT item_id, language, title FROM item_translation \
+             WHERE item_id = ANY($1) ORDER BY item_id, language",
+        )
+        .bind(item_ids)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to list the page's translations")
     }
 
     /// Whether `user` may write a translation of `item`: `edit` access on it,
@@ -1750,19 +1777,10 @@ impl ItemService {
         )
         .await?;
 
-        // A Telephone value is filled in with its E.164 form, when it has
-        // one, before the write is checked.
-        if let Some(fields) = input.fields.as_mut() {
-            let mut conn = self.inner.pool.acquire().await?;
-            let definitions =
-                file_refs::load_field_definitions(&mut conn, &existing.item_type).await?;
-            field_value::canonicalize_field_values(fields, &definitions, Some(&existing.fields));
-        }
-
         // A write that replaces `fields` has its changed values checked and
         // replaces the item's file references, in the same transaction; one
         // that leaves `fields` alone leaves them.
-        let refs = match input.fields.as_ref() {
+        let refs = match input.fields.as_mut() {
             Some(fields) => {
                 let refs = self
                     .checked_file_references(
@@ -2035,15 +2053,18 @@ impl ItemService {
     }
 
     /// The files `fields` references, for an item of `item_type`, after its
-    /// values pass the one field value check ([`field_values`]): `Err` carrying
-    /// [`field_values::InvalidFieldValues`] when they do not. `previous` is the stored field
-    /// map on an update or revert; a field the write leaves as it was is not
-    /// judged again. One read of the type's field definitions serves both, and
-    /// the tags the write names are looked up in one query. See [`file_refs`].
+    /// values are put in their canonical shape
+    /// ([`field_value::canonicalize_field_values`]: a Telephone's `e164`, a
+    /// Link without its empty members) and pass the one field value check
+    /// ([`field_values`]): `Err` carrying [`field_values::InvalidFieldValues`]
+    /// when they do not. `previous` is the stored field map on an update or
+    /// revert; a field the write leaves as it was is not judged again. One
+    /// read of the type's field definitions serves all three, and the tags the
+    /// write names are looked up in one query. See [`file_refs`].
     async fn checked_file_references(
         &self,
         item_type: &str,
-        fields: Option<&serde_json::Value>,
+        fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
     ) -> Result<FileReferences> {
         let Some(fields) = fields else {
@@ -2051,6 +2072,8 @@ impl ItemService {
         };
         let mut conn = self.inner.pool.acquire().await?;
         let definitions = file_refs::load_field_definitions(&mut conn, item_type).await?;
+        field_value::canonicalize_field_values(fields, &definitions, previous);
+        let fields = &*fields;
         field_values::validate_field_values(&mut conn, &definitions, fields, previous).await?;
         Ok(file_refs::extract_file_references(fields, &definitions))
     }
@@ -2215,17 +2238,38 @@ impl ItemService {
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| by_id.get(id))
-                    .map(|f| {
-                        serde_json::json!({
-                            "id": f.id,
-                            "url": public_url(&f.uri),
-                            "filename": f.filename,
-                            "mime": f.filemime,
-                            "alt": f.alt_text,
-                        })
-                    })
+                    .map(|f| f.entry(&public_url))
                     .collect();
                 (!entries.is_empty()).then(|| (name.to_string(), entries))
+            })
+            .collect())
+    }
+
+    /// The managed files `ids` name, for a gather's rows, keyed by file id.
+    /// One query, however many rows and files. Which rows may show which file
+    /// is the caller's to decide, from the items each row already passed
+    /// access for.
+    pub async fn files_for_rows(
+        &self,
+        ids: &[Uuid],
+        public_url: impl Fn(&str) -> String,
+    ) -> Result<HashMap<Uuid, RowFile>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .managed_file_refs(&[], ids)
+            .await?
+            .into_iter()
+            .map(|f| {
+                let entry = f.entry(&public_url);
+                (
+                    f.id,
+                    RowFile {
+                        referenced_by: f.item_ids,
+                        entry,
+                    },
+                )
             })
             .collect())
     }
@@ -3247,6 +3291,8 @@ impl ItemService {
         item_type: Option<&str>,
         status: Option<i16>,
         title_like: Option<&str>,
+        language: Option<&str>,
+        translations: bool,
         order_by: &str,
         limit: i64,
         offset: i64,
@@ -3256,6 +3302,8 @@ impl ItemService {
             item_type,
             status,
             title_like,
+            language,
+            translations,
             order_by,
             limit,
             offset,

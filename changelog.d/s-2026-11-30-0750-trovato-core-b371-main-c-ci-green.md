@@ -64,7 +64,8 @@ for this reason, passes there now.
 Two more test targets failed once the fourth shard changed which targets share
 a database. `edge_cache_test` (423b32e9, B303) left a promoted item and a
 sidebar tile behind, and `admin_i18n_test` then found their text on every
-front-end page. Both are now deleted when the test ends.
+front-end page. Both are now deleted when the test ends, the fix that also
+reached `main` in #402.
 `admin_lists_test`'s pipeline forms test (84fc7e2a, B83c) opened the comment
 listing without enabling the comments plugin, which owns that route. It worked
 only because a target that ran earlier in the same database had enabled the

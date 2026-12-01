@@ -129,6 +129,16 @@ async fn list_content(
         .map(|s| s.as_str())
         .filter(|s| !s.is_empty());
     let status_filter = params.get("status").and_then(|s| s.parse::<i16>().ok());
+    // A site in more than one language lists each item's language, filters
+    // by it and, with content translation on, shows a row per translation
+    // (Drupal's content overview). A one-language site pays nothing for it.
+    let known_languages = state.known_languages();
+    let multilingual = known_languages.len() > 1;
+    let translations = multilingual && state.is_plugin_enabled("trovato_content_translation");
+    let language_filter = params
+        .get("language")
+        .map(String::as_str)
+        .filter(|l| multilingual && known_languages.iter().any(|k| k == l));
     let query = ListQuery::from_params(&params);
     let sort = query.sort(CONTENT_SORTS, ("changed", true));
     let like = query.like();
@@ -139,6 +149,8 @@ async fn list_content(
             type_filter,
             status_filter,
             like.as_deref(),
+            language_filter,
+            translations,
             &sort.order_by(),
             PER_PAGE,
             query.offset(),
@@ -184,6 +196,39 @@ async fn list_content(
         shown.push(item);
     }
     let items = shown;
+
+    // Each shown item's translations, in one query, as rows under it: only
+    // those in the filtered language when the list is filtered by one.
+    let mut translation_rows: std::collections::HashMap<String, Vec<serde_json::Value>> =
+        std::collections::HashMap::new();
+    if translations && !items.is_empty() {
+        let ids: Vec<uuid::Uuid> = items.iter().map(|i| i.id).collect();
+        match state.items().translations_of(&ids).await {
+            Ok(rows) => {
+                for (item_id, language, title) in rows {
+                    if language_filter.is_some_and(|l| l != language) {
+                        continue;
+                    }
+                    translation_rows
+                        .entry(item_id.to_string())
+                        .or_default()
+                        .push(serde_json::json!({ "language": language, "title": title }));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "translations for the content list failed"),
+        }
+    }
+    // The site's language names, for the column and the filter.
+    let language_names: std::collections::BTreeMap<String, String> = if multilingual {
+        crate::models::Language::list_all(state.db())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| (l.id, l.label))
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
 
     // Get authors for display
     let mut authors: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -262,6 +307,43 @@ async fn list_content(
         ("1".to_string(), "Published".to_string()),
         ("0".to_string(), "Unpublished".to_string()),
     ];
+    let mut filters = vec![
+        (
+            "type",
+            FormElement::select(type_options)
+                .data_options()
+                .title("Type")
+                .placeholder("- Any -")
+                .default_value(type_filter.unwrap_or("")),
+        ),
+        (
+            "status",
+            FormElement::select(status_options)
+                .title("Status")
+                .placeholder("- Any -")
+                .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+        ),
+    ];
+    if multilingual {
+        let language_options: Vec<(String, String)> = known_languages
+            .iter()
+            .map(|code| {
+                let label = language_names
+                    .get(code)
+                    .cloned()
+                    .unwrap_or_else(|| code.clone());
+                (code.clone(), label)
+            })
+            .collect();
+        filters.push((
+            "language",
+            FormElement::select(language_options)
+                .data_options()
+                .title("Language")
+                .placeholder("- Any -")
+                .default_value(language_filter.unwrap_or("")),
+        ));
+    }
     let forms = match super::admin_list::render_forms(
         &state,
         &session,
@@ -270,29 +352,17 @@ async fn list_content(
         "/admin/content",
         "Filter content",
         "Title contains",
-        vec![
-            (
-                "type",
-                FormElement::select(type_options)
-                    .data_options()
-                    .title("Type")
-                    .placeholder("- Any -")
-                    .default_value(type_filter.unwrap_or("")),
-            ),
-            (
-                "status",
-                FormElement::select(status_options)
-                    .title("Status")
-                    .placeholder("- Any -")
-                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
-            ),
-        ],
+        filters,
     )
     .await
     {
         Ok(forms) => forms,
         Err(response) => return response,
     };
+    context.insert("multilingual", &multilingual);
+    context.insert("language_filter", &language_filter);
+    context.insert("language_names", &language_names);
+    context.insert("translations", &translation_rows);
     forms.insert_into(&mut context);
     context.insert("list", &list);
     context.insert("path", "/admin/content");
@@ -593,6 +663,16 @@ async fn render_content_form_page(
     )];
     if let Some(item) = item {
         extra.extend(super::item_form::stage_element(state, user_ctx, item).await);
+        extra.extend(
+            super::item_form::delete_link_element(
+                state,
+                user_ctx,
+                item,
+                &format!("/admin/content/{}/delete", item.id),
+                &text.scope(|| crate::i18n::text("Delete", &[])),
+            )
+            .await,
+        );
     }
     let mut form = match super::item_form::build(
         state,
@@ -781,6 +861,8 @@ async fn add_content_submit(
             {
                 tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
             }
+            super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
+            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true).await;
 
             state
                 .forms()
@@ -801,7 +883,8 @@ async fn add_content_submit(
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
 
-            Redirect::to("/admin/content").into_response()
+            // On the new item, as Drupal lands an editor on the post they made.
+            Redirect::to(&super::helpers::item_path(&state, item.id).await).into_response()
         }
         Err(e) => {
             // A write the field or publish gate or the field value check
@@ -1100,6 +1183,17 @@ async fn edit_content_submit(
             {
                 tracing::error!(error = %e, item_id = %item_id, "failed to set the item's comment status");
             }
+            if let Some(ref updated_item) = updated {
+                super::item_form::apply_menu(&state, &session, &user_ctx, updated_item, &posted)
+                    .await;
+                super::item_form::apply_url_alias(
+                    &state,
+                    updated_item,
+                    posted.get("url_alias"),
+                    false,
+                )
+                .await;
+            }
 
             state
                 .forms()
@@ -1121,7 +1215,8 @@ async fn edit_content_submit(
                 flash::set(&session, flash::Level::Status, msg).await;
             }
 
-            Redirect::to("/admin/content").into_response()
+            // On the item, as Drupal lands an editor on the post they saved.
+            Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()
         }
         Err(e) => {
             // As on the add path: a refusal belongs on the form, not in a 500.

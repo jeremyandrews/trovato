@@ -348,7 +348,7 @@ fn typed(posted: Option<&PostedForm>, name: &str) -> String {
 
 /// The administrator account form, with what `posted` holds for its
 /// non-password fields. The passwords are never shown again.
-fn admin_form(posted: Option<&PostedForm>) -> crate::form::Form {
+fn admin_form(posted: Option<&PostedForm>, min_length: &str) -> crate::form::Form {
     use crate::form::{Form, FormElement};
     Form::new(ADMIN_FORM_ID)
         .action("/install/admin")
@@ -374,9 +374,9 @@ fn admin_form(posted: Option<&PostedForm>) -> crate::form::Form {
             "password",
             FormElement::password()
                 .title("Password")
-                .description("Minimum 12 characters")
+                .description(format!("Minimum {min_length} characters"))
                 .required()
-                .attribute("minlength", "12")
+                .attribute("minlength", min_length)
                 .attribute("autocomplete", "new-password")
                 .weight(2),
         )
@@ -404,7 +404,7 @@ async fn render_admin_form(
         session,
         ("Create Admin Account", 2),
         "Create the administrator account for your site.",
-        admin_form(posted),
+        admin_form(posted, &super::helpers::password_minlength(state).await),
         errors,
     )
     .await
@@ -427,7 +427,10 @@ async fn install_admin_form(State(state): State<AppState>, session: Session) -> 
 }
 
 /// What is wrong with a submitted administrator form, field by field.
-fn admin_form_errors(posted: &PostedForm) -> Vec<ValidationError> {
+///
+/// The policy this checks against is always the default: no site setting is
+/// stored yet at this point in the install wizard.
+async fn admin_form_errors(state: &AppState, posted: &PostedForm) -> Vec<ValidationError> {
     let username = posted.get("username").unwrap_or_default().trim();
     let email = posted.get("email").unwrap_or_default().trim();
     let password = posted.get("password").unwrap_or_default();
@@ -438,7 +441,7 @@ fn admin_form_errors(posted: &PostedForm) -> Vec<ValidationError> {
     if email.is_empty() || !is_valid_email(email) {
         errors.push(ValidationError::field("email", "Valid email is required"));
     }
-    if let Err(msg) = validate_password(password) {
+    if let Err(msg) = validate_password(state, password).await {
         errors.push(ValidationError::field("password", msg));
     } else if password != posted.get("password_confirm").unwrap_or_default() {
         errors.push(ValidationError::field(
@@ -465,7 +468,7 @@ async fn install_admin_submit(
     // the fields.
     let posted = PostedForm(pairs);
     let viewer = UserContext::anonymous();
-    let errors = admin_form_errors(&posted);
+    let errors = admin_form_errors(&state, &posted).await;
     let checked =
         super::admin_form::check_as(&state, &session, &viewer, &posted, ADMIN_FORM_ID, errors)
             .await;

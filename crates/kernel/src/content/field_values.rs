@@ -49,6 +49,21 @@ impl std::fmt::Display for InvalidFieldValues {
 
 impl std::error::Error for InvalidFieldValues {}
 
+/// Why the kernel cannot hold `field` as declared, or `None` when it can.
+///
+/// A `Link` is single valued: its form widget is one address with its own
+/// title and "new tab" inputs, and the submission reads those by the field's
+/// own name, so a multi value Link would render indexed inputs the
+/// submission never reads, and saving any edit would drop the field. The one
+/// rule every way a definition arrives is checked by: the admin field form,
+/// a plugin's `tap_item_info` declaration and a config import.
+pub fn field_definition_problem(field: &FieldDefinition) -> Option<&'static str> {
+    if matches!(field.field_type, FieldType::Link) && field.cardinality != 1 {
+        return Some("a Link field holds a single value: its number of values must be 1.");
+    }
+    None
+}
+
 /// Whether `field` stores a list of values rather than one.
 ///
 /// A field whose cardinality is not 1 does, and a `CategoryReference` field
@@ -147,14 +162,11 @@ pub fn check_field_values(
             errors.push(refuse(message));
         }
 
-        if matches!(
-            field.field_type,
-            FieldType::Link | FieldType::List | FieldType::Telephone
-        ) {
-            for v in crate::content::field_value::form_values(Some(value)) {
-                if let Some(message) = crate::content::field_value::check_new_kind(field, v) {
-                    errors.push(refuse(format!("{}: {message}", field.label)));
-                }
+        // Every value, whatever the kind: `check_value_shape` alone decides
+        // which kinds have a shape to keep.
+        for v in crate::content::field_value::form_values(Some(value)) {
+            if let Some(message) = crate::content::field_value::check_value_shape(field, v) {
+                errors.push(refuse(format!("{}: {message}", field.label)));
             }
         }
 
@@ -364,5 +376,15 @@ mod tests {
         let errors = check_field_values(&bad, &[choice], None, &HashMap::new());
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].message.contains("platinum"));
+    }
+
+    #[test]
+    fn a_multi_value_link_definition_is_refused() {
+        let single = field("l", "Link", FieldType::Link, 1);
+        assert!(field_definition_problem(&single).is_none());
+        let multi = field("l", "Link", FieldType::Link, -1);
+        assert!(field_definition_problem(&multi).is_some());
+        let list = field("c", "Choice", FieldType::List, -1);
+        assert!(field_definition_problem(&list).is_none());
     }
 }

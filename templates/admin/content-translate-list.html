@@ -13,7 +13,7 @@
 {% block content %}
 <div class="admin-card">
     <p>
-        {{ t(s="Source language: {language}.", language=item.language) }}
+        {{ t(s="Source language: {language}.", language=language_names[item.language] | default(value=item.language)) }}
         <a href="/admin/content/{{ item_id }}/edit">{{ t(s="Edit the original") }}</a>
     </p>
 
@@ -35,7 +35,7 @@
                     {% if translation.0 == language %}{% set_global translated_title = translation.1 %}{% endif %}
                 {% endfor %}
                 <tr>
-                    <th scope="row"><code>{{ language }}</code></th>
+                    <th scope="row">{{ language_names[language] | default(value=language) }} <code>{{ language }}</code></th>
                     {% if language == item.language %}
                     <td>{{ item.title }}</td>
                     <td>{{ t(s="Original") }}</td>
@@ -43,11 +43,11 @@
                     {% elif translated_title %}
                     <td>{{ translated_title }}</td>
                     <td>{{ t(s="Translated") }}</td>
-                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Edit the {language} translation", language=language) }}</a></td>
+                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Edit the {language} translation", language=language_names[language] | default(value=language)) }}</a></td>
                     {% else %}
                     <td></td>
                     <td>{{ t(s="Not translated") }}</td>
-                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Add the {language} translation", language=language) }}</a></td>
+                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Add the {language} translation", language=language_names[language] | default(value=language)) }}</a></td>
                     {% endif %}
                 </tr>
                 {% endfor %}

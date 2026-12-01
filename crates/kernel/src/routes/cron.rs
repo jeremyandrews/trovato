@@ -128,7 +128,12 @@ async fn run_cron(State(state): State<AppState>, Path(key): Path<String>) -> Res
 #[derive(Debug, Serialize)]
 pub struct CronStatusResponse {
     pub last_run: Option<LastRunInfo>,
-    pub queue_lengths: QueueLengths,
+    /// Background jobs in `plugin_queue`, by status. `None` when the count
+    /// could not be read, so a database error never reads as an empty queue.
+    pub plugin_queue: Option<PluginQueueCounts>,
+    /// Mail in `mail_outbox`, by status. `None` when the count could not be
+    /// read.
+    pub mail_outbox: Option<MailOutboxCounts>,
 }
 
 /// Last run information.
@@ -140,11 +145,77 @@ pub struct LastRunInfo {
     pub time_ago: String,
 }
 
-/// Queue lengths.
-#[derive(Debug, Serialize)]
-pub struct QueueLengths {
-    pub email_send: u64,
-    pub search_reindex: u64,
+/// `plugin_queue` rows by status. Succeeded jobs are deleted, so these are
+/// the jobs still waiting, being worked, or dead-lettered.
+#[derive(Debug, Default, Serialize)]
+pub struct PluginQueueCounts {
+    pub ready: u64,
+    pub claimed: u64,
+    pub dead: u64,
+}
+
+/// `mail_outbox` rows by status, every status the table allows.
+#[derive(Debug, Default, Serialize)]
+pub struct MailOutboxCounts {
+    pub queued: u64,
+    pub sending: u64,
+    pub sent: u64,
+    pub failed: u64,
+    pub suppressed: u64,
+    pub cancelled: u64,
+}
+
+/// One grouped `SELECT status, COUNT(*)` query, its rows as `(status, n)`.
+async fn counts_by_status(
+    pool: &sqlx::PgPool,
+    sql: &'static str,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(sql).fetch_all(pool).await
+}
+
+async fn plugin_queue_counts(pool: &sqlx::PgPool) -> Option<PluginQueueCounts> {
+    let rows = counts_by_status(
+        pool,
+        "SELECT status, COUNT(*) FROM plugin_queue GROUP BY status",
+    )
+    .await
+    .map_err(|e| tracing::warn!(error = %e, "failed to count plugin_queue by status"))
+    .ok()?;
+    let mut counts = PluginQueueCounts::default();
+    for (status, n) in rows {
+        let n = u64::try_from(n).unwrap_or(0);
+        match status.as_str() {
+            "ready" => counts.ready = n,
+            "claimed" => counts.claimed = n,
+            "dead" => counts.dead = n,
+            _ => {}
+        }
+    }
+    Some(counts)
+}
+
+async fn mail_outbox_counts(pool: &sqlx::PgPool) -> Option<MailOutboxCounts> {
+    let rows = counts_by_status(
+        pool,
+        "SELECT status, COUNT(*) FROM mail_outbox GROUP BY status",
+    )
+    .await
+    .map_err(|e| tracing::warn!(error = %e, "failed to count mail_outbox by status"))
+    .ok()?;
+    let mut counts = MailOutboxCounts::default();
+    for (status, n) in rows {
+        let n = u64::try_from(n).unwrap_or(0);
+        match status.as_str() {
+            "queued" => counts.queued = n,
+            "sending" => counts.sending = n,
+            "sent" => counts.sent = n,
+            "failed" => counts.failed = n,
+            "suppressed" => counts.suppressed = n,
+            "cancelled" => counts.cancelled = n,
+            _ => {}
+        }
+    }
+    Some(counts)
 }
 
 /// Get cron status (admin only).
@@ -183,18 +254,14 @@ async fn cron_status(State(state): State<AppState>, session: Session) -> Respons
         }
     };
 
-    // Get queue lengths
-    use crate::cron::Queue;
-    let queue = state.cron().queue();
-    let email_send = queue.len("email:send").await.unwrap_or(0);
-    let search_reindex = queue.len("search:reindex").await.unwrap_or(0);
+    // One after the other, so a poll holds at most one pooled connection.
+    let plugin_queue = plugin_queue_counts(state.db()).await;
+    let mail_outbox = mail_outbox_counts(state.db()).await;
 
     Json(CronStatusResponse {
         last_run,
-        queue_lengths: QueueLengths {
-            email_send,
-            search_reindex,
-        },
+        plugin_queue,
+        mail_outbox,
     })
     .into_response()
 }

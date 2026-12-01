@@ -382,8 +382,8 @@ pub fn router() -> Router<AppState> {
         // Edit item form and submission
         .route("/item/{id}/edit", get(edit_item_form))
         .route("/item/{id}/edit", post(update_item))
-        // Delete item
-        .route("/item/{id}/delete", post(delete_item))
+        // Delete item: a confirmation page, then the POST it sends
+        .route("/item/{id}/delete", get(delete_item_page).post(delete_item))
         // Revision history
         .route("/item/{id}/revisions", get(list_revisions))
         .route("/item/{id}/revisions/compare", get(compare_revisions))
@@ -548,8 +548,14 @@ async fn view_item(
         .unwrap_or_default();
 
     // Render fields through filter pipeline
-    let (mut children_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &user, &item.fields, &content_type_fields).await;
+    let (mut children_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &user,
+        &item.fields,
+        &content_type_fields,
+        &active_language,
+    )
+    .await;
 
     // Every plugin's `tap_item_view` output, collected once. It reaches the
     // template on its own as `plugin_output`, for a theme that lays out its own
@@ -923,12 +929,15 @@ async fn view_item(
 /// builder components in it declared, for the page head, and the first page
 /// builder field's root values (`page_root`, see
 /// `content::page_builder::page_root_values`), `None` when the item has no
-/// page builder content.
+/// page builder content. `language` is the language the page is rendered
+/// in: a Link to an item is shown at that language's alias when the target
+/// has one.
 pub(crate) async fn render_item_fields(
     state: &AppState,
     viewer: &UserContext,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    language: &str,
 ) -> (String, Vec<String>, Option<serde_json::Value>) {
     let mut children_html = String::new();
     let mut stylesheets: Vec<String> = Vec::new();
@@ -958,7 +967,7 @@ pub(crate) async fn render_item_fields(
             state.db(),
             &link_sources,
             crate::models::stage::LIVE_STAGE_ID,
-            "en",
+            language,
         )
         .await
         .unwrap_or_default()
@@ -1004,7 +1013,7 @@ pub(crate) async fn render_item_fields(
                             .filter_map(|v| v.as_str())
                             .map(|key| {
                                 crate::content::field_value::list_label_for(field_def, key)
-                                    .unwrap_or_else(|| key.to_string())
+                                    .unwrap_or(key)
                             })
                             .collect::<Vec<_>>()
                             .join(", ");
@@ -1285,8 +1294,11 @@ fn render_link_value(
 }
 
 /// The HTML one stored Telephone value renders as: a `tel:` link to its
-/// `e164` form, or else the entered value stripped to digits with a leading
-/// `+` when it has none.
+/// `e164` form, or else, when it has none (a national number, entered with no
+/// country prefix), to the entered digits as they were dialled: a `+` is
+/// kept only when the entered value began with one, since prefixing a
+/// national number such as `0583 123456` with `+` would dial a different
+/// destination from the one shown.
 fn render_telephone_value(value: &serde_json::Value) -> Option<String> {
     let entered = value.get("value").and_then(|v| v.as_str())?;
     let href = value
@@ -1294,13 +1306,13 @@ fn render_telephone_value(value: &serde_json::Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            format!(
-                "+{}",
-                entered
-                    .chars()
-                    .filter(char::is_ascii_digit)
-                    .collect::<String>()
-            )
+            let plus = if entered.trim_start().starts_with('+') {
+                "+"
+            } else {
+                ""
+            };
+            let digits: String = entered.chars().filter(char::is_ascii_digit).collect();
+            format!("{plus}{digits}")
         });
     Some(format!(
         "<a href=\"tel:{}\">{}</a>",
@@ -1407,22 +1419,17 @@ async fn item_form_page(
 ) -> Result<Response, AppError> {
     let (action, heading, extra) = match item {
         Some(item) => {
-            // The URL alias, inside the form so it is submitted.
-            let source = format!("/item/{}", item.id);
-            let current_alias = UrlAlias::get_canonical_alias(state.db(), &source)
-                .await
-                .unwrap_or(None)
-                .unwrap_or_default();
-            let mut extra = vec![(
-                "url_alias".to_string(),
-                crate::form::FormElement::textfield()
-                    .title("URL Alias")
-                    .placeholder("/about-us")
-                    .description("Human-readable URL path. Leave empty for default (/item/id)")
-                    .default_value(current_alias)
-                    .weight(crate::content::LOG_WEIGHT - 10),
-            )];
-            extra.extend(super::item_form::stage_element(state, user, item).await);
+            let mut extra = super::item_form::stage_element(state, user, item).await;
+            extra.extend(
+                super::item_form::delete_link_element(
+                    state,
+                    user,
+                    item,
+                    &format!("/item/{}/delete", item.id),
+                    &crate::i18n::text("Delete", &[]),
+                )
+                .await,
+            );
             (
                 format!("/item/{}/edit", item.id),
                 format!("Edit: {}", item.title),
@@ -1590,6 +1597,23 @@ fn check_json_fields(
     }
 }
 
+/// Where a browser lands after saving an item through a form: the item's own
+/// page, at its alias when it has one, with `message` (`{type}` and `{title}`
+/// filled in) shown there. Drupal lands on the saved post the same way.
+pub(crate) async fn saved_landing(
+    state: &AppState,
+    session: &Session,
+    content_type: &trovato_sdk::types::ContentTypeDefinition,
+    item: &crate::models::Item,
+    message: &'static str,
+) -> Response {
+    let msg = crate::i18n::UiMessage::new(message)
+        .arg("type", content_type.label.clone())
+        .arg("title", item.title.clone());
+    super::flash::set(session, super::flash::Level::Status, msg).await;
+    axum::response::Redirect::to(&super::helpers::item_path(state, item.id).await).into_response()
+}
+
 /// Create a new item.
 async fn create_item(
     State(state): State<AppState>,
@@ -1675,6 +1699,11 @@ async fn create_item(
             .map_err(|e| write_error(e, "set item comment status"))?;
     }
 
+    if let Some(posted) = request.posted.as_ref() {
+        super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
+    }
+    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true).await;
+
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
             .forms()
@@ -1685,6 +1714,19 @@ async fn create_item(
                 &super::item_form::tap_state(&state, &user),
             )
             .await;
+    }
+
+    // A browser's form lands on the new item with the message; an API
+    // client gets the item as JSON, as it always has.
+    if request.posted.is_some() {
+        return Ok(saved_landing(
+            &state,
+            &session,
+            &content_type,
+            &item,
+            "{type} {title} has been created.",
+        )
+        .await);
     }
 
     Ok(Json(ItemResponse {
@@ -1997,20 +2039,8 @@ async fn update_item(
     {
         Ok(Some(item)) => {
             release_edit_lock(&state, &user, id).await;
-            // An alias the form names replaces the one `update` derived from
-            // the pathauto pattern, if any, on the item's stage and in its
-            // language.
-            if let Some(ref alias_path) = request.url_alias {
-                let alias_path = alias_path.trim();
-                if alias_path.is_empty() {
-                    // A cleared field removes the item's aliases.
-                    if let Err(e) = state.aliases().clear_for_item(&item).await {
-                        tracing::warn!(error = %e, "failed to delete url alias");
-                    }
-                } else if let Err(e) = state.aliases().set_for_item(&item, alias_path).await {
-                    tracing::warn!(error = %e, "failed to update url alias");
-                }
-            }
+            super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), false)
+                .await;
 
             if let Some(mode) = request.comment_mode.as_deref() {
                 state
@@ -2018,6 +2048,10 @@ async fn update_item(
                     .set_comment_mode(item.id, mode, &user)
                     .await
                     .map_err(|e| write_error(e, "set item comment status"))?;
+            }
+
+            if let Some(posted) = request.posted.as_ref() {
+                super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
 
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
@@ -2030,6 +2064,19 @@ async fn update_item(
                         &super::item_form::tap_state(&state, &user),
                     )
                     .await;
+            }
+
+            if request.posted.is_some()
+                && let Some(content_type) = state.content_types().get(&item.item_type)
+            {
+                return Ok(saved_landing(
+                    &state,
+                    &session,
+                    &content_type,
+                    &item,
+                    "{type} {title} has been updated.",
+                )
+                .await);
             }
 
             Ok(Json(ItemResponse {
@@ -2045,13 +2092,154 @@ async fn update_item(
     }
 }
 
+/// The form the delete confirmation page posts.
+const ITEM_DELETE_FORM_ID: &str = "item_delete";
+
+/// The signed-in viewer and the item they may delete, or the page refusing
+/// them: the login page for an anonymous visitor, a 404 for an item they may
+/// not see, a 403 for one they see but may not delete. The confirmation page
+/// and its POST both start here.
+async fn item_for_delete(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+) -> Result<(UserContext, crate::models::Item), Response> {
+    let user = super::helpers::require_login(state, session).await?;
+    let viewer = super::helpers::user_context_for(state, &user).await;
+    let Some(item) = state.items().load(id).await.ok().flatten() else {
+        return Err(super::helpers::render_not_found());
+    };
+    let items = state.items();
+    if items
+        .check_access(&item, "delete", &viewer)
+        .await
+        .unwrap_or(false)
+    {
+        return Ok((viewer, item));
+    }
+    if items
+        .check_access(&item, "view", &viewer)
+        .await
+        .unwrap_or(false)
+    {
+        Err(super::helpers::render_forbidden(
+            "You are not authorized to delete this content.",
+        ))
+    } else {
+        Err(super::helpers::render_not_found())
+    }
+}
+
+/// The delete confirmation form for `item`: Delete, and Cancel back to the
+/// item.
+fn item_delete_form(item: &crate::models::Item, item_path: &str) -> crate::form::Form {
+    crate::form::Form::new(ITEM_DELETE_FORM_ID)
+        .action(format!("/item/{}/delete", item.id))
+        .attribute("class", "item-delete-form")
+        .element(
+            "op",
+            FormElement::submit("Delete")
+                .attribute("class", "button--danger")
+                .suffix(format!(
+                    r#"<a href="{}" class="button">{}</a>"#,
+                    html_escape(item_path),
+                    html_escape(&crate::i18n::text("Cancel", &[]))
+                ))
+                .weight(100),
+        )
+}
+
+/// Render the delete confirmation page for `item`, its form showing `errors`.
+async fn render_item_delete_page(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    item: &crate::models::Item,
+    errors: &[crate::form::ValidationError],
+) -> Response {
+    let item_path = super::helpers::item_path(state, item.id).await;
+    let form = item_delete_form(item, &item_path);
+    let form_html = match super::admin_form::render_as(state, session, viewer, form, errors).await {
+        Ok(html) => html,
+        Err(refusal) => return refusal,
+    };
+    let path = format!("/item/{}/delete", item.id);
+    let mut context = tera::Context::new();
+    context.insert(
+        "title",
+        &crate::i18n::text(
+            "Are you sure you want to delete {title}?",
+            &[("title", item.title.as_str())],
+        ),
+    );
+    context.insert("item_title", &item.title);
+    context.insert("item_path", &item_path);
+    context.insert("form_html", &form_html);
+    super::helpers::inject_site_context(state, session, &mut context, &path).await;
+    let template = state
+        .theme()
+        .resolve_template(&["item-delete"])
+        .unwrap_or_else(|| "item-delete.html".to_string());
+    let status = if errors.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    match state.theme().tera().render(&template, &context) {
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to render the item delete page");
+            super::helpers::render_server_error("Failed to render the page")
+        }
+    }
+}
+
+/// Ask before deleting an item: Drupal's `node/N/delete`, for the author who
+/// may delete their own post as well as for an administrator. Deleting is
+/// never one click; the page's form posts to the same address.
+///
+/// GET /item/{id}/delete
+async fn delete_item_page(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<Uuid>,
+) -> Response {
+    match item_for_delete(&state, &session, id).await {
+        Ok((viewer, item)) => render_item_delete_page(&state, &session, &viewer, &item, &[]).await,
+        Err(refusal) => refusal,
+    }
+}
+
 /// Delete an item.
+///
+/// POST /item/{id}/delete. The confirmation page's form (its own token)
+/// deletes and lands on the front page with the message; a request with the
+/// `X-CSRF-Token` header and no form body is the JSON API, answered as
+/// before.
 async fn delete_item(
     State(state): State<AppState>,
     session: Session,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    request: axum::extract::Request,
+) -> Result<Response, AppError> {
+    let is_form = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.to_ascii_lowercase()
+                .starts_with("application/x-www-form-urlencoded")
+        });
+    if is_form {
+        let Form(pairs) =
+            <Form<Vec<(String, String)>> as axum::extract::FromRequest<_>>::from_request(
+                request, &state,
+            )
+            .await
+            .map_err(|e| AppError::bad_request(format!("invalid form body: {e}")))?;
+        return Ok(delete_item_confirmed(&state, &session, id, PostedForm(pairs)).await);
+    }
+
     let user = get_user_context(&session, &state).await;
 
     // Verify CSRF token from header
@@ -2060,7 +2248,7 @@ async fn delete_item(
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
 
     match state.items().delete(id, &user).await {
-        Ok(true) => Ok(Json(serde_json::json!({"deleted": true}))),
+        Ok(true) => Ok(Json(serde_json::json!({"deleted": true})).into_response()),
         Ok(false) => Err(AppError::not_found_id("item", id)),
         Err(e) => {
             let msg = e.to_string();
@@ -2069,6 +2257,64 @@ async fn delete_item(
             } else {
                 Err(AppError::internal_ctx(e, "delete item"))
             }
+        }
+    }
+}
+
+/// The confirmation page's POST: check its form and token, delete, and land
+/// on the front page with "{type} {title} has been deleted.", as Drupal does.
+async fn delete_item_confirmed(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+    posted: PostedForm,
+) -> Response {
+    let (viewer, item) = match item_for_delete(state, session, id).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    let form_state = match super::admin_form::check_as(
+        state,
+        session,
+        &viewer,
+        &posted,
+        ITEM_DELETE_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Err(refusal)) => return refusal,
+        Err(Ok(errors)) => {
+            return render_item_delete_page(state, session, &viewer, &item, &errors).await;
+        }
+    };
+    match state.items().delete(id, &viewer).await {
+        Ok(true) => {
+            state
+                .forms()
+                .submitted(
+                    &form_state,
+                    &posted,
+                    None,
+                    &super::item_form::tap_state(state, &viewer),
+                )
+                .await;
+            let label = state
+                .content_types()
+                .get(&item.item_type)
+                .map(|t| t.label.clone())
+                .unwrap_or_else(|| item.item_type.clone());
+            let msg = crate::i18n::UiMessage::new("{type} {title} has been deleted.")
+                .arg("type", label)
+                .arg("title", item.title.clone());
+            super::flash::set(session, super::flash::Level::Status, msg).await;
+            Redirect::to("/").into_response()
+        }
+        Ok(false) => super::helpers::render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "failed to delete an item");
+            super::helpers::render_server_error("Failed to delete the item.")
         }
     }
 }
@@ -2265,8 +2511,14 @@ async fn preview_revision(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &viewer,
+        &revision.fields,
+        &content_type_fields,
+        &item.language,
+    )
+    .await;
     let authors = revision_authors(&state, &revisions).await;
 
     let mut context = tera::Context::new();
@@ -2348,8 +2600,14 @@ async fn latest_version(
             .collect();
         fields.retain(|name, _| visible.contains(name));
     }
-    let (fields_html, page_stylesheets, page_root) =
-        render_item_fields(&state, &viewer, &revision.fields, &content_type_fields).await;
+    let (fields_html, page_stylesheets, page_root) = render_item_fields(
+        &state,
+        &viewer,
+        &revision.fields,
+        &content_type_fields,
+        &item.language,
+    )
+    .await;
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
     let latest_state = crate::content::moderation::label(crate::content::moderation::state_of(
         revision.moderation_state.as_deref(),
@@ -2912,6 +3170,29 @@ mod api_gate_tests {
                 .into_response()
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_telephone_value;
+    use serde_json::json;
+
+    #[test]
+    fn a_telephone_dials_its_e164_form_when_it_has_one() {
+        assert_eq!(
+            render_telephone_value(&json!({"value": "+39 0583 123456", "e164": "+390583123456"}))
+                .as_deref(),
+            Some("<a href=\"tel:+390583123456\">+39 0583 123456</a>")
+        );
+    }
+
+    #[test]
+    fn a_national_telephone_dials_its_digits_without_a_country_prefix() {
+        assert_eq!(
+            render_telephone_value(&json!({"value": "0583 123456"})).as_deref(),
+            Some("<a href=\"tel:0583123456\">0583 123456</a>")
         );
     }
 }

@@ -6,13 +6,22 @@
 //!
 //! Resolution strategies:
 //! - `default`: always resolves to `DEFAULT_TENANT_ID` (zero overhead for single-tenant)
-//! - `subdomain`: `tenant-a.example.com` → look up by machine_name
-//! - `path_prefix`: `/t/tenant-a/...` → strip prefix and resolve
-//! - `header`: `X-Tenant-ID: {uuid}` → direct UUID resolution
+//! - `host`: the request's `Host` header → an in-memory `tenant_domain` map
+//! - `header`: `X-Tenant-ID: {uuid}` → direct UUID resolution, proxy-only
 
-use axum::{body::Body, extract::State, http::Request, middleware::Next, response::Response};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use sqlx::PgPool;
+
+use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext, normalize_host};
 use crate::state::AppState;
 
 /// How the active tenant is resolved for a request.
@@ -20,25 +29,36 @@ use crate::state::AppState;
 /// Resolved once at startup from `TENANT_RESOLUTION_METHOD` rather than read on
 /// every request, so the strategy is an input a caller sets rather than a
 /// process-global. An unrecognized value is [`Self::Default`]: a typo must not
-/// silently enable header-driven tenant selection.
+/// silently enable header- or host-driven tenant selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TenantResolution {
-    /// Always [`DEFAULT_TENANT_ID`], with no database overhead.
+    /// Always [`DEFAULT_TENANT_ID`], with no database overhead. Single-tenant
+    /// installs never set `TENANT_RESOLUTION_METHOD`, so this is the only
+    /// mode they ever see, and it changes nothing here.
     #[default]
     Default,
     /// Read `X-Tenant-ID` from the request.
     ///
     /// Only meaningful behind a proxy that sets the header itself — the kernel
-    /// trusts it, so it must not be reachable from a client.
+    /// trusts it, so it must not be reachable from a client. Superseded by
+    /// [`Self::Host`] for a real hosted deployment; kept for the test harness
+    /// that already depends on trusting a header deliberately.
     Header,
+    /// Map the request's `Host` header (lowercased, port and trailing dot
+    /// stripped, IDNA-folded, see [`normalize_host`]) through the in-memory
+    /// map [`TenantDirectory`] builds from `tenant_domain`. An unknown host
+    /// is refused with `404` and no tenant context at all: handlers that need
+    /// a tenant must fail closed, never fall back to the default tenant.
+    ///
+    /// Never a database query per request: the map is read from, not
+    /// rebuilt, here. Reads `X-Forwarded-Host` never, that header is a
+    /// reverse proxy's business, not the kernel's, and trusting it would let
+    /// any passing proxy claim any tenant.
+    Host,
 }
 
 impl TenantResolution {
     /// Resolve the strategy from a settings lookup.
-    ///
-    /// `subdomain` and `path_prefix` are named in the module docs but require
-    /// database lookups, so they are not implemented and fall back to
-    /// [`Self::Default`] like any other unrecognized value.
     pub(crate) fn from_lookup(lookup: crate::config::Lookup<'_>) -> Self {
         match lookup("TENANT_RESOLUTION_METHOD")
             .unwrap_or_default()
@@ -47,9 +67,129 @@ impl TenantResolution {
             .as_str()
         {
             "header" => Self::Header,
+            "host" => Self::Host,
             _ => Self::Default,
         }
     }
+}
+
+/// The hostname-to-tenant map [`TenantResolution::Host`] reads.
+///
+/// Built once at startup from `tenant_domain` and rebuilt on a
+/// `CacheKind::TenantDomains` bump (a domain or blog added, removed or
+/// renamed), and refreshed on a timer as well (see [`Self::spawn_refresh`]),
+/// never queried per request. A lookup holds the `parking_lot` read lock
+/// only for the hash lookup and a clone of the matching [`TenantContext`],
+/// whose strings are `Arc<str>`: reference counts, no allocation (see
+/// `docs/design/hosted-tenancy.md` "Resolution" for why this is a lock rather
+/// than `arc-swap`: the crate is not already a workspace dependency, and a
+/// `parking_lot::RwLock`'s uncontended read path costs the same in practice).
+#[derive(Default)]
+pub struct TenantDirectory {
+    map: parking_lot::RwLock<Arc<HashMap<String, TenantContext>>>,
+}
+
+impl TenantDirectory {
+    /// The tenant routed to `hostname`, an already-[`normalize_host`]-ed
+    /// value. `None` for a host this directory has never heard of.
+    pub fn lookup(&self, hostname: &str) -> Option<TenantContext> {
+        self.map.read().get(hostname).cloned()
+    }
+
+    /// Whether `hostname` is routed to any tenant, without cloning anything.
+    pub fn contains(&self, hostname: &str) -> bool {
+        self.map.read().contains_key(hostname)
+    }
+
+    /// How many hostnames are currently routed, for tests and diagnostics.
+    pub fn len(&self) -> usize {
+        self.map.read().len()
+    }
+
+    /// Whether the directory holds no hostnames at all.
+    pub fn is_empty(&self) -> bool {
+        self.map.read().is_empty()
+    }
+
+    /// Rebuild the map from `tenant_domain`, swapping it in behind the lock.
+    /// A reader never blocks on this beyond the brief write-lock window.
+    pub async fn reload_from_db(&self, pool: &PgPool) -> anyhow::Result<()> {
+        let rows = sqlx::query_as::<_, (String, uuid::Uuid, String, String)>(
+            "SELECT td.hostname, t.id, t.name, t.machine_name \
+             FROM tenant_domain td JOIN tenant t ON t.id = td.tenant_id",
+        )
+        .fetch_all(pool)
+        .await?;
+        let map: HashMap<String, TenantContext> = rows
+            .into_iter()
+            .map(|(hostname, id, name, machine_name)| {
+                (
+                    hostname,
+                    TenantContext {
+                        id,
+                        name: Arc::from(name),
+                        machine_name: Arc::from(machine_name),
+                    },
+                )
+            })
+            .collect();
+        // The old map is taken out under the write lock and dropped after it
+        // is released, so readers never wait on freeing every old entry.
+        let old = std::mem::replace(&mut *self.map.write(), Arc::new(map));
+        drop(old);
+        Ok(())
+    }
+
+    /// Reload from `tenant_domain` every `period`, for as long as the
+    /// process runs.
+    ///
+    /// A `CacheKind::TenantDomains` bump is the fast path, but it can be
+    /// missed: a change committed while the server was starting, between its
+    /// first load and the generation watcher's first read; a reload that
+    /// failed because the database was briefly away; or a bump while Redis
+    /// was. Each of those would otherwise leave a removed domain routed (and
+    /// granted certificates) until the next bump. The timer bounds that to
+    /// one `period`, at one query per period, never per request. The task
+    /// ends once the directory itself is dropped.
+    pub fn spawn_refresh(self: Arc<Self>, pool: PgPool, period: std::time::Duration) {
+        let directory = Arc::downgrade(&self);
+        drop(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut failing = false;
+            loop {
+                tick.tick().await;
+                let Some(directory) = directory.upgrade() else {
+                    break;
+                };
+                match directory.reload_from_db(&pool).await {
+                    Ok(()) if failing => {
+                        tracing::info!("tenant domains readable again");
+                        failing = false;
+                    }
+                    Ok(()) => {}
+                    Err(e) if !failing => {
+                        tracing::warn!(error = %e, "failed to refresh tenant domains");
+                        failing = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+    }
+}
+
+/// A request exempt from host resolution, checked before the host lookup runs
+/// at all: a `GET` or `HEAD` of `/health` (and its variants) or of the
+/// certificate-authorization endpoint, which answers from the directory
+/// itself and never reaches a handler that needs a resolved tenant. Any
+/// other method on those paths is resolved like any other request, so an
+/// unknown host never gets as far as a `405` page.
+fn is_exempt(method: &axum::http::Method, path: &str) -> bool {
+    matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && (crate::routes::health::is_probe_path(path) || path == "/_tenant/domain-allowed")
 }
 
 /// Resolve the tenant for the current request.
@@ -64,10 +204,78 @@ pub async fn resolve_tenant(
     let tenant_context = match state.runtime().tenant_resolution {
         TenantResolution::Header => resolve_from_header(&request),
         TenantResolution::Default => TenantContext::default_tenant(),
+        TenantResolution::Host => {
+            if is_exempt(request.method(), request.uri().path()) {
+                TenantContext::default_tenant()
+            } else {
+                match resolve_from_host(&state, &request) {
+                    Some(context) => context,
+                    None => return unknown_host(),
+                }
+            }
+        }
     };
 
     request.extensions_mut().insert(tenant_context);
     next.run(request).await
+}
+
+/// The answer for a host no blog claims: a bare `404`. Marked
+/// [`PluginBody`](crate::middleware::PluginBody) so the error-page layer
+/// outside this one leaves the body alone rather than drawing the network
+/// site's themed 404 (its name, menus and the viewer's session) on any
+/// hostname that happens to point at this server.
+fn unknown_host() -> Response {
+    let mut response = (StatusCode::NOT_FOUND, "not found").into_response();
+    response
+        .extensions_mut()
+        .insert(crate::middleware::PluginBody);
+    response
+}
+
+/// [`TenantResolution::Host`]'s lookup: the configured network host first
+/// (always the default tenant, whatever `tenant_domain` says), then the
+/// in-memory directory. `None` means refuse the request, an unresolved host
+/// never falls back to the default tenant.
+fn resolve_from_host(state: &AppState, request: &Request<Body>) -> Option<TenantContext> {
+    let host = request.headers().get(header::HOST)?.to_str().ok()?;
+    // The common case, a `Host` already in normalised form, is looked up as
+    // the borrowed header value with no allocation. Anything else (upper
+    // case, non-ASCII, an IPv6 literal) goes through `normalize_host`.
+    let owned;
+    let hostname = match already_normalized(host) {
+        Some(hostname) => hostname,
+        None => {
+            owned = normalize_host(host)?;
+            owned.as_str()
+        }
+    };
+
+    if state.runtime().network_host.as_deref() == Some(hostname) {
+        return Some(TenantContext::default_tenant());
+    }
+
+    state.tenant_domains().lookup(hostname)
+}
+
+/// `host` with an optional `:port` and one trailing dot removed, when what is
+/// left is plain lowercase ASCII (letters, digits, `-`, `.`): the form
+/// [`normalize_host`] would return for it unchanged, so the lookup can borrow
+/// it. `None` when it needs the full normalisation. A string the full path
+/// would refuse (bad punycode, say) is never a key in the directory, so
+/// looking it up directly misses exactly as refusing it would.
+fn already_normalized(host: &str) -> Option<&str> {
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => host,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let plain = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    plain.then_some(host)
 }
 
 /// Resolve tenant from `X-Tenant-ID` header (UUID).
@@ -81,8 +289,8 @@ fn resolve_from_header(request: &Request<Body>) -> TenantContext {
         // Full tenant name/machine_name lookup deferred to DB integration.
         return TenantContext {
             id,
-            name: String::new(),
-            machine_name: String::new(),
+            name: Arc::from(""),
+            machine_name: Arc::from(""),
         };
     }
     TenantContext::default_tenant()
@@ -119,16 +327,81 @@ mod tests {
         }
     }
 
-    /// A typo, or one of the two documented-but-unimplemented strategies, must
-    /// fail closed to the default rather than enabling header-driven selection.
+    #[test]
+    fn host_strategy_is_recognized_case_insensitively() {
+        for spelling in ["host", "HOST", " Host "] {
+            assert_eq!(
+                from_map(Some(spelling)),
+                TenantResolution::Host,
+                "{spelling:?} should select the host strategy"
+            );
+        }
+    }
+
+    /// A typo must fail closed to the default rather than enabling header- or
+    /// host-driven selection.
     #[test]
     fn unrecognized_strategies_fail_closed() {
         for value in ["", "subdomain", "path_prefix", "headers", "hdr", "1"] {
             assert_eq!(
                 from_map(Some(value)),
                 TenantResolution::Default,
-                "{value:?} must not enable header resolution"
+                "{value:?} must not enable header or host resolution"
             );
         }
+    }
+
+    #[test]
+    fn exempt_paths_skip_host_resolution() {
+        use axum::http::Method;
+        for method in [Method::GET, Method::HEAD] {
+            assert!(is_exempt(&method, "/health"));
+            assert!(is_exempt(&method, "/health/live"));
+            assert!(is_exempt(&method, "/_tenant/domain-allowed"));
+            assert!(!is_exempt(&method, "/_tenant/anything-else"));
+            assert!(!is_exempt(&method, "/"));
+            assert!(!is_exempt(&method, "/admin"));
+        }
+        // Another method on an exempt path is resolved like any request.
+        assert!(!is_exempt(&Method::POST, "/health"));
+        assert!(!is_exempt(&Method::DELETE, "/_tenant/domain-allowed"));
+    }
+
+    /// The no-allocation fast path must agree with `normalize_host` on every
+    /// input it accepts, and hand everything else to it.
+    #[test]
+    fn the_fast_path_agrees_with_normalize_host() {
+        for host in [
+            "blog.example.com",
+            "blog.example.com:8080",
+            "blog.example.com.",
+            "blog.example.com.:443",
+            "xn--caf-dma.example.com",
+            "a-b.c1.example",
+        ] {
+            assert_eq!(
+                already_normalized(host).map(str::to_string),
+                normalize_host(host),
+                "{host}"
+            );
+        }
+        for host in [
+            "Blog.Example.com",
+            "café.example.com",
+            "[::1]:3000",
+            "blog.example.com:",
+            "blog.example.com:port",
+            "",
+            ":80",
+        ] {
+            assert!(already_normalized(host).is_none(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn directory_is_empty_until_loaded() {
+        let directory = TenantDirectory::default();
+        assert!(directory.is_empty());
+        assert!(directory.lookup("a.example.com").is_none());
     }
 }

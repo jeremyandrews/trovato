@@ -163,7 +163,7 @@ fn the_rendered_add_form_can_be_submitted() {
         // successfully submitted.
         assert_eq!(
             response.status(),
-            StatusCode::OK,
+            StatusCode::SEE_OTHER,
             "urlencoded submission rejected: {}",
             body_string(response).await
         );
@@ -398,7 +398,7 @@ fn a_record_reference_survives_an_edit() {
                 &cookies,
             )
             .await;
-        assert_eq!(created.status(), StatusCode::OK);
+        assert_eq!(created.status(), StatusCode::SEE_OTHER);
 
         let id: Uuid =
             sqlx::query_scalar("SELECT id FROM item WHERE type = $1 AND title = 'Refers'")
@@ -448,7 +448,7 @@ fn a_record_reference_survives_an_edit() {
                 &cookies,
             )
             .await;
-        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(saved.status(), StatusCode::SEE_OTHER);
 
         let stored: serde_json::Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
             .bind(id)
@@ -606,7 +606,11 @@ fn the_rendered_add_form_offers_no_published_control_without_the_permission() {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "the form must still submit: {body}");
+        assert_eq!(
+            status,
+            StatusCode::SEE_OTHER,
+            "the form must still submit: {body}"
+        );
 
         let id = id_of(app, &title).await;
         assert_eq!(
@@ -672,7 +676,7 @@ fn editing_a_published_item_through_the_rendered_form_leaves_it_published() {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "the edit must save: {body}");
+        assert_eq!(status, StatusCode::SEE_OTHER, "the edit must save: {body}");
         assert_eq!(
             status_of(app, item.id).await,
             1,
@@ -811,7 +815,7 @@ fn the_permission_holder_publishes_through_both_paths() {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
         let id = id_of(app, &title).await;
         assert_eq!(status_of(app, id).await, 1, "the publisher published it");
 

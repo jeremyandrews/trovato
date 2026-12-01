@@ -455,6 +455,7 @@ impl TestApp {
             .merge(trovato_kernel::routes::tile_admin::router())
             .merge(trovato_kernel::routes::static_files::router())
             .merge(trovato_kernel::routes::sitemap::router())
+            .merge(trovato_kernel::routes::tenant_domain::router())
             // Plugin-gated routes — runtime middleware returns 404 when disabled
             .merge(trovato_kernel::routes::gated_plugin_routes(&state))
             // RSS feeds declared by gather query display configs.
@@ -513,6 +514,11 @@ impl TestApp {
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 trovato_kernel::middleware::track_session,
+            ))
+            // The required-action gate (B351), inside language negotiation
+            // and both authentication layers as in `main.rs`.
+            .layer(axum::middleware::from_fn(
+                trovato_kernel::middleware::enforce_required_actions,
             ))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -577,6 +583,13 @@ impl TestApp {
                 trovato_kernel::middleware::scope_theme,
             ))
             .layer(session_layer)
+            // Tenant resolution, outside the session layer as in `main.rs`.
+            // A no-op for every test in `Default` mode; the host-mode tests
+            // build their own app with `TenantResolution::Host`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                trovato_kernel::middleware::resolve_tenant,
+            ))
             // Edge caching headers (B303), outside the session layer and
             // inside the security headers layer below, as in `main.rs`.
             .layer(axum::middleware::from_fn_with_state(

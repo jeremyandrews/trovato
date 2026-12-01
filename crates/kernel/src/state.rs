@@ -298,7 +298,17 @@ struct AppStateInner {
     /// late-initialized when the plugin is enabled after `AppState`
     /// construction (e.g. in test helpers via `init_comments_service()`).
     comments: OnceLock<Arc<services::comment::CommentService>>,
+
+    /// The hostname-to-tenant map `TenantResolution::Host` reads
+    /// (`middleware::tenant::TenantDirectory`). Loaded at startup and
+    /// rebuilt on a `CacheKind::TenantDomains` bump; empty and unused in
+    /// every other resolution mode.
+    tenant_domains: Arc<crate::middleware::TenantDirectory>,
 }
+
+/// How often host mode reloads its hostname map even without a bump
+/// (`middleware::tenant::TenantDirectory::spawn_refresh`).
+const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Read every stored `rate_limit.*` override (the bucket defaults,
 /// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
@@ -336,6 +346,9 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        // The `full_html` sanitizer keeps a form action on this origin.
+        crate::content::set_site_origin(&config.site_url);
+
         // Load cache configuration from environment
         let cache_config = CacheConfig::from_env();
 
@@ -1192,6 +1205,9 @@ impl AppState {
         // before UserService, so it holds a OnceLock this fills, same as the
         // item-access seam above.
         gather.set_user_service(users.clone());
+        // And the file service (B337), so a row's File fields carry the URLs
+        // their files are served at.
+        gather.set_file_service(files.clone());
 
         // Only now is the install task handed both. This is the last of
         // gather's late bindings (item access, record types, users), and the
@@ -1361,6 +1377,8 @@ impl AppState {
             None
         };
 
+        let tenant_domains = Arc::new(crate::middleware::TenantDirectory::default());
+
         let comments = OnceLock::new();
         if enabled_set.contains("trovato_comments") {
             let _ = comments.set(Arc::new(services::comment::CommentService::new(
@@ -1420,7 +1438,7 @@ impl AppState {
         }
         {
             let gq = gather.clone();
-            let interval = cache_config.ttl_gather_queries;
+            let interval = gq.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick
@@ -1503,8 +1521,29 @@ impl AppState {
                 redirect_cache,
                 front_page: crate::routes::front::FrontPageConfig::default(),
                 comments,
+                tenant_domains: tenant_domains.clone(),
             }),
         };
+
+        // The host-mode directory (`middleware::tenant::TenantDirectory`):
+        // loaded only when host resolution is configured, so a `Default` or
+        // `Header` install pays no startup query for a feature it does not use.
+        if matches!(
+            state.runtime().tenant_resolution,
+            crate::middleware::TenantResolution::Host
+        ) {
+            if let Err(e) = tenant_domains.reload_from_db(state.db()).await {
+                warn!(
+                    error = %e,
+                    "failed to load tenant domains; host-mode resolution will 404 every host \
+                     until the next reload"
+                );
+            }
+            // A bump reloads at once; this bounds how long a missed one lasts.
+            tenant_domains
+                .clone()
+                .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+        }
 
         // The themes in use (`theme::registry`), read once here.
         crate::theme::registry::load_active(state.db(), state.theme()).await;
@@ -1587,6 +1626,17 @@ impl AppState {
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                }
+            }
+            CacheKind::TenantDomains => {
+                // As at startup: only host resolution reads the directory, so
+                // no other mode pays a query for a bump.
+                if matches!(
+                    self.runtime().tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload tenant domains after a bump");
                 }
             }
         }
@@ -2013,6 +2063,11 @@ impl AppState {
     /// The configured front page path, cached (`routes::front`).
     pub fn front_page(&self) -> &crate::routes::front::FrontPageConfig {
         &self.inner.front_page
+    }
+
+    /// The hostname-to-tenant directory `TenantResolution::Host` reads.
+    pub fn tenant_domains(&self) -> &Arc<crate::middleware::TenantDirectory> {
+        &self.inner.tenant_domains
     }
 
     /// Get the comment service (if comments plugin is enabled).

@@ -233,6 +233,32 @@ enum Commands {
         #[command(subcommand)]
         action: FilesAction,
     },
+    /// Hosted-blog commands (BG4 part a).
+    Blog {
+        #[command(subcommand)]
+        action: BlogAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogAction {
+    /// Create a blog: a tenant, its primary domain under `BASE_DOMAIN` (when
+    /// configured), and an owner membership, live without a restart.
+    Create {
+        /// URL-safe machine name (lowercase letters, digits, `-`, `_`); also
+        /// the label under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`).
+        machine_name: String,
+        /// Human-readable name shown in network administration.
+        #[arg(long)]
+        name: Option<String>,
+        /// Username of the account that owns this blog.
+        #[arg(long)]
+        owner: String,
+        /// An additional custom domain for this blog (added by a network
+        /// administrator only, see `docs/design/hosted-tenancy.md`).
+        #[arg(long)]
+        domain: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -452,7 +478,8 @@ enum UserAction {
     ResetPassword {
         /// Username.
         username: String,
-        /// New password (min 12 characters). If omitted, reads from stdin.
+        /// New password (checked against the site's password policy). If
+        /// omitted, reads from stdin.
         password: Option<String>,
     },
     /// Give a user a role.
@@ -590,6 +617,7 @@ async fn main() -> Result<()> {
             run_generate_command(options, &admin_password).await
         }
         Some(Commands::Files { action }) => run_files_command(action).await,
+        Some(Commands::Blog { action }) => run_blog_command(action).await,
     };
     // The spans still waiting in the export batch are sent before the
     // process ends, for at most a few seconds: a collector that is down must
@@ -996,6 +1024,8 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::tile_admin::router())
         .merge(routes::static_files::router())
         .merge(routes::sitemap::router())
+        // The reverse-proxy certificate-authorization endpoint (BG4 part a).
+        .merge(routes::tenant_domain::router())
         // Plugin-gated routes — runtime middleware returns 404 when disabled.
         .merge(routes::gated_plugin_routes(&state))
         // Dynamic gather route aliases from query display configs.
@@ -1035,9 +1065,9 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             }
         })
         // Middleware layers (last added = first executed in request flow):
-        // TraceLayer → track_request_timing → security_headers → CORS → session → rate_limit(per-IP) →
-        // bearer_auth → api_token → rate_limit(per-user) → install_check →
-        // negotiate_language → redirect → routes
+        // TraceLayer → track_request_timing → security_headers → CORS → cache headers →
+        // resolve_tenant → session → rate_limit(per-IP) → bearer_auth → api_token →
+        // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::check_redirect,
@@ -1053,6 +1083,15 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::track_session,
+        ))
+        // The required-action gate (B351): inside language negotiation, so it
+        // judges the path with any language prefix stripped (`/it/user/password`
+        // is the change form too), and inside both authentication layers, so
+        // it reads the session the handler runs on (the ephemeral one an API
+        // token request without a signed-in cookie gets, which carries no
+        // flag; otherwise the cookie session, flags and all).
+        .layer(axum::middleware::from_fn(
+            crate::middleware::enforce_required_actions,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1104,6 +1143,16 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(crate::middleware::scope_theme))
         .layer(session_layer)
+        // Which blog this request is for: a no-op in `Default` mode (the only
+        // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
+        // sees). In `Host` mode an unrecognised hostname gets its bare 404
+        // here, outside the session, authentication, rate-limit and
+        // error-page layers, so it never loads a session, never answers a
+        // credential, and never draws the network's themed pages.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::resolve_tenant,
+        ))
         // Edge caching headers (B303): outside the session layer, so it sees
         // the session layer's `Set-Cookie`, and inside the security headers
         // layer below.
@@ -1735,8 +1784,11 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 None => password_prompt::read_password_from_stdin("New password: ")?,
             };
 
-            if password.len() < 12 {
-                anyhow::bail!("Password must be at least 12 characters.");
+            if let Err(msg) = models::PasswordPolicy::load(&pool)
+                .await?
+                .validate(&password)
+            {
+                anyhow::bail!("{msg}");
             }
 
             let user = models::User::find_by_name(&pool, &username)
@@ -1824,6 +1876,54 @@ async fn run_user_command(action: UserAction) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// `trovato blog create`: one call into `services::tenant_service`, the same
+/// path the admin blog-creation screen a later part adds calls through.
+async fn run_blog_command(action: BlogAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    prepare_schema_for_cli(&pool, &config).await?;
+
+    match action {
+        BlogAction::Create {
+            machine_name,
+            name,
+            owner,
+            domain,
+        } => {
+            let owner_user = models::User::find_by_name(&pool, &owner)
+                .await?
+                .with_context(|| format!("no such user: {owner}"))?;
+            let blog = services::tenant_service::create_blog(
+                &pool,
+                name.as_deref().unwrap_or(&machine_name),
+                &machine_name,
+                owner_user.id,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+                domain.as_deref(),
+            )
+            .await?;
+            println!(
+                "Created blog '{}' ({}), owned by '{}'.",
+                blog.tenant.name, blog.tenant.id, owner_user.name
+            );
+            if let Some(primary) = &blog.primary_domain {
+                println!("Primary domain: {primary}");
+            }
+            if let Some(domain) = &domain {
+                println!("Custom domain: {domain}");
+            }
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+            );
+        }
+    }
     Ok(())
 }
 

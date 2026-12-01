@@ -306,6 +306,10 @@ impl Redirect {
         status_code: i16,
         language: &str,
     ) -> Result<Self> {
+        let (source_path, _) = split_source(source)?;
+        if crate::services::reserved_path::is_reserved(pool, source_path).await? {
+            anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
+        }
         let source = canonicalize_source(source)?;
 
         if !validate_redirect_destination(destination) {
@@ -354,6 +358,10 @@ impl Redirect {
         status_code: i16,
         language: &str,
     ) -> Result<Option<Self>> {
+        let (source_path, _) = split_source(source)?;
+        if crate::services::reserved_path::is_reserved(pool, source_path).await? {
+            anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
+        }
         let source = canonicalize_source(source)?;
 
         if !validate_redirect_destination(destination) {

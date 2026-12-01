@@ -31,6 +31,7 @@ pub mod admin_reports;
 pub mod admin_search;
 pub mod admin_search_index;
 pub mod admin_search_report;
+pub mod admin_security;
 pub mod admin_shell;
 pub mod admin_stage;
 pub mod admin_taxonomy;
@@ -80,6 +81,7 @@ pub mod sitemap;
 pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
+pub mod tenant_domain;
 pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;

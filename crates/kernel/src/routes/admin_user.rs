@@ -244,10 +244,34 @@ async fn list_users(
     let query = ListQuery::from_params(&params);
     let sort = query.sort(USER_SORTS, ("name", false));
     let like = query.like();
+    // The role and status filters, as Drupal's people list has them. The
+    // anonymous and authenticated roles are everyone's, so they filter
+    // nothing and are not offered.
+    let roles: Vec<crate::models::Role> = crate::models::Role::list(state.db())
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.id != ANONYMOUS_ROLE_ID && r.id != AUTHENTICATED_ROLE_ID)
+        .collect();
+    let role_filter = params
+        .get("role")
+        .and_then(|r| uuid::Uuid::parse_str(r).ok())
+        .filter(|r| roles.iter().any(|role| role.id == *r));
+    let status_filter = params
+        .get("status")
+        .and_then(|s| s.parse::<i16>().ok())
+        .filter(|s| *s == 0 || *s == 1);
 
     let (users, total) = match state
         .users()
-        .admin_page(like.as_deref(), &sort.order_by(), PER_PAGE, query.offset())
+        .admin_page(
+            like.as_deref(),
+            role_filter,
+            status_filter,
+            &sort.order_by(),
+            PER_PAGE,
+            query.offset(),
+        )
         .await
     {
         Ok(page) => page,
@@ -256,8 +280,30 @@ async fn list_users(
             return render_server_error("Failed to load users.");
         }
     };
+    // Each listed account's roles, in one query, for the Roles column.
+    let ids: Vec<uuid::Uuid> = users.iter().map(|u| u.id).collect();
+    let mut user_roles: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !ids.is_empty() {
+        for (id, name) in crate::models::Role::names_for_users(state.db(), &ids)
+            .await
+            .unwrap_or_default()
+        {
+            if name != "authenticated user" && name != "anonymous user" {
+                user_roles.entry(id.to_string()).or_default().push(name);
+            }
+        }
+    }
 
     let list = query.view(total, users.len(), Some(&sort));
+    let role_options: Vec<(String, String)> = roles
+        .iter()
+        .map(|r| (r.id.to_string(), r.name.clone()))
+        .collect();
+    let status_options = vec![
+        ("1".to_string(), "Active".to_string()),
+        ("0".to_string(), "Blocked".to_string()),
+    ];
     let forms = match super::admin_list::render_forms(
         &state,
         &session,
@@ -266,7 +312,23 @@ async fn list_users(
         "/admin/people",
         "Filter users",
         "Name or email contains",
-        Vec::new(),
+        vec![
+            (
+                "role",
+                FormElement::select(role_options)
+                    .data_options()
+                    .title("Role")
+                    .placeholder("- Any -")
+                    .default_value(role_filter.map(|r| r.to_string()).unwrap_or_default()),
+            ),
+            (
+                "status",
+                FormElement::select(status_options)
+                    .title("Status")
+                    .placeholder("- Any -")
+                    .default_value(status_filter.map(|s| s.to_string()).unwrap_or_default()),
+            ),
+        ],
     )
     .await
     {
@@ -278,6 +340,7 @@ async fn list_users(
     let mut context = tera::Context::new();
     context.insert("warning", &warning);
     context.insert("users", &users);
+    context.insert("user_roles", &user_roles);
     context.insert("list", &list);
     forms.insert_into(&mut context);
     context.insert("path", "/admin/people");
@@ -313,6 +376,7 @@ fn user_form(
     values: &UserValues,
     roles: &[crate::models::Role],
     links: UserFormLinks,
+    min_length: &str,
 ) -> crate::form::Form {
     let action = match editing {
         Some(id) => format!("/admin/people/{id}/edit"),
@@ -321,12 +385,12 @@ fn user_form(
     let mut password = FormElement::password()
         .title("Password")
         .description(if editing.is_some() {
-            "Leave blank to keep the current password. Minimum 12 characters."
+            format!("Leave blank to keep the current password. Minimum {min_length} characters.")
         } else {
-            "Minimum 12 characters."
+            format!("Minimum {min_length} characters.")
         })
         .attribute("autocomplete", "new-password")
-        .attribute("minlength", "12")
+        .attribute("minlength", min_length)
         .weight(3);
     if editing.is_none() {
         password = password.required();
@@ -485,7 +549,8 @@ async fn render_user_form(
             None => String::new(),
         },
     };
-    let form = user_form(editing, values, &roles, links);
+    let min_length = super::helpers::password_minlength(state).await;
+    let form = user_form(editing, values, &roles, links, &min_length);
     let form_html = match admin_form::render(state, session, actor, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -585,7 +650,7 @@ pub(crate) async fn new_account_problems(
     }
 
     if let Some(password) = password
-        && let Err(msg) = validate_password(password)
+        && let Err(msg) = validate_password(state, password).await
     {
         errors.push(ValidationError::field("password", msg));
     }
@@ -944,7 +1009,7 @@ async fn edit_user_submit(
 
         // Validate password if provided
         if !password.is_empty()
-            && let Err(msg) = validate_password(&password)
+            && let Err(msg) = validate_password(&state, &password).await
         {
             errors.push(ValidationError::field("password", msg));
         }
@@ -1053,6 +1118,13 @@ async fn edit_user_submit(
         let hashed = new_password
             .map(crate::models::user::hash_password)
             .transpose()?;
+        // Setting the password the account already has keeps its age.
+        let same_password = match new_password {
+            Some(password) => {
+                crate::models::User::has_password(state.db(), user_id, password).await?
+            }
+            None => false,
+        };
         let plan =
             plan_role_membership(&state, &current_user, user_id, false, &submitted_roles).await?;
         let mut tx = state.db().begin().await?;
@@ -1068,7 +1140,14 @@ async fn edit_user_submit(
             Some(hashed) => {
                 state
                     .users()
-                    .update_password_in(&mut tx, user_id, &hashed, &user_ctx, "admin")
+                    .update_password_in(
+                        &mut tx,
+                        user_id,
+                        &hashed,
+                        same_password,
+                        &user_ctx,
+                        "admin",
+                    )
                     .await?
             }
             None => false,

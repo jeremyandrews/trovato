@@ -1,11 +1,11 @@
 <div class="form-actions">
     <button
         type="submit"
-        id="{{ name }}"
+        id="{% if element.attributes and element.attributes.id %}{{ element.attributes.id }}{% else %}{{ name }}{% endif %}"
         name="{{ name }}"
         class="form-submit button {% if element.attributes and element.attributes.class %}{{ element.attributes.class }}{% else %}button--primary{% endif %}"
         {% if element.disabled %}disabled{% endif %}
-        {% if element.attributes %}{% for key, value in element.attributes %}{% if key != "class" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
+        {% if element.attributes %}{% for key, value in element.attributes %}{% if key != "class" and key != "id" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
     >
         {{ t(s=element.value | default(value="Submit")) }}
     </button>

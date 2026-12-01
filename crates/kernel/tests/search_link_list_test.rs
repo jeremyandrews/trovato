@@ -21,30 +21,40 @@ fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// A fresh type with a Link, a List and a Telephone field.
-async fn fresh_type(app: &TestApp) -> String {
+/// A fresh type with a Link, a List and a Telephone field. The List's key
+/// and label carry `tag`, so a search for either can only match this test's
+/// own item, whatever else the shared database holds.
+async fn fresh_type(app: &TestApp, tag: &str) -> String {
     let name = format!("b302s_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let key = format!("zqswkey{tag}");
+    let label = format!("Golden zqswlabel{tag}");
     let fields = vec![
         FieldDefinition::new("field_link", FieldType::Link).label("Link"),
         FieldDefinition::new("field_choice", FieldType::List)
             .label("Choice")
-            .allowed_values(&[("xk1", "Golden Ticket"), ("xk2", "Silver Medal")]),
+            .allowed_values(&[(key.as_str(), label.as_str()), ("xk2", "Silver Medal")]),
         FieldDefinition::new("field_tel", FieldType::Telephone).label("Telephone"),
     ];
+    create_type(app, &name, &fields).await;
+    name
+}
+
+/// Create a content type with `fields`, removed with its items at cleanup.
+async fn create_type(app: &TestApp, name: &str, fields: &[FieldDefinition]) {
     app.state
         .content_types()
         .create(
-            &name,
+            name,
             "Search probe",
             Some("search link/list fixture"),
-            serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
+            serde_json::json!({ "fields": serde_json::to_value(fields).unwrap() }),
         )
         .await
         .expect("create the fixture type");
 
     let pool = app.db.clone();
     let registry = std::sync::Arc::clone(app.state.content_types());
-    let machine_name = name.clone();
+    let machine_name = name.to_string();
     common::defer_cleanup(move || async move {
         let _ = sqlx::query("DELETE FROM item WHERE type = $1")
             .bind(&machine_name)
@@ -56,45 +66,56 @@ async fn fresh_type(app: &TestApp) -> String {
             .await;
         registry.invalidate(&machine_name);
     });
-    name
 }
 
-/// What each backend finds for `word`, as the anonymous visitor.
-async fn found(app: &TestApp, word: &str) -> (Vec<Uuid>, Vec<Uuid>) {
-    let docs = trovato_kernel::cron::indexable_documents(&app.db, app.state.items())
-        .await
-        .expect("export");
-    let pagefind = docs
-        .iter()
-        .filter(|d| trovato_kernel::cron::render_fragment(d).contains(word))
-        .map(|d| d.id)
-        .collect();
-    let postgres = app
-        .state
-        .search()
-        .search_unrecorded(
-            word,
-            &trovato_kernel::search::SearchVisibility::public([LIVE_STAGE_ID]),
-            50,
-            0,
-        )
-        .await
-        .expect("search")
-        .results
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    (pagefind, postgres)
+/// What each backend finds for each of `words`, as the anonymous visitor:
+/// the Pagefind export is read once for all of them, as nothing is written
+/// between the searches.
+async fn found(app: &TestApp, words: &[&str]) -> Vec<(Vec<Uuid>, Vec<Uuid>)> {
+    let fragments: Vec<(Uuid, String)> =
+        trovato_kernel::cron::indexable_documents(&app.db, app.state.items())
+            .await
+            .expect("export")
+            .iter()
+            .map(|d| (d.id, trovato_kernel::cron::render_fragment(d)))
+            .collect();
+    let mut results = Vec::with_capacity(words.len());
+    for word in words {
+        let pagefind = fragments
+            .iter()
+            .filter(|(_, fragment)| fragment.contains(word))
+            .map(|(id, _)| *id)
+            .collect();
+        let postgres = app
+            .state
+            .search()
+            .search_unrecorded(
+                word,
+                &trovato_kernel::search::SearchVisibility::public([LIVE_STAGE_ID]),
+                50,
+                0,
+            )
+            .await
+            .expect("search")
+            .results
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        results.push((pagefind, postgres));
+    }
+    results
 }
 
 #[test]
 fn a_link_title_and_a_list_label_are_found_by_both_backends() {
     run_test(async {
         let app = shared_app().await;
-        let item_type = fresh_type(app).await;
         let tag = Uuid::now_v7().simple().to_string();
+        let item_type = fresh_type(app, &tag).await;
         let title_word = format!("zqswlinktitle{tag}");
         let uri_word = format!("zqswlinkuri{tag}");
+        let label_word = format!("zqswlabel{tag}");
+        let key_word = format!("zqswkey{tag}");
 
         let item = app
             .state
@@ -112,7 +133,7 @@ fn a_link_title_and_a_list_label_are_found_by_both_backends() {
                             "uri": format!("/{uri_word}"),
                             "title": title_word,
                         },
-                        "field_choice": "xk1",
+                        "field_choice": key_word,
                     })),
                     stage_id: None,
                     language: None,
@@ -123,27 +144,24 @@ fn a_link_title_and_a_list_label_are_found_by_both_backends() {
             .await
             .expect("create item");
 
+        let results = found(app, &[&title_word, &label_word, &uri_word, &key_word]).await;
         // The link's title, and the list's label, are findable.
         assert_eq!(
-            found(app, &title_word).await,
+            results[0],
             (vec![item.id], vec![item.id]),
             "a link's title is indexed"
         );
         assert_eq!(
-            found(app, "Golden Ticket").await,
+            results[1],
             (vec![item.id], vec![item.id]),
             "a list field's label is indexed"
         );
 
         // Neither backend finds the item by the link's uri or the list's
         // bare key: those are not prose a reader would search for.
+        assert_eq!(results[2], (vec![], vec![]), "a link's uri is not indexed");
         assert_eq!(
-            found(app, &uri_word).await,
-            (vec![], vec![]),
-            "a link's uri is not indexed"
-        );
-        assert_eq!(
-            found(app, "xk1").await,
+            results[3],
             (vec![], vec![]),
             "a list field's bare key is not indexed"
         );
@@ -176,7 +194,7 @@ fn a_link_title_and_a_list_label_are_found_by_both_backends() {
 fn a_telephone_manually_configured_for_search_is_never_indexed() {
     run_test(async {
         let app = shared_app().await;
-        let item_type = fresh_type(app).await;
+        let item_type = fresh_type(app, &Uuid::now_v7().simple().to_string()).await;
         let tag: String = Uuid::now_v7()
             .simple()
             .to_string()
@@ -214,8 +232,8 @@ fn a_telephone_manually_configured_for_search_is_never_indexed() {
             .expect("create item");
 
         assert_eq!(
-            found(app, &phone_word).await,
-            (vec![], vec![]),
+            found(app, &[&phone_word]).await,
+            vec![(vec![], vec![])],
             "a telephone number is never indexed, even manually configured for search"
         );
 
@@ -243,42 +261,33 @@ fn a_telephone_manually_configured_for_search_is_never_indexed() {
     });
 }
 
-/// A Telephone field named `field_body` is never indexed either, with no
-/// manual search configuration at all: the long text field's fallback names
-/// (BL-21), which assume a field under either name is text so a type that
-/// declares no fields is still findable by its body, must still check a
-/// field's real kind before falling back to it as text.
+/// A Telephone field named like a text field the export reads by name is
+/// never indexed or shown either, with no manual search configuration at
+/// all: not under the long text field's fallback names (`field_body`, BL-21),
+/// which assume a field under either name is text so a type that declares
+/// no fields is still findable by its body, and not under the names the
+/// result card's metas read (`field_description`, `field_city`,
+/// `field_country`, `field_date_start`, `field_date_end`). Each must check
+/// a field's real kind first. Pagefind is checked on the whole rendered
+/// fragment, metas included.
 #[test]
-fn a_telephone_field_named_field_body_is_never_indexed() {
+fn a_telephone_field_named_like_a_text_field_is_never_indexed() {
     run_test(async {
         let app = shared_app().await;
+        let names = [
+            "field_body",
+            "field_description",
+            "field_city",
+            "field_country",
+            "field_date_start",
+            "field_date_end",
+        ];
         let name = format!("b302t_{}", &Uuid::now_v7().simple().to_string()[20..]);
-        let fields = vec![FieldDefinition::new("field_body", FieldType::Telephone).label("Body")];
-        app.state
-            .content_types()
-            .create(
-                &name,
-                "Telephone body probe",
-                Some("telephone named field_body fixture"),
-                serde_json::json!({ "fields": serde_json::to_value(&fields).unwrap() }),
-            )
-            .await
-            .expect("create the fixture type");
-
-        let registry = std::sync::Arc::clone(app.state.content_types());
-        let pool = app.db.clone();
-        let machine_name = name.clone();
-        common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item WHERE type = $1")
-                .bind(&machine_name)
-                .execute(&pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(&machine_name)
-                .execute(&pool)
-                .await;
-            registry.invalidate(&machine_name);
-        });
+        let fields: Vec<FieldDefinition> = names
+            .iter()
+            .map(|n| FieldDefinition::new(n, FieldType::Telephone).label(n))
+            .collect();
+        create_type(app, &name, &fields).await;
 
         let tag: String = Uuid::now_v7()
             .simple()
@@ -287,7 +296,14 @@ fn a_telephone_field_named_field_body_is_never_indexed() {
             .filter(char::is_ascii_digit)
             .take(6)
             .collect();
-        let phone_word = format!("5559900{tag}");
+        let phones: Vec<String> = (0..names.len())
+            .map(|i| format!("55599{i}0{tag}"))
+            .collect();
+        let values: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .zip(&phones)
+            .map(|(n, p)| ((*n).to_string(), serde_json::Value::String(p.clone())))
+            .collect();
 
         let item = app
             .state
@@ -295,12 +311,12 @@ fn a_telephone_field_named_field_body_is_never_indexed() {
             .create(
                 CreateItem {
                     item_type: name.clone(),
-                    title: "B302 field_body telephone probe".to_string(),
+                    title: "B302 telephone named like text probe".to_string(),
                     author_id: Uuid::nil(),
                     status: Some(1),
                     promote: None,
                     sticky: None,
-                    fields: Some(serde_json::json!({ "field_body": phone_word })),
+                    fields: Some(serde_json::Value::Object(values)),
                     stage_id: None,
                     language: None,
                     log: None,
@@ -310,11 +326,15 @@ fn a_telephone_field_named_field_body_is_never_indexed() {
             .await
             .expect("create item");
 
-        assert_eq!(
-            found(app, &phone_word).await,
-            (vec![], vec![]),
-            "a Telephone field named field_body is never indexed by either backend"
-        );
+        let words: Vec<&str> = phones.iter().map(String::as_str).collect();
+        let results = found(app, &words).await;
+        for (field, result) in names.iter().zip(results) {
+            assert_eq!(
+                result,
+                (vec![], vec![]),
+                "a Telephone field named {field} is never indexed or shown by either backend"
+            );
+        }
 
         let pool = app.db.clone();
         let id = item.id;

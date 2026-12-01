@@ -98,6 +98,56 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### A site's own comment template: `csrf_token` and `_csrf` are deprecated
+
+**Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides
+`elements/comments.html` and draws its own comment form.
+
+**What changed.** When the comment form moved onto the form pipeline (B83) in
+this release, the thread context stopped carrying `csrf_token` and gained
+`comment_form`, the stock form already rendered; and the comment submit route
+stopped accepting a form encoded post whose token is in `_csrf`, wanting the
+pipeline's `_token` with its `_form_build_id`. A site template printing
+`{{ csrf_token }}` then failed to render for every signed in viewer allowed to
+post, and the thread disappeared for them while anonymous readers still saw
+it. Both names are back, as deprecated aliases, for one release:
+
+- `csrf_token` in the `elements/comments.html` context holds the comment
+  form's own `_token`. It is not a second token: posting either one spends
+  it.
+- The comment submit route (`POST /api/v1/item/{id}/comments`, and only that
+  route) accepts the token in a `_csrf` field when the post has no `_token`,
+  checked exactly as `_token` is: single use, tied to the session, an hour
+  long, and a missing or wrong value refused.
+
+A `_csrf` post without a `_form_build_id` (as a hand written form has) has
+no saved form state: a
+plugin's `tap_form_validate` and `tap_form_submit` see it as the stock
+`comment_form` with the stock fields, and a field a plugin added through
+`tap_form_alter` (which the hand written form does not draw anyway) is not
+passed on. A `_csrf` post that does carry a `_form_build_id` is checked by
+the pipeline exactly as a `_token` post is, saved state included. Another
+reason to move to `comment_form`.
+
+Both are removed in **0.107.0**. Instead, print the stock form with
+`{{ comment_form | safe }}`, which carries `_token` and `_form_build_id` and
+reaches plugins' `tap_form_alter`; or, for a form of your own, post the
+pipeline's `_token` and `_form_build_id` from it.
+
+A comment template that fails to render is no longer silent either: the site
+log gets an `error` line naming the template and Tera's message (once per
+template per process), and a viewer holding `administer site` sees "This
+site's comment template failed to render" in the thread's place. Everyone
+else sees the page without the thread, as before.
+
+The variables `elements/comments.html` is given are listed in
+`docs/tutorial/part-03-look-and-feel.md`, under "The comment thread", and a
+test fails if one is removed.
+
+**How to find out.** `grep -rn "csrf_token\|_csrf" <your templates>/elements/comments.html`
+finds a template using either name. Replace the hand written form with
+`{{ comment_form | safe }}` before upgrading to 0.107.0.
+
 ### `Link`, `List` and `Telephone` field kinds
 
 **Who is affected:** a plugin that matches on `FieldType`.
@@ -136,9 +186,11 @@ a free text box.
 what it indexes; no reindex is needed, since no field could hold either kind
 before this release.
 
-**How to find out.** `grep -rn "match .*field_type" plugins/*/src` in an out of
-tree plugin finds an exhaustive match, if one still exists despite
-`#[non_exhaustive]` already having made it impossible to compile.
+**How to find out.** Nothing to look for: `FieldType` is `#[non_exhaustive]`,
+so every match on it outside the SDK already has a `_` arm and compiles
+unchanged. A plugin that wants to handle the three new kinds itself, rather
+than let them fall into that arm, finds its matches with
+`grep -rn "FieldType::" src` in its own source.
 
 ### An operator can let one plugin reach one private destination over HTTP
 
@@ -231,6 +283,82 @@ Cloudflare (or another CDN) to respect these headers and accept a purge.
 not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
 anonymous page exactly as it rendered before.
 
+### `site_config`'s primary key widens to `(tenant_id, key)`: planned downtime
+
+**Who is affected:** anyone running more than one server (see
+[docs/deployment/multi-server.md](docs/deployment/multi-server.md)) or who
+upgrades by rolling image replacement rather than planned downtime. Nobody
+running a single server with brief downtime at each release needs to act.
+
+**What changed.** `20261217000002_incompatible_site_config_tenant_pk.sql`
+drops `site_config`'s `key`-only primary key and replaces it with
+`(tenant_id, key)`, so a second tenant (host-based tenancy,
+[docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) can hold its
+own row for a key the default tenant already set. The previous release's
+`SiteConfig::set`/`config_storage::direct::save_variable` both write
+`ON CONFLICT (key)`, which needs a unique constraint on `key` alone; this
+migration removes it, so a previous-release server still running against the
+new schema would fail every settings write with a constraint-violation error
+until it is replaced. This could not be staged as an expand-then-contract
+pair across releases within one change, so the migration is named
+`_incompatible_`: older binaries refuse to start against the new schema
+(`MIGRATE_ON_START=false`, to become ready) rather than corrupt writes.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Do not roll this migration out as a rolling,
+zero-downtime deploy. Rolling back after this migration has run means
+redeploying the previous binary on the *new* schema, which it cannot write
+to; restore from backup instead, as with any `_incompatible_` migration.
+
+Your own SQL that writes `site_config` with `ON CONFLICT (key)` (a deploy
+script, a seed file) fails the same way after this migration; change it to
+`ON CONFLICT (tenant_id, key)`. A bare `WHERE key = ...` read still works on
+a single-site install, which has only the network's rows.
+
+### A `custom_html` tile is sanitized by its text format; `full_html` keeps a plain search form
+
+**Who is affected:** a site with a `custom_html` tile whose body is a form,
+in particular a sidebar search box migrated from another site.
+
+**What changed.** Since the sanitizer was folded onto one pipeline
+(`FilterPipeline`, B85b), every `custom_html` tile body is cleaned by its text
+format exactly like any other stored HTML, and every format's allowlist,
+`full_html` included, stripped `<form>`, `<input>`, `<button>`, `<label>` and
+`<select>`. A tile body that held a plain HTML search form, such as a Drupal
+site's "search" block carried over by an import, rendered with no form at
+all, and the only way around it was a per-tile template override
+(`elements/tile--custom_html--{machine_name}`), which a migrated site has no
+reason to know exists.
+
+`full_html`'s allowlist now keeps a simple GET search form: `form`, `input`,
+`button`, `label`, `select`, `option`, `fieldset` and `legend`, each with a
+narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
+`crates/kernel/src/content/filter.rs`). A form's `action` is kept when it
+is a path on the site (`/search`) or an absolute URL on the site's own
+origin as `SITE_URL` gives it (`https://www.example.org/search`, written out
+as `/search`); any other `action`, including a relative one with no leading
+`/` such as `./search`, is dropped. A form whose method is anything but GET
+(a pasted login or sign-up form) keeps its markup but is made inert with
+`method="dialog"`, so it submits nothing rather than sending its fields in a
+URL. An event handler, or an `input` of a type other than `text`, `search`,
+`submit`, `checkbox` or `radio`, loses that attribute. Every other format is
+unchanged: a form pasted into `filtered_html` or `plain_text` still
+disappears entirely.
+Which roles may use `full_html` is unchanged.
+
+A site whose search box is a hand-written form in a `custom_html` tile should
+replace it with the new built-in "Search form" tile instead (`tile_type:
+search_form`), which needs no text format and no HTML at all: a label and a
+placeholder are its only settings.
+
+**How to find out.** `SELECT machine_name, config->>'body' FROM tile WHERE
+tile_type = 'custom_html' AND COALESCE(config->>'format', '') <> 'full_html'
+AND config->>'body' ILIKE '%<form%'` finds a tile whose form is still being
+stripped in a less permissive format, including a tile saved with no
+`format` at all (an imported one, for example), which renders as
+`filtered_html`.
+
 ### Accounts gain a `display_name` column
 
 **Who is affected:** nobody who does not use it. No action needed.
@@ -241,6 +369,31 @@ means "not set", so every page renders exactly as before until an account or
 an administrator sets one. A set display name is shown to readers in place of
 the login name (item bylines, comments, feeds, "Logged in as"); the login name
 itself never changes and stays what signs an account in.
+
+### The password minimum now counts characters, and a maximum age can be set
+
+**Who is affected:** sites whose members set passwords in a script that uses
+more than one byte per character (most non Latin scripts, and accented
+letters). No action is needed on upgrade: existing passwords keep signing in,
+since the rule is checked only when a password is set.
+
+**What changed.** The fixed rule was 12 to 128 *bytes*. The site's password
+policy (`/admin/config/people/security`, `administer site`) now sets the
+minimum, 12 by default, and both limits count *characters*. A password of six
+two byte characters is 12 bytes, so it passed before and is refused now; a
+password of more than 128 bytes but at most 128 characters was refused before
+and is accepted now. The policy also offers required character classes and a
+maximum age in days, all off by default. It is stored as one site setting,
+`password_policy`.
+
+`users` gains `pass_changed TIMESTAMPTZ`, an expand migration, nullable with
+no backfill: nobody knows when an existing password was actually set, so every
+existing account's `pass_changed` is `NULL` until it next sets or changes a
+password. A maximum age counts from `pass_changed`. Only an account whose
+`pass_changed` is `NULL` counts from the moment the maximum age was switched
+on instead; an account that has changed its password since the upgrade counts
+from that change, and is expired at its next password sign in if that change
+is already older than the maximum age.
 
 ### `full_html` renders more markup than before
 
@@ -322,6 +475,47 @@ in the log, and the page keeps its link and card.
 
 **How to find out.** `grep -rn "AdminNavDefinition {" plugins/*/src` in an
 out of tree plugin finds both kinds.
+
+### The Redis v1 queue is gone, and `/cron/status` changed shape
+
+**Who is affected:** anyone who reads `/cron/status`, or who looks after the
+site's Redis.
+
+**What changed.** The kernel no longer has a Redis backed job queue. Every
+cron run used to pop from two Redis lists, `queue:email:send` and
+`queue:search:reindex`; nothing in the kernel or its plugins has written to
+either since mail moved to the outbox. Cron no longer reads them, and the
+`process_queues` entry is gone from the cron report's task list. Background
+jobs are in the `plugin_queue` table and mail in `mail_outbox`, as before.
+
+The two keys can be deleted. On each site's Redis database:
+
+```sh
+redis-cli -u "$REDIS_URL" DEL queue:email:send queue:search:reindex
+```
+
+Nothing else in Redis changes: sessions, rate limits, the cache and cron
+locks stay where they are.
+
+**API change: `/cron/status`.** The response lost `queue_lengths` (the
+lengths of those two lists, which nothing has filled since the mail outbox
+landed) and gained
+the counts of the two real queues, each by status:
+
+```json
+{
+  "last_run": { "timestamp": 1764600000, "hostname": "web-1", "result": "...", "time_ago": "3 minutes ago" },
+  "plugin_queue": { "ready": 0, "claimed": 0, "dead": 0 },
+  "mail_outbox": { "queued": 0, "sending": 0, "sent": 12, "failed": 0, "suppressed": 0, "cancelled": 0 }
+}
+```
+
+`plugin_queue` or `mail_outbox` is `null` when its count could not be read,
+so a database error never reads as an empty queue. The route still needs
+`administer site`. A monitor that watched `queue_lengths` for a backlog
+should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
+on work that will not be retried, watch `plugin_queue.dead` and
+`mail_outbox.failed`.
 
 ## v0.105.0 — 2026-11-25
 

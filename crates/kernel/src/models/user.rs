@@ -57,6 +57,12 @@ pub struct User {
     /// User-requested data retention period in days.
     #[serde(default)]
     pub data_retention_days: Option<i32>,
+
+    /// When the current password was set. `None` for a row from before this
+    /// column existed (no backfill) and for an account with no password.
+    /// [`crate::models::PasswordPolicy::expired`] reads it.
+    #[serde(default, skip_serializing)]
+    pub pass_changed: Option<DateTime<Utc>>,
 }
 
 /// Input for creating a new user.
@@ -204,8 +210,8 @@ impl User {
 
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, display_name)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO users (id, name, pass, mail, is_admin, display_name, pass_changed)
+            VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END)
             RETURNING *
             "#,
         )
@@ -245,8 +251,8 @@ impl User {
         let id = Uuid::now_v7();
         let user = sqlx::query_as::<_, User>(
             r#"
-            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            INSERT INTO users (id, name, pass, mail, is_admin, status, display_name, pass_changed)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $3 = '' THEN NULL ELSE NOW() END)
             RETURNING *
             "#,
         )
@@ -403,7 +409,7 @@ impl User {
     pub async fn update_password(pool: &PgPool, id: Uuid, new_password: &str) -> Result<bool> {
         let pass = hash_password(new_password)?;
 
-        let result = sqlx::query("UPDATE users SET pass = $1 WHERE id = $2")
+        let result = sqlx::query("UPDATE users SET pass = $1, pass_changed = NOW() WHERE id = $2")
             .bind(&pass)
             .bind(id)
             .execute(pool)
@@ -414,7 +420,11 @@ impl User {
     }
 
     /// Store `hashed` (from [`hash_password`], made before the caller's
-    /// transaction began) as the account's password, on `conn`.
+    /// transaction began) as the account's password, on `conn`, and record
+    /// `pass_changed` as now: the password policy's maximum age runs from
+    /// here (`PasswordPolicy::expired`). With `same_password` (the caller
+    /// found it is the password the account already had, [`Self::has_password`])
+    /// `pass_changed` is left as it was: the same credential keeps its age.
     ///
     /// Returns whether the account had a password before, read in the same
     /// statement (from the row as last committed, locked as
@@ -424,15 +434,18 @@ impl User {
         executor: E,
         id: Uuid,
         hashed: &str,
+        same_password: bool,
     ) -> Result<Option<bool>> {
         sqlx::query_scalar(
-            "UPDATE users SET pass = $1 \
+            "UPDATE users SET pass = $1, \
+             pass_changed = CASE WHEN $3 THEN users.pass_changed ELSE NOW() END \
              FROM (SELECT id, pass <> '' AS had_password FROM users WHERE id = $2 FOR UPDATE) \
              AS before \
              WHERE users.id = before.id RETURNING before.had_password",
         )
         .bind(hashed)
         .bind(id)
+        .bind(same_password)
         .fetch_optional(executor)
         .await
         .context("failed to update password")
@@ -441,9 +454,10 @@ impl User {
     /// Clear the user's password, leaving their passkeys as the way in.
     ///
     /// Whether they may go without one is the caller's to decide
-    /// (`AccountAccess::can_remove_password`).
+    /// (`AccountAccess::can_remove_password`). Clears `pass_changed` too:
+    /// there is no password left for its age to be the age of.
     pub async fn clear_password<'e, E: sqlx::PgExecutor<'e>>(pool: E, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("UPDATE users SET pass = '' WHERE id = $1")
+        let result = sqlx::query("UPDATE users SET pass = '', pass_changed = NULL WHERE id = $1")
             .bind(id)
             .execute(pool)
             .await
@@ -487,22 +501,35 @@ impl User {
     /// One page of the admin people listing, and how many accounts match.
     ///
     /// `like` is an `ILIKE` pattern matched against the name and the email
-    /// address, bound as a parameter. `order_by` must come from the listing's
-    /// own list of sortable columns (see `routes::admin_list`), never from the
-    /// request.
+    /// address, bound as a parameter; `role` keeps the holders of one role and
+    /// `status` the active (1) or blocked (0) accounts. `order_by` must come
+    /// from the listing's own list of sortable columns (see
+    /// `routes::admin_list`), never from the request.
     pub async fn admin_page(
         pool: &PgPool,
         like: Option<&str>,
+        role: Option<Uuid>,
+        status: Option<i16>,
         order_by: &str,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Self>, i64)> {
-        let condition = if like.is_some() {
-            " WHERE (name ILIKE $1 OR mail ILIKE $1)"
-        } else {
-            ""
-        };
-        let n = usize::from(like.is_some());
+        let mut condition = String::from(" WHERE 1=1");
+        let mut n = 0;
+        if like.is_some() {
+            n += 1;
+            condition.push_str(&format!(" AND (name ILIKE ${n} OR mail ILIKE ${n})"));
+        }
+        if role.is_some() {
+            n += 1;
+            condition.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = users.id AND ur.role_id = ${n})"
+            ));
+        }
+        if status.is_some() {
+            n += 1;
+            condition.push_str(&format!(" AND status = ${n}"));
+        }
         // Ties: by name, then the id; a sort by name needs only the id.
         let ties = if order_by.starts_with("lower(name) ") {
             "id"
@@ -522,6 +549,14 @@ impl User {
         if let Some(l) = like {
             list = list.bind(l);
             count = count.bind(l);
+        }
+        if let Some(r) = role {
+            list = list.bind(r);
+            count = count.bind(r);
+        }
+        if let Some(s) = status {
+            list = list.bind(s);
+            count = count.bind(s);
         }
         let users = list
             .bind(limit)
@@ -703,18 +738,37 @@ impl User {
 
     /// Verify a password against this user's hash.
     pub fn verify_password(&self, password: &str) -> bool {
-        if self.pass.is_empty() {
-            return false;
-        }
-
-        let Ok(parsed_hash) = PasswordHash::new(&self.pass) else {
-            return false;
-        };
-
-        argon2_instance()
-            .verify_password(password.as_bytes(), &parsed_hash)
-            .is_ok()
+        verify_against(&self.pass, password)
     }
+
+    /// Whether `password` is the password account `id` already has, checked
+    /// against its stored hash. `false` for no such account or no password.
+    ///
+    /// Asked before storing a password, so that storing the same one again
+    /// does not renew its age (`pass_changed`): a password the policy found
+    /// expired stays expired until it is actually replaced.
+    pub(crate) async fn has_password(pool: &PgPool, id: Uuid, password: &str) -> Result<bool> {
+        let stored: Option<String> = sqlx::query_scalar("SELECT pass FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to read the stored password")?;
+        Ok(stored.is_some_and(|hash| verify_against(&hash, password)))
+    }
+}
+
+/// Whether `password` matches the stored `hash`; never for an empty hash (an
+/// account with no password).
+fn verify_against(hash: &str, password: &str) -> bool {
+    if hash.is_empty() {
+        return false;
+    }
+    let Ok(parsed_hash) = PasswordHash::new(hash) else {
+        return false;
+    };
+    argon2_instance()
+        .verify_password(password.as_bytes(), &parsed_hash)
+        .is_ok()
 }
 
 /// A password hash nobody's password matches, built once with the production

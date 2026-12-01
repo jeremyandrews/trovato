@@ -1386,8 +1386,10 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/rollback.log"
           # The test skips itself without TROVATO_PREVIOUS_BIN, and a renamed
           # test matches nothing; either would pass silently. Its last line of
-          # evidence must be there.
-          grep -q "previous binary: POST /user/login/json -> 200" "$RUNNER_TEMP/rollback.log"
+          # evidence must be there: the previous binary served and logged in,
+          # or, for a branch adding an `_incompatible_` kernel migration the
+          # previous release lacks, it refused to start on the new schema.
+          grep -qE "previous binary: (POST /user/login/json -> 200|refused the newer incompatible schema)" "$RUNNER_TEMP/rollback.log"
 
   # The example manifests under deploy/kubernetes/ against the Kubernetes API
   # schemas. kubeconform is one static binary.
