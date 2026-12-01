@@ -899,6 +899,51 @@ fn e2e_cron_status_requires_admin() {
     });
 }
 
+/// `/cron/status` reports the queues the kernel actually has: background jobs
+/// in `plugin_queue` and mail in `mail_outbox`, each counted by status. It
+/// used to report the length of two Redis lists, `email:send` and
+/// `search:reindex`, that nothing filled, so an operator read zero there
+/// whatever the real queues held.
+#[test]
+fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
+    run_test(async {
+        let app = shared_app().await;
+        let cookies = app
+            .create_and_login_admin("admin_cron_status", "password123", "cron_status@test.com")
+            .await;
+
+        let response = app
+            .request_with_cookies(
+                Request::get("/cron/status").body(Body::empty()).unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let body = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        for key in ["ready", "claimed", "dead"] {
+            assert!(
+                body["plugin_queue"][key].is_u64(),
+                "plugin_queue.{key} must be a count: {body}"
+            );
+        }
+        for key in ["queued", "sending", "failed"] {
+            assert!(
+                body["mail_outbox"][key].is_u64(),
+                "mail_outbox.{key} must be a count: {body}"
+            );
+        }
+        let text = body.to_string();
+        for gone in ["queue_lengths", "email_send", "search_reindex"] {
+            assert!(
+                !text.contains(gone),
+                "the Redis v1 queue is gone, so `{gone}` must not be reported: {body}"
+            );
+        }
+    });
+}
+
 // =============================================================================
 // File Upload E2E Tests (Phase 6B)
 // =============================================================================
