@@ -115,7 +115,9 @@ pub struct UpdateCommentRequest {
 /// - `application/x-www-form-urlencoded` → the form `comment_form`, checked
 ///   through the forms pipeline (the `_token` hidden input, its saved state,
 ///   `tap_form_validate`), and the response is a redirect rather than JSON,
-///   because the caller is a browser following a form submission.
+///   because the caller is a browser following a form submission. A site form
+///   written before B83 posts its token in `_csrf` instead, which is accepted
+///   until 0.107.0 (`LEGACY_CSRF_FIELD`).
 #[derive(Debug, Default)]
 pub struct CommentSubmission {
     /// Comment text.
@@ -410,16 +412,43 @@ async fn create_comment(
     let checked = match &posted {
         Some(posted) => {
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
-            match super::admin_form::check_as(
-                &state,
-                &session,
-                &viewer,
-                posted,
-                "comment_form",
-                Vec::new(),
-            )
-            .await
-            {
+            let checked = match legacy_csrf_token(posted) {
+                // A pre-B83 form: no build id, so no saved state to recall.
+                Some(token) if posted.get(FORM_BUILD_ID_FIELD).is_none() => {
+                    check_legacy_form(&state, &session, &viewer, posted, token).await
+                }
+                // `_csrf` beside a build id: the pipeline's own check, the
+                // token renamed, so the saved state (its form id, its owner,
+                // the fields a plugin added) is recalled as for `_token`.
+                Some(token) => {
+                    let mut aliased = posted.clone();
+                    aliased.0.push((
+                        super::helpers::CSRF_FORM_FIELD.to_string(),
+                        token.to_string(),
+                    ));
+                    super::admin_form::check_as(
+                        &state,
+                        &session,
+                        &viewer,
+                        &aliased,
+                        "comment_form",
+                        Vec::new(),
+                    )
+                    .await
+                }
+                None => {
+                    super::admin_form::check_as(
+                        &state,
+                        &session,
+                        &viewer,
+                        posted,
+                        "comment_form",
+                        Vec::new(),
+                    )
+                    .await
+                }
+            };
+            match checked {
                 // Preview: the comment as it would be posted, above the form
                 // still holding it. Nothing is written.
                 Ok(_) if posted.get(PREVIEW_BUTTON).is_some() => {
@@ -516,6 +545,80 @@ async fn create_comment(
     .into_response()
 }
 
+/// The field a site's own comment form posted its CSRF token in before the
+/// comment form moved onto the form pipeline (B83), which posts `_token`.
+///
+/// Deprecated in 0.106.0 and removed in 0.107.0: an alias of `_token` for the
+/// comment submit route only, so a site theme's `elements/comments.html`
+/// written to the old contract keeps posting for one release. It carries the
+/// same token (`csrf_token` in the thread context is the comment form's own
+/// `_token`), and is checked by the same function.
+const LEGACY_CSRF_FIELD: &str = "_csrf";
+
+/// The field the pipeline names a form's saved state with.
+const FORM_BUILD_ID_FIELD: &str = "_form_build_id";
+
+/// The token a pre-B83 site form posted in `_csrf`, when the submission has no
+/// `_token`. A submission carrying `_token` is the pipeline's, whatever else
+/// it holds, so the alias can never stand in for a `_token` that failed.
+fn legacy_csrf_token(posted: &crate::content::submission::PostedForm) -> Option<&str> {
+    if posted.get(super::helpers::CSRF_FORM_FIELD).is_some() {
+        return None;
+    }
+    posted.get(LEGACY_CSRF_FIELD)
+}
+
+/// Check a pre-B83 site form's submission, whose token is in `_csrf` and
+/// which posts no `_form_build_id` (one that does goes through the pipeline's
+/// own check, the token renamed).
+///
+/// Deprecated with [`LEGACY_CSRF_FIELD`], removed in 0.107.0. The token is
+/// checked by `form::csrf::verify_csrf_token`, the function
+/// `FormService::process` checks `_token` with: single use, bound to the
+/// session, an hour long, and an empty or wrong value refused. Such a form has
+/// no `_form_build_id`, so there is no saved state to recall; the state is
+/// the stock comment form's, built here for `viewer`, so `tap_form_validate`
+/// and `tap_form_submit` still hear of the comment under `comment_form` with
+/// the fields the stock form has.
+async fn check_legacy_form(
+    state: &AppState,
+    session: &Session,
+    viewer: &crate::tap::UserContext,
+    posted: &crate::content::submission::PostedForm,
+    token: &str,
+) -> Result<
+    crate::form::FormState,
+    Result<Vec<crate::form::ValidationError>, axum::response::Response>,
+> {
+    use axum::response::IntoResponse;
+
+    if !crate::form::csrf::verify_csrf_token(session, token)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(Err(
+            AppError::forbidden("Invalid or missing CSRF token").into_response()
+        ));
+    }
+    let form = build_comment_form(Uuid::nil(), None, CommentFormValues::default(), true, "");
+    let mut form_state = crate::form::FormState::new(form.form_id.clone(), "");
+    form_state.user_id = Some(viewer.id);
+    form_state.rendered_fields = form.rendered_inputs();
+    let errors = state
+        .forms()
+        .validate_values(
+            &form_state,
+            crate::form::posted_values(posted, &form_state.rendered_fields),
+            &super::item_form::tap_state(state, viewer),
+        )
+        .await;
+    if errors.is_empty() {
+        Ok(form_state)
+    } else {
+        Err(Ok(errors))
+    }
+}
+
 /// The reply page showing `submission` as it would look once posted: the
 /// subject and body through the text format a posted comment is stored in, in
 /// the comment pages' own markup, above the form still holding what was
@@ -562,22 +665,10 @@ async fn preview_page(
     .await
 }
 
-/// The item's own address, alias included when it has one and prefixed for
-/// the request's language, for the post-submit redirect and the comment
-/// page's own links back to the item.
+/// The item's own address, for the post-submit redirect and the comment
+/// page's own links back to the item ([`super::helpers::item_path`]).
 async fn item_path_for(state: &AppState, item_id: Uuid) -> String {
-    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
-    let id = item_id.to_string();
-    let urls = crate::models::UrlAlias::canonical_urls_for_ids(
-        state.db(),
-        std::slice::from_ref(&id),
-        &[crate::models::stage::LIVE_STAGE_ID],
-        &language,
-    )
-    .await;
-    urls.get(&id)
-        .cloned()
-        .unwrap_or_else(|| format!("/item/{item_id}"))
+    super::helpers::item_path(state, item_id).await
 }
 
 /// Create a comment. Shared by both request encodings.
@@ -1131,8 +1222,9 @@ pub(crate) async fn comment_location(state: &AppState, comment: &Comment) -> Str
 /// Render the comment thread and form for an item page.
 ///
 /// Returns an empty string when there is nothing to show: comments disabled,
-/// comments hidden for the item's type, or a template that failed to render.
-/// An item page must not fail because its comment section did.
+/// or comments hidden for the item's type. A template that failed to render is
+/// [`thread_render_failed`]: a notice for whoever can fix it, nothing for
+/// anyone else. An item page must not fail because its comment section did.
 ///
 /// The type's comment settings decide the rest: closed shows the thread and
 /// no form; the thread is threaded or flat, oldest or newest first, and paged
@@ -1238,8 +1330,21 @@ pub(crate) async fn render_thread(
         // The form posts its own `_token`; the JS layer reads the meta tag in
         // the head instead.
         let form = build_comment_form(item.id, None, CommentFormValues::default(), true, "");
-        match super::admin_form::render_as(state, session, viewer, form, &[]).await {
-            Ok(html) => context.insert("comment_form", &html),
+        match super::admin_form::build_for(state, session, viewer, form).await {
+            Ok(form) => {
+                // Deprecated in 0.106.0, removed in 0.107.0: `csrf_token`, the
+                // value a site's own `elements/comments.html` printed into a
+                // hidden `_csrf` input before B83. It is this form's own
+                // `_token`, not a second token, so either posting spends it;
+                // `check_legacy_form` accepts it under `_csrf`.
+                context.insert("csrf_token", &form.token);
+                match state.theme().render_form_with_errors(&form, &[]) {
+                    Ok(html) => context.insert("comment_form", &html),
+                    Err(e) => {
+                        tracing::error!(item_id = %item.id, error = %e, "failed to render the comment form");
+                    }
+                }
+            }
             Err(_) => tracing::warn!(item_id = %item.id, "failed to build the comment form"),
         }
     }
@@ -1249,14 +1354,57 @@ pub(crate) async fn render_thread(
         .resolve_template(&["elements/comments"])
         .unwrap_or_else(|| "elements/comments.html".to_string());
 
-    state
-        .theme()
-        .tera()
-        .render(&template, &context)
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to render the comment thread");
-            String::new()
-        })
+    match state.theme().tera().render(&template, &context) {
+        Ok(html) => html,
+        Err(e) => thread_render_failed(&template, &e, viewer),
+    }
+}
+
+/// The permission whose holders are told a comment thread failed to render.
+const THREAD_FAILURE_AUDIENCE: &str = "administer site";
+
+/// What the item page shows when its comment template failed to render.
+///
+/// The thread used to become an empty string with a `warn` line, and since a
+/// template usually fails on a value only some viewers are given, it vanished
+/// for exactly those viewers while everyone else still saw it. Now the site
+/// log gets the template and Tera's message at `error` (once per template per
+/// process, so a busy page does not flood the log), and a viewer who can fix
+/// the site, holding `administer site`, gets a notice in the thread's place.
+/// Everyone else gets nothing in its place, as before.
+fn thread_render_failed(
+    template: &str,
+    error: &tera::Error,
+    viewer: &crate::tap::UserContext,
+) -> String {
+    if first_thread_failure(template) {
+        tracing::error!(
+            template = %template,
+            error = %crate::theme::tera_error_text(error),
+            "the comment thread template failed to render; the thread is not shown"
+        );
+    }
+    if viewer.can(THREAD_FAILURE_AUDIENCE) {
+        format!(
+            "<p class=\"message message--error comments__notice\" role=\"alert\">\
+             This site's comment template failed to render: {}. See the site log.</p>",
+            super::helpers::html_escape(template)
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Whether this is the first time this process saw `template` fail as a
+/// comment thread, recording it if so.
+fn first_thread_failure(template: &str) -> bool {
+    static LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A template already recorded is looked up without copying its name.
+    !logged.contains(template) && logged.insert(template.to_string())
 }
 
 // =============================================================================
@@ -2156,6 +2304,124 @@ mod tests {
         assert!(
             submission.wants_redirect,
             "a browser posting a form wants a page, not JSON"
+        );
+    }
+
+    /// `_csrf` (deprecated, removed in 0.107.0) is read only when there is no
+    /// `_token`: a submission carrying `_token` is the pipeline's, so a wrong
+    /// `_token` cannot be rescued by a second field.
+    #[test]
+    fn the_old_csrf_field_is_an_alias_only_when_there_is_no_token() {
+        let legacy = form(&[("body", "Hello"), ("_csrf", "old")]);
+        assert_eq!(
+            legacy_csrf_token(legacy.posted.as_ref().unwrap()),
+            Some("old")
+        );
+
+        let both = form(&[("_token", "new"), ("_csrf", "old")]);
+        assert_eq!(legacy_csrf_token(both.posted.as_ref().unwrap()), None);
+
+        let empty_token = form(&[("_token", ""), ("_csrf", "old")]);
+        assert_eq!(
+            legacy_csrf_token(empty_token.posted.as_ref().unwrap()),
+            None,
+            "an empty `_token` is still a `_token`, refused by the pipeline"
+        );
+
+        let neither = form(&[("body", "Hello")]);
+        assert_eq!(legacy_csrf_token(neither.posted.as_ref().unwrap()), None);
+    }
+
+    /// A failed thread template is logged once per template per process.
+    #[test]
+    fn a_failed_thread_template_is_logged_once_per_template() {
+        let first = format!("elements/comments-{}.html", Uuid::now_v7().simple());
+        let second = format!("elements/comments-{}.html", Uuid::now_v7().simple());
+        assert!(first_thread_failure(&first));
+        assert!(!first_thread_failure(&first), "the second failure is quiet");
+        assert!(first_thread_failure(&second), "another template is its own");
+    }
+
+    /// A failed thread is logged at `error` with the template and Tera's
+    /// message, and only the first time for that template.
+    #[test]
+    fn a_failed_thread_is_logged_at_error_once_with_the_template_and_message() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+            type Writer = Captured;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let template = format!("elements/comments-{}.html", Uuid::now_v7().simple());
+        let error = tera::Error::msg("Variable `csrf_token` not found in context");
+        let viewer = crate::tap::UserContext::anonymous();
+        tracing::subscriber::with_default(subscriber, || {
+            thread_render_failed(&template, &error, &viewer);
+            thread_render_failed(&template, &error, &viewer);
+        });
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(&template)).collect();
+        assert_eq!(lines.len(), 1, "logged once per template, log was:\n{log}");
+        assert!(lines[0].contains("ERROR"), "at error, log was:\n{log}");
+        assert!(
+            lines[0].contains("Variable `csrf_token` not found in context"),
+            "with Tera's message, log was:\n{log}"
+        );
+    }
+
+    /// The notice is for whoever can fix the site, and names the template
+    /// escaped; everyone else gets nothing in the thread's place.
+    #[test]
+    fn a_failed_thread_tells_an_administrator_and_no_one_else() {
+        let error = tera::Error::msg("Variable `csrf_token` not found");
+        let template = format!("elements/<comments>-{}.html", Uuid::now_v7().simple());
+
+        let administrator = crate::tap::UserContext::administrator(Uuid::nil(), Vec::new());
+        let notice = thread_render_failed(&template, &error, &administrator);
+        assert!(notice.contains("This site's comment template failed to render: "));
+        assert!(notice.contains("&lt;comments&gt;"), "{notice}");
+        assert!(notice.contains("See the site log."));
+
+        let site_administrator = crate::tap::UserContext::authenticated(
+            Uuid::from_u128(8),
+            vec![THREAD_FAILURE_AUDIENCE.to_string()],
+        );
+        assert!(
+            thread_render_failed(&template, &error, &site_administrator)
+                .contains("comment template failed to render"),
+            "holding `administer site` is enough, without being the administrator"
+        );
+
+        let member = crate::tap::UserContext::authenticated(
+            Uuid::from_u128(7),
+            vec!["post comments".to_string()],
+        );
+        assert_eq!(thread_render_failed(&template, &error, &member), "");
+        assert_eq!(
+            thread_render_failed(&template, &error, &crate::tap::UserContext::anonymous()),
+            ""
         );
     }
 
