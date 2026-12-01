@@ -38,6 +38,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use sea_query::{Expr, PostgresQueryBuilder, Query, SimpleExpr, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -284,6 +285,17 @@ impl GroupTypeSet {
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Option<String> {
+        self.predicate_expr_for(op, user, item_types)
+            .map(|p| p.to_sql())
+    }
+
+    /// [`Self::predicate_for`] with its values bound, for a query builder.
+    pub fn predicate_expr_for(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<GroupPredicate> {
         let op = normalize_operation(op)?;
         if bypasses(user) {
             return None;
@@ -402,102 +414,146 @@ fn evaluate(
 // SQL
 // ---------------------------------------------------------------------------
 
-fn sql_str(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+/// The predicate as SQL over the `item` row, its values bound (`$1`, `$2`,
+/// ...) rather than written into the text: every type and role name and the
+/// viewer's id are values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupPredicate {
+    template: String,
+    values: Vec<Value>,
 }
 
-fn sql_array(values: &[String]) -> String {
-    let inner: Vec<String> = values.iter().map(|v| sql_str(v)).collect();
-    format!("ARRAY[{}]::text[]", inner.join(", "))
-}
-
-/// The membership join: `gm` is the viewer's active membership of the group
-/// `group_col` names, or NULL.
-fn member_join(group_col: &str, viewer: &Viewer) -> String {
-    format!(
-        "LEFT JOIN group_relationship gm ON gm.group_id = {group_col} AND gm.kind = 'member' \
-         AND gm.target_type = 'user' AND gm.target_id = '{}'::uuid AND gm.state = 'active'",
-        viewer.id
-    )
-}
-
-/// The scope check in SQL, over the group `g` and the membership `gm`, for
-/// the types in `types`: [`Viewer::has`] as a predicate.
-fn has_sql(types: &[&GroupType], viewer: &Viewer, permission: &str) -> String {
-    let outsider: Vec<String> = types
-        .iter()
-        .filter(|t| viewer.outsider_has(t, permission))
-        .map(|t| t.machine_name.clone())
-        .collect();
-    let insider: Vec<String> = types
-        .iter()
-        .filter(|t| viewer.insider_has(t, permission))
-        .map(|t| t.machine_name.clone())
-        .collect();
-    let individual: Vec<String> = types
-        .iter()
-        .flat_map(|t| {
-            t.roles
-                .iter()
-                .filter(|r| r.scope == RoleScope::Individual && r.grants(permission))
-                .map(|r| format!("{}/{}", t.machine_name, r.name))
-        })
-        .collect();
-
-    let mut parts = Vec::new();
-    if !outsider.is_empty() {
-        parts.push(format!(
-            "(gm.id IS NULL AND g.type = ANY({}))",
-            sql_array(&outsider)
-        ));
+impl GroupPredicate {
+    /// The expression Gather adds to its query.
+    pub fn expr(&self) -> SimpleExpr {
+        Expr::cust_with_values(self.template.clone(), self.values.clone())
     }
-    if !insider.is_empty() {
-        parts.push(format!(
-            "(gm.id IS NOT NULL AND g.type = ANY({}))",
-            sql_array(&insider)
-        ));
-    }
-    if !individual.is_empty() {
-        parts.push(format!(
-            "(gm.id IS NOT NULL AND EXISTS (SELECT 1 FROM group_membership_role r \
-             WHERE r.relationship_id = gm.id AND (g.type || '/' || r.role) = ANY({})))",
-            sql_array(&individual)
-        ));
-    }
-    if parts.is_empty() {
-        "FALSE".to_string()
-    } else {
-        format!("({})", parts.join(" OR "))
+
+    /// The expression rendered as one SQL string, its values inlined and
+    /// escaped by the query builder, for a caller that runs plain SQL.
+    pub fn to_sql(&self) -> String {
+        let rendered = Query::select()
+            .expr(self.expr())
+            .to_string(PostgresQueryBuilder);
+        rendered
+            .strip_prefix("SELECT ")
+            .unwrap_or(&rendered)
+            .to_string()
     }
 }
 
-/// The clauses in SQL: [`evaluate`]'s `allowed_by` as a predicate.
-fn clauses_sql(clauses: &[Clause], types: &[&GroupType], viewer: &Viewer) -> String {
-    let mut parts = Vec::new();
-    for c in clauses {
-        let mut terms = Vec::new();
-        let mut possible = true;
-        for cond in c.conds {
-            match cond {
-                Cond::Published => terms.push("item.status = 1".to_string()),
-                Cond::Unpublished => terms.push("item.status <> 1".to_string()),
-                Cond::Own if viewer.authenticated => {
-                    terms.push(format!("item.author_id = '{}'::uuid", viewer.id));
+/// The values a predicate binds, in order.
+#[derive(Default)]
+struct Params {
+    values: Vec<Value>,
+}
+
+impl Params {
+    fn bind(&mut self, value: impl Into<Value>) -> String {
+        self.values.push(value.into());
+        format!("${}", self.values.len())
+    }
+
+    /// A parenthesized list of bound names, for `IN` and `NOT IN`. (The
+    /// query builder does not bind a placeholder inside `ARRAY[...]`.)
+    fn list(&mut self, names: &[String]) -> String {
+        let placeholders: Vec<String> = names.iter().map(|n| self.bind(n.clone())).collect();
+        format!("({})", placeholders.join(", "))
+    }
+}
+
+/// What every fragment needs: the viewer, and the placeholder of their id.
+struct Sql<'a> {
+    viewer: &'a Viewer,
+    uid: String,
+    params: Params,
+}
+
+impl Sql<'_> {
+    /// The membership join: `gm` is the viewer's active membership of the
+    /// group `group_col` names, or NULL.
+    fn member_join(&self, group_col: &str) -> String {
+        format!(
+            "LEFT JOIN group_relationship gm ON gm.group_id = {group_col} AND gm.kind = 'member' \
+             AND gm.target_type = 'user' AND gm.target_id = {}::uuid AND gm.state = 'active'",
+            self.uid
+        )
+    }
+
+    /// The scope check over the group `g` and the membership `gm`, for the
+    /// types in `types`: [`Viewer::has`] as a predicate. `None` when no type
+    /// grants `permission` in any scope.
+    fn has(&mut self, types: &[&GroupType], permission: &str) -> Option<String> {
+        let viewer = self.viewer;
+        let outsider: Vec<String> = types
+            .iter()
+            .filter(|t| viewer.outsider_has(t, permission))
+            .map(|t| t.machine_name.clone())
+            .collect();
+        let insider: Vec<String> = types
+            .iter()
+            .filter(|t| viewer.insider_has(t, permission))
+            .map(|t| t.machine_name.clone())
+            .collect();
+        let individual: Vec<String> = types
+            .iter()
+            .flat_map(|t| {
+                t.roles
+                    .iter()
+                    .filter(|r| r.scope == RoleScope::Individual && r.grants(permission))
+                    .map(|r| format!("{}/{}", t.machine_name, r.name))
+            })
+            .collect();
+
+        let mut parts = Vec::new();
+        if !outsider.is_empty() {
+            let list = self.params.list(&outsider);
+            parts.push(format!("(gm.id IS NULL AND g.type IN {list})"));
+        }
+        if !insider.is_empty() {
+            let list = self.params.list(&insider);
+            parts.push(format!("(gm.id IS NOT NULL AND g.type IN {list})"));
+        }
+        if !individual.is_empty() {
+            let list = self.params.list(&individual);
+            parts.push(format!(
+                "(gm.id IS NOT NULL AND EXISTS (SELECT 1 FROM group_membership_role r \
+                 WHERE r.relationship_id = gm.id AND (g.type || '/' || r.role) IN {list}))"
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("({})", parts.join(" OR ")))
+    }
+
+    /// The clauses: [`evaluate`]'s `allowed_by` as a predicate.
+    fn clauses(&mut self, clauses: &[Clause], types: &[&GroupType]) -> String {
+        let mut parts = Vec::new();
+        for c in clauses {
+            let mut terms = Vec::new();
+            let mut possible = true;
+            for cond in c.conds {
+                match cond {
+                    Cond::Published => terms.push("item.status = 1".to_string()),
+                    Cond::Unpublished => terms.push("item.status <> 1".to_string()),
+                    Cond::Own if self.viewer.authenticated => {
+                        terms.push(format!("item.author_id = {}::uuid", self.uid));
+                    }
+                    Cond::Own => possible = false,
                 }
-                Cond::Own => possible = false,
             }
+            if !possible {
+                continue;
+            }
+            let Some(has) = self.has(types, c.permission) else {
+                continue;
+            };
+            terms.push(has);
+            parts.push(format!("({})", terms.join(" AND ")));
         }
-        let has = has_sql(types, viewer, c.permission);
-        if !possible || has == "FALSE" {
-            continue;
+        if parts.is_empty() {
+            "FALSE".to_string()
+        } else {
+            format!("({})", parts.join(" OR "))
         }
-        terms.push(has);
-        parts.push(format!("({})", terms.join(" AND ")));
-    }
-    if parts.is_empty() {
-        "FALSE".to_string()
-    } else {
-        format!("({})", parts.join(" OR "))
     }
 }
 
@@ -508,7 +564,7 @@ fn predicate_sql(
     op: &str,
     viewer: &Viewer,
     item_types: Option<&[String]>,
-) -> Option<String> {
+) -> Option<GroupPredicate> {
     let governing = set.governing(op);
     if governing.is_empty() {
         return None;
@@ -523,35 +579,44 @@ fn predicate_sql(
         return None;
     }
 
+    let mut params = Params::default();
+    let uid = params.bind(viewer.id);
+    let mut sql = Sql {
+        viewer,
+        uid,
+        params,
+    };
     let mut parts = Vec::new();
     if !content_types.is_empty() {
+        let listed = sql.params.list(&content_types);
+        let governing_list = sql.params.list(&group_types);
         let in_group = format!(
             "FROM group_relationship gc JOIN item g ON g.id = gc.group_id {{join}}\
              WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id \
-             AND g.type = ANY({})",
-            sql_array(&group_types)
+             AND g.type IN {governing_list}"
         );
         let ungoverned = format!("NOT EXISTS (SELECT 1 {})", in_group.replace("{join}", ""));
+        let join = format!("{} ", sql.member_join("gc.group_id"));
+        let allowed_by = sql.clauses(content_clauses(op), &governing);
         let allowed = format!(
-            "EXISTS (SELECT 1 {} AND {})",
-            in_group.replace(
-                "{join}",
-                &format!("{} ", member_join("gc.group_id", viewer))
-            ),
-            clauses_sql(content_clauses(op), &governing, viewer)
+            "EXISTS (SELECT 1 {} AND {allowed_by})",
+            in_group.replace("{join}", &join)
         );
         parts.push(format!(
-            "(item.type <> ALL({}) OR {ungoverned} OR {allowed})",
-            sql_array(&content_types)
+            "(item.type NOT IN {listed} OR {ungoverned} OR {allowed})"
         ));
     }
+    let governing_list = sql.params.list(&group_types);
+    let join = sql.member_join("g.id");
+    let allowed_by = sql.clauses(group_clauses(op), &governing);
     parts.push(format!(
-        "(item.type <> ALL({}) OR EXISTS (SELECT 1 FROM item g {} WHERE g.id = item.id AND {}))",
-        sql_array(&group_types),
-        member_join("g.id", viewer),
-        clauses_sql(group_clauses(op), &governing, viewer)
+        "(item.type NOT IN {governing_list} OR EXISTS (SELECT 1 FROM item g {join} \
+         WHERE g.id = item.id AND {allowed_by}))"
     ));
-    Some(format!("({})", parts.join(" AND ")))
+    Some(GroupPredicate {
+        template: format!("({})", parts.join(" AND ")),
+        values: sql.params.values,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -719,11 +784,24 @@ impl GroupRules {
         user: &UserContext,
         item_types: Option<&[String]>,
     ) -> Result<Option<String>> {
+        Ok(self
+            .predicate_expr(op, user, item_types)
+            .await?
+            .map(|p| p.to_sql()))
+    }
+
+    /// [`Self::predicate`] with its values bound: what Gather adds.
+    pub async fn predicate_expr(
+        &self,
+        op: &str,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Result<Option<GroupPredicate>> {
         if normalize_operation(op).is_none() || bypasses(user) {
             return Ok(None);
         }
         let set = self.types().await?;
-        Ok(set.predicate_for(op, user, item_types))
+        Ok(set.predicate_expr_for(op, user, item_types))
     }
 }
 
@@ -813,13 +891,28 @@ mod tests {
     #[test]
     fn private_outsider_roles_never_reach_the_predicate() {
         let user = UserContext::authenticated(Uuid::nil(), vec![]);
-        let sql = predicate_sql(&set(), "view", &Viewer::of(&user), None).unwrap();
+        let sql = predicate_sql(&set(), "view", &Viewer::of(&user), None)
+            .unwrap()
+            .to_sql();
         assert!(!sql.contains("gm.id IS NULL AND"), "{sql}");
-        assert!(sql.contains("gm.id IS NOT NULL AND g.type = ANY(ARRAY['team']::text[])"));
+        assert!(sql.contains("gm.id IS NOT NULL AND g.type IN ('team')"), "{sql}");
     }
 
     #[test]
-    fn literals_are_quoted() {
-        assert_eq!(sql_array(&["a'b".to_string()]), "ARRAY['a''b']::text[]");
+    fn names_are_bound_values_not_sql() {
+        let mut t = GroupType::new("team", "Team", GroupVisibility::Public);
+        t.content_types.push(crate::group::GroupContentType {
+            item_type: "a'b".into(),
+            cardinality: 1,
+        });
+        let set = GroupTypeSet::new([t]);
+        let p = predicate_sql(&set, "view", &Viewer::of(&UserContext::anonymous()), None).unwrap();
+        assert!(!p.template.contains("a'b"), "{}", p.template);
+        assert!(p.values.contains(&Value::from("a'b".to_string())));
+        assert!(
+            p.to_sql().contains("a''b") || p.to_sql().contains("a\\'b"),
+            "{}",
+            p.to_sql()
+        );
     }
 }

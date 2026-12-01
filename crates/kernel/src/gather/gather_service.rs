@@ -1503,7 +1503,7 @@ impl GatherService {
                 let queried = builder_def.item_type.clone().map(|t| vec![t]);
                 items
                     .group_rules()
-                    .predicate("view", &viewer, queried.as_deref())
+                    .predicate_expr("view", &viewer, queried.as_deref())
                     .await?
             }
             _ => None,

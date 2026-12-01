@@ -553,7 +553,8 @@ fn a_site_with_no_group_types_runs_the_same_gather_sql() {
         .build(1, 10);
     let none = GroupTypeSet::default();
     let types = vec!["conference".to_string()];
-    let predicate = none.predicate_for("view", &viewer, Some(&types));
+    let predicate = none.predicate_expr_for("view", &viewer, Some(&types));
+    assert!(none.predicate_for("view", &viewer, Some(&types)).is_none());
     assert!(predicate.is_none());
     let after = GatherQueryBuilder::new(definition, LIVE_STAGE_ID)
         .with_viewer(Some(viewer))

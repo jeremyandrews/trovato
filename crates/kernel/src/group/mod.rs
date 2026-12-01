@@ -16,7 +16,8 @@ pub mod service;
 pub mod types;
 
 pub use rules::{
-    BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupRules, GroupTypeSet, bypasses,
+    BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupPredicate, GroupRules,
+    GroupTypeSet, bypasses,
 };
 pub use service::{GroupError, GroupService, GroupStats};
 pub use types::{

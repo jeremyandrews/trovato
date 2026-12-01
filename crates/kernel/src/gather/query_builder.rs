@@ -79,7 +79,7 @@ pub struct GatherQueryBuilder {
     /// [`crate::group::GroupRules::predicate`]: grouped rows the viewer may
     /// not see are never fetched. `None` when no group type governs the
     /// queried item types, which leaves the emitted SQL as it was.
-    group_predicate: Option<String>,
+    group_predicate: Option<crate::group::GroupPredicate>,
 }
 
 impl GatherQueryBuilder {
@@ -145,7 +145,7 @@ impl GatherQueryBuilder {
 
     /// Set the group access predicate (B298a), applied with the other
     /// mandatory access predicates of an item gather.
-    pub fn with_group_predicate(mut self, predicate: Option<String>) -> Self {
+    pub fn with_group_predicate(mut self, predicate: Option<crate::group::GroupPredicate>) -> Self {
         self.group_predicate = predicate;
         self
     }
@@ -340,7 +340,7 @@ impl GatherQueryBuilder {
             // Group rules (B298a): exact, not a superset. The post fetch
             // `check_access` pass applies the same rule source again.
             if let Some(predicate) = &self.group_predicate {
-                query.and_where(Expr::cust(predicate.clone()));
+                query.and_where(predicate.expr());
             }
             let Some(viewer) = &self.viewer else {
                 return;

@@ -118,40 +118,42 @@ role granting `view group` and `view content`, an insider role adding
 
 ```sql
 (
-  (item.type <> ALL(ARRAY['article']::text[])
+  (item.type NOT IN ('article')
    OR NOT EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id
                   WHERE gc.kind = 'content' AND gc.target_type = 'item'
-                    AND gc.target_id = item.id AND g.type = ANY(ARRAY['team']::text[]))
+                    AND gc.target_id = item.id AND g.type IN ('team'))
    OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id
               LEFT JOIN group_relationship gm ON gm.group_id = gc.group_id
                    AND gm.kind = 'member' AND gm.target_type = 'user'
                    AND gm.target_id = 'U'::uuid AND gm.state = 'active'
               WHERE gc.kind = 'content' AND gc.target_type = 'item' AND gc.target_id = item.id
-                AND g.type = ANY(ARRAY['team']::text[])
+                AND g.type IN ('team')
                 AND (  (item.status = 1
-                        AND ((gm.id IS NULL AND g.type = ANY(ARRAY['team']::text[]))
-                          OR (gm.id IS NOT NULL AND g.type = ANY(ARRAY['team']::text[]))))
+                        AND ((gm.id IS NULL AND g.type IN ('team'))
+                          OR (gm.id IS NOT NULL AND g.type IN ('team'))))
                     OR (item.status <> 1
                         AND (gm.id IS NOT NULL AND EXISTS (
                               SELECT 1 FROM group_membership_role r
                               WHERE r.relationship_id = gm.id
-                                AND (g.type || '/' || r.role) = ANY(ARRAY['team/editor']::text[]))))
+                                AND (g.type || '/' || r.role) IN ('team/editor'))))
                     OR (item.status <> 1 AND item.author_id = 'U'::uuid
-                        AND (gm.id IS NOT NULL AND g.type = ANY(ARRAY['team']::text[]))))))
+                        AND (gm.id IS NOT NULL AND g.type IN ('team'))))))
   AND
-  (item.type <> ALL(ARRAY['team']::text[])
+  (item.type NOT IN ('team')
    OR EXISTS (SELECT 1 FROM item g
               LEFT JOIN group_relationship gm ON gm.group_id = g.id
                    AND gm.kind = 'member' AND gm.target_type = 'user'
                    AND gm.target_id = 'U'::uuid AND gm.state = 'active'
               WHERE g.id = item.id
                 AND (item.status = 1
-                     AND ((gm.id IS NULL AND g.type = ANY(ARRAY['team']::text[]))
-                       OR (gm.id IS NOT NULL AND g.type = ANY(ARRAY['team']::text[]))))))
+                     AND ((gm.id IS NULL AND g.type IN ('team'))
+                       OR (gm.id IS NOT NULL AND g.type IN ('team'))))))
 )
 ```
 
-The first half governs grouped content, the second the group items. Every
+The first half governs grouped content, the second the group items. Gather
+binds every name and the viewer's id as query values; this is the expression
+with them written in, as `GroupService::access_predicate` returns it. Every
 list in it (the governing types, the types whose outsider or insider roles
 grant a permission, the individual roles that grant it) is computed in Rust
 from the configuration and the viewer's site roles. Nothing per membership is

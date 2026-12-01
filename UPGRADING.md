@@ -100,7 +100,7 @@ applied, so `trovato migrate` finds nothing to do.
 
 ### Groups: four new tables, two triggers, and `bypass group access`
 
-Who: every site. What changed: migration `20261218000001_create_groups`
+Who: every site. What changed: migration `20261219000101_create_groups`
 adds the group tables (`group_type`, `group_relationship`,
 `group_membership_role`, `group_stats`) and two triggers that take a deleted
 item or user out of every group. It is additive: the previous release keeps
