@@ -2007,6 +2007,44 @@ async fn previous_release_serves_on_this_schema() {
     // The previous binary on that schema.
     let templates = previous_root.join("templates");
     let statics = previous_root.join("static");
+
+    // A branch that adds a kernel migration named `_incompatible_` which the
+    // previous release does not have cannot keep that release serving: that
+    // is what the name declares (`docs/design/upgrades-and-probes.md`,
+    // "Incompatible migrations"). The rollback proof for such a branch is
+    // that the previous binary refuses to start, and says why, rather than
+    // serving on a schema it cannot write.
+    let incompatible = new_incompatible_migrations(&previous_root);
+    if !incompatible.is_empty() {
+        println!(
+            "this branch adds incompatible kernel migration(s) the previous release lacks: {}",
+            incompatible.join(", ")
+        );
+        let work = TempDir::new("rollback-incompat");
+        let out = tokio::time::timeout(
+            Duration::from_secs(120),
+            command(&previous, &url, &work)
+                .arg("serve")
+                .env("PORT", free_port().to_string())
+                .env("MIGRATE_ON_START", "true")
+                .env("TEMPLATES_DIR", &templates)
+                .env("STATIC_DIR", &statics)
+                .output(),
+        )
+        .await
+        .expect("the previous binary must exit on a newer incompatible migration")
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "previous binary exit: {}", out.status);
+        assert!(
+            stderr.contains("marked incompatible") || stdout.contains("marked incompatible"),
+            "the previous binary must say the schema is marked incompatible:\n{stderr}\n{stdout}"
+        );
+        println!("previous binary: refused the newer incompatible schema");
+        return;
+    }
+
     let mut old = Server::start(
         &previous,
         &url,
@@ -2038,6 +2076,29 @@ async fn previous_release_serves_on_this_schema() {
     assert_eq!(login.status().as_u16(), 200, "login on the previous binary");
     println!("previous binary: POST /user/login/json -> 200");
     old.stop().await;
+}
+
+/// The kernel migrations in this tree named `_incompatible_` that the
+/// previous checkout at `previous_root` does not have, by file name.
+fn new_incompatible_migrations(previous_root: &Path) -> Vec<String> {
+    let names = |root: &Path| -> Vec<String> {
+        std::fs::read_dir(root.join("crates/kernel/migrations"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let previous = names(previous_root);
+    let mut added: Vec<String> = names(&repo_root())
+        .into_iter()
+        .filter(|name| trovato_kernel::migration_rule::is_incompatible_name(name))
+        .filter(|name| !previous.contains(name))
+        .collect();
+    added.sort();
+    added
 }
 
 /// Run the web installer: an administrator, then the site name, each form
