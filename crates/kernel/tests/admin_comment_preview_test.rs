@@ -192,3 +192,100 @@ fn a_comment_body_reads_as_text_on_the_admin_pages() {
         assert_escaped_once(&delete, "the delete page");
     });
 }
+
+/// The list shows the body's text in both places it uses it, each on its own:
+/// the hidden name the row actions are labelled by, and the visible preview.
+#[test]
+fn the_list_names_and_previews_a_comment_by_its_text() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = item_type(app).await;
+
+        let name = format!("b398_{}", Uuid::now_v7().simple());
+        let cookies = app
+            .create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&app.db)
+            .await
+            .expect("find the admin");
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            for statement in [
+                "DELETE FROM comment WHERE author_id = $1",
+                "DELETE FROM user_roles WHERE user_id = $1",
+                "DELETE FROM users WHERE id = $1",
+            ] {
+                let _ = sqlx::query(statement).bind(admin_id).execute(&pool).await;
+            }
+        });
+
+        let item_id = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: item_type.clone(),
+                    title: format!("B398 item {}", Uuid::now_v7().simple()),
+                    author_id: admin_id,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("B398 comment preview test".to_string()),
+                },
+                &admin(),
+            )
+            .await
+            .expect("create item")
+            .id;
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM comment WHERE item_id = $1")
+                .bind(item_id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(format!("/item/{item_id}"))
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(item_id)
+                .execute(&pool)
+                .await;
+        });
+
+        let comment = app
+            .state
+            .comments()
+            .create(
+                CreateComment {
+                    item_id,
+                    parent_id: None,
+                    author_id: admin_id,
+                    subject: None,
+                    body: BODY.to_string(),
+                    body_format: None,
+                    status: Some(CommentStatus::Published.as_i16()),
+                },
+                &admin(),
+            )
+            .await
+            .expect("create comment");
+
+        let list = page(app, &cookies, &format!("/admin/content/comments?q={name}")).await;
+        let hidden_name = format!(r#"<span id="row-{}" hidden>{EXPECTED}</span>"#, comment.id);
+        assert!(
+            list.contains(&hidden_name),
+            "the row actions' name should be the comment's text: {hidden_name}"
+        );
+        let preview = format!(r#"<div class="comment-preview">{EXPECTED}</div>"#);
+        assert!(
+            list.contains(&preview),
+            "the visible preview should be the comment's text: {preview}"
+        );
+    });
+}

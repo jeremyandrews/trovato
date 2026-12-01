@@ -34,9 +34,11 @@
             </thead>
             <tbody>
                 {% for comment in comments %}
+                {#- The body's text, once per row: the preview and, with no subject, the name. -#}
+                {% set text = comment.body | plain_text %}
                 {#- What each row action names: the subject, else the start of the body. -#}
                 {% set name = comment.subject | default(value="") %}
-                {% if not name %}{% set name = comment.body | plain_text | truncate(length=30) %}{% endif %}
+                {% if not name %}{% set name = text | truncate(length=30) %}{% endif %}
                 {% set author = authors[comment.author_id] | default(value="") %}
                 <tr>
                     <th scope="row" class="comment-body">
@@ -46,7 +48,7 @@
                         {#- The row actions' name for a comment with no subject. -#}
                         <span id="row-{{ comment.id }}" hidden>{{ name }}</span>
                         {% endif %}
-                        <div class="comment-preview">{{ comment.body | plain_text | truncate(length=100) }}</div>
+                        <div class="comment-preview">{{ text | truncate(length=100) }}</div>
                         {% if comment.depth > 0 %}
                         <span class="comment-reply-indicator">{{ t(s="Reply (depth {depth})", depth=comment.depth) }}</span>
                         {% endif %}

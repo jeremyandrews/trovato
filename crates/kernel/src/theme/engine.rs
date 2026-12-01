@@ -2719,6 +2719,34 @@ mod tests {
         );
     }
 
+    /// Every line under `dir` that names `striptags`, as `path:line`.
+    ///
+    /// Any directory or file that cannot be read fails the caller rather than
+    /// being skipped, and a file is searched as bytes (lossily decoded), so a
+    /// template the walk cannot read or decode is never passed unchecked.
+    fn striptags_uses(dir: &std::path::Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()))
+                .path();
+            if path.is_dir() {
+                found.extend(striptags_uses(&path));
+            } else {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+                for (n, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                    if line.contains("striptags") {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// B398: no stock template uses Tera's `striptags`. It drops tags but
     /// keeps character references, and autoescape then escapes their `&`, so
     /// a stored `Tom &amp; Jerry` printed as `Tom &amp;amp; Jerry`: the
@@ -2727,45 +2755,55 @@ mod tests {
     /// `templates/` and every plugin's `templates/` are walked.
     #[test]
     fn no_stock_template_uses_striptags() {
-        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else if let Ok(text) = std::fs::read_to_string(&path) {
-                    for (n, line) in text.lines().enumerate() {
-                        if line.contains("striptags") {
-                            found.push(format!("{}:{}", path.display(), n + 1));
-                        }
-                    }
-                }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let templates = root.join("templates");
+        assert!(
+            templates.join("admin").is_dir(),
+            "the stock templates are not where this test looks"
+        );
+        let mut dirs = vec![templates];
+        let plugins = std::fs::read_dir(root.join("plugins")).expect("read plugins/");
+        for plugin in plugins {
+            let dir = plugin
+                .expect("read a plugins/ entry")
+                .path()
+                .join("templates");
+            if dir.is_dir() {
+                dirs.push(dir);
             }
         }
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut dirs = vec![root.join("templates")];
-        if let Ok(plugins) = std::fs::read_dir(root.join("plugins")) {
-            dirs.extend(plugins.flatten().map(|p| p.path().join("templates")));
-        }
-        assert!(
-            root.join("templates/admin").is_dir(),
-            "the stock templates are not where this test looks"
-        );
-
-        let mut found = Vec::new();
-        for dir in &dirs {
-            walk(dir, &mut found);
-        }
+        let found: Vec<String> = dirs.iter().flat_map(|d| striptags_uses(d)).collect();
         assert!(
             found.is_empty(),
             "`striptags` keeps character references, which autoescape then escapes \
-             twice (`&amp;` prints as `&amp;amp;`); use `plain_text` for teasers and \
+             again (`&amp;` prints as `&amp;amp;`); use `plain_text` for teasers and \
              previews instead, e.g. `{{{{ body.value | plain_text | truncate(length=200) }}}}`:\n{}",
             found.join("\n")
         );
+    }
+
+    /// The walk behind the guard finds `striptags` in a nested file that is
+    /// not valid UTF-8, and fails on a directory it cannot read rather than
+    /// passing it unchecked.
+    #[test]
+    fn the_striptags_walk_checks_what_it_cannot_decode_or_read() {
+        let dir =
+            std::env::temp_dir().join(format!("b398_striptags_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(
+            dir.join("nested/bad.html"),
+            b"\xff\xfe {{ x | striptags }}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ok.html"), "{{ x | plain_text }}\n").unwrap();
+        let found = striptags_uses(&dir);
+        let missing = std::panic::catch_unwind(|| striptags_uses(&dir.join("absent")));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("bad.html:1"), "{found:?}");
+        assert!(missing.is_err(), "an unreadable directory passed unchecked");
     }
 
     /// Render `{{ v | render_blocks | safe }}` with `v` bound to `value`.
