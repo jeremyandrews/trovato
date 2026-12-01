@@ -75,6 +75,11 @@ pub struct GatherQueryBuilder {
     /// Whether the item type's GIN over the whole copy is ready, so several
     /// equalities can be asked of it at once.
     type_gin: bool,
+    /// The group access predicate for the viewer (B298a), built by
+    /// [`crate::group::GroupRules::predicate`]: grouped rows the viewer may
+    /// not see are never fetched. `None` when no group type governs the
+    /// queried item types, which leaves the emitted SQL as it was.
+    group_predicate: Option<String>,
 }
 
 impl GatherQueryBuilder {
@@ -91,6 +96,7 @@ impl GatherQueryBuilder {
             field_kinds: HashMap::new(),
             served: HashSet::new(),
             type_gin: false,
+            group_predicate: None,
         }
     }
 
@@ -110,6 +116,7 @@ impl GatherQueryBuilder {
             field_kinds: HashMap::new(),
             served: HashSet::new(),
             type_gin: false,
+            group_predicate: None,
         }
     }
 
@@ -133,6 +140,13 @@ impl GatherQueryBuilder {
     /// mandatory predicate (Story 3.4). Applied by `build`/`build_count`.
     pub fn with_viewer(mut self, viewer: Option<UserContext>) -> Self {
         self.viewer = viewer;
+        self
+    }
+
+    /// Set the group access predicate (B298a), applied with the other
+    /// mandatory access predicates of an item gather.
+    pub fn with_group_predicate(mut self, predicate: Option<String>) -> Self {
+        self.group_predicate = predicate;
         self
     }
 
@@ -323,6 +337,11 @@ impl GatherQueryBuilder {
     /// entirely by the post-fetch pass (bounded by the over-fetch scan cap).
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
+            // Group rules (B298a): exact, not a superset. The post fetch
+            // `check_access` pass applies the same rule source again.
+            if let Some(predicate) = &self.group_predicate {
+                query.and_where(Expr::cust(predicate.clone()));
+            }
             let Some(viewer) = &self.viewer else {
                 return;
             };

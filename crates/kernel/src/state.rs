@@ -141,6 +141,9 @@ struct AppStateInner {
     /// Item service.
     items: Arc<ItemService>,
 
+    /// Groups (B298a): types, groups, content and members.
+    groups: Arc<crate::group::GroupService>,
+
     /// Category service.
     categories: Arc<CategoryService>,
 
@@ -1134,6 +1137,11 @@ impl AppState {
             Some(vector_store.clone()),
             metrics.clone(),
         ));
+        let groups = Arc::new(crate::group::GroupService::new(
+            db.clone(),
+            items.clone(),
+            content_types.clone(),
+        ));
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
 
@@ -1481,6 +1489,7 @@ impl AppState {
                 content_types,
                 record_types,
                 items,
+                groups,
                 categories,
                 gather,
                 feed_links,
@@ -1639,6 +1648,7 @@ impl AppState {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
                 }
             }
+            CacheKind::GroupTypes => self.inner.items.group_rules().clear(),
         }
     }
 
@@ -1812,6 +1822,11 @@ impl AppState {
     /// Get the item service.
     pub fn items(&self) -> &Arc<ItemService> {
         &self.inner.items
+    }
+
+    /// Get the group service (B298a).
+    pub fn groups(&self) -> &Arc<crate::group::GroupService> {
+        &self.inner.groups
     }
 
     /// Get the category service.
