@@ -1,7 +1,7 @@
 //! The group access rule (B298a): one rule source, two outputs.
 //!
-//! The same clause table ([`content_clauses`], [`group_clauses`]) and the
-//! same role resolution ([`Scope`]) answer both questions:
+//! The same clause table (`content_clauses`, `group_clauses`) and the same
+//! role resolution (`Viewer`) answer both questions:
 //!
 //! - the item check, [`GroupRules::decide`]: may this user view, update or
 //!   delete this item, as far as groups are concerned;
