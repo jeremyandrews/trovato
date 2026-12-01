@@ -469,7 +469,7 @@ sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, s
 
 ["category.anonymous.cold"]
 queries = 20
-cache_gets = 22
+cache_gets = 23
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -539,7 +539,7 @@ sql = "set local statement_timeout = ?"
 
 ["category.anonymous.warm"]
 queries = 16
-cache_gets = 22
+cache_gets = 23
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -593,7 +593,7 @@ sql = "set local statement_timeout = ?"
 
 ["category.user.cold"]
 queries = 22
-cache_gets = 23
+cache_gets = 24
 cache_misses = 15
 cache_sets = 0
 plugin_calls = 0
@@ -671,7 +671,7 @@ sql = "set local statement_timeout = ?"
 
 ["category.user.warm"]
 queries = 16
-cache_gets = 23
+cache_gets = 24
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -763,7 +763,7 @@ sql = "select * from users where id = $?"
 
 ["feed.anonymous.cold"]
 queries = 12
-cache_gets = 13
+cache_gets = 14
 cache_misses = 10
 cache_sets = 0
 plugin_calls = 0
@@ -821,7 +821,7 @@ sql = "set local statement_timeout = ?"
 
 ["feed.anonymous.warm"]
 queries = 9
-cache_gets = 13
+cache_gets = 14
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -867,7 +867,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.anonymous.cold"]
 queries = 17
-cache_gets = 19
+cache_gets = 20
 cache_misses = 13
 cache_sets = 0
 plugin_calls = 0
@@ -929,7 +929,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.anonymous.warm"]
 queries = 14
-cache_gets = 19
+cache_gets = 20
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -979,7 +979,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.user.cold"]
 queries = 19
-cache_gets = 20
+cache_gets = 21
 cache_misses = 14
 cache_sets = 0
 plugin_calls = 0
@@ -1049,7 +1049,7 @@ sql = "set local statement_timeout = ?"
 
 ["front.user.warm"]
 queries = 14
-cache_gets = 20
+cache_gets = 21
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -1382,7 +1382,7 @@ count = 1
 sql = "select * from users where id = $?"
 
 ["password_change.user.post"]
-queries = 14
+queries = 17
 cache_gets = 8
 cache_misses = 0
 cache_sets = 0
@@ -1412,7 +1412,7 @@ count = 1
 sql = "select key, value, updated from site_config"
 
 ["password_change.user.post".statements."select:site_config:897f0424"]
-count = 1
+count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
 ["password_change.user.post".statements."select:tile:cc3dd263"]
@@ -1427,12 +1427,16 @@ sql = "select plugin from user_mail_preference where user_id = $? and opted_out_
 count = 1
 sql = "select * from users where id = $?"
 
-["password_change.user.post".statements."update:users:e366785d"]
+["password_change.user.post".statements."select:users:86e95634"]
 count = 1
-sql = "update users set pass = $? from (select id, pass <> ? as had_password from users where id = $? for update) as before where users.id = before.id returning before.had_password"
+sql = "select pass from users where id = $?"
+
+["password_change.user.post".statements."update:users:ea0b3416"]
+count = 1
+sql = "update users set pass = $?, pass_changed = case when $? then users.pass_changed else now() end from (select id, pass <> ? as had_password from users where id = $? for update) as before where users.id = before.id returning before.had_password"
 
 ["registration_form.anonymous.post"]
-queries = 22
+queries = 23
 cache_gets = 3
 cache_misses = 0
 cache_sets = 0
@@ -1453,9 +1457,9 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)"
 
-["registration_form.anonymous.post".statements."insert:users:34960b78"]
+["registration_form.anonymous.post".statements."insert:users:06d838cd"]
 count = 1
-sql = "insert into users (id, name, pass, mail, is_admin, status, display_name) values ($?) returning *"
+sql = "insert into users (id, name, pass, mail, is_admin, status, display_name, pass_changed) values ($?, case when $? = ? then null else now() end) returning *"
 
 ["registration_form.anonymous.post".statements."select:access_rule:f9b8c6cf"]
 count = 3
@@ -1470,7 +1474,7 @@ count = 1
 sql = "select key, value, updated from site_config"
 
 ["registration_form.anonymous.post".statements."select:site_config:897f0424"]
-count = 5
+count = 6
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
 ["registration_form.anonymous.post".statements."select:tile:cc3dd263"]
@@ -1674,7 +1678,7 @@ count = 2
 sql = "select * from users where id = $?"
 
 ["signup.anonymous.post"]
-queries = 14
+queries = 15
 cache_gets = 0
 cache_misses = 0
 cache_sets = 0
@@ -1695,16 +1699,16 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 count = 1
 sql = "insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)"
 
-["signup.anonymous.post".statements."insert:users:34960b78"]
+["signup.anonymous.post".statements."insert:users:06d838cd"]
 count = 1
-sql = "insert into users (id, name, pass, mail, is_admin, status, display_name) values ($?) returning *"
+sql = "insert into users (id, name, pass, mail, is_admin, status, display_name, pass_changed) values ($?, case when $? = ? then null else now() end) returning *"
 
 ["signup.anonymous.post".statements."select:access_rule:f9b8c6cf"]
 count = 3
 sql = "select id, rule_type, pattern, status, created from access_rule where rule_type = $?"
 
 ["signup.anonymous.post".statements."select:site_config:897f0424"]
-count = 5
+count = 6
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
 ["signup.anonymous.post".statements."select:users:e3325f51"]

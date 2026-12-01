@@ -56,8 +56,8 @@ export and import, so nothing here assumes one region forever.
   when it can and skips it otherwise), `pg_advisory_lock` for migrations
   (session level), and ICU collations, all of which RDS for PostgreSQL 16 has.
 - Redis holds: sessions, rate limit counters, the shared cache and its
-  generations (`cache:gen`), cron locks, replay keys and the legacy
-  `email:send` list. The mail outbox and the plugin queue are in Postgres
+  generations (`cache:gen`), cron locks and replay keys. The mail outbox and
+  the plugin queue are in Postgres
   (`docs/design/mail-queue.md`, `docs/plugin-queue.md`).
 
 **Rechecked at `25e12179` for part 2:**
@@ -276,7 +276,6 @@ What Trovato loses if Redis restarts empty, and why that is acceptable:
 | Rate limit counters | Reset to zero | A minute's limits restart; no harm. |
 | Shared cache and `cache:gen` | Cold cache; every server sees the generations change and clears its own caches | Postgres answers until the cache refills; Cloudflare still serves readers. |
 | Cron locks | Released | The next run takes the lock; cron work is idempotent by design (BG10, B178). |
-| Legacy `email:send` list | Mail not yet sent from it | New mail goes through the Postgres outbox (`docs/design/mail-queue.md`), which is not in Redis. |
 
 So Redis is rebuildable: no backup is restored into it (decision 10), and its
 loss is a morning item unless writes fail with it.

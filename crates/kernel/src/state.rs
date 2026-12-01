@@ -332,6 +332,9 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        // The `full_html` sanitizer keeps a form action on this origin.
+        crate::content::set_site_origin(&config.site_url);
+
         // Load cache configuration from environment
         let cache_config = CacheConfig::from_env();
 
@@ -1188,6 +1191,9 @@ impl AppState {
         // before UserService, so it holds a OnceLock this fills, same as the
         // item-access seam above.
         gather.set_user_service(users.clone());
+        // And the file service (B337), so a row's File fields carry the URLs
+        // their files are served at.
+        gather.set_file_service(files.clone());
 
         // Only now is the install task handed both. This is the last of
         // gather's late bindings (item access, record types, users), and the
@@ -1420,7 +1426,7 @@ impl AppState {
         }
         {
             let gq = gather.clone();
-            let interval = cache_config.ttl_gather_queries;
+            let interval = gq.reload_interval();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(interval);
                 tick.tick().await; // skip immediate first tick

@@ -60,6 +60,10 @@ pub struct TileFormData {
     pub query_id: String,
     /// A `gather_query` tile's row count, as typed; blank for the default.
     pub items: String,
+    /// A `search_form` tile's visible label. Blank for "Search".
+    pub search_label: String,
+    /// A `search_form` tile's placeholder text. Blank for "Search…".
+    pub search_placeholder: String,
     /// The tile's weight in its region, as typed.
     pub weight: String,
     /// Whether the tile is active.
@@ -93,6 +97,7 @@ const TILE_CHOICES: &[(&str, &[(&str, &str)])] = &[
             ("chat", "Chat"),
             ("language_switcher", "Language switcher"),
             ("user_login", "User login"),
+            ("search_form", "Search form"),
         ],
     ),
     (
@@ -196,6 +201,8 @@ impl TileFormData {
             items: gather_tile_items(&tile.config)
                 .unwrap_or(GATHER_TILE_DEFAULT_ITEMS)
                 .to_string(),
+            search_label: config("label", ""),
+            search_placeholder: config("placeholder", ""),
             weight: tile.weight.to_string(),
             status: tile.status == 1,
             audience: tile
@@ -232,6 +239,8 @@ impl TileFormData {
             menu_name: value("menu_name"),
             query_id: value("query_id"),
             items: value("items"),
+            search_label: value("search_label"),
+            search_placeholder: value("search_placeholder"),
             weight: value("weight"),
             status: posted.get("status").is_some(),
             audience: value("audience"),
@@ -274,6 +283,10 @@ impl TileFormData {
             "gather_query" => serde_json::json!({
                 "query_id": self.query_id,
                 "items": parse_gather_tile_items(&self.items)?,
+            }),
+            "search_form" => serde_json::json!({
+                "label": self.search_label,
+                "placeholder": self.search_placeholder,
             }),
             _ => serde_json::json!({}),
         })
@@ -452,6 +465,26 @@ async fn tile_form(
                 .weight(8),
         )
         .element(
+            "search_label",
+            FormElement::textfield()
+                .title("Label")
+                .description("The visible label above the search box. \"Search\" when blank.")
+                .default_value(values.search_label.clone())
+                .prefix(group_start("search_form"))
+                .weight(9),
+        )
+        .element(
+            "search_placeholder",
+            FormElement::textfield()
+                .title("Placeholder")
+                .description(
+                    "Placeholder text shown inside the empty search box. \"Search…\" when blank.",
+                )
+                .default_value(values.search_placeholder.clone())
+                .suffix(GROUP_END)
+                .weight(10),
+        )
+        .element(
             "chat_note",
             description_group(
                 "chat",
@@ -464,7 +497,7 @@ async fn tile_form(
                     text.html("Configure AI chat", &[])
                 ),
             )
-            .weight(9),
+            .weight(11),
         )
         .element(
             "language_switcher_note",
@@ -475,7 +508,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(10),
+            .weight(12),
         )
         .element(
             "user_login_note",
@@ -486,7 +519,7 @@ async fn tile_form(
                     &[],
                 ),
             )
-            .weight(11),
+            .weight(13),
         )
         .element(
             "audience",
@@ -495,7 +528,7 @@ async fn tile_form(
                 .description("Who may see this tile, regardless of its other visibility rules.")
                 .default_value(values.audience.clone())
                 .required()
-                .weight(12),
+                .weight(14),
         )
         .element(
             "item_types",
@@ -508,21 +541,21 @@ async fn tile_form(
                 .default_value(values.item_types.clone())
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "none")
-                .weight(13),
+                .weight(15),
         )
         .element(
             "weight",
             FormElement::input("number")
                 .title("Weight")
                 .default_value(values.weight.clone())
-                .weight(14),
+                .weight(16),
         )
         .element(
             "status",
             FormElement::checkbox()
                 .title("Active")
                 .default_value(values.status)
-                .weight(15),
+                .weight(17),
         )
         .element(
             "op",

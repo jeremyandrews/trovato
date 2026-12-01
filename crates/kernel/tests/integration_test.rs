@@ -59,6 +59,10 @@ static AI_PERMISSION_LOCK: Mutex<()> = Mutex::const_new(());
 /// Tests that modify AI chat configuration in `site_config`.
 static AI_CHAT_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// Tests that run cron, which drains `plugin_queue`, and tests that count the
+/// queue's rows by status and need no drain to move them in between.
+static CRON_RUN_LOCK: Mutex<()> = Mutex::const_new(());
+
 // =============================================================================
 // Health Check Tests
 // =============================================================================
@@ -857,6 +861,7 @@ fn e2e_cron_invalid_key_rejected() {
 #[test]
 fn e2e_cron_valid_key_runs() {
     run_test(async {
+        let _cron = CRON_RUN_LOCK.lock().await;
         let app = shared_app().await;
 
         // Use the default key (tests don't set CRON_KEY env var)
@@ -896,6 +901,144 @@ fn e2e_cron_status_requires_admin() {
             "Cron status should require auth, got: {}",
             response.status()
         );
+    });
+}
+
+/// `/cron/status` reports the queues the kernel actually has: background jobs
+/// in `plugin_queue` and mail in `mail_outbox`, each counted by status. It
+/// used to report the length of two Redis lists of the v1 queue that nothing
+/// filled, so an operator read zero there whatever the real queues held.
+///
+/// The test adds a different number of rows in each of several statuses and
+/// checks that each count moved by exactly its own number, so a handler that
+/// answered constants or swapped two statuses fails. It holds the cron lock of
+/// this file, since a cron run drains the queue, and uses statuses nothing
+/// else moves: claimed jobs with a lease far in the future, dead jobs, and
+/// mail that is already failed, suppressed or cancelled.
+#[test]
+fn e2e_cron_status_reports_plugin_queue_and_mail_outbox_counts() {
+    run_test(async {
+        // A cron run in between would claim and dead-letter jobs of its own.
+        let _cron = CRON_RUN_LOCK.lock().await;
+        let app = shared_app().await;
+        let cookies = app
+            .create_and_login_admin("admin_cron_status", "password123", "cron_status@test.com")
+            .await;
+
+        async fn status_body(app: &TestApp, cookies: &str) -> Value {
+            let response = app
+                .request_with_cookies(
+                    Request::get("/cron/status").body(Body::empty()).unwrap(),
+                    cookies,
+                )
+                .await;
+            let status = response.status();
+            let body = response_json(response).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+        fn keys(v: &Value) -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("expected an object: {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        }
+        fn count(body: &Value, table: &str, status: &str) -> u64 {
+            body[table][status]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{table}.{status} must be a count: {body}"))
+        }
+
+        let before = status_body(app, &cookies).await;
+        // Exactly these keys: the v1 queue's `queue_lengths` is gone.
+        assert_eq!(
+            keys(&before),
+            ["last_run", "mail_outbox", "plugin_queue"],
+            "{before}"
+        );
+        assert_eq!(
+            keys(&before["plugin_queue"]),
+            ["claimed", "dead", "ready"],
+            "{before}"
+        );
+        assert_eq!(
+            keys(&before["mail_outbox"]),
+            [
+                "cancelled",
+                "failed",
+                "queued",
+                "sending",
+                "sent",
+                "suppressed"
+            ],
+            "{before}"
+        );
+
+        let marker = format!("cron_status_{}", uuid::Uuid::new_v4().simple());
+        let pool = app.db.clone();
+        let cleanup_marker = marker.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM plugin_queue WHERE queue_name = $1")
+                .bind(&cleanup_marker)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM mail_outbox WHERE category = $1")
+                .bind(&cleanup_marker)
+                .execute(&pool)
+                .await;
+        });
+
+        let far = Utc::now().timestamp() + 86_400;
+        for (status, n) in [("claimed", 2), ("dead", 3)] {
+            for _ in 0..n {
+                sqlx::query(
+                    "INSERT INTO plugin_queue \
+                     (plugin_name, queue_name, payload, created_at, status, locked_until) \
+                     VALUES ('cron_status_fixture', $1, '{}'::jsonb, $2, $3, $4)",
+                )
+                .bind(&marker)
+                .bind(Utc::now().timestamp())
+                .bind(status)
+                .bind(far)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
+        }
+        for (status, n) in [("failed", 4), ("suppressed", 5), ("cancelled", 6)] {
+            for _ in 0..n {
+                sqlx::query(
+                    "INSERT INTO mail_outbox \
+                     (tenant_id, kind, category, recipient, subject, status, finished_at) \
+                     VALUES ($1, 'transactional', $2, 'nobody@example.invalid', 'fixture', $3, now())",
+                )
+                .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+                .bind(&marker)
+                .bind(status)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
+        }
+
+        let after = status_body(app, &cookies).await;
+        for (table, status, added) in [
+            ("plugin_queue", "claimed", 2),
+            ("plugin_queue", "dead", 3),
+            ("mail_outbox", "failed", 4),
+            ("mail_outbox", "suppressed", 5),
+            ("mail_outbox", "cancelled", 6),
+        ] {
+            assert_eq!(
+                count(&after, table, status),
+                count(&before, table, status) + added,
+                "{table}.{status} must count the {added} rows added: before {before}, after {after}"
+            );
+        }
     });
 }
 
