@@ -541,7 +541,7 @@ fn b83c_the_field_list_and_field_forms_are_pipeline_forms() {
         let delete = format!("{list}/field_alpha/delete");
         assert!(
             html.contains(&format!(
-                r#"<a class="link-button link-button--danger" href="{delete}">Delete Alpha</a>"#
+                r#"<a id="act-delete-field_alpha" aria-labelledby="act-delete-field_alpha row-field_alpha" class="link-button link-button--danger" href="{delete}">Delete</a>"#
             )),
             "each row links to its delete confirmation"
         );

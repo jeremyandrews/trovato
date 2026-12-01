@@ -237,9 +237,9 @@
     - group "Embed when saved":
       - text: Embed when saved
       - paragraph: "By default an item's embedding, which similarity search and related content use, is made from the queue after the item is saved, so saving never waits on the AI provider. Tick a type to make its embedding while the item is saved instead: the save takes longer, and the item is normally findable by similarity at once; if that embed fails it is not retried until a backfill. This only matters on a site with an embedding provider (Extend > AI providers) and pgvector."
-      - checkbox "Basic Page (page)" [checked]
+      - checkbox "Basic Page (page)"
       - text: Basic Page (page)
-      - checkbox "Blog Post (blog)" [checked]
+      - checkbox "Blog Post (blog)"
       - text: Blog Post (blog)
       - checkbox "Media (media)"
       - text: Media (media)

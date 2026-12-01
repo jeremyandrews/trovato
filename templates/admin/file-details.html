@@ -1,4 +1,5 @@
 {% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
 
 {% block page_title %}{{ t(s="File: {name}", name=file.filename) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="An uploaded file: its details, its alternative text if it is an image, and where it is served from.") }}</p>{% endblock page_intro %}
@@ -41,18 +42,14 @@
 
         <dt>{{ t(s="Status") }}</dt>
         <dd>
-            {% if file.status == "Permanent" %}
-            <span class="status status--permanent">{{ t(s="Permanent") }}</span>
-            {% else %}
-            <span class="status status--temporary">{{ t(s="Temporary") }}</span>
-            {% endif %}
+            {{ list::status(label=t(s=file_state.label), kind=file_state.kind) }}
         </dd>
 
         <dt>{{ t(s="Uploaded") }}</dt>
-        <dd>{{ file.created | date(format="%Y-%m-%d %H:%M:%S") }}</dd>
+        <dd>{{ admin_time(ts=file.created, seconds=true) }}</dd>
 
         <dt>{{ t(s="Changed") }}</dt>
-        <dd>{{ file.changed | date(format="%Y-%m-%d %H:%M:%S") }}</dd>
+        <dd>{{ admin_time(ts=file.changed, seconds=true) }}</dd>
     </dl>
 
     <div class="form-actions">

@@ -18,6 +18,43 @@
 </div>
 {% endmacro empty %}
 
+{#- Row actions (docs/admin/design.md, "Table pattern"). A row action shows
+    only its verb ("Edit"), and its accessible name is that verb followed by
+    the row's name ("Edit About us"): `aria-labelledby` names the action's own
+    element first, then the element holding only the row's name. So a
+    sighted reader scans a short column, and a screen reader's list of links
+    is still never a column of identical "Edit"s.
+
+    `id` is `act-{verb}-{key}` and `row_id` is `row-{key}`: `{verb}` a fixed
+    English slug and `{key}` the row's database id (or machine name), never
+    text a person typed, because `aria-labelledby` splits on spaces. `text`
+    arrives translated (`ctx="row action"`); these macros call no `t`.
+
+    An address is escaped and then has its `/` put back (`escape`,
+    `replace`, `safe`): a slash is harmless inside a quoted attribute, and the
+    markup then reads as a hand-written link does. -#}
+
+{#- A row action that is a link. -#}
+{% macro row_action(href, text, id, row_id) %}<a id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" href="{{ href | escape | replace(from="&#x2F;", to="/") | safe }}">{{ text }}</a>{% endmacro row_action %}
+
+{#- A row's Delete: a link to the page that names what will be deleted and
+    asks first (the handler's GET), named as `row_action` names a link. -#}
+{% macro delete_link(href, text, id, row_id) %}<a id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" class="link-button link-button--danger" href="{{ href | escape | replace(from="&#x2F;", to="/") | safe }}">{{ text }}</a>{% endmacro delete_link %}
+
+{#- A row action that posts at once, without asking first (Approve, Enable,
+    Clone): a button that submits the page's pipeline form `form` through
+    its `form` attribute, so no form sits in the table. `formaction` sends it
+    to the row's own address; `name` and `value`, when given, say which row
+    to a form with one address. Named as `row_action` names a link. -#}
+{% macro row_button(form, text, id, row_id, formaction="", name="", value="", btn_class="link-button") %}<button type="submit" form="{{ form }}"{% if formaction %} formaction="{{ formaction | escape | replace(from="&#x2F;", to="/") | safe }}"{% endif %}{% if name %} name="{{ name }}" value="{{ value }}"{% endif %} id="{{ id }}" aria-labelledby="{{ id }} {{ row_id }}" class="{{ btn_class }}">{{ text }}</button>{% endmacro row_button %}
+
+{#- A row's state, as one quiet pill (docs/admin/design.md, "Icons and
+    status"). `label` arrives translated; `kind` is the state's
+    `admin_list::StatusKind` (`problem`, `attention` or `done`), set by
+    `ListState::kind()` and nowhere else. The word carries the meaning; the
+    colour only repeats it. -#}
+{% macro status(label, kind) %}<span class="list-status list-status--{{ kind }}">{{ label }}</span>{% endmacro status %}
+
 {#- The listing pattern (docs/admin/design.md section 9). A handler gives its
     template `list`, a routes::admin_list::ListView; these draw the parts that
     are the same on every listing. Everything is a GET form or a link, so it

@@ -247,7 +247,7 @@ fn a_delete_asks_on_its_own_page_before_it_deletes() {
         .await;
         assert!(
             page.contains(&format!(
-                r#"<a class="link-button link-button--danger" href="/admin/content/{id}/delete">Delete {title}</a>"#
+                r#"<a id="act-delete-{id}" aria-labelledby="act-delete-{id} row-{id}" class="link-button link-button--danger" href="/admin/content/{id}/delete">Delete</a>"#
             )),
             "the row's Delete is a link to the delete page"
         );
@@ -583,8 +583,10 @@ fn the_content_listings_filter_through_pipeline_get_forms() {
     run_test(async {
         let app = shared_app().await;
         // The comment listing is a route of the comments plugin, which a
-        // fresh database does not enable. This test relied on a target that
-        // ran before it in the same database having enabled it (B371).
+        // fresh database does not enable, and it reads tables that exist only
+        // once the plugin's migrations have run. Switch both on here rather
+        // than rely on a target that ran before it in the same database.
+        common::ensure_plugin_tables(app, "trovato_comments");
         app.ensure_plugin_enabled("trovato_comments").await;
         let cookies = admin(app, "b83cpr5content").await;
 
