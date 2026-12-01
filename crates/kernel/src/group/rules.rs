@@ -895,7 +895,10 @@ mod tests {
             .unwrap()
             .to_sql();
         assert!(!sql.contains("gm.id IS NULL AND"), "{sql}");
-        assert!(sql.contains("gm.id IS NOT NULL AND g.type IN ('team')"), "{sql}");
+        assert!(
+            sql.contains("gm.id IS NOT NULL AND g.type IN ('team')"),
+            "{sql}"
+        );
     }
 
     #[test]
