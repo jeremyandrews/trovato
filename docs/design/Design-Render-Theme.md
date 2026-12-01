@@ -550,7 +550,7 @@ The theme layer is deliberately simple. Omitted: render arrays with `#weight` or
 
 ## 10. The Form API
 
-You never write raw HTML forms. You define a form as a nested array, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state.
+You never write raw HTML forms. You define a form as a `Form` struct whose elements are a map of names to `FormElement` values, which can themselves hold child elements, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state.
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]

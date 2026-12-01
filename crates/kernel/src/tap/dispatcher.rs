@@ -687,6 +687,23 @@ mod tests {
               (i64.const 11))))
     "#;
 
+    /// A plugin that increments a mutable WASM global by one on every call and
+    /// writes the new value out as a single ASCII digit. If the Kernel reused
+    /// one `Store`/`Instance` across calls to the same plugin, the second call
+    /// would observe the first call's increment and return "2"; a fresh
+    /// instance per call always starts the global back at 0 and returns "1".
+    const GLOBAL_COUNTER_WAT: &str = r#"
+        (module
+          (global $counter (mut i32) (i32.const 0))
+          (memory (export "memory") 1)
+          (func (export "run") (param i32 i32) (result i64)
+            (global.set $counter (i32.add (global.get $counter) (i32.const 1)))
+            (i32.store8 (i32.const 1024) (i32.add (i32.const 48) (global.get $counter)))
+            (i64.or
+              (i64.shl (i64.const 1024) (i64.const 32))
+              (i64.const 1))))
+    "#;
+
     /// Build a `PluginConfig` with `default` pool sizing (64 MiB slab) but the
     /// given per-`Store` limiter overrides, so a low cap provably exercises the
     /// limiter's error path rather than the allocator's opaque failure.
@@ -860,6 +877,48 @@ mod tests {
         assert_eq!(
             br.expect("benign concurrent call must succeed unaffected"),
             "{\"ok\":true}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wasm_globals_do_not_persist_across_calls_to_the_same_plugin() {
+        // Regression pin for the design docs' "fresh Store per call" claim:
+        // two calls to the same plugin, even back to back with no other call
+        // in between, must each see the plugin's globals at their initial
+        // value rather than carrying state from the previous call.
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+        let plugin = load_wat_plugin(&mut runtime, "global_counter", GLOBAL_COUNTER_WAT);
+
+        let first = instantiate_and_call_export(
+            &runtime,
+            &plugin,
+            "run",
+            "{}",
+            RequestState::default(),
+            10,
+            std::time::Duration::from_secs(crate::plugin::limits::REQUEST_WALLCLOCK_CEILING_SECS),
+        )
+        .await
+        .expect("first call must succeed");
+        let second = instantiate_and_call_export(
+            &runtime,
+            &plugin,
+            "run",
+            "{}",
+            RequestState::default(),
+            10,
+            std::time::Duration::from_secs(crate::plugin::limits::REQUEST_WALLCLOCK_CEILING_SECS),
+        )
+        .await
+        .expect("second call must succeed");
+
+        assert_eq!(
+            first, "1",
+            "first call must see the global at its initial value"
+        );
+        assert_eq!(
+            second, "1",
+            "second call must not observe the first call's increment to the global"
         );
     }
 

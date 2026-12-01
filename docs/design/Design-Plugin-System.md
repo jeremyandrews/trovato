@@ -226,13 +226,14 @@ A plugin only exports ONE variant — whichever its code uses. The routing works
 3. **At dispatch time:** The Kernel checks the recorded `data_mode` and calls the corresponding export name.
 4. **On mismatch:** If `.info.toml` says `"handle"` but the plugin doesn't export `tap-item-view`, wasmtime returns a `MissingExport` error at first invocation. This is caught as a `PluginError` and logged. The fix is to align `.info.toml` with the function signature.
 
-### Store Reuse Within a Request
+### Store Lifecycle
 
-The `RequestState` keys stores by plugin name (see `get_or_create_store` above). This means:
+The Kernel instantiates a plugin's module fresh for every tap call: a new `Store` and a new `Instance` each time, even when the same plugin handles two different taps (e.g., `tap_item_view` and `tap_menu`) in the same request. This means:
 
-- **Within a single request**, if the same plugin handles two different taps (e.g., `tap_item_view` and `tap_menu`), the same `Store` and `Instance` are reused. The plugin's WASM linear memory persists across tap calls within that request. Plugins can use global variables for per-request state that persists across tap calls within a request.
-- **Between requests**, Stores are dropped and returned to the pool. No state carries over. Every request starts clean.
-- **Between plugins**, Stores are separate. Plugin A cannot access Plugin B's WASM memory. Communication between plugins uses host functions (`invoke_plugin`) or shared database state.
+- **Within a single request**, a plugin's WASM linear memory does not carry over from one tap call to the next. Global variables are reset to their initial state on every call; they cannot hold per-request state across calls.
+- **Between requests**, nothing carries over either. Every call starts clean.
+- **Between plugins**, instances are always separate. Plugin A cannot access Plugin B's WASM memory. Communication between plugins uses host functions (`invoke_plugin`) or shared database state.
+- A plugin that needs data to survive across calls must store it outside its own memory, for example in the database or through a host function, since the Kernel does not keep that memory around for it.
 
 ### Stage Context in Tap Invocations
 

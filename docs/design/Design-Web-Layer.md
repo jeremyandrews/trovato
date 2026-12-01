@@ -71,7 +71,7 @@ The profiler logs detailed JSON traces for slow requests, including breakdown of
 
 ### Route Setup
 
-Trovato has two kinds of routes: system routes (login, admin pages) and content routes (anything handled by a plugin's `tap_menu`). Static routes handle the first kind, with a fallback handler for the second:
+Trovato has two kinds of routes: static routes registered directly in the router, and dynamic routes that a plugin registers through `tap_menu`. System pages (login, admin) and the kernel's own built-in item operations (view, add, edit, revisions) are static routes. A plugin that wants a path pattern outside those built-ins registers it through `tap_menu`, and the fallback handler matches those at request time:
 
 ```rust
 use axum::{Router, routing::{get, post}};
@@ -264,7 +264,7 @@ pub async fn session_layer(redis_url: &str) -> SessionManagerLayer<RedisStore> {
 }
 ```
 
-The session cookie is HttpOnly (no JavaScript access), Secure (HTTPS only), and SameSite=Strict. This eliminates most session hijacking vectors.
+The session cookie is always HttpOnly, so JavaScript cannot read it. Secure and SameSite are configurable; by default the cookie is Secure (HTTPS only) and SameSite=Strict, which together eliminate most session hijacking vectors, but an operator who relaxes either setting gives up that protection.
 
 ### Stage Awareness
 

@@ -2,53 +2,21 @@
 
 **Status:** Design complete
 **Date:** 2026-02-22
-**Context:** Informed by lessons from existing CMS AI module ecosystems, adapted to Trovato's WASM plugin architecture, tap system, and existing concepts.
+**Context:** Trovato's own design for AI integration, building on the WASM plugin architecture, tap system, and existing concepts.
 
 ---
 
-## Lessons from an Existing AI Module Ecosystem
+## Design Goals
 
-A widely used CMS AI module ecosystem is built around a **provider abstraction layer** that normalizes access to dozens of AI services through a unified API. The key pieces:
+A Trovato AI plugin integrates directly with the pieces that already exist, rather than adding a parallel system of its own:
 
-1. **AI Core** -- Provider plugin system. Each provider (OpenAI, Anthropic, Ollama, etc.) implements a standard interface for one or more "operation types" (chat, embeddings, text-to-image, speech-to-text, text-to-speech, moderation). Site builders pick a default provider per operation type. Swapping providers doesn't break site logic.
+- **Taps are the automator system.** `tap_item_presave` already fires before save. An AI-powered tap that enriches content before save is the automator; no separate abstraction is needed.
+- **Host functions are the provider interface.** An `ai_request()` host function is the provider abstraction: one function, multiple backends, and the kernel routes to the right provider.
+- **Gather is already the query engine.** RAG context retrieval integrates with Gather rather than a parallel search system.
+- **The permission system already exists.** `tap_item_access` and role-based permissions handle who can use AI features.
+- **Rate limiting already exists.** Tower middleware for the REST API handles rate limiting, and AI endpoints get the same treatment.
 
-2. **Key module** -- Centralized, secure API key storage. Keys stored in files, env vars, or external vaults. Providers reference keys by name, never by value in config.
-
-3. **AI Automators** -- Field-level AI integration. An automator links a prompt + source field to a target field. On entity save, the automator runs the prompt through the configured provider and populates the target. Automators can be chained (output of one feeds the next). This is the workhorse -- content summarization, taxonomy suggestion, alt-text generation, translation, tone adjustment.
-
-4. **AI Assistant API + Chatbot** -- Conversational interface. An assistant has a system prompt and a set of "actions" (plugin-based). The LLM decides which actions to invoke based on user input. The chatbot is a thin frontend; the assistant API is the orchestration layer.
-
-5. **AI Search** -- Embeddings + vector database integration via Search API. Content chunked, embedded, stored in Milvus/Pinecone/Qdrant. Enables semantic search and RAG (Retrieval-Augmented Generation) for chatbot context.
-
-6. **AI CKEditor** -- Inline AI in the rich text editor. Rewrite, translate, summarize, expand, adjust tone -- all without leaving the editor.
-
-7. **AI Content** -- Assistive tools for content editing: taxonomy suggestions, moderation checks, automatic alt-text, tone adjustment.
-
-8. **AI Validations** -- LLM-powered field validation rules.
-
-### What's Good
-
-- Provider abstraction is the right core idea. Nobody wants vendor lock-in.
-- Automators on fields are clever. They make AI invisible -- content just gets better as you save it.
-- Chaining automators creates complex workflows from simple pieces.
-- Search API integration for embeddings/RAG is well-thought-out.
-- Key module as a separate dependency is clean separation of concerns.
-
-### What's Overengineered (for Trovato's Purposes)
-
-- The sheer number of sub-modules (AI Automators, AI Search, AI Assistants API, AI Chatbot, AI CKEditor, AI Content, AI Validations, AI External Moderation, AI Agents, AI Agents Explorer, AI Agents Modeler API...) is module sprawl. Many do one small thing.
-- The "AI Agents" layer on top of "AI Assistants" on top of "AI Core" is three levels of abstraction where Trovato can do it in one.
-- An Event-Condition-Action workflow engine as a separate concept has no Trovato equivalent, and honestly, the tap system is cleaner.
-
-### The Trovato Opportunity
-
-Trovato's WASM plugin architecture, tap system, and host functions give us a natural integration surface that a module-based system has to bolt on. A Trovato AI plugin can be simpler, more integrated, and more powerful because:
-
-- **Taps are the automator system.** `tap_item_presave` already fires before save. An AI-powered tap that enriches content before save IS the automator, without a separate "automator" abstraction.
-- **Host functions are the provider interface.** An `ai_request()` host function is a provider abstraction: one function, multiple backends, and the kernel routes to the right provider.
-- **Gather is already the query engine.** RAG context retrieval can integrate with Gather rather than requiring a parallel "AI Search" module.
-- **The permission system already exists.** `tap_item_access` and role-based permissions handle who can use AI features -- no separate "AI governance" layer needed.
-- **Rate limiting already exists.** Tower middleware for the REST API handles rate limiting. AI endpoints get the same treatment.
+The design favors a small number of coherent pieces over many single-purpose ones: a kernel-level AI Core for provider access and keys, and one WASM plugin for the user-facing features (content enrichment, editor assistance, chat).
 
 ---
 
@@ -262,7 +230,7 @@ Actions are declared as an enum in the plugin and described to the LLM via funct
 Under Configuration > AI:
 
 - **Providers:** Add/edit/remove AI providers. Select API key from key store. Set default models per operation type. Test connection.
-- **Field Rules:** Configure per-field AI operations (the automator equivalent). Visual list showing item_type > field > operation > prompt > target. Drag to reorder.
+- **Field Rules:** Configure per-field AI operations. Visual list showing item_type > field > operation > prompt > target. Drag to reorder.
 - **Chat Settings:** System prompt, RAG configuration (which Item types to include, which fields to embed), conversation depth, available actions.
 - **Usage & Logs:** Token usage over time, per-provider costs, request log with latency/model/plugin/user. Gander integration for profiling.
 - **Rate Limits:** Per-role AI rate limits (separate from REST API rate limits, though using the same Tower middleware).

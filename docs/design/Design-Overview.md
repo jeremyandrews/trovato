@@ -112,9 +112,9 @@ This design is split into focused documents for easier navigation:
 - [Web Layer & Sessions](Design-Web-Layer.md) — HTTP routing, middleware, sessions, authentication (Sections 1-2)
 - [Plugin & Tap System](Design-Plugin-System.md) — WASM plugin loading, tap dispatch, SDK (Sections 3-4)
 - [Render Tree & Forms](Design-Render-Theme.md) — JSON render pipeline, Form API (Sections 5, 10)
-- [Content Model](Design-Content-Model.md) — Items, fields, stages, revisions, categories (Sections 6-8)
+- [Content Model](Design-Content-Model.md): items, fields, stages, revisions, categories (Sections 6-8)
 - [Gather Query Engine](Design-Query-Engine.md) — Dynamic query builder (Section 9)
 - [Infrastructure](Design-Infrastructure.md) — Files, cron, search, caching, error handling (Sections 11-15)
 - [Project Meta](Design-Project-Meta.md) — Benchmarks, migration, project structure, dependencies, roadmap, decisions, gaps (Sections 16-23)
 - [Plugin SDK Spec](Design-Plugin-SDK.md) — Types, macros, host functions, WIT interface, mutation model, complete examples
-- [Terminology](Terminology.md) — A glossary of Trovato's terms
+- [Terminology](Terminology.md): a glossary of Trovato's terms

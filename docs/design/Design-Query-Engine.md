@@ -8,7 +8,7 @@
 
 ### What Gather Actually Does
 
-Gather is a query engine that lets you build database queries through a UI. Under the hood, it's a SQL query builder that starts with a base table, adds SELECT columns, WHERE clauses, ORDER BY, JOINs, contextual filters from the URL, LIMIT/OFFSET, then passes results through a style plugin for rendering.
+Gather is a query engine that lets you build database queries through a UI. Under the hood, it's a SQL query builder that starts with a base table, adds SELECT columns, WHERE clauses, ORDER BY, JOINs, contextual filters from the URL, LIMIT/OFFSET, then renders the rows through a Tera template chosen by query id or display format, falling back to plain HTML if no template matches.
 
 We use SeaQuery because it builds SQL as an AST rather than string concatenation — safe and dialect-agnostic.
 

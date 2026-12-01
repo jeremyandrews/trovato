@@ -175,7 +175,7 @@ The 40-55 week range gets you a working system that proves the architecture. It 
 | Inter-plugin `invoke_plugin` | Edge-case escape hatch. Most communication via taps + shared DB. | Low — remove the host function if unused. |
 | UUIDv7 for all entity IDs | Eliminates enumeration attacks, enables safe stage merging, follows Sitter precedent. Time-sortable (unlike v4) preserves B-tree index locality. | High — changes every table schema and struct. |
 | Stage as staging replacement | Single instance serves both staging and production. Edit in stages, preview safely, publish atomically. Eliminates staging environment overhead. | High — stage_id column on items, stage_deletion table, stage-scoped cache/queries. |
-| `is_admin` boolean | An explicit admin flag rather than a magic user id. Survives UUID migration, is self-documenting. | Low — single column change. |
+| `is_admin` boolean | An explicit admin flag rather than a magic user id. Survives UUID migration, is self-documenting. | Low. Single column change. |
 
 ### Decisions Evaluated and Rejected
 
@@ -213,20 +213,15 @@ The WIT interface defines how the Kernel talks to plugins, but not how plugins t
 
 **Resolution:** `invoke_plugin` host function in the WIT interface, routed through the `RequestState` using the same per-request store pool. The SDK spec (§6) includes the `plugin-api` interface with `invoke` and `plugin-exists` functions. See [Plugin System §5](Design-Plugin-System.md). Implemented in Phase 4. Most inter-plugin communication happens through taps and shared DB state already; `invoke_plugin` handles the edge cases.
 
-### Access Control on Items: Only Permission-Based
+### Access Control on Items
 
-**Phase: 3 — OPEN, needs design work**
+**Phase: 3 — RESOLVED**
 
-The permission system checks `user_has_permission(state, user, "access content")` but there's no item-level access control. No tap lets a plugin grant or deny access per item. Without this, you can't build "users can only edit their own content" or "unpublished content is only visible to admins."
+The permission system checks `user_has_permission(state, user, "access content")`, which is role-based only and cannot by itself express "users can only edit their own content" or "unpublished content is only visible to admins."
 
-**What's needed:** Design the access check flow and grant/deny aggregation model during Phase 3 (content CRUD). Specifically:
+**Resolution:** `tap_item_access` is part of the WIT interface exports. The SDK spec §3 defines `AccessResult` as `{Neutral, Grant, Deny}`. `check_access` dispatches `tap_item_access` and aggregates the results: an explicit `Deny` from any plugin wins; otherwise a `Grant` from any plugin allows access; if every plugin returns `Neutral`, the role-based permission check decides. `check_access` gates every item load and view, so a plugin that implements this tap controls access for every item of the types it cares about. The blog plugin demonstrates this with an "edit own content" access check.
 
-1. Add `tap_item_access` to the WIT interface exports (the SDK spec §3 already defines `AccessResult` as `{Neutral, Allow, Deny}`)
-2. Define the aggregation rule: any `Grant` grants access unless there's an explicit `Deny`. `Neutral` defers to the next plugin. If all return `Neutral`, fall back to the role-based permission check.
-3. Wire `tap_item_access` into `item_load` and `item_view` handlers so every item load respects per-item grants.
-4. The blog and page reference plugins should demonstrate basic "edit own content" access logic.
-
-**Decision criterion:** After Phase 3, a non-admin user can create content and edit only their own items. Unpublished items are invisible to users without the `view unpublished content` permission.
+**Decision criterion:** A non-admin user can create content and edit only their own items. Unpublished items are invisible to users without the `view unpublished content` permission.
 
 ### Gather Exposed Filters: Not Designed
 

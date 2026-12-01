@@ -141,12 +141,12 @@ The bundle contains no `eval` and no inline `<script>`. It does write inline
 `style=` attributes.
 
 **How sites get the bundle.** The WordPress, Node and Python packages each commit
-a copy. The Laravel package, and at least one other binding, read it from
+a copy. The Laravel package, and the GPL-licensed binding, read it from
 scolta-php in `vendor/` and deploy it at run time (`scolta-core/ASSETS.md`).
 
-**Lessons from an existing binding close to Trovato's shape.**
+**Lessons from the GPL-licensed binding, close to Trovato's shape.**
 
-- One binding queues an incremental rebuild on content writes, processed by an
+- It queues an incremental rebuild on content writes, processed by an
   external worker command.
 - Its AI routes require an explicit permission, and are flood limited per IP
   and site-wide.
@@ -155,7 +155,7 @@ scolta-php in `vendor/` and deploy it at run time (`scolta-core/ASSETS.md`).
   with access checks disabled and decides what is indexed by published status
   alone. It renders the body as anonymous but takes the title and mapped
   fields straight from storage, and it never consults the host system's own
-  access grants. Its README says so.
+  access grants. Its README says so (`README.md:429`).
 
 Trovato should not copy that gatherer. Its own `indexable_documents` is already
 stricter.
@@ -276,7 +276,8 @@ Scolta never decides what that is.**
 - **Scolta reads the index; it never writes it.** Under D, no Scolta code runs
   server side except pure functions over a query and its text. The browser
   bundle can only fetch files the kernel already chose to publish. That is the
-  difference from a binding whose gatherer decides by status alone.
+  difference from the GPL-licensed binding, whose gatherer decides by status
+  alone.
 - **No per-role indexes.** A static index cannot be partly private. Pagefind
   fetches chunks with plain GETs, so a role index would need authenticated
   serving of every chunk, a second build per role, and invalidation on every
@@ -431,6 +432,7 @@ The demo repositories were read for their README only.
 | Repository | Commit |
 |---|---|
 | scolta-core | `8b3a8f6c3ab6ed25daa35eee36ab168a696778e4` |
+| the GPL-licensed binding | `476497ba7e44c41d12390aa092a20e4457665341` |
 | scolta-php | `c11f6a32e29092e398c53752ec0dc6c3b0af9354` |
 | scolta-wp | `17760f53dd7add188933961ecaf874d1da577eda` |
 | scolta-laravel | `3a0aa7c8e7e89a6282783deb84bfe7f340e184f6` |

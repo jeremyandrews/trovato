@@ -5,6 +5,7 @@ A plain glossary of Trovato's own terms.
 | Term | Definition |
 |------|------------|
 | Item | A piece of content. Every item has a type and can carry extra fields. |
+| Item revision | A saved past version of an item's fields, kept so edits can be compared or reverted. |
 | Item type | The schema for a kind of item: which fields it carries and how they behave. |
 | Field | A named, typed piece of data attached to an item or another record. |
 | Gather | The query engine that lets you build database queries through a UI. |
@@ -13,8 +14,11 @@ A plain glossary of Trovato's own terms.
 | Tile | A renderable content region that can be placed in a Slot. |
 | Slot | A layout region in a theme where Tiles are placed. |
 | Category / Tag | Hierarchical and flat classification for items. |
+| Category hierarchy | The parent/child relationships between Categories that give a vocabulary its tree structure. |
 | Record | A row-based content abstraction a plugin declares for its own data, distinct from items. |
 | Stage | A content staging environment, such as live, draft or campaign. |
+| Stage association | The record tying a staged config or content change to the Stage it was made in. |
+| Stage deletion | A record that an entity is deleted within a Stage, taking effect only when that Stage is published. |
 | User | An account that can sign in and hold permissions. |
 | Permission | A named capability that a role or user can be granted. |
 | Menu | A registry of navigation links. |

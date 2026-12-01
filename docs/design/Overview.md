@@ -55,7 +55,7 @@ See [Phases](Phases.md) for the development roadmap.
 - [Web Layer & Sessions](Design-Web-Layer.md) — HTTP routing, middleware, sessions, authentication
 - [Plugin & Tap System](Design-Plugin-System.md) — WASM plugin loading, tap dispatch, SDK
 - [Render Tree & Forms](Design-Render-Theme.md) — JSON render pipeline, Form API
-- [Content Model](Design-Content-Model.md) — Items, fields, stages, revisions, categories
+- [Content Model](Design-Content-Model.md): items, fields, stages, revisions, categories
 - [Gather Query Engine](Design-Query-Engine.md) — Dynamic query builder
 - [Infrastructure](Design-Infrastructure.md) — Files, cron, search, caching, error handling
 - [Project Meta](Design-Project-Meta.md) — Benchmarks, migration, structure, deps, roadmap, decisions, gaps
@@ -70,7 +70,7 @@ See [Phases](Phases.md) for the development roadmap.
 - [Bottega needs](bottega-needs.md) — A multi-author, multi-blog host checked against `main`: what is present, what is missing, what blocks launch
 
 **Reference:**
-- [Terminology](Terminology.md) — A glossary of Trovato's terms
+- [Terminology](Terminology.md): a glossary of Trovato's terms
 
 ## Open Questions / Gaps (from Section 22)
 
