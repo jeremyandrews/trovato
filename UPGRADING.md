@@ -443,6 +443,47 @@ in the log, and the page keeps its link and card.
 **How to find out.** `grep -rn "AdminNavDefinition {" plugins/*/src` in an
 out of tree plugin finds both kinds.
 
+### The Redis v1 queue is gone, and `/cron/status` changed shape
+
+**Who is affected:** anyone who reads `/cron/status`, or who looks after the
+site's Redis.
+
+**What changed.** The kernel no longer has a Redis backed job queue. Every
+cron run used to pop from two Redis lists, `queue:email:send` and
+`queue:search:reindex`; nothing in the kernel or its plugins has written to
+either since mail moved to the outbox. Cron no longer reads them, and the
+`process_queues` entry is gone from the cron report's task list. Background
+jobs are in the `plugin_queue` table and mail in `mail_outbox`, as before.
+
+The two keys can be deleted. On each site's Redis database:
+
+```sh
+redis-cli -u "$REDIS_URL" DEL queue:email:send queue:search:reindex
+```
+
+Nothing else in Redis changes: sessions, rate limits, the cache and cron
+locks stay where they are.
+
+**API change: `/cron/status`.** The response lost `queue_lengths` (the
+lengths of those two lists, which nothing has filled since the mail outbox
+landed) and gained
+the counts of the two real queues, each by status:
+
+```json
+{
+  "last_run": { "timestamp": 1764600000, "hostname": "web-1", "result": "...", "time_ago": "3 minutes ago" },
+  "plugin_queue": { "ready": 0, "claimed": 0, "dead": 0 },
+  "mail_outbox": { "queued": 0, "sending": 0, "sent": 12, "failed": 0, "suppressed": 0, "cancelled": 0 }
+}
+```
+
+`plugin_queue` or `mail_outbox` is `null` when its count could not be read,
+so a database error never reads as an empty queue. The route still needs
+`administer site`. A monitor that watched `queue_lengths` for a backlog
+should watch `plugin_queue.ready` and `mail_outbox.queued` instead; to alert
+on work that will not be retried, watch `plugin_queue.dead` and
+`mail_outbox.failed`.
+
 ## v0.105.0 — 2026-11-25
 
 ### A `CategoryReference` field kind; `FieldType` is `#[non_exhaustive]`; cardinality is enforced on every write

@@ -354,16 +354,15 @@ Systematic mapping of Drupal 6 + CCK + Views subsystems to their Trovato equival
 | `hook_cron` | `tap_cron` | Aligned |
 | `drupal_cron_run()` | `CronService::run()` | Aligned |
 | Cron key | `/cron/{key}` endpoint | Aligned |
-| `DrupalQueue` | `Queue` trait + `RedisQueue` | Aligned |
+| `DrupalQueue` | `plugin_queue` table, drained by cron or the resident queue runner | Aligned |
 | `hook_queue_info` | `tap_queue_info` | Aligned |
 | Queue worker | `tap_queue_worker` | Aligned |
 | Poor man's cron (on page request) | Not implemented (external scheduler) | Missing |
 | Distributed cron locking | Redis SET NX EX with heartbeat | Aligned |
 
 **Key files:**
-- `crates/kernel/src/cron/mod.rs` -- CronService, distributed locking
+- `crates/kernel/src/cron/mod.rs` -- CronService, distributed locking, plugin queue drain
 - `crates/kernel/src/cron/tasks.rs` -- task implementations
-- `crates/kernel/src/cron/queue.rs` -- Queue trait, RedisQueue
 
 ---
 

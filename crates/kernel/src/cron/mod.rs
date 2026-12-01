@@ -4,7 +4,6 @@
 //! exactly-once execution across multiple server instances.
 
 mod pagefind;
-mod queue;
 mod search_index;
 mod search_update;
 mod tasks;
@@ -36,7 +35,6 @@ pub use search_update::{
 
 pub use tasks::UpdateCheckConfig;
 
-pub use queue::{Queue, RedisQueue};
 pub use tasks::CronTasks;
 
 use crate::redis_conn::BoundedRedis;
@@ -136,13 +134,13 @@ const MAX_LOCK_RENEWAL_SECS: u64 = 900;
 ///
 /// The tasks had no bound of their own. A task waiting on a Redis or a database
 /// that had stopped answering waited for ever, and the run with it: in the
-/// incident behind this, one run sat in `process_queues` for ten hours while its
+/// incident behind this, one run sat in a Redis queue pop for ten hours while its
 /// heartbeat kept the lock alive and every later tick was skipped. Every task
 /// the run starts is now cut off here, logged at warn, recorded as
 /// `<task>:TIMEOUT` the way `tap_cron` already was, and the run carries on and
 /// releases the lock. Half the lock TTL, the same allowance `tap_cron` has
-/// always had: an ordinary task is a bounded batch of deletes or a few queue
-/// pops and finishes in milliseconds to seconds, so this is a backstop, not a
+/// always had: an ordinary task is a bounded batch of deletes or updates and
+/// finishes in milliseconds to seconds, so this is a backstop, not a
 /// budget anyone is expected to use.
 const CRON_TASK_TIMEOUT_SECS: u64 = LOCK_TTL_SECS / 2;
 
@@ -977,7 +975,6 @@ pub struct CronService {
     redis: RedisClient,
     pool: PgPool,
     tasks: CronTasks,
-    queue: Arc<RedisQueue>,
     tap_dispatcher: Option<Arc<TapDispatcher>>,
     ai_providers: Option<Arc<AiProviderService>>,
     ai_budgets: Option<Arc<AiTokenBudgetService>>,
@@ -1013,7 +1010,7 @@ pub struct CronService {
     /// per-plugin `mail` bucket applies from `tap_cron` and `tap_queue_worker`
     /// and not only from a request.
     rate_limiter: Option<Arc<crate::middleware::RateLimiter>>,
-    /// The site's one email service, the same `Arc` its own `email:send` queue
+    /// The site's one email service, the same `Arc` the rest of the site
     /// uses, threaded into background dispatch so a plugin's `mail` calls from
     /// `tap_cron` and `tap_queue_worker` send rather than report that SMTP is
     /// not configured.
@@ -1053,13 +1050,11 @@ pub struct CronService {
 impl CronService {
     /// Create a new cron service.
     pub fn new(redis: RedisClient, pool: PgPool) -> Self {
-        let queue = Arc::new(RedisQueue::new(redis.clone()));
-        let tasks = CronTasks::new(pool.clone(), queue.clone());
+        let tasks = CronTasks::new(pool.clone());
         Self {
             redis,
             pool,
             tasks,
-            queue,
             tap_dispatcher: None,
             ai_providers: None,
             ai_budgets: None,
@@ -1085,13 +1080,11 @@ impl CronService {
 
     /// Create a new cron service with file service for proper cleanup.
     pub fn with_file_service(redis: RedisClient, pool: PgPool, files: Arc<FileService>) -> Self {
-        let queue = Arc::new(RedisQueue::new(redis.clone()));
-        let tasks = CronTasks::with_file_service(pool.clone(), queue.clone(), files);
+        let tasks = CronTasks::with_file_service(pool.clone(), files);
         Self {
             redis,
             pool,
             tasks,
-            queue,
             tap_dispatcher: None,
             ai_providers: None,
             ai_budgets: None,
@@ -1152,18 +1145,6 @@ impl CronService {
     /// on a Redis that never answers is cut off in a second, not minutes.
     pub fn set_task_timeout(&mut self, timeout: Duration) {
         self.task_timeout = timeout;
-    }
-
-    /// Point the cron tasks' Redis queue (`email:send`, `search:reindex`) at
-    /// `redis`, leaving the lock and everything else on the client the service
-    /// was built with.
-    ///
-    /// Only tests use this: it is how a run is given a queue that never answers
-    /// while its lock still works.
-    pub fn set_queue_redis(&mut self, redis: RedisClient) {
-        let queue = Arc::new(RedisQueue::new(redis));
-        self.tasks.set_queue(queue.clone());
-        self.queue = queue;
     }
 
     /// The outer bound on one queue drain inside a cron run.
@@ -1435,23 +1416,6 @@ impl CronService {
                 tasks_run.push(format!("cleanup_form_state_cache: {count}"));
             }
             Some(Err(e)) => warn!(error = %e, "failed to cleanup form state"),
-            None => {}
-        }
-
-        // Process queues
-        match bounded(
-            "process_queues",
-            self.task_timeout,
-            &mut tasks_run,
-            self.tasks.process_queues(),
-        )
-        .await
-        {
-            Some(Ok(count)) => {
-                info!(processed = count, "processed queue items");
-                tasks_run.push(format!("process_queues: {count}"));
-            }
-            Some(Err(e)) => warn!(error = %e, "failed to process queues"),
             None => {}
         }
 
@@ -1974,11 +1938,6 @@ impl CronService {
 
         debug!("released cron lock");
         Ok(())
-    }
-
-    /// Get the queue for pushing items.
-    pub fn queue(&self) -> &Arc<RedisQueue> {
-        &self.queue
     }
 
     /// Drain the plugin queue with v2 semantics (P11d / D-45..D-47).

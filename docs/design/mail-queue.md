@@ -27,9 +27,10 @@ saying so.
   backoff (`backoff_secs`, 60 s doubling to 1 h) and dead letters, and is drained
   by cron or by the opt-in resident runner. It dispatches `tap_queue_worker` to a
   plugin by name and **deletes the row on success**.
-- The Redis `Queue` trait (`cron/queue.rs`, `RedisQueue`) is `LPUSH`/`BRPOP`: a
-  popped item is gone, whatever happens next. The cron `email:send` queue on it
-  has no producer in the tree.
+- A Redis list queue drained by cron (the v1 queue) popped an item for good,
+  whatever happened next, and its mail list had no producer in the tree. It
+  has since been removed (B90a): mail lives in the outbox and background jobs
+  in `plugin_queue`.
 - BG4 (`hosted-tenancy.md`) is merged as a design only: `tenant` and
   `user_tenant` exist, no request resolves a blog other than the default yet.
   BG10 (`upgrades-and-probes.md`) is merged and built: migrations must be
@@ -52,7 +53,6 @@ saying so.
 | SMTP test mail | `routes/admin_config.rs` | inline | flash message |
 | Plugin `send-to-site-contacts` | `host/mail.rs` | inline in the host call | `ERR_MAIL_SEND_FAILED` |
 | Plugin `send-to-user` | `host/mail.rs` | inline in the host call | `ERR_MAIL_SEND_FAILED` |
-| Legacy `email:send` Redis queue | `cron/tasks.rs` `process_email_item` | cron pop then send | item gone |
 
 ## Survey: how others do it
 
@@ -342,7 +342,7 @@ dependencies.
 |---|---|
 | Registration verification, admin notice | the `users` insert (`UserService::create_with_status_and_mail`) |
 | Comment notification | the `comment` insert, or the status update that publishes it (`CommentService::create_with_mail`, `update_with_mail`) |
-| Password reset, recovery code, recovery notice, SMTP test mail, plugin mail, legacy `email:send` items | none: the request writes nothing else, so the outbox row is the event's only durable record |
+| Password reset, recovery code, recovery notice, SMTP test mail, plugin mail | none: the request writes nothing else, so the outbox row is the event's only durable record |
 | Email change confirmation | queued right after the profile update commits, in the same request; the pending address is in `users.data`, and a resubmitted form sends a fresh link because it invalidated the old one |
 | Account deleted farewell | queued before the account row is deleted, in the same request, as before |
 

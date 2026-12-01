@@ -404,7 +404,7 @@ it.
 | Built-in cron scheduler (`CRON_INTERVAL_SECS`, default 300) | operator | `crates/kernel/src/cron/mod.rs` | no: demo-cron.sh:5 says the kernel has no scheduler (stale) | P2.3; P2.6 |
 | Cron report and Run now, scheduler settings | admin | `crates/kernel/src/routes/admin_reports.rs` | no | P2.6; P8.3; P8.4 |
 | Cron locks, heartbeat, task timeouts, bounded Redis | operator | `crates/kernel/src/redis_conn.rs` | no | not taught: internal (no user or developer action) |
-| Plugin queue v2 (per-queue width, max_attempts, reaper, drain budget, outcome logs) | operator/developer | `crates/kernel/src/cron/queue.rs` | yes: ritrovo_importer (tap_queue_worker) | P2.6 |
+| Plugin queue v2 (per-queue width, max_attempts, reaper, drain budget, outcome logs) | operator/developer | `crates/kernel/src/cron/mod.rs` | yes: ritrovo_importer (tap_queue_worker) | P2.6 |
 | Dead letter queue admin and API | admin | `crates/kernel/src/routes/admin_queue.rs` | no | not taught: no import job fails in the story |
 | Precise timers admin (list, edit, cancel, settings) | admin | `crates/kernel/src/routes/admin_timers.rs` | no | not taught: Ritrovo sets no timer |
 | Batch API (create, poll, cancel) | developer | `crates/kernel/src/batch/service.rs` | no | not taught: nothing in the kernel runs a batch |

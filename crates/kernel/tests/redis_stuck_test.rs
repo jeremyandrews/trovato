@@ -2,8 +2,8 @@
 //! A Redis that stops answering must not hang the kernel (B247).
 //!
 //! In the incident behind this file a SYN flood cut a pod off from Redis for a
-//! minute or two. The cron run that had just started sat in its queue pop for
-//! ten hours: neither the connection nor the command had a timeout, the TCP
+//! minute or two. The cron run that had just started sat in a Redis queue pop
+//! (the v1 queue, since removed) for ten hours: neither the connection nor the command had a timeout, the TCP
 //! connection never closed, so the await never returned.
 //!
 //! Each test points the kernel at a fake Redis on a local port. The fake
@@ -24,7 +24,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use trovato_kernel::cron::{CronResult, CronService, Queue, RedisQueue};
+use trovato_kernel::cron::{CronResult, CronService};
+use trovato_kernel::redis_conn::BoundedRedis;
 
 /// How long any one stuck call may take to come back. Several times the
 /// kernel's Redis timeouts, so a slow CI machine does not make it flaky, and
@@ -71,12 +72,21 @@ async fn must_return<T: std::fmt::Debug>(
     value
 }
 
-async fn queue_pop(mode: Mode, timeout_secs: u64) {
+/// One ordinary command over a kernel connection: open it the way every
+/// kernel caller does ([`BoundedRedis::bounded_connection`]) and send a `GET`.
+async fn command(mode: Mode) {
     let _serial = SERIAL.lock().await;
     let url = fake_redis(mode).await;
-    let queue = RedisQueue::new(redis::Client::open(url.as_str()).unwrap());
-    let what = format!("RedisQueue::pop(timeout_secs = {timeout_secs}) against {mode:?}");
-    let result = must_return(&what, queue.pop("b247:stuck", timeout_secs)).await;
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let what = format!("a GET over a bounded connection against {mode:?}");
+    let result: redis::RedisResult<Option<String>> = must_return(&what, async {
+        let mut conn = client.bounded_connection().await?;
+        redis::cmd("GET")
+            .arg("b247:stuck")
+            .query_async(&mut conn)
+            .await
+    })
+    .await;
     assert!(
         result.is_err(),
         "{what} returned {result:?}: a Redis that never answered cannot have produced it"
@@ -84,51 +94,18 @@ async fn queue_pop(mode: Mode, timeout_secs: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pop_from_a_redis_that_never_connects_comes_back() {
-    queue_pop(Mode::Silent, 0).await;
+async fn a_command_to_a_redis_that_never_connects_comes_back() {
+    command(Mode::Silent).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pop_from_a_silent_redis_comes_back() {
-    queue_pop(Mode::SilentOnCommand, 0).await;
+async fn a_command_to_a_silent_redis_comes_back() {
+    command(Mode::SilentOnCommand).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_blocking_pop_from_a_silent_redis_comes_back() {
-    queue_pop(Mode::SilentOnCommand, 2).await;
-}
-
-/// A blocking pop is allowed its whole block time plus a margin, not the
-/// ordinary five-second response timeout: a `BLPOP` for ten seconds on an empty
-/// list legitimately answers at ten. The fake answers with the same nil an
-/// empty list gives, but at eight seconds, after the ordinary timeout and well
-/// inside the blocking one, so a pop given the ordinary timeout fails here.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_blocking_pop_waits_out_its_block_time() {
-    let _serial = SERIAL.lock().await;
-    let url = fake_redis(Mode::ReplyAfter(Duration::from_secs(8))).await;
-    let queue = RedisQueue::new(redis::Client::open(url.as_str()).unwrap());
-    let started = Instant::now();
-    let result = must_return(
-        "RedisQueue::pop(timeout_secs = 10) against a reply at 8 s",
-        queue.pop("b247:slow", 10),
-    )
-    .await;
-    assert!(
-        matches!(result, Ok(None)),
-        "an empty-list answer inside the pop's own block time is an empty queue, \
-         not an error: {result:?}"
-    );
-    assert!(
-        started.elapsed() >= Duration::from_secs(8),
-        "the pop came back before the reply was sent, in {:?}",
-        started.elapsed()
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pop_from_a_redis_that_resets_comes_back() {
-    queue_pop(Mode::ResetOnCommand, 0).await;
+async fn a_command_to_a_redis_that_resets_comes_back() {
+    command(Mode::ResetOnCommand).await;
 }
 
 /// A whole cron run against a Redis that stops answering must end, not hang:
