@@ -64,7 +64,7 @@ between test files through shared fixtures is visible locally and can be
 invisible in CI when two files land in different shards.
 
 **CI passing does not imply `cargo test --all` passes.** If you touch anything in
-`crates/kernel/tests/common/mod.rs`, the shared `TestApp`, or any other shared
+`crates/kernel-test-common` (the shared `TestApp`, which `mod common;` re-exports), or any other shared
 fixture, run the full suite locally against a single database before opening the
 pull request.
 

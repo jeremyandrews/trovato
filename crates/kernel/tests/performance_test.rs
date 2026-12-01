@@ -637,7 +637,7 @@ fn generate_records_every_account_it_creates() {
 #[test]
 fn signup() {
     run_test(async {
-        // Registration was opened when the site was built (common/perf.rs).
+        // Registration was opened when the site was built (crates/kernel-test-common/src/perf.rs).
         let site = shared_site();
         let name = format!("perf_{}", uuid::Uuid::now_v7().simple());
         let mail = format!("{name}@perf.example.test");
@@ -796,7 +796,7 @@ fn create_token(html: &str) -> axum::http::Request<axum::body::Body> {
 #[test]
 fn registration_form() {
     run_test(async {
-        // Registration was opened when the site was built (common/perf.rs).
+        // Registration was opened when the site was built (crates/kernel-test-common/src/perf.rs).
         let site = shared_site();
         let name = format!("perf_form_{}", uuid::Uuid::now_v7().simple());
         let written = site

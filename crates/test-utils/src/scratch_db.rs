@@ -34,6 +34,27 @@ impl ScratchDb {
     ///
     /// If `DATABASE_URL` is unset, or the server refuses the creation.
     pub async fn create(label: &str) -> Self {
+        Self::create_with(label, "").await
+    }
+
+    /// Create a database named for `label` as a copy of `template`, and
+    /// connect to it.
+    ///
+    /// For a fixture that takes seconds to build and that every test of a
+    /// file needs afresh: build it once in a scratch database, keep that with
+    /// [`ScratchDb::keep_as_template`], and copy it for each test. Postgres
+    /// copies the files, so the copy has the template's rows, indexes and
+    /// planner statistics exactly.
+    ///
+    /// # Panics
+    ///
+    /// If `DATABASE_URL` is unset, or the server refuses the creation (as it
+    /// does while anybody is connected to `template`).
+    pub async fn create_from_template(label: &str, template: &str) -> Self {
+        Self::create_with(label, &format!(r#" TEMPLATE "{template}""#)).await
+    }
+
+    async fn create_with(label: &str, clause: &str) -> Self {
         let database_url = crate::env::database_url();
 
         // Split `postgres://user:pass@host:port/dbname` into server and name,
@@ -52,7 +73,9 @@ impl ScratchDb {
             .await
             .expect("failed to connect to the postgres maintenance database");
         admin
-            .execute(AssertSqlSafe(format!(r#"CREATE DATABASE "{name}""#)))
+            .execute(AssertSqlSafe(format!(
+                r#"CREATE DATABASE "{name}"{clause}"#
+            )))
             .await
             .unwrap_or_else(|e| panic!("failed to create scratch database {name}: {e}"));
         drop(admin);
@@ -127,6 +150,22 @@ impl ScratchDb {
         }
     }
 
+    /// Close this database's connections and keep it, for
+    /// [`ScratchDb::create_from_template`]; returns its name.
+    ///
+    /// Nothing drops it afterwards, as nothing drops a scratch database held
+    /// in a `static`: call [`ScratchDb::drop_stale`] with the same label before
+    /// creating it, and the next run clears what this one left.
+    pub async fn keep_as_template(mut self) -> String {
+        if let Some(pool) = self.pool.take() {
+            // Waits for every connection to close: Postgres refuses to copy a
+            // database anybody is connected to.
+            pool.close().await;
+        }
+        // `Drop` does nothing for a database whose name has been taken.
+        std::mem::take(&mut self.name)
+    }
+
     /// The pool connected to this database.
     pub fn pool(&self) -> &PgPool {
         self.pool.as_ref().expect("scratch pool was already closed")
@@ -151,6 +190,10 @@ impl Drop for ScratchDb {
 
         let server_url = std::mem::take(&mut self.server_url);
         let name = std::mem::take(&mut self.name);
+        if name.is_empty() {
+            // Kept with `keep_as_template`.
+            return;
+        }
 
         // A dedicated thread with its own runtime. `Drop` here runs inside the
         // test's runtime, where `Runtime::block_on` panics, and dropping a

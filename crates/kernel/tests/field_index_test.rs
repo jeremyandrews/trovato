@@ -139,11 +139,59 @@ async fn site(label: &str) -> Site {
 }
 
 /// A site whose content type cache keeps an entry for `type_ttl`.
+///
+/// Its own database, a copy of the seeded [`template`]: every test still
+/// changes only its own items, settings and indexes.
 async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
     install_capture();
-    let db = ScratchDb::create(label).await;
+    let db = ScratchDb::create_from_template(label, template().await).await;
     let pool = db.pool().clone();
-    trovato_kernel::db::run_migrations(&pool).await.unwrap();
+
+    let types = Arc::new(ContentTypeRegistry::new(
+        pool.clone(),
+        type_ttl,
+        Default::default(),
+    ));
+    types.reload_from_db().await.unwrap();
+    let gather = gather_service(&pool, &types);
+    Site {
+        _db: db,
+        pool,
+        types,
+        gather,
+    }
+}
+
+/// The label of the seeded database the tests copy.
+const TEMPLATE: &str = "field_index_template";
+
+/// The name of the seeded database every [`site_with_ttl`] copies, built on
+/// first use.
+///
+/// Seeded once per test binary rather than once per test (B396): migrating
+/// and seeding 12,000 items took three to five seconds of each test's nine
+/// (measured locally, 2026-12-01), twelve times over. Postgres copies a template by
+/// its files, so each copy starts with the same rows and the same planner
+/// statistics as a database seeded for it alone.
+///
+/// Held in a `static`, so never dropped: the next run's
+/// [`ScratchDb::drop_stale`] clears it, once it is five minutes old and
+/// nobody is connected to it.
+async fn template() -> &'static str {
+    static NAME: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    NAME.get_or_init(|| async {
+        ScratchDb::drop_stale(TEMPLATE).await;
+        let db = ScratchDb::create(TEMPLATE).await;
+        seed(db.pool()).await;
+        db.keep_as_template().await
+    })
+    .await
+}
+
+/// Migrate `pool`'s database and seed the fixture: the `fx_rec` type, its
+/// tags, [`ITEMS`] items, some of them translated, and fresh statistics.
+async fn seed(pool: &PgPool) {
+    trovato_kernel::db::run_migrations(pool).await.unwrap();
 
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -151,11 +199,11 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
     )
     .bind(TYPE)
     .bind(fields_setting(Some(false)))
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query("INSERT INTO category (id, label, hierarchy) VALUES ('fx_topics', 'Fx topics', 0)")
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query(
@@ -163,14 +211,14 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
          SELECT md5('tag' || n)::uuid, 'fx_topics', 'T' || n, 0, 0, 0, 'fx-t-' || n \
          FROM generate_series(1, 50) n",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO category_tag_hierarchy (tag_id, parent_id) \
          SELECT md5('tag' || n)::uuid, NULL FROM generate_series(1, 50) n",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     // City wrapped as {"value": …} on every fifth item; price missing on
@@ -197,7 +245,7 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
                 )), 'en' \
          FROM generate_series(1, {ITEMS}) n"
     )))
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     // A translation of some items, for the language overlay.
@@ -207,7 +255,7 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
         ))
         .unwrap();
     sqlx::raw_sql(AssertSqlSafe(translation))
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
     sqlx::query(
@@ -215,24 +263,10 @@ async fn site_with_ttl(label: &str, type_ttl: Duration) -> Site {
          SELECT id, 'de', 'Artikel', jsonb_build_object('city', 'stadt') FROM item \
          WHERE type = 'fx_rec' AND created % 3 = 0",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
-    sqlx::query("ANALYZE").execute(&pool).await.unwrap();
-
-    let types = Arc::new(ContentTypeRegistry::new(
-        pool.clone(),
-        type_ttl,
-        Default::default(),
-    ));
-    types.reload_from_db().await.unwrap();
-    let gather = gather_service(&pool, &types);
-    Site {
-        _db: db,
-        pool,
-        types,
-        gather,
-    }
+    sqlx::query("ANALYZE").execute(pool).await.unwrap();
 }
 
 /// A Gather service on `pool`, as one server runs it.

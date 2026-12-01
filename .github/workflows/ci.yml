@@ -108,7 +108,7 @@ jobs:
   #     undetectable one, while costing 43 migration runs per shard.
   #
   # So the gap is mitigated instead: the shared seeders are made concurrency-safe
-  # at the root (advisory lock, tests/common/mod.rs), and each shard runs a
+  # at the root (advisory lock, crates/kernel-test-common/src/lib.rs), and each shard runs a
   # contamination guard after its targets. Anyone changing shared test fixtures
   # should run `cargo test --all` locally — CI will not catch it for you.
   #
@@ -261,7 +261,7 @@ jobs:
 
       # NO `sqlx migrate run` STEP, deliberately, and no sqlx-cli to run it
       # with. The test harness migrates the database itself, before it seeds
-      # anything (`ensure_database_migrated`, crates/kernel/tests/common/mod.rs),
+      # anything (`ensure_database_migrated`, crates/kernel-test-common/src/lib.rs),
       # which is the behaviour a contributor gets after a bare `createdb`. A
       # migrate step here would run the suite against a database the harness
       # never had to prepare, so the one path everybody takes locally would be
@@ -537,7 +537,7 @@ jobs:
           if [ -n "$DUPES" ]; then
             echo "::error::shared conference fixture duplicated by a target in this shard: $DUPES"
             echo "A test seeded the shared fixture without going through the locked seeder,"
-            echo "or the advisory lock in tests/common/mod.rs regressed."
+            echo "or the advisory lock in crates/kernel-test-common/src/lib.rs regressed."
             exit 1
           fi
           echo "shared conference fixture is unique — no contamination from this shard."

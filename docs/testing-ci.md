@@ -59,6 +59,20 @@ The integration targets of one shard build and run in a single `cargo test`
 invocation, so a target in another package (`trovato-mcp`) does not rebuild the
 kernel under different features.
 
+### The shared fixture is a library
+
+Every integration target is its own test binary, and every binary compiles
+what it includes. The shared fixture (`TestApp`, `shared_app`, `run_test` and
+the rest) is the crate `trovato-kernel-test-common`, in
+`crates/kernel-test-common`, so it is compiled once per shard;
+`crates/kernel/tests/common/mod.rs` re-exports it, and a test file still says
+`mod common;`. Until B396 it was that module's own source, compiled again into
+each of some 250 binaries: 3.6 of a binary's 4.4 seconds to build, and with
+four build jobs, building every kernel test binary took 336 s against 111 s
+now (measured locally, 2026-12-01). Put new shared helpers in the crate, not
+in a file beside `mod.rs`; a file there is compiled into every binary that
+includes it.
+
 ### Four tests at a time inside a target
 
 `scripts/ci-test-shard.sh` sets `RUST_TEST_THREADS=4`, the runner's core

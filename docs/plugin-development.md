@@ -2537,7 +2537,7 @@ cargo test -p my_plugin
 ### Integration Testing
 
 For full integration tests, use the kernel's integration-test helper
-`TestApp`, in `crates/kernel/tests/common/mod.rs`. It is not part of the kernel
+`TestApp`, in `crates/kernel-test-common/src/lib.rs` (a test file reaches it as `mod common;`). It is not part of the kernel
 library, so the test file lives in `crates/kernel/tests/`:
 
 ```rust
