@@ -283,6 +283,49 @@ Cloudflare (or another CDN) to respect these headers and accept a purge.
 not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
 anonymous page exactly as it rendered before.
 
+### A `custom_html` tile is sanitized by its text format; `full_html` keeps a plain search form
+
+**Who is affected:** a site with a `custom_html` tile whose body is a form,
+in particular a sidebar search box migrated from another site.
+
+**What changed.** Since the sanitizer was folded onto one pipeline
+(`FilterPipeline`, B85b), every `custom_html` tile body is cleaned by its text
+format exactly like any other stored HTML, and every format's allowlist,
+`full_html` included, stripped `<form>`, `<input>`, `<button>`, `<label>` and
+`<select>`. A tile body that held a plain HTML search form, such as a Drupal
+site's "search" block carried over by an import, rendered with no form at
+all, and the only way around it was a per-tile template override
+(`elements/tile--custom_html--{machine_name}`), which a migrated site has no
+reason to know exists.
+
+`full_html`'s allowlist now keeps a simple GET search form: `form`, `input`,
+`button`, `label`, `select`, `option`, `fieldset` and `legend`, each with a
+narrow attribute list (see the doc comment on `TRUSTED_HTML_BUILDER` in
+`crates/kernel/src/content/filter.rs`). A form's `action` is kept when it
+is a path on the site (`/search`) or an absolute URL on the site's own
+origin as `SITE_URL` gives it (`https://www.example.org/search`, written out
+as `/search`); any other `action`, including a relative one with no leading
+`/` such as `./search`, is dropped. A form whose method is anything but GET
+(a pasted login or sign-up form) keeps its markup but is made inert with
+`method="dialog"`, so it submits nothing rather than sending its fields in a
+URL. An event handler, or an `input` of a type other than `text`, `search`,
+`submit`, `checkbox` or `radio`, loses that attribute. Every other format is
+unchanged: a form pasted into `filtered_html` or `plain_text` still
+disappears entirely.
+Which roles may use `full_html` is unchanged.
+
+A site whose search box is a hand-written form in a `custom_html` tile should
+replace it with the new built-in "Search form" tile instead (`tile_type:
+search_form`), which needs no text format and no HTML at all: a label and a
+placeholder are its only settings.
+
+**How to find out.** `SELECT machine_name, config->>'body' FROM tile WHERE
+tile_type = 'custom_html' AND COALESCE(config->>'format', '') <> 'full_html'
+AND config->>'body' ILIKE '%<form%'` finds a tile whose form is still being
+stripped in a less permissive format, including a tile saved with no
+`format` at all (an imported one, for example), which renders as
+`filtered_html`.
+
 ### Accounts gain a `display_name` column
 
 **Who is affected:** nobody who does not use it. No action needed.
@@ -293,6 +336,31 @@ means "not set", so every page renders exactly as before until an account or
 an administrator sets one. A set display name is shown to readers in place of
 the login name (item bylines, comments, feeds, "Logged in as"); the login name
 itself never changes and stays what signs an account in.
+
+### The password minimum now counts characters, and a maximum age can be set
+
+**Who is affected:** sites whose members set passwords in a script that uses
+more than one byte per character (most non Latin scripts, and accented
+letters). No action is needed on upgrade: existing passwords keep signing in,
+since the rule is checked only when a password is set.
+
+**What changed.** The fixed rule was 12 to 128 *bytes*. The site's password
+policy (`/admin/config/people/security`, `administer site`) now sets the
+minimum, 12 by default, and both limits count *characters*. A password of six
+two byte characters is 12 bytes, so it passed before and is refused now; a
+password of more than 128 bytes but at most 128 characters was refused before
+and is accepted now. The policy also offers required character classes and a
+maximum age in days, all off by default. It is stored as one site setting,
+`password_policy`.
+
+`users` gains `pass_changed TIMESTAMPTZ`, an expand migration, nullable with
+no backfill: nobody knows when an existing password was actually set, so every
+existing account's `pass_changed` is `NULL` until it next sets or changes a
+password. A maximum age counts from `pass_changed`. Only an account whose
+`pass_changed` is `NULL` counts from the moment the maximum age was switched
+on instead; an account that has changed its password since the upgrade counts
+from that change, and is expired at its next password sign in if that change
+is already older than the maximum age.
 
 ### `full_html` renders more markup than before
 

@@ -174,6 +174,7 @@ it.
 | `menu` tile rendered on the server | user | `templates/elements/tile--menu.html` | no | not taught: Ritrovo draws menus in page.html |
 | Language switcher tile | user | `templates/elements/tile--language_switcher.html` | no | not taught: Ritrovo's conference template draws its own switcher (P7.3) |
 | Login form tile (`user_login`) | user | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo has no login tile |
+| Search form tile (`search_form`), and `full_html` keeping a plain GET search form | user/admin | `crates/kernel/src/services/tile.rs` | no | not taught: Ritrovo draws no search box |
 | Tile visibility (roles, paths, audience, content types) | admin | `crates/kernel/src/models/tile.rs` | yes: tile ...0009.yml (roles, paths_exclude) | P3.5 |
 | Menus admin (tree editing of menu links) | admin | `crates/kernel/src/routes/admin_menu.rs` | yes: demo/config/menu_link.*.yml | P3.5 |
 | Menu links filtered by access and localized with the language prefix | user | `crates/kernel/src/menu/navigation.rs` | yes: menu_link.*.yml on an en/it site | P7.5 |

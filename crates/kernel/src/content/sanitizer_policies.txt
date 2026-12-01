@@ -52,6 +52,7 @@ bdi: class=c language-rust align-left footnote-reference id=fn-1 lang style=colo
 bdo: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 blockquote: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 br: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+button: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 caption: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 center: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 cite: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
@@ -66,10 +67,12 @@ div: class=c language-rust align-left footnote-reference id=fn-1 lang style=colo
 dl: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 dt: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 em: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+fieldset: aria-label class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 figcaption: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 figure: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 font: class=c language-rust align-left footnote-reference color face id=fn-1 lang size style=color:red title
 footer: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+form: action aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang method=dialog role style=color:red title
 h1: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 h2: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 h3: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
@@ -81,8 +84,10 @@ hgroup: class=c language-rust align-left footnote-reference id=fn-1 lang style=c
 hr: align class=c language-rust align-left footnote-reference id=fn-1 lang size style=color:red title width
 i: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 img: align alt border class=c language-rust align-left footnote-reference height hspace id=fn-1 lang src style=color:red title vspace width
+input: aria-describedby aria-label aria-labelledby class=c language-rust align-left footnote-reference id=fn-1 lang name size style=color:red title type=checkbox
 ins: cite class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 kbd: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+label: aria-label class=c language-rust align-left footnote-reference for id=fn-1 lang style=color:red title
 li: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 map: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 mark: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
@@ -97,6 +102,7 @@ rtc: class=c language-rust align-left footnote-reference id=fn-1 lang style=colo
 ruby: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 s: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 samp: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
+select: aria-label class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 small: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 span: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
 strike: class=c language-rust align-left footnote-reference id=fn-1 lang style=color:red title
