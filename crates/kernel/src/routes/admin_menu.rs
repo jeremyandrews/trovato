@@ -379,7 +379,7 @@ fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption
 }
 
 /// `id` and everything under it.
-fn descendants_of(links: &[MenuLink], id: Uuid) -> std::collections::HashSet<Uuid> {
+pub(crate) fn descendants_of(links: &[MenuLink], id: Uuid) -> std::collections::HashSet<Uuid> {
     let mut found = std::collections::HashSet::new();
     found.insert(id);
     // Repeat until nothing new is added: the set grows by at most one row per
