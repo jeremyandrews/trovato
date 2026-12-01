@@ -316,6 +316,17 @@ impl CronTasks {
         }
     }
 
+    /// Prune `tool_invocation` rows past their configured retention window
+    /// (B419a design §5), read fresh from `site_config` on every run so an
+    /// administrator's change on `/admin/reports/tools` takes effect at the
+    /// next cron tick rather than the next restart.
+    pub async fn cleanup_tool_invocations(&self) -> Result<u64> {
+        let days = crate::tools::audit::retention_days(&self.pool).await;
+        crate::tools::audit::prune(&self.pool, days)
+            .await
+            .map_err(anyhow::Error::from)
+    }
+
     /// Prune the kernel-internal security audit stream past its retention window.
     ///
     /// One bounded policy for the whole stream (see [`crate::audit`]): there is

@@ -67,6 +67,8 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 # used, never the crate by name.
 reqwest-otlp-tls = { package = "reqwest", version = "0.13", default-features = false, features = ["native-tls"] }
 clap = { workspace = true }
+schemars = { workspace = true }
+jsonschema = { workspace = true }
 trovato-sdk = { path = "../plugin-sdk" }
 # The native Pagefind 1.3.0 index codec (B217): tokenizer, encoder, browser
 # bundle. Replaces running the `pagefind` CLI.

@@ -53,6 +53,7 @@ mod tap;
 mod telemetry;
 mod theme;
 mod timer;
+mod tools;
 mod update_status;
 
 use std::net::SocketAddr;

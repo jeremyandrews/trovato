@@ -102,6 +102,7 @@ pub fn kernel_api() -> ApiRoutes {
         .merge(super::lock::api())
         .merge(super::admin_redirect::api())
         .merge(super::file::block_editor_api())
+        .merge(super::tools_api::api())
 }
 
 /// Create the v1 API router: [`kernel_api`] under `/api/v1`, with the

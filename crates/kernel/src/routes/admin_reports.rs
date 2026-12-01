@@ -66,6 +66,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/reports/status", get(status_report))
         .route("/admin/reports/log", get(log_report))
         .route("/admin/reports/accessibility", get(accessibility_report))
+        .route("/admin/reports/tools", get(tools_report))
 }
 
 // =============================================================================
@@ -493,6 +494,177 @@ async fn save_queue_runner_settings(
     };
     flash::set(&session, flash::Level::Status, message).await;
     Redirect::to("/admin/reports/cron").into_response()
+}
+
+// =============================================================================
+// Tool invocations (B419a)
+// =============================================================================
+
+/// `tool_invocation`'s outcomes the filter offers: `ok` plus every
+/// [`crate::tools::ToolError`] kind the invoker can record.
+const TOOL_OUTCOMES: &[&str] = &[
+    "ok",
+    "not_found",
+    "invalid_input",
+    "unauthenticated",
+    "forbidden",
+    "out_of_scope",
+    "conflict",
+    "rate_limited",
+    "proposal_required",
+    "internal",
+];
+
+/// The channels `tool_invocation` records.
+const TOOL_CHANNELS: &[&str] = &["http_session", "http_token", "mcp"];
+
+/// The tool invocation log's one sortable column: newest first, or oldest
+/// first.
+const TOOL_SORTS: &[(&str, &str)] = &[("time", "created")];
+
+/// How loudly a row's outcome is shown: refused or failed is a problem,
+/// otherwise it is the ordinary (done) state. There is no "waits for a
+/// person" state here, unlike the site log's warn level.
+fn tool_outcome_kind(outcome: &str) -> &'static str {
+    if outcome == "ok" { "done" } else { "problem" }
+}
+
+/// GET /admin/reports/tools
+///
+/// Lists `tool_invocation` (B419a design §5): every call the invoker made,
+/// on every surface, filtered by tool name, channel and outcome. Takes
+/// `administer site`, the same permission `/admin/reports/log` takes.
+async fn tools_report(
+    State(state): State<AppState>,
+    session: Session,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+
+    let query = ListQuery::from_params(&params);
+    let sort = query.sort(TOOL_SORTS, ("time", true));
+    let tool = params
+        .get("tool")
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let channel = params
+        .get("channel")
+        .map(String::as_str)
+        .filter(|c| TOOL_CHANNELS.contains(c))
+        .map(str::to_string);
+    let outcome = params
+        .get("outcome")
+        .map(String::as_str)
+        .filter(|o| TOOL_OUTCOMES.contains(o))
+        .map(str::to_string);
+    let filter = crate::tools::audit::ToolInvocationFilter {
+        tool: tool.clone(),
+        channel: channel.clone(),
+        outcome: outcome.clone(),
+    };
+
+    let (entries, total) = match crate::tools::audit::list(
+        state.db(),
+        &filter,
+        Some(&sort.order_by()),
+        PER_PAGE,
+        query.offset(),
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read tool_invocation");
+            return render_server_error("The tool invocation log could not be read.");
+        }
+    };
+
+    let tool_options: Vec<(String, String)> = crate::tools::registry()
+        .iter()
+        .map(|t| (t.name().to_string(), t.name().to_string()))
+        .collect();
+    let channel_options: Vec<(String, String)> = TOOL_CHANNELS
+        .iter()
+        .map(|c| ((*c).to_string(), (*c).to_string()))
+        .collect();
+    let outcome_options: Vec<(String, String)> = TOOL_OUTCOMES
+        .iter()
+        .map(|o| ((*o).to_string(), (*o).to_string()))
+        .collect();
+
+    let list = query.view(total, entries.len(), Some(&sort));
+    let forms = match super::admin_list::render_forms(
+        &state,
+        &session,
+        &user,
+        &list,
+        "/admin/reports/tools",
+        "Filter the tool invocation log",
+        "Tool name contains",
+        vec![
+            (
+                "tool",
+                crate::form::FormElement::select(tool_options)
+                    .title("Tool")
+                    .placeholder("- Any -")
+                    .default_value(tool.unwrap_or_default()),
+            ),
+            (
+                "channel",
+                crate::form::FormElement::select(channel_options)
+                    .title("Channel")
+                    .placeholder("- Any -")
+                    .default_value(channel.unwrap_or_default()),
+            ),
+            (
+                "outcome",
+                crate::form::FormElement::select(outcome_options)
+                    .title("Outcome")
+                    .placeholder("- Any -")
+                    .default_value(outcome.unwrap_or_default()),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("list", &list);
+    forms.insert_into(&mut context);
+    context.insert("entries", &entries);
+    let states: std::collections::HashMap<String, super::admin_list::StateView> = entries
+        .iter()
+        .map(|e| {
+            // The outcome column is always one of the fixed `TOOL_OUTCOMES`
+            // words, so its label can borrow a `'static` copy from there
+            // rather than leaking a fresh allocation per row.
+            let label = TOOL_OUTCOMES
+                .iter()
+                .copied()
+                .find(|o| *o == e.outcome)
+                .unwrap_or("unknown");
+            (
+                e.id.to_string(),
+                super::admin_list::StateView {
+                    label,
+                    kind: match tool_outcome_kind(&e.outcome) {
+                        "problem" => super::admin_list::StatusKind::Problem,
+                        _ => super::admin_list::StatusKind::Done,
+                    },
+                },
+            )
+        })
+        .collect();
+    context.insert("states", &states);
+    context.insert("path", "/admin/reports/tools");
+    render_admin_template(&state, &viewer, "admin/reports/tools.html", context).await
 }
 
 // =============================================================================

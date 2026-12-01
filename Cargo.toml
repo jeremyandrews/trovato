@@ -147,6 +147,14 @@ repository = "https://github.com/jeremyandrews/trovato"
 homepage = "https://github.com/jeremyandrews/trovato"
 
 [workspace.dependencies]
+# Schema generation for tool input/output types (B419a), already in the tree
+# via the MCP server; the kernel's tool registry now generates from it too.
+# `uuid1` so a tool's id fields get `"format": "uuid"` rather than a bare
+# string.
+schemars = { version = "1", features = ["uuid1"] }
+# JSON Schema 2020-12 validation for the tool invoker (B419a): the one new
+# dependency this part adds.
+jsonschema = "0.33"
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"

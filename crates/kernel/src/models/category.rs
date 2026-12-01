@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// A category (collection of tags).
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, schemars::JsonSchema)]
 pub struct Category {
     /// Machine name identifier.
     pub id: String,
@@ -48,7 +48,7 @@ impl Category {
 }
 
 /// A tag within a category.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, schemars::JsonSchema)]
 pub struct Tag {
     /// Unique identifier (UUIDv7).
     pub id: Uuid,

@@ -1599,6 +1599,23 @@ impl CronService {
             _ => {}
         }
 
+        // Prune tool_invocation rows past their configured retention (B419a)
+        match bounded(
+            "cleanup_tool_invocations",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_tool_invocations(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "pruned old tool_invocation rows");
+                tasks_run.push(format!("cleanup_tool_invocations: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to prune tool_invocation"),
+            _ => {}
+        }
+
         // Catch up items an earlier release never scanned for images without
         // a text alternative (B251), one bounded batch per run.
         match bounded(

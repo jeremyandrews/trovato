@@ -83,6 +83,7 @@ pub mod static_files;
 mod template_script_tests;
 pub mod tenant_domain;
 pub mod tile_admin;
+pub mod tools_api;
 pub mod user_data_export;
 pub mod user_delete;
 pub mod user_profile;

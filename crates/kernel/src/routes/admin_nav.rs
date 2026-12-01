@@ -800,6 +800,16 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &["mcp", "ai tools", "tool calls", "api tools"],
+        ..page(
+            Reports,
+            "Tool invocations",
+            "/admin/reports/tools",
+            Permission("administer site"),
+            "Every call to a registered tool, from the JSON API or MCP, with its outcome.",
+        )
+    },
+    Link {
         synonyms: &[
             "requirements",
             "health",

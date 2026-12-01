@@ -105,7 +105,7 @@ pub fn is_text_field(field_type: &trovato_sdk::types::FieldType) -> bool {
 }
 
 /// Search result with ranking information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchResult {
     /// Item ID.
     pub id: Uuid,

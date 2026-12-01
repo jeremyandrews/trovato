@@ -98,6 +98,53 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### B419a: the tool registry — MCP tool names and schemas changed
+
+**Who is affected:** anyone whose AI client, script or agent calls the
+Trovato MCP server's tools by name, or reads their JSON Schema.
+
+**What changed.** The ten MCP tools are now registered in the kernel's own
+tool registry (`crates/kernel/src/tools/`) and run through one invoker, the
+same path the new `GET /api/v1/tools`, `GET /api/v1/tools/{name}` and
+`POST /api/v1/tools/{name}` JSON endpoints use. Three things changed as a
+result:
+
+- **Every tool was renamed**, to the kernel's `<owner>_<action>` convention
+  (`docs/design/tools.md` §1):
+
+  | Old name             | New name             |
+  |-----------------------|----------------------|
+  | `list_items`          | `item_list`          |
+  | `get_item`            | `item_get`           |
+  | `create_item`         | `item_create`        |
+  | `update_item`         | `item_update`        |
+  | `delete_item`         | `item_delete`        |
+  | `search`              | `content_search`     |
+  | `list_content_types`  | `content_type_list`  |
+  | `list_categories`     | `category_list`      |
+  | `list_tags`           | `category_list_tags` |
+  | `run_gather`          | `gather_run`         |
+
+- **Input schemas are now published as rmcp/schemars generate them
+  natively**: an optional field is `"type": ["T", "null"]` rather than
+  `"type": "T", "nullable": true`, and the schema no longer carries the
+  parameter type's Rust name as `title`. Every input object now also declares
+  `"additionalProperties": false`, and every tool publishes `outputSchema`
+  and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) for
+  the first time.
+- **Result shapes are mostly unchanged** (still `{"data": [...], "total",
+  "page", "per_page"}` for a list, the item's own fields for `item_get`),
+  except `item_delete`, which now answers `{"deleted": true, "id": "<uuid>"}`
+  rather than the sentence `"Item <id> deleted successfully"`.
+
+A call to an old name now fails with "no such tool" rather than running.
+
+**How to find out.** Anything that calls the MCP server by tool name, or
+parses `list_items`'/`get_item`'s/etc. parameter schema rather than just its
+properties, is affected. `trovato-mcp`'s STDIO transport and its resources
+(`trovato://site-config`, `trovato://content-types`, `trovato://recent-items`,
+`trovato://content-type/{name}`) are unchanged.
+
 ### A site's own comment template: `csrf_token` and `_csrf` are deprecated
 
 **Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides

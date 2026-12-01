@@ -2,125 +2,25 @@
 //!
 //! Implements the [`rmcp::ServerHandler`] trait to expose Trovato content,
 //! schema, and search capabilities via the Model Context Protocol.
+//!
+//! `tools/list` and `tools/call` (B419a) are projections of the kernel's one
+//! tool registry (`trovato_kernel::tools`): this file no longer declares a
+//! tool or a parameter type of its own. A tool this server did not know about
+//! yesterday — one the kernel JSON API already serves at
+//! `/api/v1/tools/{name}` — is available here as soon as it is registered,
+//! with no code in this crate to change.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rmcp::ErrorData as McpError;
-use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::*;
-use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
-use serde::Deserialize;
+use rmcp::{RoleServer, ServerHandler};
 
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
+use trovato_kernel::tools::{self, Channel, Effect, InvokeMode, InvokeOutcome, ToolDef, ToolError};
 
 use crate::resources;
-use crate::tools;
-
-// =============================================================================
-// Parameter types (schemars derives JSON Schema for MCP tool descriptions)
-// =============================================================================
-
-/// Parameters for listing items.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ListItemsParams {
-    /// Filter by content type machine name (e.g. "article", "page").
-    pub content_type: Option<String>,
-    /// Filter by status: 1 = published, 0 = unpublished.
-    pub status: Option<i16>,
-    /// Filter by author user ID.
-    pub author_id: Option<String>,
-    /// Page number (1-indexed, default: 1).
-    pub page: Option<u32>,
-    /// Items per page (max 100, default: 20).
-    pub per_page: Option<u32>,
-    /// Alias of `per_page`.
-    pub limit: Option<u32>,
-    /// Items to skip; alias of `page`.
-    pub offset: Option<u32>,
-}
-
-/// Parameters for getting a single item.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct GetItemParams {
-    /// The UUID of the item to retrieve.
-    pub id: String,
-}
-
-/// Parameters for creating a new item.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct CreateItemParams {
-    /// Content type machine name (e.g. "article").
-    pub content_type: String,
-    /// Item title.
-    pub title: String,
-    /// Status: 1 = published (default), 0 = unpublished.
-    pub status: Option<i16>,
-    /// Dynamic fields as a JSON object (content-type specific).
-    pub fields: Option<serde_json::Value>,
-}
-
-/// Parameters for updating an existing item.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct UpdateItemParams {
-    /// The UUID of the item to update.
-    pub id: String,
-    /// New title (optional).
-    pub title: Option<String>,
-    /// New status (optional): 1 = published, 0 = unpublished.
-    pub status: Option<i16>,
-    /// Updated dynamic fields as a JSON object (optional).
-    pub fields: Option<serde_json::Value>,
-    /// Revision log message describing the change (optional).
-    pub log: Option<String>,
-}
-
-/// Parameters for deleting an item.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct DeleteItemParams {
-    /// The UUID of the item to delete.
-    pub id: String,
-}
-
-/// Parameters for full-text search.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SearchParams {
-    /// Search query string (max 1000 characters).
-    #[schemars(length(max = 1000))]
-    pub query: String,
-    /// Page number (1-indexed, default: 1).
-    pub page: Option<u32>,
-    /// Results per page (default: 20, max: 100).
-    pub per_page: Option<u32>,
-    /// Alias of `per_page`.
-    pub limit: Option<u32>,
-    /// Results to skip; alias of `page`.
-    pub offset: Option<u32>,
-}
-
-/// Parameters for listing tags in a category.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ListTagsParams {
-    /// Category machine name (e.g. "topics").
-    pub category_id: String,
-}
-
-/// Parameters for executing a named Gather query.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct RunGatherParams {
-    /// Gather query machine name.
-    pub query_id: String,
-    /// Page number (1-indexed, default: 1).
-    pub page: Option<u32>,
-    /// Exposed filter values as key-value pairs (optional).
-    pub filters: Option<HashMap<String, serde_json::Value>>,
-}
-
-// =============================================================================
-// MCP Server
-// =============================================================================
 
 /// How often to re-validate the API token and user status (in seconds).
 ///
@@ -136,7 +36,8 @@ pub struct TrovatoMcpServer {
     state: AppState,
     /// Raw API token for periodic session revalidation.
     raw_token: Arc<String>,
-    /// User context with pre-loaded permissions (for `ItemService` calls).
+    /// User context with pre-loaded permissions: the principal every tool
+    /// call runs as.
     ///
     /// Permissions are loaded once at session start and cached for the
     /// session lifetime. Revalidation checks token validity and user
@@ -145,8 +46,6 @@ pub struct TrovatoMcpServer {
     user_ctx: Arc<UserContext>,
     /// When the session was last validated against the database.
     validated_at: Arc<std::sync::Mutex<std::time::Instant>>,
-    /// Tool router generated by `#[tool_router]`.
-    tool_router: ToolRouter<Self>,
 }
 
 impl std::fmt::Debug for TrovatoMcpServer {
@@ -157,37 +56,11 @@ impl std::fmt::Debug for TrovatoMcpServer {
     }
 }
 
-/// The input schema a tool publishes for its parameter type `T`, generated the
-/// way the server has always published it.
-///
-/// rmcp 0.16 generated tool input schemas as JSON Schema 2020-12 with schemars'
-/// `AddNullable` transform, so an `Option<T>` parameter is `"type": "T",
-/// "nullable": true`, and it kept the parameter type's `title` and doc comment
-/// at the schema root. rmcp 3 dropped the transform (an optional parameter
-/// becomes `"type": ["T", "null"]`) and strips the root title and description.
-/// Both describe the same accepted input, but clients see the schema itself,
-/// so every parameterized tool passes this to `#[tool(input_schema = ...)]`
-/// and the published schemas stay byte-for-byte what they were. Moving to
-/// rmcp's own form is a separate, deliberate change to the tool contract.
-fn published_input_schema<T: schemars::JsonSchema>() -> Arc<JsonObject> {
-    let mut settings = schemars::generate::SchemaSettings::draft2020_12();
-    settings.transforms = vec![Box::new(schemars::transform::AddNullable::default())];
-    let schema = settings.into_generator().into_root_schema_for::<T>();
-    match serde_json::to_value(schema) {
-        Ok(serde_json::Value::Object(object)) => Arc::new(object),
-        // A derived `JsonSchema` for a struct always serializes to an object;
-        // anything else would be a schemars bug, and an empty schema is the
-        // least surprising thing to publish if it ever happens.
-        _ => Arc::new(JsonObject::new()),
-    }
-}
-
-#[tool_router]
 impl TrovatoMcpServer {
     /// Create a new MCP server instance.
     ///
     /// `user_ctx` must be built from the same `user` via
-    /// [`crate::auth::build_user_context`] so that the `ItemService` has
+    /// [`crate::auth::build_user_context`] so that the kernel's services have
     /// the correct permissions for tap-based access control.
     ///
     /// `raw_token` is stored for periodic session revalidation — the server
@@ -199,7 +72,6 @@ impl TrovatoMcpServer {
             raw_token: Arc::new(raw_token),
             user_ctx: Arc::new(user_ctx),
             validated_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
-            tool_router: Self::tool_router(),
         }
     }
 
@@ -235,139 +107,108 @@ impl TrovatoMcpServer {
         Ok(())
     }
 
-    // =========================================================================
-    // Content tools (AC #3)
-    // =========================================================================
+    /// Every tool this server's user may call: its name and the kernel's own
+    /// `input_schema` for it. `list_tools` builds [`Tool`] from these; the
+    /// tool-parity tests (`tests/tools_parity_test.rs`) read this directly to
+    /// compare against the kernel registry.
+    pub async fn registered_tools(&self) -> Vec<(String, serde_json::Value)> {
+        tools::registry()
+            .visible_to(&self.user_ctx)
+            .into_iter()
+            .map(|def| (def.name().to_string(), def.input_schema().clone()))
+            .collect()
+    }
 
-    /// List content items with optional filtering by type, status, and author.
-    /// Returns paginated results.
-    #[tool(
-        description = "List content items with optional filtering by content type, status, and author. Returns paginated results with item ID, title, type, status, and timestamps.",
-        input_schema = published_input_schema::<ListItemsParams>(),
-    )]
-    async fn list_items(
+    /// Call one registered tool through [`tools::invoke`], exactly as
+    /// `call_tool` does — the one path a real `tools/call` request and this
+    /// server's own tests both run through.
+    pub async fn call_registered_tool(
         &self,
-        Parameters(params): Parameters<ListItemsParams>,
-    ) -> Result<CallToolResult, McpError> {
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, McpError> {
         self.revalidate_session().await?;
-        tools::items::list_items(&self.state, &self.user_ctx, params).await
-    }
-
-    /// Get a single content item by its UUID, including all fields.
-    #[tool(
-        description = "Get a single content item by its UUID. Returns the full item including title, type, status, author, timestamps, and all dynamic fields.",
-        input_schema = published_input_schema::<GetItemParams>(),
-    )]
-    async fn get_item(
-        &self,
-        Parameters(params): Parameters<GetItemParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::items::get_item(&self.state, &self.user_ctx, params).await
-    }
-
-    /// Create a new content item.
-    #[tool(
-        description = "Create a new content item. Requires specifying the content type and title. Dynamic fields depend on the content type schema. Returns the created item.",
-        input_schema = published_input_schema::<CreateItemParams>(),
-    )]
-    async fn create_item(
-        &self,
-        Parameters(params): Parameters<CreateItemParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::items::create_item(&self.state, &self.user_ctx, params).await
-    }
-
-    /// Update an existing content item by UUID.
-    #[tool(
-        description = "Update an existing content item by UUID. All fields are optional — only provided fields will be changed. Returns the updated item.",
-        input_schema = published_input_schema::<UpdateItemParams>(),
-    )]
-    async fn update_item(
-        &self,
-        Parameters(params): Parameters<UpdateItemParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::items::update_item(&self.state, &self.user_ctx, params).await
-    }
-
-    /// Delete a content item by UUID.
-    #[tool(
-        description = "Delete a content item by UUID. This is permanent and cannot be undone. Returns success or error.",
-        input_schema = published_input_schema::<DeleteItemParams>(),
-    )]
-    async fn delete_item(
-        &self,
-        Parameters(params): Parameters<DeleteItemParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::items::delete_item(&self.state, &self.user_ctx, params).await
-    }
-
-    /// Full-text search across all published content.
-    #[tool(
-        description = "Full-text search across all published content. Returns matching items with relevance scores and text snippets highlighting matches.",
-        input_schema = published_input_schema::<SearchParams>(),
-    )]
-    async fn search(
-        &self,
-        Parameters(params): Parameters<SearchParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::search::search(&self.state, &self.user_ctx, params).await
-    }
-
-    // =========================================================================
-    // Schema & category tools (AC #4)
-    // =========================================================================
-
-    /// List all content type definitions with their field schemas.
-    #[tool(
-        description = "List all content type definitions. Returns each type's machine name, label, description, and field definitions including field name, type, label, and whether it's required."
-    )]
-    async fn list_content_types(&self) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::content_types::list_content_types(&self.state, &self.user_ctx).await
-    }
-
-    /// List all categories.
-    #[tool(
-        description = "List all categories. Returns each category's machine name, label, description, and hierarchy type."
-    )]
-    async fn list_categories(&self) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::categories::list_categories(&self.state, &self.user_ctx).await
-    }
-
-    /// List tags in a specific category.
-    #[tool(
-        description = "List all tags within a specific category. Provide the category machine name. Returns tag ID, label, description, and weight.",
-        input_schema = published_input_schema::<ListTagsParams>(),
-    )]
-    async fn list_tags(
-        &self,
-        Parameters(params): Parameters<ListTagsParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::categories::list_tags(&self.state, &self.user_ctx, params).await
-    }
-
-    /// Execute a named Gather query.
-    #[tool(
-        description = "Execute a named Gather query definition. Gather queries are pre-defined content queries with filters, sorts, and pagination. Returns the query results as JSON.",
-        input_schema = published_input_schema::<RunGatherParams>(),
-    )]
-    async fn run_gather(
-        &self,
-        Parameters(params): Parameters<RunGatherParams>,
-    ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
-        tools::gather::run_gather(&self.state, &self.user_ctx, params).await
+        match tools::invoke(
+            &self.state,
+            &self.user_ctx,
+            Channel::Mcp,
+            name,
+            arguments,
+            InvokeMode::Normal,
+        )
+        .await
+        {
+            Ok(InvokeOutcome::Ok(output)) => Ok(output),
+            Err(e) => Err(mcp_error_for(e)),
+        }
     }
 }
 
-#[tool_handler(router = self.tool_router)]
+/// How this surface maps [`ToolError`] (design §2: every surface maps it
+/// exactly once). The JSON API's own mapping is
+/// `trovato_kernel::routes::tools_api::app_error_for`.
+fn mcp_error_for(e: ToolError) -> McpError {
+    match e {
+        ToolError::NotFound => McpError::invalid_params("no such tool".to_string(), None),
+        ToolError::InvalidInput { pointer, message } => {
+            McpError::invalid_params(format!("invalid input at {pointer}: {message}"), None)
+        }
+        ToolError::Unauthenticated => {
+            McpError::invalid_request("authentication required".to_string(), None)
+        }
+        ToolError::Forbidden { permission } => {
+            McpError::invalid_request(format!("permission denied: {permission}"), None)
+        }
+        ToolError::OutOfScope => {
+            McpError::invalid_request("out of scope for this credential".to_string(), None)
+        }
+        ToolError::Conflict => McpError::invalid_request("conflict".to_string(), None),
+        ToolError::RateLimited => McpError::invalid_request("rate limited".to_string(), None),
+        ToolError::ProposalRequired => McpError::invalid_request(
+            "this write must be proposed, not run directly".to_string(),
+            None,
+        ),
+        ToolError::Internal => McpError::internal_error("internal error".to_string(), None),
+    }
+}
+
+/// The `ToolAnnotations` MCP clients use to decide whether a tool needs
+/// confirmation before running: `readOnlyHint`, `destructiveHint`,
+/// `idempotentHint` (design §6), straight from the tool's own declaration.
+fn annotations_for(def: &ToolDef) -> ToolAnnotations {
+    ToolAnnotations {
+        title: Some(def.title().to_string()),
+        read_only_hint: Some(matches!(def.effect(), Effect::Read)),
+        destructive_hint: Some(matches!(def.effect(), Effect::Destructive)),
+        idempotent_hint: Some(def.idempotent()),
+        open_world_hint: None,
+    }
+}
+
+/// A JSON Schema `Value` as the `Arc<JsonObject>` MCP's `Tool` publishes, or
+/// an empty object in the unreachable case that a kernel-generated schema is
+/// not itself a JSON object.
+fn as_json_object(schema: &serde_json::Value) -> Arc<JsonObject> {
+    match schema {
+        serde_json::Value::Object(map) => Arc::new(map.clone()),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+/// One registered tool, as MCP's `tools/list` publishes it.
+fn tool_for(def: &Arc<ToolDef>) -> Tool {
+    Tool {
+        name: def.name().into(),
+        title: Some(def.title().to_string()),
+        description: Some(def.description().into()),
+        input_schema: as_json_object(def.input_schema()),
+        output_schema: Some(as_json_object(def.output_schema())),
+        annotations: Some(annotations_for(def)),
+        icons: None,
+        meta: None,
+    }
+}
+
 impl ServerHandler for TrovatoMcpServer {
     fn get_info(&self) -> ServerConfig {
         // server_info defaults to Implementation::from_build_env()
@@ -383,6 +224,43 @@ impl ServerHandler for TrovatoMcpServer {
              (CRUD, search, categories) and resources for schema introspection. \
              All operations respect the authenticated user's permissions.",
         )
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        tools::registry()
+            .get(name)
+            .filter(|def| self.user_ctx.can(def.permission()))
+            .map(tool_for)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        self.revalidate_session().await?;
+        let tools = tools::registry()
+            .visible_to(&self.user_ctx)
+            .into_iter()
+            .map(tool_for)
+            .collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let arguments = request
+            .arguments
+            .map(serde_json::Value::Object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        let output = self.call_registered_tool(&request.name, arguments).await?;
+        let text = serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string());
+        let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+        result.structured_content = Some(output);
+        Ok(result.into())
     }
 
     async fn list_resources(
@@ -416,242 +294,6 @@ impl ServerHandler for TrovatoMcpServer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-
-    // =========================================================================
-    // ListItemsParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn list_items_params_deserialize_full() {
-        let json = serde_json::json!({
-            "content_type": "article",
-            "status": 1,
-            "author_id": "550e8400-e29b-41d4-a716-446655440000",
-            "page": 2,
-            "per_page": 50,
-        });
-        let params: ListItemsParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.content_type.as_deref(), Some("article"));
-        assert_eq!(params.status, Some(1));
-        assert_eq!(
-            params.author_id.as_deref(),
-            Some("550e8400-e29b-41d4-a716-446655440000")
-        );
-        assert_eq!(params.page, Some(2));
-        assert_eq!(params.per_page, Some(50));
-    }
-
-    #[test]
-    fn list_items_params_deserialize_minimal() {
-        let json = serde_json::json!({});
-        let params: ListItemsParams = serde_json::from_value(json).expect("should deserialize");
-        assert!(params.content_type.is_none());
-        assert!(params.status.is_none());
-        assert!(params.author_id.is_none());
-        assert!(params.page.is_none());
-        assert!(params.per_page.is_none());
-    }
-
-    // =========================================================================
-    // GetItemParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn get_item_params_deserialize() {
-        let json = serde_json::json!({"id": "550e8400-e29b-41d4-a716-446655440000"});
-        let params: GetItemParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.id, "550e8400-e29b-41d4-a716-446655440000");
-    }
-
-    #[test]
-    fn get_item_params_requires_id() {
-        let json = serde_json::json!({});
-        let result = serde_json::from_value::<GetItemParams>(json);
-        assert!(result.is_err(), "should require 'id' parameter");
-    }
-
-    // =========================================================================
-    // CreateItemParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn create_item_params_deserialize_full() {
-        let json = serde_json::json!({
-            "content_type": "article",
-            "title": "New Article",
-            "status": 1,
-            "fields": {"body": {"value": "<p>Hello</p>"}},
-        });
-        let params: CreateItemParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.content_type, "article");
-        assert_eq!(params.title, "New Article");
-        assert_eq!(params.status, Some(1));
-        assert!(params.fields.is_some());
-    }
-
-    #[test]
-    fn create_item_params_requires_content_type_and_title() {
-        let json = serde_json::json!({"title": "Test"});
-        assert!(serde_json::from_value::<CreateItemParams>(json).is_err());
-
-        let json = serde_json::json!({"content_type": "page"});
-        assert!(serde_json::from_value::<CreateItemParams>(json).is_err());
-    }
-
-    #[test]
-    fn create_item_params_minimal() {
-        let json = serde_json::json!({
-            "content_type": "page",
-            "title": "Minimal",
-        });
-        let params: CreateItemParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.content_type, "page");
-        assert_eq!(params.title, "Minimal");
-        assert!(params.status.is_none());
-        assert!(params.fields.is_none());
-    }
-
-    // =========================================================================
-    // UpdateItemParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn update_item_params_deserialize_full() {
-        let json = serde_json::json!({
-            "id": "550e8400-e29b-41d4-a716-446655440000",
-            "title": "Updated",
-            "status": 0,
-            "fields": {"body": {"value": "new body"}},
-            "log": "Updated via test",
-        });
-        let params: UpdateItemParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.id, "550e8400-e29b-41d4-a716-446655440000");
-        assert_eq!(params.title.as_deref(), Some("Updated"));
-        assert_eq!(params.status, Some(0));
-        assert!(params.fields.is_some());
-        assert_eq!(params.log.as_deref(), Some("Updated via test"));
-    }
-
-    #[test]
-    fn update_item_params_requires_id() {
-        let json = serde_json::json!({"title": "Updated"});
-        assert!(serde_json::from_value::<UpdateItemParams>(json).is_err());
-    }
-
-    #[test]
-    fn update_item_params_minimal() {
-        let json = serde_json::json!({"id": "550e8400-e29b-41d4-a716-446655440000"});
-        let params: UpdateItemParams = serde_json::from_value(json).expect("should deserialize");
-        assert!(params.title.is_none());
-        assert!(params.status.is_none());
-        assert!(params.fields.is_none());
-        assert!(params.log.is_none());
-    }
-
-    // =========================================================================
-    // DeleteItemParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn delete_item_params_deserialize() {
-        let json = serde_json::json!({"id": "550e8400-e29b-41d4-a716-446655440000"});
-        let params: DeleteItemParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.id, "550e8400-e29b-41d4-a716-446655440000");
-    }
-
-    #[test]
-    fn delete_item_params_requires_id() {
-        let json = serde_json::json!({});
-        assert!(serde_json::from_value::<DeleteItemParams>(json).is_err());
-    }
-
-    // =========================================================================
-    // SearchParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn search_params_deserialize_full() {
-        let json = serde_json::json!({
-            "query": "rust conference",
-            "limit": 10,
-            "offset": 20,
-        });
-        let params: SearchParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.query, "rust conference");
-        assert_eq!(params.limit, Some(10));
-        assert_eq!(params.offset, Some(20));
-    }
-
-    #[test]
-    fn search_params_requires_query() {
-        let json = serde_json::json!({"limit": 10});
-        assert!(serde_json::from_value::<SearchParams>(json).is_err());
-    }
-
-    #[test]
-    fn search_params_minimal() {
-        let json = serde_json::json!({"query": "test"});
-        let params: SearchParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.query, "test");
-        assert!(params.limit.is_none());
-        assert!(params.offset.is_none());
-    }
-
-    // =========================================================================
-    // ListTagsParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn list_tags_params_deserialize() {
-        let json = serde_json::json!({"category_id": "topics"});
-        let params: ListTagsParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.category_id, "topics");
-    }
-
-    #[test]
-    fn list_tags_params_requires_category_id() {
-        let json = serde_json::json!({});
-        assert!(serde_json::from_value::<ListTagsParams>(json).is_err());
-    }
-
-    // =========================================================================
-    // RunGatherParams deserialization
-    // =========================================================================
-
-    #[test]
-    fn run_gather_params_deserialize_full() {
-        let json = serde_json::json!({
-            "query_id": "conferences_list",
-            "page": 3,
-            "filters": {"topic": "rust", "year": 2025},
-        });
-        let params: RunGatherParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.query_id, "conferences_list");
-        assert_eq!(params.page, Some(3));
-        let filters = params.filters.expect("should have filters");
-        assert_eq!(filters.len(), 2);
-        assert_eq!(filters["topic"], serde_json::json!("rust"));
-        assert_eq!(filters["year"], serde_json::json!(2025));
-    }
-
-    #[test]
-    fn run_gather_params_requires_query_id() {
-        let json = serde_json::json!({"page": 1});
-        assert!(serde_json::from_value::<RunGatherParams>(json).is_err());
-    }
-
-    #[test]
-    fn run_gather_params_minimal() {
-        let json = serde_json::json!({"query_id": "my_query"});
-        let params: RunGatherParams = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(params.query_id, "my_query");
-        assert!(params.page.is_none());
-        assert!(params.filters.is_none());
-    }
-
-    // =========================================================================
-    // SESSION_REVALIDATION_SECS
-    // =========================================================================
 
     #[test]
     fn session_revalidation_interval_is_five_minutes() {
