@@ -35,7 +35,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sea_query::{Expr, PostgresQueryBuilder, Query, SimpleExpr, Value};
@@ -49,9 +48,6 @@ use crate::tap::UserContext;
 
 /// The site permission that skips group rules.
 pub const BYPASS_GROUP_ACCESS: &str = "bypass group access";
-
-/// How long a server trusts its copy of the group types without a bump.
-const TYPES_TTL: Duration = Duration::from_secs(60);
 
 /// What group rules say about one item, one operation and one user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,9 +630,9 @@ pub struct GroupRules {
 
 struct Inner {
     pool: PgPool,
-    cached: RwLock<Option<(Arc<GroupTypeSet>, Instant)>>,
-    /// Bumped by every clear, so a load that raced a clear does not store
-    /// what it read before it.
+    cached: RwLock<Option<Arc<GroupTypeSet>>>,
+    /// Bumped by every load and clear, so a load that raced a newer one
+    /// does not store what it read before it.
     epoch: AtomicU64,
 }
 
@@ -652,7 +648,23 @@ impl GroupRules {
         }
     }
 
-    /// Drop this server's copy of the group types.
+    /// Read the group types from the database into this server's copy: at
+    /// startup, on a `GroupTypes` cache bump, after this server's own writes,
+    /// and periodically, so the request path never asks the database for
+    /// them. A load that raced a newer one does not overwrite it.
+    pub async fn reload(&self) -> Result<Arc<GroupTypeSet>> {
+        let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let set = Arc::new(GroupTypeSet::new(load_types(&self.inner.pool).await?));
+        if self.inner.epoch.load(Ordering::SeqCst) == epoch
+            && let Ok(mut c) = self.inner.cached.write()
+        {
+            *c = Some(set.clone());
+        }
+        Ok(set)
+    }
+
+    /// Forget this server's copy, so the next read loads it: what a failed
+    /// reload falls back to.
     pub fn clear(&self) {
         self.inner.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut c) = self.inner.cached.write() {
@@ -660,22 +672,14 @@ impl GroupRules {
         }
     }
 
-    /// Every group type, from this server's copy or the database.
+    /// Every group type: this server's copy, loaded once if there is none.
     pub async fn types(&self) -> Result<Arc<GroupTypeSet>> {
         if let Ok(c) = self.inner.cached.read()
-            && let Some((set, at)) = c.as_ref()
-            && at.elapsed() < TYPES_TTL
+            && let Some(set) = c.as_ref()
         {
             return Ok(set.clone());
         }
-        let epoch = self.inner.epoch.load(Ordering::SeqCst);
-        let set = Arc::new(GroupTypeSet::new(load_types(&self.inner.pool).await?));
-        if self.inner.epoch.load(Ordering::SeqCst) == epoch
-            && let Ok(mut c) = self.inner.cached.write()
-        {
-            *c = Some((set.clone(), Instant::now()));
-        }
-        Ok(set)
+        self.reload().await
     }
 
     /// What group rules say about `op` on `item` for `user`.

@@ -1445,6 +1445,26 @@ impl AppState {
             });
         }
         {
+            // Group types (B298a): loaded now, so no request asks for them,
+            // then reloaded with the content types, for a bump this server
+            // missed.
+            let rules = items.group_rules().clone();
+            if let Err(e) = rules.reload().await {
+                warn!(error = %e, "failed to load group types");
+            }
+            let interval = cache_config.ttl_content_types;
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                tick.tick().await; // skip immediate first tick
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = rules.reload().await {
+                        warn!(error = %e, "failed to reload group types from database");
+                    }
+                }
+            });
+        }
+        {
             let gq = gather.clone();
             let interval = gq.reload_interval();
             tokio::spawn(async move {
@@ -1648,7 +1668,13 @@ impl AppState {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
                 }
             }
-            CacheKind::GroupTypes => self.inner.items.group_rules().clear(),
+            CacheKind::GroupTypes => {
+                let rules = self.inner.items.group_rules();
+                if let Err(e) = rules.reload().await {
+                    warn!(error = %e, "failed to reload group types after a bump");
+                    rules.clear();
+                }
+            }
         }
     }
 

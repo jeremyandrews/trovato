@@ -162,7 +162,9 @@ inlined: a user in 2,000 groups gets the same predicate as a user in one.
 Cost:
 
 - A site with no group types runs exactly the SQL it ran before, and the
-  item check makes no query.
+  item check makes no query. Each server loads the group types at startup,
+  after a change, and with the content types' periodic reload; no request
+  reads them from the database.
 - A gather over item types no group type governs gets no predicate.
 - A listing of 50 grouped items makes the same number of queries as a listing
   of 50 ungrouped items of a governed type (7 in `group_test`).

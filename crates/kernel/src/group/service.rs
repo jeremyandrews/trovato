@@ -112,9 +112,13 @@ impl GroupService {
         self.items.group_rules()
     }
 
-    /// Clear every server's copy of the group types.
-    fn types_changed(&self) {
-        self.rules().clear();
+    /// Reload this server's copy of the group types, and tell every other
+    /// server to.
+    async fn types_changed(&self) {
+        if let Err(e) = self.rules().reload().await {
+            tracing::warn!(error = %e, "failed to reload group types after a write");
+            self.rules().clear();
+        }
         bump(CacheKind::GroupTypes);
         crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_string()]);
     }
@@ -232,7 +236,7 @@ impl GroupService {
         .execute(&self.pool)
         .await
         .context("save group type")?;
-        self.types_changed();
+        self.types_changed().await;
         Ok(())
     }
 
@@ -265,7 +269,7 @@ impl GroupService {
             .rows_affected()
             > 0;
         tx.commit().await?;
-        self.types_changed();
+        self.types_changed().await;
         Ok(deleted)
     }
 
