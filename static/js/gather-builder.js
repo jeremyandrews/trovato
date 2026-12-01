@@ -55,6 +55,38 @@
     // literal text, so the form refuses it (B279).
     var RESERVED_CONTEXTUAL_KEYWORDS = ['current_item', 'current_user', 'current_time', 'current_date'];
 
+    // A string starting with this reads back as "a field of this item"
+    // (`ContextualValue::CurrentItemField`), so a fixed value may not either.
+    var CURRENT_ITEM_FIELD_PREFIX = 'current_item.fields.';
+
+    /** Whether the fixed text `text`, stored as is, would read back as a contextual value. */
+    function readsAsContextual(text) {
+        return RESERVED_CONTEXTUAL_KEYWORDS.indexOf(text) !== -1
+            || (text.indexOf(CURRENT_ITEM_FIELD_PREFIX) === 0 && text.length > CURRENT_ITEM_FIELD_PREFIX.length);
+    }
+
+    /**
+     * `JSON.parse`, keeping an integer too large for a JavaScript number
+     * exactly as written (`JSON.rawJSON`, where the browser has it): the
+     * engine stores 64 bit integers, and a filter value read into a double
+     * would be saved back rounded.
+     */
+    function parseJsonExact(text) {
+        if (typeof JSON.rawJSON !== 'function') return JSON.parse(text);
+        return JSON.parse(text, function (key, value, context) {
+            if (typeof value === 'number' && !Number.isSafeInteger(value) && context
+                && typeof context.source === 'string' && /^-?\d+$/.test(context.source)) {
+                return JSON.rawJSON(context.source);
+            }
+            return value;
+        });
+    }
+
+    /** Whether `v` is a number kept verbatim by [`parseJsonExact`]. */
+    function isRawNumber(v) {
+        return typeof JSON.isRawJSON === 'function' && JSON.isRawJSON(v);
+    }
+
     // Refreshers the base-table listener calls so every filter row's operator
     // list drops (or restores) `semantic_similarity` when the table changes.
     var operatorSelectRefreshers = [];
@@ -172,7 +204,7 @@
         try {
             var defVal = definitionInput.value;
             if (defVal && defVal !== '{}') {
-                var parsed = JSON.parse(defVal);
+                var parsed = parseJsonExact(defVal);
                 definition.base_table    = parsed.base_table    || definition.base_table;
                 definition.filters       = parsed.filters       || [];
                 definition.sorts         = parsed.sorts         || [];
@@ -303,6 +335,9 @@
         if (value === null || value === undefined) {
             return { source: 'fixed', text: '', list: [] };
         }
+        if (isRawNumber(value)) {
+            return { source: 'fixed', text: value.rawJSON, list: [value.rawJSON] };
+        }
         if (typeof value === 'string') {
             if (RESERVED_CONTEXTUAL_KEYWORDS.indexOf(value) !== -1) {
                 return { source: value };
@@ -311,6 +346,7 @@
         }
         if (Array.isArray(value)) {
             var list = value.map(function (item) {
+                if (isRawNumber(item)) return item.rawJSON;
                 return typeof item === 'string' ? item : JSON.stringify(item);
             });
             return { source: 'fixed', text: list.join(', '), list: list };
@@ -405,9 +441,14 @@
             })
             : null;
         populateOperatorSelect(opSelect, unknownOperator ? '' : raw.operator, unknownOperatorLabel);
+        // A row kept verbatim offers no control that would look editable.
+        opSelect.disabled = unknown;
+        // Returns whether the row is still on the page, so the base table
+        // listener drops the refresher of a removed row.
         operatorSelectRefreshers.push(function () {
-            if (unknownOperator) return;
-            populateOperatorSelect(opSelect, opSelect.value, null);
+            if (!row.isConnected) return false;
+            if (!unknown) populateOperatorSelect(opSelect, opSelect.value, null);
+            return true;
         });
         // Value source
         var sourceSelect = document.createElement('select');
@@ -435,7 +476,8 @@
         fixedInput.type = 'text';
         fixedInput.className = 'form-text';
         fixedInput.placeholder = I18N.strings.value;
-        fixedInput.value = parsedValue.text || '';
+        // A value shape the builder cannot edit is still shown, as JSON.
+        fixedInput.value = parsedValue.source === 'unknown' ? JSON.stringify(raw.value) : (parsedValue.text || '');
         fixedInput.setAttribute('aria-label', I18N.strings.filter_value);
         fixedInput.dataset.role = 'value-fixed';
         fixedInput.disabled = unknown;
@@ -511,16 +553,33 @@
             readFiltersFromDOM();
             syncToHiddenInputs();
         });
+        var shownOperator = opSelect.value;
         opSelect.addEventListener('change', function () {
             // Changing the operator alone does not touch the value: a
             // number, boolean or UUID fixed value still keeps its JSON type
-            // on save unless the value itself is also edited.
+            // on save unless the value itself is also edited. Moving between
+            // a single value and a list does: the box shown changes, so the
+            // value carries over into it and is saved as shown there.
+            var wasList = LIST_OPERATORS[shownOperator] === true;
+            var isList = LIST_OPERATORS[opSelect.value] === true;
+            shownOperator = opSelect.value;
+            if (wasList !== isList && sourceSelect.value === 'fixed') {
+                if (isList) {
+                    listInput.value = splitListInput(fixedInput.value).join('\n');
+                } else {
+                    fixedInput.value = splitListInput(listInput.value).join(', ');
+                }
+                valueTouched = true;
+            }
             updateValueControls();
             error.hidden = true;
             readFiltersFromDOM();
             syncToHiddenInputs();
         });
-        sourceSelect.addEventListener('change', markTouched);
+        sourceSelect.addEventListener('change', function () {
+            updateValueControls();
+            markTouched();
+        });
         fixedInput.addEventListener('input', markTouched);
         listInput.addEventListener('input', markTouched);
         itemFieldInput.addEventListener('input', markTouched);
@@ -559,14 +618,25 @@
         function validate() {
             if (unknown) return null;
             var op = opSelect.value;
+            // An operator that only works on `item`, left selected after the
+            // base table changed.
+            var itemOnly = OPERATORS.filter(function (o) { return o.value === op && o.item_only; })[0];
+            if (itemOnly && definition.base_table !== 'item') {
+                return {
+                    message: fillTemplate(I18N.strings.item_only_operator_error, { operator: itemOnly.label }),
+                    input: opSelect,
+                };
+            }
+            // An untouched value is saved exactly as it was loaded, never
+            // read back from the boxes, so there is nothing to check.
+            if (!valueTouched) return null;
             if (NO_VALUE_OPERATORS[op] || sourceSelect.value !== 'fixed') return null;
+            // Exactly what is saved: list entries trimmed, a single value as typed.
             var candidates = LIST_OPERATORS[op] ? splitListInput(listInput.value) : [fixedInput.value];
-            var hit = candidates.filter(function (c) {
-                return RESERVED_CONTEXTUAL_KEYWORDS.indexOf(c.trim()) !== -1;
-            })[0];
-            if (!hit) return null;
+            var hit = candidates.filter(readsAsContextual)[0];
+            if (hit === undefined) return null;
             return {
-                message: fillTemplate(I18N.strings.reserved_keyword_error, { keyword: hit.trim() }),
+                message: fillTemplate(I18N.strings.reserved_keyword_error, { keyword: hit }),
                 input: LIST_OPERATORS[op] ? listInput : fixedInput,
             };
         }
@@ -1143,7 +1213,7 @@
             definition.stage_aware = !!STAGE_AWARE_TABLES[definition.base_table];
             // `semantic_similarity` only applies to `item`: drop it from (or
             // restore it to) every filter row's operator list.
-            operatorSelectRefreshers.forEach(function (refresh) { refresh(); });
+            operatorSelectRefreshers = operatorSelectRefreshers.filter(function (refresh) { return refresh(); });
             readFiltersFromDOM();
             syncToHiddenInputs();
         });

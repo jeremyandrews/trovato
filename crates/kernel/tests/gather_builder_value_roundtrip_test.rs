@@ -290,10 +290,46 @@ fn attribute(tag: &str, name: &str) -> Option<String> {
 }
 
 /// Whether the start tag `tag` carries the boolean attribute `name`.
+///
+/// `tag` is the start tag without its closing `>`. Quoted values are skipped,
+/// so a value that happens to contain the word is not read as the attribute.
 fn has_attribute(tag: &str, name: &str) -> bool {
-    tag.contains(&format!(" {name}="))
-        || tag.contains(&format!(" {name}>"))
-        || tag.contains(&format!(" {name} "))
+    let mut bare = String::new();
+    let mut in_quotes = false;
+    for c in tag.chars() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            _ if in_quotes => {}
+            '/' => bare.push(' '),
+            _ => bare.push(c),
+        }
+    }
+    bare.split_whitespace()
+        .skip(1)
+        .any(|token| token.split('=').next() == Some(name))
+}
+
+/// The control reader treats a bare boolean attribute the way a browser does
+/// wherever it stands in the tag: last, before `/>`, or with a value.
+#[test]
+fn rendered_controls_reads_boolean_attributes_like_a_browser() {
+    let form = r#"<form id="f">
+        <input name="off" disabled>
+        <input type="checkbox" name="ticked" checked>
+        <input type="checkbox" name="unticked" title="not checked">
+        <input type="checkbox" name="closed" checked />
+        <input type="radio" name="valued" value="b" checked="checked">
+        <select name="pick"><option value="a">A</option><option value="b" selected>B</option></select>
+    </form>"#;
+    assert_eq!(
+        rendered_controls(form),
+        vec![
+            ("ticked".to_string(), "on".to_string()),
+            ("closed".to_string(), "on".to_string()),
+            ("valued".to_string(), "b".to_string()),
+            ("pick".to_string(), "b".to_string()),
+        ]
+    );
 }
 
 /// Every named control in `form` (an `<input>`, `<select>` or `<textarea>`)
@@ -688,13 +724,16 @@ fn related_recipes_built_through_form_fields_finds_items_sharing_a_tag() {
         let title = |label: &str| format!("{marker} {label}");
 
         let r1 = article(app, &title("R1"), json!({ "tags": [shared_tag] })).await;
-        // Unused but keeps r2 from looking dead to a reader scanning the test.
         let _r2 = article(
             app,
             &title("R2"),
             json!({ "tags": [shared_tag, unique_tag] }),
         )
         .await;
+        // Same marker, not the item shown, and no tag in common with R1:
+        // listed only if the tag filter were ignored.
+        let other_tag = Uuid::now_v7().to_string();
+        let _r3 = article(app, &title("R3"), json!({ "tags": [other_tag] })).await;
 
         let id = query_id(&format!(
             "related_{}",

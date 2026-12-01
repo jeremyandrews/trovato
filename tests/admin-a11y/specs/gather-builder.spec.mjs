@@ -72,8 +72,9 @@ function escapeAttribute(text) {
  * Open the builder on `definition` without storing anything: the create
  * page is served with `definition` in its definition_json input, exactly as
  * the server renders a stored one, and Save is captured instead of sent.
- * Returns a function giving the submitted definition_json, parsed, or
- * `undefined` when nothing was submitted.
+ * `definition` is an object, or JSON text served exactly as written. Returns
+ * a function giving the submitted definition_json, parsed, or `undefined`
+ * when nothing was submitted; its `raw()` gives the submitted text.
  */
 async function openBuilderWith(page, definition) {
   let submitted;
@@ -85,15 +86,17 @@ async function openBuilderWith(page, definition) {
     }
     const response = await route.fetch();
     const html = await response.text();
-    const json = escapeAttribute(JSON.stringify(definition));
+    const json = escapeAttribute(typeof definition === 'string' ? definition : JSON.stringify(definition));
     const served = html.replace(/<input\b[^>]*\bname="definition_json"[^>]*>/, (tag) =>
-      tag.replace(/\bvalue="[^"]*"/, `value="${json}"`),
+      tag.replace(/\bvalue="[^"]*"/, () => `value="${json}"`),
     );
     expect(served, 'the create page has a definition_json input').not.toBe(html);
     await route.fulfill({ response, body: served });
   });
   await page.goto('/admin/gather/create');
-  return () => (submitted ? JSON.parse(submitted.get('definition_json')) : undefined);
+  const parsed = () => (submitted ? JSON.parse(submitted.get('definition_json')) : undefined);
+  parsed.raw = () => (submitted ? submitted.get('definition_json') : undefined);
+  return parsed;
 }
 
 /** Press Save and wait for the captured submission. */
@@ -314,4 +317,120 @@ test('Save with nothing edited submits every filter, sort, relationship and incl
 
   await save(page);
   expect(submitted(), 'the form was submitted').toEqual(DEFINITION_WITH_UNSHOWN_KEYS);
+});
+
+/** The filter row at `index`: its field, operator and value source controls. */
+function filterRow(page, index) {
+  const row = page.locator('.gather-block-row--filter').nth(index);
+  return {
+    row,
+    field: row.locator('[data-role="field-name"]'),
+    operator: row.locator('select').nth(0),
+    source: row.locator('select').nth(1),
+    fixed: row.locator('[data-role="value-fixed"]'),
+    list: row.locator('[data-role="value-list"]'),
+    itemField: row.locator('[data-role="value-item-field"]'),
+    urlArg: row.locator('[data-role="value-url-arg"]'),
+    error: row.locator('.gather-filter-row__error'),
+  };
+}
+
+test('a new filter takes its value from a field of this item or a URL argument once that source is chosen', async ({
+  page,
+}) => {
+  const submitted = await openBuilderWith(page, wholeDefinition([]));
+
+  await page.locator('#add-filter').click();
+  const tags = filterRow(page, 0);
+  await tags.field.fill('fields.field_tags');
+  await tags.operator.selectOption('has_any_tag');
+  await tags.source.selectOption('current_item_field');
+  await expect(tags.itemField).toBeVisible();
+  await expect(tags.list).toBeHidden();
+  await tags.itemField.fill('field_tags');
+
+  await page.locator('#add-filter').click();
+  const category = filterRow(page, 1);
+  await category.field.fill('fields.field_category');
+  await category.source.selectOption('url_arg');
+  await expect(category.urlArg).toBeVisible();
+  await expect(category.fixed).toBeHidden();
+  await category.urlArg.fill('cat');
+
+  await save(page);
+  expect(submitted().filters).toEqual([
+    { field: 'fields.field_tags', operator: 'has_any_tag', value: { current_item_field: 'field_tags' } },
+    { field: 'fields.field_category', operator: 'equals', value: { url_arg: 'cat' } },
+  ]);
+});
+
+test('moving between a single value and a list operator saves the value the box shows', async ({ page }) => {
+  const submitted = await openBuilderWith(page, wholeDefinition([{ field: 'title', operator: 'equals', value: 'a,b' }]));
+
+  const loaded = filterRow(page, 0);
+  await loaded.operator.selectOption('in');
+  await expect(loaded.list).toHaveValue('a\nb');
+
+  await page.locator('#add-filter').click();
+  const typed = filterRow(page, 1);
+  await typed.field.fill('title');
+  await typed.fixed.fill('x, y');
+  await typed.operator.selectOption('not_in');
+  await expect(typed.list).toHaveValue('x\ny');
+
+  await save(page);
+  expect(submitted().filters).toEqual([
+    { field: 'title', operator: 'in', value: ['a', 'b'] },
+    { field: 'title', operator: 'not_in', value: ['x', 'y'] },
+  ]);
+});
+
+test('stored values that only look contextual save untouched, and a typed one that reads as contextual is refused', async ({
+  page,
+}) => {
+  const definition = wholeDefinition([
+    { field: 'title', operator: 'equals', value: ' current_user ' },
+    { field: 'author_id', operator: 'in', value: ['current_user', 'x'] },
+  ]);
+  const submitted = await openBuilderWith(page, definition);
+  await save(page);
+  expect(submitted()).toEqual(definition);
+
+  const again = await openBuilderWith(page, wholeDefinition([{ field: 'title', operator: 'equals', value: 'placeholder' }]));
+  const row = filterRow(page, 0);
+  await row.fixed.fill('current_item.fields.field_tags');
+  await page.locator('#gather-form [type=submit]').click();
+  await expect(row.error).toBeVisible();
+  expect(again()).toBeUndefined();
+});
+
+test('an integer too large for a JavaScript number saves untouched as written', async ({ page }) => {
+  const text =
+    '{"base_table":"item","stage_aware":true,"fields":[],"filters":[{"field":"fields.big","operator":"equals","value":9007199254740993}],"sorts":[],"relationships":[],"includes":{}}';
+  const submitted = await openBuilderWith(page, text);
+  await expect(filterRow(page, 0).fixed).toHaveValue('9007199254740993');
+  await save(page);
+  expect(submitted.raw()).toContain('"value":9007199254740993');
+});
+
+test('an operator that works only on items is refused after the base table changes', async ({ page }) => {
+  const submitted = await openBuilderWith(
+    page,
+    wholeDefinition([{ field: 'title', operator: 'semantic_similarity', value: 'find similar items' }]),
+  );
+  await page.locator('#base_table').selectOption('users');
+  await page.locator('#gather-form [type=submit]').click();
+  await expect(filterRow(page, 0).error).toBeVisible();
+  expect(submitted()).toBeUndefined();
+});
+
+test('a known operator with a value shape the builder cannot show is read only and shows the value', async ({ page }) => {
+  const definition = wholeDefinition([{ field: 'title', operator: 'equals', value: { newer_source: 'x' } }]);
+  const submitted = await openBuilderWith(page, definition);
+  const row = filterRow(page, 0);
+  await expect(row.row).toHaveClass(/gather-filter-row--unknown/);
+  await expect(row.operator).toBeDisabled();
+  await expect(row.fixed).toHaveValue('{"newer_source":"x"}');
+  await save(page);
+  expect(submitted()).toEqual(definition);
 });

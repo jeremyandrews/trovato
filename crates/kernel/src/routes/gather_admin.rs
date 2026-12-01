@@ -161,6 +161,10 @@ const BUILDER_STRINGS: &[(&str, &str)] = &[
         "“{keyword}” cannot be stored as a fixed value: that exact spelling always reads as the matching value source above. Choose that source instead, or use different wording.",
     ),
     (
+        "item_only_operator_error",
+        "“{operator}” works only when the base table is Content (item). Choose another operator, or set the base table back to Content.",
+    ),
+    (
         "unknown_operator_option",
         "Not shown by this builder ({operator})",
     ),
