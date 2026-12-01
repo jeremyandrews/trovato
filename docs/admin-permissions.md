@@ -123,6 +123,13 @@ database even if the service check above it did not.
 `view revisions` and `delete revisions` are granted by no migration; an
 administrator holds both implicitly, as every permission here.
 
+An item in a group is decided by group permissions, not by the site
+permissions above, for every operation its group type governs: a role holding
+`edit any content` cannot edit a private group's content it is not a member
+of. `bypass group access` skips group rules; a migration grants it to every
+role holding `administer site`, and an administrator holds it implicitly. See
+[Groups](groups.md).
+
 ## Comments, files and media
 
 | Route | Method | Permission |

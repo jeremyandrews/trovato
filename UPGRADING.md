@@ -98,6 +98,24 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Groups: four new tables, two triggers, and `bypass group access`
+
+Who: every site. What changed: migration `20261218000001_create_groups`
+adds the group tables (`group_type`, `group_relationship`,
+`group_membership_role`, `group_stats`) and two triggers that take a deleted
+item or user out of every group. It is additive: the previous release keeps
+working beside it, and a rollback leaves the tables unused.
+
+The migration grants the new site permission `bypass group access` to every
+role that holds `administer site`. A superuser holds it implicitly.
+
+Nothing else changes until a site defines a group type: with none, item
+access, Gather's SQL and its query counts are what they were. Once a group
+type exists, an item placed in one of its groups is decided by group
+permissions for every operation the type governs, whatever site permissions
+a user holds. One gap remains until B298b: `/sitemap.xml` still lists
+published items in private groups. See [docs/groups.md](docs/groups.md).
+
 ### A site's own comment template: `csrf_token` and `_csrf` are deprecated
 
 **Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides

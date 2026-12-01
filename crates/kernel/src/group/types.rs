@@ -1,7 +1,7 @@
 //! Group type configuration (B298a).
 //!
 //! A group type is config: one `group_type` row, its settings in a JSON
-//! document this module reads and writes. The type's machine name is also the
+//! document this file reads and writes. The type's machine name is also the
 //! item type of its groups: a group is an item of that type.
 
 use std::collections::HashSet;
