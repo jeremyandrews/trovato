@@ -14,3 +14,9 @@ user without the permission is ignored. Viewing an item runs no extra
 queries. For a menu editor, the form and its save each read the two menus'
 links (two queries). `item_form_menu_test` covers creating, updating and
 removing the link, and the permission.
+
+The parent select leaves out the item's own link and every link under it,
+and the save refuses them as a parent too. Without that, picking a child of
+the item's link wrote a parent cycle, which takes the link and everything
+under it out of the rendered menu. The menu admin already refused that
+(`admin_menu::descendants_of`, now shared).

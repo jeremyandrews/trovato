@@ -1065,12 +1065,16 @@ pub(crate) async fn menu_element(
     }
     let links = offered_menu_links(state).await;
     let current = item_link(&links, item);
+    // The item's own link and everything under it cannot be its parent.
+    let own_subtree = current
+        .map(|c| super::admin_menu::descendants_of(&links, c.id))
+        .unwrap_or_default();
 
     let mut parents: Vec<(String, String)> = Vec::new();
     for (menu, label) in ITEM_MENUS {
         parents.push((format!("{menu}:"), label.to_string()));
         for link in links.iter().filter(|l| l.menu_name == menu) {
-            if current.is_some_and(|c| c.id == link.id) {
+            if own_subtree.contains(&link.id) {
                 continue;
             }
             let depth = if link.parent_id.is_some() {
@@ -1175,11 +1179,15 @@ pub(crate) async fn apply_menu(
     let Some((menu, _)) = ITEM_MENUS.iter().find(|(m, _)| *m == menu) else {
         return;
     };
-    // A parent must be a link of the chosen menu, and not the item's own.
+    // A parent must be a link of the chosen menu, and neither the item's own
+    // link nor one under it, which would make a cycle (the menu admin refuses
+    // the same).
+    let own_subtree = current
+        .as_ref()
+        .map(|c| super::admin_menu::descendants_of(&links, c.id))
+        .unwrap_or_default();
     let parent_id = Uuid::parse_str(parent).ok().filter(|p| {
-        links.iter().any(|l| {
-            l.id == *p && l.menu_name == *menu && current.as_ref().is_none_or(|c| c.id != *p)
-        })
+        !own_subtree.contains(p) && links.iter().any(|l| l.id == *p && l.menu_name == *menu)
     });
     let weight = posted
         .get("menu_weight")

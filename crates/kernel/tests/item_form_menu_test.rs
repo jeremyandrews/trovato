@@ -167,6 +167,65 @@ fn the_item_form_puts_the_item_in_the_main_menu() {
             "one link, updated, not a second"
         );
 
+        // A link under the item's own cannot become its parent: that would be
+        // a cycle, which the menu admin refuses too.
+        let own: Uuid = sqlx::query_scalar("SELECT id FROM menu_link WHERE path = $1")
+            .bind(format!("/item/{id}"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let child = app
+            .state
+            .menu_links()
+            .create(trovato_kernel::models::CreateMenuLink {
+                menu_name: Some("footer".to_string()),
+                path: format!("/b157b-child-{tag}"),
+                title: format!("Child {tag}"),
+                parent_id: Some(own),
+                weight: None,
+                hidden: None,
+                plugin: None,
+                stage_id: None,
+            })
+            .await
+            .unwrap();
+        let pool = app.db.clone();
+        let child_id = child.id;
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM menu_link WHERE id = $1")
+                .bind(child_id)
+                .execute(&pool)
+                .await;
+        });
+        let (_, html) = get(app, &cookies, &edit).await;
+        assert!(
+            !html.contains(&format!("footer:{child_id}")),
+            "a link under the item's own is not offered as its parent"
+        );
+        let status = submit(
+            app,
+            &cookies,
+            &edit,
+            &format!(
+                "title={}&menu_enabled=1&menu_title=x&menu_parent=footer%3A{child_id}",
+                urlencoding::encode(&title)
+            ),
+        )
+        .await;
+        assert!(status.is_success() || status.is_redirection(), "{status}");
+        let parent: Option<Uuid> =
+            sqlx::query_scalar("SELECT parent_id FROM menu_link WHERE id = $1")
+                .bind(own)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(parent, None, "no cycle written");
+        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+            .bind(child_id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
         // Unchecked, the link is removed.
         let status = submit(
             app,
