@@ -57,7 +57,16 @@ added.
 
 Reach the endpoint only from the proxy itself (loopback, if the proxy and
 the kernel share a host or a pod) or set `DOMAIN_CHECK_SECRET` and configure
-the proxy to send it as `Authorization: Bearer {secret}`.
+the proxy to send it as `Authorization: Bearer {secret}`. The loopback rule
+trusts a request with no `X-Forwarded-For` as coming from the machine
+itself, so a proxy on the same host that does not add that header makes the
+endpoint answerable by anyone it forwards: set `DOMAIN_CHECK_SECRET` in that
+setup. (The worst a stranger learns is which custom domains are routed,
+which DNS already tells them; it cannot cause a certificate to be issued.)
+
+Use `TENANT_RESOLUTION_METHOD=host` for a hosted network, never `header`:
+`header` trusts an `X-Tenant-ID` header from whoever sends it, and exists
+only for a proxy that sets it itself and strips it from clients.
 
 ## Creating a blog
 

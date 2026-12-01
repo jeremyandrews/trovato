@@ -549,19 +549,24 @@ Parts 2 to 8 are not started; see "Left for a follow-up part" at the end.
   explicitly to the default tenant, a correctness fix the composite key
   requires, since an unfiltered `WHERE key = $1` now matches every tenant's
   row for that key, not just the network's.
-- `services::reserved_path::is_reserved_path`: an explicit reserved-prefix
-  list (`/user`, `/admin`, `/api`, `/static`, `/files`, `/file`, `/install`,
-  `/oauth`, `/health`, `/search`, `/cron`), language-prefix-stripped, wired
-  into `Redirect::create`/`update` and `UrlAliasService::create`/`update`.
-  This is a reduction from the design's "the full set of registered route
-  paths", there is no index a plain function can query without a `Router`
-  reference, and building one is exactly the "Startup-only routers" work
-  named as its own line in the size check, not part 1's. The prefix list
-  is exactly `check_redirect`'s own skip list plus `/user` and `/search`, so
-  it refuses everything `check_redirect` already ignores. `/user` is also
-  added to `check_redirect`'s skip list itself, closing the named phishing
-  hole directly (a stored redirect source of `/user/login` can no longer win
-  over the real login route).
+- `services::reserved_path::is_reserved`: an explicit reserved-prefix list
+  (`/user`, `/admin`, `/api`, `/static`, `/files`, `/file`, `/install`,
+  `/oauth`, `/health`, `/search`, `/cron`, `/_tenant`), checked as written
+  and again with a leading language prefix stripped, but only when that
+  prefix names a language of the site (one `language` lookup on a write, as
+  the language middleware strips only known languages), so `/tv/search` on
+  a site with no `tv` language stays an ordinary path. Wired into
+  `Redirect::create`/`update` and `UrlAliasService::create`, `update` and
+  `set_for_item` (the item form's alias field); the admin redirect and alias
+  forms show a refusal as a form error. Operator-only writers (the Drupal
+  importer, config import, pathauto, gather's canonical redirects) do not
+  call it. This is a reduction from the design's "the full set of
+  registered route paths": there is no index a plain function can query
+  without a `Router` reference, and building one is exactly the
+  "Startup-only routers" work of part 5. `/user` is also added to
+  `check_redirect`'s skip list itself (as `/user` or `/user/...`), closing
+  the named phishing hole directly (a stored redirect source of
+  `/user/login` can no longer win over the real login route).
 - `services::tenant_service::create_blog`, and `trovato blog create
   <machine_name> --owner <user> [--domain <host>]` calling it, live without
   a restart, by reusing the existing cache-generation-bump mechanism
@@ -579,7 +584,17 @@ Parts 2 to 8 are not started; see "Left for a follow-up part" at the end.
   closes it again. `/metrics` is the probe throughout: not exempt from host
   resolution (unlike `/health`), and a deterministic `200` for a loopback
   caller once past it, so whether a request reaches the route handler at all
-  is exactly what each case tests.
+  is exactly what each case tests. BG4c added: a browser on an unknown host
+  gets the same bare `404` (never the network's themed error page), only
+  `/_tenant/domain-allowed` is exempt (not all of `/_tenant/`), reserved
+  blog names and custom domains are refused, a blog's `env:` value comes
+  back literally, and a reserved redirect or alias source is refused at
+  write time (service, item form and admin form) while `/user/login` still
+  serves its login page.
+- Unknown-host `404`s are marked so the error-page layer leaves them bare,
+  and a `Host` already in normalised form is looked up without allocating.
+  `NETWORK_HOST` and `BASE_DOMAIN` are normalised exactly as a request's
+  `Host` is.
 
 **Left for a follow-up part**, named explicitly rather than silently dropped:
 
