@@ -21,8 +21,7 @@ on:
       # protection with required checks is ever enabled, revisit it: a skipped
       # required check stays pending forever and blocks the merge.
       - '**/*.md'
-  # Runs the whole workflow by hand, including the Coverage job, which does not
-  # run on pull requests.
+  # Runs the whole workflow by hand, on any branch.
   workflow_dispatch:
 
 env:
@@ -78,6 +77,8 @@ jobs:
       # were 3.74 GB of that total, which is what the paths-ignore filters at the
       # top of this file address.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run clippy
         # --workspace, not the default members: every `plugins/*` crate is a
         # workspace member and none of them was in default-members, so plugin
@@ -90,7 +91,7 @@ jobs:
   #
   # `./scripts/pre-commit-check.sh --full` followed by `cargo test --all` runs
   # every test target against ONE database, so cross-file interference is
-  # observable. This job splits the targets across three runners with three
+  # observable. This job splits the targets across four runners with four
   # separate databases, so two files that interact through shared state can land
   # in different shards and never meet. CI green therefore does NOT imply
   # `cargo test --all` green.
@@ -123,9 +124,12 @@ jobs:
   # 19-20 GB for shards 2 and 3, so it was the one that tipped first. They are
   # now spread one part per shard (see "Unit tests" below). If one shard still
   # tips, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
-  # unit/doc steps into their own job, NOT add a fourth shard (a fourth shard
-  # re-pays the whole dependency build for no additional linking relief). A
-  # GitHub-hosted larger runner is not an option — it needs an
+  # unit/doc steps into their own job. The fourth shard (B371) was added for
+  # time, not disk: at three, a warm shard had grown to 24 minutes against a
+  # 30 minute budget (270 targets, 90 of them added since the budget was set),
+  # and a cold dependency cache or a slow runner took it over. A fourth
+  # restores the dependency cache like the others, so it costs a runner's
+  # minutes, not a dependency build. A GitHub-hosted larger runner is not an option — it needs an
   # organization-owned repo, and `ci-larger-runner` is closed as REJECTED, not
   # deferred.
   #
@@ -133,21 +137,23 @@ jobs:
   # job's slowest shard is usually it. docs/testing-ci.md has the budget, where
   # each shard's minutes go, and how to remeasure them.
   test:
-    name: Test (shard ${{ matrix.shard }}/3)
+    name: Test (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
-    # Expected 20 minutes, warm (16-20 in run 45438628822, before the
-    # weights were refreshed from it). A cold dependency cache, which only a
-    # toolchain or a dev profile change causes (rust-cache falls back to the
-    # last cache when Cargo.lock changes), took up to 30 (run 45432520463):
-    # if one is ever cancelled here, raise this for that one run so the cache
-    # can save, rather than retrying. docs/testing-ci.md has the budgets.
+    # Expected 20 minutes, warm, at four shards (B371: the partition plans
+    # 980 s of tests and linking a shard, against 1300 s at three, when warm
+    # three shard runs took 22 to 25 minutes, run 46365935726). A cold
+    # dependency cache adds about six. Caches are saved on main only (see the
+    # rust-cache step): when pull requests saved theirs too, the repository's
+    # 10 GB of cache storage overflowed, main's caches were evicted, and five
+    # of six shards cancelled here between 2026-11-29 and 2026-11-30 had
+    # started cold. docs/testing-ci.md has the budgets.
     timeout-minutes: 30
     strategy:
       # One shard's failure should not hide another's.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16
@@ -175,7 +181,7 @@ jobs:
       DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
-      TOTAL_SHARDS: 3
+      TOTAL_SHARDS: 4
       # Line tables, not full debug info: a backtrace still names every file
       # and line, but there is no variable information for a debugger nobody
       # attaches here. Building the kernel's test targets takes a quarter less
@@ -235,8 +241,17 @@ jobs:
       - name: Key the cache on the dev profile
         id: profile
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # Every rust-cache step in this file saves on main only (`save-if`); a
+      # pull request restores main's cache and saves nothing. The repository
+      # has 10 GB of cache storage and main's own caches came to 10.07 GB
+      # (2026-11-30), so each pull request that saved its own copies evicted
+      # main's, and the next main run started cold: the cause of five of the
+      # six Test shards cancelled at 30 minutes on main on 2026-11-29 and 30
+      # (B371). The Pagefind Harness and Rollback jobs, off the critical path,
+      # keep only the registry for the same reason.
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: profile-${{ steps.profile.outputs.hash }}
       # Prebuilt binary; see the sqlx-cli note in the Coverage job.
       - name: Install cargo-nextest
@@ -270,7 +285,7 @@ jobs:
       # so a failure says what it is; the unit test step reuses its build.
       - name: Migration compatibility rule
         if: matrix.shard == 1
-        run: cargo nextest run --workspace --lib --profile ci -E 'test(migration_rule)'
+        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
 
       # Unit + doc tests are cheap relative to the integration binaries, so each
       # runs once for the whole workspace rather than on all three shards. They
@@ -296,10 +311,10 @@ jobs:
       # already locks and which no other test process can see.
       - name: Unit tests (library targets)
         if: matrix.shard == 1
-        run: cargo nextest run --workspace --lib --profile ci
+        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci
       - name: Unit tests (binary targets)
         if: matrix.shard == 2
-        run: cargo nextest run --workspace --bins --profile ci
+        run: cargo nextest run --no-fail-fast --workspace --bins --profile ci
       # nextest does not run doc tests; cargo does. Each crate's doc tests are
       # timed together, for the budget step (scripts/ci-test-timings.awk).
       - name: Doc tests
@@ -307,7 +322,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/ci-timings
-          cargo test --all --doc 2>&1 \
+          cargo test --no-fail-fast --all --doc 2>&1 \
             | awk -v doc=1 -v targets=target/ci-timings/doc.txt -f scripts/ci-test-timings.awk
 
       # Here, not before the first build: the unit or doc step builds into
@@ -354,7 +369,7 @@ jobs:
       - name: Start MinIO for the S3 storage tests
         run: ./scripts/ci-start-minio.sh
 
-      - name: Run integration tests (shard ${{ matrix.shard }}/3)
+      - name: Run integration tests (shard ${{ matrix.shard }}/4)
         env:
           SHARD: ${{ matrix.shard }}
           TIMINGS_FILE: target/ci-timings/pass-1.txt
@@ -420,7 +435,7 @@ jobs:
       # have been. A nightly finds the regression after it is merged, by which
       # time the branch that caused it has moved on — and at three minutes a
       # shard, off the critical path, there is nothing to buy by waiting.
-      - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/3)
+      - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/4)
         env:
           SHARD: ${{ matrix.shard }}
           TIMINGS_FILE: target/ci-timings/pass-2.txt
@@ -560,15 +575,30 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # Report only: nothing reads its number to pass or fail anything. So it is
-  # not on the pull request path: at 42 minutes (run 45316035626) it was the
-  # longest job by ten and set every pull request's wall clock for a number
-  # nobody gated on. It runs on every push to main, which is where the report
-  # it uploads describes, and by hand (workflow_dispatch) for a branch.
+  # On every pull request, like every other job here (B371). The report is
+  # not a gate, but the job is: it builds and runs every test under
+  # instrumentation, and it turned main red where no pull request could see
+  # it. Run only after a merge, it failed on every push to main from 3996973c
+  # (BG16, 2026-11-28) on: the runner's disk filled up (MinIO refusing writes
+  # with "storage full", then `ld` dying with a Bus error), while every pull
+  # request in that time showed green.
+  #
+  # Four shards, the same partition as the Test job (scripts/ci-test-shard.sh)
+  # and for the same reason: one runner cannot hold every instrumented test
+  # binary. Each shard reports what its own tests covered and uploads it;
+  # Codecov merges the four uploads for the commit. One job, it took 42 to 48
+  # minutes and would have set every pull request's wall clock.
   coverage:
-    name: Coverage
-    if: github.event_name != 'pull_request'
+    name: Coverage (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    # BUDGET: expected time plus half, to catch a hang. Expected 26 minutes
+    # (B371, measured on its pull request); see docs/testing-ci.md.
+    timeout-minutes: 40
+    strategy:
+      # One shard's failure should not hide another's.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16
@@ -596,6 +626,7 @@ jobs:
       DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
+      TOTAL_SHARDS: 4
       # Coverage instrumentation (-C instrument-coverage) bloats every binary with
       # full debug info; line-tables-only keeps line coverage accurate while
       # shrinking the instrumented artifacts that drive this job's target/ size.
@@ -626,6 +657,7 @@ jobs:
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: profile-${{ steps.profile.outputs.hash }}
 
       - name: Install cargo-llvm-cov
@@ -655,26 +687,32 @@ jobs:
       - name: Start MinIO for the S3 storage tests
         run: ./scripts/ci-start-minio.sh
 
-      # The same split as the Test job, in one database: the unit tests under
-      # nextest, one process each and in parallel; the integration targets
-      # under libtest, one target at a time with its tests in parallel (why not
-      # nextest for those: see scripts/ci-test-shard.sh). `--test '*'` is every
-      # integration target, which is what the plain `cargo llvm-cov
-      # --workspace` this replaced ran after the unit tests; neither runs doc
-      # tests. `--test-threads=1` is gone with the reason it was there for: the
-      # targets' own locks make their tests safe to run together, which a local
-      # `cargo test` has always relied on.
+      # The same split as the Test job: shard 1 runs the library unit tests
+      # and shard 2 the binary targets' under nextest, one process each and in
+      # parallel; every shard runs its share of the integration targets under
+      # libtest, one target at a time with its tests in parallel (why not
+      # nextest for those: see scripts/ci-test-shard.sh). Neither runs doc
+      # tests. `--no-fail-fast` everywhere, so one red test does not hide the
+      # rest.
       - name: Generate coverage report
+        env:
+          SHARD: ${{ matrix.shard }}
+          CARGO_TEST: cargo llvm-cov --no-report
         run: |
+          set -euo pipefail
           cargo llvm-cov clean --workspace
-          cargo llvm-cov nextest --no-report --workspace --lib --bins
-          cargo llvm-cov --no-report --workspace --test '*'
+          case "$SHARD" in
+            1) cargo llvm-cov nextest --no-report --no-fail-fast --workspace --lib ;;
+            2) cargo llvm-cov nextest --no-report --no-fail-fast --workspace --bins ;;
+          esac
+          ./scripts/ci-test-shard.sh
           cargo llvm-cov report --lcov --output-path lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
           files: lcov.info
+          name: shard-${{ matrix.shard }}
           fail_ci_if_error: false
 
   audit:
@@ -704,6 +742,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Prebuilt binary; see the sqlx-cli note in the Test job.
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
@@ -790,6 +830,8 @@ jobs:
         with:
           toolchain: nightly-2026-07-27
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Prebuilt binary; see the sqlx-cli note in the Test job.
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@v2
@@ -883,6 +925,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build kernel
         run: cargo build -p trovato-kernel --release
@@ -901,6 +945,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       # No shared-key — see the note on the Clippy job for the measurements.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -925,9 +971,14 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
+      # The registry only: its target directory was 1.6 GB of the 10 GB the
+      # repository's caches share, for a job of four minutes (B371; see the
+      # Test job's rust-cache step).
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: crates/pagefind-harness -> target
+          cache-targets: false
       - name: Install the pinned Pagefind CLI
         run: |
           curl -sSfL "https://github.com/CloudCannon/pagefind/releases/download/v${PAGEFIND_VERSION}/pagefind-v${PAGEFIND_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
@@ -1039,6 +1090,8 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: wasm32-wasip1
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the kernel
         run: cargo build -p trovato-kernel --bin trovato
       - name: Build the plugins whose admin pages are checked
@@ -1147,7 +1200,7 @@ jobs:
     timeout-minutes: 40
     env:
       TROVATO_CLUSTER_URL: http://localhost:8095
-      TROVATO_CLUSTER_DATABASE_URL: postgres://trovato:trovato@localhost:56432/trovato
+      TROVATO_CLUSTER_DATABASE_URL: postgres://trovato:trovato@localhost:25432/trovato
     steps:
       - uses: actions/checkout@v5
       # Same reclaim as the Test job: a release image build and a debug test
@@ -1167,6 +1220,7 @@ jobs:
         run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: profile-${{ steps.profile.outputs.hash }}
       # Prebuilt binary; see the sqlx-cli note in the Coverage job.
       - name: Install cargo-nextest
@@ -1224,7 +1278,7 @@ jobs:
       # scenarios share one site and some restart its servers, so they do run
       # one at a time; that is the resource, not a test-runner habit.
       - name: Run the cluster tests
-        run: cargo nextest run -p trovato-kernel --test cluster_test --profile ci
+        run: cargo nextest run --no-fail-fast -p trovato-kernel --test cluster_test --profile ci
       - name: Slow test budget
         run: ./scripts/ci-slow-tests.sh target/nextest/ci/junit.xml
       - name: Kernel logs
@@ -1283,7 +1337,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # The registry only: its target directory was 1.2 GB of the 10 GB the
+      # repository's caches share, and this job is off the critical path
+      # (B371; see the Test job's rust-cache step).
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
       - name: Pick the previous binary
         run: |
           previous=""

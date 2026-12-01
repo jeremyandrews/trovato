@@ -23,7 +23,7 @@
 //! Optional environment:
 //! - `TROVATO_CLUSTER_DATABASE_URL`: the cluster's Postgres as the host sees
 //!   it, used to look up ids and to make the fresh database of scenario 12
-//!   (default `postgres://trovato:trovato@localhost:56432/trovato`).
+//!   (default `postgres://trovato:trovato@localhost:25432/trovato`).
 //! - `TROVATO_CLUSTER_COMPOSE_FILE`: the compose file (default: the one at the
 //!   repository root).
 
@@ -348,7 +348,7 @@ struct Cluster {
 async fn cluster() -> Option<Cluster> {
     let url = std::env::var("TROVATO_CLUSTER_URL").ok()?;
     let db_url = std::env::var("TROVATO_CLUSTER_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:56432/trovato".to_string());
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:25432/trovato".to_string());
     wait_healthy(&url, On::A).await;
     wait_healthy(&url, On::B).await;
     wait_in_rotation(&url).await;
@@ -1458,7 +1458,7 @@ async fn s12_fresh_boot_runs_tap_install_once() {
     }
 
     let fresh_url = std::env::var("TROVATO_CLUSTER_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:56432/trovato".to_string());
+        .unwrap_or_else(|_| "postgres://trovato:trovato@localhost:25432/trovato".to_string());
     let fresh_url = format!("{}/{database}", fresh_url.rsplit_once('/').unwrap().0);
     let fresh = PgPool::connect(&fresh_url).await.unwrap();
     let done = eventually(Duration::from_secs(120), || async {

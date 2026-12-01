@@ -484,9 +484,8 @@ async fn serve(
         crate::routes::helpers::session_stage(&session).await,
     )
     .await;
-    let language = language.and_then(|Extension(lang)| {
-        crate::routes::gather::query_language(&lang.0, &state.default_language())
-    });
+    let language =
+        language.and_then(|Extension(lang)| crate::routes::gather::query_language(&state, &lang.0));
     let tap_state =
         RequestState::new(user, state.tap_services().clone()).with_read_context(stages, language);
 

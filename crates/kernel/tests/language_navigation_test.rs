@@ -24,6 +24,20 @@ const TYPE_SEED_LOCK: i64 = 0x_1A46_0000_0002;
 
 const ITEM_TYPE: &str = "language_nav_test";
 
+/// The shared app with content translation on, which every test here reads.
+///
+/// Translated menu labels come from `item_translation`, which the kernel reads
+/// only where `trovato_content_translation` is enabled (B371). The table comes
+/// first, so no request made between the two steps reads a table that does not
+/// exist yet.
+async fn app() -> &'static TestApp {
+    let app = shared_app().await;
+    common::ensure_translation_table(app);
+    app.ensure_plugin_enabled("trovato_content_translation")
+        .await;
+    app
+}
+
 /// The config menu cache is process-wide and filled by whichever render reads
 /// it first after a write. A render that started reading before a test wrote
 /// its menu link can fill the cache after the write's invalidation, without
@@ -126,11 +140,6 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
 }
 
 async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
-    // `item_translation` is the translation plugin's table, which the shared
-    // app does not create. Without this the file passed only when an earlier
-    // target in the same database had migrated the plugin, which is shard
-    // order, not a fixture.
-    common::ensure_translation_table(app);
     sqlx::query(
         "INSERT INTO item_translation (item_id, language, title, fields) \
          VALUES ($1, $2, $3, '{}'::jsonb) \
@@ -238,7 +247,7 @@ fn anchor_with_href<'a>(html: &'a str, href: &str) -> &'a str {
 #[test]
 fn a_translated_menu_entry_is_prefixed_labelled_and_current() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -276,7 +285,7 @@ fn a_translated_menu_entry_is_prefixed_labelled_and_current() {
 #[test]
 fn a_menu_entry_with_no_translation_is_left_alone() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -313,7 +322,7 @@ fn a_menu_entry_with_no_translation_is_left_alone() {
 #[test]
 fn a_hand_written_menu_label_survives_translation() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -346,7 +355,7 @@ fn a_hand_written_menu_label_survives_translation() {
 #[test]
 fn available_translations_lists_the_languages_the_page_exists_in() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -389,7 +398,7 @@ fn available_translations_lists_the_languages_the_page_exists_in() {
 #[test]
 fn hreflang_tags_name_the_translations_and_nothing_else() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -518,7 +527,7 @@ async fn alias_gather(app: &TestApp, query_id: &str, slug: &str) -> String {
 #[test]
 fn a_gather_page_localizes_its_menus() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -557,6 +566,71 @@ fn a_gather_page_localizes_its_menus() {
             .ok();
         app.state.gather().delete_query(&query_id).await.ok();
         cleanup(app, &[page]).await;
+    });
+}
+
+/// With content translation off, nothing is translated, and nothing breaks.
+///
+/// The kernel read `item_translation`, the content translation plugin's table,
+/// whether or not the plugin was on. On a site with two languages and no such
+/// plugin, every gather page outside the default language answered 500 (the
+/// gather joined the missing table) and every menu on it came back empty (the
+/// menu labels' lookup failed the whole load). Where the table outlived a
+/// plugin since disabled, its translations still showed (B371).
+#[test]
+fn with_content_translation_off_nothing_is_translated() {
+    run_test(async {
+        // The table exists for this process; the plugin is what is switched.
+        app().await;
+        common::hold_until_cleanup(MENUS.lock().await);
+        // Its own app, so switching the plugin off reaches no other test.
+        let app = TestApp::new().await;
+        app.state
+            .set_plugin_enabled("trovato_content_translation", false);
+        ensure_item_type(&app).await;
+
+        let marker = Uuid::now_v7().simple().to_string();
+        let title = format!("Untranslated {marker}");
+        let translated = format!("Tradotto {marker}");
+        let mut page = create_page(&app, &format!("off-{marker}"), &title).await;
+        translate(&app, page.id, "it", &translated).await;
+        add_menu_link(&app, &mut page, &title).await;
+        let gather_alias = owned_gather(
+            &app,
+            &format!("lang_nav_off_{marker}"),
+            &format!("off-list-{marker}"),
+        )
+        .await;
+
+        assert_eq!(
+            trovato_kernel::routes::gather::query_language(&app.state, "it"),
+            None,
+            "no overlay without the plugin that owns the table"
+        );
+        let (status, html) = get(&app, &format!("/it{gather_alias}")).await;
+        assert_eq!(status, StatusCode::OK, "body:\n{html}");
+        assert!(
+            html.contains(&title) && !html.contains(&translated),
+            "with the plugin off, the menu keeps the item's own title:\n{html}"
+        );
+
+        // The same page with the plugin on: the overlay this test looks for
+        // is really there to be seen.
+        app.state
+            .set_plugin_enabled("trovato_content_translation", true);
+        trovato_kernel::menu::navigation::invalidate_config_menus();
+        assert_eq!(
+            trovato_kernel::routes::gather::query_language(&app.state, "it"),
+            Some("it".to_string())
+        );
+        let (status, html) = get(&app, &format!("/it{gather_alias}")).await;
+        assert_eq!(status, StatusCode::OK, "body:\n{html}");
+        assert!(
+            html.contains(&translated),
+            "with the plugin on, the menu label is translated:\n{html}"
+        );
+
+        cleanup(&app, &[page]).await;
     });
 }
 
@@ -618,7 +692,7 @@ async fn owned_gather(app: &TestApp, query_id: &str, slug: &str) -> String {
 #[test]
 fn a_gather_menu_link_keeps_the_language_and_is_active() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -647,7 +721,7 @@ fn a_gather_menu_link_keeps_the_language_and_is_active() {
 #[test]
 fn an_untranslated_item_link_is_active_on_its_prefixed_page() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -675,7 +749,7 @@ fn an_untranslated_item_link_is_active_on_its_prefixed_page() {
 #[test]
 fn external_and_language_neutral_links_are_left_unprefixed() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -711,7 +785,7 @@ fn external_and_language_neutral_links_are_left_unprefixed() {
 #[test]
 fn default_language_menu_links_are_unchanged() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -747,7 +821,7 @@ fn default_language_menu_links_are_unchanged() {
 #[test]
 fn an_untranslated_item_link_with_a_fragment_keeps_its_address() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 
@@ -788,7 +862,7 @@ fn an_untranslated_item_link_with_a_fragment_keeps_its_address() {
 #[test]
 fn a_link_into_another_language_is_not_active() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         common::hold_until_cleanup(MENUS.lock().await);
         ensure_item_type(app).await;
 

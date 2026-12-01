@@ -1351,6 +1351,77 @@ fn a_job_that_burns_its_cpu_budget_is_dead_lettered_not_retried() {
     });
 }
 
+/// A claim of one takes one row, whatever plan Postgres picks for it.
+///
+/// The claim was `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP
+/// LOCKED)`. Once the table's statistics say it is nearly empty, which is how
+/// CI's second pass over the same database finds it, Postgres plans that as a
+/// nested loop semi join and reruns the subquery for every outer row. Each
+/// rerun skips the row the statement has just updated, so `LIMIT 1` yields
+/// the next one, and the claim took all eight. A width-1 queue then ran its
+/// whole backlog at once: this is why `a_drain_pass_stops_at_its_time_budget`
+/// sometimes found two or four jobs dead, or none left (B371).
+///
+/// The statistics are set up inside a transaction that is rolled back, so the
+/// queue rows of other plugins are untouched when it ends, and analyzed again
+/// afterward.
+#[test]
+fn a_claim_of_one_takes_one_row_on_a_table_analyzed_empty() {
+    serial(async {
+        let pool = fresh_pool().await;
+        clean_queue(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM plugin_queue")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE plugin_queue")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            sqlx::query(
+                "INSERT INTO plugin_queue \
+                   (plugin_name, queue_name, payload, created_at, priority, max_attempts, \
+                    next_attempt_at, status, attempts, locked_until) \
+                 VALUES ($1, 'test_queue', '{}'::jsonb, 1, 0, 3, 0, 'ready', 0, 0)",
+            )
+            .bind(FIXTURE)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+
+        let now = now();
+        let claimed = sqlx::query(trovato_kernel::cron::QUEUE_CLAIM_SQL)
+            .bind(FIXTURE)
+            .bind(now + 60)
+            .bind(now)
+            .bind(1_i64)
+            .bind("test_queue")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let still_ready: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM plugin_queue WHERE plugin_name = $1 AND status = 'ready'",
+        )
+        .bind(FIXTURE)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        // The row estimate ANALYZE wrote is not rolled back with the rest, so
+        // take a true one again before anything else plans against the table.
+        sqlx::query("ANALYZE plugin_queue")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(claimed.len(), 1, "a claim of one took {}", claimed.len());
+        assert_eq!(still_ready, 7, "the other seven must still be waiting");
+    });
+}
+
 /// One drain pass gives the cron lock back on a bound of its own.
 ///
 /// `MAX_QUEUE_ITEMS_PER_CYCLE` bounded a pass in *items*, never in time, and a

@@ -281,8 +281,12 @@ struct AppStateInner {
     /// Locale service.
     locale: Option<Arc<services::locale::LocaleService>>,
 
-    /// Redirect lookup cache (available when redirects plugin is enabled).
-    redirect_cache: Option<Arc<services::redirect::RedirectCache>>,
+    /// Redirect lookup cache. Always made, and handed out only while the
+    /// redirects plugin is enabled (`redirect_cache()`), so enabling the
+    /// plugin on a running server turns redirects on without a restart. It
+    /// was made only when the plugin was enabled at startup, which left a
+    /// plugin enabled later with every redirect ignored (B371).
+    redirect_cache: Arc<services::redirect::RedirectCache>,
 
     /// The configured front page path, cached, and the application `/` is
     /// dispatched through (`routes::front`).
@@ -1235,15 +1239,11 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
-        let redirect_cache = if enabled_set.contains("trovato_redirects") {
-            Some(Arc::new(services::redirect::RedirectCache::new()))
-        } else {
-            None
-        };
+        let redirect_cache = Arc::new(services::redirect::RedirectCache::new());
         let redirects = Arc::new(services::redirect::RedirectService::new(
             db.clone(),
             audit_trail.clone(),
-            redirect_cache.clone(),
+            Some(redirect_cache.clone()),
         ));
         let menu_links = Arc::new(services::menu_link::MenuLinkService::new(
             db.clone(),
@@ -1598,11 +1598,7 @@ impl AppState {
                 }
                 self.reconcile_field_indexes();
             }
-            CacheKind::Redirects => {
-                if let Some(redirects) = self.redirect_cache() {
-                    redirects.clear();
-                }
-            }
+            CacheKind::Redirects => self.inner.redirect_cache.clear(),
             CacheKind::Locale => {
                 if let Some(locale) = self.locale()
                     && let Err(e) = locale.reload().await
@@ -2058,9 +2054,10 @@ impl AppState {
         self.inner.locale.as_ref()
     }
 
-    /// Get the redirect cache (if redirects plugin is enabled).
+    /// The redirect cache, while the redirects plugin is enabled.
     pub fn redirect_cache(&self) -> Option<&Arc<services::redirect::RedirectCache>> {
-        self.inner.redirect_cache.as_ref()
+        self.is_plugin_enabled("trovato_redirects")
+            .then_some(&self.inner.redirect_cache)
     }
 
     /// The configured front page path, cached (`routes::front`).
@@ -2185,7 +2182,11 @@ impl AppState {
             ("locale".to_string(), opt_health(&self.inner.locale)),
             (
                 "redirects".to_string(),
-                opt_health(&self.inner.redirect_cache),
+                if self.redirect_cache().is_some() {
+                    ServiceHealth::Healthy
+                } else {
+                    ServiceHealth::Unavailable("not configured".to_string())
+                },
             ),
         ];
 
