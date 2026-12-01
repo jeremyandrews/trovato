@@ -18,12 +18,11 @@ use crate::services::audit::AuditTrail;
 
 /// A path as aliases store it: with its leading slash.
 pub fn normalize_path(path: &str) -> String {
-    let path = path.trim();
-    if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    }
+    // One leading slash, never more: `//host/x` (or `/\host/x`) as a
+    // redirect target is another site, and an item's alias is where its
+    // forms land after saving.
+    let path = path.trim().trim_start_matches(['/', '\\']);
+    format!("/{path}")
 }
 
 /// Service for URL alias writes.
@@ -127,5 +126,12 @@ mod tests {
         assert_eq!(normalize_path("about"), "/about");
         assert_eq!(normalize_path("/about"), "/about");
         assert_eq!(normalize_path("  about "), "/about");
+    }
+
+    #[test]
+    fn a_path_cannot_name_another_host() {
+        assert_eq!(normalize_path("//evil.example/x"), "/evil.example/x");
+        assert_eq!(normalize_path("/\\evil.example"), "/evil.example");
+        assert_eq!(normalize_path("\\\\evil.example"), "/evil.example");
     }
 }

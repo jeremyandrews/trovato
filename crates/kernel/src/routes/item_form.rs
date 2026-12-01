@@ -2,11 +2,11 @@
 //!
 //! `/admin/content/add/{type}`, `/admin/content/{id}/edit`, `/item/add/{type}`
 //! and `/item/{id}/edit` all build the same form here: `FormBuilder` turns the
-//! content type into a typed `Form`, the route adds its own elements (stage,
-//! URL alias), `FormService::build` runs `tap_form_alter` and saves the form
-//! state, and the theme renders it. A submission goes through
-//! `FormService::process`, whose built-in validation is the submission
-//! builder, and a save through `FormService::submitted`.
+//! content type into a typed `Form`, every form gets the URL alias, the route
+//! adds its own elements (the stage), `FormService::build` runs
+//! `tap_form_alter` and saves the form state, and the theme renders it. A
+//! submission goes through `FormService::process`, whose built-in validation
+//! is the submission builder, and a save through `FormService::submitted`.
 
 use std::collections::HashMap;
 
@@ -77,6 +77,7 @@ pub(crate) async fn build(
         let text = super::admin_nav::AdminText::for_page(state, user, action).await;
         extra.push(moderation_element(user, &text, moderation.state));
     }
+    extra.push(url_alias_element(state, item).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
     extra.extend(comment_override_element(state, user, type_name, item).await);
     let mode = preview_mode(state, type_name).await;
@@ -1009,6 +1010,76 @@ fn parse_authored_on(value: &str) -> Option<i64> {
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(value, AUTHORED_ON_SECONDS_FORMAT))
         .ok()
         .map(|t| t.and_utc().timestamp())
+}
+
+/// The URL alias input, on the add and the edit form alike, so an alias can be
+/// given when the item is created and not only afterwards. An existing item's
+/// current alias is filled in.
+pub(crate) async fn url_alias_element(
+    state: &AppState,
+    item: Option<&Item>,
+) -> (String, FormElement) {
+    let current = match item {
+        Some(item) => {
+            crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
+                .await
+                .unwrap_or(None)
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    let description = if item.is_some() {
+        "Human-readable URL path. Leave empty for default (/item/id)"
+    } else {
+        "Human-readable URL path. Leave empty for the automatic alias, or /item/id when there is none."
+    };
+    (
+        "url_alias".to_string(),
+        FormElement::textfield()
+            .title("URL Alias")
+            .placeholder("/about-us")
+            .description(description)
+            .default_value(current)
+            .weight(crate::content::LOG_WEIGHT - 10),
+    )
+}
+
+/// Apply the alias a saved form asked for to `item`: a value replaces the
+/// alias the pathauto pattern gave it, if any, on the item's stage and in its
+/// language. An empty field on the edit form (`created` false) removes the
+/// item's aliases; on the add form it leaves the automatic one. `None` (the
+/// field was not posted) changes nothing. A refused alias is logged, not
+/// fatal: the item is already saved.
+pub(crate) async fn apply_url_alias(
+    state: &AppState,
+    item: &Item,
+    requested: Option<&str>,
+    created: bool,
+) {
+    let Some(alias) = requested.map(str::trim) else {
+        return;
+    };
+    if alias.is_empty() {
+        if !created && let Err(e) = state.aliases().clear_for_item(item).await {
+            tracing::warn!(error = %e, "failed to delete url alias");
+        }
+        return;
+    }
+    // The edit form shows the current alias; sent back unchanged it is not
+    // written again.
+    if !created
+        && crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(alias)
+    {
+        return;
+    }
+    if let Err(e) = state.aliases().set_for_item(item, alias).await {
+        tracing::warn!(error = %e, "failed to update url alias");
+    }
 }
 
 #[cfg(test)]

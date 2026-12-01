@@ -781,6 +781,7 @@ async fn add_content_submit(
             {
                 tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
             }
+            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true).await;
 
             state
                 .forms()
@@ -801,7 +802,8 @@ async fn add_content_submit(
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
 
-            Redirect::to("/admin/content").into_response()
+            // On the new item, as Drupal lands an editor on the post they made.
+            Redirect::to(&super::helpers::item_path(&state, item.id).await).into_response()
         }
         Err(e) => {
             // A write the field or publish gate or the field value check
@@ -1100,6 +1102,15 @@ async fn edit_content_submit(
             {
                 tracing::error!(error = %e, item_id = %item_id, "failed to set the item's comment status");
             }
+            if let Some(ref updated_item) = updated {
+                super::item_form::apply_url_alias(
+                    &state,
+                    updated_item,
+                    posted.get("url_alias"),
+                    false,
+                )
+                .await;
+            }
 
             state
                 .forms()
@@ -1121,7 +1132,8 @@ async fn edit_content_submit(
                 flash::set(&session, flash::Level::Status, msg).await;
             }
 
-            Redirect::to("/admin/content").into_response()
+            // On the item, as Drupal lands an editor on the post they saved.
+            Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()
         }
         Err(e) => {
             // As on the add path: a refusal belongs on the form, not in a 500.
