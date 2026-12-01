@@ -174,13 +174,43 @@ pub async fn resolve_tenant(
 /// never falls back to the default tenant.
 fn resolve_from_host(state: &AppState, request: &Request<Body>) -> Option<TenantContext> {
     let host = request.headers().get(header::HOST)?.to_str().ok()?;
-    let hostname = normalize_host(host)?;
+    // The common case, a `Host` already in normalised form, is looked up as
+    // the borrowed header value with no allocation. Anything else (upper
+    // case, non-ASCII, an IPv6 literal) goes through `normalize_host`.
+    let owned;
+    let hostname = match already_normalized(host) {
+        Some(hostname) => hostname,
+        None => {
+            owned = normalize_host(host)?;
+            owned.as_str()
+        }
+    };
 
-    if state.runtime().network_host.as_deref() == Some(hostname.as_str()) {
+    if state.runtime().network_host.as_deref() == Some(hostname) {
         return Some(TenantContext::default_tenant());
     }
 
-    state.tenant_domains().lookup(&hostname)
+    state.tenant_domains().lookup(hostname)
+}
+
+/// `host` with an optional `:port` and one trailing dot removed, when what is
+/// left is plain lowercase ASCII (letters, digits, `-`, `.`): the form
+/// [`normalize_host`] would return for it unchanged, so the lookup can borrow
+/// it. `None` when it needs the full normalisation. A string the full path
+/// would refuse (bad punycode, say) is never a key in the directory, so
+/// looking it up directly misses exactly as refusing it would.
+fn already_normalized(host: &str) -> Option<&str> {
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => host,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let plain = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+    plain.then_some(host)
 }
 
 /// Resolve tenant from `X-Tenant-ID` header (UUID).
@@ -263,6 +293,37 @@ mod tests {
         assert!(is_exempt_path("/_tenant/domain-allowed"));
         assert!(!is_exempt_path("/"));
         assert!(!is_exempt_path("/admin"));
+    }
+
+    /// The no-allocation fast path must agree with `normalize_host` on every
+    /// input it accepts, and hand everything else to it.
+    #[test]
+    fn the_fast_path_agrees_with_normalize_host() {
+        for host in [
+            "blog.example.com",
+            "blog.example.com:8080",
+            "blog.example.com.",
+            "blog.example.com.:443",
+            "xn--caf-dma.example.com",
+            "a-b.c1.example",
+        ] {
+            assert_eq!(
+                already_normalized(host).map(str::to_string),
+                normalize_host(host),
+                "{host}"
+            );
+        }
+        for host in [
+            "Blog.Example.com",
+            "café.example.com",
+            "[::1]:3000",
+            "blog.example.com:",
+            "blog.example.com:port",
+            "",
+            ":80",
+        ] {
+            assert!(already_normalized(host).is_none(), "{host:?}");
+        }
     }
 
     #[test]

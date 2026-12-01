@@ -999,12 +999,12 @@ impl Config {
             cron_key: get("CRON_KEY").unwrap_or_else(|| "default-cron-key".to_string()),
             security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
+            // Normalised exactly as a request's `Host` is, so the two compare
+            // equal; a value that is not a hostname at all (an IP literal,
+            // say) never matches a request and is treated as unset.
             network_host: get("NETWORK_HOST")
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty()),
-            base_domain: get("BASE_DOMAIN")
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty()),
+                .and_then(|h| crate::models::tenant::normalize_host(&h)),
+            base_domain: get("BASE_DOMAIN").and_then(|h| crate::models::tenant::normalize_host(&h)),
             domain_check_secret: get("DOMAIN_CHECK_SECRET").filter(|t| !t.trim().is_empty()),
             slow_request_threshold_ms: parse_or(get, "QUERY_SLOW_THRESHOLD_MS", 100),
             server_timing: crate::middleware::ServerTimingDetail::from_setting(
