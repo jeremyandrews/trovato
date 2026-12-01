@@ -178,6 +178,9 @@ pub fn discover(themes_dirs: &[PathBuf]) -> Vec<ThemeInfo> {
 /// theme.
 pub async fn load_active(pool: &sqlx::PgPool, engine: &super::ThemeEngine) {
     let _applying = engine.lock_applying().await;
+    // Two reads, not one snapshot. A save on another server commits both keys
+    // in one transaction and bumps `Themes` after it commits, so a pair read
+    // across that commit is replaced on this server's next poll.
     let read = |key: &'static str| async move {
         match crate::models::SiteConfig::get(pool, key).await {
             Ok(Some(value)) => value.as_str().unwrap_or(STOCK).to_string(),
@@ -203,12 +206,30 @@ pub async fn save_active(
         // A reload that read the previous choice must not apply it after this
         // save has applied the new one (see `ThemeEngine::lock_applying`).
         let _applying = engine.lock_applying().await;
-        crate::models::SiteConfig::set(pool, DEFAULT_THEME_KEY, serde_json::json!(active.default))
-            .await?;
-        crate::models::SiteConfig::set(pool, ADMIN_THEME_KEY, serde_json::json!(active.admin))
-            .await?;
+        // One transaction for the pair: two separate writes could leave half
+        // a choice stored when the second failed, and showed it to any other
+        // server reading between them.
+        let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
+        let mut tx = pool.begin().await?;
+        crate::models::SiteConfig::set_in(
+            &mut *tx,
+            DEFAULT_THEME_KEY,
+            serde_json::json!(active.default),
+            tenant,
+        )
+        .await?;
+        crate::models::SiteConfig::set_in(
+            &mut *tx,
+            ADMIN_THEME_KEY,
+            serde_json::json!(active.admin),
+            tenant,
+        )
+        .await?;
+        tx.commit().await?;
         engine.set_active(active.clone());
     }
+    // What `SiteConfig::set` tells the other servers, once for the pair.
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
     crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     Ok(())
