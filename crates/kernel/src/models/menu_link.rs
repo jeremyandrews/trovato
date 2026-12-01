@@ -235,6 +235,24 @@ impl MenuLink {
         Ok(updated)
     }
 
+    /// Move the links `ids` into `menu_name` together, in one statement: a
+    /// link moved without the links under it would leave them parented to a
+    /// link in another menu, drawn at the top of their old one. Nothing moves
+    /// when any of them cannot (a link to the same path already in that menu).
+    pub async fn move_to_menu(pool: &PgPool, ids: &[Uuid], menu_name: &str) -> Result<u64> {
+        let result =
+            sqlx::query("UPDATE menu_link SET menu_name = $1, changed = $2 WHERE id = ANY($3)")
+                .bind(menu_name)
+                .bind(chrono::Utc::now().timestamp())
+                .bind(ids)
+                .execute(pool)
+                .await
+                .context("failed to move menu links")?;
+        crate::menu::invalidate_config_menus();
+
+        Ok(result.rows_affected())
+    }
+
     /// Delete a menu link.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
         let result = sqlx::query("DELETE FROM menu_link WHERE id = $1")
