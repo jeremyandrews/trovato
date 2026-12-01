@@ -101,14 +101,13 @@
         - row "Duration 41 ms":
           - rowheader "Duration"
           - cell "41 ms"
-        - 'row "Tasks cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 process_queues: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
+        - 'row "Tasks cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
           - rowheader "Tasks"
-          - 'cell "cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 process_queues: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
+          - 'cell "cleanup_temp_files: 0 cleanup_expired_sessions: 0 cleanup_form_state_cache: 0 tap_cron:trovato_scheduled_publishing tap_cron:trovato_search"':
             - list:
               - listitem: "cleanup_temp_files: 0"
               - listitem: "cleanup_expired_sessions: 0"
               - listitem: "cleanup_form_state_cache: 0"
-              - listitem: "process_queues: 0"
               - listitem: tap_cron:trovato_scheduled_publishing
               - listitem: tap_cron:trovato_search
   - region "Run now":
