@@ -49,6 +49,7 @@
             {{ t(s="You will be signed in once it is set.") }}
         </p>
         <input type="password" id="new-password" class="form-text" autocomplete="new-password"
+               minlength="{{ password_min_length }}"
                style="width: 100%; padding: 0.5rem; font-size: 1rem; margin-bottom: 0.75rem;">
         <button type="button" id="reset" style="padding: 0.6rem 1.2rem; cursor: pointer;">{{ t(s="Set password") }}</button>
     </div>

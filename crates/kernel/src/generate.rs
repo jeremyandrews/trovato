@@ -202,9 +202,9 @@ pub async fn generate(
     // never holds an account the security log does not know about.
     let mut tx = pool.begin().await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
+        "INSERT INTO users (id, name, pass, mail, is_admin, status, created, pass_changed) \
          SELECT {id}, 'gen_user_' || n, $1, 'gen_user_' || n || '@example.invalid', false, 1, \
-                to_timestamp($2 - n * 3600) \
+                to_timestamp($2 - n * 3600), NOW() \
          FROM generate_series(1, $3::bigint) n",
         id = id_sql(seed, "user", "n")
     )))
@@ -215,8 +215,9 @@ pub async fn generate(
     .await
     .context("writing users")?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO users (id, name, pass, mail, is_admin, status, created) \
-         VALUES ({id}, 'gen_admin', $1, 'gen_admin@example.invalid', true, 1, to_timestamp($2))",
+        "INSERT INTO users (id, name, pass, mail, is_admin, status, created, pass_changed) \
+         VALUES ({id}, 'gen_admin', $1, 'gen_admin@example.invalid', true, 1, to_timestamp($2), \
+                 NOW())",
         id = id_sql(seed, "admin", "0")
     )))
     .bind(&pass)
