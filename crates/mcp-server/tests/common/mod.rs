@@ -121,10 +121,16 @@ impl TestContext {
 
     /// Build an MCP server instance for the admin user.
     pub fn mcp_server(&self) -> TrovatoMcpServer {
+        self.mcp_server_for(self.admin_user_ctx.clone())
+    }
+
+    /// Build an MCP server instance for an arbitrary user context (B419a):
+    /// the tool parity tests need one for the unprivileged user too.
+    pub fn mcp_server_for(&self, user_ctx: UserContext) -> TrovatoMcpServer {
         TrovatoMcpServer::new(
             self.state.clone(),
             "test_token_for_mcp".to_string(),
-            self.admin_user_ctx.clone(),
+            user_ctx,
         )
     }
 }
