@@ -490,9 +490,13 @@ in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
    create, the `site_config` composite key migration, the reserved-path
    check, `/user` added to `check_redirect`'s skip list, the
    configured-network-host exemption and the certificate-authorization
-   endpoint. No cache-key or role change, so a single-site install's
-   behaviour cannot change by construction. Per-blog `SITE_URL`, first
-   planned here, moved to part 5.
+   endpoint. No cache-key or role change. A single-site install's
+   behaviour changes in one place only, the reserved paths: a new redirect
+   or alias at a kernel path is refused, and a stored redirect from `/user`
+   or `/user/...` is no longer followed. Per-blog `SITE_URL`, first planned
+   here, moved to part 5. Per-blog settings are stored and readable;
+   rendering a blog's own site name and slogan waits for part 5, which
+   makes page building read the request's blog.
 2. Items, revisions, comments, categories and gathers scoped by blog, with
    the isolation test suite.
 3. Aliases, redirects, files, menu links and tiles scoped by blog.
@@ -591,8 +595,16 @@ Parts 2 to 8 are not started; see "Left for a follow-up part" at the end.
   back literally, and a reserved redirect or alias source is refused at
   write time (service, item form and admin form) while `/user/login` still
   serves its login page.
-- Unknown-host `404`s are marked so the error-page layer leaves them bare,
-  and a `Host` already in normalised form is looked up without allocating.
+- Host resolution runs outside the session, authentication, rate-limit and
+  error-page layers, so an unknown host's `404` is bare whatever credentials
+  or method it brings; only a `GET` or `HEAD` of an exempt path skips the
+  lookup. A lookup allocates nothing (`TenantContext` holds `Arc<str>`), and
+  a `Host` already in normalised form is looked up as borrowed. Besides the
+  `CacheKind::TenantDomains` bump, the directory reloads every minute, so a
+  bump missed at startup or a failed reload cannot leave a removed domain
+  routed. The certificate check's bearer secret is an operator token the
+  API token middleware leaves alone, as for `/metrics`, and a Drupal
+  `/?q=user/...` link reaches the real route like `/user/...` does.
   `NETWORK_HOST` and `BASE_DOMAIN` are normalised exactly as a request's
   `Host` is.
 

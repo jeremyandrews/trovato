@@ -302,6 +302,10 @@ struct AppStateInner {
     tenant_domains: Arc<crate::middleware::TenantDirectory>,
 }
 
+/// How often host mode reloads its hostname map even without a bump
+/// (`middleware::tenant::TenantDirectory::spawn_refresh`).
+const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Read every stored `rate_limit.*` override (the bucket defaults,
 /// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
 /// for the default tenant, as `(key, value)` pairs.
@@ -1527,13 +1531,18 @@ impl AppState {
         if matches!(
             state.runtime().tenant_resolution,
             crate::middleware::TenantResolution::Host
-        ) && let Err(e) = tenant_domains.reload_from_db(state.db()).await
-        {
-            warn!(
-                error = %e,
-                "failed to load tenant domains; host-mode resolution will 404 every host \
-                 until the next CacheKind::TenantDomains bump"
-            );
+        ) {
+            if let Err(e) = tenant_domains.reload_from_db(state.db()).await {
+                warn!(
+                    error = %e,
+                    "failed to load tenant domains; host-mode resolution will 404 every host \
+                     until the next reload"
+                );
+            }
+            // A bump reloads at once; this bounds how long a missed one lasts.
+            tenant_domains
+                .clone()
+                .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
         }
 
         // The themes in use (`theme::registry`), read once here.

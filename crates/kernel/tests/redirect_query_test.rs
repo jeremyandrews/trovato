@@ -104,5 +104,28 @@ fn old_links_keep_their_query_and_drupal_q_urls_redirect() {
         // The root without `q` is untouched.
         let (status, _) = follow(app, "/?page=1").await;
         assert_eq!(status, StatusCode::OK);
+
+        // A redirect stored for a kernel path before such writes were
+        // refused is not followed through `?q=` either: `/?q=user/login`
+        // goes to the real `/user/login`, as `/user/login` itself does.
+        let stale: Uuid = sqlx::query_scalar(
+            "INSERT INTO redirect (source, destination, status_code, language) \
+             VALUES ('/user/login', 'https://evil.example/login', 301, '') RETURNING id",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM redirect WHERE id = $1")
+                .bind(stale)
+                .execute(&pool)
+                .await;
+        });
+        let (status, location) = follow(app, "/?q=user/login").await;
+        assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location.as_deref(), Some("/user/login"));
+        let (status, _) = follow(app, "/user/login").await;
+        assert_eq!(status, StatusCode::OK);
     });
 }

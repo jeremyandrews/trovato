@@ -528,14 +528,6 @@ impl TestApp {
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 trovato_kernel::middleware::check_maintenance,
-            ))
-            // Tenant resolution, as in `main.rs`. A no-op for every existing
-            // test (`Default` mode, nothing reads the inserted context yet);
-            // the tenant isolation tests build their own app with
-            // `TENANT_RESOLUTION_METHOD=host` to exercise the other arm.
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                trovato_kernel::middleware::resolve_tenant,
             ));
         // The per-user check, inside both authentication layers as in `main.rs`,
         // so it sees the user a token request authenticated as.
@@ -591,6 +583,13 @@ impl TestApp {
                 trovato_kernel::middleware::scope_theme,
             ))
             .layer(session_layer)
+            // Tenant resolution, outside the session layer as in `main.rs`.
+            // A no-op for every test in `Default` mode; the host-mode tests
+            // build their own app with `TenantResolution::Host`.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                trovato_kernel::middleware::resolve_tenant,
+            ))
             // Edge caching headers (B303), outside the session layer and
             // inside the security headers layer below, as in `main.rs`.
             .layer(axum::middleware::from_fn_with_state(

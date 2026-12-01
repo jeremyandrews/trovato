@@ -1065,9 +1065,9 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             }
         })
         // Middleware layers (last added = first executed in request flow):
-        // TraceLayer → track_request_timing → security_headers → CORS → session → rate_limit(per-IP) →
-        // bearer_auth → api_token → rate_limit(per-user) → resolve_tenant → install_check →
-        // negotiate_language → redirect → routes
+        // TraceLayer → track_request_timing → security_headers → CORS → cache headers →
+        // resolve_tenant → session → rate_limit(per-IP) → bearer_auth → api_token →
+        // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::check_redirect,
@@ -1107,14 +1107,6 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             state.clone(),
             crate::middleware::check_installation,
         ))
-        // Which blog this request is for (BG4 part a): a no-op in `Default`
-        // mode (the only mode an install that never sets
-        // `TENANT_RESOLUTION_METHOD` ever sees), and in `Host` mode a 404 for
-        // an unrecognised hostname before install/maintenance checks run.
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::middleware::resolve_tenant,
-        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::check_authenticated_rate_limit,
@@ -1151,6 +1143,16 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(crate::middleware::scope_theme))
         .layer(session_layer)
+        // Which blog this request is for: a no-op in `Default` mode (the only
+        // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
+        // sees). In `Host` mode an unrecognised hostname gets its bare 404
+        // here, outside the session, authentication, rate-limit and
+        // error-page layers, so it never loads a session, never answers a
+        // credential, and never draws the network's themed pages.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::resolve_tenant,
+        ))
         // Edge caching headers (B303): outside the session layer, so it sees
         // the session layer's `Set-Cookie`, and inside the security headers
         // layer below.

@@ -77,9 +77,10 @@ impl TenantResolution {
 ///
 /// Built once at startup from `tenant_domain` and rebuilt on a
 /// `CacheKind::TenantDomains` bump (a domain or blog added, removed or
-/// renamed), never queried per request. The read side is a `parking_lot`
-/// read-lock and a clone of the `Arc`: cheap enough that the hot path pays no
-/// measurable cost over the `Default` mode's static construction (see
+/// renamed), and refreshed on a timer as well (see [`Self::spawn_refresh`]),
+/// never queried per request. A lookup holds the `parking_lot` read lock
+/// only for the hash lookup and a clone of the matching [`TenantContext`],
+/// whose strings are `Arc<str>`: reference counts, no allocation (see
 /// `docs/design/hosted-tenancy.md` "Resolution" for why this is a lock rather
 /// than `arc-swap`: the crate is not already a workspace dependency, and a
 /// `parking_lot::RwLock`'s uncontended read path costs the same in practice).
@@ -93,6 +94,11 @@ impl TenantDirectory {
     /// value. `None` for a host this directory has never heard of.
     pub fn lookup(&self, hostname: &str) -> Option<TenantContext> {
         self.map.read().get(hostname).cloned()
+    }
+
+    /// Whether `hostname` is routed to any tenant, without cloning anything.
+    pub fn contains(&self, hostname: &str) -> bool {
+        self.map.read().contains_key(hostname)
     }
 
     /// How many hostnames are currently routed, for tests and diagnostics.
@@ -121,23 +127,69 @@ impl TenantDirectory {
                     hostname,
                     TenantContext {
                         id,
-                        name,
-                        machine_name,
+                        name: Arc::from(name),
+                        machine_name: Arc::from(machine_name),
                     },
                 )
             })
             .collect();
-        *self.map.write() = Arc::new(map);
+        // The old map is taken out under the write lock and dropped after it
+        // is released, so readers never wait on freeing every old entry.
+        let old = std::mem::replace(&mut *self.map.write(), Arc::new(map));
+        drop(old);
         Ok(())
+    }
+
+    /// Reload from `tenant_domain` every `period`, for as long as the
+    /// process runs.
+    ///
+    /// A `CacheKind::TenantDomains` bump is the fast path, but it can be
+    /// missed: a change committed while the server was starting, between its
+    /// first load and the generation watcher's first read; a reload that
+    /// failed because the database was briefly away; or a bump while Redis
+    /// was. Each of those would otherwise leave a removed domain routed (and
+    /// granted certificates) until the next bump. The timer bounds that to
+    /// one `period`, at one query per period, never per request. The task
+    /// ends once the directory itself is dropped.
+    pub fn spawn_refresh(self: Arc<Self>, pool: PgPool, period: std::time::Duration) {
+        let directory = Arc::downgrade(&self);
+        drop(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            let mut failing = false;
+            loop {
+                tick.tick().await;
+                let Some(directory) = directory.upgrade() else {
+                    break;
+                };
+                match directory.reload_from_db(&pool).await {
+                    Ok(()) if failing => {
+                        tracing::info!("tenant domains readable again");
+                        failing = false;
+                    }
+                    Ok(()) => {}
+                    Err(e) if !failing => {
+                        tracing::warn!(error = %e, "failed to refresh tenant domains");
+                        failing = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
     }
 }
 
-/// A path exempt from host resolution, checked before the host lookup runs at
-/// all: `/health` (and its variants) and the certificate-authorization
-/// endpoint, which answers from the directory itself and never reaches a
-/// handler that needs a resolved tenant.
-fn is_exempt_path(path: &str) -> bool {
-    crate::routes::health::is_probe_path(path) || path == "/_tenant/domain-allowed"
+/// A request exempt from host resolution, checked before the host lookup runs
+/// at all: a `GET` or `HEAD` of `/health` (and its variants) or of the
+/// certificate-authorization endpoint, which answers from the directory
+/// itself and never reaches a handler that needs a resolved tenant. Any
+/// other method on those paths is resolved like any other request, so an
+/// unknown host never gets as far as a `405` page.
+fn is_exempt(method: &axum::http::Method, path: &str) -> bool {
+    matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && (crate::routes::health::is_probe_path(path) || path == "/_tenant/domain-allowed")
 }
 
 /// Resolve the tenant for the current request.
@@ -153,7 +205,7 @@ pub async fn resolve_tenant(
         TenantResolution::Header => resolve_from_header(&request),
         TenantResolution::Default => TenantContext::default_tenant(),
         TenantResolution::Host => {
-            if is_exempt_path(request.uri().path()) {
+            if is_exempt(request.method(), request.uri().path()) {
                 TenantContext::default_tenant()
             } else {
                 match resolve_from_host(&state, &request) {
@@ -237,8 +289,8 @@ fn resolve_from_header(request: &Request<Body>) -> TenantContext {
         // Full tenant name/machine_name lookup deferred to DB integration.
         return TenantContext {
             id,
-            name: String::new(),
-            machine_name: String::new(),
+            name: Arc::from(""),
+            machine_name: Arc::from(""),
         };
     }
     TenantContext::default_tenant()
@@ -301,12 +353,18 @@ mod tests {
 
     #[test]
     fn exempt_paths_skip_host_resolution() {
-        assert!(is_exempt_path("/health"));
-        assert!(is_exempt_path("/health/live"));
-        assert!(is_exempt_path("/_tenant/domain-allowed"));
-        assert!(!is_exempt_path("/_tenant/anything-else"));
-        assert!(!is_exempt_path("/"));
-        assert!(!is_exempt_path("/admin"));
+        use axum::http::Method;
+        for method in [Method::GET, Method::HEAD] {
+            assert!(is_exempt(&method, "/health"));
+            assert!(is_exempt(&method, "/health/live"));
+            assert!(is_exempt(&method, "/_tenant/domain-allowed"));
+            assert!(!is_exempt(&method, "/_tenant/anything-else"));
+            assert!(!is_exempt(&method, "/"));
+            assert!(!is_exempt(&method, "/admin"));
+        }
+        // Another method on an exempt path is resolved like any request.
+        assert!(!is_exempt(&Method::POST, "/health"));
+        assert!(!is_exempt(&Method::DELETE, "/_tenant/domain-allowed"));
     }
 
     /// The no-allocation fast path must agree with `normalize_host` on every

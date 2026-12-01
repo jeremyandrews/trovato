@@ -45,11 +45,13 @@ pub fn is_probe(method: &axum::http::Method, path: &str) -> bool {
 }
 
 /// A request whose `Authorization: Bearer` is an operator's token, not a
-/// user's credential: a probe (`HEALTH_TOKEN`) or a read of `/metrics`
-/// (`METRICS_TOKEN`). The API token and JWT middleware leave these alone.
+/// user's credential: a probe (`HEALTH_TOKEN`), a read of `/metrics`
+/// (`METRICS_TOKEN`), or the reverse proxy's certificate check
+/// (`DOMAIN_CHECK_SECRET`). The API token and JWT middleware leave these
+/// alone.
 pub fn carries_operator_token(method: &axum::http::Method, path: &str) -> bool {
     matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
-        && (is_probe_path(path) || path == "/metrics")
+        && (is_probe_path(path) || path == "/metrics" || path == "/_tenant/domain-allowed")
 }
 
 /// How long one dependency check is reused.
@@ -353,7 +355,15 @@ mod tests {
             assert!(carries_operator_token(&method, "/health"), "{method}");
             assert!(carries_operator_token(&method, "/metrics"), "{method}");
         }
+        assert!(carries_operator_token(
+            &Method::GET,
+            "/_tenant/domain-allowed"
+        ));
         assert!(!carries_operator_token(&Method::POST, "/metrics"));
+        assert!(!carries_operator_token(
+            &Method::POST,
+            "/_tenant/domain-allowed"
+        ));
         assert!(!carries_operator_token(&Method::GET, "/metrics/x"));
         assert!(!carries_operator_token(&Method::GET, "/api/v1/items"));
     }

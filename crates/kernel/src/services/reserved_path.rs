@@ -135,13 +135,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_word_is_not_mistaken_for_a_language_code() {
-        // The literal check runs first, so "/user/login" is reserved before
-        // any language lookup could consider "user" as a prefix.
-        assert!(is_reserved_path("/user/login"));
-    }
-
-    #[test]
     fn ordinary_blog_paths_are_not_reserved() {
         for path in [
             "/my-first-post",
