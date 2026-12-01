@@ -630,9 +630,11 @@ pub struct GroupRules {
 
 struct Inner {
     pool: PgPool,
-    cached: RwLock<Option<Arc<GroupTypeSet>>>,
-    /// Bumped by every load and clear, so a load that raced a newer one
-    /// does not store what it read before it.
+    /// This server's copy, with the epoch of the load that read it (or of
+    /// the clear that dropped it).
+    cached: RwLock<(Option<Arc<GroupTypeSet>>, u64)>,
+    /// Counts loads and clears: a load's epoch is newer than every load
+    /// begun before it, so what it reads is at least as fresh as theirs.
     epoch: AtomicU64,
 }
 
@@ -642,7 +644,7 @@ impl GroupRules {
         Self {
             inner: Arc::new(Inner {
                 pool,
-                cached: RwLock::new(None),
+                cached: RwLock::new((None, 0)),
                 epoch: AtomicU64::new(0),
             }),
         }
@@ -651,31 +653,44 @@ impl GroupRules {
     /// Read the group types from the database into this server's copy: at
     /// startup, on a `GroupTypes` cache bump, after this server's own writes,
     /// and periodically, so the request path never asks the database for
-    /// them. A load that raced a newer one does not overwrite it.
+    /// them. Once it returns, the copy is at least as fresh as what it read.
     pub async fn reload(&self) -> Result<Arc<GroupTypeSet>> {
-        let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = self.begin_load();
         let set = Arc::new(GroupTypeSet::new(load_types(&self.inner.pool).await?));
-        if self.inner.epoch.load(Ordering::SeqCst) == epoch
-            && let Ok(mut c) = self.inner.cached.write()
-        {
-            *c = Some(set.clone());
-        }
+        self.store(epoch, set.clone());
         Ok(set)
     }
 
+    /// Start a load (or a clear): its epoch, newer than every one before it.
+    fn begin_load(&self) -> u64 {
+        self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Keep `set`, read by the load that began at `epoch`, unless the copy
+    /// held comes from a newer load or a newer clear. An older load that
+    /// finishes late never puts a staler copy back, and a load never leaves
+    /// a copy older than its own behind.
+    fn store(&self, epoch: u64, set: Arc<GroupTypeSet>) {
+        if let Ok(mut c) = self.inner.cached.write()
+            && epoch > c.1
+        {
+            *c = (Some(set), epoch);
+        }
+    }
+
     /// Forget this server's copy, so the next read loads it: what a failed
-    /// reload falls back to.
+    /// reload falls back to. A load begun before the clear does not bring
+    /// its copy back.
     pub fn clear(&self) {
-        self.inner.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut c) = self.inner.cached.write() {
-            *c = None;
+            *c = (None, self.begin_load());
         }
     }
 
     /// Every group type: this server's copy, loaded once if there is none.
     pub async fn types(&self) -> Result<Arc<GroupTypeSet>> {
         if let Ok(c) = self.inner.cached.read()
-            && let Some(set) = c.as_ref()
+            && let Some(set) = c.0.as_ref()
         {
             return Ok(set.clone());
         }
@@ -921,5 +936,37 @@ mod tests {
             "{}",
             p.to_sql()
         );
+    }
+
+    #[tokio::test]
+    async fn a_load_that_started_first_never_overwrites_a_later_one() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let rules = GroupRules::new(pool);
+        let first = rules.begin_load();
+        let second = rules.begin_load();
+        // The later load finishes first, then the earlier, staler one.
+        rules.store(second, Arc::new(set()));
+        rules.store(first, Arc::new(GroupTypeSet::default()));
+        let kept = rules.types().await.unwrap();
+        assert!(
+            kept.get("team").is_some(),
+            "the older load overwrote the newer"
+        );
+        // A load that finishes before a newer one stores its copy rather
+        // than leave an older one in place until the newer one finishes.
+        let fourth = rules.begin_load();
+        let _fifth = rules.begin_load();
+        rules.store(fourth, Arc::new(GroupTypeSet::default()));
+        assert!(
+            rules.types().await.unwrap().is_empty(),
+            "the finished load was dropped"
+        );
+        // A clear after a load began wins over that load.
+        let third = rules.begin_load();
+        rules.clear();
+        rules.store(third, Arc::new(set()));
+        assert!(rules.inner.cached.read().unwrap().0.is_none());
     }
 }
