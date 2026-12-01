@@ -259,6 +259,19 @@ request that is `main`. The branch adds no
 kernel migration, so this run proves the harness works and that the branch
 does not break an old binary's boot. Once a release with this change is
 tagged, the same job proves the real rollback for every later pull request.
+**Across an incompatible migration.** A tree holding a kernel migration
+named `_incompatible_` that the previous release does not have cannot keep
+that release serving; the name says so. For such a tree the job proves the
+other half of the contract instead: the previous binary, started on the new
+schema, refuses to start with the "marked incompatible" error, and the job
+accepts `previous binary: refused the newer incompatible schema` as its
+evidence line in place of the login. Every other tree keeps the serve and
+login check. This holds for every pull request after such a migration
+merges, too, until a release containing it is tagged and becomes the
+"previous" one. Decided 2026-12-01 (BG4c, the `site_config` key change):
+Trovato is not launched yet, so a faster change with planned downtime wins
+over staging it as expand then contract across two releases.
+
 The in-tree test `binary_without_newest_migration_serves_on_newer_schema` proves
 the tolerant path itself today. It starts the branch binary on a schema that
 holds a migration the binary does not know.

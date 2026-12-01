@@ -147,8 +147,11 @@ pub async fn generate(
     }
     let wanted = serde_json::to_value(options)?;
     let existing: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1")
+        // `site_config`'s key is `(tenant_id, key)`; `SiteConfig::set` below
+        // writes the network's (default tenant's) row, so read that one.
+        sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2")
             .bind(MARKER)
+            .bind(crate::models::DEFAULT_TENANT_ID)
             .fetch_optional(pool)
             .await?;
     if let Some(existing) = existing {
