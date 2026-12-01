@@ -173,10 +173,10 @@ struct TreeRow {
 
 /// One option in the parent select.
 #[derive(Debug, Serialize)]
-struct ParentOption {
-    id: Uuid,
+pub(crate) struct ParentOption {
+    pub(crate) id: Uuid,
     /// Title prefixed with depth markers, so the select reads as a tree.
-    label: String,
+    pub(crate) label: String,
 }
 
 /// One plugin-registered navigation entry, shown read-only.
@@ -362,7 +362,7 @@ fn build_tree(links: &[MenuLink]) -> Vec<TreeRow> {
 ///
 /// Excluding the subtree is what makes a cycle unreachable from the form rather
 /// than merely rejected by it: a link cannot be offered its own child as parent.
-fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption> {
+pub(crate) fn parent_options(links: &[MenuLink], exclude: Option<Uuid>) -> Vec<ParentOption> {
     let excluded = match exclude {
         Some(id) => descendants_of(links, id),
         None => std::collections::HashSet::new(),
