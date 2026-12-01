@@ -60,7 +60,7 @@ no custom Rust and no hand-built link? Four verdicts:
 | 4 | A year archive | missing | `gather_capability_audit_test.rs::a_literal_epoch_range_filters_created_but_a_bare_year_does_not` |
 | 5 | Related items | works but undocumented | `crates/kernel/tests/gather_current_item_test.rs::current_item_field_has_any_tag_finds_items_sharing_a_tag` |
 | 6 | A table of contents | works but undocumented | `gather_capability_audit_test.rs::a_plural_include_lists_a_table_of_contents_in_weight_order` |
-| 7 | A teaser list with images | missing | `gather_capability_audit_test.rs::a_gather_row_carries_only_the_bare_file_id_no_url_or_alt`, `::a_manual_relationship_cannot_join_on_a_jsonb_field_value` |
+| 7 | A teaser list with images | works (Part 3) | `crates/kernel/tests/gather_row_files_test.rs` (whole file); `docs/design/Design-Render-Theme.md`, "Gather Rows Carry Their Files" |
 | 8 | Pagination with a total | works | `gather_capability_audit_test.rs::pagination_reports_the_true_total_across_every_page` |
 | 9 | Sort by a field or by date | works | `crates/kernel/tests/gather_sort_test.rs` (`a_numeric_field_sorts_numerically`, etc.) |
 | 10 | Filter by a field value | works | pervasive; e.g. `blog_listing`'s `status equals 1`, every test file in this suite |
@@ -70,7 +70,7 @@ no custom Rust and no hand-built link? Four verdicts:
 | 14 | Language aware with fallback | works | `crates/kernel/tests/gather_translation_overlay_test.rs::a_gather_row_shows_the_translations_fields_and_falls_back_for_the_rest` |
 | 15 | The row's pretty URL | works | `crates/kernel/tests/gather_row_url_test.rs` (whole file); already reaches the shipped templates |
 | 16 | The author's display name | works | `crates/kernel/tests/gather_row_author_test.rs` (whole file) |
-| 17 | An image field's file URL and alt text | missing | `gather_capability_audit_test.rs::a_gather_row_carries_only_the_bare_file_id_no_url_or_alt`, `::a_manual_relationship_cannot_join_on_a_jsonb_field_value` |
+| 17 | An image field's file URL and alt text | works (Part 3) | `gather_row_files_test.rs::a_rows_file_field_carries_its_url_and_alt_text` |
 | 18 | A referenced item's title and URL | works but undocumented | `gather_capability_audit_test.rs::a_plural_include_lists_a_table_of_contents_in_weight_order` (each included row carries its own `title`/`url`); also `gather_row_author_test.rs::a_gathers_own_author_include_is_not_replaced` |
 | 19 | A count (comments, items per tag) | missing (tracked, BL-30) | `crates/kernel/tests/gather_language_test.rs::summaries_are_refused_on_content`; `docs/BACKLOG.md:129` |
 | 20 | A date group (by year or month) | missing | same root cause as row 4: no date-bucketing operator, and grouping is refused on content (row 19) |
@@ -86,6 +86,9 @@ not 5); 2 partly both (21: featured-first works, random is missing; 22: an
 exposed filter works, an exposed sort is missing). Plus, not a checklist row
 but the Problem statement's own named symptom: the broken admin-entity
 listings in §3, and the broken admin-builder behavior in §4.**
+
+Since Part 3, rows 7 and 17 work: 12 rows work outright, and 3 are missing
+(4, 19, 20; 4 and 20 still share one root cause).
 
 ## 2. What each works-but-undocumented or missing row needs, and why
 
@@ -158,6 +161,7 @@ many file fields or files the one item names. Gather's row pipeline has no
 equivalent: `resolve_row_urls` and `resolve_row_authors` are the only two row
 enrichments it runs (`gather_service.rs:1510-1516`), so a gather's row still
 carries the bare `file_managed` id for every row, proven directly in
+Part 1's
 `gather_capability_audit_test.rs::a_gather_row_carries_only_the_bare_file_id_no_url_or_alt`.
 A second, independent defect makes a hand-written workaround impossible too:
 `QueryRelationship.local_field`/`foreign_field` join on a literal base-table
@@ -171,6 +175,22 @@ exist`, proven in
 `filemime`, and `alt_text` (added by
 `crates/kernel/migrations/20260818000001_add_file_alt_text.sql`) — there is
 simply no enrichment pass that reaches it from a row.
+
+**Fixed in Part 3.** `GatherService::resolve_row_files` runs after
+`resolve_row_authors` and gives every item row `files.<field>`, the item
+page's `{id, url, filename, mime, alt}`, for each `File` field of the row's
+type. It costs one query for the whole page (5 statements for a one-row or a
+twenty-row page before, 6 for either after; that it does not grow with the
+files is held by
+`gather_row_files_test.rs::twenty_photos_cost_what_one_shared_photo_does`),
+not the two the sketch below estimated: the second, `servable_files`, loads
+the referencing items and checks each one's access, and a gather row has
+already passed that check. So a file is given to a row only when that row's
+item references it (or to an administrator), a stricter form of the
+any-referencing-item rule `/files/{path}` applies. A file a row names but its
+item does not reference is left out
+(`::a_file_the_rows_item_does_not_reference_is_left_out`). The relationship
+gap stays, and stays proven, but no listing in this checklist needs it now.
 
 **Row 19 (counts).** Already tracked: `docs/BACKLOG.md:129` (BL-30,
 `G-NO-GATHER-AGGREGATION`). `Aggregation` (`group_by`, `aggregates`, `having`,
@@ -350,7 +370,7 @@ Ordered by how many ordinary sites hit it, broken first:
 | Rank | Gap | What a site does today instead | Smallest kernel fix | Query cost | Security surface | Belongs in Gather? |
 |---|---|---|---|---|---|---|
 | 1 (broken, **fixed in Part 2**) | B331: `check_base_table` refuses safe non-item admin-entity tables (§3) | Nothing: the registered gather 500s; `comment_admin_list`/`category_admin_list`/`core.url_aliases` are unusable | Done: `GATHER_ENTITY_TABLES` (`comment`, `url_alias`, `category`, `redirect`, `audit_log`) accepted by `check_base_table`, routed through the no-item-access-pass path a plugin's own base uses; an unstaged table read whole | 2 queries (count + window), the same as a plugin's own base | Each table read only with its admin screen's permission, enforced when the gather runs (a declared permission adds to it); no join to `item`/`item_translation`; `GATHER_DENIED_TABLES` still wins | Yes: squarely Gather's existing job |
-| 2 (missing) | Row 7/17: no row-level file URL/alt enrichment, and relationships cannot join on a JSONB field at all | A site either shows no image, or a template reaches into `/files/` by hand-building a path from an id it cannot resolve | A new `resolve_row_files` pass mirroring `resolve_row_authors`: for a gather's declared `FieldType::File` fields, batch one `managed_file_refs` + one `servable_files` call for every file named across the whole page, inject `{id,url,filename,mime,alt}` next to the bare id | 2 queries for the whole page, not per row — same shape `ItemService::referenced_files` already costs for one item | Reuses the existing `servable_files` access check verbatim; no new exposure versus the item page | Yes — same pattern as `resolve_row_authors`, no new query-language feature |
+| 2 (missing, **fixed in Part 3**) | Row 7/17: no row-level file URL/alt enrichment, and relationships cannot join on a JSONB field at all | A site either shows no image, or a template reaches into `/files/` by hand-building a path from an id it cannot resolve | Done: `resolve_row_files`, after `resolve_row_authors`, gives each row `files.<field>` as `{id, url, filename, mime, alt}` for its type's `File` fields | 1 query for the whole page (5 statements before, 6 after, for one row or twenty) | A file only for a row whose item references it, or for an administrator: the `/files/{path}` rule, applied to rows that already passed item access | Yes: the same pattern as `resolve_row_authors`, no new query-language feature |
 | 3 (broken) | §4: the admin builder destroys exposed-filter metadata on save | A site avoids the admin builder for any gather with an exposed filter, editing `gather_query.definition` directly instead | Out of scope this series (§5) | — | — | Admin-interface surface, not the kernel path |
 | 4 (missing) | Row 22: no exposed sort | A site ships one gather per sort order, or lives with a fixed order | Out of scope this series (§5): `QuerySort.exposed`/`exposed_label` + `resolve_exposed_sorts` | — | — | Yes, but sized for its own series |
 | 5 (missing) | Row 4/20: no date-bucket operator | A site hand-computes epoch bounds per year/month at config time (static, not dynamic from a URL segment) | Out of scope this series (§5): a `YearEquals`/date-bucket `FilterOperator` | — | — | Yes, but a genuine new query-language feature |
@@ -363,8 +383,8 @@ Ordered by how many ordinary sites hit it, broken first:
    table's admin permission, reading an unstaged table whole. Fixes
    `core.url_aliases`, `core.comment_list`, `comment_admin_list`,
    `category_admin_list`, `redirect_admin_list`, `audit_log_admin`.
-2. **Row 7/17** (rank 2): `resolve_row_files`, the batched image/file
-   enrichment.
+2. **Row 7/17** (rank 2, done in Part 3): `resolve_row_files`, the batched
+   image/file enrichment.
 3. **Last pull request**: document every works-but-undocumented row (§2) in
    the Gather docs, with the definition/template snippet that does it, and
    fix the seven stale `/item/{{ row.id }}` links in

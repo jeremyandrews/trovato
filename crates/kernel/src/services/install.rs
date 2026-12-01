@@ -22,7 +22,7 @@ pub enum CreateAdminError {
     /// The email is missing or fails [`is_valid_email`].
     Email(&'static str),
     /// The password fails [`validate_password`]; the text names what is wrong.
-    Password(&'static str),
+    Password(String),
     /// Another account already holds this username.
     UsernameTaken,
     /// Another account already holds this email.
@@ -79,7 +79,9 @@ pub async fn create_admin(
     if email.is_empty() || !is_valid_email(email) {
         return Err(CreateAdminError::Email("Valid email is required"));
     }
-    validate_password(&password).map_err(CreateAdminError::Password)?;
+    validate_password(state, &password)
+        .await
+        .map_err(CreateAdminError::Password)?;
 
     let mut lock = state
         .db()

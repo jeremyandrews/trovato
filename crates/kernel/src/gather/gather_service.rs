@@ -19,6 +19,7 @@ use super::types::{
 };
 use crate::cache::generation::{CacheKind, bump};
 use crate::content::{ContentTypeRegistry, ItemService, RecordTypeRegistry};
+use crate::file::FileService;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::UrlAlias;
 use crate::services::ai_provider::AiProviderService;
@@ -81,7 +82,19 @@ pub struct GatherService {
     pool: PgPool,
     categories: Arc<CategoryService>,
     extensions: Arc<GatherExtensionRegistry>,
-    /// Registered queries by query_id (TTL-bounded).
+    /// Registered queries by query_id.
+    ///
+    /// Not time-to-live bounded: freshness comes from the periodic background
+    /// reload (`AppState::new`'s spawned task, which calls
+    /// [`Self::reload_from_db`] every [`Self::reload_interval`]) and from the
+    /// explicit insert/invalidate every write already does, not from expiring
+    /// entries on a clock. A query is registered at startup and read on every
+    /// request to its route; a cache that could momentarily forget it between
+    /// two deliberate updates would 404 a page that is still there (B349). The
+    /// reload removes an entry once it confirms the row is gone from the
+    /// database (`load_queries`). The one other way out is `MAX_CAPACITY`
+    /// eviction, which a site with fewer registered queries than that never
+    /// reaches.
     queries: Cache<String, GatherQuery>,
     /// Cache of distinct field values per `"item_type::source_field"`.
     distinct_values_cache: Cache<String, Vec<String>>,
@@ -100,6 +113,9 @@ pub struct GatherService {
     outbound_alias_generation: std::sync::atomic::AtomicU64,
     /// Maximum per_page for query execution (from `GATHER_MAX_PAGE_SIZE`).
     max_page_size: u32,
+    /// How often the background task reloads the registry
+    /// ([`GatherConfig::ttl`], read by [`Self::reload_interval`]).
+    reload_interval: Duration,
     /// D-26 over-fetch and backfill bounds for access-filtered pages. Was a set
     /// of process-wide `LazyLock` statics reading the environment on first use;
     /// now an input, so two services in one process can differ.
@@ -131,6 +147,10 @@ pub struct GatherService {
     /// unset (a narrow test harness), rows get no `author` key at all, same as
     /// an unwired `item_access` skips the access pass rather than failing.
     users: OnceLock<Arc<UserService>>,
+    /// The file service (B337), late-bound like [`Self::users`]: it turns a
+    /// File field's stored file into the URL it is served at. When unset (a
+    /// narrow test harness), rows get no `files` key.
+    files: OnceLock<Arc<FileService>>,
     /// The content types (B207), late-bound like [`Self::item_access`]: a
     /// gather on an item type reads each field through the reader its kind
     /// calls for ([`FieldKind`]), the expression that field's index covers.
@@ -229,7 +249,12 @@ fn item_path_id(path: &str) -> Option<Uuid> {
 /// struct replaces.
 #[derive(Debug, Clone, Copy)]
 pub struct GatherConfig {
-    /// Registered-query cache TTL.
+    /// The interval of the periodic registry reload (`CACHE_TTL_GATHER_QUERIES`).
+    ///
+    /// Not a lifetime for cached queries: [`GatherService`] never expires its
+    /// registered queries on a clock (B349). The background task in
+    /// `AppState::new` reloads the registry from the database at this interval,
+    /// read through [`GatherService::reload_interval`].
     pub ttl: Duration,
     /// Maximum `per_page` a request may ask for (`GATHER_MAX_PAGE_SIZE`).
     pub max_page_size: u32,
@@ -256,10 +281,10 @@ impl GatherService {
             pool,
             categories,
             extensions,
-            queries: Cache::builder()
-                .max_capacity(MAX_CAPACITY)
-                .time_to_live(config.ttl)
-                .build(),
+            // No `time_to_live` here (deliberately, see the field doc above):
+            // a TTL on this cache raced the very background reload meant to
+            // refresh it (B349).
+            queries: Cache::builder().max_capacity(MAX_CAPACITY).build(),
             distinct_values_cache: Cache::builder()
                 .max_capacity(DISTINCT_VALUES_CAPACITY)
                 .time_to_live(DISTINCT_VALUES_TTL)
@@ -270,6 +295,7 @@ impl GatherService {
                 .build(),
             outbound_alias_generation: std::sync::atomic::AtomicU64::new(0),
             max_page_size: config.max_page_size,
+            reload_interval: config.ttl,
             access: config.access,
             ai_providers,
             vector_store,
@@ -278,6 +304,7 @@ impl GatherService {
             site_page_size: parking_lot::RwLock::new(None),
             record_types: OnceLock::new(),
             users: OnceLock::new(),
+            files: OnceLock::new(),
             content_types: OnceLock::new(),
             served: std::sync::RwLock::new(HashMap::new()),
             metrics,
@@ -339,6 +366,12 @@ impl GatherService {
     /// `UserService` is constructed. Idempotent (first wins).
     pub fn set_user_service(&self, users: Arc<UserService>) {
         let _ = self.users.set(users);
+    }
+
+    /// Late-bind the file service (B337), so a row's File fields are given the
+    /// URLs their files are served at. Idempotent (first wins).
+    pub fn set_file_service(&self, files: Arc<FileService>) {
+        let _ = self.files.set(files);
     }
 
     /// Whether every late binding `AppState` makes after construction is in
@@ -1047,7 +1080,22 @@ impl GatherService {
         .await
         .context("failed to load queries")?;
 
-        let rows_ids: Vec<String> = rows.iter().map(|r| r.query_id.clone()).collect();
+        // A query deleted on another server, or by an import, leaves this one.
+        // Swept before any row is parsed: a stored row that fails to parse
+        // returns early below, and with no clock expiring entries a deleted
+        // query skipped here would be served until that row is fixed.
+        let stored: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.query_id.as_str()).collect();
+        let gone: Vec<String> = self
+            .queries
+            .iter()
+            .map(|(k, _)| (*k).clone())
+            .filter(|k| !stored.contains(k.as_str()))
+            .collect();
+        for query_id in gone {
+            self.queries.invalidate(&query_id);
+        }
+
         for row in rows {
             let definition: QueryDefinition = serde_json::from_value(row.definition).context(
                 format!("failed to parse query definition for '{}'", row.query_id),
@@ -1071,18 +1119,6 @@ impl GatherService {
             self.queries.insert(row.query_id, query);
         }
 
-        // A query deleted on another server, or by an import, leaves this one.
-        let stored: std::collections::HashSet<String> = rows_ids.into_iter().collect();
-        let gone: Vec<String> = self
-            .queries
-            .iter()
-            .map(|(k, _)| (*k).clone())
-            .filter(|k| !stored.contains(k))
-            .collect();
-        for query_id in gone {
-            self.queries.invalidate(&query_id);
-        }
-
         Ok(())
     }
 
@@ -1096,6 +1132,12 @@ impl GatherService {
         self.load_queries().await?;
         self.sync_canonical_redirects().await;
         Ok(())
+    }
+
+    /// How often the background task in `AppState::new` calls
+    /// [`Self::reload_from_db`]: [`GatherConfig::ttl`].
+    pub fn reload_interval(&self) -> Duration {
+        self.reload_interval
     }
 
     /// Read this server's queries again and drop its distinct values: what
@@ -1547,6 +1589,8 @@ impl GatherService {
         if record_ctx.is_none() && !plain_rows {
             self.resolve_row_urls(&mut rows, stage_ids, context).await;
             self.resolve_row_authors(&mut rows, &viewer).await;
+            self.resolve_row_files(&mut rows, definition.item_type.as_deref(), &viewer)
+                .await;
         }
 
         let total = visible_total.or(sql_total).unwrap_or(0);
@@ -1640,6 +1684,126 @@ impl GatherService {
                     "author".to_string(),
                     serde_json::to_value(view).unwrap_or(serde_json::Value::Null),
                 );
+            }
+        }
+    }
+
+    /// Give each row its File fields' files under `files.<field>`, each
+    /// `{id, url, filename, mime, alt}`: what the item page gives a template as
+    /// `referenced_files`, so a teaser list prints an image and its alt text.
+    ///
+    /// **One query for the whole result set**, for every file every row names.
+    /// A row's File fields are its type's (the row's `type`, else the gather's
+    /// `item_type`), read from `fields.<name>`, or from `<name>` when the
+    /// gather projected the field on its own; a row without an `id` gets
+    /// nothing. A file is given to a row only when that row's item references
+    /// it, or to an administrator. The row already passed item access, so this
+    /// is a stricter form of the rule `/files/{path}` serves a file by (any
+    /// viewable referencing item, or the uploader of an orphan), never a way
+    /// round it. A row with no such file gets no `files` key, and a gather's
+    /// own `files` (a column or an include of that name) is never replaced.
+    ///
+    /// A failed lookup is not fatal: the row keeps its bare file ids, which is
+    /// what it carried before.
+    async fn resolve_row_files(
+        &self,
+        rows: &mut [serde_json::Value],
+        item_type: Option<&str>,
+        viewer: &UserContext,
+    ) {
+        let (Some(items), Some(files), Some(types)) = (
+            self.item_access.get(),
+            self.files.get(),
+            self.content_types.get(),
+        ) else {
+            return;
+        };
+
+        // Each row's item, and the file ids each of its File fields names.
+        let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
+        let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let Some(item_id) = row_id(row).and_then(|id| id.parse::<Uuid>().ok()) else {
+                continue;
+            };
+            let Some(row_type) = row
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .or(item_type)
+            else {
+                continue;
+            };
+            if !file_fields.contains_key(row_type) {
+                let names = types
+                    .get_or_load(row_type)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|def| {
+                        def.fields
+                            .iter()
+                            .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::File))
+                            .map(|f| f.field_name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                file_fields.insert(row_type.to_string(), names);
+            }
+            let named: Vec<(String, Vec<Uuid>)> = file_fields[row_type]
+                .iter()
+                .filter_map(|name| {
+                    let value = row
+                        .get("fields")
+                        .and_then(|fields| fields.get(name))
+                        .or_else(|| row.get(name));
+                    let ids = crate::content::file_refs::file_field_ids(value);
+                    (!ids.is_empty()).then(|| (name.clone(), ids))
+                })
+                .collect();
+            if !named.is_empty() {
+                wanted.push((index, item_id, named));
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+
+        let mut ids: Vec<Uuid> = wanted
+            .iter()
+            .flat_map(|(_, _, named)| named.iter().flat_map(|(_, ids)| ids.iter().copied()))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let storage = files.storage();
+        let found = match items
+            .files_for_rows(&ids, |uri| storage.public_url(uri))
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(error = %e, "resolving gather row files failed");
+                return;
+            }
+        };
+
+        for (index, item_id, named) in wanted {
+            let mut by_field = serde_json::Map::new();
+            for (name, ids) in named {
+                let entries: Vec<serde_json::Value> = ids
+                    .iter()
+                    .filter_map(|id| found.get(id))
+                    .filter(|file| viewer.is_admin() || file.referenced_by.contains(&item_id))
+                    .map(|file| file.entry.clone())
+                    .collect();
+                if !entries.is_empty() {
+                    by_field.insert(name, serde_json::Value::Array(entries));
+                }
+            }
+            if !by_field.is_empty()
+                && let Some(object) = rows[index].as_object_mut()
+                && !object.contains_key("files")
+            {
+                object.insert("files".to_string(), serde_json::Value::Object(by_field));
             }
         }
     }
@@ -3530,6 +3694,9 @@ fn row_id(row: &serde_json::Value) -> Option<String> {
 fn row_author_id(row: &serde_json::Value) -> Option<Uuid> {
     row.get("author_id")?.as_str()?.parse().ok()
 }
+
+/// Each File field of a row that names files, with the file ids it names.
+type NamedFiles = Vec<(String, Vec<Uuid>)>;
 
 /// Remove the copy column (`item.filter_values`, B207) from rows selected
 /// as `item.*`: it repeats some of `fields` for the indexes, and is not part
