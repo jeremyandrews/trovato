@@ -97,6 +97,7 @@ refuses the call with a documented error rather than truncating it.
 | **CRUD** | `tap_item_update` | the updated item | ignored (notification) |
 | **CRUD** | `tap_item_update_index` | the saved item | ignored (notification) |
 | **CRUD** | `tap_item_delete` | the item being deleted | ignored (notification; cannot abort) |
+| **Groups** | `tap_group_relationship` | `{event, kind, group_id, group_type, target_type, target_id, state?, roles?}`: an item or user joined, left, or changed state or individual roles in a group ([groups.md](groups.md)) | ignored (notification) |
 | **Access** | `tap_item_access` | `ItemAccessInput` | `AccessResult` |
 | **Access** | `tap_vocabulary_owner_access` | `VocabularyOwnerAccessRequest` | `VocabularyOwnerAccess` (grant, deny, neutral, not_found) |
 | **Forms** | `tap_form_alter` | the form as JSON (`form_id`, `elements`, `libraries`) | the form, altered; plugins chain in weight order |
