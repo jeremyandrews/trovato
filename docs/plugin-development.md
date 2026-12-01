@@ -162,6 +162,7 @@ host_interfaces = ["logging"]  # Absent table: no host interface at all
 | `[capabilities]` | No | What the plugin may reach: host interfaces, tables, `raw_sql` and the background grants. Absent means nothing. See [plugin-capabilities.md](plugin-capabilities.md) |
 | `[config].tables` | No | The plugin's own tables that hold site configuration, carried by `config export` and `config import` (API 0.105). See [Configuration Tables](#configuration-tables) |
 | `[config].secret_columns` | No | Per config table, the columns that hold a secret, a password, a token, a key or a hash of one; never exported (API 0.105). See [Secret Columns](#secret-columns) |
+| `[config.settings.<key>]` | No | One setting an operator sets on this plugin's own admin screen, stored under `plugin.{plugin}.{key}` (API 0.106). See [Settings](#settings) |
 
 ### Configuration Tables
 
@@ -214,6 +215,49 @@ A column whose name says it is a credential (`secret`, `password`, `api_key`,
 `access_token`, ...) is treated as secret even if you forget to name it, and
 export warns. Name it anyway: the declaration is the contract, the name check
 is the backstop.
+
+### Settings
+
+A setting an operator sets rather than a developer, such as an API key or a
+threshold, is stored by `host::variables_get` and `host::variables_set` under
+`plugin.{your plugin}.{key}` in `site_config`. Declare it under
+`[config.settings]` and it gets a screen, `/admin/plugins/{your plugin}/settings`,
+with no other code:
+
+```toml
+[config.settings.turnstile_secret_key]
+label = "Turnstile secret key"
+type = "secret"
+help = "The secret from the Cloudflare Turnstile dashboard."
+```
+
+| Field | Required | Description |
+|-------|----------|--------------|
+| `label` | Yes | What the settings screen labels the field |
+| `type` | Yes | `string`, `text`, `bool`, `integer` or `secret` |
+| `help` | No | Help text shown under the field |
+| `max_length` | No | Longest accepted value, for `string` (default 255), `text` (default 8192) and `secret` (default 512) |
+| `min`, `max` | No | Smallest and largest accepted value, for `integer` |
+| `default` | No | The value the screen pre-fills when nothing is stored yet. Not allowed on `secret`: a default would ship the secret in the manifest, in the clear |
+
+The parser refuses an unknown type, an unknown key, a name outside
+`[a-z0-9_]`, `min` greater than `max`, `max_length` on a type with no length
+to limit, and a default of the wrong type or outside its range, naming the
+plugin and the setting.
+
+The screen renders only what you declared, and reads and writes only
+`plugin.{your plugin}.{key}` for those keys: a key the manifest does not name
+is never shown and never written, whatever a request carries. A `secret`
+setting is treated by `config export` and `config import` exactly as a
+manifest table's `secret_columns` entry is: never exported in the clear, and
+the screen never renders its stored value, only whether one is set. Leaving
+its field blank on save keeps the stored value; a "Clear" checkbox removes it.
+
+A `plugin.{your plugin}.{key}` your code reads or writes with no
+`[config.settings]` entry for it is your own runtime state, such as a timer's
+last fired time, and gets no screen: that is by design, the same reason there
+is no generic `site_config` editor (see `KNOWN-ISSUES.md`). Declare a setting
+only for a value an operator is meant to change.
 
 ### SQL Migrations
 

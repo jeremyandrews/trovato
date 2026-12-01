@@ -1,24 +1,40 @@
-//! Admin routes for plugin management (enable/disable).
+//! Admin routes for plugin management (enable/disable), and, for a plugin
+//! that declares one, its own settings screen (B358).
 //!
 //! The listing's enable and disable buttons all submit one form, built and
 //! checked through `FormService`: each button is named for what it does and
 //! carries its plugin's name.
+//!
+//! # Settings
+//!
+//! `/admin/plugins/{name}/settings` renders only the settings `name`'s
+//! manifest declares under `[config.settings]`, and reads and writes only
+//! `plugin.{name}.{key}` for those keys: an undeclared key in the posted body
+//! is never read. A `secret` setting never renders its stored value, only
+//! whether one is set; submitting it empty keeps the stored value, and a
+//! "Clear" checkbox removes it. See [`crate::plugin::PluginSettingDecl`].
+
+use std::collections::HashMap;
 
 use super::flash;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
 
+use crate::config_storage::plugin_config;
 use crate::content::submission::PostedForm;
+use crate::form::{FormElement, ValidationError};
+use crate::models::{SiteConfig, User};
 use crate::plugin::runtime::PluginRuntime;
 use crate::plugin::status::{self, STATUS_DISABLED, STATUS_ENABLED};
+use crate::plugin::{PluginInfo, PluginSettingDecl, SettingType};
 use crate::state::AppState;
 
 use super::admin_form;
-use super::helpers::{render_admin_template, require_admin};
+use super::helpers::{render_admin_template, render_not_found, require_admin};
 
 /// The one form the listing's enable and disable buttons submit.
 const TOGGLE_FORM_ID: &str = "plugin_toggle_form";
@@ -45,6 +61,9 @@ struct PluginRow {
     /// The stored status differs from what this server is running: the
     /// change waits for a restart.
     pending_restart: bool,
+    /// Whether the manifest declares at least one `[config.settings]` entry,
+    /// so the listing links its settings screen.
+    has_settings: bool,
 }
 
 /// What a toggle submission asks: the plugin and `enable` or `disable`.
@@ -119,6 +138,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             pending_restart: status_map
                 .get(name)
                 .is_some_and(|s| (s.status == STATUS_ENABLED) != state.is_plugin_enabled(name)),
+            has_settings: !info.config.settings.is_empty(),
         });
     }
 
@@ -140,6 +160,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 default_enabled: true,
                 raw_sql: false,
                 pending_restart: (ps.status == STATUS_ENABLED) != state.is_plugin_enabled(&ps.name),
+                has_settings: false,
             });
         }
     }
@@ -329,4 +350,424 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/plugins", get(list_plugins))
         .route("/admin/plugins/toggle", post(toggle_plugin))
+        .route(
+            "/admin/plugins/{name}/settings",
+            get(plugin_settings_form).post(plugin_settings_submit),
+        )
+}
+
+// =============================================================================
+// Plugin settings (B358)
+// =============================================================================
+
+/// The form id of one plugin's settings form, unique per plugin so more than
+/// one can be open in the same session.
+fn settings_form_id(plugin: &str) -> String {
+    format!("plugin_settings_form__{plugin}")
+}
+
+/// The `site_config` key one of `plugin`'s declared settings is stored under.
+fn setting_key(plugin: &str, name: &str) -> String {
+    format!("plugin.{plugin}.{name}")
+}
+
+/// The posted field name of a `secret` setting's "Clear" checkbox.
+fn clear_field_name(name: &str) -> String {
+    format!("{name}__clear")
+}
+
+/// `name`'s manifest, only when it is enabled on this server and declares at
+/// least one setting; `None` either way is the screen's 404.
+async fn enabled_plugin_with_settings(state: &AppState, name: &str) -> Option<PluginInfo> {
+    if !state.is_plugin_enabled(name) {
+        return None;
+    }
+    let discovered = PluginRuntime::discover_plugins(state.plugins_dirs()).await;
+    let (info, _dir) = discovered.get(name)?;
+    if info.config.settings.is_empty() {
+        return None;
+    }
+    Some(info.clone())
+}
+
+/// The stored value of every setting `settings` declares, keyed by its own
+/// name (not the namespaced `site_config` key), in one query.
+async fn load_setting_values(
+    pool: &sqlx::PgPool,
+    plugin: &str,
+    settings: &std::collections::BTreeMap<String, PluginSettingDecl>,
+) -> HashMap<String, serde_json::Value> {
+    let keys: Vec<String> = settings
+        .keys()
+        .map(|name| setting_key(plugin, name))
+        .collect();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let stored = SiteConfig::get_many(pool, &key_refs)
+        .await
+        .unwrap_or_default();
+    settings
+        .keys()
+        .filter_map(|name| {
+            stored
+                .get(&setting_key(plugin, name))
+                .map(|value| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
+/// What one setting's field shows: `stored` is this plugin's settings by
+/// name (as [`load_setting_values`] returns), `posted` is `Some` only when
+/// redisplaying a submission that failed validation.
+///
+/// A `secret` setting ignores `posted` even then: its "set" status always
+/// reflects what is stored, because nothing was saved, and its password
+/// input is always left blank so a typed secret is never echoed back into
+/// the page.
+fn build_setting_element(
+    name: &str,
+    decl: &PluginSettingDecl,
+    stored: &HashMap<String, serde_json::Value>,
+    posted: Option<&PostedForm>,
+) -> FormElement {
+    let value = stored.get(name);
+    let element = match decl.kind() {
+        Some(SettingType::Bool) => {
+            let checked = match posted {
+                Some(p) => p.contains(name),
+                None => value
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_bool()))
+                    .unwrap_or(false),
+            };
+            FormElement::checkbox().default_value(checked)
+        }
+        Some(SettingType::Integer) => {
+            let text = match posted {
+                Some(p) => p.get(name).unwrap_or_default().to_string(),
+                None => value
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_integer()))
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            };
+            let mut el = FormElement::input("number").default_value(text);
+            if let Some(min) = decl.min {
+                el = el.attribute("min", min.to_string());
+            }
+            if let Some(max) = decl.max {
+                el = el.attribute("max", max.to_string());
+            }
+            el
+        }
+        Some(SettingType::Text) => {
+            let text = match posted {
+                Some(p) => p.get(name).unwrap_or_default().to_string(),
+                None => value
+                    .and_then(|v| v.as_str())
+                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_str()))
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            FormElement::textarea(6).default_value(text)
+        }
+        Some(SettingType::Secret) => {
+            let set = !plugin_config::is_empty_secret(value);
+            let status = if set {
+                "Currently set."
+            } else {
+                "Not currently set."
+            };
+            return FormElement::fieldset()
+                .title(decl.label.clone())
+                .child(
+                    format!("{name}__status"),
+                    FormElement::markup(format!(r#"<p class="description">{status}</p>"#)),
+                )
+                .child(name, {
+                    let mut password = FormElement::password()
+                        .title("New value")
+                        .description("Leave blank to keep the current value.");
+                    if let Some(max_length) = decl.effective_max_length() {
+                        password = password.attribute("maxlength", max_length.to_string());
+                    }
+                    password
+                })
+                .child(
+                    clear_field_name(name),
+                    FormElement::checkbox()
+                        .title("Clear")
+                        .description("Remove the stored value."),
+                );
+        }
+        // "string" and any other value `kind()` has already refused at
+        // manifest parse; only `string` reaches here in practice.
+        None | Some(SettingType::String) => {
+            let text = match posted {
+                Some(p) => p.get(name).unwrap_or_default().to_string(),
+                None => value
+                    .and_then(|v| v.as_str())
+                    .or_else(|| decl.default.as_ref().and_then(|d| d.as_str()))
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            let mut el = FormElement::textfield().default_value(text);
+            if let Some(max_length) = decl.effective_max_length() {
+                el = el.attribute("maxlength", max_length.to_string());
+            }
+            el
+        }
+    };
+    let element = element.title(decl.label.clone());
+    match &decl.help {
+        Some(help) => element.description(help.clone()),
+        None => element,
+    }
+}
+
+/// Build the settings form for `plugin`'s declared settings.
+fn settings_form(plugin: &str, info: &PluginInfo, values: &SettingsDisplay) -> crate::form::Form {
+    let mut form = crate::form::Form::new(settings_form_id(plugin))
+        .action(format!("/admin/plugins/{plugin}/settings"));
+    for (weight, (name, decl)) in info.config.settings.iter().enumerate() {
+        let element =
+            build_setting_element(name, decl, &values.stored, values.posted).weight(weight as i32);
+        form = form.element(name.clone(), element);
+    }
+    form.element("op", FormElement::submit("Save settings").weight(1000))
+}
+
+/// What [`build_setting_element`] needs for every declared setting at once.
+struct SettingsDisplay<'a> {
+    stored: HashMap<String, serde_json::Value>,
+    posted: Option<&'a PostedForm>,
+}
+
+/// Render the settings screen: the form, with `errors` beside it.
+async fn render_settings(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    plugin: &str,
+    info: &PluginInfo,
+    values: &SettingsDisplay<'_>,
+    errors: &[ValidationError],
+) -> Response {
+    let form = settings_form(plugin, info, values);
+    let html = match admin_form::render(state, session, user, form, errors).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("settings_form", &html);
+    context.insert("plugin_name", plugin);
+    context.insert("path", &format!("/admin/plugins/{plugin}/settings"));
+    render_admin_template(
+        state,
+        &crate::routes::helpers::get_user_context(session, state).await,
+        "admin/plugin-settings.html",
+        context,
+    )
+    .await
+}
+
+/// Render the settings form for an enabled plugin that declares at least one
+/// setting.
+///
+/// GET /admin/plugins/{name}/settings
+async fn plugin_settings_form(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+) -> Response {
+    let user = match require_admin(&state, &session).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let Some(info) = enabled_plugin_with_settings(&state, &name).await else {
+        return render_not_found();
+    };
+    let stored = load_setting_values(state.db(), &name, &info.config.settings).await;
+    let values = SettingsDisplay {
+        stored,
+        posted: None,
+    };
+    render_settings(&state, &session, &user, &name, &info, &values, &[]).await
+}
+
+/// Check what was posted for `info`'s declared settings: each `string`,
+/// `text` and `secret` against its `max_length`, each `integer` as a whole
+/// number inside its `min`/`max`. An undeclared posted field is never looked
+/// at, because this walks the declarations, not the post body.
+fn validate_settings(info: &PluginInfo, posted: &PostedForm) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    for (name, decl) in &info.config.settings {
+        match decl.kind() {
+            Some(SettingType::Integer) => {
+                let raw = posted.get(name).unwrap_or_default().trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                match raw.parse::<i64>() {
+                    Ok(n) => {
+                        if decl.min.is_some_and(|min| n < min)
+                            || decl.max.is_some_and(|max| n > max)
+                        {
+                            errors.push(ValidationError::field(
+                                name.clone(),
+                                format!(
+                                    "{} must be a whole number between {} and {}.",
+                                    decl.label,
+                                    decl.min.map(|m| m.to_string()).unwrap_or_default(),
+                                    decl.max.map(|m| m.to_string()).unwrap_or_default()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(_) => errors.push(ValidationError::field(
+                        name.clone(),
+                        format!("{} must be a whole number.", decl.label),
+                    )),
+                }
+            }
+            Some(SettingType::String | SettingType::Text | SettingType::Secret) => {
+                let raw = posted.get(name).unwrap_or_default();
+                if let Some(limit) = decl.effective_max_length()
+                    && raw.len() > limit as usize
+                {
+                    errors.push(ValidationError::field(
+                        name.clone(),
+                        format!("{} must be at most {limit} characters.", decl.label),
+                    ));
+                }
+            }
+            Some(SettingType::Bool) | None => {}
+        }
+    }
+    errors
+}
+
+/// Save the submission: only the keys `info` declares, by their declared
+/// type. Returns the names of the settings actually written or cleared, for
+/// the audit log, which never carries a value.
+async fn save_settings(
+    pool: &sqlx::PgPool,
+    plugin: &str,
+    info: &PluginInfo,
+    posted: &PostedForm,
+    stored: &HashMap<String, serde_json::Value>,
+) -> anyhow::Result<Vec<String>> {
+    let mut changed = Vec::new();
+    for (name, decl) in &info.config.settings {
+        let full_key = setting_key(plugin, name);
+        match decl.kind() {
+            Some(SettingType::Bool) => {
+                let new = posted.contains(name);
+                let old = stored.get(name).and_then(|v| v.as_bool()).unwrap_or(false);
+                if new != old {
+                    SiteConfig::set(pool, &full_key, serde_json::json!(new)).await?;
+                    changed.push(name.clone());
+                }
+            }
+            Some(SettingType::Integer) => {
+                let raw = posted.get(name).unwrap_or_default().trim();
+                if raw.is_empty() {
+                    if stored.contains_key(name) {
+                        SiteConfig::delete(pool, &full_key).await?;
+                        changed.push(name.clone());
+                    }
+                } else if let Ok(n) = raw.parse::<i64>()
+                    && stored.get(name).and_then(|v| v.as_i64()) != Some(n)
+                {
+                    SiteConfig::set(pool, &full_key, serde_json::json!(n)).await?;
+                    changed.push(name.clone());
+                }
+            }
+            Some(SettingType::String | SettingType::Text) => {
+                let raw = posted.get(name).unwrap_or_default();
+                if stored.get(name).and_then(|v| v.as_str()) != Some(raw) {
+                    SiteConfig::set(pool, &full_key, serde_json::json!(raw)).await?;
+                    changed.push(name.clone());
+                }
+            }
+            Some(SettingType::Secret) => {
+                let clear = posted.contains(&clear_field_name(name));
+                let raw = posted.get(name).unwrap_or_default();
+                if clear {
+                    if stored.contains_key(name) {
+                        SiteConfig::delete(pool, &full_key).await?;
+                        changed.push(name.clone());
+                    }
+                } else if !raw.is_empty() {
+                    SiteConfig::set(pool, &full_key, serde_json::json!(raw)).await?;
+                    changed.push(name.clone());
+                }
+                // Posted empty with no Clear: keep the stored value untouched.
+            }
+            None => {}
+        }
+    }
+    Ok(changed)
+}
+
+/// Save the submitted settings.
+///
+/// POST /admin/plugins/{name}/settings
+async fn plugin_settings_submit(
+    State(state): State<AppState>,
+    session: Session,
+    Path(name): Path<String>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let user = match require_admin(&state, &session).await {
+        Ok(user) => user,
+        Err(redirect) => return redirect,
+    };
+    let Some(info) = enabled_plugin_with_settings(&state, &name).await else {
+        return render_not_found();
+    };
+    let stored = load_setting_values(state.db(), &name, &info.config.settings).await;
+    let errors = validate_settings(&info, &posted);
+    let form_id = settings_form_id(&name);
+    let form_state = match admin_form::check(&state, &session, &user, &posted, &form_id, errors)
+        .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => {
+            let values = SettingsDisplay {
+                stored,
+                posted: Some(&posted),
+            };
+            return render_settings(&state, &session, &user, &name, &info, &values, &errors).await;
+        }
+        Err(Err(response)) => return response,
+    };
+
+    let changed = match save_settings(state.db(), &name, &info, &posted, &stored).await {
+        Ok(changed) => changed,
+        Err(e) => {
+            tracing::error!(error = %e, plugin = %name, "failed to save plugin settings");
+            return render_admin_template(
+                &state,
+                &crate::routes::helpers::get_user_context(&session, &state).await,
+                "admin/plugin-error.html",
+                {
+                    let mut context = tera::Context::new();
+                    context.insert("error_message", "Failed to save settings.");
+                    context.insert("path", &format!("/admin/plugins/{name}/settings"));
+                    context
+                },
+            )
+            .await;
+        }
+    };
+    admin_form::submitted(&state, &user, &form_state, &posted).await;
+    tracing::info!(
+        log_type = "plugin",
+        plugin = %name,
+        settings = ?changed,
+        "plugin settings updated"
+    );
+    flash::set(&session, flash::Level::Status, "Settings saved.").await;
+    Redirect::to(&format!("/admin/plugins/{name}/settings")).into_response()
 }

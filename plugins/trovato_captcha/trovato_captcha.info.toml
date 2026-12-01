@@ -18,3 +18,13 @@ weight = 0
 # compiled .wasm import section.
 [capabilities]
 host_interfaces = ["http", "logging", "variables"]
+
+# The one setting an operator must set: the Turnstile secret this plugin
+# reads through host::variables_get. Declaring it here (B358) gives it a
+# screen at /admin/plugins/trovato_captcha/settings and treats it as a
+# secret for config export and import, in place of the kernel's own
+# hardcoded SECRET_VARIABLE_KEYS entry.
+[config.settings.turnstile_secret_key]
+label = "Turnstile secret key"
+type = "secret"
+help = "The secret from the Cloudflare Turnstile dashboard."
