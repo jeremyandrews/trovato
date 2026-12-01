@@ -206,6 +206,7 @@ it.
 | Admin CSS layering (`admin.css` over `base.css`), light and dark, RTL | admin/developer | `static/css/admin.css` | no | not taught: internal (no user or developer action) |
 | Page builder editor (Puck) and rendering | user/developer | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | `format_date` in the request's language, `time=true`, RFC 3339 input | developer | `crates/kernel/src/theme/engine.rs` | no | not taught: Ritrovo's templates call no `format_date` |
+| `plain_text` for teasers and previews (`{{ body.value \| plain_text \| truncate(length=200) }}`): tags stripped, references decoded, escaped once; never `striptags`, which escapes a stored `&amp;` twice | developer | `crates/kernel/src/theme/engine.rs` | no | not taught: Ritrovo's templates print no teaser of stored markup |
 
 ## Search
 

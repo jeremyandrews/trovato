@@ -2719,6 +2719,55 @@ mod tests {
         );
     }
 
+    /// B398: no stock template uses Tera's `striptags`. It drops tags but
+    /// keeps character references, and autoescape then escapes their `&`, so
+    /// a stored `Tom &amp; Jerry` printed as `Tom &amp;amp; Jerry`: the
+    /// comment admin list and delete page did exactly that. `plain_text`
+    /// decodes the references first and is escaped once. The kernel's
+    /// `templates/` and every plugin's `templates/` are walked.
+    #[test]
+    fn no_stock_template_uses_striptags() {
+        fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    for (n, line) in text.lines().enumerate() {
+                        if line.contains("striptags") {
+                            found.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut dirs = vec![root.join("templates")];
+        if let Ok(plugins) = std::fs::read_dir(root.join("plugins")) {
+            dirs.extend(plugins.flatten().map(|p| p.path().join("templates")));
+        }
+        assert!(
+            root.join("templates/admin").is_dir(),
+            "the stock templates are not where this test looks"
+        );
+
+        let mut found = Vec::new();
+        for dir in &dirs {
+            walk(dir, &mut found);
+        }
+        assert!(
+            found.is_empty(),
+            "`striptags` keeps character references, which autoescape then escapes \
+             twice (`&amp;` prints as `&amp;amp;`); use `plain_text` for teasers and \
+             previews instead, e.g. `{{{{ body.value | plain_text | truncate(length=200) }}}}`:\n{}",
+            found.join("\n")
+        );
+    }
+
     /// Render `{{ v | render_blocks | safe }}` with `v` bound to `value`.
     fn render_blocks_filter(value: serde_json::Value) -> String {
         let mut tera = Tera::default();
