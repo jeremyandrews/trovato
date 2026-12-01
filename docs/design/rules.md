@@ -37,9 +37,10 @@ needs approval, email me" or "when someone pays, give them the supporter role"
 today has one path: write a WASM plugin in Rust, implementing a tap, uploading
 it to a kernel that treats every plugin as code the operator vetted. That is
 the right model for a developer extending the kernel. It is no model at all
-for the blog owner the hosted network exists to serve, and it is the gap
-Drupal filled with Rules and later ECA, and WordPress hosts fill with
-Automator-class plugins. The skip in the gap analysis was reasoning about a
+for the blog owner the hosted network exists to serve, and it is a gap other
+CMS ecosystems have filled with rule engines of their own, and WordPress
+hosts fill with Automator-class plugins. The skip in the gap analysis was
+reasoning about a
 single-operator install, where whoever can write a tap already has shell
 access to add one. A hosted network inverts that: the person who wants
 automation and the person trusted to deploy code are no longer the same
@@ -53,7 +54,7 @@ permission system, or a second place the plugin API can break.
 
 ## 2. What other systems teach
 
-**Drupal 7 Rules.** The most-used automation in the Drupal ecosystem: triggers
+**An earlier CMS's Rules module.** A widely used automation addon: triggers
 (events), conditions and actions, configured through a multi-step admin UI,
 exported as code or Features. What site builders used: content publish
 notifications, role grants on registration, scheduled unpublish, simple
@@ -69,7 +70,7 @@ because the fixed condition set did not cover their case. Upgrades were
 brittle: a renamed or removed entity property broke a rule silently, visible
 only when the action stopped firing.
 
-**ECA (Drupal 9/10+).** Replaces Rules' flat condition/action lists with a
+**ECA, that CMS's newer, BPMN-style successor.** Replaces Rules' flat condition/action lists with a
 BPMN-style model (start event, gateways, end event), aimed at modeling
 multi-step business processes rather than single react-to-event automations.
 Site builders who need "if A then B else C then D" branching like it; site
@@ -389,12 +390,12 @@ syntax, just a nested structure the builder UI assembles):
   one-level `and`).
 
 **No general expression language**, and the survey argues why directly:
-Drupal 7 Rules' "execute custom PHP" action was the admission that the fixed
+the earlier Rules module's "execute custom PHP" action was the admission that the fixed
 set didn't cover every case, and it was also the one feature nobody could
 secure, review or upgrade — exactly the risk a hosted network with untrusted
 blog owners cannot carry (it is also explicitly out of scope: "Rules that run
 arbitrary user code"). The fixed set above is chosen to cover the comparisons
-the ten worked examples need and the comparisons Drupal Rules' and ECA's most
+the ten worked examples need and the comparisons Rules' and ECA's most
 common condition usage shows site builders actually reach for (field compare,
 role, bundle/type, simple counts) — not a subset arrived at by guessing. If a
 future case needs a comparison this list does not have, the answer is one
@@ -619,8 +620,8 @@ a logged "already executed" if it is already there.
 **Ordering and conflicts** between rules on the same event: deterministic, by
 an explicit per-rule `weight: i32` (the same field and the same meaning
 `TapDeclaration::weight` already gives tap ordering), ties broken by creation
-order. No implicit dependency inference between rules — Drupal Rules'
-"mysterious firing order" was a direct consequence of implicit ordering, and
+order. No implicit dependency inference between rules: the earlier Rules
+module's "mysterious firing order" was a direct consequence of implicit ordering, and
 an explicit, builder-visible weight is the fix the survey already points to.
 
 ## 8. Tenancy and security
@@ -754,9 +755,9 @@ Two rules the builder follows everywhere, stated once rather than repeated
 per condition and action: **every value that names an existing thing is a
 dropdown of that blog's own named things** — a form by its title, a
 vocabulary by its name, a Gather view by its name, a configured plan or
-webhook partner by its label — never a typed machine name, which is exactly
-the "typo'd machine name" failure mode the survey's Drupal 7 Rules finding
-calls out. And **when more than one rule listens on the same event, the list
+webhook partner by its label, never a typed machine name, which is exactly
+the "typo'd machine name" failure mode the survey's earlier Rules module
+finding calls out. And **when more than one rule listens on the same event, the list
 is reorderable** — a plain "move up / move down" control per rule, the
 builder-visible form of the `weight` ordering [section 7](#7-execution)
 already defines, not a number a blogger is asked to assign by hand.
