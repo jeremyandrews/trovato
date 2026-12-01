@@ -3,3 +3,8 @@ The admin content list now shows a row for each translation and can be filtered 
 The people list only filtered by name or email address. It now has role and status (Active or Blocked) filters and a Roles column. `User::admin_page` takes the two filters, and the page's roles are read in one query by `Role::names_for_users`. The list now runs 2 more queries: the role list and the page's roles.
 
 The URL alias list defaulted to newest first, so an alias such as `/about-umami` was on a later page. It now defaults to alias order, as Drupal does. The translations page now names each language ("Italian") next to its code, using the names from the language admin. `admin_list_filters_test` and new tests in `admin_translation_test` cover these changes.
+
+`edge_cache_test` now removes the items and the sidebar tile it creates. Left
+behind, they showed on every page of later tests sharing the database, and
+`admin_i18n_test`'s front-end crawl failed on their untranslated titles
+once the new test files moved the two targets into the same CI shard.
