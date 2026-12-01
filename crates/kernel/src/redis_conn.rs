@@ -39,26 +39,12 @@ pub const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// has stopped answering fails every caller in the same way at the same time.
 pub const REDIS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Added to a blocking command's own block time to get its response timeout.
-///
-/// A `BLPOP` for N seconds legitimately waits N seconds for its reply, so it
-/// cannot share [`REDIS_RESPONSE_TIMEOUT`]; it gets N plus this.
-pub const REDIS_BLOCKING_MARGIN: Duration = REDIS_RESPONSE_TIMEOUT;
-
 /// Opens bounded async connections. Implemented for [`redis::Client`].
 pub trait BoundedRedis {
     /// A multiplexed connection with [`REDIS_CONNECT_TIMEOUT`] on the connect
     /// and [`REDIS_RESPONSE_TIMEOUT`] on every command sent over it.
     fn bounded_connection(&self)
     -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send;
-
-    /// A connection for a command that blocks server-side for up to `block`
-    /// (`BLPOP` and friends): its response timeout is `block` plus
-    /// [`REDIS_BLOCKING_MARGIN`].
-    fn bounded_blocking_connection(
-        &self,
-        block: Duration,
-    ) -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send;
 }
 
 impl BoundedRedis for Client {
@@ -66,13 +52,6 @@ impl BoundedRedis for Client {
         &self,
     ) -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send {
         connect(self, REDIS_RESPONSE_TIMEOUT)
-    }
-
-    fn bounded_blocking_connection(
-        &self,
-        block: Duration,
-    ) -> impl Future<Output = RedisResult<MultiplexedConnection>> + Send {
-        connect(self, block.saturating_add(REDIS_BLOCKING_MARGIN))
     }
 }
 
