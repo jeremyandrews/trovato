@@ -153,7 +153,7 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | --- | --- | --- |
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
-| A Test shard | 30 minutes: expected 20, plus half | `timeout-minutes` on the Test job |
+| A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
 
@@ -186,6 +186,51 @@ fails on one that is missing or empty. `scripts/ci-scripts-test.sh` tests the
 parser (`scripts/ci-test-timings.awk`), the guard and the shard script's target
 checks against made-up output; it runs first on shard 1 and in
 `scripts/pre-commit-check.sh`.
+
+### Where a Test shard's minutes go
+
+Measured 2026-12-01 from the job step times and the `test-timings-shard-N`
+artifacts, in seconds. *Setup* is the runner, the containers, the toolchain,
+the cache restore, the WASM plugins, Node, Pagefind and MinIO. *Unit* is the
+shard's unit or doc step (shard 4: the wait for disk space). *Build* is the
+first integration pass less its tests' own time: compiling and linking the
+shard's test binaries, and on shard 4 the kernel library too.
+
+| Run | Shard | Setup | Unit | Build | Pass 1 tests | Pass 2 | Wall |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 46720291922, before | 1 | 104 | 175 | 423 | 237 | 225 | 19.5 min |
+| | 2 | 78 | 427 (cold cache) | 415 | 183 | 178 | 21.5 min |
+| | 3 | 101 | 203 | 584 | 279 | 272 | 24.1 min |
+| | 4 | 105 | 116 | 631 | 392 | 369 | 27.0 min |
+| 46754833195, after | 1 | 94 | 287 | 258 | 293 | 294 | 20.5 min |
+| | 2 | 107 | 299 | 294 | 257 | 237 | 20.0 min |
+| | 3 | 101 | 137 | 258 | 295 | 281 | 18.0 min |
+| | 4 | 106 | 48 | 425 | 263 | 253 | 18.4 min |
+
+Run 46748047179, the same change before the `--workspace` fix below, took
+18.3, 20.7, 15.0 and 14.2 minutes. Run 45438628822, when the budget was first
+set at three shards, took 15 to 20.
+
+B396 found three causes for the growth from 20 minutes to 27. Building was
+the largest: each new test file paid about six seconds of compiling
+`tests/common` again, and some 100 were added in a week (see "The shared
+fixture is a library"). Shards 1 and 2 compiled the kernel library twice,
+because their unit step selected the whole workspace and the integration step
+selected packages with `-p`, which resolves other features (trovato-mcp turns
+on clap's `env`); `scripts/ci-test-shard.sh` now passes `--workspace`. And
+`@shard4` was 0 though shard 4 builds the kernel library and waits for the
+disk before its first test, so it was planned three minutes of tests too
+many. `field_index_test`, the slowest target, now copies one seeded template
+database per test instead of seeding twelve, which took it from 146 to 174 s
+to 71 s over both passes.
+
+Runner speed alone moves a shard by two minutes or so: run 46754833195's
+tests took a fifth longer than 46748047179's on the same commit's partition.
+A shard that restores no cache (8 of 25 shard starts in the runs above, most
+of them before B371 stopped pull requests saving caches) spends another four
+to six minutes building dependencies. If warm shards settle above 20 minutes
+again, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
+unit and doc steps to their own job.
 
 ## Remeasuring
 
