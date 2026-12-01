@@ -1,6 +1,10 @@
+{#- The field's id: its name, unless the element sets an `id` attribute (a
+    form drawn more than once on a page, such as a search form tile, gives
+    each copy its own). -#}
+{%- if element.attributes and element.attributes.id %}{% set field_id = element.attributes.id %}{% else %}{% set field_id = name %}{% endif -%}
 <div class="form-item form-item--{{ element.input_type }}"{% if element.ajax %} data-ajax-wrapper{% endif %}>
     {% if element.title %}
-    <label for="{{ name }}" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
+    <label for="{{ field_id }}" class="form-item__label{% if element.required %} form-item__label--required{% endif %}">
         {{ t(s=element.title) }}
     </label>
     {% endif %}
@@ -9,22 +13,22 @@
 
     <input
         type="{{ element.input_type }}"
-        id="{{ name }}"
+        id="{{ field_id }}"
         name="{{ name }}"
         class="form-text"
         {% if element.default_value %}value="{{ element.default_value }}"{% endif %}
         {% if element.placeholder %}placeholder="{{ t(s=element.placeholder) }}"{% endif %}
         {% if element.required %}required{% endif %}
         {% if element.disabled %}disabled{% endif %}
-        {% if field_error %}aria-describedby="error-{{ name }}" aria-invalid="true"{% endif %}
-        {% if element.attributes %}{% for key, value in element.attributes %} {{ key }}="{{ value }}"{% endfor %}{% endif %}
+        {% if field_error %}aria-describedby="error-{{ field_id }}" aria-invalid="true"{% endif %}
+        {% if element.attributes %}{% for key, value in element.attributes %}{% if key != "id" %} {{ key }}="{{ value }}"{% endif %}{% endfor %}{% endif %}
         {% if element.ajax %}data-ajax-trigger="{{ element.ajax.callback }}" data-ajax-event="{{ element.ajax.event | default(value='change') }}"{% endif %}
     >
 
     {% if element.suffix %}{{ element.suffix | safe }}{% endif %} {# SAFE: kernel FormBuilder-generated HTML — prefix/suffix are kernel-controlled strings #}
 
     {% if field_error %}
-    <div id="error-{{ name }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>
+    <div id="error-{{ field_id }}" class="form-item__error" role="alert">{{ t(s=field_error) }}</div>
     {% endif %}
 
     {% if element.description %}

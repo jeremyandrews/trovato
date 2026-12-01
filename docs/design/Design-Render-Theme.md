@@ -431,6 +431,28 @@ A tile with nothing it may show is left off the page, not drawn empty: when
 the viewer may not run the gather, silently; when the gather does not exist,
 the config is invalid or the query fails, with a warning naming the tile.
 
+### Search Form Tile
+
+**A search form tile** (`tile_type: search_form`, B343) is the site's own
+search box, built through the forms pipeline the same way the search page's
+own box is (`routes::search::search_form`, `admin_form::render_as`): a GET
+form that carries no CSRF token and saves nothing, so it needs no stored HTML
+and no text format at all. Its config is `label` and `placeholder`, the
+field's visible label and placeholder text, "Search" and "Search…" when
+either is blank or only spaces. Its `action` carries the viewer's language prefix
+(`i18n::request_language_prefix`), so a page read at `/it/...` posts to
+`/it/search`, not `/search`. Its form, field and button ids come from the
+tile's id (`search-form-{id}`, `search-form-{id}-q`, `search-form-{id}-op`;
+the names stay `q` and `op`), so two of these tiles on one page never share
+an id. It renders nothing on the
+search page itself, which already shows the same form (the same rule
+`user_login` tiles follow for the login page).
+
+This is the tile a site should use instead of pasting a search form's raw
+HTML into a `custom_html` tile. Every text format's sanitizer strips a form;
+`full_html` keeps a plain GET one (see `UPGRADING.md`), so migrated content
+still renders, but a new search box has no reason to go through HTML at all.
+
 ### Item Template Variables
 
 An item page (`/item/{id}`, and every alias of one) renders its `item--{type}`

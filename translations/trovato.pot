@@ -835,7 +835,7 @@ msgid "Assistant"
 msgstr ""
 
 #: templates/user/password_reset_set.html:14
-msgid "At least 12 characters."
+msgid "At least {count} characters."
 msgstr ""
 
 #: templates/admin/reports/audit.html:7

@@ -187,9 +187,17 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
     }
 
     if stored.is_some() {
+        // `pass_changed` only moves when the hash actually changes (compared
+        // to `pass` as the row held it before this statement, which is what
+        // every expression in its `SET` list reads from); a re-import that
+        // repeats the same hash, or changes an unrelated field, leaves it
+        // alone.
         sqlx::query(
             "UPDATE users SET name = $2, mail = $3, status = $4, created = to_timestamp($5), \
-             pass = $6, display_name = $7 WHERE id = $1",
+             pass = $6, display_name = $7, \
+             pass_changed = CASE WHEN pass = $6 THEN pass_changed \
+                                  WHEN $6 = '' THEN NULL ELSE NOW() END \
+             WHERE id = $1",
         )
         .bind(r.id)
         .bind(&wanted.name)
@@ -203,8 +211,10 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .context("failed to update the user")?;
     } else {
         sqlx::query(
-            "INSERT INTO users (id, name, pass, mail, is_admin, status, created, display_name) \
-             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6), $7)",
+            "INSERT INTO users (id, name, pass, mail, is_admin, status, created, display_name, \
+             pass_changed) \
+             VALUES ($1, $2, $3, $4, false, $5, to_timestamp($6), $7, \
+                      CASE WHEN $3 = '' THEN NULL ELSE NOW() END)",
         )
         .bind(r.id)
         .bind(&wanted.name)

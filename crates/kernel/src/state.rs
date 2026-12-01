@@ -338,6 +338,9 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        // The `full_html` sanitizer keeps a form action on this origin.
+        crate::content::set_site_origin(&config.site_url);
+
         // Load cache configuration from environment
         let cache_config = CacheConfig::from_env();
 
