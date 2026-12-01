@@ -2036,7 +2036,11 @@ async fn previous_release_serves_on_this_schema() {
         .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!out.status.success(), "previous binary exit: {}", out.status);
+        assert!(
+            !out.status.success(),
+            "previous binary exit: {}",
+            out.status
+        );
         assert!(
             stderr.contains("marked incompatible") || stdout.contains("marked incompatible"),
             "the previous binary must say the schema is marked incompatible:\n{stderr}\n{stdout}"
