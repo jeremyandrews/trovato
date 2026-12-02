@@ -1799,18 +1799,20 @@ fn worker_reasons_retry() {
 #[test]
 fn worker_reasons_permanent() {
     check_worker_reason(r#"{"permanent":true,"reason":"gone"}"#, "gone", true);
+    let quoted = "gone: \"endpoint\"\npermanently";
+    check_worker_reason(&trovato_sdk::QueueError::permanent(quoted), quoted, true);
 }
 
 #[test]
 fn worker_reasons_other_json_retries_verbatim() {
     let message = r#"{"permanent":false,"reason":"gone"}"#;
-    check_worker_reason(message, message, false);
+    check_worker_reason(&trovato_sdk::QueueError::retry(message), message, false);
 }
 
 #[test]
 fn worker_reasons_bound_and_clean_text() {
-    let message = format!("a\x01\t\n{}x", "é".repeat(511));
-    check_worker_reason(&message, &format!("a�\t\n{}", "é".repeat(509)), false);
+    let message = format!("ab\x01\t\n{}x", "é".repeat(511));
+    check_worker_reason(&message, &format!("ab�\t\n{}", "é".repeat(508)), false);
 }
 
 fn check_worker_reason(reason: &str, expected: &str, permanent: bool) {
