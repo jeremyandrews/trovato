@@ -305,19 +305,21 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None).await
+        Self::create_with_file_refs(pool, input, None, None, None, None).await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
     /// the files they name) in the same transaction when `refs` is given. See
     /// [`crate::content::file_refs`]. `created` sets the authored on time;
-    /// `None` is now.
+    /// `None` is now. `group` writes a new group's counts and creator
+    /// membership in the same transaction.
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
+        group: Option<&crate::group::GroupSeed>,
     ) -> Result<Self> {
         let now = chrono::Utc::now().timestamp();
         let item_id = Uuid::now_v7();
@@ -388,6 +390,9 @@ impl Item {
 
         if let Some(refs) = refs {
             crate::content::file_refs::sync_item_file_references(&mut tx, item_id, refs).await?;
+        }
+        if let Some(group) = group {
+            group.write(&mut tx, item_id).await?;
         }
 
         tx.commit().await.context("failed to commit transaction")?;

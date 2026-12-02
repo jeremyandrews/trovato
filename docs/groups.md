@@ -151,9 +151,11 @@ role granting `view group` and `view content`, an insider role adding
 )
 ```
 
-The first half governs grouped content, the second the group items. Gather
-binds every name and the viewer's id as query values; this is the expression
-with them written in, as `GroupService::access_predicate` returns it. Every
+The first half governs grouped content, the second the group items. The
+rule source builds it with every name and the viewer's id as values, never
+pasted into the text; Gather renders its whole query to one string, so those
+values reach PostgreSQL as escaped literals, written in as above, which is
+also what `GroupService::access_predicate` returns. Every
 list in it (the governing types, the types whose outsider or insider roles
 grant a permission, the individual roles that grant it) is computed in Rust
 from the configuration and the viewer's site roles. Nothing per membership is
@@ -169,7 +171,10 @@ Cost:
 - A listing of 50 grouped items makes the same number of queries as a listing
   of 50 ungrouped items of a governed type (7 in `group_test`).
 - An item check on a governed type costs one query; a page of Gather rows
-  costs one per window.
+  costs one per window, on Gather's own connection.
+- A Gather that narrows an anonymous visitor to published rows does not do so
+  when a group grants that visitor unpublished items, so the listing shows
+  what the item page allows.
 
 ## Schema
 
@@ -178,7 +183,12 @@ Cost:
 | `group_type` | `machine_name` (key), `label`, `config` (the settings above, as JSON), `created`, `changed` |
 | `group_relationship` | `id`, `group_id` (the group item), `kind` (`member` or `content`), `target_type` (`user` or `item`), `target_id`, `owner_id`, `state` (`active`, `pending`, `invited`), `created`, `data` (JSON); unique on group, kind, target type and target |
 | `group_membership_role` | `relationship_id`, `role`: the individual roles of one membership |
-| `group_stats` | `group_id` (key), `member_count` (active members), `content_count`, `last_activity` |
+| `group_stats` | `group_id` (key), `member_count` (active members), `content_count`, `last_activity`; every change moves the counts by what it added or removed, so a write costs the same in a group of any size |
+
+A group is created with its counts and its creator's membership in the
+item's own transaction. Changing a group type and adding content to its
+groups are serialized on the stored type, so a content type cannot be dropped
+while an item of it is being added.
 
 Deleting a group item deletes its relationships, roles and counts. Deleting
 an item or a user removes it from every group and corrects the counts, in

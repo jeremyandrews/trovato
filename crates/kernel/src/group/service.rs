@@ -13,7 +13,7 @@ use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::rules::{GroupDecision, GroupRules, load_types};
+use super::rules::{GroupDecision, GroupRules, load_types, parse_type};
 use super::types::{GroupType, GroupTypeError, MemberState, RoleScope};
 use crate::cache::generation::{CacheKind, bump};
 use crate::content::{ContentTypeRegistry, ItemService};
@@ -165,35 +165,6 @@ impl GroupService {
             )
             .into());
         }
-        if let Some(old) = existing
-            .iter()
-            .find(|t| t.machine_name == group_type.machine_name)
-        {
-            let dropped: Vec<String> = old
-                .content_types
-                .iter()
-                .filter(|c| group_type.content_type(&c.item_type).is_none())
-                .map(|c| c.item_type.clone())
-                .collect();
-            if !dropped.is_empty() {
-                let in_use: Option<String> = sqlx::query_scalar(
-                    "SELECT i.type FROM group_relationship gc \
-                     JOIN item g ON g.id = gc.group_id \
-                     JOIN item i ON i.id = gc.target_id \
-                     WHERE gc.kind = 'content' AND gc.target_type = 'item' \
-                       AND g.type = $1 AND i.type = ANY($2) LIMIT 1",
-                )
-                .bind(&group_type.machine_name)
-                .bind(&dropped)
-                .fetch_optional(&self.pool)
-                .await
-                .context("check content types in use")?;
-                if let Some(t) = in_use {
-                    return Err(GroupError::ContentTypeInUse(t).into());
-                }
-            }
-        }
-
         if self
             .content_types
             .get_or_load(&group_type.machine_name)
@@ -222,6 +193,46 @@ impl GroupService {
             obj.remove("machine_name");
             obj.remove("label");
         }
+
+        // The stored type is locked while its content is checked and it is
+        // replaced: `add_content` holds the same row in share mode while it
+        // checks an item against it, so an item cannot be added under the
+        // old config after the check below and stay in a group whose type
+        // no longer lists it.
+        let mut tx = self.pool.begin().await?;
+        let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT machine_name, label, config FROM group_type              WHERE machine_name = $1 FOR UPDATE",
+        )
+        .bind(&group_type.machine_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("lock group type")?;
+        if let Some((machine_name, label, stored)) = stored {
+            let old = parse_type(machine_name, label, stored)?;
+            let dropped: Vec<String> = old
+                .content_types
+                .iter()
+                .filter(|c| group_type.content_type(&c.item_type).is_none())
+                .map(|c| c.item_type.clone())
+                .collect();
+            if !dropped.is_empty() {
+                let in_use: Option<String> = sqlx::query_scalar(
+                    "SELECT i.type FROM group_relationship gc \
+                     JOIN item g ON g.id = gc.group_id \
+                     JOIN item i ON i.id = gc.target_id \
+                     WHERE gc.kind = 'content' AND gc.target_type = 'item' \
+                       AND g.type = $1 AND i.type = ANY($2) LIMIT 1",
+                )
+                .bind(&group_type.machine_name)
+                .bind(&dropped)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("check content types in use")?;
+                if let Some(t) = in_use {
+                    return Err(GroupError::ContentTypeInUse(t).into());
+                }
+            }
+        }
         let at = now();
         sqlx::query(
             "INSERT INTO group_type (machine_name, label, config, created, changed) \
@@ -233,9 +244,10 @@ impl GroupService {
         .bind(&group_type.label)
         .bind(&config)
         .bind(at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .context("save group type")?;
+        tx.commit().await?;
         self.types_changed().await;
         Ok(())
     }
@@ -281,10 +293,10 @@ impl GroupService {
     /// with its counts and, when the type says so, the creator as its first
     /// active member holding the type's creator roles.
     ///
-    /// The item is written by [`ItemService::create`] (its taps, alias and
-    /// revision included), then the counts and the creator membership in
-    /// one transaction; if that transaction fails, the item is deleted
-    /// again, so no group is left without its counts.
+    /// The item is written by [`ItemService`] (its taps, alias and revision
+    /// included), and the counts and the creator membership are written in
+    /// the item's own transaction: no reader ever sees the group without
+    /// them, and a failure leaves nothing behind.
     pub async fn create_group(
         &self,
         group_type: &str,
@@ -297,9 +309,18 @@ impl GroupService {
             .get(group_type)
             .cloned()
             .ok_or_else(|| GroupError::UnknownType(group_type.to_string()))?;
+        let member = (t.creator_membership && creator.authenticated && !creator.id.is_nil())
+            .then_some(creator.id);
+        let mut roles = t.creator_roles.clone();
+        roles.sort();
+        roles.dedup();
+        let seed = GroupSeed {
+            member,
+            roles: if member.is_some() { roles } else { Vec::new() },
+        };
         let item = self
             .items
-            .create(
+            .create_seeded(
                 CreateItem {
                     item_type: group_type.to_string(),
                     title: title.to_string(),
@@ -313,65 +334,14 @@ impl GroupService {
                     log: Some("Group created".to_string()),
                 },
                 creator,
+                &seed,
             )
             .await?;
-
-        let member = (t.creator_membership && creator.authenticated && !creator.id.is_nil())
-            .then_some(creator.id);
-        let written: Result<Option<Uuid>> = async {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
-                 VALUES ($1, 0, 0, $2)",
-            )
-            .bind(item.id)
-            .bind(now())
-            .execute(&mut *tx)
-            .await
-            .context("create group stats")?;
-            let mut rel = None;
-            if let Some(user) = member {
-                let id =
-                    insert_member(&mut tx, item.id, user, Some(user), MemberState::Active).await?;
-                for role in &t.creator_roles {
-                    sqlx::query(
-                        "INSERT INTO group_membership_role (relationship_id, role) VALUES ($1, $2)",
-                    )
-                    .bind(id)
-                    .bind(role)
-                    .execute(&mut *tx)
-                    .await
-                    .context("assign creator role")?;
-                }
-                refresh_stats(&mut tx, item.id).await?;
-                rel = Some(id);
-            }
-            tx.commit().await?;
-            Ok(rel)
+        if let Some(user) = member {
+            self.member_event("insert", &item, user, Some("active"), Some(&seed.roles))
+                .await;
         }
-        .await;
-
-        match written {
-            Ok(rel) => {
-                if let Some(user) = member
-                    && rel.is_some()
-                {
-                    self.member_event(
-                        "insert",
-                        &item,
-                        user,
-                        Some("active"),
-                        Some(&t.creator_roles),
-                    )
-                    .await;
-                }
-                Ok(item)
-            }
-            Err(e) => {
-                let _ = self.items.delete(item.id, &UserContext::background()).await;
-                Err(e)
-            }
-        }
+        Ok(item)
     }
 
     /// The group `group_id` and its type, locked for this transaction.
@@ -420,7 +390,7 @@ impl GroupService {
     /// a group item, and past the content type's cardinality.
     pub async fn add_content(&self, group_id: Uuid, item_id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let (group, t) = self.lock_group(&mut tx, group_id).await?;
+        let (group, _) = self.lock_group(&mut tx, group_id).await?;
         // Locking the item serializes two additions of it, so cardinality
         // holds under concurrency.
         let item_type: Option<String> =
@@ -430,7 +400,27 @@ impl GroupService {
                 .await
                 .context("lock item")?;
         let item_type = item_type.ok_or(GroupError::NoItem(item_id))?;
-        if self.rules().types().await?.get(&item_type).is_some() {
+        // The group's type as stored, held in share mode until this commits,
+        // so `save_type` cannot drop the item's type from it meanwhile; and
+        // whether the item is itself a group, from the same table.
+        let stored: Option<(String, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT machine_name, label, config FROM group_type \
+             WHERE machine_name = $1 FOR SHARE",
+        )
+        .bind(&group.item_type)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("lock group type")?;
+        let Some((machine_name, label, stored)) = stored else {
+            return Err(GroupError::NotAGroup(group_id).into());
+        };
+        let t = parse_type(machine_name, label, stored)?;
+        let nested: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_type WHERE machine_name = $1)")
+                .bind(&item_type)
+                .fetch_one(&mut *tx)
+                .await?;
+        if nested {
             return Err(GroupError::Nested.into());
         }
         let Some(allowed) = t.content_type(&item_type) else {
@@ -475,7 +465,7 @@ impl GroupService {
         .execute(&mut *tx)
         .await
         .context("add group content")?;
-        refresh_stats(&mut tx, group_id).await?;
+        bump_stats(&mut tx, group_id, 0, 1).await?;
         tx.commit().await?;
 
         self.content_changed("insert", &group, item_id).await;
@@ -498,7 +488,7 @@ impl GroupService {
         .rows_affected()
             > 0;
         if removed {
-            refresh_stats(&mut tx, group_id).await?;
+            bump_stats(&mut tx, group_id, 0, -1).await?;
         }
         tx.commit().await?;
         if removed {
@@ -567,15 +557,16 @@ impl GroupService {
             && let Some(max) = t.max_members
         {
             // The group row is locked, so this count cannot race another
-            // join of the same group.
-            let active: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM group_relationship WHERE group_id = $1 \
-                 AND kind = 'member' AND state = 'active'",
+            // join of the same group. A user deletion lowering it meanwhile
+            // only makes it higher than the truth, which refuses, never
+            // overfills.
+            let active: i32 = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT member_count FROM group_stats WHERE group_id = $1), 0)",
             )
             .bind(group_id)
             .fetch_one(&mut *tx)
             .await?;
-            if active >= i64::from(max) {
+            if i64::from(active) >= i64::from(max) {
                 return Err(GroupError::MemberLimit(max).into());
             }
         }
@@ -595,7 +586,15 @@ impl GroupService {
             insert_member(&mut tx, group_id, user_id, None, state).await?;
             "insert"
         };
-        refresh_stats(&mut tx, group_id).await?;
+        let was_active = current.as_deref() == Some(MemberState::Active.as_str());
+        let is_active = state == MemberState::Active;
+        bump_stats(
+            &mut tx,
+            group_id,
+            i32::from(is_active) - i32::from(was_active),
+            0,
+        )
+        .await?;
         tx.commit().await?;
         self.member_event(event, &group, user_id, Some(state.as_str()), None)
             .await;
@@ -607,19 +606,20 @@ impl GroupService {
     pub async fn remove_member(&self, group_id: Uuid, user_id: Uuid) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let (group, _) = self.lock_group(&mut tx, group_id).await?;
-        let removed = sqlx::query(
+        let gone: Option<String> = sqlx::query_scalar(
             "DELETE FROM group_relationship WHERE group_id = $1 \
-             AND kind = 'member' AND target_type = 'user' AND target_id = $2",
+             AND kind = 'member' AND target_type = 'user' AND target_id = $2 \
+             RETURNING state",
         )
         .bind(group_id)
         .bind(user_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .context("remove member")?
-        .rows_affected()
-            > 0;
-        if removed {
-            refresh_stats(&mut tx, group_id).await?;
+        .context("remove member")?;
+        let removed = gone.is_some();
+        if let Some(state) = gone {
+            let was_active = state == MemberState::Active.as_str();
+            bump_stats(&mut tx, group_id, -i32::from(was_active), 0).await?;
         }
         tx.commit().await?;
         if removed {
@@ -764,6 +764,48 @@ impl GroupService {
     }
 }
 
+/// What a new group gets in the transaction that writes its item: its
+/// counts and, when its type says so, the creator's active membership with
+/// the type's creator roles.
+pub(crate) struct GroupSeed {
+    member: Option<Uuid>,
+    roles: Vec<String>,
+}
+
+impl GroupSeed {
+    /// Write the counts and the membership of the new group `group_id`.
+    pub(crate) async fn write(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        group_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
+             VALUES ($1, $2, 0, $3)",
+        )
+        .bind(group_id)
+        .bind(i32::from(self.member.is_some()))
+        .bind(now())
+        .execute(&mut **tx)
+        .await
+        .context("create group stats")?;
+        if let Some(user) = self.member {
+            let id = insert_member(tx, group_id, user, Some(user), MemberState::Active).await?;
+            for role in &self.roles {
+                sqlx::query(
+                    "INSERT INTO group_membership_role (relationship_id, role) VALUES ($1, $2)",
+                )
+                .bind(id)
+                .bind(role)
+                .execute(&mut **tx)
+                .await
+                .context("assign creator role")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn insert_member(
     tx: &mut Transaction<'_, Postgres>,
     group_id: Uuid,
@@ -771,6 +813,13 @@ async fn insert_member(
     owner: Option<Uuid>,
     state: MemberState,
 ) -> Result<Uuid> {
+    // Hold the user's row until this commits, so deleting the user waits for
+    // the membership and its trigger then removes it with the user.
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .context("lock member user")?;
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO group_relationship \
@@ -789,24 +838,30 @@ async fn insert_member(
     Ok(id)
 }
 
-/// Recount a group's members and content, in the transaction that changed
-/// them.
-async fn refresh_stats(tx: &mut Transaction<'_, Postgres>, group_id: Uuid) -> Result<()> {
+/// Move a group's counts by `members` and `content`, in the transaction that
+/// changed its relationships. An increment, not a recount: it costs the same
+/// in a group of any size, and it composes with the delete triggers, which
+/// decrement the same row, whichever commits first.
+async fn bump_stats(
+    tx: &mut Transaction<'_, Postgres>,
+    group_id: Uuid,
+    members: i32,
+    content: i32,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
-         SELECT $1, \
-           (SELECT COUNT(*) FROM group_relationship \
-             WHERE group_id = $1 AND kind = 'member' AND state = 'active')::int, \
-           (SELECT COUNT(*) FROM group_relationship \
-             WHERE group_id = $1 AND kind = 'content')::int, \
-           $2 \
-         ON CONFLICT (group_id) DO UPDATE SET member_count = EXCLUDED.member_count, \
-           content_count = EXCLUDED.content_count, last_activity = EXCLUDED.last_activity",
+         VALUES ($1, GREATEST($2, 0), GREATEST($3, 0), $4) \
+         ON CONFLICT (group_id) DO UPDATE SET \
+           member_count = GREATEST(group_stats.member_count + $2, 0), \
+           content_count = GREATEST(group_stats.content_count + $3, 0), \
+           last_activity = EXCLUDED.last_activity",
     )
     .bind(group_id)
+    .bind(members)
+    .bind(content)
     .bind(now())
     .execute(&mut **tx)
     .await
-    .context("refresh group stats")?;
+    .context("update group stats")?;
     Ok(())
 }
