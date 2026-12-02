@@ -5561,6 +5561,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_queue_worker"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "test_recovery_bystander"
 version = "0.106.0"
 dependencies = [

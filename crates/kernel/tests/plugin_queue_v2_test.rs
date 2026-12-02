@@ -1792,8 +1792,31 @@ fn every_job_outcome_is_logged_with_its_duration() {
 }
 
 #[test]
-fn worker_reasons_reach_retry_and_dead_letter_rows() {
+fn worker_reasons_retry() {
+    check_worker_reason("upstream said 503", "upstream said 503", false);
+}
+
+#[test]
+fn worker_reasons_permanent() {
+    check_worker_reason(r#"{"permanent":true,"reason":"gone"}"#, "gone", true);
+}
+
+#[test]
+fn worker_reasons_other_json_retries_verbatim() {
+    let message = r#"{"permanent":false,"reason":"gone"}"#;
+    check_worker_reason(message, message, false);
+}
+
+#[test]
+fn worker_reasons_bound_and_clean_text() {
+    let message = format!("a\x01\t\n{}x", "é".repeat(511));
+    check_worker_reason(&message, &format!("a�\t\n{}", "é".repeat(509)), false);
+}
+
+fn check_worker_reason(reason: &str, expected: &str, permanent: bool) {
     serial(async {
+        let logs = captured_logs();
+        let before = logs.contents().len();
         let pool = fresh_pool().await;
         let plugin = "test_queue_result";
         let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
@@ -1804,30 +1827,25 @@ fn worker_reasons_reach_retry_and_dead_letter_rows() {
             pool.clone(),
             Arc::new(TapDispatcher::new(runtime, registry)),
         );
-        let long = format!("a\x01\t\n{}x", "é".repeat(511));
-        for (reason, expected, permanent) in [
-            ("upstream said 503", "upstream said 503", false),
-            (r#"{"permanent":true,"reason":"gone"}"#, "gone", true),
-            (r#"{"permanent":false}"#, r#"{"permanent":false}"#, false),
-            (&long, &format!("a�\t\n{}", "é".repeat(509)), false),
-        ] {
-            let id = insert_job_for(
-                &pool,
-                plugin,
-                serde_json::json!({"reason": reason, "private": "payload sentinel"}),
-            )
-            .await;
-            cron.drain_plugin_queues().await.unwrap();
-            let (status, attempts, _, last, dead) = row_state(&pool, id).await;
-            sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
-            assert_eq!(attempts, 1);
-            assert_eq!(last.as_deref(), Some(expected));
-            assert_eq!(status, if permanent { "dead" } else { "ready" });
-            assert_eq!(dead.as_deref(), permanent.then_some(expected));
-        }
+        let id = insert_job_for(
+            &pool,
+            plugin,
+            serde_json::json!({"reason": reason, "private": "payload sentinel"}),
+        )
+        .await;
+        cron.drain_plugin_queues().await.unwrap();
+        let (status, attempts, _, last, dead) = row_state(&pool, id).await;
+        sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(status, if permanent { "dead" } else { "ready" });
+        assert_eq!(last.as_deref(), Some(expected));
+        assert_eq!(dead.as_deref(), permanent.then_some(expected));
+        let text = logs.contents();
+        assert!(!text[before..].contains("payload sentinel"));
+        assert!(!text[before..].contains(reason));
     });
 }
