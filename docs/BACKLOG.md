@@ -15,7 +15,7 @@ Trovato.
 A line number is where the thing is at `d3f4cd7`; the source documents' own line
 numbers are often stale and are not repeated.
 
-In short: 123 distinct findings, 94 of them open, and 25 proposed as blocking the
+In short: 123 distinct findings, 91 of them open, and 24 proposed as blocking the
 1.0 tag, plus 25 marked as a Ritrovo gate by the ruling of 2026-09-17. The [Tally](#tally) lists them and [Why these block 1.0](#why-these-block-10)
 argues each.
 
@@ -166,7 +166,7 @@ item, delegated administration (BL-41), still stands.
 |---|---|---|---|---|---|
 | BL-48 (G-HTTP-META) | The streaming `http-open` returned a bare handle, so conditional GET was impossible on the streaming path. It now returns status and headers. | `crates/wit/kernel.wit:156`; `crates/kernel/src/host/http.rs:613,636` | fixed `2ff3a62` | closed | n/a |
 | BL-49 (G-COST-OPAQUE) | A plugin could not read its own AI cost. `AiResponse.cost_estimate` now carries it. | `crates/plugin-sdk/src/types.rs:1351`; `crates/kernel/src/host/ai.rs:892` | fixed `2ff3a62` | closed | n/a |
-| BL-50 (G-QUEUE-RETRY-SIGNAL) | A queue worker has no typed outcome: any successful return deletes the job, and every failure records the same fixed reason string, so the worker's own reason never reaches the dead-letter row and there is no "dead now" outcome. The log's premise that a trap is the only retry signal is no longer true: an `Err` from a `#[plugin_tap_result]` worker also retries. | `crates/kernel/src/cron/mod.rs:228-235`; `crates/plugin-sdk-macros/src/lib.rs:36-41,248-290` | open | post | additive as an opt-in outcome shape; frozen if a plain return is reinterpreted |
+| BL-50 (G-QUEUE-RETRY-SIGNAL) | The dispatcher discarded worker error text and the queue could only retry. Workers can now return a reason and opt into immediate dead lettering. | `crates/kernel/src/cron/mod.rs`, `crates/plugin-sdk/src/lib.rs` | fixed ([#426](https://github.com/jeremyandrews/trovato/pull/426), `148278ce`) | closed | additive |
 | BL-51 (G-SSRF-LOCAL, G-SSRF-NO-TEST-ALLOWANCE) | The `http` host blocks loopback, private ranges and internal hostnames at the URL and again in the resolver, with no allowance of any kind, so no automated test on one machine can exercise a plugin's outbound success path. | `crates/kernel/src/host/http.rs:360-386,416,524-575` | open | 1.0.x | additive |
 | BL-52 (150 s background epoch) | Background taps get 150 s and others 10 s. | `crates/kernel/src/plugin/limits.rs:59,62` | open | post | additive |
 | BL-53 (256 KB SDK output buffer) | SDK host call results are capped at 256 KB. | `crates/plugin-sdk/src/host.rs:13` | open | post | additive |
@@ -613,14 +613,14 @@ the [Tally](#tally) counts from and are not folded into it.
 
 ## Tally
 
-123 distinct findings after merging duplicates. By status: 85 open, 5 partly fixed
-(BL-03, BL-06, BL-07, BL-21, BL-25), 30 fixed, 2 that do not reproduce, and 1 decided
-(BL-109). By class: 24 proposed to block 1.0, 34 to ship in 1.0.x, 34 to wait until
-after 1.0, and 31 closed. The two partitions cross at three rows: of the two that do
+123 distinct findings after merging duplicates. By status: 84 open, 5 partly fixed
+(BL-03, BL-06, BL-07, BL-21, BL-25), 31 fixed, 2 that do not reproduce, and 1 decided
+(BL-109). By class: 24 proposed to block 1.0, 34 to ship in 1.0.x, 33 to wait until
+after 1.0, and 32 closed. The two partitions cross at three rows: of the two that do
 not reproduce, BL-14 is closed and BL-71 stays in 1.0.x until two consecutive runs
 on one database confirm it; and BL-02 is fixed in the kernel and stays in 1.0 for
-the SDK half its row names. So the 31 closed are 29 of the 30 fixed, plus BL-14 and
-BL-109. Everything not closed — 92 rows — is what "open" means in the paragraph
+the SDK half its row names. So the 32 closed are 30 of the 31 fixed, plus BL-14 and
+BL-109. Everything not closed — 91 rows — is what "open" means in the paragraph
 above, and the five partly fixed rows are inside it, each one open on the half its
 row names.
 
