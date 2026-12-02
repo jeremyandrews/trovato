@@ -424,6 +424,165 @@ The admin gather builder has no control for either shape. It refuses to save
 a gather that carries one, rather than drop it; such a gather is changed where
 it is defined.
 
+### Filtering on related tables
+
+A gather can ask "items whose author I follow", "items I bookmarked", "items in
+a group I belong to" and "sort by a related count" as config. Each compiles to
+one SQL statement over indexed columns, with the current user as a value.
+
+A relationship has a `mode`:
+
+- `join` (the default) is today's behaviour: `base.local_field =
+  alias.foreign_field`, byte for byte the same SQL for every existing
+  definition. A to-many join multiplies rows, so use it for to-one tables.
+- `exists` never joins. It compiles to `EXISTS (SELECT 1 FROM <table> AS
+  <alias> WHERE <on> AND <conditions>)`, so counts and paging stay exact.
+
+Other relationship keys, all optional:
+
+| Key | Meaning |
+| --- | --- |
+| `conditions` | Filters on the relationship's own table, with the usual operators and values, including `current_user`, `url_arg`, `current_item` and `current_time`. In the `ON` clause for `join`, in the subquery `WHERE` for `exists`. |
+| `local_table` | The alias `local_field` belongs to (default the base table). An `exists` alias here nests this relationship inside that subquery. |
+
+An `exists` relationship is used from `filters` or a `filter_groups` entry as
+`{"field": "<alias>", "operator": "exists"}` or `"not_exists"` (no `value`).
+One that no filter names is ANDed at the top level. Limits: 3 `join`
+relationships, 8 `exists` relationships, nesting depth 3.
+
+A filter or a sort can read a `join` alias with `table_alias`, the same name
+and meaning as on a select field. An `exists` alias is only a predicate and is
+refused there. A sort on related tables ends with a tie breaker on the base
+table's `id`, in the direction of the last sort, so paging is stable.
+
+The anonymous viewer is the nil uuid: `current_user` resolves to it and keeps
+constraining, so a feed scoped to the viewer is empty for them, never all rows.
+
+The SQL below is what the builder prints (`gather_relationship_sql_test.rs`
+asserts it, and the rows).
+
+**Follow feed**, items whose author the current user follows, newest first:
+
+```json
+{
+  "base_table": "item",
+  "filters": [{"field": "status", "operator": "equals", "value": 1}],
+  "relationships": [{
+    "name": "f", "target_table": "test_follow", "mode": "exists",
+    "local_field": "author_id", "foreign_field": "followed_id",
+    "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}]
+  }],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
+```
+
+```sql
+SELECT "item".* FROM "item" WHERE "item"."status" = '1'
+  AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
+             WHERE "f"."followed_id" = "item"."author_id"
+               AND "f"."follower_id" = '<viewer uuid>')
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
+```
+
+**Followed author or bookmarked item, excluding one author.** Add a second
+`exists` relationship `bm` on `test_bookmark` (`local_field` `id`,
+`foreign_field` `item_id`) and a third `nb` that matches the author to exclude,
+then:
+
+```json
+{
+  "filter_groups": [{"conjunction": "or", "filters": [
+    {"field": "f", "operator": "exists"},
+    {"field": "bm", "operator": "exists"}
+  ]}],
+  "filters": [{"field": "nb", "operator": "not_exists"}]
+}
+```
+
+```sql
+... WHERE (NOT EXISTS(SELECT 1 FROM "test_follow" AS "nb"
+                      WHERE "nb"."followed_id" = "item"."author_id"
+                        AND "nb"."followed_id" = '<excluded author>'))
+  AND (EXISTS(SELECT 1 FROM "test_follow" AS "f" WHERE ... )
+       OR EXISTS(SELECT 1 FROM "test_bookmark" AS "bm"
+                 WHERE "bm"."item_id" = "item"."id"
+                   AND "bm"."user_id" = '<viewer uuid>'))
+ORDER BY "item"."created" DESC, "item"."id" DESC
+```
+
+**Items in a group the current user belongs to**, chained with `local_table`:
+
+```json
+"relationships": [
+  {"name": "gc", "target_table": "test_group_content", "mode": "exists",
+   "local_field": "id", "foreign_field": "item_id"},
+  {"name": "gm", "target_table": "test_group_member", "mode": "exists",
+   "local_table": "gc", "local_field": "group_id", "foreign_field": "group_id",
+   "conditions": [{"field": "user_id", "operator": "equals", "value": "current_user"}]}
+]
+```
+
+```sql
+... WHERE EXISTS(SELECT 1 FROM "test_group_content" AS "gc"
+                 WHERE "gc"."item_id" = "item"."id"
+                   AND EXISTS(SELECT 1 FROM "test_group_member" AS "gm"
+                              WHERE "gm"."group_id" = "gc"."group_id"
+                                AND "gm"."user_id" = '<viewer uuid>'))
+ORDER BY "item"."created" DESC, "item"."id" DESC
+```
+
+**Sort by a related count**, through a `join` and `table_alias`:
+
+```json
+{
+  "relationships": [{"name": "cnt", "target_table": "test_count",
+                     "local_field": "id", "foreign_field": "item_id"}],
+  "sorts": [{"field": "n", "table_alias": "cnt", "direction": "desc"}]
+}
+```
+
+```sql
+SELECT "item".* FROM "item"
+INNER JOIN "test_count" AS "cnt" ON "item"."id" = "cnt"."item_id"
+ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
+```
+
+The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
+join, which is one row per item because `test_count` is unique on `item_id`.
+
+#### Registering a joinable table
+
+A gather may only reach tables in the joinable registry
+(`trovato_kernel::gather::joinable`). The seven tables joinable before it
+existed (`item`, `item_translation`, `category`, `category_tag`,
+`category_tag_hierarchy`, `url_alias`, `file_managed`) are registered open. The
+kernel or a plugin registers another at startup:
+
+```rust
+register_joinable_table(JoinableTable {
+    table: "test_bookmark".into(),
+    // Columns a gather may read; None is every column.
+    columns: Some(vec!["user_id".into(), "item_id".into()]),
+    // Column sets that are unique. A `join` must bind one fully (the
+    // foreign_field plus equality conditions) or the definition is refused.
+    unique_keys: vec![],
+    // Compiled into every ON clause or subquery that reads the table.
+    row_scope: Some(RowScope::OwnerIsViewer { column: "user_id".into() }),
+})?;
+```
+
+`RowScope` is `OwnerIsViewer { column }` (the column equals the viewer id; the
+anonymous viewer matches nothing), `ColumnIsTrue { column }`, and
+`Any(Vec<RowScope>)` (an OR). A scope is ANDed with the relationship's own
+`conditions`, so a condition that names another user's rows finds none.
+`GATHER_DENIED_TABLES` always wins: a denied table such as `users` cannot be
+registered, and one registered by mistake is never found. A plugin's own
+tables keep working through the plugin table allowlist, outside the registry.
+
+Validation (`validate_definition_with`) checks every new key and names the
+offending relationship: identifiers, known aliases, mode rules, the column
+allowlist, unique keys, and the limits above.
+
 ### Stage-Aware Gather Queries
 
 When executing a Gather query in a stage context, the query must:

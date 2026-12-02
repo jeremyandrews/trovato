@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A gather can filter and sort on related tables as config: `exists` and `not_exists` relationships with conditions on the current user, chained and nested, and sorts through a join, over a registry of joinable tables with row scopes ([B379a](https://github.com/jeremyandrews/trovato/pulls?q=%22%5BB379a%5D+Gather+filters+and+sorts+on+related+tables%22)).
+
 ## v0.105.0 — 2026-11-25
 
 Trovato is at 0.105.0 and the plugin API is `(0, 105)`. A plugin that declares
