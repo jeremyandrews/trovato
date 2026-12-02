@@ -176,22 +176,63 @@ fn sitemap_items_sql(group: Option<&str>) -> String {
     }
 }
 
+/// The items the sitemap lists, as `(id, changed)`, newest change first:
+/// the published Live items `anonymous` may view.
+///
+/// Group rules (B298b) are in the query: a private group's content, or
+/// content its group shows only to members, is never fetched. For an
+/// ungrouped published Live item the item check answers from `access
+/// content` alone (its published fast path, which no plugin can deny), so
+/// when the anonymous role holds it the query is the whole answer. When it
+/// does not, the candidates go through the item check, as the static search
+/// export's do, so the sitemap never names an address the visitor would be
+/// refused.
+#[doc(hidden)]
+pub async fn sitemap_item_rows(
+    state: &AppState,
+    anonymous: &crate::tap::UserContext,
+) -> anyhow::Result<Vec<(uuid::Uuid, i64)>> {
+    let group = state
+        .items()
+        .listing_group_predicate(anonymous, None)
+        .await
+        .map(|p| p.to_sql());
+    // A fixed statement and the group predicate, whose names the query
+    // builder escaped: no request input reaches the text.
+    let rows =
+        sqlx::query_as::<_, SitemapRow>(sqlx::AssertSqlSafe(sitemap_items_sql(group.as_deref())))
+            .bind(LIVE_STAGE_ID)
+            .fetch_all(state.db())
+            .await?;
+    if anonymous.is_admin() || anonymous.has_permission("access content") {
+        return Ok(rows.into_iter().map(|r| (r.id, r.changed)).collect());
+    }
+    let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
+    let items = crate::models::Item::find_by_ids(state.db(), &ids).await?;
+    let count = items.len();
+    let visible: std::collections::HashSet<uuid::Uuid> = state
+        .items()
+        .filter_page_for_view(items, anonymous, "view", count)
+        .await
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    Ok(rows
+        .into_iter()
+        .filter(|r| visible.contains(&r.id))
+        .map(|r| (r.id, r.changed))
+        .collect())
+}
+
 /// Generate sitemap.xml listing the published live-stage items an anonymous
-/// visitor may view as far as group rules go (B298b): a private group's
-/// content, or content its group shows only to members, is not listed.
+/// visitor may view ([`sitemap_item_rows`]).
 async fn sitemap_xml(State(state): State<AppState>) -> Response {
     let anonymous = crate::routes::helpers::anonymous_user_context(&state).await;
-    let group = state.items().listing_group_sql(&anonymous, None).await;
-    let items = match sqlx::query_as::<_, SitemapRow>(
-        // A fixed statement and the group predicate, whose names the query
-        // builder escaped: no request input reaches the text.
-        sqlx::AssertSqlSafe(sitemap_items_sql(group.as_deref())),
-    )
-    .bind(LIVE_STAGE_ID)
-    .fetch_all(state.db())
-    .await
-    {
-        Ok(rows) => rows,
+    let items: Vec<SitemapRow> = match sitemap_item_rows(&state, &anonymous).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, changed)| SitemapRow { id, changed })
+            .collect(),
         Err(e) => {
             tracing::error!(error = %e, "failed to query items for sitemap");
             return (

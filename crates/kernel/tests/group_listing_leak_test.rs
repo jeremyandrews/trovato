@@ -52,7 +52,11 @@ impl Fixture {
             db: app.db.clone(),
             groups: app.state.groups().clone(),
             marker: format!("B298{tag}{sfx}"),
-            types: vec![format!("b298{tag}d{sfx}"), format!("b298{tag}g{sfx}")],
+            types: vec![
+                format!("b298{tag}d{sfx}"),
+                format!("b298{tag}g{sfx}"),
+                format!("b298{tag}h{sfx}"),
+            ],
             users: Arc::default(),
         };
         let deferred = fixture.clone();
@@ -78,9 +82,19 @@ impl Fixture {
         &self.types[1]
     }
 
+    /// A second group type, for what must not touch the first.
+    fn second_type(&self) -> &str {
+        &self.types[2]
+    }
+
     /// A private group type holding the doc type: members view its content.
     fn private_type(&self) -> GroupType {
-        let mut t = GroupType::new(self.group_type(), "Private", GroupVisibility::Private);
+        self.private_type_named(self.group_type())
+    }
+
+    /// [`Self::private_type`], named `name`.
+    fn private_type_named(&self, name: &str) -> GroupType {
+        let mut t = GroupType::new(name, "Private", GroupVisibility::Private);
         t.content_types = vec![trovato_kernel::group::GroupContentType {
             item_type: self.doc().to_string(),
             cardinality: 1,
@@ -149,7 +163,9 @@ impl Fixture {
             .fetch_all(&self.db)
             .await
             .unwrap_or_default();
-        let _ = self.groups.delete_type(self.group_type()).await;
+        for t in &self.types[1..] {
+            let _ = self.groups.delete_type(t).await;
+        }
         let users: Vec<Uuid> = self.users.lock().unwrap().clone();
         sqlx::query(
             "DELETE FROM group_relationship WHERE group_id = ANY($1) \
@@ -478,28 +494,23 @@ fn grants_are_cached_per_user_and_invalidated_exactly() {
             .save_type(&fx.private_type())
             .await
             .expect("save group type");
+        let gt = fx.group_type();
         let creator = UserContext::administrator(Uuid::nil(), vec![]);
         let (a_cookies, a) = fx.person(app).await;
         let (_, b) = fx.person(app).await;
 
         let club = groups
-            .create_group(fx.group_type(), &format!("{} club", fx.marker), 1, &creator)
+            .create_group(gt, &format!("{} club", fx.marker), 1, &creator)
             .await
             .expect("create club")
             .id;
         let other = groups
-            .create_group(
-                fx.group_type(),
-                &format!("{} other", fx.marker),
-                1,
-                &creator,
-            )
+            .create_group(gt, &format!("{} other", fx.marker), 1, &creator)
             .await
             .expect("create other")
             .id;
         let hidden = fx.item(app, fx.doc(), "lantern hidden", Uuid::nil()).await;
         groups.add_content(club, hidden).await.expect("add content");
-        // B is a member of another group, so their grants name the type.
         groups
             .add_member(other, b.id, MemberState::Active)
             .await
@@ -509,12 +520,17 @@ fn grants_are_cached_per_user_and_invalidated_exactly() {
         // Warm both users' grants with a listing each.
         assert!(search(app, &a, &q).await.0.is_empty(), "a sees nothing yet");
         search(app, &b, &q).await;
-        let a_before = rules.cached_grants(&a).await.expect("a's grants cached");
-        let b_before = rules.cached_grants(&b).await.expect("b's grants cached");
-        assert!(a_before.member_types.is_empty());
-        assert_eq!(b_before.member_types, vec![fx.group_type().to_string()]);
-        // Nothing per membership reaches the SQL: the cache holds type and
-        // role names, and digests.
+        let a_before = rules
+            .cached_grants(&a, gt)
+            .await
+            .expect("a's grants cached");
+        let b_before = rules
+            .cached_grants(&b, gt)
+            .await
+            .expect("b's grants cached");
+        assert!(!a_before.member);
+        assert!(b_before.member);
+        // Nothing per membership reaches the SQL.
         let sql = groups
             .access_predicate("view", &b, None)
             .await
@@ -522,19 +538,20 @@ fn grants_are_cached_per_user_and_invalidated_exactly() {
             .expect("a predicate");
         assert!(!sql.contains(&other.to_string()), "{sql}");
 
-        // A joins: their grants go, B's stay, and the next listing shows it.
+        // A joins: their grants are retired, B's stay, and the next listing
+        // shows it.
         groups
             .add_member(club, a.id, MemberState::Active)
             .await
             .expect("a joins");
         assert!(
-            rules.cached_grants(&a).await.is_none(),
-            "a's grants were not invalidated"
+            rules.cached_grants(&a, gt).await.is_none(),
+            "a's grants kept"
         );
         assert_eq!(
-            rules.cached_grants(&b).await.as_ref(),
+            rules.cached_grants(&b, gt).await.as_ref(),
             Some(&b_before),
-            "b's grants were evicted by a's change"
+            "b's grants went with a's change"
         );
         assert_eq!(search(app, &a, &q).await, (BTreeSet::from([hidden]), 1));
         let (_, body) = get(
@@ -545,72 +562,245 @@ fn grants_are_cached_per_user_and_invalidated_exactly() {
         .await;
         assert_eq!(page(&body), (BTreeSet::from([hidden]), 1), "a's rest list");
         let a_member = rules
-            .cached_grants(&a)
+            .cached_grants(&a, gt)
             .await
             .expect("a's grants cached again");
-        assert_eq!(a_member.member_types, vec![fx.group_type().to_string()]);
+        assert!(a_member.member);
         assert_ne!(a_member.members_digest, a_before.members_digest);
 
-        // A pending membership is no membership: a leaves, then asks to
-        // come back.
+        // A pending membership is no membership.
         groups
             .add_member(club, a.id, MemberState::Pending)
             .await
             .expect("a pending");
-        assert!(rules.cached_grants(&a).await.is_none());
-        assert_eq!(rules.cached_grants(&b).await.as_ref(), Some(&b_before));
+        assert!(rules.cached_grants(&a, gt).await.is_none());
+        assert_eq!(rules.cached_grants(&b, gt).await.as_ref(), Some(&b_before));
         assert_eq!(search(app, &a, &q).await, (BTreeSet::new(), 0));
-        assert_eq!(
-            rules.cached_grants(&a).await.unwrap().members_digest,
-            a_before.members_digest
-        );
 
         // Removing a membership and changing individual roles are user
         // changes too.
         groups.remove_member(club, a.id).await.expect("remove a");
-        assert!(rules.cached_grants(&a).await.is_none());
+        assert!(rules.cached_grants(&a, gt).await.is_none());
         search(app, &a, &q).await;
         groups
             .set_individual_roles(other, b.id, &[])
             .await
             .expect("b's roles");
-        assert!(rules.cached_grants(&b).await.is_none(), "b's role change");
-        assert!(rules.cached_grants(&a).await.is_some(), "a kept theirs");
+        assert!(
+            rules.cached_grants(&b, gt).await.is_none(),
+            "b's role change"
+        );
+        assert!(rules.cached_grants(&a, gt).await.is_some(), "a kept theirs");
 
-        // Saving the type drops every grant computed with it, through its
-        // tag: saved unchanged, the grants' key stays the same, so only the
-        // invalidation can empty it.
+        // Saving the type retires every grant in it, through its epoch:
+        // saved unchanged, the type's hash stays the same, so only the
+        // epoch can move the key.
         search(app, &b, &q).await;
-        assert!(rules.cached_grants(&b).await.is_some());
+        assert!(rules.cached_grants(&b, gt).await.is_some());
         groups
             .save_type(&fx.private_type())
             .await
             .expect("save the type again");
         assert!(
-            rules.cached_grants(&a).await.is_none(),
-            "a after saving the type"
+            rules.cached_grants(&a, gt).await.is_none(),
+            "a after saving"
         );
         assert!(
-            rules.cached_grants(&b).await.is_none(),
-            "b after saving the type"
+            rules.cached_grants(&b, gt).await.is_none(),
+            "b after saving"
         );
-        // A role mapping change is also part of the grants' key.
-        search(app, &a, &q).await;
-        search(app, &b, &q).await;
-        let mut changed = fx.private_type();
+
+        fx.cleanup_and_check().await;
+    });
+}
+
+/// A fill that read a user's memberships before a change, and stores its
+/// grants after the change has committed, cannot hide the change.
+#[test]
+fn a_fill_racing_a_membership_change_never_hides_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let fx = Fixture::new(app, "race").await;
+        let groups = app.state.groups();
+        let rules = app.state.items().group_rules();
+        groups
+            .save_type(&fx.private_type())
+            .await
+            .expect("save group type");
+        let gt = fx.group_type();
+        let creator = UserContext::administrator(Uuid::nil(), vec![]);
+        let (_, a) = fx.person(app).await;
+        let club = groups
+            .create_group(gt, &format!("{} club", fx.marker), 1, &creator)
+            .await
+            .expect("create club")
+            .id;
+        let hidden = fx.item(app, fx.doc(), "lantern hidden", Uuid::nil()).await;
+        groups.add_content(club, hidden).await.expect("add content");
+
+        // The fill reads A as nobody's member, then A joins, then the fill
+        // stores what it read.
+        rules
+            .fill_grants_paused("view", &a, async {
+                groups
+                    .add_member(club, a.id, MemberState::Active)
+                    .await
+                    .expect("a joins");
+            })
+            .await
+            .expect("fill");
+        assert!(
+            rules.cached_grants(&a, gt).await.is_none(),
+            "the stale fill is what the next listing reads"
+        );
+        let q = format!("{} lantern", fx.marker);
+        assert_eq!(search(app, &a, &q).await, (BTreeSet::from([hidden]), 1));
+        assert!(rules.cached_grants(&a, gt).await.unwrap().member);
+
+        fx.cleanup_and_check().await;
+    });
+}
+
+/// A change to one group type leaves every user's grants in another type
+/// where they were.
+#[test]
+fn a_change_to_one_type_keeps_the_grants_of_another() {
+    run_test(async {
+        let app = shared_app().await;
+        let fx = Fixture::new(app, "iso").await;
+        let groups = app.state.groups();
+        let rules = app.state.items().group_rules();
+        let (first, second) = (fx.group_type(), fx.second_type());
+        groups
+            .save_type(&fx.private_type_named(first))
+            .await
+            .expect("save first");
+        groups
+            .save_type(&fx.private_type_named(second))
+            .await
+            .expect("save second");
+        let (_, a) = fx.person(app).await;
+        search(app, &a, &format!("{} lantern", fx.marker)).await;
+        let kept = rules
+            .cached_grants(&a, second)
+            .await
+            .expect("second type's grants cached");
+        assert!(rules.cached_grants(&a, first).await.is_some());
+
+        let mut changed = fx.private_type_named(first);
         changed.roles[1]
             .permissions
             .push("view own unpublished content".into());
-        groups.save_type(&changed).await.expect("change mapping");
-        assert!(
-            rules.cached_grants(&a).await.is_none(),
-            "a after mapping change"
-        );
-        assert!(
-            rules.cached_grants(&b).await.is_none(),
-            "b after mapping change"
+        groups.save_type(&changed).await.expect("change first");
+        assert!(rules.cached_grants(&a, first).await.is_none(), "first kept");
+        assert_eq!(
+            rules.cached_grants(&a, second).await,
+            Some(kept),
+            "the second type's grants went with the first type's change"
         );
 
+        fx.cleanup_and_check().await;
+    });
+}
+
+/// Making a group type private queues its groups and their content for the
+/// static search index, so the next drain renders them under the new rule
+/// rather than leaving the published index as it was.
+#[test]
+fn a_type_made_private_queues_its_items_for_the_static_index() {
+    run_test(async {
+        let app = shared_app().await;
+        let fx = Fixture::new(app, "idx").await;
+        let groups = app.state.groups();
+        let mut public = fx.private_type();
+        public.visibility = GroupVisibility::Public;
+        groups.save_type(&public).await.expect("save public type");
+        let creator = UserContext::administrator(Uuid::nil(), vec![]);
+        let club = groups
+            .create_group(fx.group_type(), &format!("{} club", fx.marker), 1, &creator)
+            .await
+            .expect("create club")
+            .id;
+        let item = fx.item(app, fx.doc(), "lantern", Uuid::nil()).await;
+        groups.add_content(club, item).await.expect("add content");
+        let ungrouped = fx.item(app, fx.doc(), "elsewhere", Uuid::nil()).await;
+        // The queue as it stands after the writes, emptied for these items.
+        let ids = vec![club, item, ungrouped];
+        let clear = || async {
+            sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .execute(&app.db)
+                .await
+                .expect("clear queue rows");
+        };
+        clear().await;
+        // The anonymous visitor sees the item while the type is public.
+        let docs = trovato_kernel::cron::indexable_documents_for(
+            &app.db,
+            app.state.items(),
+            Some(&[item]),
+        )
+        .await
+        .expect("documents");
+        assert_eq!(docs.len(), 1, "the public group's item is indexable");
+
+        groups
+            .save_type(&fx.private_type())
+            .await
+            .expect("make the type private");
+        let queued: BTreeSet<Uuid> =
+            sqlx::query_scalar("SELECT item_id FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&app.db)
+                .await
+                .expect("queue rows")
+                .into_iter()
+                .collect();
+        assert_eq!(queued, BTreeSet::from([club, item]), "queued for the index");
+        // What the drain renders for them now: nothing.
+        let docs = trovato_kernel::cron::indexable_documents_for(
+            &app.db,
+            app.state.items(),
+            Some(&[club, item]),
+        )
+        .await
+        .expect("documents");
+        assert!(
+            docs.is_empty(),
+            "the private group's items are not indexable"
+        );
+
+        clear().await;
+        fx.cleanup_and_check().await;
+    });
+}
+
+/// The sitemap names only what the anonymous visitor may view: on a site
+/// whose anonymous role lacks `access content`, not an ungrouped published
+/// item either.
+#[test]
+fn the_sitemap_asks_the_item_check_without_access_content() {
+    run_test(async {
+        let app = shared_app().await;
+        let fx = Fixture::new(app, "map").await;
+        let item = fx.item(app, fx.doc(), "lantern", Uuid::nil()).await;
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec!["access content".to_string()];
+        let rows = trovato_kernel::routes::sitemap::sitemap_item_rows(&app.state, &anonymous)
+            .await
+            .expect("sitemap rows");
+        assert!(
+            rows.iter().any(|(id, _)| *id == item),
+            "listed with access content"
+        );
+        anonymous.permissions = Vec::new();
+        let rows = trovato_kernel::routes::sitemap::sitemap_item_rows(&app.state, &anonymous)
+            .await
+            .expect("sitemap rows");
+        assert!(
+            !rows.iter().any(|(id, _)| *id == item),
+            "listed for a visitor the item check refuses"
+        );
         fx.cleanup_and_check().await;
     });
 }

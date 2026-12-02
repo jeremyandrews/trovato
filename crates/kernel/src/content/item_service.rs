@@ -2654,18 +2654,6 @@ impl ItemService {
         }
     }
 
-    /// [`Self::listing_group_predicate`] as one SQL string, for a listing
-    /// with no status rule of its own beyond published rows.
-    pub async fn listing_group_sql(
-        &self,
-        user: &UserContext,
-        item_types: Option<&[String]>,
-    ) -> Option<String> {
-        self.listing_group_predicate(user, item_types)
-            .await
-            .map(|p| p.to_sql())
-    }
-
     /// Whether group rules can affect any check `user` makes on this site
     /// right now: `false` when they bypass them or the site has no group
     /// types, so a batch caller can skip collecting its rows for
@@ -3535,7 +3523,7 @@ impl ItemService {
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Item>, i64)> {
@@ -3554,28 +3542,27 @@ impl ItemService {
         Ok((items, total))
     }
 
-    /// The items of `item_type`, published only unless `all_statuses`,
-    /// restricted by `group` (see [`Self::listing_group_sql`]): the REST
-    /// list of one type, before the caller's access check.
+    /// The items of `item_type`, restricted by `group` (see
+    /// [`Self::listing_group_predicate`]): the REST list of one type, before
+    /// the caller narrows statuses and checks access.
     pub async fn list_of_type(
         &self,
         item_type: &str,
-        all_statuses: bool,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
     ) -> Result<Vec<Item>> {
-        Item::list_of_type(&self.inner.pool, item_type, all_statuses, group).await
+        Item::list_of_type(&self.inner.pool, item_type, group).await
     }
 
     /// Published items of `item_type` whose title starts with `prefix`
     /// (case-insensitive, `%` and `_` taken literally), by title, at most
-    /// `limit`, restricted by `group` (see [`Self::listing_group_sql`]): the
+    /// `limit`, restricted by `group` (see [`Self::listing_group_predicate`]): the
     /// candidates an autocomplete shows, before the caller's access decides
     /// which of them it may (see [`Self::filter_page_for_view`]).
     pub async fn title_prefix_candidates(
         &self,
         item_type: &str,
         prefix: &str,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
     ) -> Result<Vec<Item>> {
         let pattern = format!(
@@ -3585,7 +3572,9 @@ impl ItemService {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+        let group = group
+            .map(|g| format!(" AND {}", g.to_sql()))
+            .unwrap_or_default();
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \

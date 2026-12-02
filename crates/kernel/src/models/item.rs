@@ -859,7 +859,7 @@ impl Item {
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
@@ -921,16 +921,17 @@ impl Item {
         status: Option<i16>,
         author_id: Option<Uuid>,
         stage_ids: Option<&[Uuid]>,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
+        let group = group.map(crate::group::GroupPredicate::to_sql);
         let query = Self::list_where_sql(
             item_type.is_some(),
             status.is_some(),
             author_id.is_some(),
             stage_ids.is_some(),
-            group,
+            group.as_deref(),
         );
 
         let mut query_builder = sqlx::query_as::<_, Item>(AssertSqlSafe(query));
@@ -965,13 +966,14 @@ impl Item {
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
     ) -> Result<i64> {
+        let group = group.map(crate::group::GroupPredicate::to_sql);
         let query = Self::count_filtered_sql(
             item_type.is_some(),
             status.is_some(),
             author_id.is_some(),
-            group,
+            group.as_deref(),
         );
 
         let mut query_builder = sqlx::query_scalar::<_, i64>(AssertSqlSafe(query));
@@ -1006,25 +1008,29 @@ impl Item {
         query
     }
 
-    /// Published items of `item_type` (every status with `all_statuses`),
-    /// newest first, restricted by `group` when there is one: the REST list
-    /// of one type.
+    /// The items of `item_type`, newest first, restricted by `group` when
+    /// there is one: the REST list of one type, whose caller narrows the
+    /// statuses. Without a group predicate it runs the statement of
+    /// [`Self::list_by_type`].
     pub async fn list_of_type(
         pool: &PgPool,
         item_type: &str,
-        all_statuses: bool,
-        group: Option<&str>,
+        group: Option<&crate::group::GroupPredicate>,
     ) -> Result<Vec<Self>> {
-        let status = if all_statuses { "" } else { " AND status >= 1" };
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        sqlx::query_as::<_, Item>(AssertSqlSafe(Self::list_of_type_sql(group.as_deref())))
+            .bind(item_type)
+            .fetch_all(pool)
+            .await
+            .context("failed to list items by type")
+    }
+
+    /// The statement [`Self::list_of_type`] runs.
+    fn list_of_type_sql(group: Option<&str>) -> String {
         let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
-        sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-             FROM item WHERE type = $1{status}{group} ORDER BY created DESC"
-        )))
-        .bind(item_type)
-        .fetch_all(pool)
-        .await
-        .context("failed to list items of a type")
+        format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{group} ORDER BY created DESC"
+        )
     }
 
     /// One page of the admin content listing, and how many items match.
@@ -1226,6 +1232,10 @@ mod tests {
             "SELECT COUNT(*) FROM item WHERE 1=1"
         );
         // A group predicate is one more condition, binding nothing.
+        assert_eq!(
+            Item::list_of_type_sql(None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 ORDER BY created DESC"
+        );
         assert_eq!(
             Item::count_filtered_sql(true, false, false, Some("(G)")),
             "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND (G)"

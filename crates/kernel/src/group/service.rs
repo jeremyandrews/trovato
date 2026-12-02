@@ -114,7 +114,7 @@ impl GroupService {
 
     /// Reload this server's copy of the group types, and tell every other
     /// server to.
-    async fn types_changed(&self, name: &str) {
+    async fn types_changed(&self, name: &str, items: &[Uuid]) {
         // Every viewer's grants computed with this type (B298b): its roles
         // and their mappings are what they were computed from.
         self.rules().forget_type(name).await;
@@ -124,6 +124,22 @@ impl GroupService {
         }
         bump(CacheKind::GroupTypes);
         crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_string()]);
+        // The static search index is built as the anonymous visitor, and the
+        // change can show or hide the type's groups and content to them:
+        // queue those items, after the reload, so the drain renders them
+        // under the new rules.
+        let queued: Vec<crate::search::index_queue::Queued> = items
+            .iter()
+            .copied()
+            .map(crate::search::index_queue::Queued::upsert)
+            .collect();
+        for chunk in queued.chunks(crate::search::index_queue::MAX_ENQUEUE) {
+            if let Err(e) =
+                crate::search::index_queue::enqueue(&self.pool, chunk, "group_type").await
+            {
+                tracing::warn!(error = %e, group_type = %name, "failed to queue a group type's items for the search index");
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -251,7 +267,16 @@ impl GroupService {
         .await
         .context("save group type")?;
         tx.commit().await?;
-        self.types_changed(&group_type.machine_name).await;
+        let items = crate::search::index_queue::group_type_items(
+            &self.pool,
+            &group_type.machine_name,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to find a group type's items for the search index");
+            Vec::new()
+        });
+        self.types_changed(&group_type.machine_name, &items).await;
         Ok(())
     }
 
@@ -261,6 +286,8 @@ impl GroupService {
     /// left for the administrator to delete.
     pub async fn delete_type(&self, name: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // Its items leave group rules: found before their relationships go.
+        let items = crate::search::index_queue::group_type_items(&mut *tx, name).await?;
         sqlx::query(
             "DELETE FROM group_relationship gr USING item g \
              WHERE g.id = gr.group_id AND g.type = $1",
@@ -284,7 +311,7 @@ impl GroupService {
             .rows_affected()
             > 0;
         tx.commit().await?;
-        self.types_changed(name).await;
+        self.types_changed(name, &items).await;
         Ok(deleted)
     }
 

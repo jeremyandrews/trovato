@@ -95,7 +95,7 @@ pub async fn list_items(
     let queried_types = params.content_type.clone().map(|t| vec![t]);
     let group = state
         .items()
-        .listing_group_sql(user_ctx, queried_types.as_deref())
+        .listing_group_predicate(user_ctx, queried_types.as_deref())
         .await;
     let (items, total) = state
         .items()
@@ -103,7 +103,7 @@ pub async fn list_items(
             params.content_type.as_deref(),
             status,
             author_id,
-            group.as_deref(),
+            group.as_ref(),
             window.per_page,
             window.offset,
         )

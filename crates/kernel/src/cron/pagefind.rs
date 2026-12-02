@@ -384,7 +384,10 @@ pub async fn indexable_documents_for(
     // let the anonymous visitor see (B298b), so a private group's item never
     // reaches the static index's query. Exactly what the seam is then asked
     // about, rather than what it is trusted to have already been.
-    let group = items.listing_group_sql(&anonymous, None).await;
+    let group = items
+        .listing_group_predicate(&anonymous, None)
+        .await
+        .map(|p| p.to_sql());
     let candidates = sqlx::query_as::<_, Item>(AssertSqlSafe(candidate_sql(group.as_deref())))
         .bind(LIVE_STAGE_ID)
         .bind(ids)

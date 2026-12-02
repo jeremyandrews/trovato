@@ -2967,13 +2967,17 @@ async fn list_items_by_type(
     // may not see are left out by the query itself (B298b).
     let group = state
         .items()
-        .listing_group_sql(&user, Some(std::slice::from_ref(&item_type)))
+        .listing_group_predicate(&user, Some(std::slice::from_ref(&item_type)))
         .await;
     let items = state
         .items()
-        .list_of_type(&item_type, user.is_admin(), group.as_deref())
+        .list_of_type(&item_type, group.as_ref())
         .await
         .map_err(|e| AppError::internal_ctx(e, "list items by type"))?;
+    let items: Vec<_> = items
+        .into_iter()
+        .filter(|i| user.is_admin() || i.status >= 1)
+        .collect();
 
     // Enforce item-level access via the seam (FR-8 Story 3.3). `ItemResponse`
     // omits fields, so this drops inaccessible items (field-filtering is moot).
@@ -3081,7 +3085,7 @@ async fn list_items_api(
     let queried_types = query.item_type.clone().map(|t| vec![t]);
     let group = state
         .items()
-        .listing_group_sql(&user, queried_types.as_deref())
+        .listing_group_predicate(&user, queried_types.as_deref())
         .await;
     let (items, total) = state
         .items()
@@ -3089,7 +3093,7 @@ async fn list_items_api(
             query.item_type.as_deref(),
             status,
             query.author_id,
-            group.as_deref(),
+            group.as_ref(),
             window.per_page,
             window.offset,
         )

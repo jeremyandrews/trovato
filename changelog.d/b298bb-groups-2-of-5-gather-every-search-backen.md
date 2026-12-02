@@ -16,15 +16,26 @@ anonymous outsider may view. The extended `group_access_agreement_test`
 checks every one of these surfaces, totals included, against the item check
 over the B298a matrix.
 
-The lists the predicate is built from are cached per user in Redis, keyed by
-a hash of the group types and the user's site roles, and narrowed to the
-group types and individual roles the user actually holds, so a user in no
-group of a type skips that branch of the predicate. A membership or
-individual role change invalidates only that user's entry; saving or deleting
-a group type, or deleting one of its groups, invalidates the entries computed
-with that type. Nothing is invalidated site wide, and no group id is written
-into the SQL. Sites with no group types run exactly the SQL they ran before.
+The REST lists, the
+autocomplete, the sitemap and the static index still list published rows
+only. On a site whose anonymous role lacks `access content`, the sitemap asks
+the item check about each candidate. Saving or deleting a group type queues
+its groups and their content for the static index, so a type made private
+leaves the published index at the next drain.
 
-`ItemService::list_filtered`, `ItemService::title_prefix_candidates` and
-`Item::list_filtered`/`Item::count_filtered` take a group predicate argument
-(`None` for the old behaviour), and `SearchVisibility` has a `group` field.
+What the predicate needs from each group type is cached per user and type in
+Redis. Each entry's key carries a hash of the type's config and the user's
+site roles, and two epochs: one for the user, replaced on their membership
+or individual role changes, and one for the type, replaced when it is saved
+or deleted or one of its groups is deleted. A change for one user or one
+type therefore leaves every other entry in place. A cache fill that read
+memberships before a change stores under the old epoch, where no later
+listing looks. The lists are narrowed to the types and individual roles the
+user holds, an entry's size does not grow with their number of groups, no
+group id is written into the SQL, and nothing is invalidated site wide.
+`CacheLayer::get_many` reads several keys in one round trip.
+
+`ItemService::list_filtered`, `ItemService::title_prefix_candidates`,
+`Item::list_filtered` and `Item::count_filtered` take an
+`Option<&GroupPredicate>` (`None` for the old statement), so only SQL the
+rule source built can reach them. `SearchVisibility` has a `group` field.

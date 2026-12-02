@@ -123,6 +123,32 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
     }
 }
 
+/// The items whose visibility a change to group type `group_type` can
+/// change (B298b): its group items and every item in one of its groups,
+/// among those the index holds or may hold (published on Live, or with a
+/// page in the ledger). A type made private, or a role mapping that stops
+/// granting outsiders `view content`, queues them, so the next drain takes
+/// them out of the anonymous index as any other write to them would.
+pub async fn group_type_items<'e, E: PgExecutor<'e>>(
+    executor: E,
+    group_type: &str,
+) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT i.id FROM item i \
+         WHERE (i.type = $1 \
+                OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
+                           WHERE gc.kind = 'content' AND gc.target_type = 'item' \
+                             AND gc.target_id = i.id AND g.type = $1)) \
+           AND ((i.status = 1 AND i.stage_id = $2) \
+                OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id))",
+    )
+    .bind(group_type)
+    .bind(LIVE_STAGE_ID)
+    .fetch_all(executor)
+    .await
+    .context("find a group type's items for the search index")
+}
+
 /// Queue every item of `item_type` that the index holds or may hold: those
 /// published on the live stage, and those with a page in the ledger. For a
 /// change to the type's search switches or field weights, which can change

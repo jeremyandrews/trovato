@@ -170,7 +170,7 @@ Cost:
 - A gather over item types no group type governs gets no predicate, and
   reads no grants.
 - A listing over governed types reads the signed in viewer's grants from
-  Redis: one round trip, and one query on a miss (see the grant cache
+  Redis: two round trips, and one query on a miss (see the grant cache
   below).
 - A listing of 50 grouped items makes the same number of queries as a listing
   of 50 ungrouped items of a governed type (7 in `group_test`).
@@ -201,11 +201,24 @@ items for the static index, which the export above builds. The plugin item
 host calls (`query-items`) still drop grouped items after their query
 through `check_access`; they move in B298c.
 
-A search or list with a status rule of its own (search shows published rows
-and, with the right site permission, the viewer's own drafts) applies that
-rule to ungrouped rows only: a governed row is decided by the group rule
-alone, exactly as the item check decides it. When no group grants the viewer
-an unpublished item, the predicate is simply added to the status rule.
+Search has a status rule of its own: published rows and, with the right
+site permission, the viewer's own drafts. It applies that rule to ungrouped
+rows only. A governed row is decided by the group rule alone, exactly as the
+item check decides it, so a draft a group grants the viewer is found. When no
+group grants the viewer an unpublished item, the predicate is simply added to
+the status rule. The REST lists (for anyone but a site administrator), the
+autocomplete, the sitemap and the static export list published rows only,
+grouped or not: a draft a group grants is reached through its own page.
+
+The sitemap asks the item check about each candidate when the anonymous role
+lacks `access content`, as the static export does, so it never names an
+address the visitor would be refused. When the role holds it, the query is
+the whole answer: an ungrouped published Live item is decided by that
+permission alone.
+
+A change to a group type (saving or deleting it) queues its groups and the
+items in them for the static index, after the new rules are loaded, so a
+type made private leaves the published index at the next drain.
 
 `group_access_agreement_test` checks every surface above against the item
 check over the same matrix of users and items, including each search
@@ -218,34 +231,38 @@ groups; unit tests pin those statements.
 
 ### The grant cache
 
-The lists the predicate is built from (per operation and permission: the
-types whose outsider roles grant it, the types whose insider roles grant it
-and the `type/role` individual roles that grant it) are computed per viewer
-and kept in the shared cache, Redis, under
-`group:grants:{user id}:{hash}`. The hash covers the group types' config and
-the viewer's site roles, so a change to either is never answered from an old
-entry. The entry also holds the group types the viewer is an active member
-of, the groups where they hold individual roles with those roles, and a
-digest of their active member group ids. The insider and individual lists are
-narrowed to what the viewer actually holds, which drops whole branches of the
-predicate for a viewer who is in no group of a type. Group ids never reach
-the SQL: a viewer in 2,000 groups gets a predicate the size of one in one.
+What the predicate needs from each group type is computed per viewer and
+kept in the shared cache, Redis, one entry per viewer and type: whether the
+type's outsider roles grant each permission, whether its insider roles do and
+the viewer is an active member of one of its groups, and which of its
+individual roles grant it among those the viewer holds. The entry also holds
+the distinct individual roles the viewer holds in the type and a digest of
+their memberships there, so its size does not grow with the number of groups.
+The insider and individual lists are narrowed to what the viewer holds, which
+drops whole branches of the predicate for a viewer who is in no group of a
+type. Group ids never reach the SQL: a viewer in 2,000 groups gets a
+predicate the size of one in one.
 
-A miss costs one query (the viewer's active memberships), then the entry is
-stored for an hour, tagged twice:
+An entry's key carries everything it was computed from:
+`group:grants:{user}:{type}:{hash}:{user epoch}:{type epoch}`. The hash
+covers the type's config and the viewer's site roles. The epochs are two
+small keys of their own:
 
-- `group_grants_user:{user id}`: invalidated when that user joins, leaves,
-  changes membership state or has their individual roles changed, and when a
-  group is created with them as its first member. No other user's entry is
-  touched.
-- `group_grants_type:{type}`: invalidated when that type is saved (its
-  roles or their mappings change) or deleted, and when one of its groups is
-  deleted.
+- the **user epoch** is replaced when that user joins, leaves, changes
+  membership state or has their individual roles changed, and when a group
+  is created with them as its first member. No other user's entries move.
+- the **type epoch** is replaced when the type is saved or deleted, and when
+  one of its groups is deleted. Every user's entries in other types stay.
 
-Nothing invalidates the cache site wide. The anonymous visitor is nobody's
-member, so their grants cost no query and are not cached. A cache that cannot
-be reached is a miss. Stale memberships could only ever narrow, never widen,
-what the predicate admits: the membership itself is still joined live.
+A listing over governed types reads the epochs in one round trip and its
+entries in a second. The types missing are computed from one query for the
+viewer's standing in them, and stored under the epochs read first. A change
+that commits while that query runs has already moved an epoch, so the stale
+entry is written under a key no later listing asks for. Entries live an
+hour and epochs a week; nothing collects per user tag sets, and nothing is
+invalidated site wide. The anonymous visitor is nobody's member: their grants
+cover the one operation asked for, cost no query and are not cached. A cache
+that cannot be reached is a miss.
 
 ## Schema
 
@@ -276,5 +293,5 @@ stay, as items of their item type.
 - The plugin item host call `query-items` drops a grouped item the viewer may
   not see through `check_access`, after its query, so its pages can come up
   short until B298c.
-- A deleted user's cached grants are not invalidated; nobody can sign in as
-  them, and the entry expires within the hour.
+- A deleted user's cached grants are not retired; nobody can sign in as
+  them, and the entries expire within the hour.

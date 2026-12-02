@@ -186,11 +186,11 @@ async fn autocomplete_items(
     // Grouped items the caller may not see are not candidates (B298b).
     let group = state
         .items()
-        .listing_group_sql(&user, Some(&[item_type.to_string()]))
+        .listing_group_predicate(&user, Some(&[item_type.to_string()]))
         .await;
     match state
         .items()
-        .title_prefix_candidates(item_type, query, group.as_deref(), candidate_limit)
+        .title_prefix_candidates(item_type, query, group.as_ref(), candidate_limit)
         .await
     {
         Ok(candidates) => {
