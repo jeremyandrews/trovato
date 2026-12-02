@@ -392,7 +392,7 @@ pub fn plan_publish(snapshot: &PublishSnapshot, resolution: &ConflictResolution)
 // ── Conflicts ───────────────────────────────────────────────────────────────
 
 /// Every conflict the snapshot shows, before any resolution: config, aliases,
-/// then items. References held back are added by [`plan_dependents`].
+/// then items. References held back are added by `plan_dependents`.
 pub fn detect_conflicts(snapshot: &PublishSnapshot) -> Vec<ConflictInfo> {
     let mut conflicts = Vec::new();
     conflicts.extend(config_cross_stage(snapshot));
