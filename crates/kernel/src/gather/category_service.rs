@@ -76,7 +76,10 @@ impl CategoryService {
         // Check cache first
         if let Some(category) = self
             .metrics
-            .cache_lookup(CacheName::Category, self.category_cache.get(id))
+            .cache_lookup(
+                CacheName::Category,
+                self.category_cache.get(&Self::tag_cache_key(id)),
+            )
         {
             return Ok(Some(category));
         }
@@ -86,7 +89,8 @@ impl CategoryService {
 
         // Cache if found
         if let Some(ref c) = category {
-            self.category_cache.insert(id.to_string(), c.clone());
+            self.category_cache
+                .insert(Self::tag_cache_key(id), c.clone());
         }
 
         Ok(category)
@@ -122,7 +126,12 @@ impl CategoryService {
     ) -> Result<Option<Category>> {
         let category = Category::update(&self.pool, id, input).await?;
         if let Some(ref c) = category {
-            self.category_cache.insert(id.to_string(), c.clone());
+            if crate::tenant_scope::tenant().is_some() {
+                // Every blog holds its own copy of a shared vocabulary.
+                self.category_cache.invalidate_all();
+            }
+            self.category_cache
+                .insert(Self::tag_cache_key(id), c.clone());
             bump(CacheKind::Categories);
             crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit(
@@ -140,8 +149,13 @@ impl CategoryService {
     pub async fn delete_category(&self, id: &str) -> Result<bool> {
         let deleted = Category::delete(&self.pool, id).await?;
         if deleted {
-            self.category_cache.invalidate(id);
-            self.tag_cache.invalidate(id);
+            if crate::tenant_scope::tenant().is_some() {
+                self.category_cache.invalidate_all();
+                self.tag_cache.invalidate_all();
+            } else {
+                self.category_cache.invalidate(id);
+                self.tag_cache.invalidate(id);
+            }
             bump(CacheKind::Categories);
             crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
             self.audit("delete", "category", id, serde_json::json!({}))
@@ -164,7 +178,10 @@ impl CategoryService {
         // Check cache first
         if let Some(tags) = self
             .metrics
-            .cache_lookup(CacheName::CategoryTags, self.tag_cache.get(category_id))
+            .cache_lookup(
+                CacheName::CategoryTags,
+                self.tag_cache.get(&Self::tag_cache_key(category_id)),
+            )
         {
             return Ok(tags);
         }
@@ -173,7 +190,8 @@ impl CategoryService {
         let tags = Tag::list_by_category(&self.pool, category_id).await?;
 
         // Cache
-        self.tag_cache.insert(category_id.to_string(), tags.clone());
+        self.tag_cache
+            .insert(Self::tag_cache_key(category_id), tags.clone());
 
         Ok(tags)
     }
@@ -363,9 +381,26 @@ impl CategoryService {
     /// Invalidate a category's tag list, here and on every other server (which
     /// clear all their category caches). Call it after the write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
-        self.tag_cache.invalidate(category_id);
+        if crate::tenant_scope::tenant().is_some() {
+            // Each blog holds its own copy of a shared vocabulary's list.
+            self.tag_cache.invalidate_all();
+        } else {
+            self.tag_cache.invalidate(category_id);
+        }
         bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    }
+
+    /// The category and tag list cache key of `category_id`: the vocabulary
+    /// alone outside a `host` request, as before, and the request's blog with
+    /// it inside one, since each blog sees only its own and the network's
+    /// vocabularies, and only its own tags of a shared one (hosted tenancy
+    /// part 2).
+    fn tag_cache_key(category_id: &str) -> String {
+        match crate::tenant_scope::tenant() {
+            Some(tenant) => format!("{tenant}/{category_id}"),
+            None => category_id.to_string(),
+        }
     }
 
     /// Clear all caches, here and on every other server.

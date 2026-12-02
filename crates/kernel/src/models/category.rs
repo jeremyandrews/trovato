@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 /// A category (collection of tags).
@@ -147,10 +147,13 @@ pub struct UpdateTag {
 impl Category {
     /// Find a category by ID.
     pub async fn find_by_id(pool: &PgPool, id: &str) -> Result<Option<Self>> {
-        let category = sqlx::query_as::<_, Self>(
+        // Another blog's vocabulary does not exist here; the network's are
+        // every blog's.
+        let category = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
-             FROM category WHERE id = $1",
-        )
+             FROM category WHERE id = $1{}",
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -161,10 +164,11 @@ impl Category {
 
     /// List all categories ordered by weight.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
-        let categories = sqlx::query_as::<_, Self>(
+        let categories = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
-             FROM category ORDER BY weight, label",
-        )
+             FROM category WHERE 1=1{} ORDER BY weight, label",
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
         .fetch_all(pool)
         .await
         .context("failed to list categories")?;
@@ -176,8 +180,8 @@ impl Category {
     pub async fn create(pool: &PgPool, input: CreateCategory) -> Result<Self> {
         sqlx::query(
             r#"
-            INSERT INTO category (id, label, description, hierarchy, weight)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO category (id, label, description, hierarchy, weight, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(&input.id)
@@ -185,6 +189,7 @@ impl Category {
         .bind(&input.description)
         .bind(input.hierarchy.unwrap_or(0))
         .bind(input.weight.unwrap_or(0))
+        .bind(crate::tenant_scope::write_tenant())
         .execute(pool)
         .await
         .context("failed to create category")?;
@@ -205,13 +210,14 @@ impl Category {
         let hierarchy = input.hierarchy.unwrap_or(current.hierarchy);
         let weight = input.weight.unwrap_or(current.weight);
 
-        sqlx::query(
+        sqlx::query(AssertSqlSafe(format!(
             r#"
             UPDATE category
             SET label = $1, description = $2, hierarchy = $3, weight = $4
-            WHERE id = $5
+            WHERE id = $5{}
             "#,
-        )
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(&label)
         .bind(&description)
         .bind(hierarchy)
@@ -226,8 +232,11 @@ impl Category {
 
     /// Delete a category (cascades to tags).
     pub async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM category WHERE id = $1")
-            .bind(id)
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM category WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
             .execute(pool)
             .await
             .context("failed to delete category")?;
@@ -237,10 +246,11 @@ impl Category {
 
     /// Every distinct `(owner_type, owner_id)` that owns a vocabulary.
     pub async fn owners(pool: &PgPool) -> Result<Vec<(String, String)>> {
-        sqlx::query_as::<_, (String, String)>(
+        sqlx::query_as::<_, (String, String)>(AssertSqlSafe(format!(
             "SELECT DISTINCT owner_type, owner_id FROM category \
-             WHERE owner_type IS NOT NULL AND owner_id IS NOT NULL",
-        )
+             WHERE owner_type IS NOT NULL AND owner_id IS NOT NULL{}",
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
         .fetch_all(pool)
         .await
         .context("failed to list vocabulary owners")
@@ -253,14 +263,15 @@ impl Category {
         owner_types: &[String],
         owner_ids: &[String],
     ) -> Result<Vec<Self>> {
-        sqlx::query_as::<_, Self>(
+        sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
              FROM category \
-             WHERE owner_type IS NULL \
+             WHERE (owner_type IS NULL \
                 OR (owner_type, owner_id) IN \
-                   (SELECT * FROM unnest($1::text[], $2::text[])) \
+                   (SELECT * FROM unnest($1::text[], $2::text[]))){} \
              ORDER BY weight, label",
-        )
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
         .bind(owner_types)
         .bind(owner_ids)
         .fetch_all(pool)
@@ -270,10 +281,11 @@ impl Category {
 
     /// Every vocabulary `owner_type` / `owner_id` owns, ordered by weight.
     pub async fn list_owned(pool: &PgPool, owner_type: &str, owner_id: &str) -> Result<Vec<Self>> {
-        sqlx::query_as::<_, Self>(
+        sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
-             FROM category WHERE owner_type = $1 AND owner_id = $2 ORDER BY weight, label",
-        )
+             FROM category WHERE owner_type = $1 AND owner_id = $2{} ORDER BY weight, label",
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
         .bind(owner_type)
         .bind(owner_id)
         .fetch_all(pool)
@@ -284,7 +296,10 @@ impl Category {
     /// Give a vocabulary an owner, or make it site-wide with `None`.
     pub async fn set_owner(pool: &PgPool, id: &str, owner: Option<(&str, &str)>) -> Result<()> {
         let (owner_type, owner_id) = owner.unzip();
-        sqlx::query("UPDATE category SET owner_type = $1, owner_id = $2 WHERE id = $3")
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE category SET owner_type = $1, owner_id = $2 WHERE id = $3{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
             .bind(owner_type)
             .bind(owner_id)
             .bind(id)
@@ -297,7 +312,10 @@ impl Category {
     /// Check if a category exists.
     pub async fn exists(pool: &PgPool, id: &str) -> Result<bool> {
         let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM category WHERE id = $1)")
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM category WHERE id = $1{})",
+                crate::tenant_scope::sql_filter_shared("tenant_id")
+            )))
                 .bind(id)
                 .fetch_one(pool)
                 .await
@@ -308,6 +326,19 @@ impl Category {
 }
 
 impl Tag {
+    /// Which tags the current request's blog sees, as an `AND` condition on
+    /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags,
+    /// and the workflow stages (tags of the `stages` category), which every
+    /// blog shares (hosted tenancy part 2). Empty outside a `host` request.
+    fn sql_filter(prefix: &str) -> String {
+        match crate::tenant_scope::tenant() {
+            Some(tenant) => format!(
+                " AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}category_id = 'stages')"
+            ),
+            None => String::new(),
+        }
+    }
+
     /// A slug for `label` that no tag of `category_id` has yet, or `None` when
     /// the label slugifies to nothing. One query for the taken slugs.
     async fn free_slug(
@@ -343,9 +374,11 @@ impl Tag {
 
     /// Find a tag by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let tag = sqlx::query_as::<_, Self>(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE id = $1",
-        )
+        // Another blog's tag does not exist in this request's blog.
+        let tag = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
+            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE id = $1{}",
+            Self::sql_filter("")
+        )))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -360,10 +393,11 @@ impl Tag {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        sqlx::query_as::<_, Self>(
+        sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, category_id, label, description, slug, weight, created, changed \
-             FROM category_tag WHERE id = ANY($1)",
-        )
+             FROM category_tag WHERE id = ANY($1){}",
+            Self::sql_filter("")
+        )))
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -378,10 +412,11 @@ impl Tag {
         category_id: &str,
         slug: &str,
     ) -> Result<Option<Self>> {
-        let tag = sqlx::query_as::<_, Self>(
+        let tag = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, category_id, label, description, slug, weight, created, changed \
-             FROM category_tag WHERE category_id = $1 AND slug = $2",
-        )
+             FROM category_tag WHERE category_id = $1 AND slug = $2{}",
+            Self::sql_filter("")
+        )))
         .bind(category_id)
         .bind(slug)
         .fetch_optional(pool)
@@ -393,9 +428,10 @@ impl Tag {
 
     /// List all tags in a category ordered by weight.
     pub async fn list_by_category(pool: &PgPool, category_id: &str) -> Result<Vec<Self>> {
-        let tags = sqlx::query_as::<_, Self>(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE category_id = $1 ORDER BY weight, label",
-        )
+        let tags = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
+            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE category_id = $1{} ORDER BY weight, label",
+            Self::sql_filter("")
+        )))
         .bind(category_id)
         .fetch_all(pool)
         .await
@@ -426,7 +462,7 @@ impl Tag {
             depth: i32,
         }
 
-        let rows = sqlx::query_as::<_, Row>(
+        let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
             r#"
             WITH RECURSIVE tree AS (
                 -- Base case: root tags (parent_id IS NULL) or flat tags (no
@@ -439,7 +475,7 @@ impl Tag {
                        ARRAY[lpad((t.weight::int + 32768)::text, 5, '0') || t.label] AS sort_path
                 FROM category_tag t
                 LEFT JOIN category_tag_hierarchy h ON t.id = h.tag_id
-                WHERE t.category_id = $1 AND h.parent_id IS NULL
+                WHERE t.category_id = $1 AND h.parent_id IS NULL{tenant}
 
                 UNION ALL
 
@@ -450,7 +486,7 @@ impl Tag {
                 FROM category_tag t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
                 INNER JOIN tree tr ON h.parent_id = tr.id
-                WHERE t.category_id = $1
+                WHERE t.category_id = $1{tenant}
             ),
             primary_occ AS (
                 -- For DAGs: keep each tag once at its shallowest (first) path.
@@ -462,7 +498,8 @@ impl Tag {
             FROM primary_occ
             ORDER BY sort_path
             "#,
-        )
+            tenant = Self::sql_filter("t.")
+        )))
         .bind(category_id)
         .fetch_all(pool)
         .await
@@ -507,8 +544,8 @@ impl Tag {
         // Insert tag
         sqlx::query(
             r#"
-            INSERT INTO category_tag (id, category_id, label, description, slug, weight, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            INSERT INTO category_tag (id, category_id, label, description, slug, weight, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(id)
@@ -519,6 +556,7 @@ impl Tag {
         .bind(input.weight.unwrap_or(0))
         .bind(now)
         .bind(now)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&mut *tx)
         .await
         .context("failed to insert tag")?;
@@ -528,7 +566,8 @@ impl Tag {
             if parent_ids.is_empty() {
                 // Root tag - insert with NULL parent
                 sqlx::query(
-                    "INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, NULL)",
+                    "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1",
                 )
                 .bind(id)
                 .execute(&mut *tx)
@@ -538,7 +577,9 @@ impl Tag {
                 // Insert parent relationships
                 for parent_id in parent_ids {
                     sqlx::query(
-                        "INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, $2)",
+                        "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT t.id, p.id, t.tenant_id FROM category_tag t \
+                     JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1",
                     )
                     .bind(id)
                     .bind(parent_id)
@@ -549,7 +590,8 @@ impl Tag {
             }
         } else {
             // No parents specified - make it a root tag
-            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, NULL)")
+            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await
@@ -581,13 +623,14 @@ impl Tag {
         };
         let weight = input.weight.unwrap_or(current.weight);
 
-        sqlx::query(
+        sqlx::query(AssertSqlSafe(format!(
             r#"
             UPDATE category_tag
             SET label = $1, description = $2, slug = $3, weight = $4, changed = $5
-            WHERE id = $6
+            WHERE id = $6{}
             "#,
-        )
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(&label)
         .bind(&description)
         .bind(&slug)
@@ -603,8 +646,11 @@ impl Tag {
 
     /// Delete a tag (cascades hierarchy).
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM category_tag WHERE id = $1")
-            .bind(id)
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM category_tag WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
             .execute(pool)
             .await
             .context("failed to delete tag")?;
@@ -614,15 +660,16 @@ impl Tag {
 
     /// Get direct parents of a tag.
     pub async fn get_parents(pool: &PgPool, id: Uuid) -> Result<Vec<Self>> {
-        let parents = sqlx::query_as::<_, Self>(
+        let parents = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             r#"
             SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed
             FROM category_tag t
             INNER JOIN category_tag_hierarchy h ON t.id = h.parent_id
-            WHERE h.tag_id = $1
+            WHERE h.tag_id = $1{}
             ORDER BY t.weight, t.label
             "#,
-        )
+            Self::sql_filter("t.")
+        )))
         .bind(id)
         .fetch_all(pool)
         .await
@@ -633,15 +680,16 @@ impl Tag {
 
     /// Get direct children of a tag.
     pub async fn get_children(pool: &PgPool, id: Uuid) -> Result<Vec<Self>> {
-        let children = sqlx::query_as::<_, Self>(
+        let children = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             r#"
             SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed
             FROM category_tag t
             INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
-            WHERE h.parent_id = $1
+            WHERE h.parent_id = $1{}
             ORDER BY t.weight, t.label
             "#,
-        )
+            Self::sql_filter("t.")
+        )))
         .bind(id)
         .fetch_all(pool)
         .await
@@ -652,15 +700,16 @@ impl Tag {
 
     /// Get root tags in a category (tags with no parents).
     pub async fn get_roots(pool: &PgPool, category_id: &str) -> Result<Vec<Self>> {
-        let roots = sqlx::query_as::<_, Self>(
+        let roots = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             r#"
             SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed
             FROM category_tag t
             INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
-            WHERE t.category_id = $1 AND h.parent_id IS NULL
+            WHERE t.category_id = $1 AND h.parent_id IS NULL{}
             ORDER BY t.weight, t.label
             "#,
-        )
+            Self::sql_filter("t.")
+        )))
         .bind(category_id)
         .fetch_all(pool)
         .await
@@ -705,14 +754,14 @@ impl Tag {
             return Ok(ancestors);
         }
 
-        let rows = sqlx::query_as::<_, AncestorRow>(
+        let rows = sqlx::query_as::<_, AncestorRow>(AssertSqlSafe(format!(
             r#"
             WITH RECURSIVE ancestors AS (
                 -- Base case: direct parents of each tag in the set
                 SELECT h.tag_id AS origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, 1 as depth
                 FROM category_tag t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.parent_id
-                WHERE h.tag_id = ANY($1) AND h.parent_id IS NOT NULL
+                WHERE h.tag_id = ANY($1) AND h.parent_id IS NOT NULL{tenant}
 
                 UNION ALL
 
@@ -721,13 +770,14 @@ impl Tag {
                 FROM category_tag t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.parent_id
                 INNER JOIN ancestors a ON h.tag_id = a.id
-                WHERE h.parent_id IS NOT NULL
+                WHERE h.parent_id IS NOT NULL{tenant}
             )
             SELECT DISTINCT origin, id, category_id, label, description, slug, weight, created, changed, depth
             FROM ancestors
             ORDER BY origin, depth DESC, weight, label
             "#,
-        )
+            tenant = Self::sql_filter("t.")
+        )))
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -766,14 +816,14 @@ impl Tag {
             depth: i32,
         }
 
-        let rows = sqlx::query_as::<_, DescendantRow>(
+        let rows = sqlx::query_as::<_, DescendantRow>(AssertSqlSafe(format!(
             r#"
             WITH RECURSIVE descendants AS (
                 -- Base case: direct children
                 SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, 1 as depth
                 FROM category_tag t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
-                WHERE h.parent_id = $1
+                WHERE h.parent_id = $1{tenant}
 
                 UNION ALL
 
@@ -781,13 +831,14 @@ impl Tag {
                 SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, d.depth + 1
                 FROM category_tag t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
-                INNER JOIN descendants d ON h.parent_id = d.id
+                INNER JOIN descendants d ON h.parent_id = d.id{tenant}
             )
             SELECT DISTINCT id, category_id, label, description, slug, weight, created, changed, depth
             FROM descendants
             ORDER BY depth, weight, label
             "#,
-        )
+            tenant = Self::sql_filter("t.")
+        )))
         .bind(id)
         .fetch_all(pool)
         .await
@@ -851,7 +902,8 @@ impl Tag {
         // Insert new hierarchy entries
         if parent_ids.is_empty() {
             // Root tag
-            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, NULL)")
+            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await
@@ -859,7 +911,9 @@ impl Tag {
         } else {
             for parent_id in parent_ids {
                 sqlx::query(
-                    "INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, $2)",
+                    "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT t.id, p.id, t.tenant_id FROM category_tag t \
+                     JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1",
                 )
                 .bind(id)
                 .bind(parent_id)
@@ -896,7 +950,9 @@ impl Tag {
 
         // Insert new parent
         sqlx::query(
-            "INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT t.id, p.id, t.tenant_id FROM category_tag t \
+                     JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1 ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(parent_id)
@@ -942,7 +998,8 @@ impl Tag {
         // If no parents remain, make it a root tag
         if !has_parents {
             sqlx::query(
-                "INSERT INTO category_tag_hierarchy (tag_id, parent_id) VALUES ($1, NULL) ON CONFLICT DO NOTHING",
+                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1 ON CONFLICT DO NOTHING",
             )
             .bind(id)
             .execute(&mut *tx)
@@ -967,7 +1024,10 @@ impl Tag {
     /// Count tags in a category.
     pub async fn count_by_category(pool: &PgPool, category_id: &str) -> Result<i64> {
         let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM category_tag WHERE category_id = $1")
+            sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM category_tag WHERE category_id = $1{}",
+                Self::sql_filter("")
+            )))
                 .bind(category_id)
                 .fetch_one(pool)
                 .await

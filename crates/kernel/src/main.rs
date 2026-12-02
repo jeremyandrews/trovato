@@ -52,6 +52,7 @@ mod stage;
 mod state;
 mod system_log;
 mod tap;
+mod tenant_scope;
 mod telemetry;
 mod theme;
 mod timer;
