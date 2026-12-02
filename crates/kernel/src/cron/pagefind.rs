@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -293,6 +293,22 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
     }
 }
 
+/// The candidate query of [`indexable_documents_for`]: published items on
+/// Live (`$1`), restricted to `$2` when it is not NULL, and to `group`, the
+/// anonymous visitor's group predicate, when there is one. Without one it is
+/// the statement this export ran before groups.
+fn candidate_sql(group: Option<&str>) -> String {
+    let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+    format!(
+        r#"
+        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
+               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
+        FROM item
+        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
+        "#
+    )
+}
+
 /// The items this index may carry, and the text each contributes.
 ///
 /// The index is a **static file any visitor downloads**, so it is built as the
@@ -312,7 +328,8 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
 /// item that survived the seam, and of those only the ones the item page shows
 /// a visitor ([`VISIBLE_COMMENTS_SQL`]).
 ///
-/// Six queries whatever the number of items: the candidates, the anonymous
+/// Six queries whatever the number of items (the group predicate for the
+/// anonymous visitor reads none): the candidates, the anonymous
 /// role's permissions, the search field configuration, the declared fields of
 /// every type, the visible comments of every visible item, and the URL aliases.
 /// Live published items are decided by the access fast path, which reads
@@ -354,26 +371,6 @@ pub async fn indexable_documents_for(
         .collect();
     let switches_for = |item_type: &str| switches.get(item_type).copied().unwrap_or_default();
 
-    // The coarse candidate set: published, live stage. Exactly what the seam is
-    // then asked about, rather than what it is trusted to have already been.
-    let candidates = sqlx::query_as::<_, Item>(
-        r#"
-        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
-               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
-        FROM item
-        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
-        "#,
-    )
-    .bind(LIVE_STAGE_ID)
-    .bind(ids)
-    .fetch_all(pool)
-    .await
-    .context("failed to query items for pagefind index")?;
-    let candidates: Vec<Item> = candidates
-        .into_iter()
-        .filter(|item| switches_for(&item.item_type).include)
-        .collect();
-
     // The anonymous visitor, with the anonymous role's real permission set — not
     // a bare `UserContext::anonymous()`, whose empty set would deny everything
     // and quietly publish an empty index.
@@ -382,6 +379,22 @@ pub async fn indexable_documents_for(
         .context("failed to read the anonymous role's permissions")?;
     let mut anonymous = UserContext::anonymous();
     anonymous.permissions = anon_permissions;
+
+    // The coarse candidate set: published, live stage, and what group rules
+    // let the anonymous visitor see (B298b), so a private group's item never
+    // reaches the static index's query. Exactly what the seam is then asked
+    // about, rather than what it is trusted to have already been.
+    let group = items.listing_group_sql(&anonymous, None).await;
+    let candidates = sqlx::query_as::<_, Item>(AssertSqlSafe(candidate_sql(group.as_deref())))
+        .bind(LIVE_STAGE_ID)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to query items for pagefind index")?;
+    let candidates: Vec<Item> = candidates
+        .into_iter()
+        .filter(|item| switches_for(&item.item_type).include)
+        .collect();
 
     let page_size = candidates.len();
     let visible = items

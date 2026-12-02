@@ -159,10 +159,33 @@ fn render_url_entry(
     entry
 }
 
-/// Generate sitemap.xml listing all published live-stage items.
+/// The sitemap's item query: published Live items (`$1`), newest change
+/// first, restricted by `group`, the anonymous visitor's group predicate,
+/// when there is one. Without one it is the statement the sitemap ran before
+/// groups.
+fn sitemap_items_sql(group: Option<&str>) -> String {
+    match group {
+        None => {
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
+                .to_string()
+        }
+        Some(g) => format!(
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND {g} \
+             ORDER BY changed DESC"
+        ),
+    }
+}
+
+/// Generate sitemap.xml listing the published live-stage items an anonymous
+/// visitor may view as far as group rules go (B298b): a private group's
+/// content, or content its group shows only to members, is not listed.
 async fn sitemap_xml(State(state): State<AppState>) -> Response {
+    let anonymous = crate::routes::helpers::anonymous_user_context(&state).await;
+    let group = state.items().listing_group_sql(&anonymous, None).await;
     let items = match sqlx::query_as::<_, SitemapRow>(
-        "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC",
+        // A fixed statement and the group predicate, whose names the query
+        // builder escaped: no request input reaches the text.
+        sqlx::AssertSqlSafe(sitemap_items_sql(group.as_deref())),
     )
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())

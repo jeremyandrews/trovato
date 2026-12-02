@@ -141,6 +141,11 @@ pub struct SearchVisibility {
     /// `check_access` show them their own unpublished items — `None`
     /// otherwise, including for an anonymous visitor.
     pub own_unpublished_author: Option<Uuid>,
+    /// Group rules (B298b): the predicate the item check's group step
+    /// answers with, for this viewer, inside both statements. `None` when
+    /// the site has no group types or the viewer bypasses them: the
+    /// statements are then exactly what they were before groups.
+    pub group: Option<crate::group::GroupPredicate>,
 }
 
 impl SearchVisibility {
@@ -149,7 +154,30 @@ impl SearchVisibility {
     /// unpublished items (bound in every shape, read only by the one that
     /// needs it). Three fixed strings, so Postgres plans each shape on its
     /// own instead of one plan with an `OR` that never prunes.
-    fn predicate(&self) -> &'static str {
+    fn predicate(&self) -> String {
+        let site = self.site_predicate();
+        let Some(group) = &self.group else {
+            return site.to_string();
+        };
+        // A governed row is decided by the group rule alone, as the item
+        // check decides it, so a group that grants this viewer an
+        // unpublished item is not hidden by the status rule; an ungoverned
+        // row by the status rule alone.
+        let status = if self.own_unpublished_author.is_some() {
+            "status = 1 OR author_id = $3"
+        } else {
+            "status = 1"
+        };
+        format!(
+            "search_vector @@ to_tsquery('english', $1) \
+             AND {} AND stage_id = ANY($2)",
+            group.with_site_rule(status)
+        )
+    }
+
+    /// The statement's `WHERE` without group rules: one of three fixed
+    /// strings, unchanged since B248.
+    fn site_predicate(&self) -> &'static str {
         if self.admin_bypass {
             "search_vector @@ to_tsquery('english', $1) \
              AND stage_id = ANY($2)"
@@ -173,6 +201,7 @@ impl SearchVisibility {
             admin_bypass: false,
             stage_ids: stage_ids.into(),
             own_unpublished_author: None,
+            group: None,
         }
     }
 }
@@ -537,9 +566,11 @@ impl SearchService {
         // viewer's `SearchVisibility`: the count and the page cannot disagree
         // about which rows match, because they are the same `WHERE`.
         let predicate = visibility.predicate();
+        let predicate = predicate.as_str();
 
         let (total, terms): (i64, i32) = sqlx::query_as(
-            // Built from compile-time constants only: no input in the text.
+            // Built from compile-time constants and the group predicate,
+            // whose names and ids the query builder escaped: no raw input.
             AssertSqlSafe(format!(
                 r#"
                 SELECT COUNT(*), numnode(to_tsquery('english', $1))
@@ -560,7 +591,8 @@ impl SearchService {
         // highlighted with fixed markers that [`snippet::render`] escapes and
         // turns into `<mark>` (B123).
         let results = sqlx::query_as::<_, SearchResultRow>(
-            // Built from compile-time constants only: no input in the text.
+            // Built from compile-time constants and the group predicate,
+            // whose names and ids the query builder escaped: no raw input.
             AssertSqlSafe(format!(
                 r#"
                 SELECT

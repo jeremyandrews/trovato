@@ -2086,6 +2086,18 @@ impl ItemService {
         if deleted {
             // Invalidate cache
             self.invalidate(id);
+            // A group item takes its memberships with it (the delete
+            // trigger): the grants computed with its type are dropped
+            // (B298b).
+            if self
+                .inner
+                .groups
+                .types()
+                .await
+                .is_ok_and(|set| set.get(&item.item_type).is_some())
+            {
+                self.inner.groups.forget_type(&item.item_type).await;
+            }
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
                 .await;
@@ -2538,6 +2550,7 @@ impl ItemService {
                 admin_bypass: true,
                 stage_ids: requested_stage_ids.to_vec(),
                 own_unpublished_author: None,
+                group: None,
             };
         }
 
@@ -2572,10 +2585,16 @@ impl ItemService {
                 .any(|p| viewer.has_permission(p)))
         .then_some(viewer.id);
 
+        // Group rules (B298b) inside both statements, so a grouped item the
+        // viewer may not see is neither shown nor counted, and one a group
+        // grants them unpublished is found.
+        let group = self.listing_group_predicate(viewer, None).await;
+
         SearchVisibility {
             admin_bypass: false,
             stage_ids,
             own_unpublished_author,
+            group,
         }
     }
 
@@ -2607,6 +2626,44 @@ impl ItemService {
     /// The group access rule source (B298a) this service checks with.
     pub fn group_rules(&self) -> &crate::group::GroupRules {
         &self.inner.groups
+    }
+
+    /// The group predicate for `user` viewing a listing of `item_types`
+    /// (`None` meaning every type), for a listing that runs plain SQL over
+    /// the `item` table (B298b): `None` when group rules cannot affect it
+    /// (no group types, none governing those types, or the viewer bypasses
+    /// them), so that listing's SQL is what it was. When the rules cannot be
+    /// read the answer is a predicate that admits nothing grouped or not:
+    /// a listing fails closed, as the item check does.
+    pub async fn listing_group_predicate(
+        &self,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<crate::group::GroupPredicate> {
+        match self
+            .inner
+            .groups
+            .predicate_expr("view", user, item_types)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(error = %e, "group rules could not be read; the listing shows nothing");
+                Some(crate::group::GroupPredicate::nothing())
+            }
+        }
+    }
+
+    /// [`Self::listing_group_predicate`] as one SQL string, for a listing
+    /// with no status rule of its own beyond published rows.
+    pub async fn listing_group_sql(
+        &self,
+        user: &UserContext,
+        item_types: Option<&[String]>,
+    ) -> Option<String> {
+        self.listing_group_predicate(user, item_types)
+            .await
+            .map(|p| p.to_sql())
     }
 
     /// Whether group rules can affect any check `user` makes on this site
@@ -3478,6 +3535,7 @@ impl ItemService {
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
+        group: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Item>, i64)> {
@@ -3486,22 +3544,38 @@ impl ItemService {
             item_type,
             status,
             author_id,
+            group,
             limit,
             offset,
         )
         .await?;
-        let total = Item::count_filtered(&self.inner.pool, item_type, status, author_id).await?;
+        let total =
+            Item::count_filtered(&self.inner.pool, item_type, status, author_id, group).await?;
         Ok((items, total))
+    }
+
+    /// The items of `item_type`, published only unless `all_statuses`,
+    /// restricted by `group` (see [`Self::listing_group_sql`]): the REST
+    /// list of one type, before the caller's access check.
+    pub async fn list_of_type(
+        &self,
+        item_type: &str,
+        all_statuses: bool,
+        group: Option<&str>,
+    ) -> Result<Vec<Item>> {
+        Item::list_of_type(&self.inner.pool, item_type, all_statuses, group).await
     }
 
     /// Published items of `item_type` whose title starts with `prefix`
     /// (case-insensitive, `%` and `_` taken literally), by title, at most
-    /// `limit`: the candidates an autocomplete shows, before the caller's
-    /// access decides which of them it may (see [`Self::filter_page_for_view`]).
+    /// `limit`, restricted by `group` (see [`Self::listing_group_sql`]): the
+    /// candidates an autocomplete shows, before the caller's access decides
+    /// which of them it may (see [`Self::filter_page_for_view`]).
     pub async fn title_prefix_candidates(
         &self,
         item_type: &str,
         prefix: &str,
+        group: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Item>> {
         let pattern = format!(
@@ -3511,11 +3585,12 @@ impl ItemService {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        sqlx::query_as::<_, Item>(
+        let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+        sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1 ORDER BY title LIMIT $3",
-        )
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group} ORDER BY title LIMIT $3"
+        )))
         .bind(item_type)
         .bind(&pattern)
         .bind(limit)

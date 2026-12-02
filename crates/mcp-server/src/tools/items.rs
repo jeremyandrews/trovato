@@ -90,12 +90,20 @@ pub async fn list_items(
         Some(params.status.unwrap_or(1).max(1))
     };
 
+    // Grouped items the caller may not see are left out by the query, and
+    // from its total (B298b).
+    let queried_types = params.content_type.clone().map(|t| vec![t]);
+    let group = state
+        .items()
+        .listing_group_sql(user_ctx, queried_types.as_deref())
+        .await;
     let (items, total) = state
         .items()
         .list_filtered(
             params.content_type.as_deref(),
             status,
             author_id,
+            group.as_deref(),
             window.per_page,
             window.offset,
         )
