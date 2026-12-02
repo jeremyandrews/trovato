@@ -281,12 +281,16 @@ How each one measures:
 
 - **Target** sums each test's own time (`pass-N.tests`, libtest's
   `--report-time`) over both passes. That counts a test added to a target
-  even when it runs beside the others and the target's wall time hardly
-  moves: three 20 s tests added to `cron_scheduler_test` raised its wall time
-  from 41 to 51 s and its test time by 120 s. Four tests run at once and a
-  test is charged its lock waits, so test time is larger than wall time
-  (`field_index_test`: 435 s of test time in 126 s), and the budget is set
-  from it, 150 s. What the shard pays in wall time is the shard gate's.
+  even when it runs beside the others: three 20 s tests added to
+  `timer_test` (B425's throwaway run 46920724243) took it from about 98 to
+  217 s of test time, and failed, though its wall time went only from about
+  27 to 56 s. Four tests run at once and a test is charged its lock waits, so
+  test time is larger than wall time (`field_index_test`: 435 s of test time
+  in 126 s), and the budget is set from it, 150 s. One limit: in a target
+  whose tests already queue on one lock, a new test that does not take the
+  lock mostly replaces waiting (the same three tests in `cron_scheduler_test`
+  added 24 s of test time and 10 s of wall time), which is also about all it
+  costs the shard. What the shard pays in wall time is the shard gate's.
 - **Shard** adds `pass-1.time` and `pass-2.time`, which
   `scripts/ci-test-shard.sh` writes (`PASS_TIME_FILE`): the first pass
   builds and links the shard's test binaries and runs them, the second runs
