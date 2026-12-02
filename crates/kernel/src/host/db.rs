@@ -1552,14 +1552,14 @@ mod tests {
         }
     }
 
-    /// The one shipped statement this change does stop. `trovato_ai` reads its
-    /// field rules from `site_config`, which holds the SMTP password, so the
-    /// table is on the protected floor and the read is refused. The plugin
-    /// already handles the error (it logs the code and returns no rules), and
-    /// the query was already failing for its own reason: it filters on a column
-    /// named `name` and the column is `key`.
+    /// A raw read of `site_config` stays refused. The table holds the SMTP
+    /// password and other secrets, so it is on the protected floor. This was
+    /// once the statement `trovato_ai` sent for its field rules (B374 moved
+    /// that read to the `variables` host interface, which is the supported way
+    /// for a plugin to read its own configuration); no shipped plugin sends it
+    /// now, and none may.
     #[test]
-    fn the_trovato_ai_site_config_read_is_refused_and_this_is_deliberate() {
+    fn a_raw_read_of_site_config_is_refused() {
         assert!(matches!(
             sql_guard::check_query_raw("SELECT value FROM site_config WHERE name = $1"),
             Err(sql_guard::RawSqlReject::ProtectedTable(_))

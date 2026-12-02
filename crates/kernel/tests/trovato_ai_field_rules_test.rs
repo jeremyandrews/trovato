@@ -102,14 +102,13 @@ fn a_stored_field_rule_is_applied_on_item_save() {
         .await
         .unwrap();
 
-        let settings = serde_json::json!({"fields": [
-            {"field_name": "field_body", "label": "Body",
-             "field_type": {"Text": {"max_length": null}}, "required": false,
-             "cardinality": 1, "settings": {}},
-            {"field_name": "field_summary", "label": "Summary",
-             "field_type": {"Text": {"max_length": null}}, "required": false,
-             "cardinality": 1, "settings": {}},
-        ]});
+        use trovato_sdk::types::{FieldDefinition, FieldType};
+        let fields = vec![
+            FieldDefinition::new("field_body", FieldType::Text { max_length: None }).label("Body"),
+            FieldDefinition::new("field_summary", FieldType::Text { max_length: None })
+                .label("Summary"),
+        ];
+        let settings = serde_json::json!({"fields": serde_json::to_value(&fields).unwrap()});
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings)
              VALUES ($1, 'B374 note', 'test', true, 'Title', 'core', $2)
@@ -156,7 +155,11 @@ fn a_stored_field_rule_is_applied_on_item_save() {
         let admin_id = common::user_id_of(app, &name).await;
         let admin = UserContext::administrator(
             admin_id,
-            vec!["administer site".to_string(), "use ai".to_string()],
+            vec![
+                "administer site".to_string(),
+                "use ai".to_string(),
+                "use ai chat".to_string(),
+            ],
         );
         let created = items
             .create(

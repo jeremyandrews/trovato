@@ -19,7 +19,7 @@ use trovato_sdk::prelude::*;
 
 /// Configuration for an AI field rule that fires on item save.
 ///
-/// Rules are stored in `site_config` under key `trovato_ai.field_rules`
+/// Rules are stored as the plugin variable `field_rules` (`plugin.trovato_ai.field_rules`)
 /// as a JSON array. The admin UI writes them; this plugin reads them at
 /// presave time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,17 +58,11 @@ fn default_behavior() -> String {
     "fill_if_empty".to_string()
 }
 
-/// Wrapper for the site_config JSON value containing rules.
+/// Wrapper for the stored `field_rules` value: `{"rules": [...]}`.
 #[derive(Debug, Deserialize)]
 struct FieldRulesConfig {
     #[serde(default)]
     rules: Vec<FieldRule>,
-}
-
-/// Row returned from `site_config` query.
-#[derive(Debug, Deserialize)]
-struct SiteConfigRow {
-    value: serde_json::Value,
 }
 
 /// Presave input from the kernel.
@@ -117,44 +111,55 @@ pub fn tap_menu() -> Vec<MenuDefinition> {
 
 // ---- Field Rules (tap_item_presave) ----
 
-/// Load field rules from site_config.
+/// Load field rules from the plugin variable `field_rules`.
+///
+/// The variable is stored by the kernel as `plugin.trovato_ai.field_rules`
+/// (the key `variable.plugin.trovato_ai.field_rules.yml` imports into). Unset
+/// or empty means no rules.
 fn load_field_rules() -> Vec<FieldRule> {
-    let rows_json = match host::query_raw(
-        "SELECT value FROM site_config WHERE name = $1",
-        &[serde_json::json!("trovato_ai.field_rules")],
-    ) {
-        Ok(json) => json,
+    let raw = match host::variables_get("field_rules", "") {
+        Ok(v) => v,
         Err(code) => {
             host::log(
-                "debug",
+                "warn",
                 "trovato_ai",
-                &format!("field rules query returned error code {code}"),
+                &format!("reading the field_rules variable failed with error code {code}"),
+            );
+            return Vec::new();
+        }
+    };
+    parse_field_rules(&raw)
+}
+
+/// Parse a stored `field_rules` value: `{"rules": [...]}` or a bare array.
+fn parse_field_rules(raw: &str) -> Vec<FieldRule> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let value: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            host::log(
+                "warn",
+                "trovato_ai",
+                &format!("failed to parse the field_rules variable as JSON: {e}"),
             );
             return Vec::new();
         }
     };
 
-    let rows: Vec<SiteConfigRow> = match serde_json::from_str(&rows_json) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-
-    let Some(row) = rows.first() else {
-        return Vec::new();
-    };
-
     // Try parsing as {rules: [...]} first, then as a plain array
-    if let Ok(config) = serde_json::from_value::<FieldRulesConfig>(row.value.clone()) {
+    if let Ok(config) = serde_json::from_value::<FieldRulesConfig>(value.clone()) {
         return config.rules;
     }
-    if let Ok(rules) = serde_json::from_value::<Vec<FieldRule>>(row.value.clone()) {
+    if let Ok(rules) = serde_json::from_value::<Vec<FieldRule>>(value) {
         return rules;
     }
 
     host::log(
         "warn",
         "trovato_ai",
-        "failed to parse field rules from site_config",
+        "failed to parse field rules from the field_rules variable",
     );
     Vec::new()
 }
@@ -187,19 +192,19 @@ fn field_has_value(fields: &HashMap<String, serde_json::Value>, name: &str) -> b
 
 /// Process AI field rules before an item is saved.
 ///
-/// Reads field rule configuration from site config, evaluates which
+/// Reads field rule configuration from the `field_rules` plugin variable, evaluates which
 /// rules apply to the current item type, and calls `ai_request()` to
 /// generate enriched content for target fields.
 ///
 /// Rules are evaluated in weight order (lower first). A rule's target
 /// can be a subsequent rule's source, enabling chaining.
 #[plugin_tap]
-pub fn tap_item_presave(input_json: String) -> String {
+pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
     if !host::current_user_has_permission("use ai") {
         return input_json;
     }
 
-    let mut input: PresaveInput = match serde_json::from_str(&input_json) {
+    let mut input: PresaveInput = match serde_json::from_value(input_json.clone()) {
         Ok(v) => v,
         Err(_) => return input_json,
     };
@@ -300,7 +305,7 @@ pub fn tap_item_presave(input_json: String) -> String {
         }
     }
 
-    serde_json::to_string(&input).unwrap_or(input_json)
+    serde_json::to_value(&input).unwrap_or(input_json)
 }
 
 // ---- Form Assist (tap_form_alter) ----
@@ -499,17 +504,29 @@ mod tests {
     }
 
     #[test]
+    fn field_rules_parse_in_both_shapes_and_empty_means_none() {
+        let rule = r#"{"item_type":"a","source_field":"s","target_field":"t","prompt":"p"}"#;
+        assert_eq!(
+            parse_field_rules(&format!(r#"{{"rules":[{rule}]}}"#)).len(),
+            1
+        );
+        assert_eq!(parse_field_rules(&format!("[{rule}]")).len(), 1);
+        assert!(parse_field_rules("").is_empty());
+        assert!(parse_field_rules("  ").is_empty());
+        assert!(parse_field_rules("not json").is_empty());
+        assert!(parse_field_rules(r#""a string""#).is_empty());
+    }
+
+    #[test]
     fn presave_returns_unchanged_without_rules() {
-        // Native stub query_raw returns "[]", so no rules will load
+        // The native stub variables_get returns the default, so no rules load
         let input = serde_json::json!({
             "item_type": "conference",
             "title": "Test",
             "fields": {"field_description": "A test conference"},
             "status": 1
         });
-        let input_str = serde_json::to_string(&input).unwrap();
-        let result = __inner_tap_item_presave(input_str);
-        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let parsed = __inner_tap_item_presave(input);
         assert_eq!(parsed["fields"]["field_description"], "A test conference");
     }
 

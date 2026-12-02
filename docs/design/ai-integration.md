@@ -159,29 +159,29 @@ The plugin implements taps that fire on standard content lifecycle events:
 
 Each of these is a **configurable rule** on a per-field or per-item-type basis. The admin configures which AI operations run on which fields, with what prompts, in what order. This is the "automator" concept, but expressed as tap configuration rather than a separate entity type.
 
-Configuration stored as site config:
+Configuration is stored as the `trovato_ai` plugin variable `field_rules`. The kernel keeps a plugin's variable under the namespaced site config key `plugin.trovato_ai.field_rules`, and the plugin reads it through the `variables` host interface (a plugin may not read `site_config` with raw SQL). The value is a JSON object with a `rules` list, or a bare list. An operator ships it in a config set as `variable.plugin.trovato_ai.field_rules.yml`, which `config import` reads (the importer splits a file name at its first dot, so everything after `variable.` is the key):
 
-```toml
-[[ai.field_rules]]
-item_type = "conference"
-field = "description"
-trigger = "on_change"      # only when field value changes
-operation = "chat"
-prompt = "Summarize this conference description in 2-3 sentences for a listing card."
-target_field = "summary"
-behavior = "fill_if_empty"  # or "always_update"
-weight = 10                 # ordering when multiple rules exist
-
-[[ai.field_rules]]
-item_type = "conference"
-field = "description"
-trigger = "on_change"
-operation = "chat"
-prompt = "Suggest up to 3 topic categories from this list: {categories}. Return only the category names, comma-separated."
-target_field = "topics"
-behavior = "suggest"        # presents suggestions in UI, doesn't auto-apply
-weight = 20
+```yaml
+key: plugin.trovato_ai.field_rules
+value:
+  rules:
+    - item_type: conference
+      source_field: field_description
+      target_field: field_summary
+      trigger: on_change         # only when field value changes
+      operation: chat
+      prompt: "Summarize this conference description in 2-3 sentences for a listing card: {field_description}"
+      behavior: fill_if_empty    # or "always_update"
+      weight: 10                 # ordering when multiple rules exist
+    - item_type: conference
+      source_field: field_description
+      target_field: field_topics
+      prompt: "Suggest up to 3 topic categories. Return only the category names, comma-separated: {field_description}"
+      behavior: suggest          # presents suggestions in UI, doesn't auto-apply
+      weight: 20
 ```
+
+A prompt names fields as `{field_name}`. An unset or empty variable means no rules; a value that does not parse is logged at warn and ignored.
 
 **`tap_item_view`** -- Inject AI-powered elements into the render tree:
 

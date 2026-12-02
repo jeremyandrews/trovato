@@ -127,6 +127,20 @@ the startup lines among them, are logged as before. A site that sets
 `RUST_LOG` itself sees no change. To log every request again, set
 `RUST_LOG=info,tower_http=debug,sqlx=warn`.
 
+### trovato_ai field rules now live under `plugin.trovato_ai.field_rules`
+
+Who: sites that enable `trovato_ai` and use its AI field rules. What changed:
+the plugin read its rules with raw SQL on `site_config`, which a plugin may not
+read, so no rule was ever applied. It now reads the plugin variable
+`field_rules`, stored under the site config key `plugin.trovato_ai.field_rules`
+(a config set file `variable.plugin.trovato_ai.field_rules.yml`). Migration
+`20261221000101_copy_trovato_ai_field_rules_to_plugin_variable` copies a row
+keyed `trovato_ai.field_rules`, if one exists, to the new key when the new key is
+unset, and leaves the old row in place. To check whether it affects you:
+`SELECT key FROM site_config WHERE key = 'trovato_ai.field_rules'`. A rule that
+was stored but never ran will start running on the next item save, so read the
+value before you upgrade. Rolling back leaves the copied row unused.
+
 ### Groups: four new tables, two triggers, and `bypass group access`
 
 Who: every site. What changed: migration `20261219000101_create_groups`
