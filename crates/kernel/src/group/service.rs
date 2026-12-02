@@ -48,6 +48,8 @@ pub enum GroupError {
     MemberLimit(u32),
     #[error("the anonymous user cannot be a member")]
     AnonymousMember,
+    #[error("user {0} does not exist")]
+    NoUser(Uuid),
     #[error("user {0} is not a member of the group")]
     NotMember(Uuid),
     #[error("'{0}' is not an individual role of this group type")]
@@ -560,8 +562,9 @@ impl GroupService {
     // -----------------------------------------------------------------------
 
     /// Make `user_id` a member of `group_id` in `state`, or change the state
-    /// of their membership. Refused for the anonymous user, and when it would
-    /// take the group's active members past the type's `max_members`.
+    /// of their membership. Refused for the anonymous user, for an id that is
+    /// not a user, and when it would take the group's active members past the
+    /// type's `max_members`.
     pub async fn add_member(
         &self,
         group_id: Uuid,
@@ -847,13 +850,18 @@ async fn insert_member(
     owner: Option<Uuid>,
     state: MemberState,
 ) -> Result<Uuid> {
-    // Hold the user's row until this commits, so deleting the user waits for
-    // the membership and its trigger then removes it with the user.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+    // A member is a user: `target_id` has no foreign key, and a membership
+    // naming no user would count toward `max_members` with nothing ever to
+    // remove it. Hold the user's row until this commits, so deleting the user
+    // waits for the membership and its trigger then removes it with the user.
+    let user: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
         .bind(user_id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("lock member user")?;
+    if user.is_none() {
+        return Err(GroupError::NoUser(user_id).into());
+    }
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO group_relationship \
