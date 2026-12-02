@@ -99,14 +99,7 @@ impl TapDispatcher {
                         output,
                     });
                 }
-                Err(e) => {
-                    error!(
-                        plugin = %handler.plugin.info.name,
-                        tap = %tap_name,
-                        error = %e,
-                        "tap invocation failed"
-                    );
-                }
+                Err(e) => log_tap_failure(&handler.plugin.info.name, tap_name, &e),
             }
         }
 
@@ -201,13 +194,8 @@ impl TapDispatcher {
                 DispatchOutcome::WallClockExceeded
             }
             Err(e) => {
-                error!(
-                    plugin = %plugin_name,
-                    tap = %tap_name,
-                    error = %e,
-                    "tap invocation failed"
-                );
-                DispatchOutcome::Failed
+                log_tap_failure(plugin_name, tap_name, &e);
+                DispatchOutcome::Failed(e.to_string())
             }
         }
     }
@@ -259,6 +247,14 @@ impl TapDispatcher {
     }
 }
 
+fn log_tap_failure(plugin: &str, tap: &str, error: &ExportCallError) {
+    if tap == "tap_queue_worker" {
+        debug!(plugin, tap, "queue worker failed");
+    } else {
+        error!(plugin, tap, %error, "tap invocation failed");
+    }
+}
+
 /// What became of one plugin dispatch, for a caller that must act on the
 /// difference rather than only on success.
 #[derive(Debug)]
@@ -273,7 +269,7 @@ pub enum DispatchOutcome {
     /// of that time waiting in host calls rather than computing.
     WallClockExceeded,
     /// Anything else: a trap, a memory-protocol violation, a missing export.
-    Failed,
+    Failed(String),
 }
 
 impl DispatchOutcome {
@@ -486,19 +482,25 @@ async fn call_export_in_store(
     };
 
     // Allocate input in WASM memory and call the function.
-    call_export_function(&instance, &mut store, func, input_json)
-        .await
-        .map_err(|e| {
-            // The epoch callback records CPU exhaustion as it interrupts, so
-            // the reason is known here rather than guessed from the clock.
-            if wallclock_exceeded.load(Ordering::Relaxed) {
-                ExportCallError::WallClockExceeded
-            } else if cpu_exhausted.load(Ordering::Relaxed) {
-                ExportCallError::CpuExhausted
-            } else {
-                ExportCallError::Failed(e)
-            }
-        })
+    call_export_function(
+        &instance,
+        &mut store,
+        func,
+        input_json,
+        export == "tap_queue_worker",
+    )
+    .await
+    .map_err(|e| {
+        // The epoch callback records CPU exhaustion as it interrupts, so
+        // the reason is known here rather than guessed from the clock.
+        if wallclock_exceeded.load(Ordering::Relaxed) {
+            ExportCallError::WallClockExceeded
+        } else if cpu_exhausted.load(Ordering::Relaxed) {
+            ExportCallError::CpuExhausted
+        } else {
+            ExportCallError::Failed(e)
+        }
+    })
 }
 
 /// Largest input a plugin built before B181 can receive.
@@ -528,6 +530,7 @@ async fn call_export_function(
     store: &mut Store<PluginState>,
     func: TypedFunc<(i32, i32), i64>,
     input_json: &str,
+    queue_worker: bool,
 ) -> Result<String> {
     let memory = instance
         .get_memory(&mut *store, "memory")
@@ -589,17 +592,24 @@ async fn call_export_function(
     let result = func
         .call_async(&mut *store, (input_offset, input_bytes.len() as i32))
         .await
-        .into_anyhow()
+        .map_err(|e| {
+            if queue_worker && let Some(trap) = e.downcast_ref::<wasmtime::Trap>() {
+                return anyhow::anyhow!("wasm trap: {trap}");
+            }
+            anyhow::anyhow!("{e:#}")
+        })
         .context("tap function call failed")?;
 
     // Decode result: high 32 bits = ptr, low 32 bits = len
     let output_ptr = (result >> 32) as i32;
     let output_len = (result & 0xFFFFFFFF) as i32;
 
-    if output_len < 0 {
+    let failed = output_len < 0;
+    if failed && !queue_worker {
         anyhow::bail!("tap returned error code: {output_len}");
     }
-    if output_len as usize > trovato_sdk::abi::PLUGIN_IO_MAX_BYTES {
+    let output_len = output_len.unsigned_abs() as usize;
+    if output_len > trovato_sdk::abi::PLUGIN_IO_MAX_BYTES {
         anyhow::bail!(
             "tap output too large: {output_len} bytes (limit {})",
             trovato_sdk::abi::PLUGIN_IO_MAX_BYTES
@@ -609,14 +619,23 @@ async fn call_export_function(
     // Read output from memory
     let output = {
         let data = memory.data(&*store);
-        let start = output_ptr as usize;
-        let end = start + output_len as usize;
+        let start = output_ptr as u32 as usize;
+        let end = start.saturating_add(output_len);
         if end > data.len() {
             anyhow::bail!("output out of bounds: {start}..{end}");
         }
         String::from_utf8(data[start..end].to_vec()).context("invalid UTF-8 in tap output")?
     };
 
+    if failed {
+        // The result macro frames the Display string verbatim, including quotes
+        // and newlines. Remove only its fixed framing to support compiled guests.
+        let reason = output
+            .strip_prefix(r#"{"error": ""#)
+            .and_then(|text| text.strip_suffix(r#""}"#))
+            .unwrap_or(&output);
+        anyhow::bail!("{reason}");
+    }
     Ok(output)
 }
 

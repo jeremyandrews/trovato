@@ -548,9 +548,8 @@ fn parse_queue_concurrency(output: &str) -> BTreeMap<String, usize> {
 /// concurrency actually executes in parallel.
 ///
 /// Success (`tap_queue_worker` returns) deletes the row. Failure (the worker
-/// traps or returns an error result, surfaced as `None` from
-/// `dispatch_to_plugin`) either reschedules with backoff or, at
-/// `max_attempts`, dead-letters the row with the last error preserved.
+/// traps or returns an error result) reschedules with backoff until
+/// `max_attempts`. A permanent error moves straight to the dead letter list.
 ///
 /// A guest the dispatcher reports was cut off at the epoch deadline is treated
 /// differently: it is dead-lettered at once, whatever `attempts` says. See
@@ -591,6 +590,36 @@ async fn run_queue_job(
         span.record("trovato.queue.outcome", o.as_str());
     }
     outcome
+}
+
+const WORKER_FAILURE: &str = "tap_queue_worker failed (trap or error result)";
+
+fn worker_failure(text: &str) -> (String, bool) {
+    let envelope = serde_json::from_str::<serde_json::Value>(text).ok();
+    let permanent_reason = envelope
+        .as_ref()
+        .filter(|value| value.get("permanent").and_then(|flag| flag.as_bool()) == Some(true))
+        .and_then(|value| value.get("reason")?.as_str());
+    let reason = permanent_reason.unwrap_or(text);
+    let mut bounded = String::new();
+    for ch in (if reason.is_empty() {
+        WORKER_FAILURE
+    } else {
+        reason
+    })
+    .chars()
+    {
+        let ch = if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            '�'
+        } else {
+            ch
+        };
+        if bounded.len() + ch.len_utf8() > 1024 {
+            break;
+        }
+        bounded.push(ch);
+    }
+    (bounded, permanent_reason.is_some())
 }
 
 async fn run_queue_job_inner(
@@ -643,9 +672,12 @@ async fn run_queue_job_inner(
         DispatchOutcome::WallClockExceeded => {
             mark_job_wallclock_exceeded(&pool, &job, &plugin_name).await
         }
-        DispatchOutcome::NoHandler | DispatchOutcome::Failed => {
-            let err = "tap_queue_worker failed (trap or error result)";
-            mark_job_failed(&pool, &job, &plugin_name, err).await
+        DispatchOutcome::NoHandler => {
+            mark_job_failed(&pool, &job, &plugin_name, WORKER_FAILURE).await
+        }
+        DispatchOutcome::Failed(text) => {
+            let (reason, permanent) = worker_failure(&text);
+            record_job_failure(&pool, &job, &plugin_name, &reason, permanent).await
         }
     };
 
@@ -776,8 +808,18 @@ async fn mark_job_failed(
     plugin_name: &str,
     err: &str,
 ) -> Result<JobOutcome> {
+    record_job_failure(pool, job, plugin_name, err, false).await
+}
+
+async fn record_job_failure(
+    pool: &PgPool,
+    job: &ClaimedJob,
+    plugin_name: &str,
+    err: &str,
+    permanent: bool,
+) -> Result<JobOutcome> {
     let now = chrono::Utc::now().timestamp();
-    if job.attempts >= job.max_attempts {
+    if permanent || job.attempts >= job.max_attempts {
         sqlx::query(
             r#"
             UPDATE plugin_queue
@@ -796,7 +838,8 @@ async fn mark_job_failed(
             plugin = %plugin_name,
             item_id = job.id,
             attempts = job.attempts,
-            "queue item dead-lettered at max attempts"
+            permanent,
+            "queue item dead-lettered"
         );
         Ok(JobOutcome::DeadLettered)
     } else {
@@ -1982,7 +2025,8 @@ impl CronService {
     /// terminal outcome:
     ///
     /// - success (`tap_queue_worker` returns): the item is deleted;
-    /// - failure (worker traps or returns an error result) with
+    /// - permanent worker error: the item is dead lettered immediately;
+    /// - retryable failure (worker trap or ordinary error result) with
     ///   `attempts < max_attempts`: the item is rescheduled with exponential
     ///   backoff (`next_attempt_at = now + backoff`);
     /// - failure at `attempts >= max_attempts`: the item is dead-lettered

@@ -12,6 +12,21 @@ pub mod types;
 
 pub use render::escape_html;
 
+/// Failure strings for a queue worker exported with [`plugin_tap_result`].
+pub struct QueueError;
+
+impl QueueError {
+    /// Record the reason and retry with the configured backoff.
+    pub fn retry(reason: impl Into<String>) -> String {
+        reason.into()
+    }
+
+    /// Send the job directly to the dead letter list with this reason.
+    pub fn permanent(reason: impl Into<String>) -> String {
+        serde_json::json!({"permanent": true, "reason": reason.into()}).to_string()
+    }
+}
+
 // Re-export proc macros
 pub use trovato_sdk_macros::{plugin_tap, plugin_tap_result};
 
