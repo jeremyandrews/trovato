@@ -4,11 +4,11 @@ A group gathers users and content: a team, a club, a project, a course. Its
 members get permissions inside it that the site does not give them
 elsewhere, and its content can be hidden from everyone who is not a member.
 
-This page covers the first part of groups (B298a): the schema, the roles and
-the one access rule. Joining, invitations, requests, the group pages and the
-admin screens come later (B298c); search, the REST lists and the sitemap
-honour group rules from B298b. Until then groups are managed through the
-kernel's `GroupService`.
+This page covers the first two parts of groups: the schema, the roles and
+the one access rule (B298a), and every listing honouring that rule inside its
+query, with each viewer's grants cached (B298b). Joining, invitations,
+requests, the group pages and the admin screens come later (B298c); until
+then groups are managed through the kernel's `GroupService`.
 
 ## Concepts
 
@@ -167,7 +167,11 @@ Cost:
   item check makes no query. Each server loads the group types at startup,
   after a change, and with the content types' periodic reload; no request
   reads them from the database.
-- A gather over item types no group type governs gets no predicate.
+- A gather over item types no group type governs gets no predicate, and
+  reads no grants.
+- A listing over governed types reads the signed in viewer's grants from
+  Redis: one round trip, and one query on a miss (see the grant cache
+  below).
 - A listing of 50 grouped items makes the same number of queries as a listing
   of 50 ungrouped items of a governed type (7 in `group_test`).
 - An item check on a governed type costs one query; a page of Gather rows
@@ -175,6 +179,73 @@ Cost:
 - A Gather that narrows an anonymous visitor to published rows does not do so
   when a group grants that visitor unpublished items, so the listing shows
   what the item page allows.
+
+## Where group access applies
+
+Every surface that lists items puts the one SQL predicate inside its own
+query, so a grouped item the viewer may not see is never fetched, never
+counted and never quoted in a snippet:
+
+| Surface | What it lists, for whom |
+|---|---|
+| Item pages, edit and delete forms | The item check, `check_access` (B298a) |
+| Gather | Its rows, for the viewer (B298a) |
+| Search: `/search`, `GET /api/v1/search`, the AI chat retrieval, the MCP search tool | `ItemService::search_visibility` carries the viewer's predicate into both the count and the page statement, so the total counts what the page shows; a group that grants the viewer an unpublished item makes it findable, as the item page shows it |
+| The Pagefind export and the native search index | Built as the anonymous visitor: published Live items their predicate admits |
+| `GET /api/v1/items`, `GET /api/v1/items/{type}`, the MCP `list_items` tool | Published items (every status for a site administrator) the predicate admits; `total` is the query's count |
+| `GET /api/v1/items/autocomplete` | Published items of the type the predicate admits |
+| `/sitemap.xml` | Published Live items an anonymous outsider may view: private group content, and content a group shows only to members, is not listed |
+
+There is no plugin search host call: `search-index-enqueue` only queues
+items for the static index, which the export above builds. The plugin item
+host calls (`query-items`) still drop grouped items after their query
+through `check_access`; they move in B298c.
+
+A search or list with a status rule of its own (search shows published rows
+and, with the right site permission, the viewer's own drafts) applies that
+rule to ungrouped rows only: a governed row is decided by the group rule
+alone, exactly as the item check decides it. When no group grants the viewer
+an unpublished item, the predicate is simply added to the status rule.
+
+`group_access_agreement_test` checks every surface above against the item
+check over the same matrix of users and items, including each search
+total; `group_listing_leak_test` proves a private group's item never reaches
+an outsider or a pending member through any of them.
+
+A site with no group types, a viewer who bypasses group rules, and a listing
+of item types no group type governs run exactly the SQL they ran before
+groups; unit tests pin those statements.
+
+### The grant cache
+
+The lists the predicate is built from (per operation and permission: the
+types whose outsider roles grant it, the types whose insider roles grant it
+and the `type/role` individual roles that grant it) are computed per viewer
+and kept in the shared cache, Redis, under
+`group:grants:{user id}:{hash}`. The hash covers the group types' config and
+the viewer's site roles, so a change to either is never answered from an old
+entry. The entry also holds the group types the viewer is an active member
+of, the groups where they hold individual roles with those roles, and a
+digest of their active member group ids. The insider and individual lists are
+narrowed to what the viewer actually holds, which drops whole branches of the
+predicate for a viewer who is in no group of a type. Group ids never reach
+the SQL: a viewer in 2,000 groups gets a predicate the size of one in one.
+
+A miss costs one query (the viewer's active memberships), then the entry is
+stored for an hour, tagged twice:
+
+- `group_grants_user:{user id}`: invalidated when that user joins, leaves,
+  changes membership state or has their individual roles changed, and when a
+  group is created with them as its first member. No other user's entry is
+  touched.
+- `group_grants_type:{type}`: invalidated when that type is saved (its
+  roles or their mappings change) or deleted, and when one of its groups is
+  deleted.
+
+Nothing invalidates the cache site wide. The anonymous visitor is nobody's
+member, so their grants cost no query and are not cached. A cache that cannot
+be reached is a miss. Stale memberships could only ever narrow, never widen,
+what the predicate admits: the membership itself is still joined live.
 
 ## Schema
 
@@ -196,16 +267,14 @@ the same transaction. Deleting a group type removes its groups' memberships,
 content and counts, so their items fall back to site access; the group items
 stay, as items of their item type.
 
-## Known limits of this part
+## Known limits
 
 - A stage copy of a grouped item (an item on a non Live stage, with its own
   id) is not in the group: group rules see the Live item.
 - `tap_item_access` is not asked about a governed grouped item: the group
   decides it.
-- Search and the REST lists drop a grouped item the viewer may not see
-  through `check_access`, after their query, so their pages can come up short
-  until B298b puts the predicate in their SQL.
-- The sitemap (`/sitemap.xml`) still lists every published item, private
-  group content included, until B298b. A site whose private groups hold
-  content whose address must not be public should not rely on groups before
-  then.
+- The plugin item host call `query-items` drops a grouped item the viewer may
+  not see through `check_access`, after its query, so its pages can come up
+  short until B298c.
+- A deleted user's cached grants are not invalidated; nobody can sign in as
+  them, and the entry expires within the hour.

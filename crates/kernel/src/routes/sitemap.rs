@@ -386,6 +386,20 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
+    /// Without group rules the sitemap's item query is the one it ran before
+    /// groups (B298b).
+    #[test]
+    fn without_group_rules_the_sitemap_query_is_unchanged() {
+        assert_eq!(
+            sitemap_items_sql(None),
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 ORDER BY changed DESC"
+        );
+        assert_eq!(
+            sitemap_items_sql(Some("(G)")),
+            "SELECT id, changed FROM item WHERE status = 1 AND stage_id = $1 AND (G) ORDER BY changed DESC"
+        );
+    }
+
     fn menu(plugin: &str, path: &str) -> MenuDefinition {
         MenuDefinition {
             path: path.to_string(),

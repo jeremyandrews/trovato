@@ -1205,6 +1205,37 @@ impl Item {
 mod tests {
     use super::*;
 
+    /// Without a group predicate the filtered list and count are the
+    /// statements they were before groups (B298b).
+    #[test]
+    fn without_group_rules_the_filtered_list_sql_is_unchanged() {
+        assert_eq!(
+            Item::list_where_sql(true, true, false, false, None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 ORDER BY changed DESC, id DESC LIMIT $3 OFFSET $4"
+        );
+        assert_eq!(
+            Item::list_where_sql(true, true, true, true, None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3 AND stage_id = ANY($4) ORDER BY changed DESC, id DESC LIMIT $5 OFFSET $6"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(true, true, true, None),
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(false, false, false, None),
+            "SELECT COUNT(*) FROM item WHERE 1=1"
+        );
+        // A group predicate is one more condition, binding nothing.
+        assert_eq!(
+            Item::count_filtered_sql(true, false, false, Some("(G)")),
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND (G)"
+        );
+        assert_eq!(
+            Item::list_where_sql(false, true, false, false, Some("(G)")),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND status = $1 AND (G) ORDER BY changed DESC, id DESC LIMIT $2 OFFSET $3"
+        );
+    }
+
     #[test]
     fn item_status_checks() {
         let item = Item {

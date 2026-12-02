@@ -824,6 +824,45 @@ impl std::fmt::Debug for SearchService {
 mod tests {
     use super::*;
 
+    /// Without group rules the three statements are exactly the B248 ones
+    /// (B298b): a site with no group types, or a viewer who bypasses them,
+    /// runs the SQL it ran before groups.
+    #[test]
+    fn without_group_rules_the_search_predicate_is_unchanged() {
+        let mut v = SearchVisibility::public(vec![Uuid::nil()]);
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND status = 1 AND stage_id = ANY($2)"
+        );
+        v.own_unpublished_author = Some(Uuid::nil());
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
+        );
+        v.admin_bypass = true;
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND stage_id = ANY($2)"
+        );
+    }
+
+    /// With group rules the group predicate is inside the statement, and a
+    /// predicate that cannot admit an unpublished row is simply added to
+    /// the status rule.
+    #[test]
+    fn group_rules_are_inside_the_search_predicate() {
+        let mut v = SearchVisibility::public(vec![Uuid::nil()]);
+        v.group = Some(crate::group::GroupPredicate::nothing());
+        assert_eq!(
+            v.predicate(),
+            "search_vector @@ to_tsquery('english', $1) \
+             AND ((status = 1) AND FALSE) AND stage_id = ANY($2)"
+        );
+    }
+
     #[test]
     fn test_search_results_serde() {
         let results = SearchResults {

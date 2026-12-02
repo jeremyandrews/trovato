@@ -1472,6 +1472,81 @@ mod tests {
         );
     }
 
+    /// Grants narrow the insider and individual lists to what the viewer
+    /// holds, and never inline a group id (B298b).
+    #[test]
+    fn grants_narrow_the_lists_to_what_the_viewer_holds() {
+        let set = set();
+        let user = UserContext::authenticated(Uuid::now_v7(), vec![])
+            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+        let viewer = Viewer::of(&user);
+        let unnarrowed = predicate_sql(&set, "view", &viewer, None, None).unwrap();
+        let nobody = GroupGrants::compute(&set, &viewer, &[]);
+        let narrowed = predicate_sql(&set, "view", &viewer, None, Some(&nobody)).unwrap();
+        assert!(unnarrowed.to_sql().contains("gm.id IS NOT NULL"));
+        assert!(
+            !narrowed.to_sql().contains("gm.id IS NOT NULL"),
+            "{}",
+            narrowed.to_sql()
+        );
+        let group = Uuid::now_v7();
+        let member = GroupGrants::compute(&set, &viewer, &[(group, "team".into(), vec![])]);
+        let sql = predicate_sql(&set, "view", &viewer, None, Some(&member))
+            .unwrap()
+            .to_sql();
+        assert_eq!(sql, unnarrowed.to_sql());
+        assert!(!sql.contains(&group.to_string()));
+        assert_eq!(member.member_types, vec!["team".to_string()]);
+        assert_ne!(member.members_digest, nobody.members_digest);
+        // The grants' key moves with the types and the site roles.
+        let other = Viewer::of(&user.clone().with_roles(vec!["editor".into()]));
+        assert_ne!(grants_hash(&set, &viewer), grants_hash(&set, &other));
+        assert_ne!(
+            grants_hash(&set, &viewer),
+            grants_hash(&GroupTypeSet::default(), &viewer)
+        );
+    }
+
+    /// A listing with its own status rule keeps it for ungoverned rows only
+    /// when a group can grant an unpublished one.
+    #[test]
+    fn a_site_rule_applies_to_ungoverned_rows() {
+        let user = UserContext::authenticated(Uuid::nil(), vec![])
+            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+        let p = predicate_sql(&set(), "view", &Viewer::of(&user), None, None).unwrap();
+        assert!(!p.may_allow_unpublished());
+        assert_eq!(
+            p.with_site_rule("status = 1"),
+            format!("((status = 1) AND {})", p.to_sql())
+        );
+        assert!(
+            p.governed_sql().contains("item.type IN ('team')"),
+            "{}",
+            p.governed_sql()
+        );
+        assert!(
+            p.governed_sql().contains("item.type IN ('page')"),
+            "{}",
+            p.governed_sql()
+        );
+
+        let mut t = set().get("team").unwrap().clone();
+        t.roles[1]
+            .permissions
+            .push("view unpublished content".into());
+        let set = GroupTypeSet::new([t]);
+        let p = predicate_sql(&set, "view", &Viewer::of(&user), None, None).unwrap();
+        assert!(p.may_allow_unpublished());
+        assert_eq!(
+            p.with_site_rule("status = 1"),
+            format!(
+                "(({}) AND ((status = 1) OR {}))",
+                p.to_sql(),
+                p.governed_sql()
+            )
+        );
+    }
+
     #[tokio::test]
     async fn a_load_that_started_first_never_overwrites_a_later_one() {
         let pool = sqlx::postgres::PgPoolOptions::new()

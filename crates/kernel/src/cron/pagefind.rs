@@ -923,3 +923,24 @@ fn field_plain_text(
 fn extract_field_text(fields: &serde_json::Value, field_name: &str) -> Option<String> {
     crate::content::body_field::field_text(fields, field_name)
 }
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    /// Without group rules the export's candidate query is the one it ran
+    /// before groups (B298b).
+    #[test]
+    fn without_group_rules_the_candidate_query_is_unchanged() {
+        assert_eq!(
+            candidate_sql(None),
+            r#"
+        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
+               promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode
+        FROM item
+        WHERE status = 1 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
+        "#
+        );
+        assert!(candidate_sql(Some("(G)")).contains("id = ANY($2)) AND (G)\n"));
+    }
+}
