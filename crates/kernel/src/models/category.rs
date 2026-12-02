@@ -237,9 +237,9 @@ impl Category {
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete category")?;
+        .execute(pool)
+        .await
+        .context("failed to delete category")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -300,26 +300,25 @@ impl Category {
             "UPDATE category SET owner_type = $1, owner_id = $2 WHERE id = $3{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .bind(owner_type)
-            .bind(owner_id)
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to set category owner")?;
+        .bind(owner_type)
+        .bind(owner_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to set category owner")?;
         Ok(())
     }
 
     /// Check if a category exists.
     pub async fn exists(pool: &PgPool, id: &str) -> Result<bool> {
-        let exists: bool =
-            sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM category WHERE id = $1{})",
-                crate::tenant_scope::sql_filter_shared("tenant_id")
-            )))
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .context("failed to check category existence")?;
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT 1 FROM category WHERE id = $1{})",
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .context("failed to check category existence")?;
 
         Ok(exists)
     }
@@ -590,12 +589,14 @@ impl Tag {
             }
         } else {
             // No parents specified - make it a root tag
-            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .context("failed to insert root hierarchy")?;
+            sqlx::query(
+                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to insert root hierarchy")?;
         }
 
         tx.commit().await.context("failed to commit transaction")?;
@@ -651,9 +652,9 @@ impl Tag {
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete tag")?;
+        .execute(pool)
+        .await
+        .context("failed to delete tag")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -902,12 +903,14 @@ impl Tag {
         // Insert new hierarchy entries
         if parent_ids.is_empty() {
             // Root tag
-            sqlx::query("INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .context("failed to insert root hierarchy")?;
+            sqlx::query(
+                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to insert root hierarchy")?;
         } else {
             for parent_id in parent_ids {
                 sqlx::query(
@@ -1023,15 +1026,14 @@ impl Tag {
 
     /// Count tags in a category.
     pub async fn count_by_category(pool: &PgPool, category_id: &str) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM category_tag WHERE category_id = $1{}",
-                Self::sql_filter("")
-            )))
-                .bind(category_id)
-                .fetch_one(pool)
-                .await
-                .context("failed to count tags")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM category_tag WHERE category_id = $1{}",
+            Self::sql_filter("")
+        )))
+        .bind(category_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count tags")?;
 
         Ok(count)
     }

@@ -770,11 +770,12 @@ async fn load_items_by_ids(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Item>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let items = sqlx::query_as::<_, Item>(
+    let items = sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
         "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
          promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-         FROM item WHERE id = ANY($1)",
-    )
+         FROM item WHERE id = ANY($1){}",
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
     .bind(ids)
     .fetch_all(pool)
     .await

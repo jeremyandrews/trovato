@@ -444,13 +444,15 @@ impl Comment {
 
     /// Count comments for an item.
     pub async fn count_for_item(pool: &PgPool, item_id: Uuid) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM comment WHERE item_id = $1 AND status = $2{}", crate::tenant_scope::sql_filter("tenant_id"))))
-                .bind(item_id)
-                .bind(CommentStatus::Published.as_i16())
-                .fetch_one(pool)
-                .await
-                .context("failed to count comments for item")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE item_id = $1 AND status = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(item_id)
+        .bind(CommentStatus::Published.as_i16())
+        .fetch_one(pool)
+        .await
+        .context("failed to count comments for item")?;
 
         Ok(count)
     }
@@ -501,11 +503,14 @@ impl Comment {
     /// because it feeds the trust ladder. This one answers "how much of my writing is
     /// here", which includes what a moderator hid.
     pub async fn count_by_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM comment WHERE author_id = $1{}", crate::tenant_scope::sql_filter("tenant_id"))))
-            .bind(author_id)
-            .fetch_one(pool)
-            .await
-            .context("failed to count comments by author")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE author_id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(author_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count comments by author")?;
 
         Ok(count)
     }
@@ -516,13 +521,15 @@ impl Comment {
     /// comment is not evidence of anything, which is what stops a spammer from
     /// earning trust by posting into the queue.
     pub async fn approved_count_for_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM comment WHERE author_id = $1 AND status = $2{}", crate::tenant_scope::sql_filter("tenant_id"))))
-                .bind(author_id)
-                .bind(CommentStatus::Published.as_i16())
-                .fetch_one(pool)
-                .await
-                .context("failed to count approved comments for author")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE author_id = $1 AND status = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(author_id)
+        .bind(CommentStatus::Published.as_i16())
+        .fetch_one(pool)
+        .await
+        .context("failed to count approved comments for author")?;
 
         Ok(count)
     }
@@ -624,10 +631,13 @@ impl Comment {
 
     /// Count all comments.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM comment WHERE 1=1{}", crate::tenant_scope::sql_filter("tenant_id"))))
-            .fetch_one(pool)
-            .await
-            .context("failed to count all comments")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE 1=1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .fetch_one(pool)
+        .await
+        .context("failed to count all comments")?;
 
         Ok(count)
     }
@@ -687,10 +697,10 @@ impl Comment {
             "DELETE FROM comment WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete comment")?;
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to delete comment")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -705,10 +715,10 @@ impl Comment {
             "DELETE FROM comment WHERE id = $1{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete comment")?;
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete comment")?;
 
         Ok(result.rows_affected() > 0)
     }

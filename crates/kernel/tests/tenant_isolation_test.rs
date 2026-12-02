@@ -307,12 +307,17 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     let suffix = &Uuid::now_v7().simple().to_string()[20..];
     let category = format!("bg4d_b_{suffix}");
     let shared_category = format!("bg4d_shared_{suffix}");
-    for id in [&category, &shared_category] {
+    // The shared vocabulary is every blog's, so its own label carries no
+    // marker; B's vocabulary and every tag do.
+    for (id, label) in [
+        (&category, format!("{marker} {category}")),
+        (&shared_category, format!("shared {shared_category}")),
+    ] {
         app.state
             .categories()
             .create_category(CreateCategory {
                 id: id.clone(),
-                label: format!("{marker} {id}"),
+                label,
                 description: None,
                 hierarchy: Some(1),
                 weight: None,
@@ -454,7 +459,12 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
     let tag = b.tag;
     let marker = &b.marker;
     let mut rows = vec![
-        row("item page", Method::GET, format!("/item/{item}"), Expect::NotFound),
+        row(
+            "item page",
+            Method::GET,
+            format!("/item/{item}"),
+            Expect::NotFound,
+        ),
         row(
             "item JSON API",
             Method::GET,
@@ -590,7 +600,12 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             format!("/api/v1/category/{}/roots", b.shared_category),
             Expect::Absent,
         ),
-        row("tag JSON API", Method::GET, format!("/api/v1/tag/{tag}"), Expect::NotFound),
+        row(
+            "tag JSON API",
+            Method::GET,
+            format!("/api/v1/tag/{tag}"),
+            Expect::NotFound,
+        ),
         row(
             "tag in a shared category, JSON API",
             Method::GET,
@@ -613,7 +628,12 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             ),
             Expect::Absent,
         ),
-        row("topics page", Method::GET, "/topics".to_string(), Expect::Absent),
+        row(
+            "topics page",
+            Method::GET,
+            "/topics".to_string(),
+            Expect::Absent,
+        ),
         row(
             "admin vocabulary list",
             Method::GET,
@@ -688,7 +708,11 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
             row.method,
             row.path,
             row.expect,
-            if leaked { ", and B's content leaked" } else { "" }
+            if leaked {
+                ", and B's content leaked"
+            } else {
+                ""
+            }
         )
     })
 }
@@ -739,7 +763,9 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
             .await
             .expect("count B comments");
         if comments != 1 {
-            failures.push(format!("a comment was posted on B's item from A ({comments})"));
+            failures.push(format!(
+                "a comment was posted on B's item from A ({comments})"
+            ));
         }
         let body: String = sqlx::query_scalar("SELECT body FROM comment WHERE id = $1")
             .bind(b.comment)
@@ -788,7 +814,9 @@ fn every_write_on_blog_a_stores_blog_a() {
         let mut failures = Vec::new();
         let mut expect_a = |what: &str, got: Option<Uuid>| {
             if got != Some(tenant_a) {
-                failures.push(format!("{what}: stored {got:?}, expected blog A {tenant_a}"));
+                failures.push(format!(
+                    "{what}: stored {got:?}, expected blog A {tenant_a}"
+                ));
             }
         };
 
@@ -941,8 +969,8 @@ fn every_write_on_blog_a_stores_blog_a() {
             tag_ids.push(id);
         }
         for id in &tag_ids {
-            let tenant = stored_tenant(app, "SELECT tenant_id FROM category_tag WHERE id = $1", *id)
-                .await;
+            let tenant =
+                stored_tenant(app, "SELECT tenant_id FROM category_tag WHERE id = $1", *id).await;
             if tenant != Some(tenant_a) {
                 failures2.push(format!("tag create: stored {tenant:?}"));
             }

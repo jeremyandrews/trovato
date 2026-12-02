@@ -317,10 +317,10 @@ impl Item {
             "SELECT COUNT(*) FROM item WHERE author_id = $1{tenant}",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .bind(author_id)
-            .fetch_one(pool)
-            .await
-            .context("failed to count items by author")?;
+        .bind(author_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count items by author")?;
 
         Ok(count)
     }
@@ -610,11 +610,11 @@ impl Item {
             "UPDATE item SET comment_mode = $1 WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .bind(mode)
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to set the item's comment mode")?;
+        .bind(mode)
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to set the item's comment mode")?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -662,8 +662,8 @@ impl Item {
         )))
         .bind(id)
         .execute(&mut **tx)
-            .await
-            .context("failed to delete item")?;
+        .await
+        .context("failed to delete item")?;
 
         // The item's queued kernel embed jobs: `plugin_queue` has no FK to the
         // item (the id lives in the JSON payload), so nothing cascades. Only the
@@ -886,10 +886,10 @@ impl Item {
             "SELECT COUNT(*) FROM item WHERE type = $1{tenant}",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .bind(item_type)
-            .fetch_one(pool)
-            .await
-            .context("failed to count items")?;
+        .bind(item_type)
+        .fetch_one(pool)
+        .await
+        .context("failed to count items")?;
 
         Ok(count)
     }
@@ -1203,9 +1203,9 @@ impl Item {
             "SELECT COUNT(*) FROM item WHERE 1=1{tenant}",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
-            .fetch_one(pool)
-            .await
-            .context("failed to count all items")?;
+        .fetch_one(pool)
+        .await
+        .context("failed to count all items")?;
 
         Ok(count)
     }
@@ -1262,15 +1262,14 @@ impl Item {
 
     /// Count published items (live stage only).
     pub async fn count_published(pool: &PgPool) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar(AssertSqlSafe(format!(
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM item WHERE status = 1 AND stage_id = $1{tenant}",
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
-                .bind(LIVE_STAGE_ID)
-                .fetch_one(pool)
-                .await
-                .context("failed to count published items")?;
+        .bind(LIVE_STAGE_ID)
+        .fetch_one(pool)
+        .await
+        .context("failed to count published items")?;
 
         Ok(count)
     }

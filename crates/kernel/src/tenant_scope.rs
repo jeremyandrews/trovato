@@ -110,9 +110,9 @@ pub fn sql_filter(column: &str) -> String {
 /// Like [`sql_filter`], for a shared definition (see [`admits_shared`]).
 pub fn sql_filter_shared(column: &str) -> String {
     match tenant() {
-        Some(tenant) if tenant != DEFAULT_TENANT_ID => format!(
-            " AND {column} IN ('{tenant}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)"
-        ),
+        Some(tenant) if tenant != DEFAULT_TENANT_ID => {
+            format!(" AND {column} IN ('{tenant}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)")
+        }
         Some(_) => format!(" AND {column} = '{DEFAULT_TENANT_ID}'::uuid"),
         None => String::new(),
     }

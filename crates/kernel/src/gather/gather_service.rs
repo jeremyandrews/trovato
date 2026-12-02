@@ -635,19 +635,23 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries.iter().map(|(_k, v)| v).filter(served_here).find(|query| {
-            query.display.canonical_url.as_deref() == Some(path)
-                || query
-                    .display
-                    .feed
-                    .as_ref()
-                    .is_some_and(|feed| feed.path == path)
-                || query
-                    .display
-                    .routes
-                    .iter()
-                    .any(|route| route_pattern_matches(&route.path, path))
-        })
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(served_here)
+            .find(|query| {
+                query.display.canonical_url.as_deref() == Some(path)
+                    || query
+                        .display
+                        .feed
+                        .as_ref()
+                        .is_some_and(|feed| feed.path == path)
+                    || query
+                        .display
+                        .routes
+                        .iter()
+                        .any(|route| route_pattern_matches(&route.path, path))
+            })
     }
 
     /// The registered gather the kernel serves at exactly `path`: its
@@ -663,13 +667,17 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries.iter().map(|(_k, v)| v).filter(served_here).find(|query| {
-            query
-                .display
-                .routes
-                .iter()
-                .any(|route| route.params.is_empty() && route.path == path)
-        })
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(served_here)
+            .find(|query| {
+                query
+                    .display
+                    .routes
+                    .iter()
+                    .any(|route| route.params.is_empty() && route.path == path)
+            })
     }
 
     /// The URL of the page that lists items tagged `slug` in `category`: the

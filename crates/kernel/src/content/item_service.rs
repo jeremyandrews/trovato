@@ -3746,7 +3746,9 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group} ORDER BY title LIMIT $3"
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group}{tenant} \
+             ORDER BY title LIMIT $3",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_type)
         .bind(&pattern)

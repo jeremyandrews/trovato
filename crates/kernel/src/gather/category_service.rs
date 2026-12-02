@@ -74,13 +74,10 @@ impl CategoryService {
     /// Get a category by ID, with caching.
     pub async fn get_category(&self, id: &str) -> Result<Option<Category>> {
         // Check cache first
-        if let Some(category) = self
-            .metrics
-            .cache_lookup(
-                CacheName::Category,
-                self.category_cache.get(&Self::tag_cache_key(id)),
-            )
-        {
+        if let Some(category) = self.metrics.cache_lookup(
+            CacheName::Category,
+            self.category_cache.get(&Self::tag_cache_key(id)),
+        ) {
             return Ok(Some(category));
         }
 
@@ -176,13 +173,10 @@ impl CategoryService {
     /// List tags in a category, with caching.
     pub async fn list_tags(&self, category_id: &str) -> Result<Vec<Tag>> {
         // Check cache first
-        if let Some(tags) = self
-            .metrics
-            .cache_lookup(
-                CacheName::CategoryTags,
-                self.tag_cache.get(&Self::tag_cache_key(category_id)),
-            )
-        {
+        if let Some(tags) = self.metrics.cache_lookup(
+            CacheName::CategoryTags,
+            self.tag_cache.get(&Self::tag_cache_key(category_id)),
+        ) {
             return Ok(tags);
         }
 
