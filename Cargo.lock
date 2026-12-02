@@ -5552,7 +5552,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "test_queue_worker"
+name = "test_queue_result"
 version = "0.106.0"
 dependencies = [
  "serde",

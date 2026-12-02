@@ -1,0 +1,13 @@
+name = "test_queue_result"
+description = "P11d e2e fixture: plugin queue v2 (D-45..D-48)"
+version = "0.106.0"
+api_version = "0.106"
+default_enabled = false
+dependencies = []
+
+[taps]
+implements = ["tap_queue_worker"]
+weight = 0
+
+[capabilities]
+host_interfaces = ["logging"]

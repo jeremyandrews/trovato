@@ -588,7 +588,10 @@ fn failing_job_retries_with_backoff_then_dead_letters() {
         assert_eq!(status, "ready");
         assert_eq!(attempts, 1);
         assert!(next_at > now(), "rescheduled into the future (backoff)");
-        assert!(last_error.is_some(), "error preserved across retry");
+        assert!(
+            last_error.as_deref().unwrap().contains("wasm trap"),
+            "{last_error:?}"
+        );
 
         // Simulate the backoff window elapsing.
         sqlx::query("UPDATE plugin_queue SET next_attempt_at = 0 WHERE id = $1")
@@ -1785,5 +1788,46 @@ fn every_job_outcome_is_logged_with_its_duration() {
         );
 
         clean_queue(&pool).await;
+    });
+}
+
+#[test]
+fn worker_reasons_reach_retry_and_dead_letter_rows() {
+    serial(async {
+        let pool = fresh_pool().await;
+        let plugin = "test_queue_result";
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+        runtime.load_plugin(&plugins_dir().join(plugin)).unwrap();
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+        let cron = cron_with(
+            pool.clone(),
+            Arc::new(TapDispatcher::new(runtime, registry)),
+        );
+        let long = format!("a\x01\t\n{}x", "é".repeat(511));
+        for (reason, expected, permanent) in [
+            ("upstream said 503", "upstream said 503", false),
+            (r#"{"permanent":true,"reason":"gone"}"#, "gone", true),
+            (r#"{"permanent":false}"#, r#"{"permanent":false}"#, false),
+            (&long, &format!("a�\t\n{}", "é".repeat(509)), false),
+        ] {
+            let id = insert_job_for(
+                &pool,
+                plugin,
+                serde_json::json!({"reason": reason, "private": "payload sentinel"}),
+            )
+            .await;
+            cron.drain_plugin_queues().await.unwrap();
+            let (status, attempts, _, last, dead) = row_state(&pool, id).await;
+            sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(last.as_deref(), Some(expected));
+            assert_eq!(status, if permanent { "dead" } else { "ready" });
+            assert_eq!(dead.as_deref(), permanent.then_some(expected));
+        }
     });
 }
