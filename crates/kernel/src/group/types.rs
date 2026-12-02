@@ -212,6 +212,8 @@ pub enum GroupTypeError {
     Permission { role: String, permission: String },
     #[error("creator role '{0}' is not an individual role of this type")]
     CreatorRole(String),
+    #[error("creator role '{0}' is listed twice")]
+    DuplicateCreatorRole(String),
     #[error("content type '{0}' has cardinality 0")]
     Cardinality(String),
     #[error("content type '{0}' is listed twice")]
@@ -303,7 +305,11 @@ impl GroupType {
                 });
             }
         }
+        let mut creator = HashSet::new();
         for name in &self.creator_roles {
+            if !creator.insert(name.as_str()) {
+                return Err(GroupTypeError::DuplicateCreatorRole(name.clone()));
+            }
             if self
                 .role(name)
                 .is_none_or(|r| r.scope != RoleScope::Individual)
@@ -381,6 +387,26 @@ mod tests {
         assert_eq!(
             t.validate(&HashSet::new()),
             Err(GroupTypeError::Cardinality("page".into()))
+        );
+    }
+
+    #[test]
+    fn refuses_a_creator_role_listed_twice() {
+        let mut t = GroupType::new("team", "Team", GroupVisibility::Public);
+        t.roles.push(GroupRole {
+            name: "editor".into(),
+            label: "Editor".into(),
+            scope: RoleScope::Individual,
+            site_roles: vec![],
+            admin: false,
+            permissions: vec![],
+        });
+        t.creator_roles = vec!["editor".into()];
+        assert!(t.validate(&HashSet::new()).is_ok());
+        t.creator_roles.push("editor".into());
+        assert_eq!(
+            t.validate(&HashSet::new()),
+            Err(GroupTypeError::DuplicateCreatorRole("editor".into()))
         );
     }
 

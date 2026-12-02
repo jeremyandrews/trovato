@@ -351,10 +351,16 @@ impl GatherQueryBuilder {
             // Only push down for an anonymous viewer with no unpublished-granting
             // permission — the case that is provably sound without replicating the
             // role-permission logic in SQL.
+            // A group role can grant an anonymous viewer unpublished items
+            // too (B298a); the group predicate says whether one does.
             let unpublished_grant_possible = viewer
                 .permissions
                 .iter()
-                .any(|p| p.contains("any") || p.contains("own"));
+                .any(|p| p.contains("any") || p.contains("own"))
+                || self
+                    .group_predicate
+                    .as_ref()
+                    .is_some_and(crate::group::GroupPredicate::may_allow_unpublished);
             if !viewer.authenticated && !unpublished_grant_possible {
                 query.and_where(
                     Expr::col((

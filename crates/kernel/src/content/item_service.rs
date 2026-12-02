@@ -193,8 +193,9 @@ struct ItemServiceInner {
 }
 
 /// The group facts for a batch of items, fetched once for a page of rows
-/// ([`ItemService::group_prefetch`]).
-pub enum GroupPrefetch {
+/// ([`ItemService::group_prefetch`]). Crate private: only the service makes
+/// one, so a caller cannot hand in `Nothing` to skip group rules.
+pub(crate) enum GroupPrefetch {
     /// Group rules cannot affect any item of the batch, or the viewer
     /// bypasses them.
     Nothing,
@@ -883,10 +884,35 @@ impl ItemService {
     /// permission there. On any other type the state is ignored.
     pub async fn create_moderated(
         &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(input, created, moderation_state, user, None)
+            .await
+    }
+
+    /// [`Self::create`] for a new group: its counts and creator membership
+    /// are written in the item's own transaction
+    /// ([`crate::group::GroupService::create_group`]).
+    pub(crate) async fn create_seeded(
+        &self,
+        input: CreateItem,
+        user: &UserContext,
+        group: &crate::group::GroupSeed,
+    ) -> Result<Item> {
+        self.create_inner(input, None, None, user, Some(group))
+            .await
+    }
+
+    async fn create_inner(
+        &self,
         mut input: CreateItem,
         created: Option<i64>,
         moderation_state: Option<&str>,
         user: &UserContext,
+        group: Option<&crate::group::GroupSeed>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
         // An item that names no language is in the site's default language,
@@ -995,6 +1021,7 @@ impl ItemService {
             Some(&refs),
             created,
             moderated_state,
+            group,
         )
         .await?;
 
@@ -2582,12 +2609,29 @@ impl ItemService {
         &self.inner.groups
     }
 
+    /// Whether group rules can affect any check `user` makes on this site
+    /// right now: `false` when they bypass them or the site has no group
+    /// types, so a batch caller can skip collecting its rows for
+    /// [`Self::group_prefetch`]. An error reading the types answers `true`:
+    /// the prefetch then denies what it must.
+    pub(crate) async fn groups_may_apply(&self, user: &UserContext) -> bool {
+        if crate::group::bypasses(user) {
+            return false;
+        }
+        self.inner
+            .groups
+            .types()
+            .await
+            .map_or(true, |set| !set.is_empty())
+    }
+
     /// The group facts for a batch of items about to be checked for
-    /// `operation`, in at most one query: none when group rules cannot
-    /// affect any of them. `None` entries (rows that could not be read as
-    /// items) are skipped.
-    pub async fn group_prefetch(
+    /// `operation`, in at most one query read through `conn`: none when
+    /// group rules cannot affect any of them. `None` entries (rows that
+    /// could not be read as items) are skipped.
+    pub(crate) async fn group_prefetch(
         &self,
+        conn: &mut sqlx::PgConnection,
         items: &[Option<Item>],
         operation: &str,
         user: &UserContext,
@@ -2606,7 +2650,12 @@ impl ItemService {
             return GroupPrefetch::Nothing;
         }
         let refs: Vec<&Item> = items.iter().flatten().collect();
-        match self.inner.groups.facts(&set, &refs, operation, user).await {
+        match self
+            .inner
+            .groups
+            .facts(conn, &set, &refs, operation, user)
+            .await
+        {
             Ok(facts) => GroupPrefetch::Facts(set, facts),
             Err(e) => {
                 warn!(error = %e, "group facts could not be loaded; denying grouped items");
@@ -2617,7 +2666,7 @@ impl ItemService {
 
     /// [`Self::check_access`] with the group facts of the batch `item` came
     /// in already fetched by [`Self::group_prefetch`].
-    pub async fn check_access_prefetched(
+    pub(crate) async fn check_access_prefetched(
         &self,
         item: &Item,
         operation: &str,

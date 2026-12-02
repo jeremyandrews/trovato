@@ -139,6 +139,7 @@ fn group_clauses(op: &str) -> &'static [Clause] {
 /// The viewer as group roles see them: their id, whether signed in, and their
 /// site role names (with the implied `anonymous user` or
 /// `authenticated user`).
+#[derive(Debug)]
 struct Viewer {
     id: Uuid,
     authenticated: bool,
@@ -223,16 +224,35 @@ impl Viewer {
 #[derive(Debug, Default)]
 pub struct GroupTypeSet {
     types: HashMap<String, GroupType>,
+    /// Per operation, the item types a type governing it lists as content,
+    /// sorted: worked out once per set, not once per row checked.
+    content_by_op: HashMap<&'static str, Vec<String>>,
 }
 
 impl GroupTypeSet {
     /// Build from loaded types.
     pub fn new(types: impl IntoIterator<Item = GroupType>) -> Self {
+        let types: HashMap<String, GroupType> = types
+            .into_iter()
+            .map(|t| (t.machine_name.clone(), t))
+            .collect();
+        let content_by_op = super::types::OPERATIONS
+            .iter()
+            .map(|op| {
+                let mut v: Vec<String> = types
+                    .values()
+                    .filter(|t| t.governs(op))
+                    .flat_map(|t| t.content_types.iter().map(|c| c.item_type.clone()))
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                v.sort();
+                (*op, v)
+            })
+            .collect();
         Self {
-            types: types
-                .into_iter()
-                .map(|t| (t.machine_name.clone(), t))
-                .collect(),
+            types,
+            content_by_op,
         }
     }
 
@@ -260,16 +280,15 @@ impl GroupTypeSet {
     }
 
     /// The item types a type governing `op` lists as content, sorted.
-    fn content_types(&self, op: &str) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .governing(op)
-            .iter()
-            .flat_map(|t| t.content_types.iter().map(|c| c.item_type.clone()))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        v.sort();
-        v
+    fn content_types(&self, op: &str) -> &[String] {
+        self.content_by_op.get(op).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Whether a type governing `op` lists `item_type` as content.
+    fn governs_content(&self, op: &str, item_type: &str) -> bool {
+        self.content_types(op)
+            .binary_search_by(|t| t.as_str().cmp(item_type))
+            .is_ok()
     }
 
     /// The SQL predicate for `op` and `user` over the `item` row from these
@@ -303,10 +322,7 @@ impl GroupTypeSet {
     /// governing group type, or a governing type lists it as content.
     pub fn may_govern(&self, item_type: &str, op: &str) -> bool {
         self.types.get(item_type).is_some_and(|t| t.governs(op))
-            || self
-                .types
-                .values()
-                .any(|t| t.governs(op) && t.content_type(item_type).is_some())
+            || self.governs_content(op, item_type)
     }
 }
 
@@ -330,15 +346,39 @@ pub struct GroupFact {
     pub roles: Vec<String>,
 }
 
-/// The facts for a batch of items, fetched in one query.
-#[derive(Debug, Default)]
+/// The facts for a batch of items, fetched in one query for one viewer and
+/// one operation. They answer only for that viewer, that operation and the
+/// items asked about: [`GroupRules::decide_with`] denies a governed item
+/// they were not fetched for rather than read another viewer's standing or
+/// mistake a missing item for an ungrouped one.
+#[derive(Debug)]
 pub struct GroupFacts {
+    op: &'static str,
+    viewer: Viewer,
+    asked: HashSet<Uuid>,
     by_item: HashMap<Uuid, Vec<GroupFact>>,
 }
 
 impl GroupFacts {
+    fn new(op: &'static str, user: &UserContext) -> Self {
+        Self {
+            op,
+            viewer: Viewer::of(user),
+            asked: HashSet::new(),
+            by_item: HashMap::new(),
+        }
+    }
+
     fn for_item(&self, id: Uuid) -> &[GroupFact] {
         self.by_item.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Whether these facts answer for `item`, `op` and `user`.
+    fn answer_for(&self, item: &Item, op: &str, user: &UserContext) -> bool {
+        self.op == op
+            && self.viewer.id == user.id
+            && self.viewer.authenticated == user.authenticated
+            && self.asked.contains(&item.id)
     }
 }
 
@@ -386,7 +426,7 @@ fn evaluate(
 
     // Grouped content: governed by every governing type that lists its item
     // type and holds it; allowed when any of them allows.
-    if !set.content_types(op).contains(&item.item_type) {
+    if !set.governs_content(op, &item.item_type) {
         return GroupDecision::Ungoverned;
     }
     let mut governed = false;
@@ -417,9 +457,18 @@ fn evaluate(
 pub struct GroupPredicate {
     template: String,
     values: Vec<Value>,
+    unpublished: bool,
 }
 
 impl GroupPredicate {
+    /// Whether the predicate can admit an unpublished item: some group
+    /// grants this viewer a way to see one. A query that otherwise narrows
+    /// an anonymous viewer to published rows must not then, or it would
+    /// hide what the item check allows.
+    pub fn may_allow_unpublished(&self) -> bool {
+        self.unpublished
+    }
+
     /// The expression Gather adds to its query.
     pub fn expr(&self) -> SimpleExpr {
         Expr::cust_with_values(self.template.clone(), self.values.clone())
@@ -463,6 +512,8 @@ struct Sql<'a> {
     viewer: &'a Viewer,
     uid: String,
     params: Params,
+    /// A clause that needs an unpublished item was kept.
+    unpublished: bool,
 }
 
 impl Sql<'_> {
@@ -542,6 +593,7 @@ impl Sql<'_> {
             let Some(has) = self.has(types, c.permission) else {
                 continue;
             };
+            self.unpublished |= c.conds.contains(&Cond::Unpublished);
             terms.push(has);
             parts.push(format!("({})", terms.join(" AND ")));
         }
@@ -566,7 +618,7 @@ fn predicate_sql(
         return None;
     }
     let group_types: Vec<String> = governing.iter().map(|t| t.machine_name.clone()).collect();
-    let content_types = set.content_types(op);
+    let content_types = set.content_types(op).to_vec();
     if let Some(queried) = item_types
         && !queried
             .iter()
@@ -581,6 +633,7 @@ fn predicate_sql(
         viewer,
         uid,
         params,
+        unpublished: false,
     };
     let mut parts = Vec::new();
     if !content_types.is_empty() {
@@ -612,6 +665,7 @@ fn predicate_sql(
     Some(GroupPredicate {
         template: format!("({})", parts.join(" AND ")),
         values: sql.params.values,
+        unpublished: sql.unpublished,
     })
 }
 
@@ -709,7 +763,9 @@ impl GroupRules {
         if !set.may_govern(&item.item_type, op) {
             return Ok(GroupDecision::Ungoverned);
         }
-        let facts = self.facts(&set, &[item], op, user).await?;
+        let facts = self
+            .facts(&self.inner.pool, &set, &[item], op, user)
+            .await?;
         Ok(self.decide_with(&set, item, op, user, &facts))
     }
 
@@ -723,33 +779,35 @@ impl GroupRules {
         user: &UserContext,
         facts: &GroupFacts,
     ) -> GroupDecision {
-        let Some(op) = normalize_operation(op) else {
-            return GroupDecision::Ungoverned;
-        };
-        if bypasses(user) || !set.may_govern(&item.item_type, op) {
-            return GroupDecision::Ungoverned;
-        }
-        evaluate(set, item, op, &Viewer::of(user), facts.for_item(item.id))
+        decide_from(set, item, op, user, facts)
     }
 
     /// The facts for every item in `items` group rules may govern for `op`,
-    /// in one query (none when no item needs any).
-    pub async fn facts(
+    /// in one query (none when no item needs any), read through `db`: the
+    /// caller's own connection when it holds one, so a check made inside a
+    /// transaction never waits on the pool for a second connection.
+    pub async fn facts<'e, E>(
         &self,
+        db: E,
         set: &GroupTypeSet,
         items: &[&Item],
         op: &str,
         user: &UserContext,
-    ) -> Result<GroupFacts> {
+    ) -> Result<GroupFacts>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let Some(op) = normalize_operation(op) else {
-            return Ok(GroupFacts::default());
+            return Ok(GroupFacts::new("", user));
         };
+        let mut facts = GroupFacts::new(op, user);
         let mut content_ids = Vec::new();
         let mut group_ids = Vec::new();
         for item in items {
             if !set.may_govern(&item.item_type, op) {
                 continue;
             }
+            facts.asked.insert(item.id);
             if set.get(&item.item_type).is_some() {
                 group_ids.push(item.id);
             } else {
@@ -757,7 +815,7 @@ impl GroupRules {
             }
         }
         if content_ids.is_empty() && group_ids.is_empty() {
-            return Ok(GroupFacts::default());
+            return Ok(facts);
         }
         let rows: Vec<GroupFact> = sqlx::query_as(
             "SELECT gc.target_id AS item_id, g.type AS group_type, FALSE AS is_self, \
@@ -783,10 +841,9 @@ impl GroupRules {
         .bind(&content_ids)
         .bind(&group_ids)
         .bind(user.id)
-        .fetch_all(&self.inner.pool)
+        .fetch_all(db)
         .await
         .context("load group access facts")?;
-        let mut facts = GroupFacts::default();
         for row in rows {
             facts.by_item.entry(row.item_id).or_default().push(row);
         }
@@ -824,6 +881,31 @@ impl GroupRules {
     }
 }
 
+/// [`GroupRules::decide_with`]: the rule applied to one item with facts
+/// fetched for a batch.
+fn decide_from(
+    set: &GroupTypeSet,
+    item: &Item,
+    op: &str,
+    user: &UserContext,
+    facts: &GroupFacts,
+) -> GroupDecision {
+    let Some(op) = normalize_operation(op) else {
+        return GroupDecision::Ungoverned;
+    };
+    if bypasses(user) || !set.may_govern(&item.item_type, op) {
+        return GroupDecision::Ungoverned;
+    }
+    if !facts.answer_for(item, op, user) {
+        tracing::warn!(
+            item_id = %item.id,
+            "group facts were fetched for another item, viewer or operation; denying"
+        );
+        return GroupDecision::Deny;
+    }
+    evaluate(set, item, op, &facts.viewer, facts.for_item(item.id))
+}
+
 /// Read every group type.
 pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<GroupType>> {
     let rows: Vec<(String, String, serde_json::Value)> =
@@ -831,25 +913,25 @@ pub(crate) async fn load_types(pool: &PgPool) -> Result<Vec<GroupType>> {
             .fetch_all(pool)
             .await
             .context("load group types")?;
-    let mut types = Vec::with_capacity(rows.len());
-    for (machine_name, label, config) in rows {
-        let mut config = config;
-        if let Some(obj) = config.as_object_mut() {
-            obj.insert("machine_name".into(), machine_name.clone().into());
-            obj.insert("label".into(), label.into());
-        }
-        match serde_json::from_value::<GroupType>(config) {
-            Ok(t) => types.push(t),
-            // A type that cannot be read must not open its groups: fail the
-            // load, and with it every governed decision (which denies).
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "group type '{machine_name}' has unreadable config: {e}"
-                ));
-            }
-        }
+    rows.into_iter()
+        .map(|(machine_name, label, config)| parse_type(machine_name, label, config))
+        .collect()
+}
+
+/// One stored group type. A type that cannot be read must not open its
+/// groups: it fails the load, and with it every governed decision (which
+/// denies).
+pub(crate) fn parse_type(
+    machine_name: String,
+    label: String,
+    mut config: serde_json::Value,
+) -> Result<GroupType> {
+    if let Some(obj) = config.as_object_mut() {
+        obj.insert("machine_name".into(), machine_name.clone().into());
+        obj.insert("label".into(), label.into());
     }
-    Ok(types)
+    serde_json::from_value::<GroupType>(config)
+        .map_err(|e| anyhow::anyhow!("group type '{machine_name}' has unreadable config: {e}"))
 }
 
 #[cfg(test)]
@@ -890,6 +972,69 @@ mod tests {
             ),
         ];
         GroupTypeSet::new([t])
+    }
+
+    fn page(id: Uuid) -> Item {
+        Item {
+            id,
+            current_revision_id: None,
+            item_type: "page".to_string(),
+            title: String::new(),
+            author_id: Uuid::nil(),
+            status: 1,
+            created: 0,
+            changed: 0,
+            promote: 0,
+            sticky: 0,
+            fields: serde_json::Value::Null,
+            stage_id: crate::models::stage::LIVE_STAGE_ID,
+            language: "en".to_string(),
+            item_group_id: id,
+            retention_days: None,
+            comment_mode: None,
+        }
+    }
+
+    #[test]
+    fn facts_answer_only_for_their_viewer_operation_and_items() {
+        let set = set();
+        let member = UserContext::authenticated(Uuid::now_v7(), vec![])
+            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+        let other = UserContext::authenticated(Uuid::now_v7(), vec![])
+            .with_roles(vec![AUTHENTICATED_ROLE_NAME.into()]);
+        let asked = page(Uuid::now_v7());
+        let missing = page(Uuid::now_v7());
+        let mut facts = GroupFacts::new("view", &member);
+        facts.asked.insert(asked.id);
+        facts.by_item.insert(
+            asked.id,
+            vec![GroupFact {
+                item_id: asked.id,
+                group_type: "team".into(),
+                is_self: false,
+                member: true,
+                roles: vec![],
+            }],
+        );
+        assert_eq!(
+            decide_from(&set, &asked, "view", &member, &facts),
+            GroupDecision::Allow
+        );
+        // Another viewer cannot borrow the member's standing.
+        assert_eq!(
+            decide_from(&set, &asked, "view", &other, &facts),
+            GroupDecision::Deny
+        );
+        // An item the facts were not fetched for is not taken as ungrouped.
+        assert_eq!(
+            decide_from(&set, &missing, "view", &member, &facts),
+            GroupDecision::Deny
+        );
+        // Nor do view facts answer an update.
+        assert_eq!(
+            decide_from(&set, &asked, "update", &member, &facts),
+            GroupDecision::Deny
+        );
     }
 
     #[test]
