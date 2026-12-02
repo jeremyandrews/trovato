@@ -381,8 +381,16 @@ async fn create_token_form(
     render_tokens_page(&state, &session, &user, page).await
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
+    &[super::account::AccountRoute {
+        path: "/user/tokens",
+        param: super::account::Param::Any,
+        methods: || get(tokens_page).post(create_token_form),
+    }];
+
 pub fn router() -> Router<AppState> {
-    Router::new().route("/user/tokens", get(tokens_page).post(create_token_form))
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
 }
 
 /// The API token JSON API, under `/api/v1` ([`super::api`]).

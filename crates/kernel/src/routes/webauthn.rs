@@ -1051,15 +1051,51 @@ async fn passkeys_page(State(state): State<AppState>, session: Session) -> Respo
     }
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/passkeys",
+        param: super::account::Param::Any,
+        methods: || axum::routing::get(passkeys_page),
+    },
+    super::account::AccountRoute {
+        path: "/user/webauthn/register/start",
+        param: super::account::Param::Any,
+        methods: || post(register_start),
+    },
+    super::account::AccountRoute {
+        path: "/user/webauthn/register/finish",
+        param: super::account::Param::Any,
+        methods: || post(register_finish),
+    },
+    super::account::AccountRoute {
+        path: "/user/webauthn/login/start",
+        param: super::account::Param::Any,
+        methods: || post(login_start),
+    },
+    super::account::AccountRoute {
+        path: "/user/webauthn/login/finish",
+        param: super::account::Param::Any,
+        methods: || post(login_finish),
+    },
+    super::account::AccountRoute {
+        path: "/user/passkeys/{id}/rename",
+        param: super::account::Param::Any,
+        methods: || post(rename_credential),
+    },
+    super::account::AccountRoute {
+        path: "/user/passkeys/{id}/revoke",
+        param: super::account::Param::Any,
+        methods: || post(revoke_credential),
+    },
+    super::account::AccountRoute {
+        path: "/user/password/remove",
+        param: super::account::Param::Any,
+        methods: || post(remove_password),
+    },
+];
+
 /// The WebAuthn ceremony router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/user/passkeys", axum::routing::get(passkeys_page))
-        .route("/user/webauthn/register/start", post(register_start))
-        .route("/user/webauthn/register/finish", post(register_finish))
-        .route("/user/webauthn/login/start", post(login_start))
-        .route("/user/webauthn/login/finish", post(login_finish))
-        .route("/user/passkeys/{id}/rename", post(rename_credential))
-        .route("/user/passkeys/{id}/revoke", post(revoke_credential))
-        .route("/user/password/remove", post(remove_password))
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
 }

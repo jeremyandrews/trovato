@@ -9,20 +9,20 @@
 //! patterns an administrator sets, gather's canonical redirects) do not call
 //! it: they are not a blog owner's input.
 //!
-//! This is an explicit reserved-prefix list, not "every path a registered
-//! route answers": the kernel's routers are built once at startup and have
-//! no index a plain function can query without a `Router` reference (see
-//! `docs/design/hosted-tenancy.md` "Startup-only routers", a later part's
-//! work). The prefixes below are exactly `check_redirect`'s own system-path
-//! skip list (`crates/kernel/src/middleware/redirect.rs`) plus `/user`,
-//! `/search`, `/cron` and `/_tenant`, so a write can never create a redirect
-//! or alias `check_redirect` would have ignored anyway.
+//! Under `/user` the rule is the kernel's account routes themselves
+//! (`crate::routes::account`, the definition the router serves them from),
+//! not the whole prefix: `/user/login` or `/user/verify/<token>` is refused,
+//! a Drupal profile path such as `/user/1` is not (B426). Elsewhere it is an
+//! explicit reserved-prefix list: the prefixes below are `check_redirect`'s
+//! own system-path skip list (`crates/kernel/src/middleware/redirect.rs`)
+//! plus `/search`, `/cron` and `/_tenant`, so a write can never create a
+//! redirect or alias `check_redirect` would have ignored anyway.
 
 /// The path prefixes a stored source or alias may never start with, after
 /// stripping a language prefix.
 const RESERVED_PREFIXES: &[&str] = &[
-    "/user", "/admin", "/api", "/static", "/files", "/file", "/install", "/oauth", "/health",
-    "/search", "/cron", "/_tenant",
+    "/admin", "/api", "/static", "/files", "/file", "/install", "/oauth", "/health", "/search",
+    "/cron", "/_tenant",
 ];
 
 /// Whether `path` itself, taken literally, is a kernel system path.
@@ -31,6 +31,7 @@ const RESERVED_PREFIXES: &[&str] = &[
 /// the site's real languages.
 pub fn is_reserved_path(path: &str) -> bool {
     path == "/"
+        || crate::routes::account::is_account_route(path)
         || RESERVED_PREFIXES.iter().any(|p| {
             path == *p
                 || path
@@ -50,18 +51,40 @@ pub fn is_reserved_path(path: &str) -> bool {
 /// stays an ordinary path. One `language` lookup, made only when the rest of
 /// the path would be reserved; never on the request path.
 pub async fn is_reserved(pool: &sqlx::PgPool, path: &str) -> anyhow::Result<bool> {
-    if is_reserved_path(path) {
+    reserved_by(pool, path, is_reserved_path).await
+}
+
+/// Whether `path` is one of the kernel's account routes, as written or once
+/// a leading site language prefix is stripped, as [`is_reserved`] judges
+/// it. For the Drupal importer, an operator's writer that may claim any
+/// other path but never a page the kernel serves under `/user`.
+pub async fn is_account_route<'e, E>(executor: E, path: &str) -> anyhow::Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    reserved_by(executor, path, crate::routes::account::is_account_route).await
+}
+
+/// `test(path)`, or `test` of the rest of `path` when its first segment is
+/// a language of the site.
+async fn reserved_by<'e, E>(executor: E, path: &str, test: fn(&str) -> bool) -> anyhow::Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    if test(path) {
         return Ok(true);
     }
     let Some((candidate, rest)) = split_first_segment(path) else {
         return Ok(false);
     };
-    if !is_reserved_path(rest) {
+    if !test(rest) {
         return Ok(false);
     }
-    Ok(crate::models::Language::find_by_id(pool, candidate)
-        .await?
-        .is_some())
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM language WHERE id = $1")
+        .bind(candidate)
+        .fetch_optional(executor)
+        .await?;
+    Ok(found.is_some())
 }
 
 /// For an admin form: push a validation error on `field` when `path` is
@@ -157,5 +180,23 @@ mod tests {
     #[test]
     fn a_path_that_merely_contains_user_is_not_caught_by_accident() {
         assert!(!is_reserved_path("/user-guide"));
+    }
+
+    #[test]
+    fn a_drupal_profile_path_is_not_reserved() {
+        for path in ["/user/1", "/user/1/track", "/user/1/track/feed"] {
+            assert!(!is_reserved_path(path), "{path} should not be reserved");
+        }
+    }
+
+    #[test]
+    fn a_parameterised_account_route_is_reserved() {
+        for path in [
+            "/user/verify/some-token",
+            "/user/password-reset/some-token",
+            "/user/0190a3c4-1b2c-7d3e-8f40-123456789abc",
+        ] {
+            assert!(is_reserved_path(path), "{path} should be reserved");
+        }
     }
 }

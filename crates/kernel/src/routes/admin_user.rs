@@ -2558,9 +2558,17 @@ async fn save_permissions(
     Redirect::to("/admin/people/permissions").into_response()
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
+    &[super::account::AccountRoute {
+        path: "/user/{id}/cancel",
+        param: super::account::Param::Uuid,
+        methods: || get(cancel_form).post(cancel_submit),
+    }];
+
 /// Build the router for admin user, role, and permission routes.
 pub fn router() -> Router<AppState> {
-    Router::new()
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .route("/admin/people", get(list_users))
         .route(
             "/admin/people/add",
@@ -2574,7 +2582,6 @@ pub fn router() -> Router<AppState> {
             "/admin/people/{id}/delete",
             get(delete_user_form).post(delete_user),
         )
-        .route("/user/{id}/cancel", get(cancel_form).post(cancel_submit))
         .route(
             "/admin/people/{id}/cancel",
             get(cancel_form).post(cancel_submit),

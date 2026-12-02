@@ -1,0 +1,1 @@
+Stored redirects under `/user/`, such as a Drupal site's imported `/user/1` profile redirects, are served again; PR 410 had skipped every redirect under `/user` to protect the login page, and now only the kernel's own account routes, read from the definition the router serves them from, are protected.
