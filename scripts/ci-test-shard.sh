@@ -72,8 +72,9 @@ fi
 
 # The partition. Longest first onto the least loaded shard, by the measured
 # cost of each target in .config/ci-test-weights.txt, starting from the work
-# each shard already carries outside this script (its `@shard` lines: the unit
-# and doc tests). Index modulo three, which this replaced, put the three
+# each shard already carries outside this script (its `@shard` lines: the
+# wait for disk space and the kernel library build before the first test).
+# Index modulo three, which this replaced, put the three
 # slowest targets and the unit tests on one runner and left it ten minutes
 # behind the other two.
 #
@@ -147,13 +148,14 @@ TEST_TIMINGS_FILE="${TEST_TIMINGS_FILE:-}"
 #
 # `--workspace`, not `-p` for each package with a target here, for the same
 # reason: features are resolved over the packages selected, and trovato-mcp
-# turns on clap's `env`, which the kernel's own selection does not. The unit
-# and doc steps before this build the whole workspace, so a shard without
-# trovato-mcp's target compiled trovato-kernel, trovato-sdk and
-# trovato-test-utils a second time with other hashes: 95 and 108 s of shards 1
-# and 2 in run 46748047179 (B396). With `--workspace` and `--test` filters,
-# cargo still builds only the named test binaries and what they need, with the
-# features the unit and doc steps used. cargo still runs the targets one after another, so no two
+# turns on clap's `env`, which the kernel's own selection does not. A unit
+# step before this (on a Coverage shard, and on the Test shards until B422)
+# builds the whole workspace, so a shard without trovato-mcp's target compiled
+# trovato-kernel, trovato-sdk and trovato-test-utils a second time with other
+# hashes: 95 and 108 s of shards 1 and 2 in run 46748047179 (B396). With
+# `--workspace` and `--test` filters, cargo still builds only the named test
+# binaries and what they need, with the features a whole workspace build
+# resolves. cargo still runs the targets one after another, so no two
 # of them touch the database at the same time; the tests INSIDE a target run
 # in parallel (four threads, below), as they do in a local `cargo test`, which
 # is what the targets' own locks are written for.

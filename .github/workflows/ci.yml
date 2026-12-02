@@ -126,12 +126,11 @@ jobs:
   # runnable from a bare `createdb` — were invisible to every job here until
   # they were added.
   #
-  # CAPACITY, when this job starts running out of disk again. Shard 1 used to
-  # carry all of the unit and doc tests and finished at ~13 GB free, against
-  # 19-20 GB for shards 2 and 3, so it was the one that tipped first. They are
-  # now spread one part per shard (see "Unit tests" below). If one shard still
-  # tips, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
-  # unit/doc steps into their own job. The fourth shard (B371) was added for
+  # CAPACITY. Shard 1 used to carry all of the unit and doc tests and
+  # finished at ~13 GB free, against 19-20 GB for shards 2 and 3, so it was
+  # the one that tipped first. They were then spread one part per shard, and
+  # since B422 they run in their own job (`unit`, below), beside the shards:
+  # a shard now builds and runs integration targets only. The fourth shard (B371) was added for
   # time, not disk: at three, a warm shard had grown to 24 minutes against a
   # 30 minute budget (270 targets, 90 of them added since the budget was set),
   # and a cold dependency cache or a slow runner took it over. A fourth
@@ -225,8 +224,8 @@ jobs:
       #
       # In the background: the deletion took 0.9 to 1.7 minutes of every
       # shard's critical path (run 45316035626), and nothing before the
-      # integration build needs the space. The toolchain, the cache restore,
-      # the WASM build and the unit or doc step run meanwhile; "Wait for the
+      # integration build needs the space. The toolchain, the cache restore
+      # and the WASM build run meanwhile; "Wait for the
       # disk space" below is the point past which the space is needed, and it
       # waits for this to finish.
       - name: Free up runner disk space (in the background)
@@ -289,64 +288,19 @@ jobs:
         id: plugins
         run: ./scripts/ci-build-plugins.sh
 
-      # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
-      # a new migration that would break the previous release fails here unless
-      # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
-      # so a failure says what it is; the unit test step reuses its build.
-      - name: Migration compatibility rule
-        if: ${{ matrix.shard == 1 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
-
-      # Unit + doc tests are cheap relative to the integration binaries, so each
-      # runs once for the whole workspace rather than on every shard. They are
-      # split one part each on shards 1 to 3 (shard 4 has none), because each
-      # part's cost is mostly one compile of the kernel with `cfg(test)`: on one
-      # shard they were 6.7 minutes that put shard 1 ten minutes behind the
-      # others (run 45316035626). scripts/ci-test-shard.sh starts each shard's integration
-      # share from these, through the `@shard` lines of
-      # .config/ci-test-weights.txt; move a part here and move its line there.
+      # The unit, doc and migration rule steps are not here: they run once for
+      # the whole workspace in the `unit` job below, beside the shards (B422).
       #
-      # `--bins` is NOT redundant with `--lib`, and leaving it off silently drops
-      # tests: `trovato-phase0` has no library target at all, so its 13 unit
-      # tests exist only in its bin target. (For `trovato-kernel` the two do
-      # overlap — main.rs declares the same module set as lib.rs and defines no
-      # tests of its own, so its unit tests run twice. That duplication costs a
-      # few seconds and one binary link, which is a price worth paying to avoid
-      # hard-coding which packages need `--bins` — the same fail-open trap the
-      # dynamic target enumeration below exists to avoid.)
+      # From the plugin build on, no step takes the default `success()`
+      # condition: each runs when the step before it in the integration chain
+      # succeeded, from the disk wait to the slow test budget, so the guards
+      # report on what actually ran (B371). Any failed step still fails the
+      # job.
       #
-      # Under nextest, one process per test and as many at once as there are
-      # cores, which is what dropped `--test-threads=1`: what it guarded was the
-      # process environment, which `EnvGuard` (crates/test-utils/src/env.rs)
-      # already locks and which no other test process can see.
-      - name: Unit tests (library targets)
-        if: ${{ matrix.shard == 1 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci
-      - name: Unit tests (binary targets)
-        if: ${{ matrix.shard == 2 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: cargo nextest run --no-fail-fast --workspace --bins --profile ci
-      # nextest does not run doc tests; cargo does. Each crate's doc tests are
-      # timed together, for the budget step (scripts/ci-test-timings.awk).
-      - name: Doc tests
-        if: ${{ matrix.shard == 3 && !cancelled() && steps.plugins.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          mkdir -p target/ci-timings
-          cargo test --no-fail-fast --all --doc 2>&1 \
-            | awk -v doc=1 -v targets=target/ci-timings/doc.txt -f scripts/ci-test-timings.awk
-
-      # A failing migration rule, unit or doc step must not hide the shard's
-      # integration targets, which no other step runs (B371). So from the
-      # plugin build on, no step takes the default `success()` condition: each
-      # runs when the step before it in its own chain succeeded, the unit and
-      # doc steps after `steps.plugins`, the integration chain from the disk
-      # wait to the slow test budget one step after another. Any failed step
-      # still fails the job.
-      #
-      # Here, not before the first build: the unit or doc step builds into
-      # the ~14 GB the runner starts with while the deletion runs (it took
-      # 74 to 108 s of waiting in run 45406677098), and is done long before
-      # the 60-odd integration binaries below need the reclaimed space.
+      # Here, not before the first build: the cache restore and the WASM
+      # build fit in the ~14 GB the runner starts with while the deletion
+      # runs, and the 60-odd integration binaries below need the reclaimed
+      # space.
       - name: Wait for the disk space
         id: disk
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
@@ -579,25 +533,17 @@ jobs:
           echo "shared conference fixture is unique — no contamination from this shard."
 
       # The per-test budget: no test over 30 s unless .config/slow-tests.txt
-      # says why. Unit tests are timed one by one by nextest's JUnit report,
-      # integration tests one by one by libtest (see scripts/ci-test-shard.sh),
-      # doc tests one crate at a time. Both integration passes count, so a test
-      # that is only slow on a database that has been used once is caught too.
+      # says why. Integration tests are timed one by one by libtest (see
+      # scripts/ci-test-shard.sh); the unit and doc tests have their own budget
+      # step in the `unit` job. Both integration passes count, so a test that
+      # is only slow on a database that has been used once is caught too.
       #
-      # Every report a shard should have is passed whether or not it exists,
-      # and the script fails on a missing or empty one: a report that went
-      # missing would otherwise leave its tests out of the budget, unnoticed.
+      # Both reports are passed whether or not they exist, and the script
+      # fails on a missing or empty one: a report that went missing would
+      # otherwise leave its tests out of the budget, unnoticed.
       - name: Slow test budget
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          reports="target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests"
-          case "${{ matrix.shard }}" in
-            1|2) reports="$reports target/nextest/ci/junit.xml" ;;
-            3) reports="$reports target/ci-timings/doc.txt" ;;
-          esac
-          # shellcheck disable=SC2086
-          ./scripts/ci-slow-tests.sh $reports
+        run: ./scripts/ci-slow-tests.sh target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
 
       # The measured times, kept so the partition in .config/ci-test-weights.txt
       # can be refreshed from real runs (docs/testing-ci.md says how).
@@ -606,9 +552,170 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-timings-shard-${{ matrix.shard }}
-          path: |
-            target/ci-timings/
-            target/nextest/ci/junit.xml
+          path: target/ci-timings/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # The unit and doc tests, once for the whole workspace, beside the Test
+  # shards (B422). Until B422 they ran one part on each of shards 1 to 3,
+  # before that shard's integration tests, and so added their minutes to the
+  # slowest job: shard 1's `--lib` step alone took about 280 s, because the
+  # kernel's unit test build waits for its dev-dependency
+  # trovato-kernel-test-common, which needs the kernel library first. Here
+  # they cost a runner of their own and none of a shard's wall clock. They
+  # belong to the same workflow run as the shards, so a red unit test turns
+  # the pull request's CI red like a red shard does.
+  #
+  # Postgres and Redis because some unit tests use them (the token expiry
+  # test in models/api_token.rs, the cron lock tests), and the WASM plugins
+  # because some load them (tap/registry.rs loads trovato_blog). Without them
+  # those tests skip themselves, so CI would no longer run them.
+  unit:
+    name: Unit and doc tests
+    runs-on: ubuntu-latest
+    # BUDGET: expected time plus half, to catch a hang, not to time a run.
+    # Set from the B422 pull request's first measured runs; see
+    # docs/testing-ci.md.
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: trovato
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    # The Test job's environment, value for value: rust-cache hashes every
+    # CARGO_* and RUST* variable into its key, and this job restores the Test
+    # job's cache (below). CARGO_PROFILE_DEV_DEBUG as there, for the same
+    # reason: a quarter less CPU to build the kernel's test targets.
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - name: Key the cache on the dev profile
+        id: profile
+        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      # The Test job's cache, restored under its own key (`shared-key` stands
+      # in for the job name that rust-cache would otherwise put in the key),
+      # and never saved: this job builds the same dependencies with the same
+      # features, so a cache of its own would only take another share of the
+      # repository's 10 GB of cache storage from main's (see the note above
+      # the Test job's rust-cache step).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          shared-key: profile-${{ steps.profile.outputs.hash }}-test
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Build WASM plugins
+        id: plugins
+        run: ./scripts/ci-build-plugins.sh
+
+      # The expand-then-contract rule (docs/design/upgrades-and-probes.md §3):
+      # a new migration that would break the previous release fails here unless
+      # it carries `-- trovato:contract <release>: <reason>`. First, on its own,
+      # so a failure says what it is; the library unit test step reuses its
+      # build.
+      #
+      # From here on every step runs on the plugin build's outcome, not on the
+      # default `success()`, so one failing step does not hide the tests of
+      # the next. Any failed step still fails the job.
+      - name: Migration compatibility rule
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: cargo nextest run --no-fail-fast --workspace --lib --profile ci -E 'test(migration_rule)'
+
+      # `--bins` is NOT redundant with `--lib`, and leaving it off silently drops
+      # tests: `trovato-phase0` has no library target at all, so its 13 unit
+      # tests exist only in its bin target. (For `trovato-kernel` the two do
+      # overlap: main.rs declares the same module set as lib.rs and defines no
+      # tests of its own, so its unit tests run twice. That duplication costs a
+      # few seconds and one binary link, which is a price worth paying to avoid
+      # hard-coding which packages need `--bins`, the same fail-open trap the
+      # dynamic target enumeration in scripts/ci-test-shard.sh exists to avoid.)
+      #
+      # Under nextest, one process per test and as many at once as there are
+      # cores, which is what dropped `--test-threads=1`: what it guarded was the
+      # process environment, which `EnvGuard` (crates/test-utils/src/env.rs)
+      # already locks and which no other test process can see.
+      #
+      # Each step writes nextest's JUnit report to the same path, so each
+      # copies it aside for the budget step before the next overwrites it.
+      - name: Unit tests (library targets)
+        id: lib
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          cargo nextest run --no-fail-fast --workspace --lib --profile ci || rc=$?
+          mkdir -p target/ci-timings
+          cp target/nextest/ci/junit.xml target/ci-timings/unit-lib.xml || rc=1
+          exit "$rc"
+      - name: Unit tests (binary targets)
+        id: bins
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: |
+          set -uo pipefail
+          rc=0
+          cargo nextest run --no-fail-fast --workspace --bins --profile ci || rc=$?
+          mkdir -p target/ci-timings
+          cp target/nextest/ci/junit.xml target/ci-timings/unit-bins.xml || rc=1
+          exit "$rc"
+      # nextest does not run doc tests; cargo does. Each crate's doc tests are
+      # timed together, for the budget step (scripts/ci-test-timings.awk).
+      - name: Doc tests
+        id: doc
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/ci-timings
+          cargo test --no-fail-fast --all --doc 2>&1 \
+            | awk -v doc=1 -v targets=target/ci-timings/doc.txt -f scripts/ci-test-timings.awk
+          df -h /
+
+      # The per-test budget, as on the Test shards: no test over 30 s unless
+      # .config/slow-tests.txt says why. Unit tests are timed one by one by
+      # nextest's JUnit reports, doc tests one crate at a time. Every report is
+      # passed whether or not it exists, and the script fails on a missing or
+      # empty one.
+      - name: Slow test budget
+        if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
+        run: |
+          ./scripts/ci-slow-tests.sh target/ci-timings/unit-lib.xml \
+            target/ci-timings/unit-bins.xml target/ci-timings/doc.txt
+
+      # The measured times, for docs/testing-ci.md's remeasuring.
+      - name: Keep the test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timings-unit
+          path: target/ci-timings/
           if-no-files-found: ignore
           retention-days: 30
 
