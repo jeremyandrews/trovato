@@ -23,7 +23,8 @@
 
     {% if comments %}
     {# The indent is the depth class (static/css/base.css, "Comment depth"),
-       capped at depth 6: comment--deep marks a reply deeper than that. #}
+       capped at depth 6 (depth 3 below 30rem): comment--deep marks a reply
+       deeper than 6. #}
     <div class="comments__list">
         {% for comment in comments %}
         <article class="comment comment--depth-{{ comment.depth }}{% if comment.depth > 6 %} comment--deep{% endif %}" id="comment-{{ comment.id }}">

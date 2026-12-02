@@ -253,7 +253,9 @@ that follows the reader. That is the design below.
   underlines while a new theme inherits underlined links in running text.
   Buttons, pager links and comment action links keep no underline through
   their own classes, which they already had. Header navigation is stock look
-  (`theme.css`); each theme styles its own. The body field label rule and the
+  (`theme.css`); each theme styles its own, except the menu button's closed
+  state (`.site-nav.site-nav--closed { display: none }`), which `site-nav.js`
+  relies on and so lives in `base.css`. The body field label rule and the
   search box layout are kernel behaviour, not look, so they moved to
   `base.css` too.
 - `theme.css` keeps only the stock look and its font `@import`, and is linked
@@ -320,7 +322,7 @@ only where a theme lists them.
 | `density` | token | `airy`, `regular`, `compact` | spacing scale; body line height never under 1.5 |
 | `sidebar` | structural | at most three of `none`, `left`, `right` (`right` is the inline end and `left` the inline start, so they swap sides on right to left pages; the screen labels them "After the text" and "Before the text" there) | a class on `<body>` |
 | `header_style` | structural | at most three per theme, from the theme's list | a class on `<body>` |
-| `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
+| `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser; the teaser carries the list image only in `log`, `cards`, `sections` and `grid`, never in `dense` or `titles`, and only in a theme that lists `featured_images` with it set to `on`, so Cronaca's `cards` have no image) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
 | `featured_images` | structural | at most `on`, `off`; a theme may list only `on` (Pellicola does); Bolina, Pietra and Rivista list `on`, `off` (default `on`); Cronaca and Foglio do not list it and show no list images | a class on `<body>`; `off` hides the item's image in lists and signatures, never on the post page |
 | `logo`, `logo_dark`, `header_image`, `favicon` | upload | a file id (see "Uploaded images") | markup only, never CSS |
 | `logo_alt`, `header_image_alt` | text | plain text, 1 to 150 characters after trimming, no character of general category Cc or Cf (so no bidi overrides U+202A to U+202E or U+2066 to U+2069) | HTML through autoescape only |
@@ -429,7 +431,9 @@ field never unstyles a blog.
 
 **No default tenant fallback.** Part (b) adds
 `SiteConfig::get_own_for_tenant(pool, key, tenant_id)`, which reads only that
-tenant's row and never falls back. Every theme key above that is per blog is
+tenant's row and never falls back, and returns the stored value exactly as
+stored, never resolving `env:` or `literal:` references, for the default
+tenant too (so `env:DATABASE_URL` typed as alt text stays that text). Every theme key above that is per blog is
 read only through it; the network only keys only through `SiteConfig::get`.
 A missing per blog key means the theme's default (settings) or
 `theme_network_default` (choice), never the network blog's own value.
@@ -451,7 +455,9 @@ a blog is:
 3. otherwise `stock`.
 
 The same check runs on write: a value outside offered plus extra, or not
-installed, is refused with a message naming the offered themes. The default
+installed, is refused with a message naming the offered themes. A
+`themes_offered` write that names an `extra_only` theme is refused too: such
+a theme reaches a blog only through that blog's `themes_extra`. The default
 tenant is a blog like any other here; on a single site install its own
 `theme_default` is the value it already stores, so nothing changes.
 
@@ -597,8 +603,11 @@ scheduled theme changes, settings import and export (BL candidates later).
   `--surface`, `--gray-100` = `--surface`; `--primary`, `--primary-dark` =
   adjusted `--accent`; `--on-primary` = `--on-accent`;
   `--gradient-primary` = `linear-gradient(var(--primary), var(--primary))`;
-  `--primary-50`, `--primary-light` = `--surface` with the accent mixed in,
-  decoration only. The login card header and the skip link are fills, not
+  `--primary-50`, `--primary-light` = `--surface` with the accent mixed in;
+  where `base.css` draws accent text on `--primary-50` (pager hover) the pair
+  test holds it to 4.5:1, and part (d) replaces the input focus box-shadow
+  (`--primary-light`) with the adjusted accent at 3:1 against `--page` and
+  `--surface`, so an input's focus indicator meets the 2px, 3:1 rule. The login card header and the skip link are fills, not
   text: part (d) points them at `--gradient-hero`, which is solid
   `--surface-header`, with `--on-hero` and `--on-hero-muted` = `--on-header`
   (or `--text` and `--text-muted` when the header keeps the page polarity),
@@ -682,9 +691,11 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Before first paint:** `/static/js/scheme.js?v=…`, a static file loaded
   in `<head>` without `defer` (about 600 bytes), reads the stored choice and
   sets `data-scheme="light|dark|device"` on `<html>` (absent only when
-  nothing is stored). No
+  nothing is stored), and ignores any stored value other than those three. No
   inline script. Once the DOM is ready it also checks the radio button that
-  matches the stored choice. The control ships with the `hidden` attribute and the same
+  matches the stored choice, or with nothing stored "Device" when the owner's
+  scheme is `device` and otherwise the owner's fixed mode, so the control
+  shows what the reader sees. The control ships with the `hidden` attribute and the same
   script removes it, so with scripts off the page follows the owner's setting
   or the device and shows no dead control.
 - **CSS:** the compiled sheet declares light tokens on `:root`, dark tokens
@@ -937,7 +948,12 @@ and "Customise" and "Use this theme" buttons.
   or gather page and rendered by the front end page builder only, never
   dispatched to another handler, and only when the item, term or gather page belongs
   to the host's blog and passes the owner's own `view` access check. So the
-  frame override never wraps an account or admin page. Pages it does render
+  frame override never wraps an account or admin page. While rendering a
+  preview, the page builder writes every link to a path this route would
+  accept as `/_theme/preview?path=<that path>`, so the owner clicks through
+  their own blog inside the frame; every other link (account, admin, another
+  host, off site) keeps its text and styling but loses its `href`, so no click
+  in the frame lands on a page that refuses framing. Pages it does render
   may hold forms (comments, search), so the customise screen's frame is
   `<iframe sandbox="allow-same-origin">` (no `allow-scripts`, `allow-forms`,
   `allow-popups` or `allow-top-navigation`): nothing in the frame runs a
@@ -947,7 +963,8 @@ and "Customise" and "Use this theme" buttons.
   the session, bypasses the page and edge caches, and is sent with
   `Cache-Control: no-store, private`. The session's preview settings are
   cleared on Save, Discard and logout. It links
-  `GET /_theme/preview.css` (owner only, `no-store, private`), which compiles
+  `GET /_theme/preview.css` (owner only, the same host check, reading only
+  `theme_preview.<host's tenant>`; `no-store, private`), which compiles
   the session's settings on each request; it is never served through the
   public hashed URL, never inserted into the cache, and never written to
   `site_config`. Never a public query parameter: a URL never carries settings.
@@ -1224,8 +1241,8 @@ hierarchy.*
 - **Post list `sections` (default):** posts grouped under section headings
   (one per category, the four
   categories with the most recent posts; choosing sections is a later BL candidate), each section a row of three items
-  (image above title, then summary and byline) on desktop, one column on
-  phones. Also offered: `cards`, `dense`.
+  (image above title, then summary and byline) from 60rem, two a row from
+  40rem, one column on phones. Also offered: `cards`, `dense`.
 - **Front page signature, lead story over sections:** the newest promoted
   ("sticky") story, or the newest story when none is sticky, as a large lead (image on the inline start half, headline
   and summary on the other half, on desktop; stacked on phones), two

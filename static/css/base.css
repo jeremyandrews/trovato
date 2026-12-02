@@ -1184,6 +1184,14 @@ form select:focus {
     margin-top: 0.25rem;
 }
 
+/* The closed state static/js/site-nav.js sets on the nav below 768px.
+   Behaviour, not look: without it the Menu button reports the nav closed
+   while it stays open. Two classes, so a theme's `.site-nav { display }`
+   loaded later cannot undo it. */
+.site-nav.site-nav--closed {
+    display: none;
+}
+
 /* Hide field labels for body/content fields — show only the value.
    Other scalar fields keep their label; it carries its own separator. */
 .field-field_body .field__label,
