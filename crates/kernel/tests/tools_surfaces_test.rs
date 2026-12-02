@@ -45,7 +45,10 @@ async fn call(
         .method(method)
         .uri(path)
         .header(header::AUTHORIZATION, format!("Bearer {raw}"))
-        .header("x-forwarded-for", format!("10.77.{}.{}", rand_octet(), rand_octet()));
+        .header(
+            "x-forwarded-for",
+            format!("10.77.{}.{}", rand_octet(), rand_octet()),
+        );
     let request = match body {
         Some(b) => {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -101,7 +104,11 @@ fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it
         assert!(!names.contains(&"item_create"), "{names:?}");
 
         let (status, _) = call(app, "GET", "/api/v1/tools/item_create", &raw, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "a hidden tool is not described");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "a hidden tool is not described"
+        );
 
         let (status, body) = call(
             app,
@@ -120,7 +127,10 @@ fn a_user_without_the_permission_does_not_see_the_tool_and_is_refused_calling_it
             .filter(|r| sqlx::Row::get::<String, _>(*r, "tool") == "item_create")
             .collect();
         assert_eq!(denied.len(), 1);
-        assert_eq!(sqlx::Row::get::<String, _>(denied[0], "outcome"), "forbidden");
+        assert_eq!(
+            sqlx::Row::get::<String, _>(denied[0], "outcome"),
+            "forbidden"
+        );
     });
 }
 

@@ -1106,7 +1106,10 @@ async fn tools_report(
     let query = ListQuery::from_params(&params);
     let pick = |key: &str, allowed: &[&str]| -> Option<String> {
         let wanted = params.get(key).map(|v| v.trim()).unwrap_or("");
-        allowed.iter().find(|a| **a == wanted).map(|a| (*a).to_string())
+        allowed
+            .iter()
+            .find(|a| **a == wanted)
+            .map(|a| (*a).to_string())
     };
     let tool_names: Vec<String> = crate::tools::registry()
         .names()

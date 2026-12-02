@@ -13,13 +13,13 @@ use uuid::Uuid;
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
-use crate::LIVE_STAGE_ID;
 use crate::content::MAX_TITLE_LENGTH;
 use crate::content::WriteDenied;
 use crate::content::owned_vocabulary;
 use crate::gather::types::{FilterValue, QueryContext};
 use crate::models::Item;
 use crate::models::item::{CreateItem, UpdateItem};
+use crate::models::stage::LIVE_STAGE_ID;
 use crate::pagination::{Page, PageParams, Window};
 use crate::search::MAX_QUERY_LENGTH;
 
@@ -300,7 +300,9 @@ fn item_get() -> Tool {
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
-            Ok::<_, ToolError>(ItemOut(serde_json::to_value(&item).map_err(ToolError::internal)?))
+            Ok::<_, ToolError>(ItemOut(
+                serde_json::to_value(&item).map_err(ToolError::internal)?,
+            ))
         },
     )
 }
@@ -367,7 +369,9 @@ fn item_create() -> Tool {
                 .create(create, &ctx.user)
                 .await
                 .map_err(write_error)?;
-            Ok(ItemOut(serde_json::to_value(&item).map_err(ToolError::internal)?))
+            Ok(ItemOut(
+                serde_json::to_value(&item).map_err(ToolError::internal)?,
+            ))
         },
     )
     .with_describe(|ctx: ToolContext, input: ItemCreateInput| async move {
@@ -450,7 +454,9 @@ fn item_update() -> Tool {
                 .await
                 .map_err(|e| item_error(e, id))?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
-            Ok(ItemOut(serde_json::to_value(&item).map_err(ToolError::internal)?))
+            Ok(ItemOut(
+                serde_json::to_value(&item).map_err(ToolError::internal)?,
+            ))
         },
     )
     .idempotent(true)
@@ -470,7 +476,14 @@ fn item_update() -> Tool {
             changes.push(format!("rename it to \"{title}\""));
         }
         if let Some(status) = input.status {
-            changes.push(if status == 1 { "publish it" } else { "unpublish it" }.to_string());
+            changes.push(
+                if status == 1 {
+                    "publish it"
+                } else {
+                    "unpublish it"
+                }
+                .to_string(),
+            );
         }
         if let Some(fields) = &input.fields {
             let names = fields.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -482,7 +495,10 @@ fn item_update() -> Tool {
             changes.join(", ")
         };
         Ok(Description {
-            summary: format!("Update the {} item \"{}\": {what}.", item.item_type, item.title),
+            summary: format!(
+                "Update the {} item \"{}\": {what}.",
+                item.item_type, item.title
+            ),
             details: serde_json::json!({
                 "id": item.id,
                 "current_title": item.title,
@@ -708,7 +724,10 @@ fn filter_value(v: &Value) -> Result<FilterValue, &'static str> {
         Value::String(s) => Ok(FilterValue::String(s.clone())),
         Value::Number(n) => match n.as_i64() {
             Some(i) => Ok(FilterValue::Integer(i)),
-            None => n.as_f64().map(FilterValue::Float).ok_or("unsupported number"),
+            None => n
+                .as_f64()
+                .map(FilterValue::Float)
+                .ok_or("unsupported number"),
         },
         Value::Bool(b) => Ok(FilterValue::Boolean(*b)),
         Value::Null => Ok(FilterValue::Null(())),

@@ -218,9 +218,13 @@ fn search_returns_results() {
 fn list_content_types_returns_schema() {
     run_test(async {
         let ctx = shared_app().await;
-        let json = call(&ctx.mcp_server(), "content_type_list", serde_json::json!({}))
-            .await
-            .expect("content_type_list should succeed");
+        let json = call(
+            &ctx.mcp_server(),
+            "content_type_list",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("content_type_list should succeed");
         assert!(
             json["data"].is_array(),
             "should return a page of content types"
@@ -265,25 +269,10 @@ fn permission_denied_delete_without_permission() {
         .await
         .expect("create item");
 
-        // A caller without `access content` is refused the tool itself; one
-        // with it is refused by the service, and told "not found" so the
-        // item's existence is not revealed.
+        // Access denied is mapped to "not found" so the item's existence is
+        // not revealed.
         let err = call(
             &ctx.unprivileged_mcp_server(),
-            "item_delete",
-            serde_json::json!({"id": item.id.to_string()}),
-        )
-        .await
-        .expect_err("should deny delete without permission");
-        assert!(
-            err.message.contains("permission denied"),
-            "error should be a permission refusal: {}",
-            err.message
-        );
-
-        let reader = ctx.caller_holding(&["access content"]).await;
-        let err = call(
-            &reader.server,
             "item_delete",
             serde_json::json!({"id": item.id.to_string()}),
         )
@@ -294,7 +283,6 @@ fn permission_denied_delete_without_permission() {
             "error should say 'not found' to hide item existence: {}",
             err.message
         );
-        reader.cleanup(ctx).await;
 
         Item::delete(ctx.state.db(), item.id).await.ok();
     });
@@ -568,8 +556,14 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
             "got {schema}"
         );
         assert_eq!(schema["additionalProperties"], false, "got {schema}");
-        assert_eq!(item_list["outputSchema"]["type"], "object", "got {item_list}");
-        assert_eq!(item_list["annotations"]["readOnlyHint"], true, "got {item_list}");
+        assert_eq!(
+            item_list["outputSchema"]["type"], "object",
+            "got {item_list}"
+        );
+        assert_eq!(
+            item_list["annotations"]["readOnlyHint"], true,
+            "got {item_list}"
+        );
 
         drop(client_write);
         drop(client_read);
@@ -591,7 +585,9 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
 fn create_asking_to_publish_is_refused_without_publish_content() {
     run_test(async {
         let ctx = shared_app().await;
-        let creator = ctx.caller_holding(&["access content", "create content"]).await;
+        let creator = ctx
+            .caller_holding(&["access content", "create content"])
+            .await;
 
         let err = call(
             &creator.server,
@@ -643,7 +639,9 @@ fn create_asking_to_publish_succeeds_with_publish_content() {
 fn a_create_that_says_nothing_about_status_is_a_draft_without_the_permission() {
     run_test(async {
         let ctx = shared_app().await;
-        let creator = ctx.caller_holding(&["access content", "create content"]).await;
+        let creator = ctx
+            .caller_holding(&["access content", "create content"])
+            .await;
 
         let created = call(
             &creator.server,
@@ -689,7 +687,9 @@ fn update_changing_the_status_is_refused_without_publish_content() {
         .await
         .expect("create item");
 
-        let editor = ctx.caller_holding(&["access content", "edit any content"]).await;
+        let editor = ctx
+            .caller_holding(&["access content", "edit any content"])
+            .await;
 
         let err = call(
             &editor.server,

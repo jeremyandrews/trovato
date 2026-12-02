@@ -205,9 +205,12 @@ impl TestContext {
 
         let name = format!("mcp_t_{}", Uuid::now_v7().simple());
         let user = create_test_user(self.state.db(), &name, false).await;
-        let role = Role::create(self.state.db(), &format!("mcp-role-{}", Uuid::now_v7().simple()))
-            .await
-            .expect("create role");
+        let role = Role::create(
+            self.state.db(),
+            &format!("mcp-role-{}", Uuid::now_v7().simple()),
+        )
+        .await
+        .expect("create role");
         for permission in permissions {
             Role::add_permission(self.state.db(), role.id, permission)
                 .await

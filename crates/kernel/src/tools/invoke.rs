@@ -380,4 +380,3 @@ pub async fn describe_tool(
         .find(|t| t.name == name)
         .ok_or_else(|| ToolError::not_found(format!("unknown tool: {name}")))
 }
-

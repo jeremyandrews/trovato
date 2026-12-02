@@ -45,8 +45,13 @@ fn with_describe(tool: Tool) -> Tool {
 #[test]
 fn a_write_tool_without_describe_is_refused() {
     let mut registry = Registry::new();
-    let err = registry.register(tool("probe_write", Effect::Write)).unwrap_err();
-    assert!(matches!(err, RegistryError::MissingDescribe(ref n) if n == "probe_write"), "{err:?}");
+    let err = registry
+        .register(tool("probe_write", Effect::Write))
+        .unwrap_err();
+    assert!(
+        matches!(err, RegistryError::MissingDescribe(ref n) if n == "probe_write"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -86,7 +91,10 @@ fn a_bad_name_is_refused() {
     ] {
         let mut registry = Registry::new();
         let err = registry.register(tool(name, Effect::Read)).unwrap_err();
-        assert!(matches!(err, RegistryError::BadName(_)), "{name:?}: {err:?}");
+        assert!(
+            matches!(err, RegistryError::BadName(_)),
+            "{name:?}: {err:?}"
+        );
     }
     // Sixty four characters is allowed.
     let longest = format!("a{}", "b".repeat(63));
@@ -99,8 +107,13 @@ fn a_bad_name_is_refused() {
 fn a_duplicate_name_is_refused() {
     let mut registry = Registry::new();
     registry.register(tool("probe_read", Effect::Read)).unwrap();
-    let err = registry.register(tool("probe_read", Effect::Read)).unwrap_err();
-    assert!(matches!(err, RegistryError::Duplicate(ref n) if n == "probe_read"), "{err:?}");
+    let err = registry
+        .register(tool("probe_read", Effect::Read))
+        .unwrap_err();
+    assert!(
+        matches!(err, RegistryError::Duplicate(ref n) if n == "probe_read"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -189,5 +202,8 @@ fn only_the_invoker_calls_a_tool_handler() {
         .to_path_buf();
     let mut hits = Vec::new();
     scan(&root, &mut hits);
-    assert!(hits.is_empty(), "handlers called outside the invoker: {hits:?}");
+    assert!(
+        hits.is_empty(),
+        "handlers called outside the invoker: {hits:?}"
+    );
 }

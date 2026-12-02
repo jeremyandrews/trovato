@@ -196,7 +196,12 @@ pub struct Filter {
 /// # Errors
 ///
 /// A database failure.
-pub async fn list(pool: &PgPool, filter: &Filter, limit: i64, offset: i64) -> Result<(Vec<Row>, i64)> {
+pub async fn list(
+    pool: &PgPool,
+    filter: &Filter,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Row>, i64)> {
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM tool_invocation t LEFT JOIN users u ON u.id = t.user_id \
          WHERE ($1::text IS NULL OR t.tool = $1) \
@@ -205,14 +210,14 @@ pub async fn list(pool: &PgPool, filter: &Filter, limit: i64, offset: i64) -> Re
          AND ($4::text IS NULL OR t.outcome = $4) \
          AND ($5::text IS NULL OR u.name ILIKE '%' || $5 || '%')",
     )
-        .bind(&filter.tool)
-        .bind(&filter.effect)
-        .bind(&filter.channel)
-        .bind(&filter.outcome)
-        .bind(&filter.user)
-        .fetch_one(pool)
-        .await
-        .context("failed to count tool invocations")?;
+    .bind(&filter.tool)
+    .bind(&filter.effect)
+    .bind(&filter.channel)
+    .bind(&filter.outcome)
+    .bind(&filter.user)
+    .fetch_one(pool)
+    .await
+    .context("failed to count tool invocations")?;
     let rows = sqlx::query_as::<_, Row>(
         "SELECT t.id, t.created, t.tool, t.effect, t.channel, t.user_id, u.name AS user_name, \
          t.credential_kind, t.outcome, t.duration_ms, t.input \

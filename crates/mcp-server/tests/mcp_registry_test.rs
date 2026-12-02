@@ -67,7 +67,10 @@ fn a_user_without_the_permission_does_not_see_the_tool_over_mcp_and_is_refused()
         assert!(
             !listed.iter().any(|t| t.name == "item_create"),
             "{:?}",
-            listed.iter().map(|t| t.name.to_string()).collect::<Vec<_>>()
+            listed
+                .iter()
+                .map(|t| t.name.to_string())
+                .collect::<Vec<_>>()
         );
 
         let err = server
@@ -108,7 +111,10 @@ fn each_mcp_call_leaves_one_row_and_returns_structured_content() {
         assert_eq!(row.get::<String, _>("channel"), "mcp");
         assert_eq!(row.get::<String, _>("outcome"), "ok");
         assert_eq!(row.get::<String, _>("effect"), "read");
-        assert_eq!(row.get::<Option<Uuid>, _>("user_id"), Some(ctx.admin_user.id));
+        assert_eq!(
+            row.get::<Option<Uuid>, _>("user_id"),
+            Some(ctx.admin_user.id)
+        );
 
         sqlx::query("DELETE FROM tool_invocation WHERE input->>'query' = $1")
             .bind(&marker)

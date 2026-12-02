@@ -57,9 +57,10 @@ impl std::fmt::Debug for TrovatoMcpServer {
 pub fn to_mcp_error(error: &ToolError) -> McpError {
     match error {
         ToolError::NotFound { message } => McpError::invalid_params(message.clone(), None),
-        ToolError::InvalidInput { pointer, message } => {
-            McpError::invalid_params(format!("invalid input at {pointer:?} ({pointer}): {message}"), None)
-        }
+        ToolError::InvalidInput { pointer, message } => McpError::invalid_params(
+            format!("invalid input at {pointer:?} ({pointer}): {message}"),
+            None,
+        ),
         ToolError::Unauthenticated => McpError::invalid_request("authentication required", None),
         ToolError::Forbidden { permission } => {
             McpError::invalid_request(format!("permission denied: {permission}"), None)
@@ -195,7 +196,9 @@ impl TrovatoMcpServer {
         .map_err(|e| to_mcp_error(&e))?;
         match invoked {
             Invoked::Output(value) => Ok(CallToolResult::structured(value)),
-            Invoked::Description(_) => Err(McpError::internal_error("internal error".to_string(), None)),
+            Invoked::Description(_) => {
+                Err(McpError::internal_error("internal error".to_string(), None))
+            }
         }
     }
 }
@@ -231,7 +234,9 @@ impl ServerHandler for TrovatoMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.list_tool_models().await?))
+        Ok(ListToolsResult::with_all_items(
+            self.list_tool_models().await?,
+        ))
     }
 
     async fn call_tool(

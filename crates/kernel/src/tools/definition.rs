@@ -144,7 +144,10 @@ impl Tool {
         let execute: ExecuteFn = Arc::new(move |ctx, input| {
             let parsed: Result<I, _> = serde_json::from_value(input);
             match parsed {
-                Err(e) => Box::pin(std::future::ready(Err(ToolError::invalid("", e.to_string())))),
+                Err(e) => Box::pin(std::future::ready(Err(ToolError::invalid(
+                    "",
+                    e.to_string(),
+                )))),
                 Ok(parsed) => {
                     let fut = execute(ctx, parsed);
                     Box::pin(async move {
@@ -190,7 +193,10 @@ impl Tool {
         self.describe = Some(Arc::new(move |ctx, input| {
             let parsed: Result<I, _> = serde_json::from_value(input);
             match parsed {
-                Err(e) => Box::pin(std::future::ready(Err(ToolError::invalid("", e.to_string())))),
+                Err(e) => Box::pin(std::future::ready(Err(ToolError::invalid(
+                    "",
+                    e.to_string(),
+                )))),
                 Ok(parsed) => Box::pin(describe(ctx, parsed)),
             }
         }));

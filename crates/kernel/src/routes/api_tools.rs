@@ -46,8 +46,10 @@ pub fn api() -> ApiRoutes {
         .post(
             "/tools/{name}",
             call_tool,
-            doc("Call a tool: the body is its input (`X-CSRF-Token` for a session)")
-                .query("describe", "`1` to say what the call would do, without doing it"),
+            doc("Call a tool: the body is its input (`X-CSRF-Token` for a session)").query(
+                "describe",
+                "`1` to say what the call would do, without doing it",
+            ),
         )
 }
 
