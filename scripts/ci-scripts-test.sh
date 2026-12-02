@@ -218,6 +218,19 @@ expect "target: a test's allowlist entry does not cover its target" 1 tb target 
 printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
 expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p2.tests"
 tb_has "target: and counted whole" "@target trovato-kernel::a_test | 95.0 |"
+printf 'trovato-kernel::a_test one 30.02\n' > "$WORK/p1-edge.tests"
+printf 'trovato-kernel::a_test one 30.00\n' > "$WORK/p2-edge.tests"
+expect "target: 60.02 s against 60 fails, though it prints as 60.0" 1 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+printf '\n\n' > "$WORK/blank.tests"
+expect "target: reports of blank lines fail" 1 tb target "$WORK/blank.tests" "$WORK/blank.tests"
+printf 'trovato-kernel::a_test one unavailable\n' > "$WORK/junk.tests"
+expect "target: a line whose time is not a number fails" 1 tb target "$WORK/p1.tests" "$WORK/junk.tests"
+printf 'trovato-kernel::a_test\n' > "$WORK/short.tests"
+expect "target: a line with no time fails" 1 tb target "$WORK/p1.tests" "$WORK/short.tests"
+printf '@target trovato-kernel::a_test | 200 |   \n' > "$WORK/noreason-allow.txt"
+printf 'trovato-kernel::a_test one 50.0\n' > "$WORK/a50.tests"
+expect "target: an @target line without a reason fails" 1 env ALLOW="$WORK/noreason-allow.txt" BUDGETS="$WORK/budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/a50.tests" "$WORK/a50.tests"
+tb_has "target: and says it is malformed" "malformed @target line"
 expect "target: a missing report fails" 1 tb target "$WORK/p1.tests" "$WORK/no-such-pass-2.tests"
 : > "$WORK/empty.tests"
 expect "target: an empty report fails" 1 tb target "$WORK/p1.tests" "$WORK/empty.tests"
@@ -232,7 +245,7 @@ mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test
 mkshard "$WORK/s/under" 700 300 true 20 10 1
 expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
-tb_has "shard: and the building" "of which 31 s running targets and 669 s building and linking"
+tb_has "shard: and the building" "of which 31 s running targets and 669 s building, linking and setting up"
 mkshard "$WORK/s/over" 900 400 true 20 10 1
 expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
 tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
@@ -254,6 +267,8 @@ mkshard "$WORK/s/junk" 700 300 true 20 10 1; echo soon > "$WORK/s/junk/pass-1.ti
 expect "shard: a pass time that is not a number fails" 1 tb shard "$WORK/s/junk" 1
 mkshard "$WORK/s/nocache" 900 400 true 20 10 1; rm "$WORK/s/nocache/cache-hit.txt"
 expect "shard: over budget with no cache report fails" 1 tb shard "$WORK/s/nocache" 1
+mkshard "$WORK/s/unknown" 900 400 unknown 20 10 1
+expect "shard: over budget with a cache result that is neither true nor false fails" 1 tb shard "$WORK/s/unknown" 1
 mkshard "$WORK/s/nopass" 700 300 true 20 10 1; rm "$WORK/s/nopass/pass-2.txt"
 expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
 
@@ -279,6 +294,11 @@ expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK
 expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
 tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
 expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
+mkshard "$WORK/d/with space" 700 300 true 45 10 1
+expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
+tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
+mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
+expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
 # The suite: every shard's passes against the last baseline line, 4000 s.
 for i in 1 2 3 4; do mkshard "$WORK/u/$i" 700 300 true 20 10 1; done
@@ -291,6 +311,10 @@ tb_has "suite: the failure gives the line to write" "suite 4210 | <date and run>
 tb_has "suite: and the file" ".config/ci-budgets.txt"
 mkshard "$WORK/u/7" 910 300 false 20 10 1
 expect "suite: over with a shard that restored no cache is reported, not failed" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
+mkshard "$WORK/u/big" 1100 400 true 20 10 1
+mkshard "$WORK/u/cold-small" 200 100 false 20 10 1
+expect "suite: the warm shards alone over the line fail, whatever a cold shard did" 1 tb suite "$WORK"/u/big "$WORK"/u/big "$WORK"/u/big "$WORK"/u/cold-small
+tb_has "suite: and say so" "::error::the suite's integration passes took 4800 s"
 expect "suite: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/6
 mkshard "$WORK/u/8" 500 300 true 20 10 1
 expect "suite: under the baseline passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/8
@@ -300,6 +324,8 @@ mkshard "$WORK/u/9" 700 300 true 20 10 1; : > "$WORK/u/9/pass-2.time"
 expect "suite: an empty pass time fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK/u/9"
 printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
 expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
+expect "budgets: a tolerance that is not a number fails" 1 env BUDGETS="$WORK/badnum.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\n' > "$WORK/nobase.txt"
 expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 printf 'shard 1200\n' > "$WORK/notarget.txt"
@@ -311,8 +337,27 @@ tb_has "summary: shard 4's row, against its own line" "| 4 | 1210 s | 1400 s | 8
 tb_has "summary: the suite's row" "| All | 4210 s | baseline 4000 s, fails over 4200 s | +5.2% against the baseline | |"
 expect "summary: a missing shard fails" 1 tb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 
-# The real budgets file parses, and every number in it is read by the script.
-expect "budgets: the repository's file has every budget" 0 env BUDGETS="$ROOT/.config/ci-budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" summary "$WORK"/u/1
+# The repository's budgets file: every gate reads its own number from it.
+real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
+expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
+if grep -q "against shard 4's 1300 s budget" "$WORK/out"; then pass "budgets: shard 4's is its own line"; else fail "budgets: shard 4's is its own line"; sed 's/^/     /' "$WORK/out"; fi
+expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
+expect "budgets: the repository's file has a suite baseline and tolerance" 0 real suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/8
+expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/4
+for key in target shard shard4 drift suite_tolerance; do
+  grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
+done
+expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
+expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+
+# The Test time budgets job runs after failed shards too, for its summary;
+# its gates wait for every shard to pass.
+awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/budgets-job"
+if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
+if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
 
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────

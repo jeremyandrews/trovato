@@ -55,9 +55,8 @@ budget() {
   local v
   [ -r "$BUDGETS" ] || die "cannot read the budgets file $BUDGETS"
   v=$(awk -v k="$1" '{ sub(/#.*/, "") } $1 == k { v = $2 } END { print v }' "$BUDGETS")
-  case "$v" in
-    '' | *[!0-9.]*) die "no numeric \`$1\` line in .config/ci-budgets.txt" ;;
-  esac
+  printf '%s\n' "$v" | grep -Eq '^[0-9]+(\.[0-9]+)?$' \
+    || die "no \`$1 <seconds>\` line in .config/ci-budgets.txt, or its value is not a number: '$v'"
   echo "$v"
 }
 
@@ -90,15 +89,36 @@ seconds() {
 }
 
 # per_target <report>...: `<seconds> <target>`, every line of a target added,
-# slowest first. A line's seconds are its last field: a `pass-N.txt` line is
-# `<target> <seconds>`, a `pass-N.tests` line `<target> <test name> <seconds>`.
+# slowest first, unrounded so a comparison sees what was measured. A line's
+# seconds are its last field: a `pass-N.txt` line is `<target> <seconds>`, a
+# `pass-N.tests` line `<target> <test name> <seconds>`. A report with a line
+# that is not that shape, or with no timing at all, fails: one that holds
+# nothing usable would otherwise pass every budget.
 per_target() {
+  local f
   need "$@"
-  awk 'NF >= 2 { s[$1] += $NF } END { for (k in s) printf "%.1f %s\n", s[k], k }' "$@" | sort -k1,1 -rn -k2,2
+  for f in "$@"; do
+    awk 'NF == 0 { next }
+         NF < 2 || $NF !~ /^[0-9]+(\.[0-9]+)?$/ { printf "::error::report %s line %d is not `<target> [<test>] <seconds>`: %s\n", FILENAME, FNR, $0 > "/dev/stderr"; bad = 1; exit }
+         { n++ }
+         END { if (bad) exit 1; if (n == 0) { printf "::error::report %s holds no timings\n", FILENAME > "/dev/stderr"; exit 1 } }' "$f" || exit 1
+  done
+  awk 'NF >= 2 { s[$1] += $NF } END { for (k in s) printf "%.3f %s\n", s[k], k }' "$@" | sort -k1,1 -rn -k2,2
 }
 
-# cache_hit <dir>: true when the shard restored rust-cache's exact key.
-cache_hit() { need "$1/cache-hit.txt"; [ "$(awk 'NR == 1 { print $1 }' "$1/cache-hit.txt")" = true ]; }
+# cache_hit <dir>: true when the shard restored rust-cache's exact key, false
+# when it did not. Anything else fails: an unreadable value must not pass as
+# a cold cache, which excuses a shard from its budget.
+cache_hit() {
+  local v
+  need "$1/cache-hit.txt"
+  v=$(awk 'NR == 1 { print $1 }' "$1/cache-hit.txt")
+  case "$v" in
+    true) return 0 ;;
+    false) return 1 ;;
+    *) die "report $1/cache-hit.txt holds '$v', not true or false" ;;
+  esac
+}
 
 # work <dir>: the shard's two passes, in whole seconds.
 work() {
@@ -142,7 +162,8 @@ cmd_target() {
         if (line !~ /^[ \t]*@target[ \t]/) continue
         n = split(line, f, "|")
         name = f[1]; sub(/^[ \t]*@target[ \t]+/, "", name); gsub(/[ \t]+$/, "", name)
-        if (n < 3 || name == "" || f[2] + 0 <= 0) { printf "malformed @target line in .config/slow-tests.txt (want @target name | seconds | reason): %s\n", line; continue }
+        reason = f[3]; gsub(/^[ \t]+|[ \t]+$/, "", reason)
+        if (n < 3 || name == "" || f[2] + 0 <= 0 || reason == "") { printf "malformed @target line in .config/slow-tests.txt (want @target name | seconds | reason): %s\n", line; continue }
         rec[name] = f[2] + 0
       }
     }
@@ -167,15 +188,17 @@ cmd_shard() {
   d=$(dir "$1")
   limit=$(shard_budget "$2")
   p1=$(seconds "$d/pass-1.time"); p2=$(seconds "$d/pass-2.time")
-  total=$(work "$d")
-  need "$d/pass-1.txt" "$d/pass-2.txt"
-  tests1=$(awk '{ s += $2 } END { printf "%.0f", s }' "$d/pass-1.txt")
+  total=$(awk -v a="$p1" -v b="$p2" 'BEGIN { printf "%d\n", a + b + 0.5 }')
+  per_target "$d/pass-1.txt" "$d/pass-2.txt" > "$TMP/targets"
+  tests1=$(awk '{ s += $NF } END { printf "%.0f", s }' "$d/pass-1.txt")
   build=$(awk -v a="$p1" -v b="$tests1" 'BEGIN { printf "%.0f", a - b }')
   echo "this shard's own work: ${total} s against shard $2's ${limit} s budget (.config/ci-budgets.txt)"
-  echo "  pass 1: ${p1} s, of which ${tests1} s running targets and ${build} s building and linking"
+  # The rest of the pass is mostly building and linking, plus the script's
+  # few seconds of `cargo metadata` and partitioning.
+  echo "  pass 1: ${p1} s, of which ${tests1} s running targets and ${build} s building, linking and setting up"
   echo "  pass 2: ${p2} s"
   echo "its ten most expensive targets, both passes:"
-  per_target "$d/pass-1.txt" "$d/pass-2.txt" | awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }'
+  awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
   if [ "$total" -le "${limit%.*}" ]; then
     echo "inside the shard budget."
     return
@@ -191,12 +214,11 @@ cmd_shard() {
 
 cmd_drift() {
   [ "$#" -gt 0 ] || die "usage: $0 drift <dir>..."
-  local factor files="" d out
+  local factor d out files=()
   factor=$(budget drift)
   [ -r "$WEIGHTS" ] || die "cannot read the target weights file $WEIGHTS"
-  for d in "$@"; do d=$(dir "$d"); files="$files $d/pass-1.txt $d/pass-2.txt"; done
-  # shellcheck disable=SC2086
-  per_target $files > "$TMP/targets"
+  for d in "$@"; do d=$(dir "$d"); files+=("$d/pass-1.txt" "$d/pass-2.txt"); done
+  per_target "${files[@]}" > "$TMP/targets"
   out=$(awk -v f="$factor" -v wf="$WEIGHTS" '
     BEGIN {
       dflt = 10
@@ -236,22 +258,25 @@ EOF
 
 cmd_suite() {
   [ "$#" -gt 0 ] || die "usage: $0 suite <dir>..."
-  local base tol total=0 cold="" d w ceiling pct
+  local base tol total=0 warm=0 cold="" d w ceiling pct
   base=$(baseline); tol=$(budget suite_tolerance)
   for d in "$@"; do
     d=$(dir "$d")
     w=$(work "$d")
-    need "$d/pass-1.txt" "$d/pass-2.txt"
+    per_target "$d/pass-1.txt" "$d/pass-2.txt" > /dev/null
     total=$((total + w))
-    cache_hit "$d" || cold="$cold $d"
+    if cache_hit "$d"; then warm=$((warm + w)); else cold="$cold $d"; fi
   done
   ceiling=$(awk -v b="$base" -v t="$tol" 'BEGIN { printf "%d", b * (1 + t / 100) }')
   pct=$(awk -v a="$total" -v b="$base" 'BEGIN { printf "%+.1f", (a - b) * 100 / b }')
   echo "the suite: ${total} s over $# shard(s), ${pct}% against the ${base} s baseline (fails over ${ceiling} s, ${tol}% over)"
   if [ "$total" -gt "$ceiling" ]; then
     local msg="the suite's integration passes took ${total} s, ${pct}% over the ${base} s baseline in .config/ci-budgets.txt. Make the new tests faster, or, if the time is worth it, add a line under the last \`suite\` line there: suite ${total} | <date and run>: <why the added time is worth it>"
-    if [ -n "$cold" ]; then
-      echo "::warning::$msg. Not failed: a shard restored no exact cache:$cold"
+    # A cold shard also builds its dependencies, so the total is not
+    # comparable; the warm shards alone still are. Over the ceiling without
+    # the cold shard at all, the growth is in the tests, and that fails.
+    if [ -n "$cold" ] && [ "$warm" -le "$ceiling" ]; then
+      echo "::warning::$msg. Not failed: a shard restored no exact cache:$cold (the warm shards alone took ${warm} s)"
       return
     fi
     FAILED=0; gate_fail "$msg"

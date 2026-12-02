@@ -47,9 +47,11 @@ shard4 1300
 suite_tolerance 5
 
 # How far a target's measured time may be from its weight in
-# .config/ci-test-weights.txt, as a factor either way. A target whose weight
-# and measured time are both under `@default` there is not checked: at that
-# size the partition cannot tell them apart.
+# .config/ci-test-weights.txt, as a factor either way. A target measured
+# within `@default` seconds (10 s there) of its weight is not checked,
+# whatever the factor: 12 s against a weight of 2 passes, since the
+# partition cannot place a few seconds better. Four runs before B396 failed
+# without that on 5 s targets that measured 10 to 12 s.
 drift 2
 
 # The suite total baseline, in seconds: every shard's two integration passes

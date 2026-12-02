@@ -650,7 +650,10 @@ jobs:
   test-budgets:
     name: Test time budgets
     needs: test
-    if: ${{ !cancelled() && needs.test.result == 'success' }}
+    # Not only after green shards: a shard that failed its own budget has
+    # uploaded complete timings, and the summary is most worth reading then.
+    # The gates below need every shard's timings, so they wait for green.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -665,13 +668,17 @@ jobs:
         with:
           pattern: test-timings-shard-*
           path: timings
+      # A shard that stopped before its second pass leaves its timings
+      # incomplete; the summary then fails here without failing the job,
+      # which the shard has already done.
       - name: Job summary
+        continue-on-error: ${{ needs.test.result != 'success' }}
         run: ./scripts/ci-time-budgets.sh summary timings/test-timings-shard-{1,2,3,4} | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Weights drift
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.test.result == 'success' }}
         run: ./scripts/ci-time-budgets.sh drift timings/test-timings-shard-{1,2,3,4}
       - name: Suite time ratchet
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.test.result == 'success' }}
         run: ./scripts/ci-time-budgets.sh suite timings/test-timings-shard-{1,2,3,4}
 
   # On every pull request, like every other job here (B371). The report is

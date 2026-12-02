@@ -5,8 +5,10 @@ test lands, and the time budget that keeps a pull request's wait short.
 
 ## How CI is split
 
-Every job starts at once, so the slowest job is how long a pull request waits.
-The test work is in three jobs, and a fourth holds it to its time budgets.
+Every job but one starts at once, so the slowest of them, plus the few
+seconds of the one after the Test shards (*Test time budgets*, below), is how
+long a pull request waits. The test work is in three jobs, and that fourth
+holds it to its time budgets.
 
 **Test**, four shards. Each shard is one runner with its own Postgres and
 Redis. Every shard runs:
@@ -29,8 +31,8 @@ Redis. Every shard runs:
    "Keeping tests short").
 
 **Test time budgets**, one small job after the four shards: the weights
-drift and suite gates, which need every shard's timings, and on `main` a job
-summary of each shard and the suite against their budgets.
+drift and suite gates, which need every shard's timings, and a job summary
+of each shard and the suite against their budgets.
 
 **Cluster** builds the release image and runs `cluster_test` against two
 kernels behind a proxy, under nextest.
@@ -298,19 +300,23 @@ How each one measures:
   vary with the runner, not with the tests. Shard 4 has a budget of its own
   (`shard4`): with no unit step, its first pass builds the kernel library
   and the test fixture, which the other shards build before theirs. A shard
-  that restored no exact
-  cache (`cache-hit.txt`, rust-cache's output) builds its dependencies too,
-  so it is reported, not failed.
+  that restored no exact cache (`cache-hit.txt`, rust-cache's `true` or
+  `false`; anything else fails) builds its dependencies too, so it is
+  reported, not failed.
 - **Weights drift** and **Suite ratchet** need every shard, so they run in
   the *Test time budgets* job, which downloads the four `test-timings-shard-N`
-  artifacts once the Test shards pass. The suite is reported, not failed, if
-  any shard restored no exact cache. On a push to `main` both warn instead
-  of failing (the pull request already passed them), and the job summary
-  shows each shard against its budget and the suite against its baseline,
-  so drift is visible before it fails anyone.
+  artifacts after the Test shards; the two gates run when every shard
+  passed. The suite is reported, not failed, if any shard restored no exact
+  cache, unless the warm shards alone are over the line. On a push to `main`
+  both warn instead of failing (the pull request already passed them). The
+  job summary shows each shard against its budget and the suite against its
+  baseline, also when a shard failed its own budget, so drift is visible
+  before it fails anyone.
 
-Every report a gate reads must exist and hold a number; a missing or empty
-one fails the gate. `scripts/ci-scripts-test.sh` tests each gate under and
+Every report a gate reads must exist and hold numbers: a missing or empty
+one, a line that is not `<target> [<test>] <seconds>`, a cache result that
+is neither `true` nor `false`, a budget that is not a number, or an
+`@target` line without a reason fails the gate. `scripts/ci-scripts-test.sh` tests each gate under and
 over its budget against made up timings.
 
 ### Fixing a red gate
