@@ -243,6 +243,7 @@ fn the_api_list_is_the_catalog() {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
 struct Secretive {
     label: String,
     #[schemars(extend("x-sensitive" = true))]

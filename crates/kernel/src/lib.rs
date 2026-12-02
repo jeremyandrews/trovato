@@ -52,6 +52,7 @@ pub mod tap;
 pub mod telemetry;
 pub mod theme;
 pub mod timer;
+pub mod tools;
 pub mod update_status;
 
 // Re-export key types for testing

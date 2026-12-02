@@ -1582,6 +1582,23 @@ impl CronService {
             _ => {}
         }
 
+        // Keep the tool invocation record to its retention.
+        match bounded(
+            "cleanup_tool_invocations",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.cleanup_tool_invocations(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "pruned the tool invocation record");
+                tasks_run.push(format!("cleanup_tool_invocations: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to prune the tool invocation record"),
+            _ => {}
+        }
+
         // Prune the kernel-internal security audit stream (one bounded policy)
         match bounded(
             "cleanup_security_audit_log",

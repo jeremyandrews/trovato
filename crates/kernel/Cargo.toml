@@ -89,6 +89,8 @@ futures-core = { workspace = true }
 bytes = { workspace = true }
 similar = { workspace = true }
 lettre = { workspace = true }
+jsonschema = { version = "0.64", default-features = false }
+schemars = { version = "1", features = ["uuid1"] }
 
 [features]
 default = []

@@ -10,6 +10,7 @@ use trovato_kernel::tools::{
 };
 
 #[derive(Deserialize, JsonSchema)]
+#[allow(dead_code)]
 struct Echo {
     text: String,
     #[schemars(extend("x-sensitive" = true))]

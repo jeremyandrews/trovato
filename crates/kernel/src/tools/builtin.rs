@@ -1,0 +1,767 @@
+//! The kernel's own tools: the ten operations the MCP server has always
+//! offered, declared once, on the existing services. A handler here calls a
+//! service and nothing else; object level checks stay in the services.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::definition::{Description, Effect, Tool, ToolContext};
+use super::error::ToolError;
+use super::registry::{Registry, RegistryError};
+use crate::LIVE_STAGE_ID;
+use crate::content::MAX_TITLE_LENGTH;
+use crate::content::WriteDenied;
+use crate::content::owned_vocabulary;
+use crate::gather::types::{FilterValue, QueryContext};
+use crate::models::Item;
+use crate::models::item::{CreateItem, UpdateItem};
+use crate::pagination::{Page, PageParams, Window};
+use crate::search::MAX_QUERY_LENGTH;
+
+/// The permission every read here takes.
+const ACCESS_CONTENT: &str = "access content";
+
+/// Register every kernel tool.
+pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError> {
+    registry.register(item_list())?;
+    registry.register(item_get())?;
+    registry.register(item_create())?;
+    registry.register(item_update())?;
+    registry.register(item_delete())?;
+    registry.register(search_query())?;
+    registry.register(content_type_list())?;
+    registry.register(category_list())?;
+    registry.register(category_list_tags())?;
+    registry.register(gather_run())?;
+    Ok(())
+}
+
+// =============================================================================
+// Output shapes
+// =============================================================================
+
+/// Any JSON object a service serializes.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct Obj(Value);
+
+impl JsonSchema for Obj {
+    fn schema_name() -> Cow<'static, str> {
+        "Object".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "object"})
+    }
+}
+
+/// A content item with all its fields.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct ItemOut(Value);
+
+impl JsonSchema for ItemOut {
+    fn schema_name() -> Cow<'static, str> {
+        "Item".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "object",
+            "description": "A content item: its identity, type, title, status, author, timestamps and dynamic fields.",
+            "properties": {
+                "id": {"type": "string", "format": "uuid"},
+                "type": {"type": "string", "description": "Content type machine name."},
+                "title": {"type": "string"},
+                "status": {"type": "integer", "description": "1 published, 0 unpublished."},
+                "author_id": {"type": "string", "format": "uuid"},
+                "created": {"type": "integer", "description": "Unix time."},
+                "changed": {"type": "integer", "description": "Unix time."},
+                "fields": {"type": "object", "description": "Content type specific fields."}
+            },
+            "required": ["id", "type", "title"]
+        })
+    }
+}
+
+/// One page of a list.
+#[derive(Debug, Serialize, JsonSchema)]
+struct PageOut<T> {
+    /// The entries on this page.
+    data: Vec<T>,
+    /// How many entries the whole list has.
+    total: u64,
+    /// This page's number, from 1.
+    page: i64,
+    /// The page size asked for.
+    per_page: i64,
+}
+
+fn page_of<T: Serialize>(page: Page<T>) -> Result<PageOut<Obj>, ToolError> {
+    let data = page
+        .data
+        .iter()
+        .map(|entry| serde_json::to_value(entry).map(Obj))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ToolError::internal)?;
+    Ok(PageOut {
+        data,
+        total: page.total,
+        page: page.page,
+        per_page: page.per_page,
+    })
+}
+
+/// An item in a list.
+#[derive(Debug, Serialize, JsonSchema)]
+struct ItemSummary {
+    id: Uuid,
+    title: String,
+    #[serde(rename = "type")]
+    #[schemars(rename = "type")]
+    item_type: String,
+    status: i16,
+    created: i64,
+    changed: i64,
+}
+
+fn summary(item: &Item) -> ItemSummary {
+    ItemSummary {
+        id: item.id,
+        title: item.title.clone(),
+        item_type: item.item_type.clone(),
+        status: item.status,
+        created: item.created,
+        changed: item.changed,
+    }
+}
+
+fn window(
+    page: Option<u32>,
+    per_page: Option<u32>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+) -> Window {
+    PageParams {
+        page: page.map(i64::from),
+        per_page: per_page.map(i64::from),
+        limit: limit.map(i64::from),
+        offset: offset.map(i64::from),
+    }
+    .window(20, 100)
+}
+
+/// A service failure the caller cannot act on.
+fn internal(e: anyhow::Error) -> ToolError {
+    ToolError::internal(format!("{e:#}"))
+}
+
+/// A write one of the item write gates refused, or the error as it is.
+fn write_error(e: anyhow::Error) -> ToolError {
+    match e.downcast_ref::<WriteDenied>() {
+        Some(denied) => ToolError::forbidden(denied.to_string()),
+        None => internal(e),
+    }
+}
+
+/// An item-level access denial answers as "not found" so existence is not
+/// revealed; a write gate refusal is the permission error it is.
+fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
+    if e.downcast_ref::<WriteDenied>().is_some() {
+        return write_error(e);
+    }
+    if e.to_string().contains("access denied") {
+        return ToolError::not_found(format!("item not found: {id}"));
+    }
+    internal(e)
+}
+
+fn machine_name(name: &str, param: &str) -> Result<(), ToolError> {
+    if crate::routes::helpers::is_valid_machine_name(name) {
+        Ok(())
+    } else {
+        Err(ToolError::invalid(
+            format!("/{param}"),
+            format!("invalid {param}: must be lowercase letters, digits, and underscores"),
+        ))
+    }
+}
+
+/// An object schema for a free form `fields` map.
+type FieldsMap = Option<serde_json::Map<String, Value>>;
+
+fn fields_value(fields: FieldsMap) -> Option<Value> {
+    fields.map(Value::Object)
+}
+
+// =============================================================================
+// item_list
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemListInput {
+    /// Filter by content type machine name (e.g. "article", "page").
+    content_type: Option<String>,
+    /// Filter by status: 1 = published, 0 = unpublished.
+    status: Option<i16>,
+    /// Filter by author user ID.
+    author_id: Option<Uuid>,
+    /// Page number (1-indexed, default: 1).
+    page: Option<u32>,
+    /// Items per page (max 100, default: 20).
+    per_page: Option<u32>,
+    /// Alias of `per_page`.
+    limit: Option<u32>,
+    /// Items to skip; alias of `page`.
+    offset: Option<u32>,
+}
+
+fn item_list() -> Tool {
+    Tool::new(
+        "item_list",
+        "List content items",
+        "List content items with optional filtering by content type, status, and author. \
+         Returns paginated results with item ID, title, type, status, and timestamps. \
+         Callers other than the site administrator see published items only.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: ItemListInput| async move {
+            let window = window(input.page, input.per_page, input.limit, input.offset);
+            // Non-admin users can only see published items.
+            let status = if ctx.user.is_admin() {
+                input.status
+            } else {
+                Some(input.status.unwrap_or(1).max(1))
+            };
+            // Grouped items the caller may not see are left out by the query,
+            // and from its total (B298b).
+            let queried_types = input.content_type.clone().map(|t| vec![t]);
+            let group = ctx
+                .state
+                .items()
+                .listing_group_predicate(&ctx.user, queried_types.as_deref())
+                .await;
+            let (items, total) = ctx
+                .state
+                .items()
+                .list_filtered(
+                    input.content_type.as_deref(),
+                    status,
+                    input.author_id,
+                    group.as_ref(),
+                    window.per_page,
+                    window.offset,
+                )
+                .await
+                .map_err(internal)?;
+            let page_size = usize::try_from(window.per_page).unwrap_or(0);
+            let visible = ctx
+                .state
+                .items()
+                .filter_page_for_view(items, &ctx.user, "view", page_size)
+                .await;
+            let data = visible.iter().map(summary).collect::<Vec<_>>();
+            Ok::<_, ToolError>(PageOut {
+                data,
+                total: u64::try_from(total).unwrap_or(0),
+                page: window.page,
+                per_page: window.per_page,
+            })
+        },
+    )
+}
+
+// =============================================================================
+// item_get
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemIdInput {
+    /// The UUID of the item.
+    id: Uuid,
+}
+
+fn item_get() -> Tool {
+    Tool::new(
+        "item_get",
+        "Get a content item",
+        "Get a single content item by its UUID. Returns the full item including title, type, \
+         status, author, timestamps, and all dynamic fields the caller may see.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: ItemIdInput| async move {
+            let item = ctx
+                .state
+                .items()
+                .load_for_view_filtered(input.id, &ctx.user, "view")
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
+            Ok::<_, ToolError>(ItemOut(serde_json::to_value(&item).map_err(ToolError::internal)?))
+        },
+    )
+}
+
+// =============================================================================
+// item_create
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemCreateInput {
+    /// Content type machine name (e.g. "article").
+    content_type: String,
+    /// Item title.
+    #[schemars(length(max = 1000))]
+    title: String,
+    /// Status: 1 = published, 0 = unpublished (the default for a caller who may not publish).
+    status: Option<i16>,
+    /// Dynamic fields as a JSON object (content type specific).
+    fields: FieldsMap,
+}
+
+fn check_title(title: &str) -> Result<(), ToolError> {
+    if title.len() > MAX_TITLE_LENGTH {
+        return Err(ToolError::invalid(
+            "/title",
+            format!("title exceeds maximum length of {MAX_TITLE_LENGTH} characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn item_create() -> Tool {
+    Tool::new(
+        "item_create",
+        "Create a content item",
+        "Create a new content item. Requires the content type and a title. Dynamic fields depend \
+         on the content type schema. Returns the created item.",
+        Effect::Write,
+        "create content",
+        |ctx: ToolContext, input: ItemCreateInput| async move {
+            check_title(&input.title)?;
+            if ctx.state.content_types().get(&input.content_type).is_none() {
+                return Err(ToolError::invalid(
+                    "/content_type",
+                    format!("unknown content type: {}", input.content_type),
+                ));
+            }
+            let create = CreateItem {
+                item_type: input.content_type,
+                title: input.title,
+                author_id: ctx.user.id,
+                status: input.status,
+                promote: None,
+                sticky: None,
+                fields: fields_value(input.fields),
+                stage_id: None,
+                language: None,
+                log: Some(format!("Created via {}", ctx.channel.as_str())),
+            };
+            // The service runs the field and publish gates.
+            let item = ctx
+                .state
+                .items()
+                .create(create, &ctx.user)
+                .await
+                .map_err(write_error)?;
+            Ok(ItemOut(serde_json::to_value(&item).map_err(ToolError::internal)?))
+        },
+    )
+    .with_describe(|ctx: ToolContext, input: ItemCreateInput| async move {
+        check_title(&input.title)?;
+        if ctx.state.content_types().get(&input.content_type).is_none() {
+            return Err(ToolError::invalid(
+                "/content_type",
+                format!("unknown content type: {}", input.content_type),
+            ));
+        }
+        let status = match input.status {
+            Some(1) => "published",
+            Some(_) => "unpublished",
+            None => "with the default status",
+        };
+        Ok(Description {
+            summary: format!(
+                "Create a new {} item titled \"{}\", {status}.",
+                input.content_type, input.title
+            ),
+            details: serde_json::json!({
+                "content_type": input.content_type,
+                "title": input.title,
+                "status": input.status,
+                "fields": input.fields.map(|f| f.keys().cloned().collect::<Vec<_>>()),
+            }),
+        })
+    })
+}
+
+// =============================================================================
+// item_update
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ItemUpdateInput {
+    /// The UUID of the item to update.
+    id: Uuid,
+    /// New title.
+    #[schemars(length(max = 1000))]
+    title: Option<String>,
+    /// New status: 1 = published, 0 = unpublished.
+    status: Option<i16>,
+    /// Updated dynamic fields as a JSON object.
+    fields: FieldsMap,
+    /// Revision log message describing the change.
+    log: Option<String>,
+}
+
+fn item_update() -> Tool {
+    Tool::new(
+        "item_update",
+        "Update a content item",
+        "Update an existing content item by UUID. All fields are optional: only the ones given \
+         are changed. Returns the updated item.",
+        Effect::Write,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: ItemUpdateInput| async move {
+            if let Some(title) = &input.title {
+                check_title(title)?;
+            }
+            let id = input.id;
+            let update = UpdateItem {
+                author_id: None,
+                created: None,
+                stage_id: None,
+                title: input.title,
+                status: input.status,
+                promote: None,
+                sticky: None,
+                fields: fields_value(input.fields),
+                log: input
+                    .log
+                    .or_else(|| Some(format!("Updated via {}", ctx.channel.as_str()))),
+            };
+            let item = ctx
+                .state
+                .items()
+                .update(id, update, &ctx.user)
+                .await
+                .map_err(|e| item_error(e, id))?
+                .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
+            Ok(ItemOut(serde_json::to_value(&item).map_err(ToolError::internal)?))
+        },
+    )
+    .idempotent(true)
+    .with_describe(|ctx: ToolContext, input: ItemUpdateInput| async move {
+        if let Some(title) = &input.title {
+            check_title(title)?;
+        }
+        let item = ctx
+            .state
+            .items()
+            .load_for_view_filtered(input.id, &ctx.user, "view")
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
+        let mut changes = Vec::new();
+        if let Some(title) = &input.title {
+            changes.push(format!("rename it to \"{title}\""));
+        }
+        if let Some(status) = input.status {
+            changes.push(if status == 1 { "publish it" } else { "unpublish it" }.to_string());
+        }
+        if let Some(fields) = &input.fields {
+            let names = fields.keys().cloned().collect::<Vec<_>>().join(", ");
+            changes.push(format!("change the fields {names}"));
+        }
+        let what = if changes.is_empty() {
+            "change nothing".to_string()
+        } else {
+            changes.join(", ")
+        };
+        Ok(Description {
+            summary: format!("Update the {} item \"{}\": {what}.", item.item_type, item.title),
+            details: serde_json::json!({
+                "id": item.id,
+                "current_title": item.title,
+                "title": input.title,
+                "status": input.status,
+                "fields": input.fields.map(|f| f.keys().cloned().collect::<Vec<_>>()),
+            }),
+        })
+    })
+}
+
+// =============================================================================
+// item_delete
+// =============================================================================
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ItemDeleteOutput {
+    /// The item that was deleted.
+    id: Uuid,
+    /// Always true: a missing item is an error.
+    deleted: bool,
+}
+
+fn item_delete() -> Tool {
+    Tool::new(
+        "item_delete",
+        "Delete a content item",
+        "Delete a content item by UUID. This is permanent and cannot be undone from the UI.",
+        Effect::Destructive,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: ItemIdInput| async move {
+            let id = input.id;
+            let deleted = ctx
+                .state
+                .items()
+                .delete(id, &ctx.user)
+                .await
+                .map_err(|e| item_error(e, id))?;
+            if deleted {
+                Ok(ItemDeleteOutput { id, deleted: true })
+            } else {
+                Err(ToolError::not_found(format!("item not found: {id}")))
+            }
+        },
+    )
+    .idempotent(true)
+    .with_describe(|ctx: ToolContext, input: ItemIdInput| async move {
+        let item = ctx
+            .state
+            .items()
+            .load_for_view_filtered(input.id, &ctx.user, "view")
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
+        Ok(Description {
+            summary: format!(
+                "Permanently delete the {} item \"{}\". This cannot be undone.",
+                item.item_type, item.title
+            ),
+            details: serde_json::json!({"id": item.id, "title": item.title, "type": item.item_type}),
+        })
+    })
+}
+
+// =============================================================================
+// search_query
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SearchInput {
+    /// Search query string (max 1000 characters).
+    #[schemars(length(max = 1000))]
+    query: String,
+    /// Page number (1-indexed, default: 1).
+    page: Option<u32>,
+    /// Results per page (default: 20, max: 100).
+    per_page: Option<u32>,
+    /// Alias of `per_page`.
+    limit: Option<u32>,
+    /// Results to skip; alias of `page`.
+    offset: Option<u32>,
+}
+
+fn search_query() -> Tool {
+    Tool::new(
+        "search_query",
+        "Search published content",
+        "Full-text search across all published content. Returns matching items with relevance \
+         scores and text snippets highlighting matches.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: SearchInput| async move {
+            let query = input.query.trim();
+            if query.is_empty() {
+                return Err(ToolError::invalid("/query", "query cannot be empty"));
+            }
+            if query.len() > MAX_QUERY_LENGTH {
+                return Err(ToolError::invalid(
+                    "/query",
+                    format!("query exceeds maximum length of {MAX_QUERY_LENGTH} characters"),
+                ));
+            }
+            let window = window(input.page, input.per_page, input.limit, input.offset);
+            // The same visibility rule `/search` uses (B248).
+            let visibility = ctx
+                .state
+                .items()
+                .search_visibility(&ctx.user, &[LIVE_STAGE_ID])
+                .await;
+            // Unrecorded: search analytics counts what visitors type into the
+            // site's search, and a tool call is not that.
+            let mut results = ctx
+                .state
+                .search()
+                .search_unrecorded(query, &visibility, window.per_page, window.offset)
+                .await
+                .map_err(internal)?;
+            results.results = ctx
+                .state
+                .items()
+                .filter_search_results(results.results, &ctx.user)
+                .await;
+            page_of(Page::new(
+                results.results,
+                u64::try_from(results.total).unwrap_or(0),
+                window,
+            ))
+        },
+    )
+}
+
+// =============================================================================
+// content_type_list, category_list, category_list_tags
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct NoInput {}
+
+fn content_type_list() -> Tool {
+    Tool::new(
+        "content_type_list",
+        "List content types",
+        "List all content type definitions. Returns each type's machine name, label, \
+         description, and field definitions including field name, type, label, and whether it \
+         is required.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, _input: NoInput| async move {
+            page_of(Page::all(ctx.state.content_types().list()))
+        },
+    )
+}
+
+fn category_list() -> Tool {
+    Tool::new(
+        "category_list",
+        "List categories",
+        "List the category vocabularies the caller may read. Returns each category's machine \
+         name, label, description, and hierarchy type.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, _input: NoInput| async move {
+            let categories = owned_vocabulary::visible_categories(&ctx.state, &ctx.user)
+                .await
+                .map_err(internal)?;
+            page_of(Page::all(categories))
+        },
+    )
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ListTagsInput {
+    /// Category machine name (e.g. "topics").
+    category_id: String,
+}
+
+fn category_list_tags() -> Tool {
+    Tool::new(
+        "category_list_tags",
+        "List the tags of a category",
+        "List all tags within a specific category. Provide the category machine name. Returns \
+         tag ID, label, description, and weight. A category the caller may not read answers as \
+         one with no tags.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: ListTagsInput| async move {
+            machine_name(&input.category_id, "category_id")?;
+            let readable =
+                owned_vocabulary::visible_category(&ctx.state, &ctx.user, &input.category_id)
+                    .await
+                    .map_err(internal)?
+                    .is_some();
+            let tags = if readable {
+                ctx.state
+                    .categories()
+                    .list_tags(&input.category_id)
+                    .await
+                    .map_err(internal)?
+            } else {
+                Vec::new()
+            };
+            page_of(Page::all(tags))
+        },
+    )
+}
+
+// =============================================================================
+// gather_run
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GatherRunInput {
+    /// Gather query machine name.
+    query_id: String,
+    /// Page number (1-indexed, default: 1).
+    page: Option<u32>,
+    /// Exposed filter values as key-value pairs (strings, numbers, booleans or null).
+    filters: Option<HashMap<String, Value>>,
+}
+
+fn filter_value(v: &Value) -> Result<FilterValue, &'static str> {
+    match v {
+        Value::String(s) => Ok(FilterValue::String(s.clone())),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Ok(FilterValue::Integer(i)),
+            None => n.as_f64().map(FilterValue::Float).ok_or("unsupported number"),
+        },
+        Value::Bool(b) => Ok(FilterValue::Boolean(*b)),
+        Value::Null => Ok(FilterValue::Null(())),
+        Value::Array(_) => Err("array"),
+        Value::Object(_) => Err("object"),
+    }
+}
+
+fn gather_run() -> Tool {
+    Tool::new(
+        "gather_run",
+        "Run a Gather query",
+        "Execute a named Gather query definition. Gather queries are pre-defined content queries \
+         with filters, sorts, and pagination. Returns the query results as JSON.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: GatherRunInput| async move {
+            machine_name(&input.query_id, "query_id")?;
+            // The gather's own permission, checked as every web path checks it.
+            if let Some(query) = ctx.state.gather().get_query(&input.query_id) {
+                crate::gather::authorize_gather(&ctx.user, &query)
+                    .map_err(|denied| ToolError::forbidden(denied.permission()))?;
+            }
+            let page = input.page.unwrap_or(1).max(1);
+            let mut exposed: HashMap<String, FilterValue> = HashMap::new();
+            for (key, value) in input.filters.unwrap_or_default() {
+                let converted = filter_value(&value).map_err(|kind| {
+                    ToolError::invalid(
+                        format!("/filters/{key}"),
+                        format!("unsupported filter value type for key \"{key}\": {kind}"),
+                    )
+                })?;
+                exposed.insert(key, converted);
+            }
+            let context = QueryContext {
+                current_user_id: Some(ctx.user.id),
+                viewer: Some((*ctx.user).clone()),
+                url_args: HashMap::new(),
+                language: None,
+                ..Default::default()
+            };
+            let result = ctx
+                .state
+                .gather()
+                .execute(&input.query_id, page, exposed, LIVE_STAGE_ID, &context)
+                .await
+                .map_err(internal)?;
+            page_of(Page {
+                data: result.items,
+                total: result.total,
+                page: i64::from(result.page),
+                per_page: i64::from(result.per_page),
+            })
+        },
+    )
+}

@@ -789,6 +789,16 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &["tools", "mcp", "api calls", "invocations", "ai"],
+        ..page(
+            Reports,
+            "Tool invocations",
+            "/admin/reports/tools",
+            Permission("administer site"),
+            "What was asked of the site through its tools, by whom, and how it ended.",
+        )
+    },
+    Link {
         plugin: Some(AUDIT_LOG),
         synonyms: &["history", "who changed", "trail", "security"],
         ..page(
