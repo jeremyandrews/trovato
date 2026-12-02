@@ -1645,7 +1645,7 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(count().await, 1, "the token was not created");
         assert!(
-            text.contains(r#"id="api-token-value" class="form-text" readonly value=""#),
+            text.contains(r#"id="api-token-value" class="form-text account-input account-input--token" readonly value=""#),
             "the new token is shown once"
         );
     });

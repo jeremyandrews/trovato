@@ -964,8 +964,8 @@ form select:focus {
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH
    A reply indents 2rem per level from the start edge (the right, in a
-   right to left language), up to depth 6; a deeper reply also carries
-   comment--deep and stays at the depth 6 indent, so a long thread keeps
+   right to left language), up to depth 6 (depth 3 below 30rem); a deeper reply also carries
+   comment--deep and stays at the capped indent, so a long thread keeps
    room for its text on a phone.
    ═══════════════════════════════════════════════════════════════ */
 .comment--depth-1 { margin-inline-start: 2rem; }
@@ -975,6 +975,16 @@ form select:focus {
 .comment--depth-5 { margin-inline-start: 10rem; }
 .comment--depth-6,
 .comment--deep { margin-inline-start: 12rem; }
+
+/* Below 30rem the indent stops at depth 3 (6rem): at 320 CSS pixels a
+   depth 5 or 6 reply otherwise leaves 29 to 61 pixels of line and scrolls
+   the page sideways (WCAG 1.4.10). */
+@media (max-width: 30rem) {
+    .comment--depth-4,
+    .comment--depth-5,
+    .comment--depth-6,
+    .comment--deep { margin-inline-start: 6rem; }
+}
 
 /* ═══════════════════════════════════════════════════════════════
    LOGIN CARD: the passkey block (templates/user/login.html)

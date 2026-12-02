@@ -10,6 +10,7 @@ a new `theme_name()` template function. The public account templates and the
 comment thread carry no inline `style=` any more: their values became classes,
 scripts show and hide with the `hidden` attribute, and the comment indent is a
 `comment--depth-N` class that stops at depth 6 (a deeper reply gets
-`comment--deep`), indenting from the start edge so right to left threads indent
-from the right. The stock theme looks the same; a test fails if an inline style
+`comment--deep`), and at depth 3 on screens narrower than 30rem so a deep reply
+no longer scrolls a phone page sideways, indenting from the start edge so right to left threads indent
+from the right. The stock theme otherwise looks the same; a test fails if an inline style
 returns to those templates.

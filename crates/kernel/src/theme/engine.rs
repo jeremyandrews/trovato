@@ -2991,7 +2991,8 @@ mod tests {
     #[test]
     fn no_account_script_writes_an_inline_style() {
         let js = stock_templates().join("../static/js");
-        let inline = regex::Regex::new(r"\.style\.|cssText|setAttribute\(\s*.style").unwrap();
+        let inline =
+            regex::Regex::new(r"\.style\b\s*[.\[=]|cssText|setAttribute\(\s*.style").unwrap();
         let mut found = Vec::new();
         for name in [
             "account-recover.js",
@@ -3075,7 +3076,7 @@ mod tests {
     /// BG27a: each comment carries its depth as a class
     /// (`comment--depth-0` to `comment--depth-6`), which `base.css` indents,
     /// not an inline margin. Beyond depth 6 the reply also carries
-    /// `comment--deep`, which holds the indent at depth 6.
+    /// `comment--deep`, which holds the indent at depth 6 (depth 3 below 30rem).
     #[test]
     fn the_comment_depth_class_renders_for_depths_zero_to_six() {
         let html = render_comment_thread(&[0, 1, 2, 3, 4, 5, 6, 7, 9]);
@@ -3107,6 +3108,11 @@ mod tests {
         }
         let cap = ".comment--depth-6,\n.comment--deep { margin-inline-start: 12rem; }";
         assert!(css.contains(cap), "base.css has `{cap}`");
+        let phone = "@media (max-width: 30rem) {\n    .comment--depth-4,\n    .comment--depth-5,\n    .comment--depth-6,\n    .comment--deep { margin-inline-start: 6rem; }\n}";
+        assert!(
+            css.contains(phone),
+            "base.css caps the indent at depth 3 on a phone: `{phone}`"
+        );
     }
 
     /// BG27a: `base.html` links the stock look (`theme.css`) only when the
