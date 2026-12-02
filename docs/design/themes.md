@@ -41,7 +41,7 @@ Three real blogs are the reference readers for every decision here:
 | (g) | Cronaca | (f) |
 | (h) | Pietra and Bolina | (f) |
 | (i) | Rivista and Pellicola | (f) |
-| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); cross blog test after BG4e |
+| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); the `tenant_id` bind in `FileService::store` (BG4e, or part (j) itself) |
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
 
@@ -103,7 +103,9 @@ statement was written (2026-11-23) are marked **changed**.
    and `tokens.html` (message). `tokens.html` already used `hidden` for the
    new token box. Inline colour values: `#555`, `#666`, `#777`, `#888`,
    `#060`, `#a00`, `#a60`, `#fee`/`#c00`, `#efe`/`#0a0`, `#ffd`/`#cc0`.
-   `#777` on white is 4.48:1 and `#888` is 3.54:1, both under 4.5:1.
+   `#777` on white is 4.48:1 and `#888` is 3.54:1; on the stock page
+   (`#f8fafc`) they are about 4.3:1 and 3.4:1, and `#a60` (the warning text
+   on the passkeys and tokens pages) about 4.36:1, all under 4.5:1.
    `account-recover.js` also wrote an inline `style.cssText` on the buttons it
    creates. `mail_unsubscribe.html`, `password_reset_request.html`,
    `password_reset_set.html` and `view.html` already had none.
@@ -250,7 +252,8 @@ that follows the reader. That is the design below.
   underline through their own classes, which they already had.
 - `theme.css` keeps only the stock look and its font `@import`, and is linked
   only when the rendering theme is the stock theme:
-  `{% if theme_name() == "stock" %}` in `base.html`, where `theme_name()` is a
+  `{% set rendering_theme = theme_name() %}` then
+  `{% if rendering_theme == "stock" %}` in `base.html`, where `theme_name()` is a
   Tera function each theme's template set answers with its own machine name.
   A theme that replaces `base.html` (like the `lakeside` test fixture) links
   what it wants, as before.
@@ -264,14 +267,23 @@ that follows the reader. That is the design below.
   and the structure work below replace this with nested lists; the classes
   remain the visual layer.
 - Tests (part (a)): a template guard fails if any public user template or
-  `comments.html` carries a `style=` attribute; a render test proves the depth
-  class for depths 0 to 6 and the cap beyond.
+  `comments.html` carries a `style=` attribute or a `<style>` block; a script
+  guard fails if an account or comment script writes an inline style; a
+  render test proves the depth class for depths 0 to 6 and the cap beyond;
+  a render test proves `theme.css` is linked for the stock theme only.
 
-**What part (a) does not do:** no colour changes (the `#777` and `#888`
-text that fails 4.5:1 keeps its value as a token default here, because this
-part promises no visible change; part (d) sets the stock palette's
-`--text-faint` token to a passing value and the screenshots of that part show
-it), no dark mode, no new fonts, no `theme.css` versioning (part (c)).
+**What part (a) does not do:** no colour changes. The `#777`, `#888` and
+`#a60` text that fails 4.5:1 on the stock page keeps its value as a token
+default here, because this part promises no visible change; part (d) sets the
+stock palette's `--text-faint`, `--text-fainter` and `--ink-warn` tokens to
+values passing 4.5:1 on `#f8fafc`, and the screenshots of that part show it.
+No dark mode, no new fonts, no `theme.css` versioning (part (c)).
+
+**Also changed, deliberately:** a reply deeper than 6 now stays at the depth
+6 indent (it was 14rem and more, which left a phone no room for the text), and
+the indent, the account tables' alignment and the Cancel link's gap use
+logical properties, so right to left pages mirror them. Left to right pages at
+depth 6 or less render identically.
 
 ### Settings schema (part (b))
 
@@ -288,14 +300,14 @@ only where a theme lists them.
 | `accent` | token | `#rrggbb`, or empty for the palette's own | adjusted `--accent` and `--on-accent` per mode |
 | `font_heading`, `font_body` | token | ids from the bundled set or `system-sans`, `system-serif` | `--font-heading`, `--font-body` |
 | `text_size` | token | 1.00, 1.05, 1.10, 1.15, 1.20, 1.25 | `--text-scale` (multiplies the reader's default) |
-| `line_length` | token | `narrow` 45ch, `medium` 62ch (default), `wide` 75ch; bounded 45 to 80 | `--measure` |
+| `line_length` | token | `narrow` 45ch, `medium` 62ch (default), `wide` 75ch | `--measure` |
 | `density` | token | `airy`, `regular`, `compact` | spacing scale; body line height never under 1.5 |
 | `sidebar` | structural | at most three of `none`, `left`, `right` | a class on `<body>` |
 | `header_style` | structural | at most three per theme, from the theme's list | a class on `<body>` |
-| `post_list` | structural | at most three per theme | a class on the list wrapper |
+| `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser) and the grouping (`sections` by promoted category, otherwise none); never a template per value |
 | `featured_images` | token | `on`, `off` | a class on `<body>` |
 | `logo`, `logo_dark`, `header_image`, `favicon` | upload | a file id (see "Uploaded images") | markup only, never CSS |
-| `logo_alt`, `header_image_alt` | text | plain text, 1 to 150 characters after trimming, no control characters | HTML through autoescape only |
+| `logo_alt`, `header_image_alt` | text | plain text, 1 to 150 characters after trimming, no character of general category Cc or Cf (so no bidi overrides U+202A to U+202E or U+2066 to U+2069) | HTML through autoescape only |
 | `header_image_decorative` | bool | `true`, `false` | empty `alt` when true |
 
 Enum values are closed Rust enums parsed with `serde` (`deny_unknown_fields`
@@ -342,7 +354,7 @@ warning at discovery, the same way a manifest that does not parse is today.
 | Key | Scope | Who writes | Value |
 |---|---|---|---|
 | `theme_default` | per blog | blog owner (allowlist) | a machine name |
-| `theme_settings.<machine name>` | per blog | blog owner (allowlist) | `{ "v": 1, "values": {…}, "css_sha256": "…" }` |
+| `theme_settings.<machine name>` | per blog | blog owner (allowlist) | `{ "v": 1, "values": {…} }` |
 | `themes_extra` | per blog | network administrator only, outside the blog role allowlist | list of machine names |
 | `themes_offered` | network only | network administrator | list of machine names |
 | `theme_network_default` | network only | network administrator | a machine name |
@@ -355,8 +367,10 @@ chose for each. `theme_admin` stays network only: the admin is the network's.
 `ThemeSettings::validate(theme: &ThemeInfo, raw: &Value) -> Result<Self>`,
 which parses into the typed struct, checks every value against the kernel
 bounds and the theme's declared options, checks the two web font family cap,
-checks upload ownership, derives the adjusted accent, compiles, hashes and
-returns the value to store. Reads parse the stored JSON through the same
+checks upload ownership, derives the adjusted accent and returns the value
+to store. A `theme_settings.<machine name>` write is refused unless that theme
+is offered to the blog (`themes_offered` or its `themes_extra`) and installed,
+the same check as `theme_default`. Reads parse the stored JSON through the same
 function; a value that no longer validates (a kernel release narrowed a
 bound, a theme dropped a palette, an uploaded file was deleted) is replaced
 **per field** by the theme's default and logged once at `warn`, so one bad
@@ -402,12 +416,25 @@ scheduled theme changes, settings import and export (BL candidates later).
   image at most 4 MB and 4000 by 2000 pixels; favicon at most 256 KB. Pixel
   caps are checked from the decoded header before the whole image is decoded.
 - The setting stores the file id. On write and on read the file must belong
-  to the same blog (`file.tenant_id == blog`), must be one of the allowed
-  types, and must not be deleted; otherwise the field falls back to none.
-  Cross blog file isolation in storage is BG4e's work; part (j) checks
-  ownership against the current blog with what exists, and adds its cross
-  blog upload test (blog A's owner cannot set blog B's file id, by id guess or
-  by replay) once BG4e merges.
+  to the same blog (`file_managed.tenant_id == blog`, never the URI prefix),
+  have `filemime` in `image/jpeg`, `image/png`, `image/gif`, `image/webp`
+  (favicon `image/png` only), meet its slot's size and pixel caps (so a reused
+  file id cannot skip them), and not be deleted; otherwise the field falls
+  back to none. On write the file's `owner_id` must also be the acting user or
+  a network administrator, so an owner cannot publish another author's
+  unattached upload. The upload is stored `Permanent`, so temporary file
+  cleanup never removes it.
+- **Known gap on `b5356190`:** `FileService::store`'s INSERT does not write
+  `tenant_id`, so every `file_managed` row carries the column default, the
+  default tenant, whatever blog uploaded it. Cross blog file isolation in
+  storage is BG4e's work. If BG4e has not merged when part (j) starts, part
+  (j) adds `tenant_id` to that INSERT (from `StoreFile::tenant_id`, the
+  default tenant when `None`) itself, and ships its cross blog test (blog A's
+  owner cannot set blog B's file id, by id guess or by replay) in the same
+  pull request; it never relies on the column as it is today.
+- Uploaded images are served from the site's own origin. When file storage
+  is S3 with a `base_url` on another host, the theme images are still linked
+  through the origin's file route, and no CSP source is added for them.
 - When no dark logo is given, dark mode shows the blog name as text instead
   of the logo image (a light logo on a dark page is the common failure). The
   customise screen's dark toggle shows this before saving.
@@ -435,18 +462,25 @@ scheduled theme changes, settings import and export (BL candidates later).
   kernel.
 - The URL is `/_theme/{sha256}.css`, on the blog's own host, where the hash is
   the SHA-256 (hex, 64 characters) of the compiled bytes, computed at save and
-  stored in the settings value (`css_sha256`), so no request hashes anything.
-  `_theme` joins the reserved path list (`services/reserved_path.rs`).
+  stored beside the settings in its own per blog key, `theme_css.<machine
+  name>` = `{ "sha256": "…", "compiler": <n> }`, where `compiler` is a kernel
+  constant bumped whenever compilation output changes. So no request hashes
+  anything, and the settings value itself holds only what the owner chose.
+  The per tenant theme map (see "Theme choice") carries the stored hash, so
+  rendering a page reads no row. `_theme` joins the reserved path list
+  (`services/reserved_path.rs`).
 - Serving: a memory cache keyed by `(tenant_id, sha256)`, bounded (LRU, 4,096
   entries, about 10 MB).
   - Request hash equals the blog's current stored hash: serve from cache, or
     on a miss recompile from the stored settings. If the recompiled bytes
     hash the same, insert and serve with
     `Cache-Control: public, max-age=31536000, immutable`. If they hash
-    differently (a kernel release changed compilation), store the new hash
-    with the settings, insert under the new hash, and serve this request with
-    `max-age=300`, never `immutable`; the next page render links the new
-    hash.
+    differently (a kernel release changed compilation), serve this request
+    with `max-age=300`, never `immutable`, and insert under the new hash;
+    store the new hash only when this binary's `compiler` is greater than the
+    stored one (a conditional `UPDATE … WHERE compiler < $n`), so during a
+    zero downtime hand-over an old and a new binary never rewrite it back and
+    forth. The next page render links the new hash.
   - Any other hash: serve the blog's current sheet with `max-age=300`, and do
     not insert it under the requested hash. A cached page that links an old
     hash therefore never renders unstyled, and one blog never receives
@@ -473,11 +507,18 @@ scheduled theme changes, settings import and export (BL candidates later).
 - Each palette is designed in **OKLCH** for light and dark and defines these
   tokens per mode: `--page`, `--surface` (cards), `--surface-quote`,
   `--surface-code`, `--surface-header`, `--text`, `--text-muted`,
-  `--text-faint`, `--border`, `--accent` (before adjustment, the palette's own
-  suggestion), and the state colours `--ok`, `--warn`, `--error`.
+  `--text-faint`, `--border`, `--on-header` (optional, see below), `--accent`
+  (before adjustment, the palette's own suggestion), and the state colours
+  `--ok`, `--warn`, `--error`. A theme's default palette is the first it
+  lists.
 - **One polarity per mode.** In light mode no surface has relative luminance
   below 0.5; in dark mode none above 0.05. That is what lets one adjusted
-  accent reach 4.5:1 against every surface at once.
+  accent reach 4.5:1 against every surface at once. The one exception is
+  `--surface-header`, which may take the other polarity (a dark masthead in
+  light mode). A palette that does so also defines `--on-header` at 7:1
+  against it; header text and navigation then use `--on-header`, with an
+  underline or rule marking the current item, never `--accent`, and the
+  accent tests skip that surface.
 - **Accent.** The owner picks one accent: from the palette's three suggested
   swatches or a colour input, always shown with its hex value and a plain
   colour name (nearest of about 30 names, "deep teal", "brick red"). On write
@@ -524,7 +565,8 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Before first paint:** `/static/js/scheme.js?v=…`, a static file loaded
   in `<head>` without `defer` (about 600 bytes), reads the stored choice and
   sets `data-scheme="light|dark"` on `<html>`, or removes it for "Device". No
-  inline script. The control ships with the `hidden` attribute and the same
+  inline script. Once the DOM is ready it also checks the radio button that
+  matches the stored choice. The control ships with the `hidden` attribute and the same
   script removes it, so with scripts off the page follows the owner's setting
   or the device and shows no dead control.
 - **CSS:** the compiled sheet declares light tokens on `:root`, dark tokens
@@ -574,7 +616,8 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **At most two web font families per page**, monospace counted. A theme
   that wants a web monospace (Cronaca) uses one family for heading and body;
   otherwise code uses the `ui-monospace, SFMono-Regular, Menlo, Consolas,
-  monospace` stack. The customise screen and write validation enforce the cap.
+  monospace` stack. The customise screen and write validation enforce the cap (see "Picking
+  and customising" for how the screen handles it without an error).
 - **No layout shift from fonts, ever.** Every web face uses
   `font-display: optional`, and each has a metric matched fallback
   `@font-face` (`src: local("Arial")` or `local("Georgia")` or the platform
@@ -582,9 +625,16 @@ scheduled theme changes, settings import and export (BL candidates later).
   `line-gap-override` computed from the font's own `hhea`/`OS/2` metrics and
   recorded in `static/fonts/metrics.toml`; part (e) computes them with a
   small Rust test helper using `ttf-parser`, never by eye).
+- Accepted consequence of `optional`: a first time visitor on a slow link may
+  see the metric matched fallback for the whole first page, and the theme's
+  faces from the second page on. That is the price of no layout shift.
 - Preload the theme's default body face (`<link rel="preload" as="font"
   type="font/woff2" crossorigin>`), one file only.
-- **Budget:** at most 120 KB of web fonts per theme by default. A theme that
+- **Budget:** at most 120 KB of web fonts per theme by default, counting the
+  roman and italic of the body face (no synthesised oblique for body text)
+  and the roman of the heading face. Pietra (Fraunces plus Source Serif 4
+  roman and italic, unsubset) and Bolina (Literata roman and italic) are the
+  likeliest to need a declared budget; part (e) measures every theme. A theme that
   cannot fit declares `font_budget_kb` (at most 250) with a one line reason,
   and its gallery card states its font weight in plain words ("Loads 180 KB
   of fonts").
@@ -663,7 +713,7 @@ template but the masthead.
 - **Comment threads become nested lists** (`<ol class="comments__list">`,
   replies in a nested `<ol>` inside their parent's `<li>`), so a screen
   reader announces the depth ("list, 3 items, level 2"). Each comment has a
-  heading (`h3` at depth 0, `h4` below, capped at `h6`) holding the author
+  heading (`h(3 + depth)`, capped at `h6`) holding the author
   and the time, and a "Reply to <name>" link whose accessible name includes
   the name. The depth classes from part (a) stay as the visual layer.
 - **Visual indent is capped on phones:** below 30rem width, indent stops at
@@ -712,10 +762,26 @@ and "Customise" and "Use this theme" buttons.
   with their hex values and one plain sentence.
 - Changes preview without saving. "Save", "Discard" and "Reset to theme
   defaults" are always visible (a sticky action bar that sets
-  `scroll-padding-bottom`).
-- The whole screen meets WCAG 2.2 AA and works by keyboard and screen reader;
-  every control change announces nothing by itself, and the preview frame has
-  a title ("Preview of your blog with unsaved changes").
+  `scroll-padding-bottom`); "Reset to theme defaults" asks for confirmation.
+  When the theme being customised is not the blog's current theme, "Save"
+  reads "Save and use this theme", beside "Save for later".
+- Text size steps are labelled in words ("Default", "A little larger",
+  "Larger", up to "Largest"), never as multipliers.
+- The two web font family cap never shows as an error: in a theme with a web
+  monospace, choosing a heading face different from the body face switches
+  code to the `ui-monospace` stack and says so in one sentence ("Code now
+  uses your device's monospace font, so the page still loads only two
+  fonts."). Write validation still refuses any value that breaks the cap.
+- After "Use this theme", the screen opens on Colours, so an owner picks a
+  palette and accent on day one and blogs diverge from the defaults early.
+- The whole screen meets WCAG 2.2 AA and works by keyboard and screen reader.
+  A control change announces nothing by itself, except through one
+  `role="status"` region, present and empty (never hidden) from page load,
+  which receives the sentence when the kernel changed the owner's choice (an
+  adjusted accent, code switched to the system monospace) and the outcome of
+  Save, Discard and Reset. "Phone" and "Desktop" are a radio pair; "Dark" is a
+  separate toggle button with `aria-pressed`. The preview frame has a title
+  ("Preview of your blog with unsaved changes").
 
 **The preview (part (l)).**
 
@@ -723,10 +789,17 @@ and "Customise" and "Use this theme" buttons.
   settings with the same `ThemeSettings::validate` and writes them to the
   owner's **session** under `theme_preview.<tenant>`; nothing else stores them.
 - `GET /_theme/preview` (owner only, the session's blog must be the host's
-  blog) renders the blog's front page, or `?path=` a same blog internal path
-  (validated as a path beginning with `/` and resolved through the normal
-  router), with the theme and settings from the session, sent with
-  `Cache-Control: no-store, private`. It links
+  blog) renders the blog's front page, or `?path=` a same blog content path
+  (exactly one leading `/`; refused if it starts with `//` or `/\`, holds a
+  `?`, `#`, a `..` segment or a control character, is reserved by
+  `services/reserved_path.rs` after stripping a language prefix, or starts
+  with `/_theme`), resolved through the alias table to an item, category term
+  or gather page and rendered by the front end page builder only, never
+  dispatched to another handler. So the frame override can never wrap an
+  account, admin or form page. It renders with the theme and settings from
+  the session, bypasses the page and edge caches, and is sent with
+  `Cache-Control: no-store, private`. The session's preview settings are
+  cleared on Save, Discard and logout. It links
   `GET /_theme/preview.css` (owner only, `no-store, private`), which compiles
   the session's settings on each request; it is never served through the
   public hashed URL, never inserted into the cache, and never written to
@@ -736,10 +809,14 @@ and "Customise" and "Use this theme" buttons.
   `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`. It does so by
   inserting a response *extension* (`FramePolicy::SameOrigin`, a type whose
   constructor is `pub(crate)` in `security_headers.rs`), not a header, so no
-  plugin or other handler can produce it by setting a header. `apply()` reads
-  that extension: when present it sends `SAMEORIGIN` and the CSP with
-  `frame-ancestors 'self'` replacing `'none'` (computed once at startup as a
-  second `HeaderValue`), otherwise exactly today's headers. Tests: the
+  plugin or other handler can produce it by setting a header.
+  `inject_security_headers` takes `FramePolicy` out of `response.extensions()`
+  and passes it to `apply(headers, security, is_https, frame)`: when present
+  it sends `SAMEORIGIN` and the CSP with `frame-ancestors 'self'` in place of
+  `'none'`, a second `HeaderValue` built once in
+  `SecurityHeaders::from_lookup` by replacing that directive in the assembled
+  policy (so an operator's `report-uri` or override is kept); otherwise
+  exactly today's headers. Tests: the
   preview route sends the override; a sample of every other route (all
   routes the router lists, requested with an owner session) sends `DENY` and
   `frame-ancestors 'none'`; a handler that sets `X-Frame-Options: SAMEORIGIN`
@@ -818,7 +895,7 @@ sail: steady progress against the wind.
     `oklch(0.78 0.09 220)`.
   - *Maestrale* (crisp): light page `oklch(0.99 0.003 250)`, text
     `oklch(0.24 0.02 255)`, accent `oklch(0.47 0.15 260)`; dark page
-    `oklch(0.19 0.02 255)`, text `oklch(0.94 0.008 250)`, accent
+    `oklch(0.19 0.02 255)`, text `oklch(0.92 0.008 250)`, accent
     `oklch(0.80 0.10 255)`.
   - *Tramonto* (dusk): light page `oklch(0.975 0.012 80)` (sand), text
     `oklch(0.28 0.03 260)`, accent `oklch(0.52 0.12 40)` (burnt orange);
@@ -847,8 +924,10 @@ sail: steady progress against the wind.
   the body face's semibold, the date in muted text.
 - **Comments as a conversation:** each comment on a soft `--surface` card
   with the avatar to the inline start and the name as the heading; replies sit
-  inside their parent's card, indented by the avatar's width; the reply form
-  is labelled "Reply to <name>". No vote counts, no badges.
+  inside their parent's card, indented by the avatar's width, at most three
+  cards deep; below 30rem replies are not nested inside cards but stack as
+  sibling cards indented 1rem per level (cap 3), with "Reply to <name>" above
+  the body; the reply form is labelled "Reply to <name>". No vote counts, no badges.
 - **Header styles:** `centered` (name and slogan centred over a thin rule,
   default), `photo` (a wide header image with the name below it).
 - **Palettes:**
@@ -875,8 +954,7 @@ sail: steady progress against the wind.
 - **Type:** one family for headings and body, Public Sans (compact, high
   x-height), so the second web family can be **JetBrains Mono** for code,
   quoted mail and diffs. Body at `text_size` 1.0, density `compact` by
-  default (line height 1.55, still above the 1.5 floor). Its font budget is
-  the one most likely to need a declared `font_budget_kb`; part (e) measures.
+  default (line height 1.55, still above the 1.5 floor).
 - **Post list `dense` (default):** a compact index: title (link), one line
   summary, then a meta line (author, date, category, "n comments"), no images,
   rows separated by a hairline. Also offered: `titles`, `cards`.
@@ -885,12 +963,15 @@ sail: steady progress against the wind.
   this week" (by comment count, a gather) to the inline end; one column with
   the aside after the list on phones.
 - **Code:** `--surface-code` blocks with a visible border, horizontal scroll
-  inside the block only (never the page), `tab-size: 8` (kernel code uses
+  inside the block only (never the page; an overflowing block gets
+  `tabindex="0"`, `role="region"` and an `aria-label` naming it, so a keyboard
+  can scroll it), `tab-size: 8` (kernel code uses
   tabs), line wrapping off with a "Wrap lines" toggle in a later part. Inline
   code on a tinted surface with 0.1em padding.
 - **Quoted mail:** each quote depth gets its own inline start bar *and* the
   text keeps or gains its `>` markers (the markup from the mail import keeps
-  them; for HTML blockquotes a `::before` content of `"> "` per level), so
+  them; for HTML blockquotes a `::before` of `content: "> " / ""` per level, the empty alternative text
+  so a screen reader does not say "greater than" at every level), so
   depth never relies on colour.
 - **Diffs:** a `diff` code block (by its language class) shows added lines on
   a tinted surface and removed lines on another, **with their `+` and `-`
@@ -898,17 +979,20 @@ sail: steady progress against the wind.
   text. The tints differ in lightness as well as hue (checked under the colour
   vision simulations).
 - **Comments that stay legible deep in a thread:** a thin rule per level
-  instead of large indents (0.75rem per level, cap 8 levels on desktop, 3 on
+  instead of large indents (0.75rem per level, cap 6 levels on desktop as the part (a) depth classes,
+  deeper replies keeping the "Re: <name>" heading; 3 on
   phones), the parent's author named in each reply's heading ("Re: <name>"),
-  a "Collapse thread" disclosure per top level comment (`<details>`, works
-  with scripts off).
+  a disclosure per top level comment (`<details>`, works with scripts off)
+  whose summary is state neutral ("Thread by <name>, n replies"), so the
+  native expanded state is what a screen reader announces.
 - **Header styles:** `bar` (a solid `--surface-header` masthead, default),
   `plain`.
 - **Palettes:**
   - *Terminale* (neutral): light page `oklch(0.985 0 0)`, text
-    `oklch(0.22 0.01 260)`, accent `oklch(0.48 0.14 255)`; dark page
+    `oklch(0.22 0.01 260)`, accent `oklch(0.50 0.15 340)` (magenta, so
+    Cronaca's default is not one more white page with a blue link); dark page
     `oklch(0.20 0.01 260)`, text `oklch(0.92 0.005 260)`, accent
-    `oklch(0.79 0.11 250)`.
+    `oklch(0.80 0.10 340)`.
   - *Carta* (newsprint): light page `oklch(0.965 0.012 90)`, text
     `oklch(0.24 0.015 80)`, accent `oklch(0.47 0.13 25)` (oxblood); dark
     page `oklch(0.21 0.012 80)`, text `oklch(0.92 0.012 90)`, accent
@@ -918,7 +1002,8 @@ sail: steady progress against the wind.
     `oklch(0.45 0.11 155)`; dark page `oklch(0.19 0.02 160)`, text
     `oklch(0.91 0.04 150)`, accent `oklch(0.82 0.14 150)`.
 - **Layout ideas:** sidebar `none`, `right` (default with the aside) or
-  `left`; tables full width with sticky header cells inside a scroll box.
+  `left`; tables full width with sticky header cells inside a scroll box (`tabindex="0"`, `role="region"`,
+  `aria-label` from the table caption).
 
 ### Foglio: a single sheet
 
@@ -933,7 +1018,7 @@ sail: steady progress against the wind.
   else. Also offered: `full`.
 - **Front page signature, titles grouped by year:** the blog name, its
   slogan in muted text, then every post title under a year heading (`h2`),
-  paged by year.
+  paged by count (30 titles a page), the year headings kept across pages.
 - **Posts:** one column at the medium measure, title, date, body. Headings in
   the body only change weight and size. No decoration: no rules, no cards,
   no shadows, no header image option.
@@ -960,13 +1045,15 @@ hierarchy.*
 
 - **Type:** headings Newsreader (display optical size, weight 700, tight
   leading); body Public Sans. Section labels in small caps of the body face
-  (`font-variant-caps: all-small-caps`), never colour only.
+  (uppercase with 0.08em letter spacing and a rule on the inline start side,
+  Rivista's mark; not synthesised small caps), never colour only.
 - **Post list `sections` (default):** posts grouped under section headings
-  (one per category the owner promotes), each section a row of three items
+  (one per category the owner promotes; with none promoted, the four
+  categories with the most recent posts), each section a row of three items
   (image above title, then summary and byline) on desktop, one column on
   phones. Also offered: `cards`, `dense`.
 - **Front page signature, lead story over sections:** the newest promoted
-  ("sticky") story as a large lead (image on the inline start half, headline
+  ("sticky") story, or the newest story when none is sticky, as a large lead (image on the inline start half, headline
   and summary on the other half, on desktop; stacked on phones), two
   secondary stories beside or under it, then the sections.
 - **Hierarchy:** three clear heading sizes only (lead, section, item); a
@@ -993,27 +1080,30 @@ hierarchy.*
 
 *For photography blogs: the pictures lead, the text stays quiet.*
 
-- **Type:** headings and body Public Sans at a light weight for headings
-  (400) and body text slightly smaller in the muted colour on grid captions
-  (never smaller than the reader's default for body text). One web family.
+- **Type:** headings and body Public Sans, headings at a light weight (400);
+  grid captions in the muted colour at body size. One web family.
 - **Post list `grid` (default):** an edge to edge grid of photos
   (`grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr))`,
   no gaps wider than 0.25rem, full bleed to the viewport edges), each tile a
-  link whose accessible name is the post title. **Titles sit below each image**
-  in space reserved for them (one line, the tile's caption area is always
-  present so revealing it never shifts layout). With `@media (hover: hover)`
-  the caption text may be revealed on hover *and on focus* (`:focus-visible`
-  on the link), in that reserved space below the image, never over the photo,
-  in palette text colours that meet 4.5:1; under `@media (hover: none)`
-  titles are always shown. Also offered: `full`.
+  link whose accessible name is the post title. **Titles are always shown,
+  below each image**, in a one line caption area, in palette text colours
+  that meet 4.5:1, never over the photo. (Revealing them on hover was
+  considered and refused: the space is reserved anyway, hidden titles make a
+  grid hard to scan, and a caption hidden with `display` or `visibility`
+  would leave the link nameless.) Tiles have a fixed 3:2 aspect ratio with
+  `object-fit: cover` so the grid never shifts as images load; the post page
+  shows the whole photo. Also offered: `full`.
 - **Front page signature, the edge to edge grid:** the blog name small in
   the header, then the grid and nothing else above the fold.
 - **Posts:** the photo first, as wide as the viewport allows within its
-  aspect ratio (no crop), caption and text below at a narrow measure;
+  aspect ratio (no crop) and at most 90vh tall, caption and text below at a
+  narrow measure;
   galleries as a vertical sequence, not a carousel.
 - **Header style:** `minimal` (name and a menu button, default), `plain`.
 - **Palettes:**
-  - *Camera oscura* (darkroom, scheme `dark` by default): dark page
+  - *Camera oscura* (darkroom; Pellicola's `[defaults]` sets this palette and
+    `scheme = "dark"`, the only theme whose default scheme is not `device`;
+    the reader control still overrides it): dark page
     `oklch(0.19 0.005 260)`, text `oklch(0.90 0.005 260)`, accent
     `oklch(0.82 0.06 85)`; light page `oklch(0.97 0.003 260)`, text
     `oklch(0.24 0.005 260)`, accent `oklch(0.45 0.08 80)`.
@@ -1023,7 +1113,7 @@ hierarchy.*
     `oklch(0.91 0.008 85)`, accent `oklch(0.80 0.06 70)`.
   - *Ardesia* (slate): light page `oklch(0.96 0.008 240)`, text
     `oklch(0.24 0.02 250)`, accent `oklch(0.47 0.09 220)`; dark page
-    `oklch(0.21 0.015 250)`, text `oklch(0.91 0.01 240)`, accent
+    `oklch(0.21 0.008 250)`, text `oklch(0.91 0.01 240)`, accent
     `oklch(0.80 0.07 220)`.
 - **Neutral surfaces:** palettes keep chroma under 0.01 on page and surface,
   so the frame never tints a photograph's perceived colour.
@@ -1050,7 +1140,8 @@ assertion is shown failing in the pull request, then restored).
 | (b) | `theme_default` outside `themes_offered` plus `themes_extra` is refused on write and rendered as `theme_network_default` on read; an uninstalled theme likewise. |
 | (b) | `themes_extra` written by a blog role is refused (the key is outside the blog role allowlist constant); written by a network administrator, accepted. |
 | (b) | `base` cycle refused; depth over 3 refused; unknown base refuses the child; `base = "../x"` refused without a path join. |
-| (b) | Blog isolation: blog A's settings never render on blog B, by host, in one process, through the per tenant theme map. |
+| (b) | Blog isolation: blog A's settings never render on blog B, by host, in one process, through the per tenant theme map, run with the page and edge caches on (page caches split by blog arrive with hosted tenancy's cache part; until then this guard runs with caches off and names that dependency). |
+| (b) | The per tenant theme map is rebuilt on a `Themes` generation bump: a save on one server is rendered by another without a restart. |
 | (c) | CSS injection property test (above); HTML injection through alt text renders escaped. |
 | (c) | Stylesheet cache key: a request for blog B's hash on blog A's host gets A's sheet with `max-age=300` and inserts nothing; a stale hash after a kernel change is never `immutable`. |
 | (d) | Accent adjustment: for 24 hue inputs and every palette, the adjusted accent meets 4.5:1 and 3:1 against every surface in both modes; a deliberately unreachable input falls back to the palette accent. |
@@ -1058,6 +1149,10 @@ assertion is shown failing in the pull request, then restored).
 | (e) | The licence check script fails on each fixture; the two family cap is refused on write. |
 | (j) | Upload ownership: a file id from another blog (once BG4e merges), a deleted file, an SVG, an oversized image are each refused; a dark mode without a dark logo renders the name as text. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
+| (l) | `?path=/user/tokens`, `/admin`, `//x` and `/_theme/preview.css` are each refused by the preview route. |
+| (d) | The reader control: no flash of the wrong scheme (the page's first paint already has `data-scheme`), and with scripts off the control stays hidden. |
+| (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
+| (k) | The customise screen: every control reachable and operable by keyboard, every change announced only through the one status region, axe clean. |
 
 **The `Theme accessibility` CI job (part (f)),** Playwright in
 `tests/theme-a11y/` (Node, like `tests/admin-a11y/`), against a server seeded
@@ -1085,10 +1180,18 @@ with the demo content, for every theme, every palette, light and dark:
 (`base.css`, the theme sheet and the blog sheet together); web fonts at most
 120 KB or the declared budget; cumulative layout shift at most 0.01 measured
 normally **and** with every font request delayed 3 seconds (route
-interception), on the front page and a post.
+interception), on the front page and a post. The compiled per blog sheet is
+at most 4 KB and compiles in under 5 ms. The `Theme accessibility` job is
+sharded by theme (six jobs), each under the existing 30 minute job limit,
+and fails a page that takes over 30 s of checks.
 
 **Demo content (part (f)):** a seed command (`trovato generate --demo
-themes`) with three blogs mirroring the reference readers: a log with places,
+themes`) with five blogs: three mirroring the reference readers, and two for
+  the themes they do not cover (a photography blog with 24 photo posts in
+  landscape, portrait and square; a magazine with three authors, four
+  categories and one sticky lead). Each theme's gallery screenshots and
+  accessibility pages use the blog its signature is for. The three reference
+  blogs are a log with places,
 conditions and wide photos; a family journal with two authors, avatars, long
 stories and a family comment thread six deep; a kernel news site with code,
 quoted mail three levels deep, a diff and a 40 comment thread. Photos are
@@ -1112,6 +1215,6 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
 - `static/js/passkey-login.js`, `passkeys.js`, `account-recover.js`: set
   `hidden` (and a class for the created method buttons) instead of inline
   styles.
-- Tests: the inline style guard, the depth class render test, and the stock
-  only `theme.css` link test.
+- Tests: the inline style guard (and its self test), the script guard, the
+  depth class render test, and the stock only `theme.css` link test.
 - Screenshots and pixel diff: `docs/images/bg27a/`.

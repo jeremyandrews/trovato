@@ -2893,12 +2893,14 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates")
     }
 
-    /// Every `style=` attribute in `files`, as `path:line`: the attribute
-    /// name `style` (any case) after whitespace, then optional spaces and `=`.
-    /// A Tera comment or prose that only mentions inline styles does not
-    /// match. A file that cannot be read fails the caller.
+    /// Every inline style in `files`, as `path:line`: a `style` attribute
+    /// (any case, after whitespace, a quote or a closing brace, then optional
+    /// spaces and `=`) or a `<style>` block. A Tera comment or prose that only
+    /// mentions inline styles does not match. A file that cannot be read
+    /// fails the caller.
     fn inline_style_attributes(files: &[std::path::PathBuf]) -> Vec<String> {
-        let attribute = regex::Regex::new(r"(?i)\sstyle\s*=").expect("the pattern compiles");
+        let attribute = regex::Regex::new(r#"(?i)(?:[\s"'}]style\s*=|<style\b)"#)
+            .expect("the pattern compiles");
         let mut found = Vec::new();
         for path in files {
             let bytes = std::fs::read(path)
@@ -2947,7 +2949,7 @@ mod tests {
     fn no_public_user_template_or_comment_thread_has_an_inline_style() {
         let files = public_user_templates();
         assert!(
-            files.len() >= 14,
+            files.iter().any(|f| f.ends_with("user/login.html")),
             "the user templates are not where this test looks: {files:?}"
         );
         let found = inline_style_attributes(&files);
@@ -2971,13 +2973,51 @@ mod tests {
         let file = dir.join("probe.html");
         std::fs::write(
             &file,
-            "{# no inline style here #}\n<p style=\"x\">\n<div\n    STYLE = \"y\">\n<a data-style=\"z\">\n",
+            "{# no inline style here #}\n<p style=\"x\">\n<div\n    STYLE = \"y\">\n\
+             <a data-style=\"z\">\n<b class=\"q\"style=\"w\">\n<style>p{}</style>\n",
         )
         .unwrap();
         let found = inline_style_attributes(std::slice::from_ref(&file));
         std::fs::remove_dir_all(&dir).ok();
-        let lines: Vec<&str> = found.iter().map(|f| f.rsplit(':').next().unwrap()).collect();
-        assert_eq!(lines, vec!["2", "4"], "{found:?}");
+        let lines: Vec<&str> = found
+            .iter()
+            .map(|f| f.rsplit(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, vec!["2", "4", "6", "7"], "{found:?}");
+    }
+
+    /// The account and login scripts show and hide with `hidden` and style
+    /// with classes: none of them writes an inline style again.
+    #[test]
+    fn no_account_script_writes_an_inline_style() {
+        let js = stock_templates().join("../static/js");
+        let inline = regex::Regex::new(r"\.style\.|cssText|setAttribute\(\s*.style").unwrap();
+        let mut found = Vec::new();
+        for name in [
+            "account-recover.js",
+            "account-delete.js",
+            "passkeys.js",
+            "passkey-login.js",
+            "sessions.js",
+            "api-tokens.js",
+            "comment-reply.js",
+            "comment-post.js",
+        ] {
+            let path = js.join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            for (n, line) in text.lines().enumerate() {
+                if inline.is_match(line) {
+                    found.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a script writes an inline style; toggle `hidden` or a class in \
+             static/css/base.css instead:\n{}",
+            found.join("\n")
+        );
     }
 
     /// The comment thread with one comment at each depth in `depths`.
@@ -3058,15 +3098,15 @@ mod tests {
 
         let css = std::fs::read_to_string(stock_templates().join("../static/css/base.css"))
             .expect("read base.css");
-        for depth in 1..=6 {
-            let rem = depth * 2;
-            assert!(
-                css.contains(&format!(".comment--depth-{depth}"))
-                    && css.contains(&format!("margin-inline-start: {rem}rem")),
-                "base.css indents depth {depth} by {rem}rem"
+        for depth in 1..=5 {
+            let rule = format!(
+                ".comment--depth-{depth} {{ margin-inline-start: {}rem; }}",
+                depth * 2
             );
+            assert!(css.contains(&rule), "base.css has `{rule}`");
         }
-        assert!(css.contains(".comment--deep"), "base.css caps the indent");
+        let cap = ".comment--depth-6,\n.comment--deep { margin-inline-start: 12rem; }";
+        assert!(css.contains(cap), "base.css has `{cap}`");
     }
 
     /// BG27a: `base.html` links the stock look (`theme.css`) only when the
@@ -3074,10 +3114,8 @@ mod tests {
     /// `base.css` without it.
     #[test]
     fn theme_css_is_linked_only_by_the_stock_theme() {
-        let themes_root = std::env::temp_dir().join(format!(
-            "bg27a_themes_{}",
-            uuid::Uuid::now_v7().simple()
-        ));
+        let themes_root =
+            std::env::temp_dir().join(format!("bg27a_themes_{}", uuid::Uuid::now_v7().simple()));
         let dir = themes_root.join("plainer");
         std::fs::create_dir_all(dir.join("templates")).unwrap();
         let info = super::super::registry::ThemeInfo {
@@ -3098,7 +3136,10 @@ mod tests {
         let render = |engine: &ThemeEngine| engine.tera().render("base.html", &ctx).unwrap();
 
         let stock_html = render(&engine);
-        assert!(stock_html.contains("/static/css/base.css?v="), "{stock_html}");
+        assert!(
+            stock_html.contains("/static/css/base.css?v="),
+            "{stock_html}"
+        );
         assert!(stock_html.contains("/static/css/theme.css"), "{stock_html}");
 
         engine.set_active(ActiveThemes {
@@ -3107,7 +3148,10 @@ mod tests {
         });
         let theme_html = render(&engine);
         std::fs::remove_dir_all(&themes_root).ok();
-        assert!(theme_html.contains("/static/css/base.css?v="), "{theme_html}");
+        assert!(
+            theme_html.contains("/static/css/base.css?v="),
+            "{theme_html}"
+        );
         assert!(
             !theme_html.contains("/static/css/theme.css"),
             "a non-stock theme does not get the stock look: {theme_html}"

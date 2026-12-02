@@ -12,7 +12,7 @@
     </div>
     {% endif %}
 
-    <h2 class="account-page__section--first">{{ t(s="Profile") }}</h2>
+    <h2 class="account-page__section account-page__section--first">{{ t(s="Profile") }}</h2>
     {{ profile_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
 
     <h2 class="account-page__section">{{ t(s="My data") }}</h2>

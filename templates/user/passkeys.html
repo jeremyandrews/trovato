@@ -31,7 +31,7 @@
     {% endif %}
 
     {# ── Registered passkeys ─────────────────────────────────────────────── #}
-    <h2 class="account-page__section--first">{{ t(s="Your passkeys") }}</h2>
+    <h2 class="account-page__section account-page__section--first">{{ t(s="Your passkeys") }}</h2>
     {% if credentials %}
     <table class="account-table account-table--spaced">
         <thead>
@@ -39,7 +39,7 @@
                 <th>{{ t(s="Device") }}</th>
                 <th>{{ t(s="Registered") }}</th>
                 <th>{{ t(s="Last used") }}</th>
-                <th></th>
+                <th><span class="visually-hidden">{{ t(s="Actions") }}</span></th>
             </tr>
         </thead>
         <tbody>

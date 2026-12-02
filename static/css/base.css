@@ -65,7 +65,6 @@
     --rule-strong: #ddd;
 
     /* Shape and motion. */
-    --radius-sm: 0.375rem;
     --radius: 0.5rem;
     --radius-lg: 0.75rem;
     --radius-xl: 1rem;
@@ -1036,7 +1035,7 @@ form select:focus {
 .account-page__back { margin-top: 2rem; }
 .account-page__aside { margin-top: 1.5rem; }
 .account-page__aside--centered { text-align: center; }
-.account-page__inline-link { margin-left: 1rem; }
+.account-page__inline-link { margin-inline-start: 1rem; }
 
 /* The box a script writes its outcome into; hidden until it does. */
 .account-page__message {
@@ -1128,7 +1127,7 @@ form select:focus {
 .account-table--spaced { margin-top: 0.5rem; }
 
 .account-table thead tr {
-    text-align: left;
+    text-align: start;
     border-bottom: 2px solid var(--rule-strong);
 }
 
@@ -1144,7 +1143,7 @@ form select:focus {
 
 .account-table td.account-table__actions {
     padding: 0.6rem 0;
-    text-align: right;
+    text-align: end;
 }
 
 .account-table__actions--nowrap { white-space: nowrap; }

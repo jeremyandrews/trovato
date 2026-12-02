@@ -32,7 +32,7 @@
     </div>
 
     {# ── The user's tokens ──────────────────────────────────────────────── #}
-    <h2 class="account-page__section--first">{{ t(s="Your tokens") }}</h2>
+    <h2 class="account-page__section account-page__section--first">{{ t(s="Your tokens") }}</h2>
     {% if tokens %}
     <table class="account-table account-table--spaced account-table--gutter">
         <thead>
@@ -41,7 +41,7 @@
                 <th>{{ t(s="Created") }}</th>
                 <th>{{ t(s="Last used") }}</th>
                 <th>{{ t(s="Expires") }}</th>
-                <th></th>
+                <th><span class="visually-hidden">{{ t(s="Actions") }}</span></th>
             </tr>
         </thead>
         <tbody>
