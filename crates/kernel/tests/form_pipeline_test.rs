@@ -1644,9 +1644,24 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(count().await, 1, "the token was not created");
-        assert!(
-            text.contains(r#"id="api-token-value" class="form-text" readonly value=""#),
-            "the new token is shown once"
+        // The value shown is the credential just issued: it authenticates as
+        // this user's new token. Read from the input by id, so its classes
+        // and attribute order do not matter.
+        let shown = regex::Regex::new(
+            r#"<input\b[^>]*\bid="api-token-value"[^>]*\breadonly\b[^>]*\bvalue="([0-9a-f]{64})""#,
+        )
+        .unwrap()
+        .captures(&text)
+        .map(|c| c[1].to_string())
+        .unwrap_or_else(|| panic!("the new token is shown once: {text}"));
+        let token = trovato_kernel::models::api_token::ApiToken::find_by_token(&app.db, &shown)
+            .await
+            .unwrap()
+            .expect("the shown value is a live token");
+        assert_eq!(token.user_id, id, "the shown token is this user's");
+        assert_eq!(
+            token.name, "b83b key",
+            "the shown token is the one just created"
         );
     });
 }

@@ -3,11 +3,11 @@
 {% block title %}{{ t(s="Create new account") }}{% endblock %}
 
 {% block content %}
-<div style="max-width: 400px; margin: 100px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 1.5rem;">{{ t(s="Create new account") }}</h1>
+<div class="account-page account-page--register">
+    <h1 class="account-page__title">{{ t(s="Create new account") }}</h1>
 
     {% if success %}
-    <div style="background: #efe; border: 1px solid #0a0; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;">
+    <div class="notice notice--ok notice--spaced">
         {{ success | escape }}
     </div>
     {% endif %}
@@ -16,7 +16,7 @@
     {{ register_form | safe }} {# SAFE: kernel form renderer output — every value in it is escaped by the form templates #}
     {% endif %}
 
-    <p style="margin-top: 1.5rem; text-align: center;">
+    <p class="account-page__aside account-page__aside--centered">
         {{ t(s="Already have an account?") }} <a href="{{ language_prefix }}/user/login">{{ t(s="Log in") }}</a>
     </p>
 </div>
