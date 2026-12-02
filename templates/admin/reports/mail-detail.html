@@ -16,6 +16,7 @@
 <section class="admin-card" aria-labelledby="mail-status-heading">
     <h2 id="mail-status-heading" class="report-heading">{{ t(s="Status") }}</h2>
     <table class="table report-facts">
+        <caption class="visually-hidden">{{ t(s="Status") }}</caption>
         <tbody>
             <tr><th scope="row">{{ t(s="Status") }}</th><td>{{ list::status(label=t(s=state.label), kind=state.kind) }}
                 {% if message.bounced_at %} {{ t(s="bounced {at} UTC", at=message.bounced_at) }}{% endif %}
@@ -43,6 +44,7 @@
 <section class="admin-card" aria-labelledby="mail-headers-heading">
     <h2 id="mail-headers-heading" class="report-heading">{{ t(s="Headers") }}</h2>
     <table class="table report-facts">
+        <caption class="visually-hidden">{{ t(s="Headers") }}</caption>
         <tbody>
             <tr><th scope="row">{{ t(s="To") }}</th><td>{{ message.recipient }}</td></tr>
             <tr><th scope="row">{{ t(s="Subject") }}</th><td>{{ message.subject }}</td></tr>
