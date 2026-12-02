@@ -21,6 +21,7 @@
 //!
 //! Reference: <https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/securing-webhooks/>.
 
+use crate::redis_conn::BoundedRedis;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -238,7 +239,7 @@ fn replay_key(token: &str) -> String {
 
 /// Remember `token`; `true` the first time it is seen.
 async fn first_sight(state: &AppState, token: &str) -> anyhow::Result<bool> {
-    let mut conn = state.redis().get_multiplexed_async_connection().await?;
+    let mut conn = state.redis().bounded_connection().await?;
     let set: Option<String> = redis::cmd("SET")
         .arg(replay_key(token))
         .arg(1)
@@ -253,7 +254,7 @@ async fn first_sight(state: &AppState, token: &str) -> anyhow::Result<bool> {
 /// Forget `token`, so the provider's retry of an event that failed is taken.
 async fn forget(state: &AppState, token: &str) {
     let forgotten: anyhow::Result<()> = async {
-        let mut conn = state.redis().get_multiplexed_async_connection().await?;
+        let mut conn = state.redis().bounded_connection().await?;
         redis::cmd("DEL")
             .arg(replay_key(token))
             .query_async::<()>(&mut conn)

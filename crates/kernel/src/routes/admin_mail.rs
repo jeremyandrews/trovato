@@ -77,9 +77,9 @@ const SUPPRESS_FORM_ID: &str = "mail_suppress_form";
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(NETWORK_PATH, get(network_list))
+        .route("/admin/reports/mail", get(network_list))
         .route(
-            SUPPRESSIONS_PATH,
+            "/admin/reports/mail/suppressions",
             get(suppression_list).post(suppress_address),
         )
         .route(
@@ -89,7 +89,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/reports/mail/{id}", get(message_detail))
         .route("/admin/reports/mail/{id}/retry", post(retry_message))
         .route("/admin/reports/mail/{id}/cancel", post(cancel_message))
-        .route(OWNER_PATH, get(owner_list))
+        .route("/admin/mail", get(owner_list))
 }
 
 /// The list's own filters, beside the listing pattern's text filter (`q`),
