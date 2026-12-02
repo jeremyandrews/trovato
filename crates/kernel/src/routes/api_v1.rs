@@ -183,9 +183,14 @@ async fn autocomplete_items(
     let candidate_limit = (limit * 3).min(150);
     let user = crate::routes::item::get_user_context(&session, &state).await;
 
+    // Grouped items the caller may not see are not candidates (B298b).
+    let group = state
+        .items()
+        .listing_group_predicate(&user, Some(&[item_type.to_string()]))
+        .await;
     match state
         .items()
-        .title_prefix_candidates(item_type, query, candidate_limit)
+        .title_prefix_candidates(item_type, query, group.as_ref(), candidate_limit)
         .await
     {
         Ok(candidates) => {

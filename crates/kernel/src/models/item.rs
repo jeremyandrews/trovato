@@ -187,6 +187,42 @@ pub struct UpdateItem {
     pub created: Option<i64>,
 }
 
+/// The `AND ...` conditions of the filtered item lists and counts, their
+/// placeholders numbered in the order the values are bound, with the number
+/// of the next placeholder. `group` (a group predicate with its values
+/// written in) comes last and binds nothing; without it the conditions are
+/// what they were before groups.
+fn filter_conditions(
+    item_type: bool,
+    status: bool,
+    author_id: bool,
+    stage_ids: bool,
+    group: Option<&str>,
+) -> (String, usize) {
+    let mut param_idx = 1;
+    let mut conditions = String::new();
+    if item_type {
+        conditions.push_str(&format!(" AND type = ${param_idx}"));
+        param_idx += 1;
+    }
+    if status {
+        conditions.push_str(&format!(" AND status = ${param_idx}"));
+        param_idx += 1;
+    }
+    if author_id {
+        conditions.push_str(&format!(" AND author_id = ${param_idx}"));
+        param_idx += 1;
+    }
+    if stage_ids {
+        conditions.push_str(&format!(" AND stage_id = ANY(${param_idx})"));
+        param_idx += 1;
+    }
+    if let Some(g) = group {
+        conditions.push_str(&format!(" AND {g}"));
+    }
+    (conditions, param_idx)
+}
+
 impl Item {
     /// Check if this item is published.
     pub fn is_published(&self) -> bool {
@@ -814,15 +850,23 @@ impl Item {
     /// List items with optional filters, on every stage.
     ///
     /// Newest change first, ties broken by id so a page is stable.
+    ///
+    /// `group` is a group predicate over the `item` row (B298b) the list is
+    /// also restricted by; `None` leaves the statement as it was.
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_filtered(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        Self::list_where(pool, item_type, status, author_id, None, limit, offset).await
+        Self::list_where(
+            pool, item_type, status, author_id, None, group, limit, offset,
+        )
+        .await
     }
 
     /// List items with optional filters, on `stage_ids` only: what a read made
@@ -841,54 +885,54 @@ impl Item {
             status,
             None,
             Some(stage_ids),
+            None,
             limit,
             offset,
         )
         .await
     }
 
+    /// The statement [`Self::list_where`] runs, for which filters are set.
+    fn list_where_sql(
+        item_type: bool,
+        status: bool,
+        author_id: bool,
+        stage_ids: bool,
+        group: Option<&str>,
+    ) -> String {
+        let mut query = String::from(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1",
+        );
+        let (conditions, param_idx) =
+            filter_conditions(item_type, status, author_id, stage_ids, group);
+        query.push_str(&conditions);
+        query.push_str(&format!(
+            " ORDER BY changed DESC, id DESC LIMIT ${} OFFSET ${}",
+            param_idx,
+            param_idx + 1
+        ));
+        query
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn list_where(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
         stage_ids: Option<&[Uuid]>,
+        group: Option<&crate::group::GroupPredicate>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        // Build dynamic query
-        let mut query = String::from(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1",
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        let query = Self::list_where_sql(
+            item_type.is_some(),
+            status.is_some(),
+            author_id.is_some(),
+            stage_ids.is_some(),
+            group.as_deref(),
         );
-        let mut param_idx = 1;
-        let mut conditions = Vec::new();
-
-        if item_type.is_some() {
-            conditions.push(format!(" AND type = ${param_idx}"));
-            param_idx += 1;
-        }
-        if status.is_some() {
-            conditions.push(format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if author_id.is_some() {
-            conditions.push(format!(" AND author_id = ${param_idx}"));
-            param_idx += 1;
-        }
-        if stage_ids.is_some() {
-            conditions.push(format!(" AND stage_id = ANY(${param_idx})"));
-            param_idx += 1;
-        }
-
-        for cond in conditions {
-            query.push_str(&cond);
-        }
-
-        query.push_str(&format!(
-            " ORDER BY changed DESC, id DESC LIMIT ${} OFFSET ${}",
-            param_idx,
-            param_idx + 1
-        ));
 
         let mut query_builder = sqlx::query_as::<_, Item>(AssertSqlSafe(query));
 
@@ -916,31 +960,21 @@ impl Item {
     }
 
     /// Count items with optional filters.
+    /// `group` restricts the count as it restricts [`Self::list_filtered`].
     pub async fn count_filtered(
         pool: &PgPool,
         item_type: Option<&str>,
         status: Option<i16>,
         author_id: Option<Uuid>,
+        group: Option<&crate::group::GroupPredicate>,
     ) -> Result<i64> {
-        let mut query = String::from("SELECT COUNT(*) FROM item WHERE 1=1");
-        let mut param_idx = 1;
-        let mut conditions = Vec::new();
-
-        if item_type.is_some() {
-            conditions.push(format!(" AND type = ${param_idx}"));
-            param_idx += 1;
-        }
-        if status.is_some() {
-            conditions.push(format!(" AND status = ${param_idx}"));
-            param_idx += 1;
-        }
-        if author_id.is_some() {
-            conditions.push(format!(" AND author_id = ${param_idx}"));
-        }
-
-        for cond in conditions {
-            query.push_str(&cond);
-        }
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        let query = Self::count_filtered_sql(
+            item_type.is_some(),
+            status.is_some(),
+            author_id.is_some(),
+            group.as_deref(),
+        );
 
         let mut query_builder = sqlx::query_scalar::<_, i64>(AssertSqlSafe(query));
 
@@ -960,6 +994,43 @@ impl Item {
             .context("failed to count filtered items")?;
 
         Ok(count)
+    }
+
+    /// The statement [`Self::count_filtered`] runs, for which filters are set.
+    fn count_filtered_sql(
+        item_type: bool,
+        status: bool,
+        author_id: bool,
+        group: Option<&str>,
+    ) -> String {
+        let mut query = String::from("SELECT COUNT(*) FROM item WHERE 1=1");
+        query.push_str(&filter_conditions(item_type, status, author_id, false, group).0);
+        query
+    }
+
+    /// The items of `item_type`, newest first, restricted by `group` when
+    /// there is one: the REST list of one type, whose caller narrows the
+    /// statuses. Without a group predicate it runs the statement of
+    /// [`Self::list_by_type`].
+    pub async fn list_of_type(
+        pool: &PgPool,
+        item_type: &str,
+        group: Option<&crate::group::GroupPredicate>,
+    ) -> Result<Vec<Self>> {
+        let group = group.map(crate::group::GroupPredicate::to_sql);
+        sqlx::query_as::<_, Item>(AssertSqlSafe(Self::list_of_type_sql(group.as_deref())))
+            .bind(item_type)
+            .fetch_all(pool)
+            .await
+            .context("failed to list items by type")
+    }
+
+    /// The statement [`Self::list_of_type`] runs.
+    fn list_of_type_sql(group: Option<&str>) -> String {
+        let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
+        format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1{group} ORDER BY created DESC"
+        )
     }
 
     /// One page of the admin content listing, and how many items match.
@@ -1139,6 +1210,41 @@ impl Item {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Without a group predicate the filtered list and count are the
+    /// statements they were before groups (B298b).
+    #[test]
+    fn without_group_rules_the_filtered_list_sql_is_unchanged() {
+        assert_eq!(
+            Item::list_where_sql(true, true, false, false, None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 ORDER BY changed DESC, id DESC LIMIT $3 OFFSET $4"
+        );
+        assert_eq!(
+            Item::list_where_sql(true, true, true, true, None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3 AND stage_id = ANY($4) ORDER BY changed DESC, id DESC LIMIT $5 OFFSET $6"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(true, true, true, None),
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND status = $2 AND author_id = $3"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(false, false, false, None),
+            "SELECT COUNT(*) FROM item WHERE 1=1"
+        );
+        // A group predicate is one more condition, binding nothing.
+        assert_eq!(
+            Item::list_of_type_sql(None),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE type = $1 ORDER BY created DESC"
+        );
+        assert_eq!(
+            Item::count_filtered_sql(true, false, false, Some("(G)")),
+            "SELECT COUNT(*) FROM item WHERE 1=1 AND type = $1 AND (G)"
+        );
+        assert_eq!(
+            Item::list_where_sql(false, true, false, false, Some("(G)")),
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode FROM item WHERE 1=1 AND status = $1 AND (G) ORDER BY changed DESC, id DESC LIMIT $2 OFFSET $3"
+        );
+    }
 
     #[test]
     fn item_status_checks() {
