@@ -84,6 +84,7 @@ assume a job body runs exactly once.
 A worker exported with `#[plugin_tap_result]` can return an error string.
 Use `QueueError::retry(reason)` for a temporary failure and
 `QueueError::permanent(reason)` when another attempt cannot help.
+If a retry reason matches the permanent JSON form, the helper prefixes it with `retry: ` to keep the job retryable.
 
 ```rust
 use trovato_sdk::{QueueError, plugin_tap_result};

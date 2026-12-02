@@ -18,7 +18,14 @@ pub struct QueueError;
 impl QueueError {
     /// Record the reason and retry with the configured backoff.
     pub fn retry(reason: impl Into<String>) -> String {
-        reason.into()
+        let reason = reason.into();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&reason)
+            && value.get("permanent").and_then(|flag| flag.as_bool()) == Some(true)
+            && value.get("reason").is_some_and(|text| text.is_string())
+        {
+            return format!("retry: {reason}");
+        }
+        reason
     }
 
     /// Send the job directly to the dead letter list with this reason.

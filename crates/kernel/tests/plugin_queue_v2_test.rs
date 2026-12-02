@@ -1807,6 +1807,12 @@ fn worker_reasons_permanent() {
 fn worker_reasons_other_json_retries_verbatim() {
     let message = r#"{"permanent":false,"reason":"gone"}"#;
     check_worker_reason(&trovato_sdk::QueueError::retry(message), message, false);
+    let reserved = r#"{"permanent":true,"reason":"gone"}"#;
+    check_worker_reason(
+        &trovato_sdk::QueueError::retry(reserved),
+        &format!("retry: {reserved}"),
+        false,
+    );
 }
 
 #[test]

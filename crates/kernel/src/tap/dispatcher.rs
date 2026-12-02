@@ -247,8 +247,12 @@ impl TapDispatcher {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct QueueGuestFailure(String);
+
 fn log_tap_failure(plugin: &str, tap: &str, error: &ExportCallError) {
-    if tap == "tap_queue_worker" {
+    if matches!(error, ExportCallError::Failed(cause) if cause.is::<QueueGuestFailure>()) {
         debug!(plugin, tap, "queue worker failed");
     } else {
         error!(plugin, tap, %error, "tap invocation failed");
@@ -593,8 +597,12 @@ async fn call_export_function(
         .call_async(&mut *store, (input_offset, input_bytes.len() as i32))
         .await
         .map_err(|e| {
-            if queue_worker && let Some(trap) = e.downcast_ref::<wasmtime::Trap>() {
-                return anyhow::anyhow!("wasm trap: {trap}");
+            if queue_worker {
+                let text = match e.downcast_ref::<wasmtime::Trap>() {
+                    Some(trap) => format!("wasm trap: {trap}"),
+                    None => format!("{e:#}"),
+                };
+                return anyhow::Error::new(QueueGuestFailure(text));
             }
             anyhow::anyhow!("{e:#}")
         })
@@ -605,6 +613,8 @@ async fn call_export_function(
     let output_len = (result & 0xFFFFFFFF) as i32;
 
     let failed = output_len < 0;
+    // Only the queue consumes guest error text. Other exports keep their
+    // existing numeric diagnostic, including plugin to plugin calls.
     if failed && !queue_worker {
         anyhow::bail!("tap returned error code: {output_len}");
     }
@@ -634,7 +644,7 @@ async fn call_export_function(
             .strip_prefix(r#"{"error": ""#)
             .and_then(|text| text.strip_suffix(r#""}"#))
             .unwrap_or(&output);
-        anyhow::bail!("{reason}");
+        return Err(QueueGuestFailure(reason.to_owned()).into());
     }
     Ok(output)
 }
@@ -647,6 +657,32 @@ mod tests {
     use crate::plugin::PluginConfig;
     use crate::plugin::limits::ResourceLimits;
     use std::path::Path;
+
+    #[test]
+    fn queue_worker_logs_kernel_diagnostics_at_error_level() {
+        use tracing_subscriber::fmt::MakeWriter;
+        static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(|| LOGS.make_writer())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let guest =
+                anyhow::Error::new(QueueGuestFailure("private".into())).context("call failed");
+            for error in [
+                ExportCallError::Failed(guest),
+                ExportCallError::ExportMissing,
+                ExportCallError::Failed(anyhow::anyhow!("output out of bounds")),
+            ] {
+                log_tap_failure("fixture", "tap_queue_worker", &error);
+            }
+        });
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("tap not exported"));
+        assert!(logs.contains("output out of bounds"));
+        assert!(!logs.contains("private"));
+    }
 
     #[allow(dead_code)]
     fn test_plugins_dir() -> std::path::PathBuf {

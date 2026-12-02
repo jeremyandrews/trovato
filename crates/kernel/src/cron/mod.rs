@@ -601,14 +601,13 @@ fn worker_failure(text: &str) -> (String, bool) {
         .filter(|value| value.get("permanent").and_then(|flag| flag.as_bool()) == Some(true))
         .and_then(|value| value.get("reason")?.as_str());
     let reason = permanent_reason.unwrap_or(text);
-    let mut bounded = String::new();
-    for ch in (if reason.is_empty() {
+    let reason = if reason.is_empty() {
         WORKER_FAILURE
     } else {
         reason
-    })
-    .chars()
-    {
+    };
+    let mut bounded = String::new();
+    for ch in reason.chars() {
         let ch = if ch.is_control() && !matches!(ch, '\n' | '\t') {
             '�'
         } else {
