@@ -3488,11 +3488,15 @@ impl ItemService {
     }
 
     /// The recent published Live items `viewer` may see, newest first: what
-    /// the MCP `trovato://recent-items` resource lists (B401). Group rules
-    /// are in the query, and the rows then go through the item check, since
-    /// this list is shown as it is. Before B401 it listed every published
-    /// Live item, a private group's included. One of the item listings the
-    /// access agreement test checks against
+    /// the MCP `trovato://recent-items` resource lists (B401). Before B401 it
+    /// listed every published Live item, a private group's included.
+    ///
+    /// Group rules are in the query. For a viewer holding `access content`
+    /// (the resource's own gate) that makes the query exact: a published
+    /// Live item no group governs is allowed by the item check's published
+    /// fast path, which no plugin can deny, and a governed one by the group
+    /// predicate alone. Anyone else's rows go through the item check. One of
+    /// the item listings the access agreement test checks against
     /// [`crate::access::decide_item_access`].
     pub async fn recent_published_for(
         &self,
@@ -3502,6 +3506,9 @@ impl ItemService {
         let group = self.listing_group_predicate(viewer, None).await;
         let items =
             Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
+        if viewer.is_admin() || viewer.is_background() || viewer.has_permission("access content") {
+            return Ok(items);
+        }
         let page_len = items.len();
         Ok(self
             .filter_page_for_view(items, viewer, "view", page_len)
