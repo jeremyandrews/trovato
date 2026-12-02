@@ -5,7 +5,9 @@
 //!   scopes ([`RoleScope`]) and the group permissions.
 //! - [`rules`]: the rule source. [`GroupRules::decide`] is the item check
 //!   `ItemService::check_access` consults; [`GroupRules::predicate`] is the
-//!   same rule as SQL, which Gather puts inside its query.
+//!   same rule as SQL, which Gather, search, the REST lists and the sitemap
+//!   put inside their queries (B298b), built from each viewer's
+//!   [`GroupGrants`], cached per user and group type.
 //! - [`service`]: [`GroupService`], the writes: types, groups, content and
 //!   members, each with `group_stats` in the same transaction.
 //!
@@ -16,8 +18,8 @@ pub mod service;
 pub mod types;
 
 pub use rules::{
-    BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupPredicate, GroupRules,
-    GroupTypeSet, bypasses,
+    BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupGrants, GroupPredicate,
+    GroupRules, GroupTypeSet, PermissionLists, TypeGrants, bypasses,
 };
 pub(crate) use service::GroupSeed;
 pub use service::{GroupError, GroupService, GroupStats};

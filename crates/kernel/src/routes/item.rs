@@ -2962,13 +2962,18 @@ async fn list_items_by_type(
 ) -> Result<Json<Page<ItemResponse>>, AppError> {
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
+    // Published only, unless the caller is a site administrator, as
+    // `list_items_api` and the MCP tools decide it; grouped items the caller
+    // may not see are left out by the query itself (B298b).
+    let group = state
+        .items()
+        .listing_group_predicate(&user, Some(std::slice::from_ref(&item_type)))
+        .await;
     let items = state
         .items()
-        .list_by_type(&item_type)
+        .list_of_type(&item_type, group.as_ref())
         .await
         .map_err(|e| AppError::internal_ctx(e, "list items by type"))?;
-    // Published only, unless the caller is a site administrator, as
-    // `list_items_api` and the MCP tools decide it.
     let items: Vec<_> = items
         .into_iter()
         .filter(|i| user.is_admin() || i.status >= 1)
@@ -3074,13 +3079,21 @@ async fn list_items_api(
         .map(|s| s.split(',').any(|part| part.trim() == "author"))
         .unwrap_or(false);
 
-    // Build query with filters
+    // Build query with filters. Group rules (B298b) are part of the query,
+    // so the page and `total` leave out the grouped items this caller may
+    // not see.
+    let queried_types = query.item_type.clone().map(|t| vec![t]);
+    let group = state
+        .items()
+        .listing_group_predicate(&user, queried_types.as_deref())
+        .await;
     let (items, total) = state
         .items()
         .list_filtered(
             query.item_type.as_deref(),
             status,
             query.author_id,
+            group.as_ref(),
             window.per_page,
             window.offset,
         )
@@ -3089,8 +3102,10 @@ async fn list_items_api(
 
     // Route the page through the shared access-aware seam (FR-8 Story 3.3):
     // drop items this viewer cannot see and fields they may not see. `total`
-    // remains the pre-filter count (accurate access-aware totals are the gather
-    // over-fetch layer's concern, Story 3.4).
+    // is the query's count: true for group rules, which the query applies,
+    // and a superset only where a plugin's `tap_item_access` denies a row
+    // (accurate access-aware totals for those are the gather over-fetch
+    // layer's concern, Story 3.4).
     let page_len = items.len();
     let items = state
         .items()

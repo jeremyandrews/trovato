@@ -1144,6 +1144,8 @@ impl AppState {
         ));
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
+        // The viewers' group grants are cached in the shared tier (B298b).
+        items.group_rules().set_cache(cache.clone());
 
         // Late-bind the item-access seam into the tap services template, so
         // the `item-api` host functions can decide a request-scoped call as the
