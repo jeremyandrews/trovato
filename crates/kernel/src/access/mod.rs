@@ -1,0 +1,16 @@
+//! Item access (B401): the one rule that decides whether a viewer may see,
+//! update or delete an item, groups included.
+//!
+//! - [`decide`]: the rule itself, [`decide_item_access`], a pure function
+//!   over plain facts ([`AccessFacts`]). `ItemService::check_access` gathers
+//!   the facts and calls it; nothing else decides item access.
+//!
+//! See the access section of `docs/design/Design-Content-Model.md`.
+
+pub mod decide;
+
+pub use decide::{
+    AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupDecision, GroupRoleFacts,
+    GroupStanding, GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts,
+    StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
+};

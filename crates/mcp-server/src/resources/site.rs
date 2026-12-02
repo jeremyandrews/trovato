@@ -8,6 +8,7 @@ use rmcp::model::*;
 
 use trovato_kernel::models::SiteConfig;
 use trovato_kernel::state::AppState;
+use trovato_kernel::tap::UserContext;
 
 use crate::tools::to_json;
 
@@ -50,10 +51,13 @@ pub async fn read_site_config(state: &AppState) -> Result<ReadResourceResult, Mc
 ///
 /// Note: this returns all published items without per-item `tap_item_access`
 /// checks, consistent with how list endpoints work elsewhere in the kernel.
-pub async fn read_recent_items(state: &AppState) -> Result<ReadResourceResult, McpError> {
+pub async fn read_recent_items(
+    state: &AppState,
+    user_ctx: &UserContext,
+) -> Result<ReadResourceResult, McpError> {
     let items = state
         .items()
-        .list_published(20, 0)
+        .recent_published_for(user_ctx, 20)
         .await
         .map_err(crate::tools::internal_err)?;
 

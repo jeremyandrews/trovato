@@ -1,0 +1,889 @@
+//! The item access rule as one pure function (B401).
+//!
+//! [`decide_item_access`] is the only place Trovato decides whether a viewer
+//! may view, update or delete an item. It reads nothing but its argument: no
+//! database, no cache, no clock, no randomness, and no hash map whose order
+//! could reach the answer. `ItemService::check_access` gathers the
+//! [`AccessFacts`] (the stage row, the group standing, the plugins'
+//! `tap_item_access` answers) and calls it; `GroupRules::decide` gathers
+//! the group facts alone and calls [`group_decision`].
+//!
+//! The decision is a short sequence of named steps. Each step either decides
+//! or passes to the next; the first that decides is the answer, and the
+//! [`AccessStep`] in the [`AccessDecision`] names it:
+//!
+//! 1. [`step_bypass`]: the site administrator and the kernel's background
+//!    principal are allowed everything.
+//! 2. [`step_stage`]: an item whose stage cannot be found is denied, and an
+//!    item on an Internal stage is denied to the anonymous visitor.
+//! 3. [`step_groups`]: an item a group type governs for the operation is
+//!    decided by group rules alone ([`group_decision`]).
+//! 4. [`step_published`]: viewing a published item on a stage that is not
+//!    Internal is allowed with `access content`.
+//! 5. [`step_plugins`]: a plugin's Deny denies; otherwise a plugin's Grant
+//!    allows.
+//! 6. [`step_roles`]: the site role permissions, from [`ROLE_GRANTS`];
+//!    nothing granting is a deny.
+//!
+//! A step reads only the facts it names, so a fact an earlier step makes
+//! irrelevant need not be gathered: `check_access` reads the stage only
+//! past step 1, the group standing only past step 2, and asks the plugins
+//! only past step 4.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::group::{RoleScope, normalize_operation};
+
+/// The site permission that skips group rules.
+pub const BYPASS_GROUP_ACCESS: &str = "bypass group access";
+
+/// The site permission the published fast path reads.
+pub const ACCESS_CONTENT: &str = "access content";
+
+/// The site permission that shows a signed in author their own unpublished
+/// items.
+pub const VIEW_OWN_UNPUBLISHED: &str = "view own unpublished content";
+
+/// The site role every anonymous visitor holds.
+pub const ANONYMOUS_ROLE: &str = crate::models::role::well_known::ANONYMOUS_ROLE_NAME;
+
+/// The site role every signed in user holds.
+pub const AUTHENTICATED_ROLE: &str = crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
+
+// ---------------------------------------------------------------------------
+// Facts: the plain values the rule reads
+// ---------------------------------------------------------------------------
+
+/// Everything [`decide_item_access`] reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessFacts {
+    /// The operation asked for, as the caller named it (`view`, `update`,
+    /// `edit`, `delete`, or one a plugin invents).
+    pub operation: String,
+    /// Who asks.
+    pub viewer: ViewerFacts,
+    /// What they ask about.
+    pub item: ItemFacts,
+    /// The item's stage.
+    pub stage: StageFacts,
+    /// The item's groups and the viewer's standing in them.
+    pub groups: GroupAccessFacts,
+    /// Each plugin's `tap_item_access` answer, in dispatch order. An answer
+    /// that could not be read is left out.
+    pub plugins: Vec<PluginVerdict>,
+}
+
+/// The viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerFacts {
+    /// Their user id (nil for the anonymous visitor and the background
+    /// principal).
+    pub id: Uuid,
+    /// Signed in.
+    pub authenticated: bool,
+    /// The site administrator (the `users.is_admin` column).
+    pub admin: bool,
+    /// The kernel's background principal (cron and the queue worker).
+    pub background: bool,
+    /// The site permissions their roles grant.
+    pub permissions: Vec<String>,
+    /// The names of their site roles. The implied `anonymous user` or
+    /// `authenticated user` counts whether listed or not.
+    pub site_roles: Vec<String>,
+}
+
+/// The item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemFacts {
+    /// Its id.
+    pub id: Uuid,
+    /// Its item type.
+    pub item_type: String,
+    /// Its author.
+    pub author_id: Uuid,
+    /// `status = 1`.
+    pub published: bool,
+}
+
+/// A stage's visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StageVisibilityFact {
+    /// Visible to every visitor (Live is always Public).
+    Public,
+    /// Reachable by its address, not listed.
+    Accessible,
+    /// Only for editors with stage access.
+    Internal,
+}
+
+/// The item's stage, as read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StageFacts {
+    /// The stage row could not be found or read.
+    Missing,
+    /// The stage row.
+    Found {
+        /// Its machine name.
+        machine_name: String,
+        /// Its visibility.
+        visibility: StageVisibilityFact,
+    },
+}
+
+/// One group role of a group type, as the rule reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRoleFacts {
+    /// Its machine name, unique within its type.
+    pub name: String,
+    /// Where it applies.
+    pub scope: RoleScope,
+    /// For an outsider or insider role, the site roles it is mapped from.
+    pub site_roles: Vec<String>,
+    /// Holds every group permission in its scope.
+    pub admin: bool,
+    /// The group permissions it grants.
+    pub permissions: Vec<String>,
+}
+
+/// One group type, as the rule reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTypeFacts {
+    /// Its machine name, and the item type of its groups.
+    pub machine_name: String,
+    /// Private: outsiders get nothing.
+    pub private: bool,
+    /// The operations (normalized: `view`, `update`, `delete`) its rules
+    /// decide.
+    pub governs: Vec<String>,
+    /// Its roles, in all three scopes.
+    pub roles: Vec<GroupRoleFacts>,
+}
+
+impl From<&crate::group::GroupType> for GroupTypeFacts {
+    fn from(t: &crate::group::GroupType) -> Self {
+        Self {
+            machine_name: t.machine_name.clone(),
+            private: t.is_private(),
+            governs: t.governs.clone(),
+            roles: t
+                .roles
+                .iter()
+                .map(|r| GroupRoleFacts {
+                    name: r.name.clone(),
+                    scope: r.scope,
+                    site_roles: r.site_roles.clone(),
+                    admin: r.admin,
+                    permissions: r.permissions.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The viewer's membership of one group. Only an active membership counts:
+/// a pending or invited member is an outsider, as is someone with no
+/// membership. (The kernel's facts query reads active memberships alone, so
+/// it reports the other two as `NotMember`.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Membership {
+    /// No membership at all.
+    #[default]
+    NotMember,
+    /// Asked to join, not yet approved: still an outsider.
+    Pending,
+    /// Invited, not yet accepted: still an outsider.
+    Invited,
+    /// A member: insider and individual roles apply.
+    Active,
+}
+
+/// The viewer's standing in one group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Standing {
+    /// Their membership.
+    pub membership: Membership,
+    /// The individual roles assigned to them there.
+    pub roles: Vec<String>,
+}
+
+/// One group the item is in, with the viewer's standing there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupStanding {
+    /// Its type.
+    pub group_type: GroupTypeFacts,
+    /// The viewer's standing in it.
+    pub standing: Standing,
+}
+
+/// What groups have to say about the item, as read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GroupAccessFacts {
+    /// The group types or the item's group facts could not be read: a
+    /// governed answer cannot be given, so the item is denied to everyone
+    /// who does not bypass group rules.
+    Unreadable,
+    /// The facts.
+    Read {
+        /// The item's own type, when it is a group type: the item is a
+        /// group, decided by its own type's rules.
+        own_type: Option<GroupTypeFacts>,
+        /// The viewer's standing in the item itself, when it is a group.
+        own_standing: Standing,
+        /// A group type governing the operation lists the item's type as
+        /// content.
+        listed_as_content: bool,
+        /// The groups the item is in, of types the site knows.
+        groups: Vec<GroupStanding>,
+    },
+}
+
+impl GroupAccessFacts {
+    /// No group says anything: the item is not a group and is in none.
+    pub fn none() -> Self {
+        Self::Read {
+            own_type: None,
+            own_standing: Standing::default(),
+            listed_as_content: false,
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// One plugin's `tap_item_access` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginVerdict {
+    /// Allow, unless another plugin denies.
+    Grant,
+    /// Deny, whatever any other plugin says.
+    Deny,
+    /// No opinion.
+    Neutral,
+}
+
+// ---------------------------------------------------------------------------
+// The answer
+// ---------------------------------------------------------------------------
+
+/// The step that decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessStep {
+    /// Step 1: the administrator or the background principal.
+    Bypass,
+    /// Step 2: the stage could not be found.
+    StageMissing,
+    /// Step 2: an Internal stage, and the viewer is anonymous.
+    InternalStageAnonymous,
+    /// Step 3: group facts could not be read.
+    GroupUnreadable,
+    /// Step 3: a governing group grants the operation.
+    GroupAllow,
+    /// Step 3: governed, and no governing group grants it.
+    GroupDeny,
+    /// Step 4: a published item on a stage that is not Internal, viewed with
+    /// `access content`.
+    PublishedFastPath,
+    /// Step 5: a plugin denied.
+    PluginDeny,
+    /// Step 5: a plugin granted and none denied.
+    PluginGrant,
+    /// Step 6: a role permission for any author's items.
+    RoleAny,
+    /// Step 6: a role permission for the viewer's own items.
+    RoleOwn,
+    /// Step 6: `view own unpublished content` on the viewer's own
+    /// unpublished item.
+    RoleOwnUnpublished,
+    /// Step 6: nothing granted it.
+    NoGrant,
+}
+
+/// The rule's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessDecision {
+    /// Allowed.
+    pub allowed: bool,
+    /// Which step decided.
+    pub step: AccessStep,
+}
+
+impl AccessDecision {
+    const fn allow(step: AccessStep) -> Self {
+        Self {
+            allowed: true,
+            step,
+        }
+    }
+
+    const fn deny(step: AccessStep) -> Self {
+        Self {
+            allowed: false,
+            step,
+        }
+    }
+}
+
+/// What group rules say about one item, one operation and one viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupDecision {
+    /// Groups have no say: site access decides.
+    Ungoverned,
+    /// A governing group grants the operation.
+    Allow,
+    /// Governed, and no governing group grants it.
+    Deny,
+}
+
+// ---------------------------------------------------------------------------
+// The rule
+// ---------------------------------------------------------------------------
+
+/// Whether `viewer` may perform `facts.operation` on `facts.item`.
+pub fn decide_item_access(facts: &AccessFacts) -> AccessDecision {
+    step_bypass(facts)
+        .or_else(|| step_stage(facts))
+        .or_else(|| step_groups(facts))
+        .or_else(|| step_published(facts))
+        .or_else(|| step_plugins(facts))
+        .unwrap_or_else(|| step_roles(facts))
+}
+
+/// Step 1: the administrator and the background principal.
+pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
+    (facts.viewer.admin || facts.viewer.background)
+        .then_some(AccessDecision::allow(AccessStep::Bypass))
+}
+
+/// Step 2: a stage that cannot be found must not make an item public, and
+/// an Internal stage is closed to the anonymous visitor.
+pub fn step_stage(facts: &AccessFacts) -> Option<AccessDecision> {
+    match &facts.stage {
+        StageFacts::Missing => Some(AccessDecision::deny(AccessStep::StageMissing)),
+        StageFacts::Found { visibility, .. } => (*visibility == StageVisibilityFact::Internal
+            && !facts.viewer.authenticated)
+            .then_some(AccessDecision::deny(AccessStep::InternalStageAnonymous)),
+    }
+}
+
+/// Step 3: once an item is in a group whose type governs the operation (or
+/// is a group of such a type), group rules decide it, before the published
+/// fast path: a private group's published item is not public.
+pub fn step_groups(facts: &AccessFacts) -> Option<AccessDecision> {
+    if matches!(facts.groups, GroupAccessFacts::Unreadable) && !bypasses_groups(&facts.viewer) {
+        return Some(AccessDecision::deny(AccessStep::GroupUnreadable));
+    }
+    match group_decision(facts) {
+        GroupDecision::Ungoverned => None,
+        GroupDecision::Allow => Some(AccessDecision::allow(AccessStep::GroupAllow)),
+        GroupDecision::Deny => Some(AccessDecision::deny(AccessStep::GroupDeny)),
+    }
+}
+
+/// Step 4: published content on a stage that is not Internal is viewable by
+/// anyone with `access content`. Plugins are not asked, so a plugin cannot
+/// deny such an item: to hide one, unpublish it.
+pub fn step_published(facts: &AccessFacts) -> Option<AccessDecision> {
+    (facts.operation == "view"
+        && !stage_is_internal(&facts.stage)
+        && facts.item.published
+        && has_permission(&facts.viewer, ACCESS_CONTENT))
+    .then_some(AccessDecision::allow(AccessStep::PublishedFastPath))
+}
+
+/// Step 5: plugins. Deny wins, then Grant; all Neutral passes.
+pub fn step_plugins(facts: &AccessFacts) -> Option<AccessDecision> {
+    if facts.plugins.contains(&PluginVerdict::Deny) {
+        Some(AccessDecision::deny(AccessStep::PluginDeny))
+    } else if facts.plugins.contains(&PluginVerdict::Grant) {
+        Some(AccessDecision::allow(AccessStep::PluginGrant))
+    } else {
+        None
+    }
+}
+
+/// Step 6: the site role permissions in [`ROLE_GRANTS`]; nothing granting
+/// is a deny.
+pub fn step_roles(facts: &AccessFacts) -> AccessDecision {
+    let op = facts.operation.as_str();
+    let item_type = facts.item.item_type.as_str();
+    let held = |g: &RoleGrant| has_permission(&facts.viewer, &g.permission(op, item_type));
+    if ROLE_GRANTS.iter().filter(|g| !g.own).any(&held) {
+        return AccessDecision::allow(AccessStep::RoleAny);
+    }
+    // "own" grants apply when the viewer's id is the author's, as stored.
+    if facts.viewer.id == facts.item.author_id {
+        if ROLE_GRANTS.iter().filter(|g| g.own).any(held) {
+            return AccessDecision::allow(AccessStep::RoleOwn);
+        }
+        // Only for a signed in author: the anonymous visitor is nobody's
+        // author, whatever `author_id` a migrated item carries.
+        if op == "view"
+            && facts.viewer.authenticated
+            && !facts.item.published
+            && has_permission(&facts.viewer, VIEW_OWN_UNPUBLISHED)
+        {
+            return AccessDecision::allow(AccessStep::RoleOwnUnpublished);
+        }
+    }
+    AccessDecision::deny(AccessStep::NoGrant)
+}
+
+/// The shape of one site role permission that grants an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolePattern {
+    /// `{op} any content`.
+    AnyContent,
+    /// `{op} any {type}`.
+    AnyType,
+    /// `{op} {type} content` (the legacy form).
+    TypeContent,
+    /// `{op} own content`.
+    OwnContent,
+    /// `{op} own {type}`.
+    OwnType,
+}
+
+/// One site role permission that grants an operation, and whether it
+/// grants it only on the viewer's own items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleGrant {
+    /// The permission's shape.
+    pub pattern: RolePattern,
+    /// Only on the viewer's own items.
+    pub own: bool,
+}
+
+impl RoleGrant {
+    /// The permission name for `op` on an item of `item_type`.
+    pub fn permission(&self, op: &str, item_type: &str) -> String {
+        match self.pattern {
+            RolePattern::AnyContent => format!("{op} any content"),
+            RolePattern::AnyType => format!("{op} any {item_type}"),
+            RolePattern::TypeContent => format!("{op} {item_type} content"),
+            RolePattern::OwnContent => format!("{op} own content"),
+            RolePattern::OwnType => format!("{op} own {item_type}"),
+        }
+    }
+}
+
+/// The site role permissions of step 6, in the order they are read.
+pub const ROLE_GRANTS: [RoleGrant; 5] = [
+    RoleGrant {
+        pattern: RolePattern::AnyContent,
+        own: false,
+    },
+    RoleGrant {
+        pattern: RolePattern::AnyType,
+        own: false,
+    },
+    RoleGrant {
+        pattern: RolePattern::TypeContent,
+        own: false,
+    },
+    RoleGrant {
+        pattern: RolePattern::OwnContent,
+        own: true,
+    },
+    RoleGrant {
+        pattern: RolePattern::OwnType,
+        own: true,
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+/// Whether `viewer` skips group rules.
+pub fn bypasses_groups(viewer: &ViewerFacts) -> bool {
+    viewer.admin || viewer.background || has_permission(viewer, BYPASS_GROUP_ACCESS)
+}
+
+/// What group rules say about the operation on the item for the viewer.
+///
+/// - Skipped entirely by a viewer who bypasses group rules.
+/// - Unreadable facts deny.
+/// - An operation group rules never govern (create, a plugin's own) and an
+///   item no governing type claims are ungoverned.
+/// - A group item is decided by its own type's group clauses.
+/// - Grouped content is governed by every governing type that holds it, and
+///   allowed when any of those groups grants the operation.
+pub fn group_decision(facts: &AccessFacts) -> GroupDecision {
+    if bypasses_groups(&facts.viewer) {
+        return GroupDecision::Ungoverned;
+    }
+    let GroupAccessFacts::Read {
+        own_type,
+        own_standing,
+        listed_as_content,
+        groups,
+    } = &facts.groups
+    else {
+        return GroupDecision::Deny;
+    };
+    let Some(op) = normalize_operation(&facts.operation) else {
+        return GroupDecision::Ungoverned;
+    };
+
+    if let Some(t) = own_type {
+        if !governs(t, op) {
+            return GroupDecision::Ungoverned;
+        }
+        return verdict(allowed_by(facts, t, own_standing, group_clauses(op)));
+    }
+
+    if !listed_as_content {
+        return GroupDecision::Ungoverned;
+    }
+    let mut governed = false;
+    for g in groups.iter().filter(|g| governs(&g.group_type, op)) {
+        governed = true;
+        if allowed_by(facts, &g.group_type, &g.standing, content_clauses(op)) {
+            return GroupDecision::Allow;
+        }
+    }
+    if governed {
+        GroupDecision::Deny
+    } else {
+        GroupDecision::Ungoverned
+    }
+}
+
+fn verdict(allowed: bool) -> GroupDecision {
+    if allowed {
+        GroupDecision::Allow
+    } else {
+        GroupDecision::Deny
+    }
+}
+
+/// Whether type `t` decides `op` (normalized).
+pub fn governs(t: &GroupTypeFacts, op: &str) -> bool {
+    t.governs.iter().any(|g| g == op)
+}
+
+/// Whether one of `clauses` allows the item to a viewer with `standing` in a
+/// group of type `t`: every condition holds and the scope grants its
+/// permission.
+fn allowed_by(
+    facts: &AccessFacts,
+    t: &GroupTypeFacts,
+    standing: &Standing,
+    clauses: &[Clause],
+) -> bool {
+    clauses.iter().any(|c| {
+        c.conds.iter().all(|cond| meets(facts, *cond))
+            && scope_has(t, &facts.viewer, standing, c.permission)
+    })
+}
+
+/// Whether the item meets `cond` for the viewer.
+fn meets(facts: &AccessFacts, cond: Cond) -> bool {
+    match cond {
+        Cond::Published => facts.item.published,
+        Cond::Unpublished => !facts.item.published,
+        // The anonymous visitor is nobody's author.
+        Cond::Own => facts.viewer.authenticated && facts.item.author_id == facts.viewer.id,
+    }
+}
+
+/// The scope check: an active member holds the type's insider roles mapped
+/// from their site roles and the individual roles assigned to them; anyone
+/// else (anonymous, a pending or invited member) holds the outsider roles
+/// mapped from their site roles, and nothing at all in a private type.
+pub fn scope_has(
+    t: &GroupTypeFacts,
+    viewer: &ViewerFacts,
+    standing: &Standing,
+    permission: &str,
+) -> bool {
+    if standing.membership != Membership::Active {
+        return outsider_has(t, viewer, permission);
+    }
+    insider_has(t, viewer, permission)
+        || standing.roles.iter().any(|name| {
+            t.roles
+                .iter()
+                .find(|r| r.name == *name)
+                .is_some_and(|r| r.scope == RoleScope::Individual && role_grants(r, permission))
+        })
+}
+
+/// Whether `viewer`, as an outsider of a group of type `t`, holds
+/// `permission` there.
+pub fn outsider_has(t: &GroupTypeFacts, viewer: &ViewerFacts, permission: &str) -> bool {
+    !t.private && mapped_has(t, viewer, RoleScope::Outsider, permission)
+}
+
+/// Whether `viewer`, as an active member of a group of type `t`, holds
+/// `permission` through the type's insider roles.
+pub fn insider_has(t: &GroupTypeFacts, viewer: &ViewerFacts, permission: &str) -> bool {
+    mapped_has(t, viewer, RoleScope::Insider, permission)
+}
+
+/// Whether a role of `scope` in `t` mapped from one of the viewer's site
+/// roles grants `permission`.
+fn mapped_has(
+    t: &GroupTypeFacts,
+    viewer: &ViewerFacts,
+    scope: RoleScope,
+    permission: &str,
+) -> bool {
+    t.roles.iter().any(|r| {
+        r.scope == scope
+            && r.site_roles.iter().any(|s| holds_site_role(viewer, s))
+            && role_grants(r, permission)
+    })
+}
+
+/// Whether the role grants `permission`.
+pub fn role_grants(role: &GroupRoleFacts, permission: &str) -> bool {
+    role.admin || role.permissions.iter().any(|p| p == permission)
+}
+
+/// Whether the viewer holds the site role `name`, the implied one included.
+pub fn holds_site_role(viewer: &ViewerFacts, name: &str) -> bool {
+    name == implied_site_role(viewer) || viewer.site_roles.iter().any(|r| r == name)
+}
+
+/// The site role every viewer of this kind holds without it being listed.
+pub fn implied_site_role(viewer: &ViewerFacts) -> &'static str {
+    if viewer.authenticated {
+        AUTHENTICATED_ROLE
+    } else {
+        ANONYMOUS_ROLE
+    }
+}
+
+/// A condition on the item a group clause needs besides the permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cond {
+    /// `status = 1`.
+    Published,
+    /// `status <> 1`.
+    Unpublished,
+    /// The signed in viewer authored it.
+    Own,
+}
+
+/// One way a group allows an operation: every condition holds and the
+/// viewer's scope grants the permission.
+pub(crate) struct Clause {
+    pub(crate) conds: &'static [Cond],
+    pub(crate) permission: &'static str,
+}
+
+const fn clause(conds: &'static [Cond], permission: &'static str) -> Clause {
+    Clause { conds, permission }
+}
+
+/// What allows `op` (normalized) on an item in a group.
+pub(crate) fn content_clauses(op: &str) -> &'static [Clause] {
+    use Cond::*;
+    const VIEW: &[Clause] = &[
+        clause(&[Published], "view content"),
+        clause(&[Unpublished], "view unpublished content"),
+        clause(&[Unpublished, Own], "view own unpublished content"),
+    ];
+    const UPDATE: &[Clause] = &[
+        clause(&[], "update any content"),
+        clause(&[Own], "update own content"),
+    ];
+    const DELETE: &[Clause] = &[
+        clause(&[], "delete any content"),
+        clause(&[Own], "delete own content"),
+    ];
+    match op {
+        "view" => VIEW,
+        "update" => UPDATE,
+        "delete" => DELETE,
+        _ => &[],
+    }
+}
+
+/// What allows `op` (normalized) on the group item itself.
+pub(crate) fn group_clauses(op: &str) -> &'static [Clause] {
+    use Cond::*;
+    const VIEW: &[Clause] = &[
+        clause(&[Published], "view group"),
+        clause(&[Unpublished], "view unpublished group"),
+    ];
+    const UPDATE: &[Clause] = &[clause(&[], "update group")];
+    const DELETE: &[Clause] = &[clause(&[], "delete group")];
+    match op {
+        "view" => VIEW,
+        "update" => UPDATE,
+        "delete" => DELETE,
+        _ => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small readers
+// ---------------------------------------------------------------------------
+
+/// Whether the viewer's roles grant `permission` (the raw set test: the
+/// administrator column is step 1's, not this one's).
+pub fn has_permission(viewer: &ViewerFacts, permission: &str) -> bool {
+    viewer.permissions.iter().any(|p| p == permission)
+}
+
+/// Whether the stage is Internal. A missing stage is decided by step 2
+/// before this is read.
+pub fn stage_is_internal(stage: &StageFacts) -> bool {
+    matches!(
+        stage,
+        StageFacts::Found {
+            visibility: StageVisibilityFact::Internal,
+            ..
+        }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Building facts from the kernel's own types
+// ---------------------------------------------------------------------------
+
+impl ViewerFacts {
+    /// The viewer facts of `user`.
+    pub fn of(user: &crate::tap::UserContext) -> Self {
+        Self {
+            id: user.id,
+            authenticated: user.authenticated,
+            admin: user.is_admin(),
+            background: user.is_background(),
+            permissions: user.permissions.clone(),
+            site_roles: user.roles().to_vec(),
+        }
+    }
+
+    /// Every site role the viewer holds, the implied one included, sorted
+    /// and each once.
+    pub fn effective_site_roles(&self) -> Vec<String> {
+        let mut roles = self.site_roles.clone();
+        roles.push(implied_site_role(self).to_string());
+        roles.sort();
+        roles.dedup();
+        roles
+    }
+}
+
+impl ItemFacts {
+    /// The item facts of `item`.
+    pub fn of(item: &crate::models::Item) -> Self {
+        Self {
+            id: item.id,
+            item_type: item.item_type.clone(),
+            author_id: item.author_id,
+            published: item.is_published(),
+        }
+    }
+}
+
+impl StageFacts {
+    /// The Live stage: always Public.
+    pub fn live() -> Self {
+        Self::Found {
+            machine_name: "live".to_string(),
+            visibility: StageVisibilityFact::Public,
+        }
+    }
+
+    /// The facts of a stage row.
+    pub fn of(stage: &crate::models::stage::Stage) -> Self {
+        use crate::models::stage::StageVisibility;
+        Self::Found {
+            machine_name: stage.machine_name.clone(),
+            visibility: match stage.visibility {
+                StageVisibility::Public => StageVisibilityFact::Public,
+                StageVisibility::Accessible => StageVisibilityFact::Accessible,
+                StageVisibility::Internal => StageVisibilityFact::Internal,
+            },
+        }
+    }
+
+    /// The machine name, when the stage was found.
+    pub fn machine_name(&self) -> Option<&str> {
+        match self {
+            Self::Missing => None,
+            Self::Found { machine_name, .. } => Some(machine_name),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn viewer(authenticated: bool, perms: &[&str]) -> ViewerFacts {
+        ViewerFacts {
+            id: if authenticated {
+                Uuid::from_u128(7)
+            } else {
+                Uuid::nil()
+            },
+            authenticated,
+            admin: false,
+            background: false,
+            permissions: perms.iter().map(|s| s.to_string()).collect(),
+            site_roles: Vec::new(),
+        }
+    }
+
+    fn facts(viewer: ViewerFacts, published: bool, stage: StageFacts) -> AccessFacts {
+        AccessFacts {
+            operation: "view".to_string(),
+            viewer,
+            item: ItemFacts {
+                id: Uuid::from_u128(1),
+                item_type: "page".to_string(),
+                author_id: Uuid::from_u128(9),
+                published,
+            },
+            stage,
+            groups: GroupAccessFacts::none(),
+            plugins: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_published_fast_path_ignores_a_plugin_deny() {
+        let mut f = facts(viewer(false, &[ACCESS_CONTENT]), true, StageFacts::live());
+        f.plugins = vec![PluginVerdict::Deny];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::allow(AccessStep::PublishedFastPath)
+        );
+    }
+
+    #[test]
+    fn a_plugin_deny_beats_a_role_grant() {
+        let mut f = facts(
+            viewer(true, &["view any content"]),
+            false,
+            StageFacts::live(),
+        );
+        f.plugins = vec![PluginVerdict::Grant, PluginVerdict::Deny];
+        assert_eq!(
+            decide_item_access(&f),
+            AccessDecision::deny(AccessStep::PluginDeny)
+        );
+    }
+
+    #[test]
+    fn steps_before_the_plugins_do_not_read_them() {
+        let f = facts(viewer(false, &[ACCESS_CONTENT]), true, StageFacts::Missing);
+        let mut g = f.clone();
+        g.plugins = vec![PluginVerdict::Grant];
+        assert_eq!(decide_item_access(&f), decide_item_access(&g));
+        assert_eq!(decide_item_access(&f).step, AccessStep::StageMissing);
+    }
+}

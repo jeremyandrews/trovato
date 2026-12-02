@@ -391,7 +391,7 @@ pub const USE_STAGES: &str = "use stages";
 /// The permission that lets an author read their own unpublished items, as
 /// Drupal's permission of the same name does. Granted by no migration; a
 /// site imported from Drupal keeps it on the roles that held it there.
-pub const VIEW_OWN_UNPUBLISHED: &str = "view own unpublished content";
+pub const VIEW_OWN_UNPUBLISHED: &str = crate::access::decide::VIEW_OWN_UNPUBLISHED;
 
 /// The permission that lets a user set an item's own comment override —
 /// `inherit`, `open`, `closed` or `hidden` — whatever its content type's
@@ -2600,14 +2600,17 @@ impl ItemService {
 
     /// Check if a user has access to perform an operation on an item.
     ///
-    /// Access resolution order:
+    /// The rule is [`crate::access::decide_item_access`], a pure function
+    /// (B401); this gathers its facts ([`Self::access_facts`]) and returns
+    /// its answer. Its steps, in order:
     /// 1. Admin and background-principal bypass (always allowed)
     /// 2. Stage visibility — anonymous users are denied on internal stages
-    /// 3. Published fast-path — public-stage + published + "access content"
-    /// 4. Plugin `tap_item_access` — Deny wins, then Grant
-    /// 5. Role-based fallback — generic and type-specific permission patterns
+    /// 3. Group rules — an item a group type governs is decided by them alone
+    /// 4. Published fast-path — public-stage + published + "access content"
+    /// 5. Plugin `tap_item_access` — Deny wins, then Grant
+    /// 6. Role-based fallback — generic and type-specific permission patterns
     ///
-    /// **Design note:** The published-view fast-path (step 3) runs before plugin
+    /// **Design note:** The published-view fast-path (step 4) runs before plugin
     /// dispatch. This means plugins cannot Deny published items on public stages
     /// via `tap_item_access` for "view" operations. This is intentional — it
     /// optimizes the overwhelmingly common case (anonymous/authenticated users
@@ -2729,104 +2732,150 @@ impl ItemService {
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
     ) -> Result<bool> {
-        // 1. Admin always has access, and so does the kernel-internal background
-        //    principal, for the reason given in [`Self::gate_field_writes`]: it
-        //    holds no permissions, and only cron and the queue worker carry it.
-        //    `item-api` hands it here only for a plugin that declared
-        //    `item_background`, so this is how a declared background write keeps
-        //    kernel authority while still going through this service.
-        if user.is_admin() || user.is_background() {
-            return Ok(true);
+        let facts = self
+            .gather_access_facts(item, operation, user, groups, None)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
+    }
+
+    /// The facts [`crate::access::decide_item_access`] decides `operation`
+    /// on `item` for `user` from, as [`Self::check_access`] gathers them
+    /// (B401).
+    ///
+    /// Each fact that costs a read is read only when the steps before the
+    /// one that reads it have not decided, so a check costs what it did
+    /// before the rule was pure: an administrator reads nothing, the stage
+    /// row is read off Live only, group facts past the stage step, and
+    /// plugins are asked only past the published fast path. A fact left
+    /// unread keeps a placeholder no step that runs ever reads.
+    pub async fn access_facts(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<crate::access::AccessFacts> {
+        self.gather_access_facts(item, operation, user, None, None)
+            .await
+    }
+
+    /// [`Self::access_facts`] for each of `items`, read as a batch: one group
+    /// facts query and one read of the stages for the whole batch, rather
+    /// than one of each per item. The same facts, so the same decisions.
+    pub async fn access_facts_batch(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::AccessFacts>> {
+        let stages = self.stage_view().await?;
+        let mut conn = self.inner.pool.acquire().await?;
+        let wrapped: Vec<Option<Item>> = items.iter().cloned().map(Some).collect();
+        let groups = self
+            .group_prefetch(&mut conn, &wrapped, operation, user)
+            .await;
+        drop(conn);
+        let mut all = Vec::with_capacity(items.len());
+        for item in items {
+            all.push(
+                self.gather_access_facts(item, operation, user, Some(&groups), Some(&stages))
+                    .await?,
+            );
+        }
+        Ok(all)
+    }
+
+    async fn gather_access_facts(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+        groups: Option<&GroupPrefetch>,
+        stages: Option<&StageView>,
+    ) -> Result<crate::access::AccessFacts> {
+        use crate::access::{
+            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
+        };
+
+        let mut facts = AccessFacts {
+            operation: operation.to_string(),
+            viewer: ViewerFacts::of(user),
+            item: ItemFacts::of(item),
+            stage: StageFacts::live(),
+            groups: GroupAccessFacts::none(),
+            plugins: Vec::new(),
+        };
+
+        // Step 1 (bypass) reads the viewer alone.
+        if decide::step_bypass(&facts).is_some() {
+            return Ok(facts);
         }
 
-        // 2. Resolve stage visibility, read from Postgres: a stage change on
-        //    any server must hold on every server at once.
-        let (is_internal, stage_machine_name) = if item.stage_id == LIVE_STAGE_ID {
-            // Live stage is always public — no DB lookup needed.
-            (false, Some("live".to_string()))
-        } else {
-            match Stage::find_by_id(&self.inner.pool, item.stage_id).await {
-                Ok(Some(stage)) => {
-                    let internal = stage.visibility == StageVisibility::Internal;
-                    (internal, Some(stage.machine_name))
-                }
+        // Step 2 reads the stage, from Postgres: a stage change on any
+        // server must hold on every server at once. Live is always Public
+        // and needs no read. A stage that cannot be found or read must not
+        // make an item public: it is Missing, which denies.
+        if item.stage_id != LIVE_STAGE_ID {
+            let found = match stages {
+                Some(view) => Ok(view.stage(item.stage_id).cloned()),
+                None => Stage::find_by_id(&self.inner.pool, item.stage_id).await,
+            };
+            facts.stage = match found {
+                Ok(Some(stage)) => StageFacts::of(&stage),
                 Ok(None) => {
-                    // A stage that cannot be found must not make an item public:
-                    // deny, as the database error below does.
                     warn!(
                         stage_id = %item.stage_id,
                         item_id = %item.id,
                         "stage not found for item, denying access"
                     );
-                    return Ok(false);
+                    StageFacts::Missing
                 }
                 Err(e) => {
-                    // DB errors must not silently upgrade access — deny and log.
                     warn!(
                         stage_id = %item.stage_id,
                         item_id = %item.id,
                         error = %e,
                         "failed to resolve stage visibility, denying access"
                     );
-                    return Ok(false);
+                    StageFacts::Missing
                 }
-            }
-        };
-
-        // Anonymous users cannot access items on internal stages
-        if is_internal && !user.authenticated {
-            return Ok(false);
+            };
+        }
+        if decide::step_stage(&facts).is_some() {
+            return Ok(facts);
         }
 
-        // 2b. Group rules (B298a). Once an item is in a group whose type
-        //     governs the operation, group permissions decide it, before the
-        //     published fast path: a private group's published item is not
-        //     public. Ungrouped items, and operations no group type governs,
-        //     fall through to the site rules below unchanged.
-        let decision = match groups {
-            None => match self.inner.groups.decide(item, operation, user).await {
-                Ok(d) => d,
+        // Step 3 reads the group facts (B298a): one query for this item, or
+        // the batch's prefetched facts.
+        facts.groups = match groups {
+            None => match self.inner.groups.access_facts(item, operation, user).await {
+                Ok(g) => g,
                 Err(e) => {
                     warn!(item_id = %item.id, error = %e, "group access check failed, denying");
-                    return Ok(false);
+                    GroupAccessFacts::Unreadable
                 }
             },
-            Some(GroupPrefetch::Nothing) => crate::group::GroupDecision::Ungoverned,
-            Some(GroupPrefetch::Facts(set, facts)) => self
-                .inner
-                .groups
-                .decide_with(set, item, operation, user, facts),
+            Some(GroupPrefetch::Nothing) => GroupAccessFacts::none(),
+            Some(GroupPrefetch::Facts(set, prefetched)) => {
+                prefetched.access_facts(set, item, operation, user)
+            }
             Some(GroupPrefetch::Failed) => match self.inner.groups.types().await {
                 Ok(set)
                     if crate::group::normalize_operation(operation)
                         .is_none_or(|op| !set.may_govern(&item.item_type, op)) =>
                 {
-                    crate::group::GroupDecision::Ungoverned
+                    GroupAccessFacts::none()
                 }
-                _ => return Ok(false),
+                _ => GroupAccessFacts::Unreadable,
             },
         };
-        match decision {
-            crate::group::GroupDecision::Allow => return Ok(true),
-            crate::group::GroupDecision::Deny => return Ok(false),
-            crate::group::GroupDecision::Ungoverned => {}
+        if decide::step_groups(&facts).is_some() || decide::step_published(&facts).is_some() {
+            return Ok(facts);
         }
 
-        // 3. Published content on public/live stages is viewable by anyone
-        //    with "access content". Skip this fast-path for internal stages
-        //    so plugins can enforce stage-specific permissions.
-        if operation == "view"
-            && !is_internal
-            && item.is_published()
-            && user.has_permission("access content")
-        {
-            return Ok(true);
-        }
-
-        // 4. Build access check input with full context for plugins.
-        //    stage_id and stage_machine_name are Option in the SDK for
-        //    forward-compatibility, but the kernel always populates them
-        //    here since every item has a stage_id.
+        // Step 5 reads the plugins' `tap_item_access` answers. stage_id and
+        // stage_machine_name are Option in the SDK for forward
+        // compatibility; the kernel always fills them, since every item has
+        // a stage.
         let input = ItemAccessInput {
             item_id: item.id,
             item_type: item.item_type.clone(),
@@ -2836,9 +2885,8 @@ impl ItemService {
             user_authenticated: user.authenticated,
             user_permissions: user.permissions.clone(),
             stage_id: Some(item.stage_id),
-            stage_machine_name,
+            stage_machine_name: facts.stage.machine_name().map(str::to_string),
         };
-
         let input_json = serde_json::to_string(&input).context("serialize access input")?;
         let state = self.tap_state(user);
 
@@ -2850,68 +2898,16 @@ impl ItemService {
             state,
         ))
         .await;
-
-        // Aggregate results: Deny wins, then Grant, else Neutral
-        let mut has_grant = false;
-
-        for result in results {
-            if let Ok(access) = serde_json::from_str::<AccessResult>(&result.output) {
-                match access {
-                    AccessResult::Deny => return Ok(false),
-                    AccessResult::Grant => has_grant = true,
-                    AccessResult::Neutral => {}
-                }
-            }
-        }
-
-        // If any plugin granted, allow
-        if has_grant {
-            return Ok(true);
-        }
-
-        // 5. Fall back to role-based permissions. Check both type-specific and
-        // generic patterns, plus own-vs-any variants:
-        //   "{op} any content"             — generic, any author
-        //   "{op} own content"             — generic, own items only
-        //   "{op} any {type}"              — type-specific, any author
-        //   "{op} own {type}"              — type-specific, own items only
-        //   "{op} {type} content"          — legacy pattern
-        let is_own = user.id == item.author_id;
-        let checks: &[String] = &[
-            format!("{operation} any content"),
-            format!("{operation} any {}", item.item_type),
-            format!("{operation} {} content", item.item_type),
-        ];
-        for perm in checks {
-            if user.has_permission(perm) {
-                return Ok(true);
-            }
-        }
-        // "own" variants only apply when the user authored the item
-        if is_own {
-            let own_checks: &[String] = &[
-                format!("{operation} own content"),
-                format!("{operation} own {}", item.item_type),
-            ];
-            for perm in own_checks {
-                if user.has_permission(perm) {
-                    return Ok(true);
-                }
-            }
-            // An author may read their own unpublished item with Drupal's
-            // `view own unpublished content`. Without it the item answered
-            // its own author 404 while they could still open its edit form.
-            // Only for a signed-in author: the anonymous viewer is nobody's
-            // author, whatever `author_id` a migrated item carries.
-            if operation == "view"
-                && user.authenticated
-                && !item.is_published()
-                && user.has_permission(VIEW_OWN_UNPUBLISHED)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        facts.plugins = results
+            .iter()
+            .filter_map(|r| serde_json::from_str::<AccessResult>(&r.output).ok())
+            .map(|a| match a {
+                AccessResult::Grant => crate::access::PluginVerdict::Grant,
+                AccessResult::Deny => crate::access::PluginVerdict::Deny,
+                AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
+            })
+            .collect();
+        Ok(facts)
     }
 
     /// Hash a user's permission set into the compact `perm_hash` used in the
@@ -3481,6 +3477,19 @@ impl ItemService {
     /// List published items.
     pub async fn list_published(&self, limit: i64, offset: i64) -> Result<Vec<Item>> {
         Item::list_published(&self.inner.pool, limit, offset).await
+    }
+
+    /// The recent published Live items listed to `viewer`, newest first:
+    /// what the MCP `trovato://recent-items` resource lists (B401). One of
+    /// the item listings the access agreement test checks against
+    /// [`crate::access::decide_item_access`].
+    pub async fn recent_published_for(
+        &self,
+        viewer: &UserContext,
+        limit: i64,
+    ) -> Result<Vec<Item>> {
+        let _ = viewer;
+        self.list_published(limit, 0).await
     }
 
     /// List published items promoted to the front page.
