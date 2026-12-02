@@ -34,21 +34,21 @@
 
     {# Step 3: submit the challenge response. #}
     <div id="step-verify" hidden>
-        <h2 class="account-page__section account-page__section--step">{{ t(s="Enter your code") }}</h2>
+        <h2 id="step-verify-title" class="account-page__section account-page__section--step">{{ t(s="Enter your code") }}</h2>
         <p id="challenge-hint" class="text-muted"></p>
-        <input type="text" id="response" class="form-text account-input" autocomplete="one-time-code">
+        <input type="text" id="response" class="form-text account-input" autocomplete="one-time-code" aria-labelledby="step-verify-title" aria-describedby="challenge-hint">
         <button type="button" id="verify" class="account-button">{{ t(s="Verify") }}</button>
     </div>
 
     {# Step 4: spend the scoped grant. #}
     <div id="step-reset" hidden>
-        <h2 class="account-page__section account-page__section--step">{{ t(s="Set a new password") }}</h2>
+        <h2 id="step-reset-title" class="account-page__section account-page__section--step">{{ t(s="Set a new password") }}</h2>
         <p class="text-muted">
             {{ t(s="Recovery lets you set a new password and nothing else.") }}
             {{ t(s="You will be signed in once it is set.") }}
         </p>
         <input type="password" id="new-password" class="form-text account-input" autocomplete="new-password"
-               minlength="{{ password_min_length }}">
+               minlength="{{ password_min_length }}" aria-labelledby="step-reset-title">
         <button type="button" id="reset" class="account-button">{{ t(s="Set password") }}</button>
     </div>
 
