@@ -17,7 +17,7 @@
 
   function step(id) {
     ["step-identify", "step-choose", "step-verify", "step-reset"].forEach(function (s) {
-      document.getElementById(s).style.display = (s === id) ? "block" : "none";
+      document.getElementById(s).hidden = (s !== id);
     });
   }
 
@@ -39,7 +39,7 @@
           var button = document.createElement("button");
           button.type = "button";
           button.textContent = method.display_name;
-          button.style.cssText = "display:block;margin:0.5rem 0;padding:0.6rem 1.2rem;cursor:pointer;";
+          button.className = "account-button account-button--method";
           button.addEventListener("click", function () {
             post("/user/recover/choose", { method_id: method.method_id })
               .then(function (chosen) {

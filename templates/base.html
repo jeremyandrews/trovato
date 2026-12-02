@@ -51,11 +51,16 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/static/brand/favicon-32.png">
     <link rel="icon" type="image/png" sizes="64x64" href="/static/brand/favicon-64.png">
     <link rel="apple-touch-icon" sizes="180x180" href="/static/brand/trovato-appicon-180.png">
-    {# The kernel base component sheet: variables, buttons, tables, messages.
-       It used to be inline here, which left a site theme that replaced this
-       template without it, admin screens included. #}
+    {# The kernel component sheet every theme shares: messages, buttons,
+       tables, comments, pager, gather chrome, forms, the login card and the
+       account pages, all driven by custom properties. It used to be inline
+       here, which left a site theme that replaced this template without it. #}
     <link rel="stylesheet" href="/static/css/base.css?v={{ asset_version() }}">
-    <link rel="stylesheet" href="/static/css/theme.css">
+    {# The stock theme's look (its palette, fonts and decoration): only when
+       the stock theme renders. Another theme that keeps this template brings
+       its own sheet instead (docs/design/themes.md, "Stock CSS split"). #}
+    {% set rendering_theme = theme_name() %}
+    {% if rendering_theme == "stock" %}<link rel="stylesheet" href="/static/css/theme.css">{% endif %}
     {# The stylesheets the page builder components on this page declared: the
        standard set's, then each plugin component's, each once. #}
     {% if page_stylesheets is defined %}{% for href in page_stylesheets %}

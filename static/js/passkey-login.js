@@ -13,7 +13,7 @@
   var button = document.getElementById("passkey-login-button");
   var messageEl = document.getElementById("passkey-login-message");
   var usernameInput = document.getElementById("username");
-  wrapper.style.display = "block";
+  wrapper.hidden = false;
 
   function show(text, level) {
     Trovato.showMessage(text, level || "status", messageEl);
