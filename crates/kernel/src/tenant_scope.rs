@@ -107,6 +107,19 @@ pub fn sql_filter(column: &str) -> String {
     }
 }
 
+/// The tags the current request's blog sees, as an `AND` condition on
+/// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
+/// the workflow stages (tags of the `stages` vocabulary), which every blog
+/// shares. Empty outside a scope.
+pub fn sql_filter_tag(prefix: &str) -> String {
+    match tenant() {
+        Some(tenant) => {
+            format!(" AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}category_id = 'stages')")
+        }
+        None => String::new(),
+    }
+}
+
 /// Like [`sql_filter`], for a shared definition (see [`admits_shared`]).
 pub fn sql_filter_shared(column: &str) -> String {
     match tenant() {

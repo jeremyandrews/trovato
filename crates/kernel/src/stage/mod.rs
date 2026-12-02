@@ -672,6 +672,13 @@ impl StageService {
         stage_id: Uuid,
         resolution: ConflictResolution,
     ) -> Result<PublishResult> {
+        // A publish moves every blog's content on the stage at once, so in
+        // `host` mode it runs from the network host only, never from one
+        // blog's host (hosted tenancy part 2: fail closed until publishing
+        // is scoped per blog).
+        if crate::tenant_scope::on_blog_host() {
+            anyhow::bail!("stage publishing runs from the network host only");
+        }
         let result = self.publish_resolved(stage_id, resolution).await?;
         if result.success {
             self.audit

@@ -330,12 +330,7 @@ impl Tag {
     /// and the workflow stages (tags of the `stages` category), which every
     /// blog shares (hosted tenancy part 2). Empty outside a `host` request.
     fn sql_filter(prefix: &str) -> String {
-        match crate::tenant_scope::tenant() {
-            Some(tenant) => format!(
-                " AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}category_id = 'stages')"
-            ),
-            None => String::new(),
-        }
+        crate::tenant_scope::sql_filter_tag(prefix)
     }
 
     /// A slug for `label` that no tag of `category_id` has yet, or `None` when

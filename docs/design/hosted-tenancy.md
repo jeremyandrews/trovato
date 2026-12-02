@@ -1,6 +1,6 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, part 1 landed (see "What this run built" at the end).
+**Status:** Design, parts 1 and 2 landed (see "What this run built" at the end).
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
 "Problem statement recheck" below) and re-confirmed still current at
 `44458dcd` by this run; informed by [bottega-needs.md](bottega-needs.md)
@@ -367,12 +367,28 @@ Tenant reaches plugin code through additive fields only:
   change — a blog-specific listing is expressed as a shared query's existing
   tenant-scoped *filter* (every gather already takes a `WHERE` set; adding
   "scope to the request's tenant" is one more implicit filter clause applied
-  by `GatherService` when a query is marked content-scoped, rather than a
-  second copy of every query definition per blog). A query flagged
-  `scope: "tenant"` in its definition gets the implicit filter; a query
-  meant to span every blog (the network front page) is simply not flagged.
-  This reuses `GatherQueryBuilder::with_tenant` (`query_builder.rs:100`,
-  previously dead code) as exactly this implicit filter's implementation.
+  by `GatherService`, rather than a second copy of every query definition per
+  blog). This reuses `GatherQueryBuilder::with_tenant` (previously dead code)
+  as exactly this implicit filter's implementation.
+
+  **Amended in part 2 (BG4d): the filter is the default, not an opt in.** In
+  `host` mode every gather over a per blog table (one that carries
+  `tenant_id`: `item`, `item_revision`, `comment`, `category`,
+  `category_tag`, `category_tag_hierarchy`, `url_alias`, `menu_link`, `tile`,
+  `file_managed`, listed once in `tenant_scope::PER_BLOG_TABLES`) is filtered
+  to the request's blog. A definition opts out only with an explicit
+  `"network_wide": true`, and such a gather is served on the configured
+  network host only: on a blog's own host `GatherService::get_query` and
+  every path lookup answer as if it did not exist, and if one is executed
+  there anyway it is filtered like any other. The earlier wording
+  (`scope: "tenant"` opts a query in) defaulted open: a definition someone
+  forgot to flag listed every blog's content on every blog, the exact leak
+  this design exists to prevent, and nothing would ever notice the missing
+  flag. Defaulting closed turns the same mistake into a listing that shows
+  only the blog's own rows, which is visible and harmless, and makes the
+  one deliberate cross blog listing (the network front page) say so in its
+  definition. In `default` mode nothing changes: no scope exists, so no
+  filter is added and `network_wide` is ignored.
 - Refusing a source path that collides with a kernel or plugin route: a new
   `is_reserved_path(path: &str) -> bool` function (one place, used by both
   `Redirect::create` and the alias-creation path) strips a leading language
@@ -497,8 +513,8 @@ in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
    here, moved to part 5. Per-blog settings are stored and readable;
    rendering a blog's own site name and slogan waits for part 5, which
    makes page building read the request's blog.
-2. Items, revisions, comments, categories and gathers scoped by blog, with
-   the isolation test suite.
+2. **Items, revisions, comments, categories and gathers scoped by blog, with
+   the isolation test suite** (landed, BG4d; see "What part 2 built").
 3. Aliases, redirects, files, menu links and tiles scoped by blog.
 4. In-process and Redis caches, plugin cache keys and variables, queue and
    cron jobs scoped by blog.
@@ -610,10 +626,9 @@ Parts 2 to 8 are not started; see "Left for a follow-up part" at the end.
 
 **Left for a follow-up part**, named explicitly rather than silently dropped:
 
-- **Parts 2 to 8**, listed in "Size check / parts" above. Until part 2
-  lands, `host` mode resolves a request to a blog and serves per-blog
-  settings, but every other table this design calls "per blog" is still
-  shared across every blog on one install. The operator guide
+- **Parts 2 to 8**, listed in "Size check / parts" above. Part 2 has since
+  landed (below); until parts 3 to 8 land, the tables and caches they name
+  are still shared across every blog on one install. The operator guide
   (`docs/deployment/hosted-tenancy.md`) says this plainly, so `host` mode is
   not mistaken for a finished isolation guarantee. The CLI is the only way
   to create a blog until part 8 adds the admin screen.
@@ -621,3 +636,57 @@ Parts 2 to 8 are not started; see "Left for a follow-up part" at the end.
   behaviour (deliberately not re-tested here: that crate's own test suite
   covers IDNA normalisation; this run tests only that the kernel calls it and
   acts on the result).
+
+## What part 2 built (BG4d)
+
+Re-verified against `main` first: `models/item.rs` never read `tenant_id`,
+every insert landed on the default blog through the column default, and
+`GatherQueryBuilder::with_tenant` still had no caller, as the run prompt
+said. One fact differed: `category_tag_hierarchy` had no `tenant_id`, and
+this part adds it (migration `20261220000201`, existing rows on the default
+tenant).
+
+**How the request's blog reaches the models.** `resolve_tenant` runs every
+`host` mode request inside a `tenant_scope::Scope` (a tokio task local
+holding the resolved tenant and whether the host is the network host), and
+the item, revision, comment and category models and the gather service read
+it from there. Threading a tenant argument through every one of the few
+hundred callers, and through the frozen plugin API, was the alternative; the
+task local reaches every caller inside the request with no signature change.
+Outside a `host` mode request there is no scope: nothing is filtered and a
+write stores the default tenant, so `default` and `header` mode installs run
+exactly the statements they ran before, and code with no request (CLI, cron,
+import, a task spawned off a request) keeps the default tenant until part 4
+gives jobs a tenant.
+
+- **Reads** filter by the scope inside the statement that already runs (an
+  extra `AND tenant_id = '...'` condition, the UUID written into the text
+  since it cannot carry request input), so no query is added. A point load
+  of another blog's item, revision, comment, vocabulary or tag answers "not
+  found", and so does every route built on it (page, JSON API, edit form and
+  save, revision list, preview and revert, comment list, post, edit and
+  permalink, tag and vocabulary API).
+- **Writes** store the request's blog: an item through its insert, a
+  revision, comment or hierarchy row through its parent's `tenant_id` in the
+  same statement, so a revision of a blog item made by cron still lands on
+  that blog. Updates and deletes carry the same filter, so even a caller
+  that skipped the load cannot touch another blog's row.
+- **Vocabularies and stages.** A vocabulary (`category`) of the default
+  tenant is shared by every blog, like an item type; one created on a blog
+  is that blog's alone, and only the owning blog can edit or delete it. Tags
+  are always per blog, except the workflow stages (tags of the `stages`
+  vocabulary), which every blog shares.
+- **Caches keyed by id alone** were the one place a filter in SQL was not
+  enough: the item cache now keeps each item's blog beside it and checks it
+  on every read, and the category service's vocabulary and tag list caches
+  key by blog in `host` mode (unchanged keys outside it).
+
+**Left for later parts, named:** URL aliases, redirects, files, menus and
+tiles (part 3); caches, plugin storage (`host/db.rs` raw SQL from plugins,
+including the in-tree `trovato_book`, `trovato_series` and
+`trovato_scheduled_publishing`) and jobs (part 4); feeds, the sitemap and
+the startup-built routers (part 5); search (part 6); roles (part 7). Stage
+publishing (`stage::publish`) moves every blog's items on a stage at once,
+and record gathers over plugin tables (which carry no `tenant_id`) are not
+filtered; both are listed in the pull request as open findings.
+

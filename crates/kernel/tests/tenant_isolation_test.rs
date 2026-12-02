@@ -994,3 +994,95 @@ fn every_write_on_blog_a_stores_blog_a() {
         );
     });
 }
+
+/// A gather that opts out with `"network_wide": true` lists every blog, and
+/// is served on the configured network host only; on a blog's host it does
+/// not exist. A gather that does not opt out lists only the network's own
+/// rows even on the network host.
+#[test]
+fn a_network_wide_gather_answers_on_the_network_host_only() {
+    run_test(async {
+        let app = host_app();
+        let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, _) = seed_blog(app, "bg4d-n", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg4d-nb", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+
+        let query_id = format!(
+            "bg4d_network_{}",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+        let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
+            "query_id": query_id,
+            "label": "Every blog's newest items",
+            "description": null,
+            "definition": {
+                "base_table": "item",
+                "item_type": ITEM_TYPE,
+                "network_wide": true,
+                "sorts": [{ "field": "created", "direction": "desc" }],
+            },
+            "display": { "items_per_page": 50 },
+            "plugin": "core",
+        }))
+        .expect("gather definition");
+        assert!(query.definition.network_wide);
+        app.state
+            .gather()
+            .register_query(query)
+            .await
+            .expect("register the network wide gather");
+        let gather = app.state.gather().clone();
+        let cleanup_id = query_id.clone();
+        defer_cleanup(move || async move {
+            let _ = gather.delete_query(&cleanup_id).await;
+        });
+
+        let mut failures = Vec::new();
+        for path in [
+            format!("/gather/{query_id}"),
+            format!("/api/v1/query/{query_id}"),
+        ] {
+            let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
+            if status != StatusCode::NOT_FOUND || body.contains(&b.marker) {
+                failures.push(format!("{path} on blog A: {status}, expected 404"));
+            }
+        }
+        // Running it answers as running an unknown gather does (an error,
+        // not a 404, on this API, as before this part), and lists nothing.
+        let path = format!("/api/v1/query/{query_id}/execute");
+        let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
+        if status.is_success() || body.contains(&b.marker) {
+            failures.push(format!("{path} on blog A: {status}, expected a refusal"));
+        }
+        let (status, body) = send(
+            app,
+            NETWORK_HOST,
+            &network_cookies,
+            Method::GET,
+            &format!("/api/v1/query/{query_id}/execute"),
+            None,
+        )
+        .await;
+        if status != StatusCode::OK || !body.contains(&b.marker) {
+            failures.push(format!(
+                "the network wide gather on the network host: {status}, B's item listed: {}",
+                body.contains(&b.marker)
+            ));
+        }
+        let (_, body) = send(
+            app,
+            NETWORK_HOST,
+            &network_cookies,
+            Method::GET,
+            "/api/v1/query/core.all_items/execute",
+            None,
+        )
+        .await;
+        if body.contains(&b.marker) {
+            failures.push("core.all_items on the network host listed B's item".to_string());
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
