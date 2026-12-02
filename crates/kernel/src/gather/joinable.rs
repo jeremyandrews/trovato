@@ -180,6 +180,7 @@ pub fn is_joinable_table(table: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

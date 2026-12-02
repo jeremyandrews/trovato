@@ -587,7 +587,7 @@ fn related_table_filters_and_sorts_return_the_right_rows() {
         // Sort by a related count; ties broken by id (descending, like the sort).
         let (titles, total) = run_as(count_sort_json(), me, 20, 1).await;
         let mut tied = [(b1, "b1"), (b2, "b2")];
-        tied.sort_by(|x, y| y.0.cmp(&x.0));
+        tied.sort_by_key(|y| std::cmp::Reverse(y.0));
         assert_eq!(titles, ["c1", tied[0].1, tied[1].1, "d1"]);
         assert_eq!(total, 4);
 
