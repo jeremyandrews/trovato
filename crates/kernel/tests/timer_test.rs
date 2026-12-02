@@ -905,3 +905,20 @@ fn the_payload_limit_has_a_ceiling() {
         );
     });
 }
+
+// Throwaway (B425): three 20 s tests, each under the 30 s per test line, to
+// show the target time budget going red. Reverted before merging.
+#[test]
+fn b425_throwaway_sleep_1() {
+    std::thread::sleep(std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn b425_throwaway_sleep_2() {
+    std::thread::sleep(std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn b425_throwaway_sleep_3() {
+    std::thread::sleep(std::time::Duration::from_secs(20));
+}
