@@ -1127,11 +1127,15 @@ form select:focus {
 .account-table--spaced { margin-top: 0.5rem; }
 
 .account-table thead tr {
-    text-align: start;
     border-bottom: 2px solid var(--rule-strong);
 }
 
-.account-table th { padding: 0.5rem 0; }
+/* On the cells, not the row: a browser centres a header cell unless its own
+   alignment, or an inherited physical one, says otherwise. */
+.account-table th {
+    padding: 0.5rem 0;
+    text-align: start;
+}
 
 .account-table tbody tr { border-bottom: 1px solid var(--rule); }
 
