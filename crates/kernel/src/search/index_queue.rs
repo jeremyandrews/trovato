@@ -185,39 +185,30 @@ pub async fn pending<'e, E: PgExecutor<'e>>(executor: E) -> Result<i64> {
         .context("count the search index queue")
 }
 
-/// Queue everything publishing workspace `stage_id` to Live changes in the
-/// static index, inside the publish's own transaction (so the queue rows
-/// commit with the move): every item on the stage, every item the publish
-/// deletes, and every item whose URL alias moves or is deleted with it.
-/// Call before the items and aliases leave the stage.
+/// Queue what a workspace publish changes in the static index, inside the
+/// publish's own transaction (so the queue rows commit with the moves):
+/// `upserts` are the items the plan moves and those whose URL alias it moves
+/// or deletes, `deletes` the items it deletes (`stage::execute` derives both
+/// from the plan's steps). An item in both is queued as a delete. Call before
+/// the items and aliases leave the stage.
 ///
 /// It also sets the transaction's `trovato.search_index_reason` to
 /// `stage_publish`, so the rows the item, comment and alias triggers queue as
 /// the publish moves them carry that reason too.
-pub async fn enqueue_stage_publish(conn: &mut sqlx::PgConnection, stage_id: Uuid) -> Result<u64> {
+pub async fn enqueue_stage_publish(
+    conn: &mut sqlx::PgConnection,
+    upserts: &[Uuid],
+    deletes: &[Uuid],
+) -> Result<u64> {
     sqlx::query("SELECT set_config('trovato.search_index_reason', 'stage_publish', true)")
         .execute(&mut *conn)
         .await
         .context("name the workspace publish's search index reason")?;
     let result = sqlx::query(
         r#"
-        WITH deleted AS (
-            SELECT entity_id::uuid AS id FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'item'
-        ),
-        aliased AS (
-            SELECT substring(a.source FROM 7)::uuid AS id FROM url_alias a
-            -- A whole UUID: a looser pattern would let a malformed source
-            -- reach the cast, and its error would abort the publish.
-            WHERE a.source ~ '^/item/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-              AND (a.stage_id = $1 OR a.id IN (
-                  SELECT entity_id::uuid FROM stage_deletion
-                  WHERE stage_id = $1 AND entity_type = 'url_alias'))
-        ),
-        touched AS (
-            SELECT id, 1::smallint AS op FROM item WHERE stage_id = $1
-            UNION SELECT id, 1::smallint FROM aliased
-            UNION SELECT id, 2::smallint FROM deleted
+        WITH touched AS (
+            SELECT id, 1::smallint AS op FROM unnest($1::uuid[]) AS id
+            UNION SELECT id, 2::smallint FROM unnest($2::uuid[]) AS id
         )
         INSERT INTO search_index_queue (item_id, language, op, reason)
         SELECT DISTINCT ON (t.id) t.id, i.language, t.op, 'stage_publish'
@@ -228,7 +219,8 @@ pub async fn enqueue_stage_publish(conn: &mut sqlx::PgConnection, stage_id: Uuid
             seq = EXCLUDED.seq, enqueued_at = EXCLUDED.enqueued_at
         "#,
     )
-    .bind(stage_id)
+    .bind(upserts)
+    .bind(deletes)
     .execute(conn)
     .await
     .context("queue a workspace publish for the search index")?;

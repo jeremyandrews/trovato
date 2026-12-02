@@ -11,7 +11,7 @@ mod common;
 use common::{run_test, shared_app};
 
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::{ConflictResolution, ConflictType, PublishPhase};
+use trovato_kernel::{ConflictResolution, ConflictType, PublishPhase, Resolution};
 
 /// Clean up a test stage (category_tag cascades to stage_config).
 async fn cleanup_stage(app: &common::TestApp, stage_id: Uuid) {
@@ -777,5 +777,451 @@ fn stage_has_changes_with_config() {
             .await
             .ok();
         cleanup_stage(app, stage_id).await;
+    });
+}
+
+// ============================================================================
+// Publish as one plan (B400e): Skip means skip, item conflicts are reported,
+// and a publish leaves no reference dangling on Live.
+// ============================================================================
+
+/// Insert an item row on `stage` in item group `group` (its own id when
+/// `None`), created at `created` and changed at `changed`.
+async fn insert_plan_item(
+    app: &common::TestApp,
+    stage: Uuid,
+    author: Uuid,
+    title: &str,
+    group: Option<Uuid>,
+    created: i64,
+    changed: i64,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        r#"
+        INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, item_group_id)
+        VALUES ($1, NULL, 'page', $2, $3, 1, $4, $5, 0, 0, '{}', $6, $7)
+        "#,
+    )
+    .bind(id)
+    .bind(title)
+    .bind(author)
+    .bind(created)
+    .bind(changed)
+    .bind(stage)
+    .bind(group.unwrap_or(id))
+    .execute(&app.db)
+    .await
+    .expect("failed to create plan test item");
+    id
+}
+
+/// Insert a URL alias `alias` for `source` on `stage`.
+async fn insert_plan_alias(app: &common::TestApp, stage: Uuid, source: &str, alias: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created) VALUES ($1, $2, $3, 'en', $4, $5)",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(alias)
+    .bind(stage)
+    .bind(chrono::Utc::now().timestamp())
+    .execute(&app.db)
+    .await
+    .expect("failed to create plan test alias");
+    id
+}
+
+/// Insert a menu link to `path` in menu `menu` on `stage`.
+async fn insert_plan_menu_link(app: &common::TestApp, stage: Uuid, menu: &str, path: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    let now = chrono::Utc::now().timestamp();
+    sqlx::query(
+        "INSERT INTO menu_link (id, menu_name, path, title, stage_id, created, changed) VALUES ($1, $2, $3, 'Plan test link', $4, $5, $5)",
+    )
+    .bind(id)
+    .bind(menu)
+    .bind(path)
+    .bind(stage)
+    .bind(now)
+    .execute(&app.db)
+    .await
+    .expect("failed to create plan test menu link");
+    id
+}
+
+/// Remove what a plan test made: its items (and their queued search index
+/// rows), aliases, menu links, deletion records, authors and stages.
+async fn cleanup_plan_test(
+    app: &common::TestApp,
+    items: &[Uuid],
+    aliases: &[&str],
+    menus: &[&str],
+    authors: &[Uuid],
+    stages: &[Uuid],
+) {
+    sqlx::query("DELETE FROM url_alias WHERE alias = ANY($1)")
+        .bind(aliases)
+        .execute(&app.db)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM menu_link WHERE menu_name = ANY($1)")
+        .bind(menus)
+        .execute(&app.db)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+        .bind(items)
+        .execute(&app.db)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+        .bind(items)
+        .execute(&app.db)
+        .await
+        .ok();
+    for stage in stages {
+        sqlx::query("DELETE FROM stage_deletion WHERE stage_id = $1")
+            .bind(stage)
+            .execute(&app.db)
+            .await
+            .ok();
+        cleanup_stage(app, *stage).await;
+    }
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(authors)
+        .execute(&app.db)
+        .await
+        .ok();
+}
+
+/// A per entity Skip on a conflicted alias keeps that alias off Live: Live's
+/// own alias for the same path still points where it did, the skipped alias
+/// stays on its stage, and the rest of the stage is published.
+#[test]
+fn publish_skip_on_a_conflicted_alias_leaves_live_alias_unchanged() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage_a = common::create_test_stage(app, "skip_a").await;
+        let stage_b = common::create_test_stage(app, "skip_b").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let live_item =
+            insert_plan_item(app, LIVE_STAGE_ID, author, "Skip live", None, now, now).await;
+        let staged_item =
+            insert_plan_item(app, stage_a, author, "Skip staged", None, now, now).await;
+        let other_item = insert_plan_item(app, stage_b, author, "Skip other", None, now, now).await;
+
+        let path = format!("/b400e-skip-{}", Uuid::now_v7().simple());
+        insert_plan_alias(app, LIVE_STAGE_ID, &format!("/item/{live_item}"), &path).await;
+        insert_plan_alias(app, stage_a, &format!("/item/{staged_item}"), &path).await;
+        insert_plan_alias(app, stage_b, &format!("/item/{other_item}"), &path).await;
+
+        let mut per_entity = std::collections::HashMap::new();
+        per_entity.insert(format!("url_alias:{path}"), Resolution::Skip);
+        let result = app
+            .stage()
+            .publish_with_resolution(stage_a, ConflictResolution::PerEntity(per_entity))
+            .await
+            .expect("publish should return a result");
+
+        assert!(
+            result.success,
+            "publish with the alias skipped should succeed: {:?}",
+            result.error_message
+        );
+        assert!(
+            result
+                .conflicts
+                .iter()
+                .any(|c| c.entity_type == "url_alias" && c.entity_id == path),
+            "the alias conflict should be reported: {:?}",
+            result.conflicts
+        );
+
+        let live_sources: Vec<String> = sqlx::query_scalar(
+            "SELECT source FROM url_alias WHERE alias = $1 AND stage_id = $2 ORDER BY source",
+        )
+        .bind(&path)
+        .bind(LIVE_STAGE_ID)
+        .fetch_all(&app.db)
+        .await
+        .expect("read Live aliases");
+        assert_eq!(
+            live_sources,
+            vec![format!("/item/{live_item}")],
+            "Live's alias should be unchanged"
+        );
+
+        let still_staged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(stage_a)
+                .fetch_one(&app.db)
+                .await
+                .expect("count staged aliases");
+        assert_eq!(
+            still_staged, 1,
+            "the skipped alias should stay on its stage"
+        );
+
+        let item_stage: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+            .bind(staged_item)
+            .fetch_one(&app.db)
+            .await
+            .expect("read the staged item");
+        assert_eq!(
+            item_stage, LIVE_STAGE_ID,
+            "the stage's item, which was not skipped, should be published"
+        );
+
+        cleanup_plan_test(
+            app,
+            &[live_item, staged_item, other_item],
+            &[&path],
+            &[],
+            &[author],
+            &[stage_a, stage_b],
+        )
+        .await;
+    });
+}
+
+/// An item edited on Live after its copy was staged is a `LiveModified`
+/// conflict on the staged copy, and Cancel then writes nothing.
+#[test]
+fn an_item_edited_on_live_after_staging_is_a_live_modified_conflict() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage = common::create_test_stage(app, "item_lm").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+        let (t0, t1, t2) = (now - 1000, now - 500, now - 100);
+
+        let live_item = insert_plan_item(app, LIVE_STAGE_ID, author, "LM live", None, t0, t0).await;
+        let staged_copy =
+            insert_plan_item(app, stage, author, "LM staged", Some(live_item), t1, t1).await;
+        // The Live copy is edited after the stage copy was made.
+        sqlx::query("UPDATE item SET changed = $1 WHERE id = $2")
+            .bind(t2)
+            .bind(live_item)
+            .execute(&app.db)
+            .await
+            .expect("edit the Live item");
+
+        let conflicts = app
+            .stage()
+            .detect_conflicts(stage)
+            .await
+            .expect("detect should work");
+        let conflict = conflicts
+            .iter()
+            .find(|c| c.entity_type == "item" && c.entity_id == staged_copy.to_string())
+            .unwrap_or_else(|| panic!("no item conflict reported: {conflicts:?}"));
+        assert_eq!(
+            conflict.conflict_type,
+            ConflictType::LiveModified {
+                staged_at: t1,
+                live_changed: t2,
+            }
+        );
+
+        let result = app
+            .stage()
+            .publish_with_resolution(stage, ConflictResolution::Cancel)
+            .await
+            .expect("publish should return a result");
+        assert!(!result.success, "Cancel with a conflict should not publish");
+        let copy_stage: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+            .bind(staged_copy)
+            .fetch_one(&app.db)
+            .await
+            .expect("read the staged copy");
+        assert_eq!(
+            copy_stage, stage,
+            "Cancel should leave the copy on its stage"
+        );
+
+        cleanup_plan_test(
+            app,
+            &[live_item, staged_copy],
+            &[],
+            &[],
+            &[author],
+            &[stage],
+        )
+        .await;
+    });
+}
+
+/// The same logical item (one `item_group_id`) staged in two stages is a
+/// `CrossStage` conflict naming the other stage.
+#[test]
+fn an_item_staged_in_two_stages_is_a_cross_stage_conflict() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage_a = common::create_test_stage(app, "item_xa").await;
+        let stage_b = common::create_test_stage(app, "item_xb").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let copy_a = insert_plan_item(app, stage_a, author, "X a", None, now, now).await;
+        let copy_b = insert_plan_item(app, stage_b, author, "X b", Some(copy_a), now, now).await;
+
+        let conflicts = app
+            .stage()
+            .detect_conflicts(stage_a)
+            .await
+            .expect("detect should work");
+        let conflict = conflicts
+            .iter()
+            .find(|c| c.entity_type == "item" && c.entity_id == copy_a.to_string())
+            .unwrap_or_else(|| panic!("no item conflict reported: {conflicts:?}"));
+        match &conflict.conflict_type {
+            ConflictType::CrossStage { other_stages } => assert_eq!(
+                other_stages,
+                &vec![stage_b],
+                "the conflict should name the other stage"
+            ),
+            other => panic!("expected CrossStage, got {other:?}"),
+        }
+
+        cleanup_plan_test(
+            app,
+            &[copy_a, copy_b],
+            &[],
+            &[],
+            &[author],
+            &[stage_a, stage_b],
+        )
+        .await;
+    });
+}
+
+/// Publishing a stage that deletes a Live item removes what pointed at it on
+/// Live, as deleting a Live item directly does (`Item::delete_in`): its URL
+/// aliases, and the menu links to its `/item/{id}` path or to those aliases.
+#[test]
+fn publishing_an_item_deletion_removes_live_references_to_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage = common::create_test_stage(app, "del_refs").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+        let menu = format!("b400e_{}", &Uuid::now_v7().simple().to_string()[20..]);
+
+        let doomed = insert_plan_item(app, LIVE_STAGE_ID, author, "Doomed", None, now, now).await;
+        let source = format!("/item/{doomed}");
+        let path = format!("/b400e-doomed-{}", Uuid::now_v7().simple());
+        insert_plan_alias(app, LIVE_STAGE_ID, &source, &path).await;
+        insert_plan_menu_link(app, LIVE_STAGE_ID, &menu, &source).await;
+        insert_plan_menu_link(app, LIVE_STAGE_ID, &menu, &path).await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'item', $2, $3)",
+        )
+        .bind(stage)
+        .bind(doomed.to_string())
+        .bind(now)
+        .execute(&app.db)
+        .await
+        .expect("record the deletion");
+
+        let result = app
+            .stage()
+            .publish(stage)
+            .await
+            .expect("publish should return a result");
+        assert!(result.success, "publish failed: {:?}", result.error_message);
+        assert_eq!(result.items_deleted, 1);
+
+        let item_left: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE id = $1)")
+            .bind(doomed)
+            .fetch_one(&app.db)
+            .await
+            .expect("check the item");
+        assert!(!item_left, "the item should be deleted");
+
+        let aliases_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE source = $1 OR alias = $2")
+                .bind(&source)
+                .bind(&path)
+                .fetch_one(&app.db)
+                .await
+                .expect("count aliases");
+        assert_eq!(aliases_left, 0, "no alias should point at the deleted item");
+
+        let links_left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE menu_name = $1")
+                .bind(&menu)
+                .fetch_one(&app.db)
+                .await
+                .expect("count menu links");
+        assert_eq!(
+            links_left, 0,
+            "no menu link should point at the deleted item or its alias"
+        );
+
+        cleanup_plan_test(app, &[doomed], &[&path], &[&menu], &[author], &[stage]).await;
+    });
+}
+
+/// A staged alias whose item stays on another stage is not moved to Live,
+/// where it would point at nothing: it stays on its stage and is reported.
+#[test]
+fn a_staged_alias_to_an_item_on_another_stage_is_held_back() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage_a = common::create_test_stage(app, "hold_a").await;
+        let stage_b = common::create_test_stage(app, "hold_b").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", None, now, now).await;
+        let path = format!("/b400e-held-{}", Uuid::now_v7().simple());
+        insert_plan_alias(app, stage_a, &format!("/item/{elsewhere}"), &path).await;
+
+        let result = app
+            .stage()
+            .publish(stage_a)
+            .await
+            .expect("publish should return a result");
+        assert!(result.success, "publish failed: {:?}", result.error_message);
+        assert!(
+            result
+                .conflicts
+                .iter()
+                .any(|c| c.entity_type == "url_alias" && c.entity_id == path),
+            "the held alias should be reported: {:?}",
+            result.conflicts
+        );
+
+        let on_live: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(LIVE_STAGE_ID)
+                .fetch_one(&app.db)
+                .await
+                .expect("count Live aliases");
+        assert_eq!(on_live, 0, "the alias should not reach Live");
+        let on_stage: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(stage_a)
+                .fetch_one(&app.db)
+                .await
+                .expect("count staged aliases");
+        assert_eq!(on_stage, 1, "the alias should stay on its stage");
+
+        cleanup_plan_test(
+            app,
+            &[elsewhere],
+            &[&path],
+            &[],
+            &[author],
+            &[stage_a, stage_b],
+        )
+        .await;
     });
 }

@@ -826,11 +826,13 @@ How to read the table:
     weights** (`field_config`) and **the reindex button** (`reindex`). Each
     queues every item of the type that is published on Live or holds a page.
   * **Workspace publishing** (`stage_publish`), inside the publish's own
-    transaction and before anything leaves the stage. It queues every item on
-    the stage, every item the publish deletes, and every item whose alias
-    moves, and sets `trovato.search_index_reason` so the triggers' rows for
-    its moves carry the same reason. An alias source is read as an item id
-    only when it is a whole UUID, so a malformed one cannot fail the publish.
+    transaction and before anything leaves the stage. It queues what the
+    publish plan writes (stage-workflow.md section 9): every item it moves,
+    every item it deletes, and every item whose alias it moves or deletes,
+    and sets `trovato.search_index_reason` so the triggers' rows for its
+    moves carry the same reason. An alias source is read as an item id only
+    when it is `/item/` and a UUID in its canonical form, so a malformed one
+    cannot fail the publish.
   * **Plugins** (`plugin:<name>`), through the new `db` host function
     `search-index-enqueue` (`host::search_index_enqueue` in the SDK), for a
     change no trigger sees, such as data a plugin's `tap_field_access` reads.
