@@ -6,8 +6,10 @@
 //! - the item check, [`GroupRules::decide`]: may this user view, update or
 //!   delete this item, as far as groups are concerned;
 //! - the SQL predicate, [`GroupRules::predicate`]: the same answer as a
-//!   boolean expression over the `item` row, which Gather puts inside its
-//!   query so grouped rows the viewer may not see are never fetched.
+//!   boolean expression over the `item` row, which every listing (Gather,
+//!   search, the REST lists, the sitemap, the static search export) puts
+//!   inside its query so grouped rows the viewer may not see are never
+//!   fetched or counted (B298b).
 //!
 //! The rule itself:
 //!
@@ -30,7 +32,9 @@
 //! or insider roles grant a permission, the individual roles that grant it)
 //! comes from config and the viewer's site roles. Nothing per membership is
 //! inlined, so its size depends on the site's configuration, not on how many
-//! groups the viewer is in.
+//! groups the viewer is in. A signed in viewer's lists are their
+//! [`GroupGrants`], cached per user in the shared cache and narrowed to the
+//! types and individual roles they hold (B298b).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
