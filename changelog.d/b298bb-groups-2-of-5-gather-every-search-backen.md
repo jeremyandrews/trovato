@@ -1,5 +1,5 @@
 Group access now applies inside every query that lists items, not only
-Gather's ([#PR](https://github.com/jeremyandrews/trovato/pull/PR)). Search
+Gather's ([#420](https://github.com/jeremyandrews/trovato/pull/420)). Search
 (the search page, `GET /api/v1/search`, the AI chat retrieval and the MCP
 search tool), the Pagefind export and native search index, `GET
 /api/v1/items`, `GET /api/v1/items/{type}`, the item autocomplete, the MCP
