@@ -146,8 +146,10 @@ jobs:
     name: Test (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
-    # Expected 20 minutes, warm: 14 to 20.7 in runs 46748047179 and
-    # 46754833195 (B396, 2026-12-01). Before B396 warm shards took 18 to 27
+    # Expected 20 minutes, warm: 14.5 to 20.8 in run 46837944018, attempts 1
+    # to 3 (B422, 2026-12-02, the unit and doc tests in their own job), the
+    # slowest shard 20.0, 20.0 and 20.8; 13.4 to 21.7 with them on the shards
+    # in run 46798116419 (2026-12-01). Before B396 warm shards took 18 to 27
     # (runs 46704884985, 46713247133, 46720291922), mostly building: every
     # test binary compiled the shared fixture again until it became the
     # trovato-kernel-test-common crate. A cold dependency cache adds about
@@ -261,11 +263,6 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: profile-${{ steps.profile.outputs.hash }}
-      # Prebuilt binary; see the sqlx-cli note in the Coverage job.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
 
       # NO `sqlx migrate run` STEP, deliberately, and no sqlx-cli to run it
       # with. The test harness migrates the database itself, before it seeds
@@ -562,9 +559,12 @@ jobs:
   # slowest job: shard 1's `--lib` step alone took about 280 s, because the
   # kernel's unit test build waits for its dev-dependency
   # trovato-kernel-test-common, which needs the kernel library first. Here
-  # they cost a runner of their own and none of a shard's wall clock. They
-  # belong to the same workflow run as the shards, so a red unit test turns
-  # the pull request's CI red like a red shard does.
+  # they cost a runner of their own and none of a shard's minutes, though
+  # measured, the slowest shard did not get faster: each shard now builds the
+  # kernel library and waits for the disk space itself (docs/testing-ci.md,
+  # "Where a Test shard's minutes go"). They belong to the same workflow run
+  # as the shards, so a red unit test turns the pull request's CI red like a
+  # red shard does.
   #
   # Postgres and Redis because some unit tests use them (the token expiry
   # test in models/api_token.rs, the cron lock tests), and the WASM plugins
@@ -574,9 +574,9 @@ jobs:
     name: Unit and doc tests
     runs-on: ubuntu-latest
     # BUDGET: expected time plus half, to catch a hang, not to time a run.
-    # Set from the B422 pull request's first measured runs; see
-    # docs/testing-ci.md.
-    timeout-minutes: 20
+    # Expected 8.6 minutes, warm: 7.7, 8.6 and 7.1 in run 46837944018,
+    # attempts 1 to 3 (B422, 2026-12-02). docs/testing-ci.md has the budgets.
+    timeout-minutes: 13
     services:
       postgres:
         image: postgres:16
@@ -664,28 +664,21 @@ jobs:
       # process environment, which `EnvGuard` (crates/test-utils/src/env.rs)
       # already locks and which no other test process can see.
       #
-      # Each step writes nextest's JUnit report to the same path, so each
-      # copies it aside for the budget step before the next overwrites it.
+      # Each step writes nextest's JUnit report to the same path, so
+      # scripts/ci-unit-tests.sh deletes it first and keeps this step's under a
+      # name of its own for the budget step. A step that wrote no report
+      # leaves its copy missing, and the budget fails on it.
+      #
+      # The same command each shard used to run (`cargo nextest run
+      # --no-fail-fast --workspace --lib|--bins --profile ci`).
       - name: Unit tests (library targets)
         id: lib
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        run: |
-          set -uo pipefail
-          rc=0
-          cargo nextest run --no-fail-fast --workspace --lib --profile ci || rc=$?
-          mkdir -p target/ci-timings
-          cp target/nextest/ci/junit.xml target/ci-timings/unit-lib.xml || rc=1
-          exit "$rc"
+        run: ./scripts/ci-unit-tests.sh unit-lib --workspace --lib
       - name: Unit tests (binary targets)
         id: bins
         if: ${{ !cancelled() && steps.plugins.outcome == 'success' }}
-        run: |
-          set -uo pipefail
-          rc=0
-          cargo nextest run --no-fail-fast --workspace --bins --profile ci || rc=$?
-          mkdir -p target/ci-timings
-          cp target/nextest/ci/junit.xml target/ci-timings/unit-bins.xml || rc=1
-          exit "$rc"
+        run: ./scripts/ci-unit-tests.sh unit-bins --workspace --bins
       # nextest does not run doc tests; cargo does. Each crate's doc tests are
       # timed together, for the budget step (scripts/ci-test-timings.awk).
       - name: Doc tests

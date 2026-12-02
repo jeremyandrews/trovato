@@ -9,7 +9,8 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
-# (scripts/ci-coverage-shard.sh) and the Test job's step conditions. Fed
+# (scripts/ci-coverage-shard.sh), the unit test step script
+# (scripts/ci-unit-tests.sh) and the Test and unit jobs' step conditions. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -187,6 +188,17 @@ awk '/^  test:/ { inc = 1 } /^  coverage:/ { inc = 0 }
   inc && /run: \.\/scripts\/ci-build-plugins\.sh/ { print "        run: echo no plugins"; next }
   { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/no-call.yml"
 expect "parity: a Test job that skips the script fails" 1 parity "$WORK/no-call.yml"
+# The unit job without the script: its plugin-loading unit tests would fail
+# or skip, and no other job runs them.
+awk '/^  unit:/ { inc = 1 } /^  coverage:/ { inc = 0 }
+  inc && /run: \.\/scripts\/ci-build-plugins\.sh/ { print "        run: echo no plugins"; next }
+  { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/unit-no-call.yml"
+expect "parity: a unit job that skips the script fails" 1 parity "$WORK/unit-no-call.yml"
+if grep -q "job 'unit' does not build" "$WORK/out"; then
+  pass "parity: it names the unit job"
+else
+  fail "parity: it names the unit job"; sed 's/^/     /' "$WORK/out"
+fi
 # Coverage's call made conditional: the step would be skipped on the pushes to
 # main that are the only place Coverage runs.
 awk '/^  coverage:/ { inc = 1 }
@@ -875,9 +887,9 @@ if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit pa
 # `success()` condition, or a failing unit or doc step would skip the
 # integration passes. Each must say `!cancelled()` (or `always()`).
 
-default_condition_steps() {
-  awk '
-    /^  test:/ { job = 1; next }
+default_condition_steps() { # default_condition_steps <workflow> [job]
+  awk -v key="  ${2:-test}:" '
+    $0 == key { job = 1; next }
     job && /^  [a-z]/ { job = 0 }
     !job { next }
     /^      - (name|uses):/ {
@@ -898,6 +910,59 @@ if [ -s "$WORK/unguarded" ]; then
 else
   pass "test job: every step after the plugin build has its own condition"
 fi
+# The unit job, the same way: a failing migration rule or library step must
+# not skip the binary and doc tests after it (B422).
+default_condition_steps "$ROOT/.github/workflows/ci.yml" unit > "$WORK/unguarded-unit"
+if [ -s "$WORK/unguarded-unit" ]; then
+  fail "unit job: every step after the plugin build has its own condition"
+  sed 's/^/     unguarded: /' "$WORK/unguarded-unit"
+else
+  pass "unit job: every step after the plugin build has its own condition"
+fi
+awk '/^  unit:/ { inc = 1 } /^  coverage:/ { inc = 0 }
+  inc && /^      - name: Doc tests/ { doc = 1 }
+  inc && doc && /^        if:/ { doc = 0; next }
+  { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/unit-doc-default.yml"
+default_condition_steps "$WORK/unit-doc-default.yml" unit > "$WORK/unguarded-unit-doc"
+if grep -qx "Doc tests" "$WORK/unguarded-unit-doc"; then
+  pass "unit job: the check finds a doc step left on the default condition"
+else
+  fail "unit job: the check finds a doc step left on the default condition"
+fi
+
+# ── ci-unit-tests.sh ─────────────────────────────────────────────────────────
+# A fake cargo: FAKE_NEXTEST_EXIT is its exit status, FAKE_NEXTEST_REPORT
+# whether it writes a JUnit report.
+mkdir -p "$WORK/unit/bin"
+cat > "$WORK/unit/bin/cargo" <<'SH'
+#!/bin/sh
+echo "fake cargo $*"
+if [ "${FAKE_NEXTEST_REPORT:-1}" = 1 ]; then
+  mkdir -p target/nextest/ci
+  echo "<testsuites><!-- $* --></testsuites>" > target/nextest/ci/junit.xml
+fi
+exit "${FAKE_NEXTEST_EXIT:-0}"
+SH
+chmod +x "$WORK/unit/bin/cargo"
+unit_step() { # unit_step <name> <exit> <writes a report: 0|1> <args>...
+  local name=$1 code=$2 report=$3; shift 3
+  (cd "$WORK/unit" && PATH="$WORK/unit/bin:$PATH" FAKE_NEXTEST_EXIT=$code \
+    FAKE_NEXTEST_REPORT=$report "$ROOT/scripts/ci-unit-tests.sh" "$name" "$@")
+}
+expect "unit step: a passing run passes" 0 unit_step unit-lib 0 1 --workspace --lib
+if grep -q -- "--lib" "$WORK/unit/target/ci-timings/unit-lib.xml"; then
+  pass "unit step: its report is kept under its name"
+else
+  fail "unit step: its report is kept under its name"
+fi
+expect "unit step: a failing run fails" 1 unit_step unit-bins 1 1 --workspace --bins
+expect "unit step: a run that writes no report fails even when cargo passes" 1 unit_step unit-bins 0 0 --workspace --bins
+if [ -e "$WORK/unit/target/ci-timings/unit-bins.xml" ]; then
+  fail "unit step: the previous step's report is not kept under this name"
+else
+  pass "unit step: the previous step's report is not kept under this name"
+fi
+expect "unit step: a build that fails before any test fails" 1 unit_step unit-bins 101 0 --workspace --bins
 git -C "$ROOT" show origin/main:.github/workflows/ci.yml > "$WORK/main-ci.yml" 2> /dev/null || true
 if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.yml" \
   && ! grep -q "id: pass1" "$WORK/main-ci.yml"; then

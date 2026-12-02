@@ -173,7 +173,8 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | --- | --- | --- |
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
-| A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
+| A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-02, below) | `timeout-minutes` on the Test job |
+| Unit and doc tests | 13 minutes: expected 8.6, plus half (7.7, 8.6 and 7.1 in run 46837944018, 2026-12-02) | `timeout-minutes` on the `unit` job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
 
@@ -203,21 +204,23 @@ guard prints: `<binary id> <test name>` for a unit test, `<package>::<target>
 
 The budget step of each shard, and of the Unit and doc tests job, passes
 every report that job should have, and fails on one that is missing or empty.
-Both unit steps write nextest's JUnit report to the same path, so each copies
-it aside (`target/ci-timings/unit-lib.xml`, `unit-bins.xml`) before the next
-overwrites it. `scripts/ci-scripts-test.sh` tests the parser
+Both unit steps write nextest's JUnit report to the same path, so
+`scripts/ci-unit-tests.sh` deletes it before each and keeps each step's
+under a name of its own (`target/ci-timings/unit-lib.xml`, `unit-bins.xml`);
+a step that wrote none leaves its copy missing, and the budget fails on it. `scripts/ci-scripts-test.sh` tests the parser
 (`scripts/ci-test-timings.awk`), the guard and the shard script's target
 checks against made-up output; it runs first on shard 1 and in
 `scripts/pre-commit-check.sh`.
 
 ### Where a Test shard's minutes go
 
-Measured 2026-12-01 from the job step times and the `test-timings-shard-N`
-artifacts, in seconds. *Setup* is the runner, the containers, the toolchain,
-the cache restore, the WASM plugins, Node, Pagefind and MinIO. *Unit* is the
-shard's unit or doc step (shard 4: the wait for disk space). *Build* is the
-first integration pass less its tests' own time: compiling and linking the
-shard's test binaries, and on shard 4 the kernel library too.
+Measured 2026-12-01 and 2026-12-02 from the job step times and the
+`test-timings-shard-N` artifacts, in seconds. *Setup* is the runner, the
+containers, the toolchain, the cache restore, the WASM plugins, Node,
+Pagefind and MinIO. *Unit* is the shard's unit or doc step and its wait for
+disk space (since B422, the wait alone). *Build* is the first integration
+pass less its tests' own time: compiling and linking the shard's test
+binaries, and the kernel library too where no unit step built it first.
 
 | Run | Shard | Setup | Unit | Build | Pass 1 tests | Pass 2 | Wall |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -232,6 +235,14 @@ shard's test binaries, and on shard 4 the kernel library too.
 | | 2 | 107 | 299 | 294 | 257 | 237 | 20.0 min |
 | | 3 | 101 | 137 | 258 | 295 | 281 | 18.0 min |
 | | 4 | 106 | 48 | 425 | 263 | 253 | 18.4 min |
+| 46798116419 attempt 3, before B422 | 1 | 98 | 228 | 212 | 181 | 173 | 15.0 min |
+| | 2 | 105 | 244 | 179 | 200 | 193 | 15.5 min |
+| | 3 | 109 | 188 | 298 | 313 | 295 | 20.1 min |
+| | 4 | 86 | 39 | 373 | 203 | 197 | 15.1 min |
+| 46837944018 attempt 3, after B422 | 1 | 88 | 82 | 290 | 210 | 199 | 14.6 min |
+| | 2 | 92 | 26 | 376 | 287 | 278 | 17.8 min |
+| | 3 | 101 | 25 | 522 | 299 | 296 | 20.9 min |
+| | 4 | 88 | 30 | 476 | 322 | 319 | 20.6 min |
 
 Run 46748047179, the same change before the `--workspace` fix below, took
 18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
@@ -256,9 +267,18 @@ Runner speed alone moves a shard by two minutes or so: run 46754833195's
 tests took a fifth longer than 46748047179's on the same commit's partition.
 A shard that restores no cache (8 of 25 shard starts in the runs above, most
 of them before B371 stopped pull requests saving caches) spends another four
-to six minutes building dependencies. If warm shards settle above 20 minutes
-again, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
-unit and doc steps to their own job.
+to six minutes building dependencies.
+
+B422 moved the unit and doc tests into their own job, and it did not make
+the slowest shard faster. Over three attempts each, the slowest warm shard
+took 21.7, 19.4 and 20.1 minutes before (run 46798116419) and 20.0, 20.0 and
+20.8 after (run 46837944018), with the new job at 7.1 to 8.6. The unit and
+doc work left the shards, but two costs came back on every shard: each
+builds the kernel library itself at the start of its first pass (79 to 180
+s), which shards 1 to 3 used to get from their unit step, and each waits for
+the disk space on its critical path (22 to 85 s), where the unit step used to
+hide the wait. Runner speed, which moved the same partition from 14.6 to 20.9
+minutes, outweighs what is left.
 
 ## Remeasuring
 

@@ -21,14 +21,19 @@
 @per_target 3.2
 
 # The work each shard does before its first integration test, in the same
-# seconds, warm: the wait for the disk space and the build of the kernel
-# library and the test fixture at the start of its first pass. B422 moved the
-# unit and doc tests to their own job, so every shard now does the same; the
-# values are provisional until measured on the B422 pull request.
-@shard1 220
-@shard2 220
-@shard3 220
-@shard4 220
+# seconds, warm: the wait for the disk space plus the build of the kernel
+# library at the start of its first pass (the log's `Compiling
+# trovato-kernel` to `Compiling trovato-kernel-test-common`). Since B422 the
+# unit and doc tests run in their own job, so every shard does the same work
+# here, and all four take one value: the median of the twelve shard runs of
+# run 46837944018, attempts 1 to 3 (2026-12-02), which ranged from 141 to
+# 205 s with no shard consistently above another. Equal bases leave the
+# partition to the targets' own weights. Until B422 they were 280, 252, 148
+# and 220, for the unit or doc step each of shards 1 to 3 carried.
+@shard1 183
+@shard2 183
+@shard3 183
+@shard4 183
 
 trovato-kernel::access_administration_pages_test 5.2
 trovato-kernel::access_denied_page_test 3.7

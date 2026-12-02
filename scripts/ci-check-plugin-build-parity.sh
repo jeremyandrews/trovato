@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Fails when CI's Test and Coverage jobs could build different WASM plugins.
+# Fails when CI's Test, Coverage and Unit and doc tests jobs could build
+# different WASM plugins.
 #
-# Both jobs must build the plugins the tests load by calling
+# Each must build the plugins the tests load by calling
 # scripts/ci-build-plugins.sh, which holds the one list of them. Coverage runs
 # only on pushes to main, so a pull request never shows it: when B218 added two
 # plugins to the Test job's hand-written list and not to Coverage's, Coverage
@@ -10,11 +11,11 @@
 # runs on pull requests, costs a second, and builds nothing.
 #
 # It fails when:
-#   - the Test or the Coverage job does not run ./scripts/ci-build-plugins.sh
+#   - the Test, the Coverage or the unit job does not run ./scripts/ci-build-plugins.sh
 #     in a step without a step-level `if:` (Coverage runs only on pushes to
 #     main, so a condition can skip the build exactly where it is needed);
-#   - the Test or the Coverage job mentions wasm32-wasip1 anywhere else but the
-#     toolchain's `targets:` line, so neither can build or copy a plugin of its
+#   - one of those jobs mentions wasm32-wasip1 anywhere else but the
+#     toolchain's `targets:` line, so none can build or copy a plugin of its
 #     own, however the names are spelled;
 #   - any job in the workflow names plugins by hand on a wasm32-wasip1 build
 #     (`cargo build -p <name>` or `--package <name>` ... `--target
@@ -46,7 +47,9 @@ job_body() {
     on { print }' "$WORKFLOW"
 }
 
-for job in test coverage; do
+# `unit` too: some unit tests load a plugin (tap/registry.rs), and the unit
+# and doc tests run in that job alone.
+for job in test coverage unit; do
   body=$(job_body "$job")
   if [ -z "$body" ]; then
     fail "no job '$job' in $WORKFLOW"
@@ -69,7 +72,7 @@ for job in test coverage; do
   else
     fail "job '$job' does not build its plugins with $SCRIPT"
   fi
-  # Nothing else in these two jobs may build or copy a wasm32-wasip1 plugin,
+  # Nothing else in these jobs may build or copy a wasm32-wasip1 plugin,
   # however the names are spelled: a plugin only one of them builds is the
   # drift this check exists for. The toolchain's `targets:` line is the one
   # mention allowed.
