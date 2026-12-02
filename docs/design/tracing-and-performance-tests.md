@@ -280,7 +280,7 @@ today it answers the internet. Nothing in `deploy/` scrapes it.
 
 ### 7. Performance tests
 
-A small API in the kernel's integration tests (`tests/common/perf.rs`),
+A small API in the kernel's integration tests (`crates/kernel-test-common/src/perf.rs`),
 described for contributors in `docs/performance-tests.md`:
 
 ```rust
