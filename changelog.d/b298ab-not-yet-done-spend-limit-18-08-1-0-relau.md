@@ -22,7 +22,7 @@ candidates are hidden fills its pages instead of coming up short.
 items and operations. A site with no group types runs exactly the SQL it ran
 before. See `docs/groups.md`.
 
-Groups are hardened (PR_LINK). A group is now created with its counts and its
+Groups are hardened ([#418](https://github.com/jeremyandrews/trovato/pull/418)). A group is now created with its counts and its
 creator's membership in the item's own transaction, so no reader sees it
 without them and a failure leaves nothing behind; a creator role listed twice
 is refused when the type is saved. The counts move by what each change adds
