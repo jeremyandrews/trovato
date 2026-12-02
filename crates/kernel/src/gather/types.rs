@@ -265,6 +265,30 @@ impl FilterGroup {
     }
 }
 
+impl FilterOperator {
+    /// Whether the operator compares one column with a value, so it can read
+    /// any table (not the tag, search and plugin operators, which read the
+    /// base table).
+    pub fn is_column_comparison(&self) -> bool {
+        matches!(
+            self,
+            FilterOperator::Equals
+                | FilterOperator::NotEquals
+                | FilterOperator::Contains
+                | FilterOperator::StartsWith
+                | FilterOperator::EndsWith
+                | FilterOperator::GreaterThan
+                | FilterOperator::LessThan
+                | FilterOperator::GreaterOrEqual
+                | FilterOperator::LessOrEqual
+                | FilterOperator::In
+                | FilterOperator::NotIn
+                | FilterOperator::IsNull
+                | FilterOperator::IsNotNull
+        )
+    }
+}
+
 impl QueryDefinition {
     /// The filters inside [`Self::filter_groups`], at every depth.
     pub fn group_filters(&self) -> Vec<&QueryFilter> {
@@ -311,6 +335,20 @@ impl QueryDefinition {
         let mut out: Vec<&mut QueryFilter> = self.filters.iter_mut().collect();
         for group in &mut self.filter_groups {
             group.collect_mut(&mut out);
+        }
+        out
+    }
+
+    /// [`Self::all_filters_mut`] plus every relationship's `conditions`: the
+    /// filters whose contextual values (`current_user`, `url_arg`, ...) a
+    /// read resolves.
+    pub fn filters_and_conditions_mut(&mut self) -> Vec<&mut QueryFilter> {
+        let mut out: Vec<&mut QueryFilter> = self.filters.iter_mut().collect();
+        for group in &mut self.filter_groups {
+            group.collect_mut(&mut out);
+        }
+        for rel in &mut self.relationships {
+            out.extend(rel.conditions.iter_mut());
         }
         out
     }
@@ -437,8 +475,15 @@ pub struct QueryFilter {
     /// Comparison operator.
     pub operator: FilterOperator,
 
-    /// Value to compare against.
+    /// Value to compare against. Absent for `exists` and `not_exists`.
+    #[serde(default = "null_filter_value")]
     pub value: FilterValue,
+
+    /// The joined relationship (`join` mode) this filter reads, when not the
+    /// base table. Same name and meaning as `QueryField.table_alias`. Inside a
+    /// relationship's `conditions` it defaults to that relationship.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_alias: Option<String>,
 
     /// Whether user can modify this filter.
     #[serde(default)]
@@ -453,6 +498,10 @@ pub struct QueryFilter {
     /// definitions deserialize without modification.
     #[serde(default, skip_serializing_if = "ExposedWidget::is_text")]
     pub widget: ExposedWidget,
+}
+
+fn null_filter_value() -> FilterValue {
+    FilterValue::Null(())
 }
 
 /// Comparison operators for filtering.
@@ -507,6 +556,11 @@ pub enum FilterOperator {
     /// cosine distance. Requires pgvector extension.
     #[serde(rename = "semantic_similarity")]
     SemanticSimilarity,
+    /// A relationship in `exists` mode has a matching row. The filter's
+    /// `field` names the relationship; it needs no value.
+    Exists,
+    /// A relationship in `exists` mode has no matching row.
+    NotExists,
     /// Custom filter provided by a plugin extension.
     #[serde(rename = "custom")]
     Custom(String),
@@ -775,6 +829,11 @@ pub struct QuerySort {
 
     /// NULL handling.
     pub nulls: Option<NullsOrder>,
+
+    /// The joined relationship (`join` mode) to sort by; the base table when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_alias: Option<String>,
 }
 
 /// Sort direction.
@@ -812,6 +871,39 @@ pub struct QueryRelationship {
 
     /// Foreign field for join condition.
     pub foreign_field: String,
+
+    /// `join` (the default) or `exists`.
+    #[serde(default, skip_serializing_if = "RelationshipMode::is_join")]
+    pub mode: RelationshipMode,
+
+    /// Extra conditions on the target table, resolved against this
+    /// relationship's own alias. In the `ON` clause for `join`, in the
+    /// subquery's `WHERE` for `exists`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<QueryFilter>,
+
+    /// The alias `local_field` belongs to; the base table when absent. An
+    /// `exists` alias here nests this relationship inside that subquery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_table: Option<String>,
+}
+
+/// How a relationship reaches its table.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RelationshipMode {
+    /// A SQL join.
+    #[default]
+    Join,
+    /// A semi join: `EXISTS (SELECT 1 ...)`. Never multiplies rows.
+    Exists,
+}
+
+impl RelationshipMode {
+    /// Whether this is the default mode (for `skip_serializing_if`).
+    pub fn is_join(&self) -> bool {
+        matches!(self, RelationshipMode::Join)
+    }
 }
 
 /// SQL join types.
@@ -1627,6 +1719,7 @@ mod tests {
                 label: Some("Title".to_string()),
             }],
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "status".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Integer(1),
@@ -1635,6 +1728,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -2064,6 +2158,7 @@ mod tests {
         // The Text widget should be omitted from JSON output (skip_serializing_if)
         // to keep existing query definitions compact.
         let filter = QueryFilter {
+            table_alias: None,
             field: "status".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Integer(1),
@@ -2081,6 +2176,7 @@ mod tests {
     #[test]
     fn query_filter_non_text_widget_is_serialized() {
         let filter = QueryFilter {
+            table_alias: None,
             field: "field_online".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Null(()),

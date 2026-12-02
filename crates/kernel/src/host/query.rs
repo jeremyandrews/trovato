@@ -40,8 +40,7 @@ use super::trace::TracedLinker;
 use super::{read_string_from_memory, write_string_to_memory};
 use crate::content::reentry;
 use crate::gather::{
-    FilterOperator, GATHER_JOIN_TABLES, MAX_GROUP_DEPTH, MAX_ITEMS_PER_PAGE, PluginScope,
-    QueryContext, QueryDefinition,
+    FilterOperator, MAX_GROUP_DEPTH, MAX_ITEMS_PER_PAGE, PluginScope, QueryContext, QueryDefinition,
 };
 use crate::plugin::{DbPolicy, PluginState, WasmtimeExt};
 use crate::tap::UserContext;
@@ -111,7 +110,13 @@ pub fn plan(
         return Err(bound("per_page"));
     }
     // Every filter counts: grouped ones and `having` too.
-    let filters = definition.all_filters().len() + definition.aggregation.having.len();
+    let filters = definition.all_filters().len()
+        + definition.aggregation.having.len()
+        + definition
+            .relationships
+            .iter()
+            .map(|r| r.conditions.len())
+            .sum::<usize>();
     if filters > MAX_FILTERS {
         return Err(bound("filters"));
     }
@@ -161,7 +166,7 @@ pub fn plan(
         if !content && CONTENT_TABLES.contains(&target) {
             return Err(invalid("an own-table base cannot join content"));
         }
-        if content && GATHER_JOIN_TABLES.contains(&target) {
+        if content && crate::gather::is_joinable_table(target) {
             continue;
         }
         allowed(policy, target)?;

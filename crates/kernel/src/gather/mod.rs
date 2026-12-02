@@ -14,6 +14,7 @@ pub mod field_index;
 pub mod field_sql;
 mod gather_service;
 mod handlers;
+pub mod joinable;
 mod query_builder;
 pub mod types;
 
@@ -27,11 +28,14 @@ pub use extension::{
     GatherExtensionRegistry, JoinSpec, RelationshipContext, RelationshipExtension,
     RelationshipHandler, SortContext, SortExtension, SortHandler,
 };
-pub(crate) use gather_service::GATHER_JOIN_TABLES;
 #[allow(unused_imports)]
 pub use gather_service::{GatherConfig, GatherService, MAX_ITEMS_PER_PAGE, PluginScope};
 #[allow(unused_imports)]
 pub use handlers::{HierarchicalInFilterHandler, JsonbArrayContainsFilterHandler};
+pub use joinable::{
+    JoinableTable, RowScope, is_joinable_table, joinable_table, register_joinable_table,
+    unregister_joinable_table,
+};
 #[allow(unused_imports)]
 pub use query_builder::{CategoryHierarchyQuery, GatherQueryBuilder};
 #[allow(unused_imports)]
@@ -40,5 +44,5 @@ pub use types::{
     FilterGroup, FilterOperator, FilterValue, GatherAccess, GatherQuery, GatherResult, GatherRoute,
     GatherRouteParam, IncludeDefinition, JoinType, MAX_GROUP_DEPTH, NullsOrder, PagerConfig,
     PagerStyle, QueryAggregate, QueryContext, QueryDefinition, QueryDisplay, QueryField,
-    QueryFilter, QueryRelationship, QuerySort, SortDirection,
+    QueryFilter, QueryRelationship, QuerySort, RelationshipMode, SortDirection,
 };

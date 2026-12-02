@@ -138,6 +138,7 @@ async fn gather_rows(
     current_item: Option<(Uuid, serde_json::Value)>,
 ) -> Vec<serde_json::Value> {
     let mut filters = vec![QueryFilter {
+        table_alias: None,
         field: "title".to_string(),
         operator: FilterOperator::Contains,
         value: FilterValue::String(marker.to_string()),
@@ -199,6 +200,7 @@ fn not_equals_current_item_excludes_only_the_item_shown() {
         let c = create_item(app, &marker, "C", serde_json::json!({})).await;
 
         let not_equals_current_item = vec![QueryFilter {
+            table_alias: None,
             field: "id".to_string(),
             operator: FilterOperator::NotEquals,
             value: FilterValue::Contextual(ContextualValue::CurrentItem),
@@ -285,6 +287,7 @@ fn current_item_field_has_any_tag_finds_items_sharing_a_tag() {
 
         let related_by_tag_excluding_self = vec![
             QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::NotEquals,
                 value: FilterValue::Contextual(ContextualValue::CurrentItem),
@@ -293,6 +296,7 @@ fn current_item_field_has_any_tag_finds_items_sharing_a_tag() {
                 widget: Default::default(),
             },
             QueryFilter {
+                table_alias: None,
                 field: "fields.tags".to_string(),
                 operator: FilterOperator::HasAnyTag,
                 value: FilterValue::Contextual(ContextualValue::CurrentItemField(
@@ -331,6 +335,7 @@ fn missing_current_item_renders_nothing() {
         create_item(app, &marker, "B", serde_json::json!({})).await;
 
         let not_equals_current_item = vec![QueryFilter {
+            table_alias: None,
             field: "id".to_string(),
             operator: FilterOperator::NotEquals,
             value: FilterValue::Contextual(ContextualValue::CurrentItem),
@@ -370,6 +375,7 @@ fn current_item_field_has_tag_with_one_tag_keeps_the_constraint() {
 
         let filters = vec![
             QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::NotEquals,
                 value: FilterValue::Contextual(ContextualValue::CurrentItem),
@@ -378,6 +384,7 @@ fn current_item_field_has_tag_with_one_tag_keeps_the_constraint() {
                 widget: Default::default(),
             },
             QueryFilter {
+                table_alias: None,
                 field: "fields.tags".to_string(),
                 operator: FilterOperator::HasTag,
                 value: FilterValue::Contextual(ContextualValue::CurrentItemField(

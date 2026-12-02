@@ -207,6 +207,7 @@ fn marker_definition(item_type: Option<&str>, marker: &str) -> QueryDefinition {
         base_table: "item".to_string(),
         item_type: item_type.map(String::from),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),

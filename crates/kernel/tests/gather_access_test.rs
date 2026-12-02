@@ -64,6 +64,7 @@ async fn gather_conferences(
         // it produces a unique pathauto alias and does not collide with other
         // tests' `conferences/[title]` alias regeneration in the shared test DB.
         filters.push(QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),
@@ -352,6 +353,7 @@ fn conference_definition(marker: &str, join_users: bool) -> QueryDefinition {
         base_table: "item".to_string(),
         item_type: Some("conference".to_string()),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),
@@ -364,6 +366,9 @@ fn conference_definition(marker: &str, join_users: bool) -> QueryDefinition {
     };
     if join_users {
         definition.relationships = vec![QueryRelationship {
+            mode: Default::default(),
+            conditions: Vec::new(),
+            local_table: None,
             name: "u".to_string(),
             target_table: "users".to_string(),
             join_type: JoinType::Left,
@@ -760,6 +765,7 @@ fn whole_fields_definition(marker: &str, label: Option<&str>) -> QueryDefinition
         base_table: "item".to_string(),
         item_type: Some(PERSON_TYPE.to_string()),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),
