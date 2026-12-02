@@ -54,6 +54,15 @@ fn host_app() -> &'static TestApp {
                 .await;
                 app.ensure_plugin_enabled("trovato_comments").await;
                 app.ensure_plugin_enabled("trovato_categories").await;
+                // The audit log rows need its table and its gather, which
+                // the plugin's own migrations make.
+                app.ensure_plugin_enabled("trovato_audit_log").await;
+                common::ensure_plugin_tables(&app, "trovato_audit_log");
+                app.state
+                    .gather()
+                    .reload_from_db()
+                    .await
+                    .expect("reload gathers");
                 app
             })
         })

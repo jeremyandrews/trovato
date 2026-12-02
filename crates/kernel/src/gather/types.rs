@@ -108,8 +108,10 @@ pub struct QueryDefinition {
     /// and one flagged here is served on the configured network host only,
     /// never on a blog's own host, where it does not exist. Absent, the
     /// default, is filtered: a definition nobody thought about fails closed.
-    /// No effect in the `default` mode. Read from the top-level definition of
-    /// a registered gather only, as [`Self::access`] is.
+    /// No effect in the `default` mode. Read from the top-level definition: a
+    /// registered gather flagged here is hidden on a blog host, and any
+    /// definition run with it (one a plugin builds in code, say) is filtered
+    /// there all the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_wide: bool,
 }
