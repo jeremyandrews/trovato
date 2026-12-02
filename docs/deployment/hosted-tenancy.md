@@ -5,9 +5,19 @@ Part 1 of that design is built: resolution, the `tenant_domain` table, and
 per-blog settings storage. A blog's own value for a setting (its site name,
 say) is stored and read through `SiteConfig::get_resolved_for_tenant`, but
 pages still render the network's values until a later part reads the
-request's blog when building them. Content, file and cache scoping by tenant, per-blog roles,
-and the admin screen for blog creation are not built yet (the CLI is the
-only way to create a blog today), do not point real traffic from several
+request's blog when building them.
+
+Part 2 isolates content: in `host` mode a request on one blog's host never
+sees, lists, gathers, comments on, tags or edits another blog's items,
+revisions, comments, categories or tags, and everything written there is
+stored for that blog. Every gather is filtered to the request's blog unless
+its definition says `"network_wide": true`, and such a gather answers only on
+`NETWORK_HOST`, never on a blog's host. Still shared between blogs until
+later parts land: URL aliases, redirects, files, menus and tiles; in-process
+and Redis caches, plugin storage and queued jobs (cron, imports and the CLI
+still write to the default blog); site address, feeds and the sitemap;
+search; blog roles; and the admin screen for blog creation (the CLI is the
+only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.
 

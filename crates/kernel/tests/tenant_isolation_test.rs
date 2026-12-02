@@ -353,19 +353,28 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
     // Move all of it onto B. The shared category stays on the default
     // tenant: it stands for a vocabulary every blog uses, B's tag in it is
     // still B's alone.
+    // `item_revision` rows are immutable to a normal session (a trigger
+    // refuses every update), so the move runs as a replica session, which
+    // skips that trigger, in one transaction of its own.
+    let mut tx = app.db.begin().await.expect("begin move onto B");
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .expect("replica session");
     for sql in [
         "UPDATE item SET tenant_id = $1, created = $3, changed = $3 WHERE id = $2",
-        "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2",
-        "UPDATE comment SET tenant_id = $1 WHERE item_id = $2",
+        "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
+        "UPDATE comment SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
     ] {
         sqlx::query(sql)
             .bind(tenant)
             .bind(item)
             .bind(FUTURE)
-            .execute(&app.db)
+            .execute(&mut *tx)
             .await
             .expect("move onto B");
     }
+    tx.commit().await.expect("commit move onto B");
     sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
         .bind(tenant)
         .bind(&category)
@@ -759,7 +768,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
 }
 
 /// The `tenant_id` a row was stored with.
-async fn stored_tenant(app: &TestApp, sql: &str, id: Uuid) -> Option<Uuid> {
+async fn stored_tenant(app: &TestApp, sql: &'static str, id: Uuid) -> Option<Uuid> {
     sqlx::query_scalar(sql)
         .bind(id)
         .fetch_optional(&app.db)
