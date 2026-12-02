@@ -473,6 +473,38 @@ impl RoleGrant {
     }
 }
 
+/// Which item types one held permission grants an operation on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantedTypes {
+    /// Every item type (`{op} any content`, `{op} own content`).
+    All,
+    /// One item type.
+    Type(String),
+}
+
+impl RoleGrant {
+    /// The item types `permission` grants `op` on through this grant: the
+    /// inverse of [`Self::permission`], so `self.permission(op, t)` is held
+    /// exactly when `t` is among the types the viewer's permissions read
+    /// back as. `None` when `permission` is not of this grant's shape.
+    pub fn granted_types(&self, op: &str, permission: &str) -> Option<GrantedTypes> {
+        let rest = permission.strip_prefix(op)?.strip_prefix(' ')?;
+        match self.pattern {
+            RolePattern::AnyContent => (rest == "any content").then_some(GrantedTypes::All),
+            RolePattern::OwnContent => (rest == "own content").then_some(GrantedTypes::All),
+            RolePattern::AnyType => rest
+                .strip_prefix("any ")
+                .map(|t| GrantedTypes::Type(t.to_string())),
+            RolePattern::OwnType => rest
+                .strip_prefix("own ")
+                .map(|t| GrantedTypes::Type(t.to_string())),
+            RolePattern::TypeContent => rest
+                .strip_suffix(" content")
+                .map(|t| GrantedTypes::Type(t.to_string())),
+        }
+    }
+}
+
 /// The site role permissions of step 6, in the order they are read.
 pub const ROLE_GRANTS: [RoleGrant; 5] = [
     RoleGrant {

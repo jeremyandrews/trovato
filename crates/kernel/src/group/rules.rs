@@ -415,15 +415,23 @@ impl GroupPredicate {
     /// an unpublished item, `site_rule AND predicate` already says that, and
     /// is what is returned.
     pub fn with_site_rule(&self, site_rule: &str) -> String {
-        if self.unpublished {
-            format!(
-                "(({}) AND (({site_rule}) OR {}))",
-                self.to_sql(),
-                self.governed_sql()
-            )
-        } else {
-            format!("(({site_rule}) AND {})", self.to_sql())
+        if !self.unpublished {
+            return format!("(({site_rule}) AND {})", self.to_sql());
         }
+        self.deciding_governed_rows(site_rule)
+    }
+
+    /// `site_rule` for an ungoverned row and this predicate for a governed
+    /// one, whatever either admits: the item check's own split (B401). Use
+    /// it when `site_rule` can refuse a published row a group grants (an
+    /// Internal stage, a viewer without `access content`), where
+    /// [`Self::with_site_rule`]'s shorter form would lose that row.
+    pub fn deciding_governed_rows(&self, site_rule: &str) -> String {
+        format!(
+            "(({}) AND (({site_rule}) OR {}))",
+            self.to_sql(),
+            self.governed_sql()
+        )
     }
 }
 

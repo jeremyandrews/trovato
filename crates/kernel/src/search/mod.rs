@@ -146,6 +146,16 @@ pub struct SearchVisibility {
     /// the site has no group types or the viewer bypasses them: the
     /// statements are then exactly what they were before groups.
     pub group: Option<crate::group::GroupPredicate>,
+    /// The site rule (B401): [`crate::access::sql::site_rule_sql`] for this
+    /// viewer over the requested stages, what the item check answers for an
+    /// ungoverned row. When set it replaces the status rule above
+    /// (`own_unpublished_author` is then unread), so search admits exactly
+    /// what the check allows: an Internal stage's items to the signed in
+    /// viewers the check shows them to, unpublished items to a holder of a
+    /// grant for them, and nothing published to a viewer without `access
+    /// content`. `None` keeps the status rule, for a caller that decided its
+    /// own narrower rule ([`Self::public`]).
+    pub site_rule: Option<String>,
 }
 
 impl SearchVisibility {
@@ -155,6 +165,21 @@ impl SearchVisibility {
     /// needs it). Three fixed strings, so Postgres plans each shape on its
     /// own instead of one plan with an `OR` that never prunes.
     fn predicate(&self) -> String {
+        if !self.admin_bypass
+            && let Some(rule) = &self.site_rule
+        {
+            // A governed row is decided by the group rule alone and an
+            // ungoverned one by the site rule alone, as the item check
+            // decides them.
+            let rule = match &self.group {
+                Some(group) => group.deciding_governed_rows(rule),
+                None => format!("({rule})"),
+            };
+            return format!(
+                "search_vector @@ to_tsquery('english', $1) \
+                 AND {rule} AND stage_id = ANY($2)"
+            );
+        }
         let site = self.site_predicate();
         let Some(group) = &self.group else {
             return site.to_string();
@@ -202,6 +227,7 @@ impl SearchVisibility {
             stage_ids: stage_ids.into(),
             own_unpublished_author: None,
             group: None,
+            site_rule: None,
         }
     }
 }

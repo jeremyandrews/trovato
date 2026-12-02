@@ -2519,25 +2519,24 @@ impl ItemService {
     /// never count a row the page does not show. `requested_stage_ids` is
     /// [`crate::routes::helpers::read_stages`]'s answer for the request.
     ///
-    /// Mirrors [`Self::check_access`]'s "view" rule for the rows search's SQL
-    /// can actually produce, with the simplification the docs state: a row
-    /// only a plugin's `tap_item_access` or an internal-visibility stage would
-    /// open is left out for everyone but an administrator (or the background
-    /// principal) — search decides once per request, before the query, and
-    /// never asks a plugin per candidate row.
+    /// Admits exactly what [`Self::check_access`] allows `viewer` to view on
+    /// those stages (B401), with one simplification: search decides once per
+    /// request, before the query, and never asks a plugin per candidate row,
+    /// so a row only a plugin's `tap_item_access` would open is left out
+    /// (and one a plugin denies is dropped by the per page check in
+    /// [`Self::filter_search_results`], which logs the drift).
     ///
-    /// - An administrator or the background principal bypasses every rule
-    ///   below, as [`Self::check_access`]'s own first step does: every status,
-    ///   on every requested stage.
-    /// - Otherwise, a requested stage of Internal visibility is dropped: only
-    ///   Public and Accessible stages (Live is always Public) reach the query,
-    ///   so an internal-stage item is never a search candidate.
-    /// - The viewer's own unpublished items are included only when they hold
-    ///   [`VIEW_OWN_UNPUBLISHED`], `view own content` or `view any content`,
-    ///   the generic grants `check_access`'s fallback reads for that case.
-    ///   A plugin `tap_item_access` can still deny one of them; the per-page
-    ///   check in [`Self::filter_search_results`] then drops it and logs the
-    ///   drift.
+    /// - An administrator or the background principal bypasses every rule,
+    ///   as the check's first step does: every status, on every requested
+    ///   stage.
+    /// - Anyone else gets the site rule, [`crate::access::sql::site_rule_sql`],
+    ///   built from the same table of role grants the check reads: a
+    ///   published item on a stage that is not Internal with `access
+    ///   content`, and whatever their role permissions grant on any stage,
+    ///   Internal ones included for a signed in viewer. Before B401 an
+    ///   Internal stage was dropped for every viewer but an administrator,
+    ///   even one `read_stages` had granted it to.
+    /// - Group rules (B298b) decide a governed row alone, as in the check.
     pub async fn search_visibility(
         &self,
         viewer: &UserContext,
@@ -2551,50 +2550,59 @@ impl ItemService {
                 stage_ids: requested_stage_ids.to_vec(),
                 own_unpublished_author: None,
                 group: None,
+                site_rule: None,
             };
         }
 
         // LIVE_STAGE_ID is always Public (`Stage::update` refuses to change
-        // it), so a request for Live alone never needs the lookup.
-        let stage_ids = if requested_stage_ids.iter().all(|id| *id == LIVE_STAGE_ID) {
-            requested_stage_ids.to_vec()
+        // it), so a request for Live alone never needs the lookup. The
+        // anonymous visitor is refused every Internal stage, so those are
+        // left out of their query altogether.
+        let (stage_ids, internal) = if requested_stage_ids.iter().all(|id| *id == LIVE_STAGE_ID) {
+            (requested_stage_ids.to_vec(), Vec::new())
         } else {
             match self.stage_view().await {
-                Ok(view) => requested_stage_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        view.stage(*id)
-                            .is_some_and(|s| s.visibility != StageVisibility::Internal)
-                    })
-                    .collect(),
+                Ok(view) => {
+                    let known: Vec<&Stage> = requested_stage_ids
+                        .iter()
+                        .filter_map(|id| view.stage(*id))
+                        .collect();
+                    let internal: Vec<Uuid> = known
+                        .iter()
+                        .filter(|s| s.visibility == StageVisibility::Internal)
+                        .map(|s| s.id)
+                        .collect();
+                    let stage_ids: Vec<Uuid> = known
+                        .iter()
+                        .filter(|s| viewer.authenticated || !internal.contains(&s.id))
+                        .map(|s| s.id)
+                        .collect();
+                    (stage_ids, internal)
+                }
                 Err(e) => {
                     warn!(error = %e, "stage lookup failed for search, restricting to Live");
-                    vec![LIVE_STAGE_ID]
+                    (vec![LIVE_STAGE_ID], Vec::new())
                 }
             }
         };
 
-        // Each of these makes `check_access` show a signed-in author their own
-        // unpublished item of any type (its step 5). A type-specific grant
-        // (`view own article`) is not read here: it would need the predicate
-        // to name types, so such an author finds their drafts by browsing.
-        let own_unpublished_author = (viewer.authenticated
-            && [VIEW_OWN_UNPUBLISHED, "view own content", "view any content"]
-                .iter()
-                .any(|p| viewer.has_permission(p)))
-        .then_some(viewer.id);
+        let site_rule = crate::access::sql::site_rule_sql(
+            &crate::access::ViewerFacts::of(viewer),
+            "view",
+            &internal,
+        );
 
         // Group rules (B298b) inside both statements, so a grouped item the
         // viewer may not see is neither shown nor counted, and one a group
-        // grants them unpublished is found.
+        // grants them is found.
         let group = self.listing_group_predicate(viewer, None).await;
 
         SearchVisibility {
             admin_bypass: false,
             stage_ids,
-            own_unpublished_author,
+            own_unpublished_author: None,
             group,
+            site_rule: Some(site_rule),
         }
     }
 
@@ -3479,17 +3487,25 @@ impl ItemService {
         Item::list_published(&self.inner.pool, limit, offset).await
     }
 
-    /// The recent published Live items listed to `viewer`, newest first:
-    /// what the MCP `trovato://recent-items` resource lists (B401). One of
-    /// the item listings the access agreement test checks against
+    /// The recent published Live items `viewer` may see, newest first: what
+    /// the MCP `trovato://recent-items` resource lists (B401). Group rules
+    /// are in the query, and the rows then go through the item check, since
+    /// this list is shown as it is. Before B401 it listed every published
+    /// Live item, a private group's included. One of the item listings the
+    /// access agreement test checks against
     /// [`crate::access::decide_item_access`].
     pub async fn recent_published_for(
         &self,
         viewer: &UserContext,
         limit: i64,
     ) -> Result<Vec<Item>> {
-        let _ = viewer;
-        self.list_published(limit, 0).await
+        let group = self.listing_group_predicate(viewer, None).await;
+        let items =
+            Item::list_published_in_groups(&self.inner.pool, group.as_ref(), limit, 0).await?;
+        let page_len = items.len();
+        Ok(self
+            .filter_page_for_view(items, viewer, "view", page_len)
+            .await)
     }
 
     /// List published items promoted to the front page.
