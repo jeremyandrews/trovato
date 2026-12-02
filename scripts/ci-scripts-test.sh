@@ -177,6 +177,7 @@ target 60
 shard 1200
 suite_tolerance 5
 drift 2
+shard4 1400
 suite 5000 | an older baseline
 suite 4000 | the baseline: the last line wins
 EOF
@@ -229,29 +230,32 @@ mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test
   cp "$1/pass-1.txt" "$1/pass-2.txt"
 }
 mkshard "$WORK/s/under" 700 300 true 20 10 1
-expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under"
+expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
 tb_has "shard: and the building" "of which 31 s running targets and 669 s building and linking"
 mkshard "$WORK/s/over" 900 400 true 20 10 1
-expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over"
-tb_has "shard: the failure names the file and the line" "writing \`shard <seconds>\` in .config/ci-budgets.txt"
+expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
+tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
 tb_has "shard: the failure lists the most expensive targets" "40.0 s  trovato-kernel::a_test"
+expect "shard: shard 4 is held to its own shard4 line" 0 tb shard "$WORK/s/over" 4
+tb_has "shard: and says so" "against shard 4's 1400 s budget"
+expect "shard: a shard number is required" 1 tb shard "$WORK/s/over"
 mkshard "$WORK/s/cold" 900 400 false 20 10 1
-expect "shard: 1300 s with no exact cache is reported, not failed" 0 tb shard "$WORK/s/cold"
+expect "shard: 1300 s with no exact cache is reported, not failed" 0 tb shard "$WORK/s/cold" 1
 tb_has "shard: and says why" "restored no exact cache"
 mkdir -p "$WORK/s/nested/ci-timings"
 mkshard "$WORK/s/nested/ci-timings" 900 400 true 20 10 1
-expect "shard: an artifact that kept target/'s layout is read too" 1 tb shard "$WORK/s/nested"
+expect "shard: an artifact that kept target/'s layout is read too" 1 tb shard "$WORK/s/nested" 1
 mkshard "$WORK/s/notime" 700 300 true 20 10 1; rm "$WORK/s/notime/pass-2.time"
-expect "shard: a missing pass time fails" 1 tb shard "$WORK/s/notime"
+expect "shard: a missing pass time fails" 1 tb shard "$WORK/s/notime" 1
 mkshard "$WORK/s/emptytime" 700 300 true 20 10 1; : > "$WORK/s/emptytime/pass-1.time"
-expect "shard: an empty pass time fails" 1 tb shard "$WORK/s/emptytime"
+expect "shard: an empty pass time fails" 1 tb shard "$WORK/s/emptytime" 1
 mkshard "$WORK/s/junk" 700 300 true 20 10 1; echo soon > "$WORK/s/junk/pass-1.time"
-expect "shard: a pass time that is not a number fails" 1 tb shard "$WORK/s/junk"
+expect "shard: a pass time that is not a number fails" 1 tb shard "$WORK/s/junk" 1
 mkshard "$WORK/s/nocache" 900 400 true 20 10 1; rm "$WORK/s/nocache/cache-hit.txt"
-expect "shard: over budget with no cache report fails" 1 tb shard "$WORK/s/nocache"
+expect "shard: over budget with no cache report fails" 1 tb shard "$WORK/s/nocache" 1
 mkshard "$WORK/s/nopass" 700 300 true 20 10 1; rm "$WORK/s/nopass/pass-2.txt"
-expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass"
+expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
 
 # Weights drift, over every shard.
 mkshard "$WORK/d/1" 700 300 true 20 10 1
@@ -302,7 +306,8 @@ printf 'shard 1200\n' > "$WORK/notarget.txt"
 expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
 
 expect "summary: a table of the shards and the suite" 0 tb summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
-tb_has "summary: a shard's row" "| 4 | 1210 s | 1200 s | 101% | no |"
+tb_has "summary: a shard's row" "| 3 | 1000 s | 1200 s | 83% | yes |"
+tb_has "summary: shard 4's row, against its own line" "| 4 | 1210 s | 1400 s | 86% | no |"
 tb_has "summary: the suite's row" "| All | 4210 s | baseline 4000 s, fails over 4200 s | +5.2% against the baseline | |"
 expect "summary: a missing shard fails" 1 tb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 

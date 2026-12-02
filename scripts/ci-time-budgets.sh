@@ -10,9 +10,10 @@
 #       Each integration target's tests, their own times over both passes
 #       added together, held to the `target` budget, or to twice its
 #       `@target` line in .config/slow-tests.txt.
-#   ./scripts/ci-time-budgets.sh shard <dir>
+#   ./scripts/ci-time-budgets.sh shard <dir> <shard number>
 #       One shard's own work: both integration passes, the first of which
-#       builds and links its test binaries, held to the `shard` budget, with
+#       builds and links its test binaries, held to its `shard<N>` budget,
+#       or `shard` when it has none, with
 #       the shard's ten most expensive targets. Reported, not failed, when
 #       the shard restored no exact cache.
 #   ./scripts/ci-time-budgets.sh drift <dir>...
@@ -58,6 +59,15 @@ budget() {
     '' | *[!0-9.]*) die "no numeric \`$1\` line in .config/ci-budgets.txt" ;;
   esac
   echo "$v"
+}
+
+# shard_budget <N>: shard N's own `shard<N>` line, else `shard`.
+shard_budget() {
+  if [ -r "$BUDGETS" ] && awk -v k="shard$1" '{ sub(/#.*/, "") } $1 == k { f = 1 } END { exit !f }' "$BUDGETS"; then
+    budget "shard$1"
+  else
+    budget shard
+  fi
 }
 
 # need <file>...: fail on a report that is missing or empty.
@@ -152,16 +162,16 @@ cmd_target() {
 }
 
 cmd_shard() {
-  [ "$#" -eq 1 ] || die "usage: $0 shard <dir>"
+  [ "$#" -eq 2 ] || die "usage: $0 shard <dir> <shard number>"
   local d limit p1 p2 total tests1 build
   d=$(dir "$1")
-  limit=$(budget shard)
+  limit=$(shard_budget "$2")
   p1=$(seconds "$d/pass-1.time"); p2=$(seconds "$d/pass-2.time")
   total=$(work "$d")
   need "$d/pass-1.txt" "$d/pass-2.txt"
   tests1=$(awk '{ s += $2 } END { printf "%.0f", s }' "$d/pass-1.txt")
   build=$(awk -v a="$p1" -v b="$tests1" 'BEGIN { printf "%.0f", a - b }')
-  echo "this shard's own work: ${total} s against the ${limit} s shard budget (.config/ci-budgets.txt)"
+  echo "this shard's own work: ${total} s against shard $2's ${limit} s budget (.config/ci-budgets.txt)"
   echo "  pass 1: ${p1} s, of which ${tests1} s running targets and ${build} s building and linking"
   echo "  pass 2: ${p2} s"
   echo "its ten most expensive targets, both passes:"
@@ -170,7 +180,7 @@ cmd_shard() {
     echo "inside the shard budget."
     return
   fi
-  local msg="this shard spent ${total} s in its integration passes, over the ${limit} s shard budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, refresh their weights in .config/ci-test-weights.txt (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
+  local msg="this shard spent ${total} s in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, refresh their weights in .config/ci-test-weights.txt (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
   if ! cache_hit "$d"; then
     echo "::warning::$msg. Not failed: this shard restored no exact cache, so its build is not comparable."
     return
@@ -254,9 +264,9 @@ cmd_suite() {
 }
 
 cmd_summary() {
-  [ "$#" -gt 0 ] || die "usage: $0 summary <dir>..."
+  [ "$#" -gt 0 ] || die "usage: $0 summary <dir>... (shard 1 first)"
   local limit base tol total=0 d w n=0 hit
-  limit=$(budget shard); base=$(baseline); tol=$(budget suite_tolerance)
+  base=$(baseline); tol=$(budget suite_tolerance)
   echo "### Test shard time budgets"
   echo
   echo "Each shard's two integration passes (building, linking and running its targets), from \`.config/ci-budgets.txt\`."
@@ -265,6 +275,7 @@ cmd_summary() {
   echo "| --- | --- | --- | --- | --- |"
   for d in "$@"; do
     n=$((n + 1))
+    limit=$(shard_budget "$n")
     d=$(dir "$d")
     w=$(work "$d")
     total=$((total + w))

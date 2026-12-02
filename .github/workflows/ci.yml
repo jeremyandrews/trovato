@@ -616,8 +616,8 @@ jobs:
         run: ./scripts/ci-time-budgets.sh target target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
 
       # The per shard budget: this shard's two integration passes, building
-      # and linking included, against `shard` in .config/ci-budgets.txt, with
-      # its ten most expensive targets. A shard that restored no exact cache
+      # and linking included, against `shard` (or `shard4`) in .config/ci-budgets.txt,
+      # with its ten most expensive targets. A shard that restored no exact cache
       # builds its dependencies too, so it is reported, not failed. The cache
       # result is written here, into the timings the artifact keeps, for the
       # Test time budgets job.
@@ -625,7 +625,7 @@ jobs:
         if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
         run: |
           echo "${{ steps.cache.outputs.cache-hit || 'false' }}" > target/ci-timings/cache-hit.txt
-          ./scripts/ci-time-budgets.sh shard target/ci-timings
+          ./scripts/ci-time-budgets.sh shard target/ci-timings ${{ matrix.shard }}
 
       # The measured times, kept so the partition in .config/ci-test-weights.txt
       # can be refreshed from real runs (docs/testing-ci.md says how).

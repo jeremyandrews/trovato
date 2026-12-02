@@ -24,13 +24,23 @@ target 150
 # One Test shard's own work, in seconds: the first integration pass
 # (building and linking its test binaries, then running them) plus the
 # second, as scripts/ci-test-shard.sh timed them. Not the job's wall clock,
-# which adds the runner, the cache restore and the unit step. The warm shards
-# above measured 566 to 1090 s; the B396 "before" runs 46713247133 and
-# 46720291922 measured 1469 and 1392 s on shard 4, which finished last in
-# 27 minutes both times. 1200 s leaves the setup and the unit step ten minutes
-# before the 30 minute cancel. Raise it only with the job's `timeout-minutes`
-# and the budget table in docs/testing-ci.md, and say why here.
+# which adds the runner, the cache restore and the unit step. `shard` is the
+# budget of every shard without its own `shard<N>` line. The warm shards 1
+# to 3 above measured 566 to 997 s. 1200 s leaves the setup and the unit
+# step (up to five minutes) ten minutes before the 30 minute cancel. Raise a
+# budget only with the job's `timeout-minutes` and the budget table in
+# docs/testing-ci.md, and say why here.
 shard 1200
+
+# Shard 4 runs no unit step, so its first pass also builds the kernel
+# library and the test fixture, which shards 1 to 3 build in their unit
+# step (the `@shard4` line of .config/ci-test-weights.txt): 318 to 520 s of
+# building against 176 to 341 s on the others. Warm, it measured 717 to
+# 1090 s above, and about 1145 s in B425's own run 46920724243 (1175 s with
+# that run's three 20 s throwaway tests). The B396 "before" runs 46713247133
+# and 46720291922 measured 1469 and 1392 s on it, and it finished last in
+# 27 minutes both times.
+shard4 1300
 
 # How far the suite total may rise over the baseline below before a pull
 # request fails, in percent.

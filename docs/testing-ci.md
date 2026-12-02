@@ -173,7 +173,7 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
 | One target's test time, both passes | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes | 1200 s | the same |
+| A shard's integration passes | 1200 s; shard 4, which builds the kernel library in its first pass, 1300 s | the same |
 | The suite's integration passes | 5% over the last `suite` baseline | the same |
 | A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
@@ -273,7 +273,7 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 | Gate | Where it runs | Budget | Fails when |
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times over both passes added up, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
-| Shard | each Test shard, step *Shard time budget* | `shard 1200` | the shard's two integration passes, building and linking included, take more than 1200 s; it prints the shard's ten most expensive targets |
+| Shard | each Test shard, step *Shard time budget* | `shard 1200`, `shard4 1300` | the shard's two integration passes, building and linking included, take more than its budget; it prints the shard's ten most expensive targets |
 | Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' passes add up to more than 5% over the baseline |
 
@@ -295,7 +295,10 @@ How each one measures:
   `scripts/ci-test-shard.sh` writes (`PASS_TIME_FILE`): the first pass
   builds and links the shard's test binaries and runs them, the second runs
   them again. Setup, the cache restore and the unit step are left out; they
-  vary with the runner, not with the tests. A shard that restored no exact
+  vary with the runner, not with the tests. Shard 4 has a budget of its own
+  (`shard4`): with no unit step, its first pass builds the kernel library
+  and the test fixture, which the other shards build before theirs. A shard
+  that restored no exact
   cache (`cache-hit.txt`, rust-cache's output) builds its dependencies too,
   so it is reported, not failed.
 - **Weights drift** and **Suite ratchet** need every shard, so they run in
@@ -327,13 +330,13 @@ ways out, and a reviewer sees which one was taken:
    `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
    a new last line in `.config/ci-budgets.txt`: `suite <seconds> | <date and
    run>: <why the added time is worth it>`. A pull request that made the
-   suite faster may add a lower one. The `shard` budget moves only with the
+   suite faster may add a lower one. The `shard` budgets move only with the
    Test job's `timeout-minutes` and the table above.
 
 The first baselines (2026-12-02), from the warm runs after B396 listed in the
 budgets file: the target with the most test time off the allowlist measured
 130.4 s (`redis_stuck_test`, steady at 120 to 130 s); shards took
-566 to 1090 s; the suite 2817 to 3679 s, so the baseline is 3700 s, the
+566 to 997 s (shard 4, 717 to 1090 s); the suite 2817 to 3679 s, so the baseline is 3700 s, the
 slowest run rounded up, since runner speed alone moves the total by about
 ten percent. Against the B396 "before" runs 46713247133 and 46720291922 the
 shard gate fails shard 4 (1469 and 1392 s).
