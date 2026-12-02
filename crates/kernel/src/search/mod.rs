@@ -165,8 +165,13 @@ impl SearchVisibility {
     /// needs it). Three fixed strings, so Postgres plans each shape on its
     /// own instead of one plan with an `OR` that never prunes.
     fn predicate(&self) -> String {
+        // A site rule that says "published" and nothing else is the status
+        // rule below, which keeps its fixed statement and its plan.
         if !self.admin_bypass
-            && let Some(rule) = &self.site_rule
+            && let Some(rule) = self
+                .site_rule
+                .as_ref()
+                .filter(|r| r.as_str() != crate::access::sql::PUBLISHED_ONLY)
         {
             // A governed row is decided by the group rule alone and an
             // ungoverned one by the site rule alone, as the item check

@@ -76,6 +76,11 @@ impl Params {
     }
 }
 
+/// What [`site_rule_sql`] gives a viewer whose only grant is `access
+/// content`, on stages none of which is Internal: published items, the
+/// status rule listings used before B401.
+pub const PUBLISHED_ONLY: &str = "(item.status = 1)";
+
 /// The site rule for `viewer` and `op` over the `item` row, rendered as one
 /// SQL expression with its values inlined and escaped by the query builder.
 /// `internal_stages` names every Internal stage the rows may be on.
@@ -173,7 +178,7 @@ mod tests {
     fn access_content_alone_is_the_published_rule() {
         assert_eq!(
             site_rule_sql(&viewer(false, &["access content"]), "view", &[]),
-            "(item.status = 1)"
+            PUBLISHED_ONLY
         );
     }
 
