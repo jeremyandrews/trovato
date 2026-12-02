@@ -79,20 +79,40 @@ which deduplicates conferences by `field_source_id` precisely because a job may
 be delivered more than once. Use upserts / natural keys / dedup guards; never
 assume a job body runs exactly once.
 
-### What counts as success vs. failure
+### Telling the queue why
 
-- **Success**: `tap_queue_worker` returns (any value). The job is deleted.
-  Returning an error-shaped body such as `{"status":"error"}` is still a
-  *successful dispatch* — the job is consumed, not retried. (This matches how
-  the reference importer's error returns behave.)
-- **Failure**: the worker **traps** (panics, exhausts its epoch/fuel budget, or
-  returns an error-length result). The kernel records a failed attempt.
+A worker exported with `#[plugin_tap_result]` can return an error string.
+Use `QueueError::retry(reason)` for a temporary failure and
+`QueueError::permanent(reason)` when another attempt cannot help.
+If a retry reason matches the permanent JSON form, the helper prefixes it with `retry: ` to keep the job retryable.
 
-To make a job retry, fail loudly (trap); to consume it, return.
+```rust
+use trovato_sdk::{QueueError, plugin_tap_result};
+use serde_json::Value;
+
+#[plugin_tap_result]
+fn tap_queue_worker(job: Value) -> Result<(), String> {
+    match deliver(&job) {
+        Ok(()) => Ok(()),
+        Err(410) => Err(QueueError::permanent("subscription is gone")),
+        Err(status) => Err(QueueError::retry(format!("upstream said {status}"))),
+    }
+}
+```
+
+| Worker outcome | Queue action |
+| --- | --- |
+| Plain return (including `{"status":"error"}`) or `Ok` | Delete the job. |
+| Trap or ordinary `Err` | Store the trap message or error string and retry with backoff. |
+| `Err` containing `{"permanent":true,"reason":"..."}` | Dead letter immediately with the supplied reason. |
+| Worker exceeds its CPU budget or wall clock ceiling | Dead letter immediately with the kernel diagnostic. |
+
+The operator sees up to 1024 bytes of the reason, truncated at a character
+boundary. The kernel replaces control characters except newline and tab.
 
 ## Retry, backoff, and dead-lettering
 
-On a failed attempt the job is rescheduled with **exponential backoff**
+On a retryable failure the job is rescheduled with **exponential backoff**
 (`60s * 2^(attempts-1)`, capped at 1 hour). Once `attempts` reaches
 `max_attempts` (default 5) the job is moved to the **dead-letter** tier
 (`status = 'dead'`) with its last error preserved. Consequences:
