@@ -21,6 +21,12 @@
 //! Written before the rule source, and not edited by the steps that
 //! implement it.
 //!
+//! Unfrozen once, approved by the repository owner on 2026-12-02 for
+//! "[B423] Group members must be real users; agreement leftover check covers
+//! the matrix", for exactly two edits: the leftover test's member is a real
+//! user, and the matrix's cleanup reports its failures and checks that no row
+//! the matrix created is left behind.
+//!
 //! Requires Postgres + Redis (the shared `TestApp`).
 
 mod common;
@@ -619,7 +625,7 @@ fn group_agreement_fixture_leaves_nothing() {
             .await
             .expect("create group")
             .id;
-        let member = Uuid::now_v7();
+        let member = real_user(app).await;
         groups
             .add_member(g, member, MemberState::Active)
             .await
