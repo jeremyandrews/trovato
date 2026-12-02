@@ -89,10 +89,10 @@ and are never consulted, so a value the new type refuses fails the import
 naming the field, and a type that does not exist fails it too. A type change
 counts as a change even when every other value matches. The revision `log`
 defaults to `Type changed from A to B`. The old revisions stay as they were,
-under the item. The item keeps its id, author, dates, comments, translations,
+under the item. The item keeps its id, author, dates, comments,
 URL aliases and redirects: an alias is never rewritten by a type change, so
 old URLs keep working. File references are synced to the new fields as for
-any change. The change is written by `ItemService::change_type_in`, inside the
+any change. A change that involves a group type, or moves content of a group, is refused. The change is written by `ItemService::change_type_in`, inside the
 import's transaction.
 
 `comment_mode` is the item's own override of its content type's comment

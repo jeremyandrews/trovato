@@ -243,3 +243,46 @@ fn an_import_changes_an_items_type_as_a_new_revision() {
         assert_eq!(again.changes(), 0, "{:?}", again.counts);
     });
 }
+
+/// Two types with the same fields: a record that differs only in its type is
+/// still a change, and an explicit `log` wins over the default.
+#[test]
+fn a_type_change_alone_is_a_change() {
+    run_test(async {
+        let app = shared_app().await;
+        let writer = author(app).await;
+        let fields = json!([{ "field_name": "field_a", "field_type": { "Text": { "max_length": null } },
+                              "label": "A", "required": false }]);
+        let type_a = content_type(app, fields.clone()).await;
+        let type_b = content_type(app, fields).await;
+        let item = Uuid::now_v7();
+        forget(app, "item", vec![item], "id");
+        let first = vec![item_line(
+            item,
+            writer,
+            &type_a,
+            json!({ "field_a": "same" }),
+        )];
+        run(app, &first).await.expect("first import");
+
+        let mut second = vec![item_line(
+            item,
+            writer,
+            &type_b,
+            json!({ "field_a": "same" }),
+        )];
+        second[0]["log"] = json!("Reclassified by the migration");
+        let report = run(app, &second).await.expect("type change");
+        assert_eq!(report.of("item").updated, 1, "{:?}", report.counts);
+        let logs: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT log FROM item_revision WHERE item_id = $1 ORDER BY created, id",
+        )
+        .bind(item)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[1].as_deref(), Some("Reclassified by the migration"));
+        assert_eq!(run(app, &second).await.unwrap().changes(), 0);
+    });
+}

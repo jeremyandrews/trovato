@@ -1114,7 +1114,8 @@ impl ItemService {
     /// gather filters read the type at request time.
     ///
     /// Refused when `to` is not a content type, or the item is no longer
-    /// stored as `from`.
+    /// stored as `from`, or when either type is a group type or the item is
+    /// content of a group (groups key on the type; left for a follow up).
     pub(crate) async fn change_type_in(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1124,6 +1125,27 @@ impl ItemService {
     ) -> Result<()> {
         if !crate::models::ItemType::exists(&self.inner.pool, to).await? {
             anyhow::bail!("content type '{to}' does not exist");
+        }
+        // Groups key on the type: a group is an item of a group type, and a
+        // group allows only certain content types. Nothing here reconciles
+        // that, so refuse rather than leave a group's rows pointing at an
+        // item the group's rules do not allow.
+        let grouped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM group_type WHERE machine_name IN ($2, $3)) \
+             OR EXISTS(SELECT 1 FROM group_relationship \
+                       WHERE kind = 'content' AND target_type = 'item' AND target_id = $1)",
+        )
+        .bind(id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut **tx)
+        .await
+        .context("failed to check the item's groups")?;
+        if grouped {
+            anyhow::bail!(
+                "item {id} cannot change type from '{from}' to '{to}': a group type is \
+                 involved, or the item is content of a group"
+            );
         }
         let result = sqlx::query("UPDATE item SET type = $3 WHERE id = $1 AND type = $2")
             .bind(id)
