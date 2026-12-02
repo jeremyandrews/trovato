@@ -19,6 +19,7 @@ pub use rules::{
     BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupPredicate, GroupRules,
     GroupTypeSet, bypasses,
 };
+pub(crate) use service::GroupSeed;
 pub use service::{GroupError, GroupService, GroupStats};
 pub use types::{
     GROUP_PERMISSIONS, GroupContentType, GroupRole, GroupType, GroupTypeError, GroupVisibility,

@@ -650,3 +650,376 @@ fn fifty_grouped_items_cost_the_same_queries_as_fifty_ungrouped() {
         assert_eq!(queries_g, queries_u);
     });
 }
+
+/// What a test needs from the access count scan Gather runs: the statement
+/// and how many rows it returned.
+#[derive(Default)]
+struct ScanRows(std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>);
+
+struct ScanVisitor {
+    statement: String,
+    rows: u64,
+}
+
+impl tracing::field::Visit for ScanVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "db.statement" {
+            self.statement = value.to_string();
+        }
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "rows_returned" {
+            self.rows = value;
+        }
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "db.statement" {
+            self.statement = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ScanRows {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut v = ScanVisitor {
+            statement: String::new(),
+            rows: 0,
+        };
+        event.record(&mut v);
+        self.0.lock().unwrap().push((v.statement, v.rows));
+    }
+}
+
+#[test]
+fn gather_never_fetches_a_grouped_row_the_viewer_may_not_see() {
+    run_test(async {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let app = shared_app().await;
+        let n = names("scan");
+        let _users = setup(app, &n).await;
+        let groups = app.state.groups();
+        groups.save_type(&private_type(&n)).await.expect("type");
+        let creator = UserContext::administrator(Uuid::nil(), vec![]);
+        let g = groups
+            .create_group(&n.group, &format!("{} team", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        let mut loose = BTreeSet::new();
+        for i in 0..4 {
+            let id = make_item(app, &n.doc, format!("{} hidden {i}", n.marker), 1).await;
+            groups.add_content(g, id).await.expect("add");
+        }
+        for i in 0..3 {
+            loose.insert(make_item(app, &n.doc, format!("{} loose {i}", n.marker), 1).await);
+        }
+
+        let outsider = ctx(Uuid::now_v7(), &["access content"]);
+        // Warm the caches first, so the scan below is the only one counted.
+        assert_eq!(
+            gather_ids(app, &outsider, Some(&n.doc), &n.marker, 10).await,
+            loose
+        );
+        common::scoped_subscribers_see_every_callsite();
+        let seen = ScanRows::default();
+        let events = seen.0.clone();
+        let subscriber = tracing_subscriber::registry().with(seen);
+        let got = gather_ids(app, &outsider, Some(&n.doc), &n.marker, 10)
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(got, loose, "the outsider sees the three loose items");
+        let events = events.lock().unwrap();
+        let scans: Vec<u64> = events
+            .iter()
+            .filter(|(sql, _)| sql.contains("jsonb_build_object('id'"))
+            .map(|(_, rows)| *rows)
+            .collect();
+        // The access count scan reads every candidate the query returns: with
+        // the group rule in its SQL, the four hidden items are never among
+        // them, so the post fetch pass drops nothing for group reasons.
+        assert_eq!(scans, vec![3], "one scan, returning only the visible rows");
+    });
+}
+
+#[test]
+fn an_anonymous_visitor_a_group_grants_drafts_sees_them_in_gather_too() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("anon");
+        let _users = setup(app, &n).await;
+        let groups = app.state.groups();
+        let mut t = GroupType::new(&n.group, "Open club", GroupVisibility::Public);
+        t.content_types = vec![GroupContentType {
+            item_type: n.doc.clone(),
+            cardinality: 1,
+        }];
+        t.roles = vec![role(
+            "visitor",
+            RoleScope::Outsider,
+            &[ANON],
+            &["view group", "view content", "view unpublished content"],
+        )];
+        groups.save_type(&t).await.expect("type");
+        let creator = UserContext::administrator(Uuid::nil(), vec![]);
+        let g = groups
+            .create_group(&n.group, &format!("{} club", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        let draft = make_item(app, &n.doc, format!("{} grouped draft", n.marker), 0).await;
+        groups.add_content(g, draft).await.expect("add");
+        // An ungrouped draft stays hidden: site access decides it.
+        make_item(app, &n.doc, format!("{} loose draft", n.marker), 0).await;
+        let published = make_item(app, &n.doc, format!("{} loose", n.marker), 1).await;
+
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec!["access content".to_string()];
+        let item = Item::find_by_id(&app.db, draft).await.unwrap().unwrap();
+        assert!(
+            app.state
+                .items()
+                .check_access(&item, "view", &anonymous)
+                .await
+                .unwrap(),
+            "the item check allows the grouped draft"
+        );
+        let got = gather_ids(app, &anonymous, Some(&n.doc), &n.marker, 10).await;
+        assert_eq!(
+            got,
+            [draft, published].into_iter().collect(),
+            "Gather shows what the item check allows"
+        );
+    });
+}
+
+/// Write `t`'s config straight to storage, past `save_type`'s checks, as an
+/// older or hand edited row would hold it, and reload the copy.
+async fn store_raw(app: &common::TestApp, t: &GroupType) {
+    let mut config = serde_json::to_value(t).unwrap();
+    let obj = config.as_object_mut().unwrap();
+    obj.remove("machine_name");
+    obj.remove("label");
+    sqlx::query("UPDATE group_type SET config = $2 WHERE machine_name = $1")
+        .bind(&t.machine_name)
+        .bind(&config)
+        .execute(&app.db)
+        .await
+        .expect("store config");
+    app.state
+        .items()
+        .group_rules()
+        .reload()
+        .await
+        .expect("reload");
+}
+
+fn with_editor(n: &Names) -> GroupType {
+    let mut t = private_type(n);
+    t.roles.push(role(
+        "editor",
+        RoleScope::Individual,
+        &[],
+        &["view content"],
+    ));
+    t.creator_roles = vec!["editor".to_string()];
+    t
+}
+
+#[test]
+fn a_group_whose_creator_membership_fails_is_not_created() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("atom");
+        let users = setup(app, &n).await;
+        let groups = app.state.groups();
+        let mut t = with_editor(&n);
+        groups.save_type(&t).await.expect("type");
+        // A creator role too long for its column: the membership write fails.
+        let long = format!("e{}", "x".repeat(70));
+        t.roles.push(role(&long, RoleScope::Individual, &[], &[]));
+        t.creator_roles = vec![long];
+        store_raw(app, &t).await;
+
+        let (creator, _) = user(app, &users, "b298-atom", &["access content"]).await;
+        let creator = UserContext::administrator(creator, vec![]).with_roles(vec![AUTH.into()]);
+        let title = format!("{} failed group", n.marker);
+        assert!(
+            groups
+                .create_group(&n.group, &title, 1, &creator)
+                .await
+                .is_err()
+        );
+        let left: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM item WHERE title = $1) \
+             + (SELECT COUNT(*) FROM item_revision WHERE title = $1)",
+        )
+        .bind(&title)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "the item went with the failed membership");
+    });
+}
+
+#[test]
+fn a_creator_role_stored_twice_is_assigned_once() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("dup");
+        let users = setup(app, &n).await;
+        let groups = app.state.groups();
+        let mut t = with_editor(&n);
+        groups.save_type(&t).await.expect("type");
+        t.creator_roles = vec!["editor".to_string(), "editor".to_string()];
+        assert!(
+            groups.save_type(&t).await.is_err(),
+            "saving it twice is refused"
+        );
+        store_raw(app, &t).await;
+
+        let (id, _) = user(app, &users, "b298-dup", &["access content"]).await;
+        let creator = UserContext::administrator(id, vec![]).with_roles(vec![AUTH.into()]);
+        let g = groups
+            .create_group(&n.group, &format!("{} team", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        assert_eq!(
+            groups.individual_roles(g, id).await.unwrap(),
+            vec!["editor"]
+        );
+    });
+}
+
+#[test]
+fn counts_follow_every_change_and_a_deleted_pending_user_moves_last_activity() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("stat");
+        let users = setup(app, &n).await;
+        let groups = app.state.groups();
+        groups.save_type(&private_type(&n)).await.expect("type");
+        let (owner, _) = user(app, &users, "b298-stat-o", &["access content"]).await;
+        let creator = UserContext::administrator(owner, vec![]).with_roles(vec![AUTH.into()]);
+        let g = groups
+            .create_group(&n.group, &format!("{} team", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        let (a, _) = user(app, &users, "b298-stat-a", &["access content"]).await;
+        let (b, _) = user(app, &users, "b298-stat-b", &["access content"]).await;
+        let doc = make_item(app, &n.doc, format!("{} doc", n.marker), 1).await;
+
+        let counts = || async {
+            let s = groups.stats(g).await.unwrap().unwrap();
+            let truth: (i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*) FILTER (WHERE kind = 'member' AND state = 'active'), \
+                        COUNT(*) FILTER (WHERE kind = 'content') \
+                 FROM group_relationship WHERE group_id = $1",
+            )
+            .bind(g)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                (i64::from(s.member_count), i64::from(s.content_count)),
+                truth,
+                "the counts match the relationships"
+            );
+            (s.member_count, s.content_count, s.last_activity)
+        };
+        assert_eq!(counts().await.0, 1, "the creator");
+        groups.add_member(g, a, MemberState::Active).await.unwrap();
+        groups.add_member(g, b, MemberState::Pending).await.unwrap();
+        assert_eq!(counts().await.0, 2);
+        groups.add_member(g, b, MemberState::Active).await.unwrap();
+        assert_eq!(counts().await.0, 3);
+        groups.add_member(g, b, MemberState::Invited).await.unwrap();
+        assert_eq!(counts().await.0, 2);
+        groups.add_content(g, doc).await.unwrap();
+        assert_eq!(counts().await.1, 1);
+        groups.remove_member(g, a).await.unwrap();
+        assert_eq!(counts().await.0, 1);
+
+        // Deleting the invited user's account: the count stays, the last
+        // activity moves.
+        sqlx::query("UPDATE group_stats SET last_activity = 0 WHERE group_id = $1")
+            .bind(g)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(b)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let (members, content, last) = counts().await;
+        assert_eq!((members, content), (1, 1));
+        assert!(last > 0, "the deleted invited user's leaving is activity");
+        groups.remove_content(g, doc).await.unwrap();
+        assert_eq!(counts().await.1, 0);
+    });
+}
+
+#[test]
+fn a_content_type_dropped_while_an_item_is_being_added_refuses_the_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("race");
+        let _users = setup(app, &n).await;
+        let groups = app.state.groups();
+        let t = private_type(&n);
+        groups.save_type(&t).await.expect("type");
+        let creator = UserContext::administrator(Uuid::nil(), vec![]);
+        let g = groups
+            .create_group(&n.group, &format!("{} team", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        let doc = make_item(app, &n.doc, format!("{} doc", n.marker), 1).await;
+
+        // A type edit in flight: it holds the stored type and drops the
+        // content type, as `save_type` does inside its transaction.
+        let mut edit = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM group_type WHERE machine_name = $1 FOR UPDATE")
+            .bind(&n.group)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+        let mut dropped = t.clone();
+        dropped.content_types.clear();
+        let mut config = serde_json::to_value(&dropped).unwrap();
+        config.as_object_mut().unwrap().remove("machine_name");
+        config.as_object_mut().unwrap().remove("label");
+        sqlx::query("UPDATE group_type SET config = $2 WHERE machine_name = $1")
+            .bind(&n.group)
+            .bind(&config)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+
+        // The addition starts while the edit is open, from a copy of the
+        // types that still lists the content type.
+        let add = tokio::spawn(async move { app.state.groups().add_content(g, doc).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        edit.commit().await.unwrap();
+        let added = add.await.unwrap();
+        let err = added.expect_err("the item's type is no longer listed");
+        assert!(matches!(
+            err.downcast_ref::<GroupError>(),
+            Some(GroupError::ContentTypeNotAllowed { .. })
+        ));
+        assert!(groups.groups_of_item(doc).await.unwrap().is_empty());
+        // Put the stored type back as this server's copy holds it.
+        groups.save_type(&dropped).await.expect("save the edit");
+    });
+}

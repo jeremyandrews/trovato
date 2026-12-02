@@ -1963,22 +1963,40 @@ impl GatherService {
         .fetch_all(&mut **tx)
         .await
         .context("failed to execute access count query")?;
-        // One batch check: the group facts for every candidate come from one
-        // query (B298a), not one per row.
-        let candidate_items: Vec<Option<crate::models::Item>> = candidates
-            .iter()
-            .map(access::access_item_from_row)
-            .collect();
-        let groups = items.group_prefetch(&candidate_items, "view", viewer).await;
+        // When group rules can apply, one batch check: the group facts for
+        // every candidate come from one query on this transaction (B298a),
+        // not one per row. Otherwise each candidate is checked as it is
+        // read, holding one reconstructed row at a time, as before groups.
+        let group_aware = items.groups_may_apply(viewer).await;
         let mut visible_positions: Vec<u64> = Vec::new();
-        for (position, item) in candidate_items.iter().enumerate() {
-            if let Some(item) = item
-                && items
-                    .check_access_prefetched(item, "view", viewer, &groups)
-                    .await
-                    .unwrap_or(false)
-            {
-                visible_positions.push(position as u64);
+        if group_aware {
+            let candidate_items: Vec<Option<crate::models::Item>> = candidates
+                .iter()
+                .map(access::access_item_from_row)
+                .collect();
+            let groups = items
+                .group_prefetch(tx, &candidate_items, "view", viewer)
+                .await;
+            for (position, item) in candidate_items.iter().enumerate() {
+                if let Some(item) = item
+                    && items
+                        .check_access_prefetched(item, "view", viewer, &groups)
+                        .await
+                        .unwrap_or(false)
+                {
+                    visible_positions.push(position as u64);
+                }
+            }
+        } else {
+            for (position, row) in candidates.iter().enumerate() {
+                if let Some(item) = access::access_item_from_row(row)
+                    && items
+                        .check_access(&item, "view", viewer)
+                        .await
+                        .unwrap_or(false)
+                {
+                    visible_positions.push(position as u64);
+                }
             }
         }
         let visible_total = visible_positions.len() as u64;
@@ -2014,20 +2032,36 @@ impl GatherService {
             // (deny). The authoritative check_access catches plugin denies,
             // the authenticated role tier the SQL predicate omits, and group
             // rules again, as defence in depth.
-            let batch_items: Vec<Option<crate::models::Item>> =
-                batch.iter().map(access::access_item_from_row).collect();
-            let groups = items.group_prefetch(&batch_items, "view", viewer).await;
-            for (row, item) in batch.into_iter().zip(&batch_items) {
-                if visible.len() >= page_size {
-                    break;
+            if group_aware {
+                let batch_items: Vec<Option<crate::models::Item>> =
+                    batch.iter().map(access::access_item_from_row).collect();
+                let groups = items.group_prefetch(tx, &batch_items, "view", viewer).await;
+                for (row, item) in batch.into_iter().zip(&batch_items) {
+                    if visible.len() >= page_size {
+                        break;
+                    }
+                    if let Some(item) = item
+                        && items
+                            .check_access_prefetched(item, "view", viewer, &groups)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        visible.push(row);
+                    }
                 }
-                if let Some(item) = item
-                    && items
-                        .check_access_prefetched(item, "view", viewer, &groups)
-                        .await
-                        .unwrap_or(false)
-                {
-                    visible.push(row);
+            } else {
+                for row in batch {
+                    if visible.len() >= page_size {
+                        break;
+                    }
+                    if let Some(item) = access::access_item_from_row(&row)
+                        && items
+                            .check_access(&item, "view", viewer)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        visible.push(row);
+                    }
                 }
             }
 
