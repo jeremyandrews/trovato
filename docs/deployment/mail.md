@@ -163,7 +163,7 @@ nothing replaces a hard bounce or an address added by hand.
 
 ## The mail log pages
 
-Under **System** in the admin menu:
+Under **Reports** in the admin menu:
 
 - **Mail log**, `/admin/reports/mail` (`administer site`): every message on
   the network, newest first, filtered by status, kind, blog, category and
@@ -178,22 +178,19 @@ Under **System** in the admin menu:
   **Remove** on each address and a form to suppress one by hand.
 - **Blog mail**, `/admin/mail`: a blog owner's view of their own blog's log,
   without message bodies and without the suppression list. It takes the
-  `view own blog mail` permission and an active membership of the blog.
-  Until blog resolution lands (BG4) every request is for the default blog,
-  and membership is a `user_tenant` row:
+  `view own blog mail` permission and an active membership of the blog the
+  request is for: the blog its host name resolves to
+  (`TENANT_RESOLUTION_METHOD=host`, see
+  [`hosted-tenancy.md`](hosted-tenancy.md)), or the default blog on a single
+  site install. `trovato blog create <name> --owner <user>` makes the owner a
+  member.
 
-  ```sql
-  INSERT INTO user_tenant (user_id, tenant_id, is_active)
-  SELECT id, '0193a5a0-0001-7000-8000-000000000001', TRUE FROM users WHERE name = 'someone'
-  ON CONFLICT (user_id, tenant_id) DO UPDATE SET is_active = TRUE;
-  ```
-
-  An administrator passes both checks. Until BG4 tags mail with its blog,
-  every message is the default blog's, so an owner of the default blog sees
-  the whole network's account mail (recipients, subjects, errors), and every
-  account that existed when the `user_tenant` table was created is already
-  an active member of the default blog. Grant `view own blog mail` to network
-  staff only.
+  An administrator passes both checks. No sender tags mail with its blog
+  yet, so every message is the default blog's: an owner of the default blog
+  sees the whole network's account mail (recipients, subjects, errors), and
+  every account that existed when the `user_tenant` table was created is
+  already an active member of the default blog. Grant `view own blog mail` to
+  network staff only.
 
 Screenshots: `docs/images/bg18/`.
 

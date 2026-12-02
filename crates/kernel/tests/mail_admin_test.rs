@@ -199,15 +199,17 @@ async fn post_form(app: &TestApp, path: &str, cookies: &str, form: &str) -> Stat
     .status()
 }
 
-/// The CSRF token a page rendered into its forms.
-fn csrf_from(html: &str) -> String {
-    let at = html.find("name=\"_token\" value=\"").expect("a form token") + 21;
-    html[at..at + html[at..].find('"').unwrap()].to_string()
-}
+/// The message page's Retry and Cancel forms, and the suppression page's
+/// Remove and add forms.
+const RETRY: &str = "mail_retry_form";
+const CANCEL: &str = "mail_cancel_form";
+const REMOVE: &str = "mail_suppression_remove_form";
+const SUPPRESS: &str = "mail_suppress_form";
 
-/// A fresh CSRF token from `path`: tokens are single use.
-async fn token(app: &TestApp, path: &str, cookies: &str) -> String {
-    csrf_from(&get(app, path, cookies).await.1)
+/// A fresh token and build id for the pipeline form `form_id` on `path`,
+/// to start a submission body with: tokens are single use.
+async fn fields(app: &TestApp, path: &str, form_id: &str, cookies: &str) -> String {
+    common::form_fields(&get(app, path, cookies).await.1, form_id)
 }
 
 /// An administrator's session cookies.
@@ -447,10 +449,7 @@ fn a_bounce_for_a_mixed_case_address_suppresses_it() {
         let cookies = admin(app).await;
         let (_, html) = get(
             app,
-            &format!(
-                "/admin/reports/mail?recipient={}",
-                urlencoding::encode(&lower)
-            ),
+            &format!("/admin/reports/mail?q={}", urlencoding::encode(&lower)),
             &cookies,
         )
         .await;
@@ -520,7 +519,8 @@ fn the_network_pages_take_administer_site() {
         ];
         for path in &pages {
             let (status, _) = get(app, path, "").await;
-            assert_eq!(status, StatusCode::SEE_OTHER, "anonymous {path}");
+            // An anonymous visitor gets the access-denied page and its login form.
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous {path}");
             for cookies in [&member, &owner] {
                 let (status, _) = get(app, path, cookies).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
@@ -567,7 +567,7 @@ fn the_list_and_the_detail_show_what_was_queued() {
 
         let (status, html) = get(
             app,
-            &format!("/admin/reports/mail?recipient={}", urlencoding::encode(&to)),
+            &format!("/admin/reports/mail?q={}", urlencoding::encode(&to)),
             &cookies,
         )
         .await;
@@ -584,7 +584,7 @@ fn the_list_and_the_detail_show_what_was_queued() {
         let (_, html) = get(
             app,
             &format!(
-                "/admin/reports/mail?status=sent&recipient={}",
+                "/admin/reports/mail?status=sent&q={}",
                 urlencoding::encode(&to)
             ),
             &cookies,
@@ -597,12 +597,8 @@ fn the_list_and_the_detail_show_what_was_queued() {
             "the status counts took the status filter"
         );
 
-        let filtered = |extra: &str| {
-            format!(
-                "/admin/reports/mail?recipient={}&{extra}",
-                urlencoding::encode(&to)
-            )
-        };
+        let filtered =
+            |extra: &str| format!("/admin/reports/mail?q={}&{extra}", urlencoding::encode(&to));
         let (_, html) = get(app, &filtered("category=password_reset"), &cookies).await;
         assert!(html.contains(&format!("/admin/reports/mail/{reset}\"")));
         assert!(!html.contains(&format!("/admin/reports/mail/{sent}\"")));
@@ -627,7 +623,7 @@ fn the_list_and_the_detail_show_what_was_queued() {
         assert!(html.contains("[one time secret, minted when sent]"));
         assert!(!html.contains(SECRET_MARKER));
         assert!(html.contains("Cancel this message"));
-        assert!(!html.contains(">Retry<"));
+        assert!(common::form_in(&html, RETRY).is_none());
 
         let (status, _) = get(app, "/admin/reports/mail/999999999999", &cookies).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -645,9 +641,29 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         let to = address("actions");
         clean_up(&app.db, &to);
         let id = queue(app, NewMail::notification("test", &to, "Act", "Hello")).await;
-        // A token is the session's, not the form's: the suppression page has
-        // a form whatever state the message is in.
-        let tokens = "/admin/reports/mail/suppressions";
+        // A message page shows only the action its message's state allows,
+        // so a submission the state must refuse takes its form from a donor
+        // message in a state that shows it: a failed one for Retry, a
+        // queued one for Cancel. A form is checked as that form, not as
+        // that message's.
+        let donor_to = address("actions-donor");
+        clean_up(&app.db, &donor_to);
+        let failed_donor =
+            queue(app, NewMail::notification("test", &donor_to, "Donor", "Hi")).await;
+        sqlx::query("UPDATE mail_outbox SET status = 'failed', finished_at = now() WHERE id = $1")
+            .bind(failed_donor)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let queued_donor =
+            queue(app, NewMail::notification("test", &donor_to, "Donor", "Hi")).await;
+        let form_for = |path: &str| {
+            if path.ends_with("/retry") {
+                (format!("/admin/reports/mail/{failed_donor}"), RETRY)
+            } else {
+                (format!("/admin/reports/mail/{queued_donor}"), CANCEL)
+            }
+        };
 
         let cancel = format!("/admin/reports/mail/{id}/cancel");
         let retry = format!("/admin/reports/mail/{id}/retry");
@@ -658,24 +674,20 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         assert_eq!(row(&app.db, id).await.0, "queued");
         // A queued message cannot be retried.
         assert_eq!(
-            post_form(
-                app,
-                &retry,
-                &cookies,
-                &format!("_token={}", token(app, tokens, &cookies).await)
-            )
+            post_form(app, &retry, &cookies, &{
+                let (page, form) = form_for(&retry);
+                fields(app, &page, form, &cookies).await
+            })
             .await,
             StatusCode::SEE_OTHER
         );
         assert_eq!(row(&app.db, id).await.0, "queued");
 
         assert_eq!(
-            post_form(
-                app,
-                &cancel,
-                &cookies,
-                &format!("_token={}", token(app, tokens, &cookies).await)
-            )
+            post_form(app, &cancel, &cookies, &{
+                let (page, form) = form_for(&cancel);
+                fields(app, &page, form, &cookies).await
+            })
             .await,
             StatusCode::SEE_OTHER
         );
@@ -684,18 +696,16 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         assert_eq!(error.as_deref(), Some("cancelled by an administrator"));
         let (_, html) = get(app, &format!("/admin/reports/mail/{id}"), &cookies).await;
         assert!(html.contains("The message is cancelled."));
-        assert!(html.contains(">Retry<"));
+        assert!(common::form_in(&html, RETRY).is_some());
         // Nothing is sent once cancelled.
         assert_eq!(app.deliver_mail_to(&[&to]).await.sent, 0);
 
         // Retry takes a cancelled message back too, not only a failed one.
         assert_eq!(
-            post_form(
-                app,
-                &retry,
-                &cookies,
-                &format!("_token={}", token(app, tokens, &cookies).await)
-            )
+            post_form(app, &retry, &cookies, &{
+                let (page, form) = form_for(&retry);
+                fields(app, &page, form, &cookies).await
+            })
             .await,
             StatusCode::SEE_OTHER
         );
@@ -716,12 +726,10 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         );
         assert_eq!(row(&app.db, id).await.0, "failed");
         assert_eq!(
-            post_form(
-                app,
-                &retry,
-                &cookies,
-                &format!("_token={}", token(app, tokens, &cookies).await)
-            )
+            post_form(app, &retry, &cookies, &{
+                let (page, form) = form_for(&retry);
+                fields(app, &page, form, &cookies).await
+            })
             .await,
             StatusCode::SEE_OTHER
         );
@@ -733,12 +741,10 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         // A sent message can be neither.
         for path in [&cancel, &retry] {
             assert_eq!(
-                post_form(
-                    app,
-                    path,
-                    &cookies,
-                    &format!("_token={}", token(app, tokens, &cookies).await),
-                )
+                post_form(app, path, &cookies, &{
+                    let (page, form) = form_for(path);
+                    fields(app, &page, form, &cookies).await
+                })
                 .await,
                 StatusCode::SEE_OTHER
             );
@@ -758,12 +764,10 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         .unwrap();
         for path in [&cancel, &retry] {
             assert_eq!(
-                post_form(
-                    app,
-                    path,
-                    &cookies,
-                    &format!("_token={}", token(app, tokens, &cookies).await),
-                )
+                post_form(app, path, &cookies, &{
+                    let (page, form) = form_for(path);
+                    fields(app, &page, form, &cookies).await
+                })
                 .await,
                 StatusCode::SEE_OTHER
             );
@@ -784,19 +788,17 @@ fn retry_and_cancel_need_a_token_and_the_right_state() {
         .await
         .unwrap();
         assert_eq!(
-            post_form(
-                app,
-                &retry,
-                &cookies,
-                &format!("_token={}", token(app, tokens, &cookies).await),
-            )
+            post_form(app, &retry, &cookies, &{
+                let (page, form) = form_for(&retry);
+                fields(app, &page, form, &cookies).await
+            })
             .await,
             StatusCode::SEE_OTHER
         );
         assert_eq!(row(&app.db, id).await.0, "failed");
         let (_, html) = get(app, &format!("/admin/reports/mail/{id}"), &cookies).await;
         assert!(html.contains("Cleared by retention"));
-        assert!(!html.contains(">Retry<"));
+        assert!(common::form_in(&html, RETRY).is_none());
     });
 }
 
@@ -833,8 +835,8 @@ fn suppressions_are_added_and_removed_with_a_token() {
                 add,
                 &cookies,
                 &format!(
-                    "_token={}&address=not-an-address",
-                    token(app, add, &cookies).await
+                    "{}&address=not-an-address",
+                    fields(app, add, SUPPRESS, &cookies).await
                 )
             )
             .await,
@@ -859,8 +861,8 @@ fn suppressions_are_added_and_removed_with_a_token() {
                 add,
                 &cookies,
                 &format!(
-                    "_token={}&address={}",
-                    token(app, add, &cookies).await,
+                    "{}&address={}",
+                    fields(app, add, SUPPRESS, &cookies).await,
                     encoded.to_uppercase()
                 )
             )
@@ -870,7 +872,7 @@ fn suppressions_are_added_and_removed_with_a_token() {
         assert_eq!(suppression(&app.db, &to).await.as_deref(), Some("manual"));
         let (_, html) = get(
             app,
-            &format!("/admin/reports/mail/suppressions?address={encoded}"),
+            &format!("/admin/reports/mail/suppressions?q={encoded}"),
             &cookies,
         )
         .await;
@@ -914,8 +916,8 @@ fn suppressions_are_added_and_removed_with_a_token() {
                 remove,
                 &cookies,
                 &format!(
-                    "_token={}&address={encoded}",
-                    token(app, add, &cookies).await
+                    "{}&address={encoded}",
+                    fields(app, add, REMOVE, &cookies).await
                 )
             )
             .await,
@@ -991,7 +993,7 @@ fn a_blog_owner_sees_their_own_blog_only() {
         .await
         .unwrap();
 
-        let list = format!("/admin/mail?recipient={}", urlencoding::encode(&to));
+        let list = format!("/admin/mail?q={}", urlencoding::encode(&to));
         let (status, html) = get(app, &list, &owner).await;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Ours"), "{html}");
@@ -1032,7 +1034,7 @@ fn a_blog_owner_sees_their_own_blog_only() {
         let cookies = admin(app).await;
         let (_, html) = get(
             app,
-            &format!("/admin/reports/mail?recipient={}", urlencoding::encode(&to)),
+            &format!("/admin/reports/mail?q={}", urlencoding::encode(&to)),
             &cookies,
         )
         .await;
@@ -1040,7 +1042,7 @@ fn a_blog_owner_sees_their_own_blog_only() {
         let (_, html) = get(
             app,
             &format!(
-                "/admin/reports/mail?blog={other}&recipient={}",
+                "/admin/reports/mail?blog={other}&q={}",
                 urlencoding::encode(&to)
             ),
             &cookies,

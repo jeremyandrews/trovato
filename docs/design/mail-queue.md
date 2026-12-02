@@ -422,7 +422,7 @@ form POST that checks `administer site` before the single use CSRF token, and
 answers with a 303 back to the page and a flash message.
 
 The blog owner page reads the blog from the request's `TenantContext`
-(default blog while `resolve_tenant` is unmounted, BG4), never from the query
+(the blog its host resolves to, or the default blog, BG4), never from the query
 string, and takes `view own blog mail` plus an active `user_tenant` row for
 that blog; an administrator passes both. It shows no message page, so no
 owner sees a body; the suppression list stays network only, as §4 says.
@@ -432,12 +432,11 @@ status counts are links in a `nav`, actions are POST forms with buttons, every
 control has a label, tables have a caption and `scope` on headers, the long
 body is a focusable `pre`. axe-core 4 through Playwright (tags `wcag2a`,
 `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa`) reports no violation on the five
-pages. Getting there needed three fixes to the shared admin chrome, which
-every admin page benefits from: section headings in the sidebar were a `div`
-inside the `ul` (now an `li`) at 3.75:1 contrast (now `#94a3b8`, 6.9:1); the
-theme's indigo `--primary`, used for links and the active sidebar item, is
-4.46:1 on white, so the admin layout uses the next darker step (`#4f46e5`,
-6.3:1); and a link inside a paragraph is underlined.
+pages. Getting there first needed three fixes to the shared admin chrome
+(sidebar section headings, link contrast, underlined links in running text);
+the admin redesign on main (B199, BG27a) replaced that chrome with its own
+tokens and contrast checks before part 2 merged, so part 2 carries only its
+own pages' styles, on those tokens.
 
 **Tests.** `tests/mail_admin_test.rs` (13): a hard bounce fails the message and
 suppresses later mail, including account mail, whatever the case of the reported address; a complaint stops bulk mail
