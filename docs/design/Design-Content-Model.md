@@ -352,8 +352,9 @@ pure function over plain facts (`AccessFacts`: the viewer, the item, its
 stage, its groups and the viewer's standing in them, and the plugins'
 `tap_item_access` answers). It reads nothing else, so a later proof model can
 mirror it step for step. `ItemService::check_access` gathers the facts and
-returns its answer; `GroupRules::decide` asks the same rule for its group step
-alone. There is no second decision function.
+returns its answer; `GroupRules::decide` asks the same function and reports
+which group step, if any, it decided by. There is no second decision
+function.
 
 The decision order, each step a small named function; the first that decides
 is the answer:
@@ -392,21 +393,41 @@ grants (`ROLE_GRANTS`) step 6 reads; the group predicate
 
 | Listing | Predicate | Kind |
 |---|---|---|
-| Search pages, `/api/v1/search`, MCP search, AI chat retrieval | `ItemService::search_visibility` and `SearchVisibility` (`crates/kernel/src/search/mod.rs`) | exact over the requested stages, except a row only a plugin's Grant opens; `filter_search_results` checks each page |
-| MCP `trovato://recent-items` | `ItemService::recent_published_for` | exact over published Live items (group predicate, then `check_access`) |
-| Sitemap | `routes::sitemap::sitemap_item_rows` | exact over published Live items, as the anonymous visitor |
+| Search pages, `/api/v1/search`, MCP search, AI chat retrieval | `ItemService::search_visibility` and `SearchVisibility` (`crates/kernel/src/search/mod.rs`) | exact over the requested stages, plugin answers included (below); `filter_search_results` checks each page |
+| MCP `trovato://recent-items` | `ItemService::recent_published_for` | exact over published Live items: the group predicate in the query, which is the whole answer for a caller holding `access content` (the resource requires it); any other caller's rows go through `check_access` |
+| Sitemap | `routes::sitemap::sitemap_item_rows` | exact over published Live items when the anonymous role holds `access content`; otherwise an over approximation, then `check_access` |
 | Pagefind static index | `cron::indexable_documents_for` | over approximation (published Live, group predicate), then `check_access` |
-| Gather | `GatherQueryBuilder::add_access_predicate`, `add_access_columns` | over approximation (group predicate; `status = 1` for a plain anonymous viewer), then `check_access` |
+| Gather | `GatherQueryBuilder::add_access_predicate`, `add_access_columns` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
 | `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
 | `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
 | `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
 | Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
 | Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
+| Dashboard "your content" panel | `routes::admin_dashboard::your_content` | not a visibility predicate: the viewer's own items (`author_id`), each checked for `edit` then `view` before it is linked; its two counts are of the viewer's own items |
+
+Administration listings (`/admin/content`, moderation, reports) are gated by
+administration permissions and are not in this table.
+
+**Plugins.** A plugin's `tap_item_access` answer cannot be written in SQL. The
+over approximations leave it to their `check_access` pass, except that Gather's
+anonymous `status = 1` does not foresee a plugin granting the anonymous
+visitor an unpublished item (no in-tree plugin does). Search asks the plugins
+itself: when a plugin answers the tap, it finds the matching rows a plugin may
+decide (`crate::access::sql::plugin_region_sql`: ungoverned, on a stage the
+viewer may read, not opened by the published fast path), runs the rule over
+each with and without the plugins' answers, and adds the rows a plugin grants
+to both statements and takes out the rows a plugin denies, so its total and
+pages match the check. A search matching more such rows than
+`crate::search::PLUGIN_REGION_LIMIT` leaves them to the per page check.
 
 `crates/kernel/tests/access_agreement_test.rs` holds every row of this table
-to the rule: 2,000 generated items and 30 viewers, the exact ones compared
-for equality and the over approximations for containing every item the rule
-allows. `crates/kernel/tests/access_properties_test.rs` checks properties of
+but the dashboard to the rule: 2,000 generated items and 30 viewers, the exact
+ones compared for equality and the over approximations for containing every
+item the rule allows. The sitemap and Pagefind are compared on what they
+finally list, which shows they never leave out an item the rule allows; the
+items are of types no plugin answers for.
+`crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
+answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
 the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 20
 hand written cases with their answers.
 

@@ -72,18 +72,6 @@ pub fn bypasses(user: &UserContext) -> bool {
 /// The viewer as group roles see them.
 type Viewer = ViewerFacts;
 
-/// Whether `viewer`, as an outsider of a group of type `t`, holds
-/// `permission` there: the rule's [`rule::outsider_has`].
-fn outsider_has(viewer: &Viewer, t: &GroupType, permission: &str) -> bool {
-    rule::outsider_has(&GroupTypeFacts::from(t), viewer, permission)
-}
-
-/// Whether `viewer`, as an active member, holds `permission` through the
-/// insider roles of `t`: the rule's [`rule::insider_has`].
-fn insider_has(viewer: &Viewer, t: &GroupType, permission: &str) -> bool {
-    rule::insider_has(&GroupTypeFacts::from(t), viewer, permission)
-}
-
 // ---------------------------------------------------------------------------
 // The configured types
 // ---------------------------------------------------------------------------
@@ -92,6 +80,8 @@ fn insider_has(viewer: &Viewer, t: &GroupType, permission: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct GroupTypeSet {
     types: HashMap<String, GroupType>,
+    /// Each type as the access rule reads it, converted once per set.
+    facts: HashMap<String, GroupTypeFacts>,
     /// Per operation, the item types a type governing it lists as content,
     /// sorted: worked out once per set, not once per row checked.
     content_by_op: HashMap<&'static str, Vec<String>>,
@@ -118,10 +108,20 @@ impl GroupTypeSet {
                 (*op, v)
             })
             .collect();
+        let facts = types
+            .iter()
+            .map(|(name, t)| (name.clone(), GroupTypeFacts::from(t)))
+            .collect();
         Self {
             types,
+            facts,
             content_by_op,
         }
+    }
+
+    /// The type named `name` as the access rule reads it.
+    fn type_facts(&self, name: &str) -> Option<&GroupTypeFacts> {
+        self.facts.get(name)
     }
 
     /// The type named `name`.
@@ -221,7 +221,7 @@ impl GroupTypeSet {
     /// facts query: the item's own type when it is a group, the viewer's
     /// standing in it, and the groups of known types it is in.
     fn access_facts(&self, item: &Item, op: &str, facts: &[GroupFact]) -> GroupAccessFacts {
-        let own_type = self.get(&item.item_type).map(GroupTypeFacts::from);
+        let own_type = self.type_facts(&item.item_type).cloned();
         let own_standing = facts
             .iter()
             .find(|f| f.is_self)
@@ -231,8 +231,8 @@ impl GroupTypeSet {
             .iter()
             .filter(|f| !f.is_self)
             .filter_map(|f| {
-                self.get(&f.group_type).map(|t| GroupStanding {
-                    group_type: GroupTypeFacts::from(t),
+                self.type_facts(&f.group_type).map(|t| GroupStanding {
+                    group_type: t.clone(),
                     standing: f.standing(),
                 })
             })
@@ -473,6 +473,8 @@ struct Sql<'a> {
     unpublished: bool,
     /// The operation the predicate is for.
     op: &'a str,
+    /// The types, as the access rule reads them.
+    set: &'a GroupTypeSet,
     /// The viewer's computed grants, when known: the type lists then come
     /// from them, narrowed to the types and roles the viewer holds.
     grants: Option<&'a GroupGrants>,
@@ -496,7 +498,7 @@ impl Sql<'_> {
         let (outsider, insider, individual) = self
             .grants
             .and_then(|g| g.lists(types, self.op, permission))
-            .unwrap_or_else(|| scope_lists(self.viewer, types, permission));
+            .unwrap_or_else(|| scope_lists(self.viewer, self.set, types, permission));
 
         let mut parts = Vec::new();
         if !outsider.is_empty() {
@@ -571,6 +573,7 @@ fn predicate_sql(
         params,
         unpublished: false,
         op,
+        set,
         grants,
     };
     let mut parts = Vec::new();
@@ -630,17 +633,22 @@ fn predicate_sql(
 /// by scope, before narrowing to what the viewer holds.
 fn scope_lists(
     viewer: &Viewer,
+    set: &GroupTypeSet,
     types: &[&GroupType],
     permission: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let outsider: Vec<String> = types
+    let facts: Vec<&GroupTypeFacts> = types
         .iter()
-        .filter(|t| outsider_has(viewer, t, permission))
+        .filter_map(|t| set.type_facts(&t.machine_name))
+        .collect();
+    let outsider: Vec<String> = facts
+        .iter()
+        .filter(|t| rule::outsider_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
-    let insider: Vec<String> = types
+    let insider: Vec<String> = facts
         .iter()
-        .filter(|t| insider_has(viewer, t, permission))
+        .filter(|t| rule::insider_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
     let individual: Vec<String> = types
@@ -717,6 +725,9 @@ impl TypeGrants {
         members_digest: String,
     ) -> Self {
         let held: HashSet<&String> = held_roles.iter().collect();
+        // The type as the rule reads it, converted once for every operation
+        // and permission below.
+        let facts = GroupTypeFacts::from(t);
         let mut lists = Vec::new();
         for op in ops.iter().copied().filter(|op| t.governs(op)) {
             let mut permissions: Vec<&'static str> = content_clauses(op)
@@ -730,8 +741,8 @@ impl TypeGrants {
                 lists.push(PermissionLists {
                     op: op.to_string(),
                     permission: permission.to_string(),
-                    outsider: outsider_has(viewer, t, permission),
-                    insider: member && insider_has(viewer, t, permission),
+                    outsider: rule::outsider_has(&facts, viewer, permission),
+                    insider: member && rule::insider_has(&facts, viewer, permission),
                     individual: t
                         .roles
                         .iter()
@@ -1106,9 +1117,9 @@ impl GroupRules {
         self.reload().await
     }
 
-    /// What group rules say about `op` on `item` for `user`: the group step
-    /// of [`crate::access::decide_item_access`] alone, over the facts
-    /// [`Self::access_facts`] gathers.
+    /// What group rules say about `op` on `item` for `user`: which group
+    /// step, if any, [`crate::access::decide_item_access`] decides by over
+    /// the facts [`Self::access_facts`] gathers.
     pub async fn decide(&self, item: &Item, op: &str, user: &UserContext) -> Result<GroupDecision> {
         let groups = self.access_facts(item, op, user).await?;
         Ok(group_step(item, op, user, groups))
@@ -1137,19 +1148,6 @@ impl GroupRules {
             .facts(&self.inner.pool, &set, &[item], op, user)
             .await?;
         Ok(facts.access_facts(&set, item, op, user))
-    }
-
-    /// [`Self::decide`] with the facts already fetched by [`Self::facts`] for
-    /// a batch the item is in, so a page of rows costs one query.
-    pub fn decide_with(
-        &self,
-        set: &GroupTypeSet,
-        item: &Item,
-        op: &str,
-        user: &UserContext,
-        facts: &GroupFacts,
-    ) -> GroupDecision {
-        decide_from(set, item, op, user, facts)
     }
 
     /// The facts for every item in `items` group rules may govern for `op`,
@@ -1266,8 +1264,8 @@ impl GroupRules {
     }
 }
 
-/// [`GroupRules::decide_with`]: the rule's group step for one item, over
-/// facts fetched for a batch.
+/// [`GroupRules::decide`] for one item over facts fetched for a batch.
+#[cfg(test)]
 fn decide_from(
     set: &GroupTypeSet,
     item: &Item,
@@ -1278,21 +1276,30 @@ fn decide_from(
     group_step(item, op, user, facts.access_facts(set, item, op, user))
 }
 
-/// The rule's group step for `item`, `op` and `user` over `groups`.
+/// What [`crate::access::decide_item_access`] decides `op` on `item` for
+/// `user` by, over `groups` on a stage that refuses no one: a group step,
+/// or none.
 fn group_step(
     item: &Item,
     op: &str,
     user: &UserContext,
     groups: GroupAccessFacts,
 ) -> GroupDecision {
-    rule::group_decision(&crate::access::AccessFacts {
+    let decision = crate::access::decide_item_access(&crate::access::AccessFacts {
         operation: op.to_string(),
         viewer: ViewerFacts::of(user),
         item: crate::access::ItemFacts::of(item),
         stage: crate::access::StageFacts::live(),
         groups,
         plugins: Vec::new(),
-    })
+    });
+    match decision.step {
+        crate::access::AccessStep::GroupAllow => GroupDecision::Allow,
+        crate::access::AccessStep::GroupDeny | crate::access::AccessStep::GroupUnreadable => {
+            GroupDecision::Deny
+        }
+        _ => GroupDecision::Ungoverned,
+    }
 }
 
 /// `user_id`'s standing in each of `types` where they are an active member

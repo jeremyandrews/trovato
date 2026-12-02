@@ -110,6 +110,22 @@ pub(crate) fn item_embedding_text(item: &Item) -> String {
 /// Maximum entries in the item cache.
 const MAX_CAPACITY: u64 = 50_000;
 
+/// Asks the plugins about a search's plugin region for one viewer
+/// ([`crate::search::PluginCheck`]).
+struct SearchPluginJudge {
+    items: ItemService,
+    viewer: UserContext,
+}
+
+#[async_trait::async_trait]
+impl crate::search::PluginJudge for SearchPluginJudge {
+    async fn judge(&self, rows: Vec<crate::search::RegionRow>) -> crate::search::PluginCorrection {
+        self.items
+            .search_plugin_correction(rows, &self.viewer)
+            .await
+    }
+}
+
 /// Every stage, and the workflow resolved against them.
 ///
 /// What a stage move is decided against, loaded in one go (two queries) by
@@ -2520,11 +2536,12 @@ impl ItemService {
     /// [`crate::routes::helpers::read_stages`]'s answer for the request.
     ///
     /// Admits exactly what [`Self::check_access`] allows `viewer` to view on
-    /// those stages (B401), with one simplification: search decides once per
-    /// request, before the query, and never asks a plugin per candidate row,
-    /// so a row only a plugin's `tap_item_access` would open is left out
-    /// (and one a plugin denies is dropped by the per page check in
-    /// [`Self::filter_search_results`], which logs the drift).
+    /// those stages (B401). When a plugin answers `tap_item_access`, the
+    /// search asks the plugins about the matching rows they may decide
+    /// ([`crate::search::PluginCheck`]) and both statements take their
+    /// answers in, up to [`crate::search::PLUGIN_REGION_LIMIT`] rows; past
+    /// that the per page check in [`Self::filter_search_results`] decides
+    /// those rows (and logs each one it drops).
     ///
     /// - An administrator or the background principal bypasses every rule,
     ///   as the check's first step does: every status, on every requested
@@ -2551,6 +2568,7 @@ impl ItemService {
                 own_unpublished_author: None,
                 group: None,
                 site_rule: None,
+                plugins: None,
             };
         }
 
@@ -2586,23 +2604,39 @@ impl ItemService {
             }
         };
 
-        let site_rule = crate::access::sql::site_rule_sql(
-            &crate::access::ViewerFacts::of(viewer),
-            "view",
-            &internal,
-        );
+        let facts = crate::access::ViewerFacts::of(viewer);
+        // The viewer's id is bound as `$3`, never written into the text, so
+        // every viewer holding the same grants runs the same statement.
+        let site_rule = crate::access::sql::site_rule_sql(&facts, "view", &internal, "$3");
+        let own_unpublished_author = site_rule.reads_author().then_some(viewer.id);
 
         // Group rules (B298b) inside both statements, so a grouped item the
         // viewer may not see is neither shown nor counted, and one a group
         // grants them is found.
         let group = self.listing_group_predicate(viewer, None).await;
 
+        // Plugins answer per row; search asks them about the rows they may
+        // decide, once per search, when one answers at all.
+        let plugins = self
+            .inner
+            .dispatcher
+            .registry()
+            .has_tap("tap_item_access")
+            .then(|| crate::search::PluginCheck {
+                region: crate::access::sql::plugin_region_sql(&facts, "view", &internal),
+                judge: std::sync::Arc::new(SearchPluginJudge {
+                    items: self.clone(),
+                    viewer: viewer.clone(),
+                }),
+            });
+
         SearchVisibility {
             admin_bypass: false,
             stage_ids,
-            own_unpublished_author: None,
+            own_unpublished_author,
             group,
             site_rule: Some(site_rule),
+            plugins,
         }
     }
 
@@ -2692,6 +2726,18 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> GroupPrefetch {
+        let refs: Vec<&Item> = items.iter().flatten().collect();
+        self.group_prefetch_of(conn, &refs, operation, user).await
+    }
+
+    /// [`Self::group_prefetch`] over borrowed items.
+    async fn group_prefetch_of(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        refs: &[&Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> GroupPrefetch {
         if crate::group::bypasses(user) {
             return GroupPrefetch::Nothing;
         }
@@ -2705,11 +2751,10 @@ impl ItemService {
         if set.is_empty() {
             return GroupPrefetch::Nothing;
         }
-        let refs: Vec<&Item> = items.iter().flatten().collect();
         match self
             .inner
             .groups
-            .facts(conn, &set, &refs, operation, user)
+            .facts(conn, &set, refs, operation, user)
             .await
         {
             Ok(facts) => GroupPrefetch::Facts(set, facts),
@@ -2776,10 +2821,10 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<Vec<crate::access::AccessFacts>> {
         let stages = self.stage_view().await?;
+        let refs: Vec<&Item> = items.iter().collect();
         let mut conn = self.inner.pool.acquire().await?;
-        let wrapped: Vec<Option<Item>> = items.iter().cloned().map(Some).collect();
         let groups = self
-            .group_prefetch(&mut conn, &wrapped, operation, user)
+            .group_prefetch_of(&mut conn, &refs, operation, user)
             .await;
         drop(conn);
         let mut all = Vec::with_capacity(items.len());
@@ -2880,19 +2925,34 @@ impl ItemService {
             return Ok(facts);
         }
 
-        // Step 5 reads the plugins' `tap_item_access` answers. stage_id and
-        // stage_machine_name are Option in the SDK for forward
+        // Step 5 reads the plugins' `tap_item_access` answers.
+        facts.plugins = self
+            .plugin_verdicts(item.stage_id, &facts, operation, user)
+            .await?;
+        Ok(facts)
+    }
+
+    /// The plugins' `tap_item_access` answers about the item `facts`
+    /// describe, on stage `stage_id`.
+    async fn plugin_verdicts(
+        &self,
+        stage_id: Uuid,
+        facts: &crate::access::AccessFacts,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::PluginVerdict>> {
+        // stage_id and stage_machine_name are Option in the SDK for forward
         // compatibility; the kernel always fills them, since every item has
         // a stage.
         let input = ItemAccessInput {
-            item_id: item.id,
-            item_type: item.item_type.clone(),
-            author_id: item.author_id,
+            item_id: facts.item.id,
+            item_type: facts.item.item_type.clone(),
+            author_id: facts.item.author_id,
             operation: operation.to_string(),
             user_id: user.id,
             user_authenticated: user.authenticated,
             user_permissions: user.permissions.clone(),
-            stage_id: Some(item.stage_id),
+            stage_id: Some(stage_id),
             stage_machine_name: facts.stage.machine_name().map(str::to_string),
         };
         let input_json = serde_json::to_string(&input).context("serialize access input")?;
@@ -2906,7 +2966,7 @@ impl ItemService {
             state,
         ))
         .await;
-        facts.plugins = results
+        Ok(results
             .iter()
             .filter_map(|r| serde_json::from_str::<AccessResult>(&r.output).ok())
             .map(|a| match a {
@@ -2914,8 +2974,71 @@ impl ItemService {
                 AccessResult::Deny => crate::access::PluginVerdict::Deny,
                 AccessResult::Neutral => crate::access::PluginVerdict::Neutral,
             })
-            .collect();
-        Ok(facts)
+            .collect())
+    }
+
+    /// Where the plugins change the item check's answer to `viewer` viewing
+    /// `rows`, rows no group governs and the published fast path leaves
+    /// open: [`crate::access::decide_item_access`] over each row's facts,
+    /// once with the plugins' answers and once without (B401).
+    async fn search_plugin_correction(
+        &self,
+        rows: Vec<crate::search::RegionRow>,
+        viewer: &UserContext,
+    ) -> crate::search::PluginCorrection {
+        use crate::access::{
+            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide_item_access,
+        };
+
+        let mut correction = crate::search::PluginCorrection::default();
+        let stages = match self.stage_view().await {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(error = %e, "stage lookup failed; search leaves plugin answers to the page check");
+                return correction;
+            }
+        };
+        let viewer_facts = ViewerFacts::of(viewer);
+        for row in rows {
+            let stage = if row.stage_id == LIVE_STAGE_ID {
+                StageFacts::live()
+            } else {
+                match stages.stage(row.stage_id) {
+                    Some(stage) => StageFacts::of(stage),
+                    None => continue,
+                }
+            };
+            let mut facts = AccessFacts {
+                operation: "view".to_string(),
+                viewer: viewer_facts.clone(),
+                item: ItemFacts {
+                    id: row.id,
+                    item_type: row.item_type,
+                    author_id: row.author_id,
+                    published: row.status == 1,
+                },
+                stage,
+                groups: GroupAccessFacts::none(),
+                plugins: Vec::new(),
+            };
+            let without = decide_item_access(&facts).allowed;
+            facts.plugins = match self
+                .plugin_verdicts(row.stage_id, &facts, "view", viewer)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(item_id = %row.id, error = %e, "plugin access answers could not be asked");
+                    continue;
+                }
+            };
+            match (without, decide_item_access(&facts).allowed) {
+                (false, true) => correction.granted.push(row.id),
+                (true, false) => correction.denied.push(row.id),
+                _ => {}
+            }
+        }
+        correction
     }
 
     /// Hash a user's permission set into the compact `perm_hash` used in the

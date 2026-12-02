@@ -44,13 +44,13 @@ pub async fn read_site_config(state: &AppState) -> Result<ReadResourceResult, Mc
     )]))
 }
 
-/// Read the 20 most recently published items.
+/// Read the 20 most recently published items the caller may view.
 ///
-/// Uses [`ItemService::list_published`](trovato_kernel::content::ItemService::list_published) for consistency with the service
-/// layer, ensuring future tap integrations (e.g. `tap_item_view`) apply.
-///
-/// Note: this returns all published items without per-item `tap_item_access`
-/// checks, consistent with how list endpoints work elsewhere in the kernel.
+/// [`ItemService::recent_published_for`](trovato_kernel::content::ItemService::recent_published_for)
+/// applies the group rules in its query; for a caller holding `access
+/// content` that query is the whole answer (the item check's published fast
+/// path, which no plugin can deny), and for any other caller each item is
+/// checked before it is listed.
 pub async fn read_recent_items(
     state: &AppState,
     user_ctx: &UserContext,

@@ -133,13 +133,14 @@ pub struct SearchVisibility {
     /// requested stage, as [`crate::content::ItemService::check_access`]'s own
     /// first rule grants them.
     pub admin_bypass: bool,
-    /// The stages a published item may be found on. Already narrowed to drop
-    /// an Internal-visibility stage for anyone but an administrator; see
+    /// The stages a row may be found on: the requested ones that exist,
+    /// less any Internal one for the anonymous visitor; see
     /// [`crate::content::ItemService::search_visibility`].
     pub stage_ids: Vec<Uuid>,
-    /// The viewer's own id, when they hold the permission that lets
-    /// `check_access` show them their own unpublished items — `None`
-    /// otherwise, including for an anonymous visitor.
+    /// The viewer's id, bound as `$3` in both statements: read by the status
+    /// rule's own unpublished shape, and by a site rule that grants the
+    /// viewer their own items. `None` when neither reads it, including for
+    /// an anonymous visitor.
     pub own_unpublished_author: Option<Uuid>,
     /// Group rules (B298b): the predicate the item check's group step
     /// answers with, for this viewer, inside both statements. `None` when
@@ -148,37 +149,109 @@ pub struct SearchVisibility {
     pub group: Option<crate::group::GroupPredicate>,
     /// The site rule (B401): [`crate::access::sql::site_rule_sql`] for this
     /// viewer over the requested stages, what the item check answers for an
-    /// ungoverned row. When set it replaces the status rule above
-    /// (`own_unpublished_author` is then unread), so search admits exactly
-    /// what the check allows: an Internal stage's items to the signed in
-    /// viewers the check shows them to, unpublished items to a holder of a
-    /// grant for them, and nothing published to a viewer without `access
-    /// content`. `None` keeps the status rule, for a caller that decided its
-    /// own narrower rule ([`Self::public`]).
-    pub site_rule: Option<String>,
+    /// ungoverned row no plugin has an opinion on. When set it replaces the
+    /// status rule above, so search admits what the check allows: an
+    /// Internal stage's items to the signed in viewers the check shows them
+    /// to, unpublished items to a holder of a grant for them, and nothing
+    /// published to a viewer without `access content`. `None` keeps the
+    /// status rule, for a caller that decided its own narrower rule
+    /// ([`Self::public`]).
+    pub site_rule: Option<crate::access::sql::SiteRule>,
+    /// The plugins' part of the rule, when a plugin answers
+    /// `tap_item_access`: the rows a plugin may decide, and who asks the
+    /// plugins about them. `None` when no plugin answers.
+    pub plugins: Option<PluginCheck>,
 }
+
+/// The rows of a search a plugin's `tap_item_access` may decide, and how to
+/// ask (B401). A plugin's answer cannot be written in SQL, so search finds
+/// the matching rows in [`Self::region`] (ungoverned, on a stage the viewer
+/// may read, not opened by the published fast path), asks the plugins about
+/// each through [`Self::judge`], and adds the ones a plugin opens to both
+/// statements and takes out the ones a plugin shuts. Its results and its
+/// total are then the item check's answer on plugin decided rows too.
+#[derive(Clone)]
+pub struct PluginCheck {
+    /// A SQL expression over the `item` row, the query builder's escaped
+    /// output: the rows a plugin may decide.
+    pub(crate) region: String,
+    /// Who asks the plugins.
+    pub(crate) judge: Arc<dyn PluginJudge>,
+}
+
+impl std::fmt::Debug for PluginCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginCheck")
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A row a plugin may decide: what a plugin's `tap_item_access` is told
+/// about it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RegionRow {
+    /// The item.
+    pub id: Uuid,
+    /// Its type.
+    #[sqlx(rename = "type")]
+    pub item_type: String,
+    /// Its author.
+    pub author_id: Uuid,
+    /// Its status, 1 when published.
+    pub status: i16,
+    /// Its stage.
+    pub stage_id: Uuid,
+}
+
+/// Where the plugins change the answer for rows of the region: the rows the
+/// item check allows only because a plugin granted them, and the rows it
+/// refuses only because a plugin denied them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginCorrection {
+    /// Allowed by a plugin's Grant, refused by the site rule.
+    pub granted: Vec<Uuid>,
+    /// Refused by a plugin's Deny, allowed by the site rule.
+    pub denied: Vec<Uuid>,
+}
+
+impl PluginCorrection {
+    /// Whether no plugin changed any answer.
+    pub fn is_empty(&self) -> bool {
+        self.granted.is_empty() && self.denied.is_empty()
+    }
+}
+
+/// Asks the plugins about the rows of a search's plugin region.
+#[async_trait::async_trait]
+pub trait PluginJudge: Send + Sync {
+    /// Where the plugins change the item check's answer for `rows`.
+    async fn judge(&self, rows: Vec<RegionRow>) -> PluginCorrection;
+}
+
+/// How many rows of a search's plugin region are asked about, at most. A
+/// search matching more leaves its plugin decided rows to the per page
+/// check, which logs it.
+pub const PLUGIN_REGION_LIMIT: i64 = 1_000;
 
 impl SearchVisibility {
     /// The `WHERE` clause both search statements share. `$1` is the query
     /// text, `$2` the stage list and `$3` the viewer's id for their own
-    /// unpublished items (bound in every shape, read only by the one that
-    /// needs it). Three fixed strings, so Postgres plans each shape on its
-    /// own instead of one plan with an `OR` that never prunes.
+    /// items (bound in every shape, read only by the ones that need it).
+    /// Fixed strings where it can, so Postgres plans each shape on its own
+    /// instead of one plan with an `OR` that never prunes.
     fn predicate(&self) -> String {
         // A site rule that says "published" and nothing else is the status
         // rule below, which keeps its fixed statement and its plan.
         if !self.admin_bypass
-            && let Some(rule) = self
-                .site_rule
-                .as_ref()
-                .filter(|r| r.as_str() != crate::access::sql::PUBLISHED_ONLY)
+            && let Some(rule) = self.site_rule.as_ref().filter(|r| !r.is_published_only())
         {
             // A governed row is decided by the group rule alone and an
             // ungoverned one by the site rule alone, as the item check
             // decides them.
             let rule = match &self.group {
-                Some(group) => group.deciding_governed_rows(rule),
-                None => format!("({rule})"),
+                Some(group) => group.deciding_governed_rows(rule.as_sql()),
+                None => format!("({})", rule.as_sql()),
             };
             return format!(
                 "search_vector @@ to_tsquery('english', $1) \
@@ -203,6 +276,72 @@ impl SearchVisibility {
              AND {} AND stage_id = ANY($2)",
             group.with_site_rule(status)
         )
+    }
+
+    /// [`Self::predicate`] with the plugins' answers on the rows they
+    /// decide: the rows a plugin denied, bound at `$denied`, taken out, and
+    /// the rows a plugin granted, bound at `$granted`, added. Unchanged when
+    /// no plugin changed an answer.
+    fn predicate_with(
+        &self,
+        correction: &PluginCorrection,
+        denied: usize,
+        granted: usize,
+    ) -> String {
+        let predicate = self.predicate();
+        if correction.is_empty() {
+            return predicate;
+        }
+        format!(
+            "(({predicate}) AND item.id <> ALL(${denied}::uuid[])) \
+             OR item.id = ANY(${granted}::uuid[])"
+        )
+    }
+
+    /// The plugins' answers on the rows of this search they may decide
+    /// (`$1` the query text, `$2` the stage list): nothing when no plugin
+    /// answers `tap_item_access`, or when more rows than
+    /// [`PLUGIN_REGION_LIMIT`] match.
+    async fn plugin_correction(&self, pool: &PgPool, ts_query: &str) -> Result<PluginCorrection> {
+        let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
+            return Ok(PluginCorrection::default());
+        };
+        // A governed row is decided by group rules before any plugin.
+        let ungoverned = self
+            .group
+            .as_ref()
+            .map(|g| format!(" AND NOT ({})", g.governed_sql()))
+            .unwrap_or_default();
+        let rows: Vec<RegionRow> = sqlx::query_as(
+            // Built from compile-time constants, the region and the group
+            // predicate, whose names and ids the query builder escaped: no
+            // raw input.
+            AssertSqlSafe(format!(
+                "SELECT id, type, author_id, status, stage_id FROM item \
+                 WHERE search_vector @@ to_tsquery('english', $1) \
+                 AND stage_id = ANY($2) AND ({region}){ungoverned} \
+                 LIMIT $3",
+                region = plugins.region,
+            )),
+        )
+        .bind(ts_query)
+        .bind(&self.stage_ids)
+        .bind(PLUGIN_REGION_LIMIT + 1)
+        .fetch_all(pool)
+        .await
+        .context("failed to find the rows plugins decide")?;
+        if rows.len() as i64 > PLUGIN_REGION_LIMIT {
+            tracing::warn!(
+                limit = PLUGIN_REGION_LIMIT,
+                "search matched more rows a plugin may decide than are asked about; \
+                 the per page check decides them"
+            );
+            return Ok(PluginCorrection::default());
+        }
+        if rows.is_empty() {
+            return Ok(PluginCorrection::default());
+        }
+        Ok(plugins.judge.judge(rows).await)
     }
 
     /// The statement's `WHERE` without group rules: one of three fixed
@@ -233,6 +372,7 @@ impl SearchVisibility {
             own_unpublished_author: None,
             group: None,
             site_rule: None,
+            plugins: None,
         }
     }
 }
@@ -596,10 +736,15 @@ impl SearchService {
         // One predicate for both statements below, chosen once from the
         // viewer's `SearchVisibility`: the count and the page cannot disagree
         // about which rows match, because they are the same `WHERE`.
-        let predicate = visibility.predicate();
+        // The plugins' answers on the rows they may decide go into both
+        // statements alike, so the total still counts exactly the rows the
+        // pages show.
+        let correction = visibility.plugin_correction(&self.pool, ts_query).await?;
+        let corrected = !correction.is_empty();
+        let predicate = visibility.predicate_with(&correction, 4, 5);
         let predicate = predicate.as_str();
 
-        let (total, terms): (i64, i32) = sqlx::query_as(
+        let mut count = sqlx::query_as(
             // Built from compile-time constants and the group predicate,
             // whose names and ids the query builder escaped: no raw input.
             AssertSqlSafe(format!(
@@ -612,16 +757,22 @@ impl SearchService {
         )
         .bind(ts_query)
         .bind(stage_ids)
-        .bind(visibility.own_unpublished_author)
-        .fetch_one(&self.pool)
-        .await
-        .context("failed to count search results")?;
+        .bind(visibility.own_unpublished_author);
+        if corrected {
+            count = count.bind(&correction.denied).bind(&correction.granted);
+        }
+        let (total, terms): (i64, i32) = count
+            .fetch_one(&self.pool)
+            .await
+            .context("failed to count search results")?;
+        let predicate = visibility.predicate_with(&correction, 8, 9);
+        let predicate = predicate.as_str();
 
         // The ranked page, over the same predicate. The snippet is
         // `ts_headline` over the title and body with tags stripped,
         // highlighted with fixed markers that [`snippet::render`] escapes and
         // turns into `<mark>` (B123).
-        let results = sqlx::query_as::<_, SearchResultRow>(
+        let mut page = sqlx::query_as::<_, SearchResultRow>(
             // Built from compile-time constants and the group predicate,
             // whose names and ids the query builder escaped: no raw input.
             AssertSqlSafe(format!(
@@ -657,10 +808,14 @@ impl SearchService {
         .bind(limit)
         .bind(offset)
         .bind(&boost_types)
-        .bind(&boost_values)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to execute search query")?;
+        .bind(&boost_values);
+        if corrected {
+            page = page.bind(&correction.denied).bind(&correction.granted);
+        }
+        let results = page
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to execute search query")?;
 
         debug!(
             query = %query_clean,

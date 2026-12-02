@@ -27,6 +27,10 @@ const DENIED_TYPE: &str = "test_edit_denied";
 /// Serializes seeding of the type across binaries and shards.
 const DENIED_TYPE_SEED_LOCK: i64 = 0x_B690_0000_0001;
 
+/// Held while the fixture plugin is enabled for an app to load it, by every
+/// test binary that loads it, so one never disables it under another.
+const DENY_FIXTURE_LOCK: i64 = 0x_B690_0000_0002;
+
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
@@ -47,6 +51,12 @@ async fn build_app() -> TestApp {
     let pool = sqlx::PgPool::connect(&database_url)
         .await
         .expect("connect for fixture setup");
+    let mut lock = pool.begin().await.expect("begin fixture lock");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(DENY_FIXTURE_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the fixture lock");
     trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "1.0.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
@@ -63,6 +73,7 @@ async fn build_app() -> TestApp {
         .execute(&pool)
         .await
         .expect("disable the fixture plugin");
+    lock.commit().await.expect("release the fixture lock");
     pool.close().await;
 
     seed_denied_type(&app).await;
