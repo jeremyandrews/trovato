@@ -61,7 +61,7 @@ pub async fn read_resource(
     match uri {
         "trovato://content-types" => content_types::read_all(state).await,
         "trovato://site-config" => site::read_site_config(state).await,
-        "trovato://recent-items" => site::read_recent_items(state).await,
+        "trovato://recent-items" => site::read_recent_items(state, user_ctx).await,
         _ if uri.starts_with("trovato://content-type/") => {
             let name = &uri["trovato://content-type/".len()..];
             validate_machine_name(name, "content type name")?;
