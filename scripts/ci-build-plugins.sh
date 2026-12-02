@@ -41,6 +41,7 @@ PLUGINS=(
   trovato_field_access_ref
   trovato_recovery_ref
   test_recovery_bystander
+  test_queue_result
   test_queue_worker
   test_item_writer
   test_site_queries

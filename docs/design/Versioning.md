@@ -109,6 +109,7 @@ addition keeps working unchanged. Additions since the last release tag:
 
 | Since | Addition | Where |
 |---|---|---|
+| v0.105.0 | Queue workers can opt into permanent failure through the existing WIT error string. Plain returns still consume the job. | `trovato_sdk::QueueError`, [worker outcomes](../plugin-queue.md#telling-the-queue-why) |
 | v0.105.0 | `ApiResponse::form` and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
 | v0.105.0 | `ApiRequest::form_values` and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
 | v0.105.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
