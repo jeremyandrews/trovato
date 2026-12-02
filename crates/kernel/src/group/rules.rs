@@ -1,10 +1,12 @@
 //! The group access rule (B298a): one rule source, two outputs.
 //!
 //! The same clause table (`content_clauses`, `group_clauses`) and the same
-//! role resolution (`Viewer`) answer both questions:
+//! role resolution, both in [`crate::access::decide`], answer both questions:
 //!
-//! - the item check, [`GroupRules::decide`]: may this user view, update or
-//!   delete this item, as far as groups are concerned;
+//! - the item check: this module gathers the group facts
+//!   ([`GroupAccessFacts`]) and [`crate::access::decide_item_access`]
+//!   decides; [`GroupRules::decide`] asks the same rule for the group step
+//!   alone;
 //! - the SQL predicate, [`GroupRules::predicate`]: the same answer as a
 //!   boolean expression over the `item` row, which every listing (Gather,
 //!   search, the REST lists, the sitemap, the static search export) puts
@@ -50,178 +52,25 @@ use uuid::Uuid;
 use super::types::{GroupType, RoleScope, normalize_operation};
 use crate::cache::CacheLayer;
 use crate::models::Item;
-use crate::models::role::well_known::{ANONYMOUS_ROLE_NAME, AUTHENTICATED_ROLE_NAME};
+// The unit tests below name the implied site roles.
+#[cfg(test)]
+use crate::models::role::well_known::AUTHENTICATED_ROLE_NAME;
 use crate::tap::UserContext;
 
-/// The site permission that skips group rules.
-pub const BYPASS_GROUP_ACCESS: &str = "bypass group access";
+use crate::access::decide::{
+    self as rule, Clause, Cond, GroupAccessFacts, GroupStanding, GroupTypeFacts, Membership,
+    Standing, ViewerFacts, content_clauses, group_clauses,
+};
+pub use crate::access::decide::{BYPASS_GROUP_ACCESS, GroupDecision};
 
-/// What group rules say about one item, one operation and one user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupDecision {
-    /// Groups have no say: site access decides.
-    Ungoverned,
-    /// A governing group grants the operation.
-    Allow,
-    /// Governed, and no governing group grants it.
-    Deny,
-}
-
-/// Whether `user` skips group rules.
+/// Whether `user` skips group rules: [`rule::bypasses_groups`] read straight
+/// from the context, so a caller can skip gathering group facts.
 pub fn bypasses(user: &UserContext) -> bool {
     user.is_admin() || user.is_background() || user.has_permission(BYPASS_GROUP_ACCESS)
 }
 
-// ---------------------------------------------------------------------------
-// The clause table: the rule, written once
-// ---------------------------------------------------------------------------
-
-/// A condition on the item row a clause needs besides the permission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cond {
-    /// `status = 1`.
-    Published,
-    /// `status <> 1`.
-    Unpublished,
-    /// The signed in viewer authored it.
-    Own,
-}
-
-/// One way to be allowed: every condition holds and the scope grants the
-/// permission.
-struct Clause {
-    conds: &'static [Cond],
-    permission: &'static str,
-}
-
-const fn clause(conds: &'static [Cond], permission: &'static str) -> Clause {
-    Clause { conds, permission }
-}
-
-/// What allows `op` on an item in a group.
-fn content_clauses(op: &str) -> &'static [Clause] {
-    use Cond::*;
-    const VIEW: &[Clause] = &[
-        clause(&[Published], "view content"),
-        clause(&[Unpublished], "view unpublished content"),
-        clause(&[Unpublished, Own], "view own unpublished content"),
-    ];
-    const UPDATE: &[Clause] = &[
-        clause(&[], "update any content"),
-        clause(&[Own], "update own content"),
-    ];
-    const DELETE: &[Clause] = &[
-        clause(&[], "delete any content"),
-        clause(&[Own], "delete own content"),
-    ];
-    match op {
-        "view" => VIEW,
-        "update" => UPDATE,
-        "delete" => DELETE,
-        _ => &[],
-    }
-}
-
-/// What allows `op` on the group item itself.
-fn group_clauses(op: &str) -> &'static [Clause] {
-    use Cond::*;
-    const VIEW: &[Clause] = &[
-        clause(&[Published], "view group"),
-        clause(&[Unpublished], "view unpublished group"),
-    ];
-    const UPDATE: &[Clause] = &[clause(&[], "update group")];
-    const DELETE: &[Clause] = &[clause(&[], "delete group")];
-    match op {
-        "view" => VIEW,
-        "update" => UPDATE,
-        "delete" => DELETE,
-        _ => &[],
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Roles: the viewer's scope
-// ---------------------------------------------------------------------------
-
-/// The viewer as group roles see them: their id, whether signed in, and their
-/// site role names (with the implied `anonymous user` or
-/// `authenticated user`).
-#[derive(Debug)]
-struct Viewer {
-    id: Uuid,
-    authenticated: bool,
-    site_roles: HashSet<String>,
-}
-
-impl Viewer {
-    fn of(user: &UserContext) -> Self {
-        let mut site_roles: HashSet<String> = user.roles().iter().cloned().collect();
-        site_roles.insert(
-            if user.authenticated {
-                AUTHENTICATED_ROLE_NAME
-            } else {
-                ANONYMOUS_ROLE_NAME
-            }
-            .to_string(),
-        );
-        Self {
-            id: user.id,
-            authenticated: user.authenticated,
-            site_roles,
-        }
-    }
-
-    /// The roles of `scope` in `t` mapped from this viewer's site roles.
-    fn mapped<'t>(
-        &self,
-        t: &'t GroupType,
-        scope: RoleScope,
-    ) -> impl Iterator<Item = &'t super::GroupRole> {
-        t.roles.iter().filter(move |r| {
-            r.scope == scope && r.site_roles.iter().any(|s| self.site_roles.contains(s))
-        })
-    }
-
-    /// Whether this viewer, as an outsider of a group of type `t`, holds
-    /// `permission` there.
-    fn outsider_has(&self, t: &GroupType, permission: &str) -> bool {
-        !t.is_private()
-            && self
-                .mapped(t, RoleScope::Outsider)
-                .any(|r| r.grants(permission))
-    }
-
-    /// Whether this viewer, as an active member, holds `permission` through
-    /// the type's insider roles.
-    fn insider_has(&self, t: &GroupType, permission: &str) -> bool {
-        self.mapped(t, RoleScope::Insider)
-            .any(|r| r.grants(permission))
-    }
-
-    /// The scope check: `member` and `individual` are this viewer's standing
-    /// in one group of type `t`.
-    fn has(&self, t: &GroupType, member: bool, individual: &[String], permission: &str) -> bool {
-        if !member {
-            return self.outsider_has(t, permission);
-        }
-        self.insider_has(t, permission)
-            || individual.iter().any(|name| {
-                t.role(name)
-                    .is_some_and(|r| r.scope == RoleScope::Individual && r.grants(permission))
-            })
-    }
-
-    /// Whether `item` meets `cond` for this viewer.
-    fn meets(&self, item: &Item, cond: Cond) -> bool {
-        match cond {
-            Cond::Published => item.is_published(),
-            Cond::Unpublished => !item.is_published(),
-            // The anonymous visitor is nobody's author, whatever `author_id`
-            // a migrated item carries.
-            Cond::Own => self.authenticated && item.author_id == self.id,
-        }
-    }
-}
+/// The viewer as group roles see them.
+type Viewer = ViewerFacts;
 
 // ---------------------------------------------------------------------------
 // The configured types
@@ -231,6 +80,8 @@ impl Viewer {
 #[derive(Debug, Default)]
 pub struct GroupTypeSet {
     types: HashMap<String, GroupType>,
+    /// Each type as the access rule reads it, converted once per set.
+    facts: HashMap<String, GroupTypeFacts>,
     /// Per operation, the item types a type governing it lists as content,
     /// sorted: worked out once per set, not once per row checked.
     content_by_op: HashMap<&'static str, Vec<String>>,
@@ -257,10 +108,20 @@ impl GroupTypeSet {
                 (*op, v)
             })
             .collect();
+        let facts = types
+            .iter()
+            .map(|(name, t)| (name.clone(), GroupTypeFacts::from(t)))
+            .collect();
         Self {
             types,
+            facts,
             content_by_op,
         }
+    }
+
+    /// The type named `name` as the access rule reads it.
+    fn type_facts(&self, name: &str) -> Option<&GroupTypeFacts> {
+        self.facts.get(name)
     }
 
     /// The type named `name`.
@@ -323,7 +184,7 @@ impl GroupTypeSet {
             return None;
         }
         let governing = self.predicate_applies(op, item_types)?;
-        predicate_sql(self, op, &Viewer::of(user), &governing, None)
+        predicate_sql(self, op, &ViewerFacts::of(user), &governing, None)
     }
 
     /// Whether group rules can affect a listing of `item_types` (`None`
@@ -355,6 +216,34 @@ impl GroupTypeSet {
         self.types.get(item_type).is_some_and(|t| t.governs(op))
             || self.governs_content(op, item_type)
     }
+
+    /// The group facts of `item` for `op` (normalized) from its rows in a
+    /// facts query: the item's own type when it is a group, the viewer's
+    /// standing in it, and the groups of known types it is in.
+    fn access_facts(&self, item: &Item, op: &str, facts: &[GroupFact]) -> GroupAccessFacts {
+        let own_type = self.type_facts(&item.item_type).cloned();
+        let own_standing = facts
+            .iter()
+            .find(|f| f.is_self)
+            .map(GroupFact::standing)
+            .unwrap_or_default();
+        let groups = facts
+            .iter()
+            .filter(|f| !f.is_self)
+            .filter_map(|f| {
+                self.type_facts(&f.group_type).map(|t| GroupStanding {
+                    group_type: t.clone(),
+                    standing: f.standing(),
+                })
+            })
+            .collect();
+        GroupAccessFacts::Read {
+            own_type,
+            own_standing,
+            listed_as_content: self.governs_content(op, &item.item_type),
+            groups,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -377,11 +266,27 @@ pub struct GroupFact {
     pub roles: Vec<String>,
 }
 
+impl GroupFact {
+    /// The viewer's standing in this group, as the rule reads it. The facts
+    /// query reads active memberships only: a pending or invited member is
+    /// reported as no member, which the rule treats alike.
+    fn standing(&self) -> Standing {
+        Standing {
+            membership: if self.member {
+                Membership::Active
+            } else {
+                Membership::NotMember
+            },
+            roles: self.roles.clone(),
+        }
+    }
+}
+
 /// The facts for a batch of items, fetched in one query for one viewer and
 /// one operation. They answer only for that viewer, that operation and the
-/// items asked about: [`GroupRules::decide_with`] denies a governed item
-/// they were not fetched for rather than read another viewer's standing or
-/// mistake a missing item for an ungrouped one.
+/// items asked about: [`GroupFacts::access_facts`] reports a governed item
+/// they were not fetched for as unreadable (which denies) rather than read
+/// another viewer's standing or mistake a missing item for an ungrouped one.
 #[derive(Debug)]
 pub struct GroupFacts {
     op: &'static str,
@@ -394,7 +299,7 @@ impl GroupFacts {
     fn new(op: &'static str, user: &UserContext) -> Self {
         Self {
             op,
-            viewer: Viewer::of(user),
+            viewer: ViewerFacts::of(user),
             asked: HashSet::new(),
             by_item: HashMap::new(),
         }
@@ -411,69 +316,30 @@ impl GroupFacts {
             && self.viewer.authenticated == user.authenticated
             && self.asked.contains(&item.id)
     }
-}
 
-/// The rule, applied in Rust to one item with its facts.
-fn evaluate(
-    set: &GroupTypeSet,
-    item: &Item,
-    op: &str,
-    viewer: &Viewer,
-    facts: &[GroupFact],
-) -> GroupDecision {
-    let allowed_by = |t: &GroupType, fact: &GroupFact, clauses: &[Clause]| {
-        clauses.iter().any(|c| {
-            c.conds.iter().all(|cond| viewer.meets(item, *cond))
-                && viewer.has(t, fact.member, &fact.roles, c.permission)
-        })
-    };
-
-    // The group item: its own type decides.
-    if let Some(t) = set.get(&item.item_type) {
-        if !t.governs(op) {
-            return GroupDecision::Ungoverned;
+    /// The group facts of `item` for `op` and `user`, as the rule reads
+    /// them, from these facts and `set`.
+    pub fn access_facts(
+        &self,
+        set: &GroupTypeSet,
+        item: &Item,
+        op: &str,
+        user: &UserContext,
+    ) -> GroupAccessFacts {
+        let Some(op) = normalize_operation(op) else {
+            return GroupAccessFacts::none();
+        };
+        if bypasses(user) || !set.may_govern(&item.item_type, op) {
+            return GroupAccessFacts::none();
         }
-        let standing = facts.iter().find(|f| f.is_self);
-        let allowed = match standing {
-            Some(f) => allowed_by(t, f, group_clauses(op)),
-            None => allowed_by(
-                t,
-                &GroupFact {
-                    item_id: item.id,
-                    group_type: t.machine_name.clone(),
-                    is_self: true,
-                    member: false,
-                    roles: Vec::new(),
-                },
-                group_clauses(op),
-            ),
-        };
-        return if allowed {
-            GroupDecision::Allow
-        } else {
-            GroupDecision::Deny
-        };
-    }
-
-    // Grouped content: governed by every governing type that lists its item
-    // type and holds it; allowed when any of them allows.
-    if !set.governs_content(op, &item.item_type) {
-        return GroupDecision::Ungoverned;
-    }
-    let mut governed = false;
-    for fact in facts.iter().filter(|f| !f.is_self) {
-        let Some(t) = set.get(&fact.group_type).filter(|t| t.governs(op)) else {
-            continue;
-        };
-        governed = true;
-        if allowed_by(t, fact, content_clauses(op)) {
-            return GroupDecision::Allow;
+        if !self.answer_for(item, op, user) {
+            tracing::warn!(
+                item_id = %item.id,
+                "group facts were fetched for another item, viewer or operation; denying"
+            );
+            return GroupAccessFacts::Unreadable;
         }
-    }
-    if governed {
-        GroupDecision::Deny
-    } else {
-        GroupDecision::Ungoverned
+        set.access_facts(item, op, self.for_item(item.id))
     }
 }
 
@@ -549,15 +415,23 @@ impl GroupPredicate {
     /// an unpublished item, `site_rule AND predicate` already says that, and
     /// is what is returned.
     pub fn with_site_rule(&self, site_rule: &str) -> String {
-        if self.unpublished {
-            format!(
-                "(({}) AND (({site_rule}) OR {}))",
-                self.to_sql(),
-                self.governed_sql()
-            )
-        } else {
-            format!("(({site_rule}) AND {})", self.to_sql())
+        if !self.unpublished {
+            return format!("(({site_rule}) AND {})", self.to_sql());
         }
+        self.deciding_governed_rows(site_rule)
+    }
+
+    /// `site_rule` for an ungoverned row and this predicate for a governed
+    /// one, whatever either admits: the item check's own split (B401). Use
+    /// it when `site_rule` can refuse a published row a group grants (an
+    /// Internal stage, a viewer without `access content`), where
+    /// [`Self::with_site_rule`]'s shorter form would lose that row.
+    pub fn deciding_governed_rows(&self, site_rule: &str) -> String {
+        format!(
+            "(({}) AND (({site_rule}) OR {}))",
+            self.to_sql(),
+            self.governed_sql()
+        )
     }
 }
 
@@ -599,6 +473,8 @@ struct Sql<'a> {
     unpublished: bool,
     /// The operation the predicate is for.
     op: &'a str,
+    /// The types, as the access rule reads them.
+    set: &'a GroupTypeSet,
     /// The viewer's computed grants, when known: the type lists then come
     /// from them, narrowed to the types and roles the viewer holds.
     grants: Option<&'a GroupGrants>,
@@ -616,13 +492,13 @@ impl Sql<'_> {
     }
 
     /// The scope check over the group `g` and the membership `gm`, for the
-    /// types in `types`: [`Viewer::has`] as a predicate. `None` when no type
+    /// types in `types`: [`rule::scope_has`] as a predicate. `None` when no type
     /// grants `permission` in any scope.
     fn has(&mut self, types: &[&GroupType], permission: &str) -> Option<String> {
         let (outsider, insider, individual) = self
             .grants
             .and_then(|g| g.lists(types, self.op, permission))
-            .unwrap_or_else(|| scope_lists(self.viewer, types, permission));
+            .unwrap_or_else(|| scope_lists(self.viewer, self.set, types, permission));
 
         let mut parts = Vec::new();
         if !outsider.is_empty() {
@@ -643,7 +519,7 @@ impl Sql<'_> {
         (!parts.is_empty()).then(|| format!("({})", parts.join(" OR ")))
     }
 
-    /// The clauses: [`evaluate`]'s `allowed_by` as a predicate.
+    /// The clauses: the rule's `allowed_by` as a predicate.
     fn clauses(&mut self, clauses: &[Clause], types: &[&GroupType]) -> String {
         let mut parts = Vec::new();
         for c in clauses {
@@ -697,6 +573,7 @@ fn predicate_sql(
         params,
         unpublished: false,
         op,
+        set,
         grants,
     };
     let mut parts = Vec::new();
@@ -752,21 +629,26 @@ fn predicate_sql(
 }
 
 /// The types (outsider, insider) and `type/role` names (individual) that
-/// could grant `permission` to `viewer` among `types`: [`Viewer::has`] split
+/// could grant `permission` to `viewer` among `types`: [`rule::scope_has`] split
 /// by scope, before narrowing to what the viewer holds.
 fn scope_lists(
     viewer: &Viewer,
+    set: &GroupTypeSet,
     types: &[&GroupType],
     permission: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let outsider: Vec<String> = types
+    let facts: Vec<&GroupTypeFacts> = types
         .iter()
-        .filter(|t| viewer.outsider_has(t, permission))
+        .filter_map(|t| set.type_facts(&t.machine_name))
+        .collect();
+    let outsider: Vec<String> = facts
+        .iter()
+        .filter(|t| rule::outsider_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
-    let insider: Vec<String> = types
+    let insider: Vec<String> = facts
         .iter()
-        .filter(|t| viewer.insider_has(t, permission))
+        .filter(|t| rule::insider_has(t, viewer, permission))
         .map(|t| t.machine_name.clone())
         .collect();
     let individual: Vec<String> = types
@@ -843,6 +725,9 @@ impl TypeGrants {
         members_digest: String,
     ) -> Self {
         let held: HashSet<&String> = held_roles.iter().collect();
+        // The type as the rule reads it, converted once for every operation
+        // and permission below.
+        let facts = GroupTypeFacts::from(t);
         let mut lists = Vec::new();
         for op in ops.iter().copied().filter(|op| t.governs(op)) {
             let mut permissions: Vec<&'static str> = content_clauses(op)
@@ -856,8 +741,8 @@ impl TypeGrants {
                 lists.push(PermissionLists {
                     op: op.to_string(),
                     permission: permission.to_string(),
-                    outsider: viewer.outsider_has(t, permission),
-                    insider: member && viewer.insider_has(t, permission),
+                    outsider: rule::outsider_has(&facts, viewer, permission),
+                    insider: member && rule::insider_has(&facts, viewer, permission),
                     individual: t
                         .roles
                         .iter()
@@ -944,8 +829,7 @@ impl GroupGrants {
 /// the key of their grants in that type, so a change to either is never
 /// answered from an old entry.
 fn type_hash(t: &GroupType, viewer: &Viewer) -> String {
-    let mut roles: Vec<&String> = viewer.site_roles.iter().collect();
-    roles.sort();
+    let roles = viewer.effective_site_roles();
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_string(t).unwrap_or_default());
     hasher.update([u8::from(viewer.authenticated)]);
@@ -1062,7 +946,7 @@ impl GroupRules {
         user: &UserContext,
         pause: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>>,
     ) -> Result<Option<GroupGrants>> {
-        let viewer = Viewer::of(user);
+        let viewer = ViewerFacts::of(user);
         let types = set.governing(op);
         if !user.authenticated {
             return Ok(Some(GroupGrants::anonymous(&types, &viewer, op)));
@@ -1155,7 +1039,7 @@ impl GroupRules {
         let key = entry_key(
             user.id,
             group_type,
-            &type_hash(t, &Viewer::of(user)),
+            &type_hash(t, &ViewerFacts::of(user)),
             &user_epoch,
             type_epochs.first()?,
         );
@@ -1233,35 +1117,37 @@ impl GroupRules {
         self.reload().await
     }
 
-    /// What group rules say about `op` on `item` for `user`.
+    /// What group rules say about `op` on `item` for `user`: which group
+    /// step, if any, [`crate::access::decide_item_access`] decides by over
+    /// the facts [`Self::access_facts`] gathers.
     pub async fn decide(&self, item: &Item, op: &str, user: &UserContext) -> Result<GroupDecision> {
+        let groups = self.access_facts(item, op, user).await?;
+        Ok(group_step(item, op, user, groups))
+    }
+
+    /// The group facts of `item` for `op` and `user`: none read when group
+    /// rules cannot govern it (an operation they never decide, a viewer who
+    /// bypasses them, an item type no governing type claims).
+    pub async fn access_facts(
+        &self,
+        item: &Item,
+        op: &str,
+        user: &UserContext,
+    ) -> Result<GroupAccessFacts> {
         let Some(op) = normalize_operation(op) else {
-            return Ok(GroupDecision::Ungoverned);
+            return Ok(GroupAccessFacts::none());
         };
         if bypasses(user) {
-            return Ok(GroupDecision::Ungoverned);
+            return Ok(GroupAccessFacts::none());
         }
         let set = self.types().await?;
         if !set.may_govern(&item.item_type, op) {
-            return Ok(GroupDecision::Ungoverned);
+            return Ok(GroupAccessFacts::none());
         }
         let facts = self
             .facts(&self.inner.pool, &set, &[item], op, user)
             .await?;
-        Ok(self.decide_with(&set, item, op, user, &facts))
-    }
-
-    /// [`Self::decide`] with the facts already fetched by [`Self::facts`] for
-    /// a batch the item is in, so a page of rows costs one query.
-    pub fn decide_with(
-        &self,
-        set: &GroupTypeSet,
-        item: &Item,
-        op: &str,
-        user: &UserContext,
-        facts: &GroupFacts,
-    ) -> GroupDecision {
-        decide_from(set, item, op, user, facts)
+        Ok(facts.access_facts(&set, item, op, user))
     }
 
     /// The facts for every item in `items` group rules may govern for `op`,
@@ -1371,15 +1257,15 @@ impl GroupRules {
         Ok(predicate_sql(
             &set,
             op,
-            &Viewer::of(user),
+            &ViewerFacts::of(user),
             &governing,
             grants.as_ref(),
         ))
     }
 }
 
-/// [`GroupRules::decide_with`]: the rule applied to one item with facts
-/// fetched for a batch.
+/// [`GroupRules::decide`] for one item over facts fetched for a batch.
+#[cfg(test)]
 fn decide_from(
     set: &GroupTypeSet,
     item: &Item,
@@ -1387,20 +1273,33 @@ fn decide_from(
     user: &UserContext,
     facts: &GroupFacts,
 ) -> GroupDecision {
-    let Some(op) = normalize_operation(op) else {
-        return GroupDecision::Ungoverned;
-    };
-    if bypasses(user) || !set.may_govern(&item.item_type, op) {
-        return GroupDecision::Ungoverned;
+    group_step(item, op, user, facts.access_facts(set, item, op, user))
+}
+
+/// What [`crate::access::decide_item_access`] decides `op` on `item` for
+/// `user` by, over `groups` on a stage that refuses no one: a group step,
+/// or none.
+fn group_step(
+    item: &Item,
+    op: &str,
+    user: &UserContext,
+    groups: GroupAccessFacts,
+) -> GroupDecision {
+    let decision = crate::access::decide_item_access(&crate::access::AccessFacts {
+        operation: op.to_string(),
+        viewer: ViewerFacts::of(user),
+        item: crate::access::ItemFacts::of(item),
+        stage: crate::access::StageFacts::live(),
+        groups,
+        plugins: Vec::new(),
+    });
+    match decision.step {
+        crate::access::AccessStep::GroupAllow => GroupDecision::Allow,
+        crate::access::AccessStep::GroupDeny | crate::access::AccessStep::GroupUnreadable => {
+            GroupDecision::Deny
+        }
+        _ => GroupDecision::Ungoverned,
     }
-    if !facts.answer_for(item, op, user) {
-        tracing::warn!(
-            item_id = %item.id,
-            "group facts were fetched for another item, viewer or operation; denying"
-        );
-        return GroupDecision::Deny;
-    }
-    evaluate(set, item, op, &facts.viewer, facts.for_item(item.id))
 }
 
 /// `user_id`'s standing in each of `types` where they are an active member

@@ -1,5 +1,5 @@
 name = "test_item_deny"
-description = "B69 fixture: denies edit on items of type test_edit_denied"
+description = "B69 fixture: denies edit on test_edit_denied items and view on test_view_denied items"
 version = "0.106.0"
 api_version = "0.106"
 default_enabled = false

@@ -328,13 +328,16 @@ impl GatherQueryBuilder {
     /// that post-fetch pass — this predicate only cheaply narrows the candidate
     /// scan so the over-fetch loop is not scanning the corpus.
     ///
-    /// Scope (deliberately conservative — flagged for review): the predicate is
-    /// applied only for an **anonymous** viewer whose permission set carries no
-    /// `any`/`own` grant marker (the standard anonymous role), as `status = 1`.
-    /// For authenticated / richly-permissioned viewers, encoding the full role
-    /// tier in SQL risks diverging from `check_access` and over-excluding
-    /// `view any`-granted unpublished content, so their item access is enforced
-    /// entirely by the post-fetch pass (bounded by the over-fetch scan cap).
+    /// Scope (deliberately conservative): the predicate is applied only for
+    /// an **anonymous** viewer whose role permissions grant nothing beyond
+    /// the published fast path (the standard anonymous role), as `status =
+    /// 1`. Whether they do is read from the item rule's own table of role
+    /// grants ([`crate::access::sql::roles_may_grant`]), so a type grant
+    /// under its older name (`view article content`) counts as much as
+    /// `view any article` (B401). For authenticated viewers their item
+    /// access is enforced entirely by the post-fetch pass (bounded by the
+    /// over-fetch scan cap). A plugin's Grant on an unpublished item to the
+    /// anonymous visitor is not seen here: no in-tree plugin gives one.
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
             // Group rules (B298a): exact, not a superset. The post fetch
@@ -353,14 +356,13 @@ impl GatherQueryBuilder {
             // role-permission logic in SQL.
             // A group role can grant an anonymous viewer unpublished items
             // too (B298a); the group predicate says whether one does.
-            let unpublished_grant_possible = viewer
-                .permissions
-                .iter()
-                .any(|p| p.contains("any") || p.contains("own"))
-                || self
-                    .group_predicate
-                    .as_ref()
-                    .is_some_and(crate::group::GroupPredicate::may_allow_unpublished);
+            let unpublished_grant_possible = crate::access::sql::roles_may_grant(
+                &crate::access::ViewerFacts::of(viewer),
+                "view",
+            ) || self
+                .group_predicate
+                .as_ref()
+                .is_some_and(crate::group::GroupPredicate::may_allow_unpublished);
             if !viewer.authenticated && !unpublished_grant_possible {
                 query.and_where(
                     Expr::col((
@@ -1728,6 +1730,35 @@ mod tests {
              AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
              AND \"item\".\"type\" = 'blog'"
         );
+    }
+
+    /// A type grant under its older name lets the item check show the
+    /// anonymous visitor an unpublished item of the type, so Gather does
+    /// not narrow them to published rows; `access content` alone does.
+    #[test]
+    fn a_legacy_type_grant_keeps_unpublished_candidates_for_the_anonymous() {
+        use crate::tap::UserContext;
+        let def = QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some("article".to_string()),
+            ..Default::default()
+        };
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec![
+            "access content".to_string(),
+            "view article content".to_string(),
+        ];
+        let sql = GatherQueryBuilder::new(def.clone(), LIVE_STAGE_ID)
+            .with_viewer(Some(anonymous))
+            .build_count();
+        assert!(!sql.contains("\"status\""), "{sql}");
+
+        let mut plain = UserContext::anonymous();
+        plain.permissions = vec!["access content".to_string()];
+        let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID)
+            .with_viewer(Some(plain))
+            .build_count();
+        assert!(sql.contains("\"item\".\"status\" = 1"), "{sql}");
     }
 
     #[test]
