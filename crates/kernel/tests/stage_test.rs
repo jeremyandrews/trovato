@@ -1225,3 +1225,245 @@ fn a_staged_alias_to_an_item_on_another_stage_is_held_back() {
         .await;
     });
 }
+
+/// Remove what a test made, clearing the search index queue last: deleting a
+/// published Live item queues it again (the `item` delete trigger).
+async fn cleanup_after_publish(
+    app: &common::TestApp,
+    items: &[Uuid],
+    aliases: &[&str],
+    menus: &[&str],
+    authors: &[Uuid],
+    stages: &[Uuid],
+) {
+    sqlx::query("DELETE FROM url_alias WHERE alias = ANY($1)")
+        .bind(aliases)
+        .execute(&app.db)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM menu_link WHERE menu_name = ANY($1)")
+        .bind(menus)
+        .execute(&app.db)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+        .bind(items)
+        .execute(&app.db)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+        .bind(items)
+        .execute(&app.db)
+        .await
+        .ok();
+    for stage in stages {
+        sqlx::query("DELETE FROM stage_deletion WHERE stage_id = $1")
+            .bind(stage)
+            .execute(&app.db)
+            .await
+            .ok();
+        cleanup_stage(app, *stage).await;
+    }
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind(authors)
+        .execute(&app.db)
+        .await
+        .ok();
+}
+
+/// A deletion record of an item that is not a UUID fails the publish and
+/// stays recorded, rather than being dropped unapplied.
+#[test]
+fn a_malformed_item_deletion_fails_the_publish_and_stays_recorded() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage = common::create_test_stage(app, "bad_del").await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'item', 'not-a-uuid', 1)",
+        )
+        .bind(stage)
+        .execute(&app.db)
+        .await
+        .expect("record the deletion");
+
+        let result = app.stage().publish(stage).await;
+        let error = format!("{:#}", result.expect_err("the publish should fail"));
+        assert!(error.contains("not-a-uuid"), "{error}");
+        let kept: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stage_deletion WHERE stage_id = $1")
+                .bind(stage)
+                .fetch_one(&app.db)
+                .await
+                .expect("count records");
+        assert_eq!(kept, 1, "the record should stay");
+
+        cleanup_after_publish(app, &[], &[], &[], &[], &[stage]).await;
+    });
+}
+
+/// A staged alias the editor skips stays on its stage even when the same
+/// publish deletes the item it points at.
+#[test]
+fn a_skipped_alias_to_a_deleted_item_stays_on_its_stage() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage_a = common::create_test_stage(app, "skdel_a").await;
+        let stage_b = common::create_test_stage(app, "skdel_b").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+        let doomed = insert_plan_item(
+            app,
+            LIVE_STAGE_ID,
+            author,
+            "Doomed",
+            None,
+            now - 10,
+            now - 10,
+        )
+        .await;
+        let other = insert_plan_item(app, stage_b, author, "Other", None, now, now).await;
+        let path = format!("/b400e-skdel-{}", Uuid::now_v7().simple());
+        insert_plan_alias(app, stage_a, &format!("/item/{doomed}"), &path).await;
+        insert_plan_alias(app, stage_b, &format!("/item/{other}"), &path).await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'item', $2, $3)",
+        )
+        .bind(stage_a)
+        .bind(doomed.to_string())
+        .bind(now)
+        .execute(&app.db)
+        .await
+        .expect("record the deletion");
+
+        let mut per_entity = std::collections::HashMap::new();
+        per_entity.insert(format!("url_alias:{path}"), Resolution::Skip);
+        let result = app
+            .stage()
+            .publish_with_resolution(stage_a, ConflictResolution::PerEntity(per_entity))
+            .await
+            .expect("publish should return a result");
+        assert!(result.success, "publish failed: {:?}", result.error_message);
+        assert_eq!(result.items_deleted, 1);
+
+        let on_stage: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(stage_a)
+                .fetch_one(&app.db)
+                .await
+                .expect("count staged aliases");
+        assert_eq!(on_stage, 1, "the skipped alias should stay on its stage");
+
+        cleanup_after_publish(
+            app,
+            &[doomed, other],
+            &[&path],
+            &[],
+            &[author],
+            &[stage_a, stage_b],
+        )
+        .await;
+    });
+}
+
+/// A staged menu link under a staged parent that is held back stays with its
+/// parent rather than reaching Live under a link that is not there.
+#[test]
+fn a_child_menu_link_stays_on_the_stage_with_its_held_parent() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage_a = common::create_test_stage(app, "menu_a").await;
+        let stage_b = common::create_test_stage(app, "menu_b").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+        let menu = format!("b400e_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", None, now, now).await;
+        let parent =
+            insert_plan_menu_link(app, stage_a, &menu, &format!("/item/{elsewhere}")).await;
+        let child = insert_plan_menu_link(app, stage_a, &menu, "/contact").await;
+        sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
+            .bind(parent)
+            .bind(child)
+            .execute(&app.db)
+            .await
+            .expect("nest the child");
+
+        let result = app
+            .stage()
+            .publish(stage_a)
+            .await
+            .expect("publish should return a result");
+        assert!(result.success, "publish failed: {:?}", result.error_message);
+        assert!(
+            result
+                .conflicts
+                .iter()
+                .any(|c| c.entity_type == "menu_link" && c.entity_id == child.to_string()),
+            "the child should be reported: {:?}",
+            result.conflicts
+        );
+        let stages: Vec<Uuid> =
+            sqlx::query_scalar("SELECT stage_id FROM menu_link WHERE menu_name = $1")
+                .bind(&menu)
+                .fetch_all(&app.db)
+                .await
+                .expect("read the links");
+        assert_eq!(
+            stages,
+            vec![stage_a, stage_a],
+            "both links stay on the stage"
+        );
+
+        cleanup_after_publish(
+            app,
+            &[elsewhere],
+            &[],
+            &[&menu],
+            &[author],
+            &[stage_a, stage_b],
+        )
+        .await;
+    });
+}
+
+/// A staged alias whose source names an item on another stage in upper case
+/// is a reference to it too, and is held back.
+#[test]
+fn an_upper_case_alias_to_an_item_on_another_stage_is_held_back() {
+    run_test(async {
+        let app = shared_app().await;
+        let stage_a = common::create_test_stage(app, "upper_a").await;
+        let stage_b = common::create_test_stage(app, "upper_b").await;
+        let author = create_test_author(app).await;
+        let now = chrono::Utc::now().timestamp();
+        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", None, now, now).await;
+        let path = format!("/b400e-upper-{}", Uuid::now_v7().simple());
+        let source = format!("/item/{}", elsewhere.to_string().to_uppercase());
+        insert_plan_alias(app, stage_a, &source, &path).await;
+
+        let result = app
+            .stage()
+            .publish(stage_a)
+            .await
+            .expect("publish should return a result");
+        assert!(result.success, "publish failed: {:?}", result.error_message);
+        let on_live: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(LIVE_STAGE_ID)
+                .fetch_one(&app.db)
+                .await
+                .expect("count Live aliases");
+        assert_eq!(on_live, 0, "the alias should not reach Live");
+
+        cleanup_after_publish(
+            app,
+            &[elsewhere],
+            &[&path],
+            &[],
+            &[author],
+            &[stage_a, stage_b],
+        )
+        .await;
+    });
+}

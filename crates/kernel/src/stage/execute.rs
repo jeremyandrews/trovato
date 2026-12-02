@@ -8,7 +8,7 @@
 //! item a staged alias or menu link points at, so none of them can be deleted
 //! between the plan and the commit. Conflict detection reads without locks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail};
 // The only text spliced into these queries is a constant lock clause
@@ -21,7 +21,7 @@ use super::PublishPhase;
 use super::plan::{
     Deletion, LiveAlias, LiveConfig, LiveItem, LiveMenuLink, OtherStageTouch, OtherTouch,
     PublishSnapshot, PublishStep, StagedAlias, StagedConfig, StagedItem, StagedMenuLink,
-    item_of_path,
+    item_of_path, item_paths,
 };
 use crate::models::stage::LIVE_STAGE_ID;
 
@@ -86,7 +86,7 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, path, parent_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -98,6 +98,7 @@ pub(crate) async fn load_snapshot(
         .map(|r| StagedMenuLink {
             id: r.get("id"),
             path: r.get("path"),
+            parent: r.get("parent_id"),
         })
         .collect();
 
@@ -110,23 +111,34 @@ pub(crate) async fn load_snapshot(
     .fetch_all(&mut **tx)
     .await
     .context("failed to load the stage's deletions")?;
+    // A record of a kind the publish applies must name a row by UUID; one
+    // that does not fails the publish and stays recorded, rather than being
+    // discarded unapplied.
     snapshot.deletions = rows
         .iter()
         .map(|r| {
             let entity_type: String = r.get("entity_type");
             let entity_id: String = r.get("entity_id");
             let deleted_at: i64 = r.get("deleted_at");
-            match (entity_type.as_str(), Uuid::parse_str(&entity_id)) {
-                ("item", Ok(id)) => Deletion::Item { id, deleted_at },
-                ("url_alias", Ok(id)) => Deletion::UrlAlias { id },
-                ("menu_link", Ok(id)) => Deletion::MenuLink { id },
+            let id = || {
+                Uuid::parse_str(&entity_id).with_context(|| {
+                    format!("the stage's {entity_type} deletion record {entity_id:?} is not a UUID")
+                })
+            };
+            Ok(match entity_type.as_str() {
+                "item" => Deletion::Item {
+                    id: id()?,
+                    deleted_at,
+                },
+                "url_alias" => Deletion::UrlAlias { id: id()? },
+                "menu_link" => Deletion::MenuLink { id: id()? },
                 _ => Deletion::Other {
                     entity_type,
                     entity_id,
                 },
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     let rows = sqlx::query(
         "SELECT s.entity_type, s.entity_id, r.created FROM config_stage_association s \
@@ -229,7 +241,8 @@ async fn load_live(
         .collect();
 
     // What deleting those items removes on Live.
-    let sources: Vec<String> = deleted.iter().map(|id| format!("/item/{id}")).collect();
+    // Every path form `item_of_path` reads as a deleted item.
+    let sources: Vec<String> = deleted.iter().flat_map(|id| item_paths(*id)).collect();
     let rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT id, alias, source FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
          ORDER BY id{}",
@@ -255,7 +268,7 @@ async fn load_live(
         snapshot
             .aliases
             .iter()
-            .filter(|a| sources.contains(&a.source))
+            .filter(|a| item_of_path(&a.source).is_some_and(|id| deleted.contains(&id)))
             .map(|a| a.alias.clone()),
     );
     let rows = sqlx::query(AssertSqlSafe(format!(
@@ -400,25 +413,28 @@ pub(crate) struct PublishCounts {
 }
 
 /// The items the search index queue must hear about: those moved and those
-/// whose alias moves or is deleted (upserts), and those deleted (deletes).
-fn search_index_items(snapshot: &PublishSnapshot, steps: &[PublishStep]) -> (Vec<Uuid>, Vec<Uuid>) {
+/// whose alias moves or is deleted (upserts), and those deleted (deletes);
+/// and the deleted aliases the snapshot does not hold, whose sources must be
+/// read before they go. One pass over the aliases and one over the steps.
+fn search_index_items(
+    snapshot: &PublishSnapshot,
+    steps: &[PublishStep],
+) -> (Vec<Uuid>, Vec<Uuid>, Vec<Uuid>) {
+    let sources: HashMap<Uuid, &str> = snapshot
+        .aliases
+        .iter()
+        .map(|a| (a.id, a.source.as_str()))
+        .chain(
+            snapshot
+                .live
+                .aliases
+                .iter()
+                .map(|a| (a.id, a.source.as_str())),
+        )
+        .collect();
     let mut upserts = BTreeSet::new();
     let mut deletes = BTreeSet::new();
-    let alias_source = |id: Uuid| {
-        snapshot
-            .aliases
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.source.as_str())
-            .or_else(|| {
-                snapshot
-                    .live
-                    .aliases
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(|a| a.source.as_str())
-            })
-    };
+    let mut unknown = Vec::new();
     for step in steps {
         match step {
             PublishStep::MoveItem { id } => {
@@ -428,14 +444,19 @@ fn search_index_items(snapshot: &PublishSnapshot, steps: &[PublishStep]) -> (Vec
                 deletes.insert(*id);
             }
             PublishStep::MoveAlias { id } | PublishStep::DeleteAlias { id } => {
-                if let Some(item) = alias_source(*id).and_then(item_of_path) {
-                    upserts.insert(item);
+                match sources.get(id) {
+                    Some(source) => upserts.extend(item_of_path(source)),
+                    None => unknown.push(*id),
                 }
             }
             _ => {}
         }
     }
-    (upserts.into_iter().collect(), deletes.into_iter().collect())
+    (
+        upserts.into_iter().collect(),
+        deletes.into_iter().collect(),
+        unknown,
+    )
 }
 
 /// Carry out `steps` in order, moving onto `target`. Consecutive steps of one
@@ -450,18 +471,7 @@ pub(crate) async fn execute_steps(
 ) -> std::result::Result<PublishCounts, (PublishPhase, anyhow::Error)> {
     // A record deletion of an alias the stage does not hold is not in the
     // snapshot; read its source now, before it goes, for the search index.
-    let (mut upserts, deletes) = search_index_items(snapshot, steps);
-    let unknown: Vec<Uuid> = steps
-        .iter()
-        .filter_map(|s| match s {
-            PublishStep::DeleteAlias { id } => Some(*id),
-            _ => None,
-        })
-        .filter(|id| {
-            !snapshot.aliases.iter().any(|a| a.id == *id)
-                && !snapshot.live.aliases.iter().any(|a| a.id == *id)
-        })
-        .collect();
+    let (mut upserts, deletes, unknown) = search_index_items(snapshot, steps);
     if !unknown.is_empty() {
         let sources: Vec<String> =
             sqlx::query_scalar("SELECT source FROM url_alias WHERE id = ANY($1)")
@@ -509,17 +519,19 @@ fn ids(batch: &[PublishStep]) -> Vec<Uuid> {
         .collect()
 }
 
-/// Remove the stage's deletion records of `entity_type` for `ids`.
+/// Remove the stage's deletion records of `entity_type` for `ids`, whichever
+/// form of each UUID the record was written in (the loader parsed it with
+/// `Uuid::parse_str`): its last 32 hex digits are the UUID.
 async fn clear_records(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,
     entity_type: &str,
     ids: &[Uuid],
 ) -> Result<()> {
-    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let ids: Vec<String> = ids.iter().map(|id| id.simple().to_string()).collect();
     sqlx::query(
         "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = $2 \
-         AND lower(entity_id) = ANY($3)",
+         AND right(regexp_replace(lower(entity_id), '[^0-9a-f]', '', 'g'), 32) = ANY($3)",
     )
     .bind(source)
     .bind(entity_type)
@@ -613,24 +625,28 @@ async fn execute_batch(
             counts.dependents_published += moved.rows_affected() as i64;
         }
         PublishStep::DiscardDeletion { .. } => {
-            for step in batch {
-                if let PublishStep::DiscardDeletion {
-                    entity_type,
-                    entity_id,
-                } = step
-                {
-                    sqlx::query(
-                        "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = $2 \
-                         AND entity_id = $3",
-                    )
-                    .bind(source)
-                    .bind(entity_type)
-                    .bind(entity_id)
-                    .execute(&mut **tx)
-                    .await
-                    .context("failed to discard a deletion record")?;
-                }
-            }
+            let (types, ids): (Vec<&str>, Vec<&str>) = batch
+                .iter()
+                .filter_map(|step| match step {
+                    PublishStep::DiscardDeletion {
+                        entity_type,
+                        entity_id,
+                    } => Some((entity_type.as_str(), entity_id.as_str())),
+                    _ => None,
+                })
+                .unzip();
+            sqlx::query(
+                "DELETE FROM stage_deletion d USING unnest($2::text[], $3::text[]) \
+                 AS r(entity_type, entity_id) \
+                 WHERE d.stage_id = $1 AND d.entity_type = r.entity_type \
+                 AND d.entity_id = r.entity_id",
+            )
+            .bind(source)
+            .bind(&types)
+            .bind(&ids)
+            .execute(&mut **tx)
+            .await
+            .context("failed to discard deletion records")?;
         }
     }
     Ok(())

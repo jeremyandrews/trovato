@@ -538,7 +538,9 @@ impl StageService {
     ///
     /// Returns a list of conflicts found. Empty list means no conflicts. They
     /// are the conflicts [`plan::plan_publish`] reports for the stage as it is
-    /// now, from the same snapshot a publish loads, so the two cannot differ.
+    /// now, read by the same loader and decided by the same function a publish
+    /// uses. A publish loads its own snapshot later, so a change in between
+    /// (a Live edit, another stage) shows in the publish's own conflicts.
     pub async fn detect_conflicts(&self, stage_id: Uuid) -> Result<Vec<ConflictInfo>> {
         if stage_id == LIVE_STAGE_ID {
             return Ok(Vec::new());
@@ -686,9 +688,9 @@ impl StageService {
 /// Move URL aliases and menu links from `source` to `target`: every one on the
 /// stage, or with `item`, only those that point at that item (`/item/{id}`).
 ///
-/// The one place a dependent changes stage. A whole-stage publish calls it with
-/// no item; a single item's stage move (`Item::update`) calls it with the item,
-/// in the same transaction as the item row. Returns the number of rows moved.
+/// A single item's stage move (`Item::update`) calls it with the item, in the
+/// same transaction as the item row; a whole-stage publish moves the rows its
+/// plan names instead (`execute.rs`). Returns the number of rows moved.
 /// A row the target already has (the same alias, or the same menu path) fails
 /// the statement on its unique constraint, which rolls back the transaction
 /// rather than overwriting the target's row.
