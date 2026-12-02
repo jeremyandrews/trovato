@@ -91,10 +91,10 @@ use serde_json::Value;
 
 #[plugin_tap_result]
 fn tap_queue_worker(job: Value) -> Result<(), String> {
-    match deliver(&job)? {
-        410 => Err(QueueError::permanent("subscription is gone")),
-        503 => Err(QueueError::retry("upstream said 503")),
-        _ => Ok(()),
+    match deliver(&job) {
+        Ok(()) => Ok(()),
+        Err(410) => Err(QueueError::permanent("subscription is gone")),
+        Err(status) => Err(QueueError::retry(format!("upstream said {status}"))),
     }
 }
 ```
