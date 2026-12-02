@@ -172,7 +172,7 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | --- | --- | --- |
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
-| One target, both passes | 60 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
+| One target's test time, both passes | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
 | A shard's integration passes | 1200 s | the same |
 | The suite's integration passes | 5% over the last `suite` baseline | the same |
 | A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
@@ -272,18 +272,21 @@ measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 
 | Gate | Where it runs | Budget | Fails when |
 | --- | --- | --- | --- |
-| Target | each Test shard, step *Target time budget* | `target 60` | a target's two passes add up to more than 60 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
+| Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times over both passes added up, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
 | Shard | each Test shard, step *Shard time budget* | `shard 1200` | the shard's two integration passes, building and linking included, take more than 1200 s; it prints the shard's ten most expensive targets |
 | Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' passes add up to more than 5% over the baseline |
 
 How each one measures:
 
-- **Target** sums libtest's `finished in` for the target over both passes
-  (`pass-N.txt`), the time it holds its shard. Not the sum of its tests' own
-  times: four run at once, and a test waiting for a lock is charged the wait,
-  so that sum counts the same second up to four times (`field_index_test`:
-  435 test-seconds in 126 s).
+- **Target** sums each test's own time (`pass-N.tests`, libtest's
+  `--report-time`) over both passes. That counts a test added to a target
+  even when it runs beside the others and the target's wall time hardly
+  moves: three 20 s tests added to `cron_scheduler_test` raised its wall time
+  from 41 to 51 s and its test time by 120 s. Four tests run at once and a
+  test is charged its lock waits, so test time is larger than wall time
+  (`field_index_test`: 435 s of test time in 126 s), and the budget is set
+  from it, 150 s. What the shard pays in wall time is the shard gate's.
 - **Shard** adds `pass-1.time` and `pass-2.time`, which
   `scripts/ci-test-shard.sh` writes (`PASS_TIME_FILE`): the first pass
   builds and links the shard's test binaries and runs them, the second runs
@@ -324,7 +327,8 @@ ways out, and a reviewer sees which one was taken:
    Test job's `timeout-minutes` and the table above.
 
 The first baselines (2026-12-02), from the warm runs after B396 listed in the
-budgets file: the slowest target off the allowlist took 46.6 s; shards took
+budgets file: the target with the most test time off the allowlist measured
+130.4 s (`redis_stuck_test`, steady at 120 to 130 s); shards took
 566 to 1090 s; the suite 2817 to 3679 s, so the baseline is 3700 s, the
 slowest run rounded up, since runner speed alone moves the total by about
 ten percent. Against the B396 "before" runs 46713247133 and 46720291922 the

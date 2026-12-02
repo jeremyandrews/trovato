@@ -197,24 +197,29 @@ tb_has() { # tb_has <name> <text>: the last run's output contains the text
   if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
 }
 
-# Per target: both passes added together.
-printf 'trovato-kernel::a_test 25.0\ntrovato-kernel::big_test 90.0\n' > "$WORK/p1.txt"
-printf 'trovato-kernel::a_test 25.0\ntrovato-kernel::big_test 90.0\n' > "$WORK/p2.txt"
-expect "target: 50 s over both passes, and an allowlisted 180 s, pass" 0 tb target "$WORK/p1.txt" "$WORK/p2.txt"
-printf 'trovato-kernel::a_test 31.0\n' > "$WORK/p1-over.txt"
-expect "target: 31 s a pass, 56 s with the other, passes" 0 tb target "$WORK/p1-over.txt" "$WORK/p2.txt"
-printf 'trovato-kernel::a_test 36.0\n' > "$WORK/p1-over.txt"
-expect "target: 36 and 25 s, 61 s over both passes, fails" 1 tb target "$WORK/p1-over.txt" "$WORK/p2.txt"
+# Per target: its tests' own times, both passes added together.
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
+cp "$WORK/p1.tests" "$WORK/p2.tests"
+expect "target: 50 s of tests over both passes, and an allowlisted 180 s, pass" 0 tb target "$WORK/p1.tests" "$WORK/p2.tests"
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test three 6.0\n' > "$WORK/p1-over.tests"
+expect "target: 31 s in one pass, 56 s with the other, passes" 0 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+# Three tests, none slow, that each run beside the others: the gate counts
+# all three, not the wall time they share.
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test new_1 4.0\ntrovato-kernel::a_test new_2 4.0\ntrovato-kernel::a_test new_3 3.0\n' > "$WORK/p1-over.tests"
+expect "target: 36 and 25 s, 61 s of tests over both passes, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
 tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 61.0 | <why it cannot be faster>"
 tb_has "target: the failure names the file" ".config/slow-tests.txt"
-printf 'trovato-kernel::big_test 120.0\n' > "$WORK/p1-big.txt"
-expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.txt" "$WORK/p2.txt"
+printf 'trovato-kernel::big_test one 120.0\n' > "$WORK/p1-big.tests"
+expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
 tb_has "target: and says what to write" "@target trovato-kernel::big_test | 210.0 | <reason>"
-printf 'trovato-kernel::slow_test 70.0\n' > "$WORK/p1-test.txt"
-expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.txt" "$WORK/p2.txt"
-expect "target: a missing report fails" 1 tb target "$WORK/p1.txt" "$WORK/no-such-pass-2.txt"
-: > "$WORK/empty.txt"
-expect "target: an empty report fails" 1 tb target "$WORK/p1.txt" "$WORK/empty.txt"
+printf 'trovato-kernel::slow_test one_slow_test 70.0\n' > "$WORK/p1-test.tests"
+expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p2.tests"
+printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
+expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p2.tests"
+tb_has "target: and counted whole" "@target trovato-kernel::a_test | 95.0 |"
+expect "target: a missing report fails" 1 tb target "$WORK/p1.tests" "$WORK/no-such-pass-2.tests"
+: > "$WORK/empty.tests"
+expect "target: an empty report fails" 1 tb target "$WORK/p1.tests" "$WORK/empty.tests"
 
 # A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
 mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
@@ -293,7 +298,8 @@ printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\nsuite 4000\n' > "$WOR
 expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\n' > "$WORK/nobase.txt"
 expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-expect "shard: no shard budget fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.txt"
+printf 'shard 1200\n' > "$WORK/notarget.txt"
+expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
 
 expect "summary: a table of the shards and the suite" 0 tb summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
 tb_has "summary: a shard's row" "| 4 | 1210 s | 1200 s | 101% | no |"

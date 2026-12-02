@@ -602,17 +602,18 @@ jobs:
           # shellcheck disable=SC2086
           ./scripts/ci-slow-tests.sh $reports
 
-      # The per target budget: each integration target's two passes added
-      # together, against `target` in .config/ci-budgets.txt or its `@target`
-      # line in .config/slow-tests.txt. A target can stay under 30 s a test
-      # and still grow by a minute a run from many tests (field_index_test
-      # reached 146 to 174 s that way before B396).
+      # The per target budget: each integration target's tests, their own
+      # times over both passes added together, against `target` in
+      # .config/ci-budgets.txt or its `@target` line in
+      # .config/slow-tests.txt. A target can stay under 30 s a test and still
+      # grow by a minute a run from many tests (field_index_test reached 146
+      # to 174 s that way before B396).
       #
       # Both read only the timings, so they follow the second pass, not the
       # guards after it: a guard that fails does not hide them.
       - name: Target time budget
         if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
-        run: ./scripts/ci-time-budgets.sh target target/ci-timings/pass-1.txt target/ci-timings/pass-2.txt
+        run: ./scripts/ci-time-budgets.sh target target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
 
       # The per shard budget: this shard's two integration passes, building
       # and linking included, against `shard` in .config/ci-budgets.txt, with

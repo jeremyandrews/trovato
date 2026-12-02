@@ -6,10 +6,10 @@
 # The numbers are in .config/ci-budgets.txt; docs/testing-ci.md ("Keeping
 # tests short") says what each gate is for and how to fix a red one.
 #
-#   ./scripts/ci-time-budgets.sh target <pass-1.txt> <pass-2.txt>
-#       Each integration target's two passes added together, held to the
-#       `target` budget, or to twice its `@target` line in
-#       .config/slow-tests.txt.
+#   ./scripts/ci-time-budgets.sh target <pass-1.tests> <pass-2.tests>
+#       Each integration target's tests, their own times over both passes
+#       added together, held to the `target` budget, or to twice its
+#       `@target` line in .config/slow-tests.txt.
 #   ./scripts/ci-time-budgets.sh shard <dir>
 #       One shard's own work: both integration passes, the first of which
 #       builds and links its test binaries, held to the `shard` budget, with
@@ -79,10 +79,12 @@ seconds() {
     || die "report $1 does not hold a number of seconds"
 }
 
-# per_target <pass-N.txt>...: `<seconds> <target>`, both passes added, slowest first.
+# per_target <report>...: `<seconds> <target>`, every line of a target added,
+# slowest first. A line's seconds are its last field: a `pass-N.txt` line is
+# `<target> <seconds>`, a `pass-N.tests` line `<target> <test name> <seconds>`.
 per_target() {
   need "$@"
-  awk 'NF >= 2 { s[$1] += $2 } END { for (k in s) printf "%.1f %s\n", s[k], k }' "$@" | sort -k1,1 -rn -k2,2
+  awk 'NF >= 2 { s[$1] += $NF } END { for (k in s) printf "%.1f %s\n", s[k], k }' "$@" | sort -k1,1 -rn -k2,2
 }
 
 # cache_hit <dir>: true when the shard restored rust-cache's exact key.
@@ -117,11 +119,11 @@ gate_fail() { # gate_fail <message>: an error, or with REPORT_ONLY a warning
 }
 
 cmd_target() {
-  [ "$#" -gt 0 ] || die "usage: $0 target <pass-N.txt>..."
+  [ "$#" -gt 0 ] || die "usage: $0 target <pass-N.tests>..."
   local limit out
   limit=$(budget target)
   per_target "$@" > "$TMP/targets"
-  echo "slowest targets, both passes:"
+  echo "targets with the most test time, both passes:"
   awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
   # Allowlist lines for a target: `@target <package>::<target> | <seconds> | <reason>`.
   out=$(awk -v limit="$limit" -v allow="$ALLOW" '
@@ -137,9 +139,9 @@ cmd_target() {
     {
       if ($2 in rec) {
         if ($1 > 2 * rec[$2])
-          printf "%s took %.1f s over both passes, over twice the %.1f s its @target line in .config/slow-tests.txt records. Make it faster, or write its new time and reason there: @target %s | %.1f | <reason>\n", $2, $1, rec[$2], $2, $1
+          printf "%s took %.1f s of test time over both passes, over twice the %.1f s its @target line in .config/slow-tests.txt records. Make it faster, or write its new time and reason there: @target %s | %.1f | <reason>\n", $2, $1, rec[$2], $2, $1
       } else if ($1 > limit) {
-        printf "%s took %.1f s over both passes, over the %s s target budget (.config/ci-budgets.txt). Make it faster, or add to .config/slow-tests.txt: @target %s | %.1f | <why it cannot be faster>\n", $2, $1, limit, $2, $1
+        printf "%s took %.1f s of test time over both passes, over the %s s target budget (.config/ci-budgets.txt). Make it faster, or add to .config/slow-tests.txt: @target %s | %.1f | <why it cannot be faster>\n", $2, $1, limit, $2, $1
       }
     }' "$TMP/targets")
   if [ -n "$out" ]; then

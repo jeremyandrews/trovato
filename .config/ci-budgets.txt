@@ -8,12 +8,18 @@
 # on main, and 46822022197, 46884146442, 46896557247, 46901298694 and
 # 46902336599 on other pull requests (2026-12-01 and 02).
 
-# One integration target, in seconds: its two passes added together, as
-# libtest's `finished in` measured them. The slowest target not on the
-# allowlist measured 46.6 s (config_import_test, 46754833195). To let one
-# target take longer, do not raise this: add a `@target` line to
-# .config/slow-tests.txt with its measured time and the reason.
-target 60
+# One integration target, in seconds: its tests' own times (libtest's
+# `--report-time`) over both passes, added together. That counts what was
+# added to a target even when it runs beside the target's other tests and
+# costs the shard little wall time; the shard and suite budgets below count
+# the wall time. Four tests run at once and a test is charged its lock
+# waits, so this is larger than the target's time: field_index_test is 435 s
+# of test time in 126 s. The slowest target not on the allowlist measured
+# 130.4 s (redis_stuck_test, 46847984841; it ranges 120 to 130 s) and the
+# next 101.7 s. To let one target take longer, do not raise this: add a
+# `@target` line to .config/slow-tests.txt with its measured time and the
+# reason.
+target 150
 
 # One Test shard's own work, in seconds: the first integration pass
 # (building and linking its test binaries, then running them) plus the
