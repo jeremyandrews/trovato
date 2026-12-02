@@ -259,6 +259,7 @@ jobs:
       # (B371). The Pagefind Harness and Rollback jobs, off the critical path,
       # keep only the registry for the same reason.
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: profile-${{ steps.profile.outputs.hash }}
@@ -402,6 +403,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           TIMINGS_FILE: target/ci-timings/pass-1.txt
           TEST_TIMINGS_FILE: target/ci-timings/pass-1.tests
+          PASS_TIME_FILE: target/ci-timings/pass-1.time
         run: mkdir -p target/ci-timings && ./scripts/ci-test-shard.sh
 
       # A snapshot of the rows that a pass must not add to, for the guard after
@@ -472,6 +474,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           TIMINGS_FILE: target/ci-timings/pass-2.txt
           TEST_TIMINGS_FILE: target/ci-timings/pass-2.tests
+          PASS_TIME_FILE: target/ci-timings/pass-2.time
         run: ./scripts/ci-test-shard.sh
 
       # A pass must not leave state behind.
@@ -599,6 +602,31 @@ jobs:
           # shellcheck disable=SC2086
           ./scripts/ci-slow-tests.sh $reports
 
+      # The per target budget: each integration target's tests, their own
+      # times over both passes added together, against `target` in
+      # .config/ci-budgets.txt or its `@target` line in
+      # .config/slow-tests.txt. A target can stay under 30 s a test and still
+      # grow by a minute a run from many tests (field_index_test reached 146
+      # to 174 s that way before B396).
+      #
+      # Both read only the timings, so they follow the second pass, not the
+      # guards after it: a guard that fails does not hide them.
+      - name: Target time budget
+        if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
+        run: ./scripts/ci-time-budgets.sh target target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
+
+      # The per shard budget: this shard's two integration passes, building
+      # and linking included, against `shard` (or `shard4`) in .config/ci-budgets.txt,
+      # with its ten most expensive targets. A shard that restored no exact cache
+      # builds its dependencies too, so it is reported, not failed. The cache
+      # result is written here, into the timings the artifact keeps, for the
+      # Test time budgets job.
+      - name: Shard time budget
+        if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
+        run: |
+          echo "${{ steps.cache.outputs.cache-hit || 'false' }}" > target/ci-timings/cache-hit.txt
+          ./scripts/ci-time-budgets.sh shard target/ci-timings ${{ matrix.shard }}
+
       # The measured times, kept so the partition in .config/ci-test-weights.txt
       # can be refreshed from real runs (docs/testing-ci.md says how).
       - name: Keep the test timings
@@ -611,6 +639,47 @@ jobs:
             target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 30
+
+  # The budgets only the whole suite can see, after every Test shard
+  # (scripts/ci-time-budgets.sh, .config/ci-budgets.txt): each target's
+  # measured time against its weight in .config/ci-test-weights.txt, so the
+  # partition never goes stale, and the suite's total against its baseline,
+  # so added test time is a written decision. On a pull request they fail; on
+  # a push to `main`, which the pull request already passed, they warn. The
+  # job summary shows each shard and the suite against their budgets.
+  test-budgets:
+    name: Test time budgets
+    needs: test
+    # Not only after green shards: a shard that failed its own budget has
+    # uploaded complete timings, and the summary is most worth reading then.
+    # The gates below need every shard's timings, so they wait for green.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        # pipefail, so the summary step fails when the script does.
+        shell: bash
+    env:
+      REPORT_ONLY: ${{ github.event_name == 'push' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-timings-shard-*
+          path: timings
+      # A shard that stopped before its second pass leaves its timings
+      # incomplete; the summary then fails here without failing the job,
+      # which the shard has already done.
+      - name: Job summary
+        continue-on-error: ${{ needs.test.result != 'success' }}
+        run: ./scripts/ci-time-budgets.sh summary timings/test-timings-shard-{1,2,3,4} | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Weights drift
+        if: ${{ !cancelled() && needs.test.result == 'success' }}
+        run: ./scripts/ci-time-budgets.sh drift timings/test-timings-shard-{1,2,3,4}
+      - name: Suite time ratchet
+        if: ${{ !cancelled() && needs.test.result == 'success' }}
+        run: ./scripts/ci-time-budgets.sh suite timings/test-timings-shard-{1,2,3,4}
 
   # On every pull request, like every other job here (B371). The report is
   # not a gate, but the job is: it builds and runs every test under
