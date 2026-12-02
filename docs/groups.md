@@ -40,7 +40,7 @@ a member is a relationship of kind `member` to a user, in state `active`,
 an item. Only an `active` member is an insider: a pending or invited member
 is still an outsider.
 A member must be an existing user: adding an id with no `users` row is
-refused, since nothing would ever remove that membership.
+refused, since no user deletion would ever remove that membership.
 
 **Adding or removing an item never re-saves it.** Its row, its `changed`
 time and its revisions stay as they were. The relationship and the group's

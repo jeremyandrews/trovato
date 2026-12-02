@@ -1072,3 +1072,97 @@ fn a_member_who_is_not_a_user_is_refused() {
         );
     });
 }
+
+#[test]
+fn a_full_group_refuses_an_unknown_user_as_unknown() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("ghostfull");
+        let users = setup(app, &n).await;
+        let groups = app.state.groups();
+        let mut t = private_type(&n);
+        t.max_members = Some(1);
+        groups.save_type(&t).await.expect("type");
+        let (owner, _) = user(app, &users, "b298-ghostfull-o", &["access content"]).await;
+        let creator = UserContext::administrator(owner, vec![]).with_roles(vec![AUTH.into()]);
+        let g = groups
+            .create_group(&n.group, &format!("{} team", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        assert_eq!(groups.stats(g).await.unwrap().unwrap().member_count, 1);
+
+        // The group is full, and the id is no user: the answer is the one that
+        // is true whatever the limit.
+        let ghost = Uuid::now_v7();
+        let err = groups
+            .add_member(g, ghost, MemberState::Active)
+            .await
+            .expect_err("a member must be a user");
+        assert_eq!(
+            err.downcast_ref::<GroupError>(),
+            Some(&GroupError::NoUser(ghost))
+        );
+        assert_eq!(groups.stats(g).await.unwrap().unwrap().member_count, 1);
+    });
+}
+
+#[test]
+fn a_membership_left_for_a_missing_user_is_never_confirmed_or_promoted() {
+    run_test(async {
+        let app = shared_app().await;
+        let n = names("ghostold");
+        let users = setup(app, &n).await;
+        let groups = app.state.groups();
+        groups.save_type(&private_type(&n)).await.expect("type");
+        let (owner, _) = user(app, &users, "b298-ghostold-o", &["access content"]).await;
+        let creator = UserContext::administrator(owner, vec![]).with_roles(vec![AUTH.into()]);
+        let g = groups
+            .create_group(&n.group, &format!("{} team", n.marker), 1, &creator)
+            .await
+            .expect("group")
+            .id;
+        // A pending membership for an id with no users row, as a site could
+        // hold from before members had to be users. It goes with the group.
+        let ghost = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO group_relationship \
+             (id, group_id, kind, target_type, target_id, state, created) \
+             VALUES ($1, $2, 'member', 'user', $3, 'pending', 0)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(g)
+        .bind(ghost)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let before = groups.stats(g).await.unwrap().unwrap().member_count;
+
+        for state in [MemberState::Pending, MemberState::Active] {
+            let err = groups
+                .add_member(g, ghost, state)
+                .await
+                .expect_err("a member must be a user");
+            assert_eq!(
+                err.downcast_ref::<GroupError>(),
+                Some(&GroupError::NoUser(ghost))
+            );
+        }
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM group_relationship WHERE group_id = $1 AND target_id = $2",
+        )
+        .bind(g)
+        .bind(ghost)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(state, "pending", "the row was not promoted");
+        assert_eq!(
+            groups.stats(g).await.unwrap().unwrap().member_count,
+            before,
+            "the member count did not move"
+        );
+        // It can still be removed through the group.
+        assert!(groups.remove_member(g, ghost).await.unwrap());
+    });
+}
