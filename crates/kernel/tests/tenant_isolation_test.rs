@@ -23,8 +23,12 @@ use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{Comment, CreateCategory, CreateComment, CreateItem, CreateTag};
+use trovato_kernel::models::{
+    Comment, CreateCategory, CreateComment, CreateItem, CreateTag, UpdateCategory, UpdateComment,
+    UpdateTag,
+};
 use trovato_kernel::tap::UserContext;
+use trovato_kernel::tenant_scope::{self, Scope};
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.tenant-isolation-test.invalid";
@@ -259,6 +263,7 @@ struct BlogB {
     marker: String,
     item: Uuid,
     first_revision: Uuid,
+    second_revision: Uuid,
     comment: Uuid,
     category: String,
     shared_category: String,
@@ -277,13 +282,15 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
             .fetch_one(&app.db)
             .await
             .expect("first revision");
-    // A second revision, so a revert has somewhere to go.
+    // A second revision, made current below, so a revert to the first and a
+    // delete of the first both have something to do.
+    let second_revision = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
          SELECT $2, id, author_id, title, status, fields, created + 1, 'second' FROM item WHERE id = $1",
     )
     .bind(item)
-    .bind(Uuid::now_v7())
+    .bind(second_revision)
     .execute(&app.db)
     .await
     .expect("second revision");
@@ -379,6 +386,12 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
             .await
             .expect("move onto B");
     }
+    sqlx::query("UPDATE item SET current_revision_id = $1 WHERE id = $2")
+        .bind(second_revision)
+        .bind(item)
+        .execute(&mut *tx)
+        .await
+        .expect("second revision current");
     tx.commit().await.expect("commit move onto B");
     sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
         .bind(tenant)
@@ -401,6 +414,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
         marker,
         item,
         first_revision,
+        second_revision,
         comment,
         category,
         shared_category,
@@ -417,8 +431,13 @@ enum Expect {
     /// Any `4xx`: a write refused (a missing thing, or a form that will not
     /// take it).
     Refused,
-    /// Any status, but no trace of B in the body.
+    /// A success (or a `404` for a thing B alone has), with no trace of B
+    /// in the body. A refusal or a server error does not pass: it would
+    /// hide a leak behind an unrelated failure.
     Absent,
+    /// No trace of B, any status: for the gathers in [`BROKEN_GATHERS`]
+    /// only, which answer `500` in the default mode too.
+    AbsentFromBroken,
 }
 
 struct Row {
@@ -451,6 +470,18 @@ fn row_with(
         ..row(description, method, path, expect)
     }
 }
+
+/// Gathers that answer `500` on every host and in the default mode as well
+/// (found by this suite, not caused by tenancy): four list a config entity
+/// or a table the gather runner does not read, and `scheduled_items`
+/// filters on a raw JSON expression. They still must not show B.
+const BROKEN_GATHERS: &[&str] = &[
+    "core.roles",
+    "core.content_types",
+    "scheduled_items",
+    "webhook_admin_list",
+    "oauth_client_admin_list",
+];
 
 fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
     let item = b.item;
@@ -659,21 +690,195 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
             Expect::Absent,
         ),
         row("front page", Method::GET, "/".to_string(), Expect::Absent),
+        row(
+            "admin audit log report",
+            Method::GET,
+            "/admin/reports/audit".to_string(),
+            Expect::Absent,
+        ),
+        row(
+            "item delete confirm page",
+            Method::GET,
+            format!("/item/{item}/delete"),
+            Expect::NotFound,
+        ),
+        row(
+            "item delete",
+            Method::POST,
+            format!("/item/{item}/delete"),
+            Expect::Refused,
+        ),
+        row(
+            "item revision compare",
+            Method::GET,
+            format!(
+                "/item/{item}/revisions/compare?from={rev}&to={}",
+                b.second_revision
+            ),
+            Expect::NotFound,
+        ),
+        row(
+            "item revision delete confirm page",
+            Method::GET,
+            format!("/item/{item}/revisions/{rev}/delete"),
+            Expect::NotFound,
+        ),
+        row(
+            "item revision delete",
+            Method::POST,
+            format!("/item/{item}/revisions/{rev}/delete"),
+            Expect::Refused,
+        ),
+        row(
+            "admin content edit page",
+            Method::GET,
+            format!("/admin/content/{item}/edit"),
+            Expect::NotFound,
+        ),
+        row(
+            "admin content delete page",
+            Method::GET,
+            format!("/admin/content/{item}/delete"),
+            Expect::NotFound,
+        ),
+        row(
+            "admin moderated content list",
+            Method::GET,
+            "/admin/content/moderated".to_string(),
+            Expect::Absent,
+        ),
+        row(
+            "comment reply form to a B comment",
+            Method::GET,
+            format!("/comment/reply/{item}/{comment}"),
+            Expect::NotFound,
+        ),
+        row(
+            "comment edit form save",
+            Method::POST,
+            format!("/comment/{comment}/edit"),
+            Expect::Refused,
+        ),
+        row(
+            "comment delete confirm page",
+            Method::GET,
+            format!("/comment/{comment}/delete"),
+            Expect::NotFound,
+        ),
+        row(
+            "comment delete",
+            Method::POST,
+            format!("/comment/{comment}/delete"),
+            Expect::Refused,
+        ),
+        row(
+            "comment delete JSON API",
+            Method::DELETE,
+            format!("/api/v1/comment/{comment}"),
+            Expect::Refused,
+        ),
+        row(
+            "admin comment edit page",
+            Method::GET,
+            format!("/admin/content/comments/{comment}/edit"),
+            Expect::NotFound,
+        ),
+        row_with(
+            "category edit JSON API",
+            Method::PUT,
+            format!("/api/v1/category/{}", b.category),
+            json!({ "label": "renamed from blog A" }),
+            Expect::Refused,
+        ),
+        row(
+            "category delete JSON API",
+            Method::DELETE,
+            format!("/api/v1/category/{}", b.category),
+            Expect::Refused,
+        ),
+        row(
+            "tags of B's own category",
+            Method::GET,
+            format!("/api/v1/category/{}/tags", b.category),
+            Expect::Absent,
+        ),
+        row(
+            "admin vocabulary edit page",
+            Method::GET,
+            format!("/admin/structure/categories/{}/edit", b.category),
+            Expect::NotFound,
+        ),
+        row(
+            "admin vocabulary delete page",
+            Method::GET,
+            format!("/admin/structure/categories/{}/delete", b.category),
+            Expect::NotFound,
+        ),
+        row(
+            "admin tag list of B's own category",
+            Method::GET,
+            format!("/admin/structure/categories/{}/tags", b.category),
+            Expect::Absent,
+        ),
+        row(
+            "admin tag edit page",
+            Method::GET,
+            format!("/admin/structure/tags/{tag}/edit"),
+            Expect::NotFound,
+        ),
+        row(
+            "admin tag delete page",
+            Method::GET,
+            format!("/admin/structure/tags/{tag}/delete"),
+            Expect::NotFound,
+        ),
+        row(
+            "tag delete JSON API",
+            Method::DELETE,
+            format!("/api/v1/tag/{tag}"),
+            Expect::Refused,
+        ),
+        row_with(
+            "tag parents set JSON API",
+            Method::PUT,
+            format!("/api/v1/tag/{tag}/parents"),
+            json!({ "parent_ids": [] }),
+            Expect::Refused,
+        ),
     ];
+    for relation in [
+        "parents",
+        "children",
+        "ancestors",
+        "descendants",
+        "breadcrumb",
+    ] {
+        rows.push(row(
+            &format!("tag {relation} JSON API"),
+            Method::GET,
+            format!("/api/v1/tag/{tag}/{relation}"),
+            Expect::Absent,
+        ));
+    }
     // Every gather there is, by its own route and through the API.
     for query in app.state.gather().list_queries() {
         let id = &query.query_id;
+        let absent = if BROKEN_GATHERS.contains(&id.as_str()) {
+            Expect::AbsentFromBroken
+        } else {
+            Expect::Absent
+        };
         rows.push(row(
             &format!("gather {id} page"),
             Method::GET,
             format!("/gather/{id}"),
-            Expect::Absent,
+            absent,
         ));
         rows.push(row(
             &format!("gather {id} API"),
             Method::GET,
             format!("/api/v1/query/{id}/execute"),
-            Expect::Absent,
+            absent,
         ));
         let own_paths = query
             .display
@@ -687,11 +892,35 @@ fn read_rows(app: &TestApp, b: &BlogB) -> Vec<Row> {
                 &format!("gather {id} at {path}"),
                 Method::GET,
                 path,
-                Expect::Absent,
+                absent,
             ));
         }
     }
     rows
+}
+
+/// Listings that show B's marker on B's own host; the matching rows on A
+/// must not.
+fn positive_controls(b: &BlogB) -> Vec<String> {
+    let marker = &b.marker;
+    vec![
+        "/api/v1/items".to_string(),
+        format!("/api/v1/items/{ITEM_TYPE}"),
+        format!("/api/v1/items/autocomplete?type={ITEM_TYPE}&q={marker}"),
+        "/admin/content".to_string(),
+        "/admin/content/comments".to_string(),
+        "/api/v1/categories".to_string(),
+        format!("/api/v1/category/{}/tags", b.shared_category),
+        format!("/api/v1/category/{}/tags", b.category),
+        format!(
+            "/api/v1/tags/autocomplete?category={}&q={marker}",
+            b.shared_category
+        ),
+        "/admin/structure/categories".to_string(),
+        format!("/admin/structure/categories/{}/tags", b.shared_category),
+        "/gather/core.all_items".to_string(),
+        "/api/v1/query/core.all_items/execute".to_string(),
+    ]
 }
 
 fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<String> {
@@ -699,7 +928,8 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
     let ok = match row.expect {
         Expect::NotFound => status == StatusCode::NOT_FOUND && !leaked,
         Expect::Refused => status.is_client_error() && !leaked,
-        Expect::Absent => !leaked,
+        Expect::AbsentFromBroken => !leaked,
+        Expect::Absent => (status.is_success() || status == StatusCode::NOT_FOUND) && !leaked,
     };
     (!ok).then(|| {
         format!(
@@ -721,13 +951,48 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
 fn a_request_on_blog_a_never_reaches_blog_b() {
     run_test(async {
         let app = host_app();
-        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
         let (host_a, _tenant_a) = seed_blog(app, "bg4d-a", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4d-b", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4d-b", admin).await;
         let b = seed_b(app, tenant_b, admin).await;
         let (_, cookies) = admin_on(app, &host_a).await;
 
+        // Positive controls: the same listings on B's own host do show B's
+        // marker, so its absence on A is the tenant filter at work and not
+        // a listing that would never have shown it.
         let mut failures = Vec::new();
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        for path in positive_controls(&b) {
+            let (status, body) = send(app, &host_b, &cookies_b, Method::GET, &path, None).await;
+            if !status.is_success() || !body.contains(&b.marker) {
+                failures.push(format!(
+                    "positive control {path} on B's host: got {status}, marker {}",
+                    if body.contains(&b.marker) {
+                        "shown"
+                    } else {
+                        "missing"
+                    }
+                ));
+            }
+        }
+
+        // The audit log is the network's: its report shows B's titles on the
+        // network host, and nothing of it answers on A (rows below).
+        let (status, body) = send(
+            app,
+            NETWORK_HOST,
+            &cookies_network,
+            Method::GET,
+            "/api/v1/query/audit_log_admin/execute",
+            None,
+        )
+        .await;
+        if !status.is_success() || !body.contains(&b.marker) {
+            failures.push(format!(
+                "positive control: the audit log on the network host got {status}"
+            ));
+        }
+
         for row in read_rows(app, &b) {
             let (status, body) = send(
                 app,
@@ -753,36 +1018,13 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
         if !title.starts_with(&b.marker) {
             failures.push(format!("B's item was retitled from A: {title}"));
         }
-        if current == Some(b.first_revision) {
-            // The seed's second revision is not current; a revert from A
-            // would have made the first one current again.
-        }
-        let comments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comment WHERE item_id = $1")
-            .bind(b.item)
-            .fetch_one(&app.db)
-            .await
-            .expect("count B comments");
-        if comments != 1 {
+        if current != Some(b.second_revision) {
             failures.push(format!(
-                "a comment was posted on B's item from A ({comments})"
+                "B's current revision moved from A: {current:?}, not {}",
+                b.second_revision
             ));
         }
-        let body: String = sqlx::query_scalar("SELECT body FROM comment WHERE id = $1")
-            .bind(b.comment)
-            .fetch_one(&app.db)
-            .await
-            .expect("B's comment");
-        if !body.starts_with(&b.marker) {
-            failures.push(format!("B's comment was edited from A: {body}"));
-        }
-        let label: String = sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
-            .bind(b.tag)
-            .fetch_one(&app.db)
-            .await
-            .expect("B's tag");
-        if !label.starts_with(&b.marker) {
-            failures.push(format!("B's tag was renamed from A: {label}"));
-        }
+        failures.extend(b_is_intact(app, &b).await);
 
         assert!(
             failures.is_empty(),
@@ -791,6 +1033,233 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
             failures.join("\n")
         );
     });
+}
+
+/// The same writes, made straight through the services and models inside
+/// blog A's request scope, so a refusal cannot come from a form token, a
+/// CSRF check or a route guard: only the tenant filter stands between A and
+/// B here.
+#[test]
+fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4d-sa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4d-sb", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        let user = admin_context();
+        let on_a = Scope {
+            tenant: tenant_a,
+            network_host: false,
+        };
+
+        let attempts: Vec<(&str, bool)> = tenant_scope::scope(on_a, async {
+            let items = app.state.items();
+            let categories = app.state.categories();
+            vec![
+                (
+                    "revert B's item",
+                    items
+                        .revert_to_revision(b.item, b.first_revision, &user)
+                        .await
+                        .is_ok(),
+                ),
+                (
+                    "delete B's old revision",
+                    items
+                        .delete_revision(b.item, b.first_revision, &user)
+                        .await
+                        .is_ok(),
+                ),
+                (
+                    "delete B's item",
+                    items.delete(b.item, &user).await.unwrap_or(false),
+                ),
+                (
+                    "edit B's comment",
+                    Comment::update(
+                        &app.db,
+                        b.comment,
+                        UpdateComment {
+                            body: Some("edited from blog A".to_string()),
+                            ..UpdateComment::default()
+                        },
+                    )
+                    .await
+                    .is_ok_and(|updated| updated.is_some()),
+                ),
+                (
+                    "delete B's comment",
+                    Comment::delete(&app.db, b.comment).await.unwrap_or(false),
+                ),
+                (
+                    "rename B's tag",
+                    categories
+                        .update_tag(
+                            b.tag,
+                            UpdateTag {
+                                label: Some("renamed from blog A".to_string()),
+                                description: None,
+                                slug: None,
+                                weight: None,
+                            },
+                        )
+                        .await
+                        .is_ok_and(|updated| updated.is_some()),
+                ),
+                (
+                    "reparent B's tag",
+                    categories
+                        .set_parents(b.tag, &[b.shared_tag])
+                        .await
+                        .unwrap_or(false),
+                ),
+                (
+                    "add a parent to B's tag",
+                    categories.add_parent(b.tag, b.shared_tag).await.is_ok(),
+                ),
+                (
+                    "delete B's tag in a shared category",
+                    categories.delete_tag(b.shared_tag).await.unwrap_or(false),
+                ),
+                (
+                    "rename B's category",
+                    categories
+                        .update_category(
+                            &b.category,
+                            UpdateCategory {
+                                label: Some("renamed from blog A".to_string()),
+                                description: None,
+                                hierarchy: None,
+                                weight: None,
+                            },
+                        )
+                        .await
+                        .is_ok_and(|updated| updated.is_some()),
+                ),
+                (
+                    "delete B's category",
+                    categories
+                        .delete_category(&b.category)
+                        .await
+                        .unwrap_or(false),
+                ),
+            ]
+        })
+        .await;
+
+        let mut failures: Vec<String> = attempts
+            .into_iter()
+            .filter(|(_, succeeded)| *succeeded)
+            .map(|(what, _)| format!("{what}: succeeded from blog A"))
+            .collect();
+        let current: Option<Uuid> =
+            sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+                .bind(b.item)
+                .fetch_optional(&app.db)
+                .await
+                .expect("B's item")
+                .flatten();
+        if current != Some(b.second_revision) {
+            failures.push(format!(
+                "B's current revision moved from A: {current:?}, not {}",
+                b.second_revision
+            ));
+        }
+        failures.extend(b_is_intact(app, &b).await);
+        assert!(
+            failures.is_empty(),
+            "{} scoped write(s) reached blog B:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// What a write from A could have done to B, as failures: everything the
+/// seed made is still there, unchanged, and nothing was added.
+async fn b_is_intact(app: &TestApp, b: &BlogB) -> Vec<String> {
+    let mut failures = Vec::new();
+    let count = |sql: &'static str| {
+        let db = app.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(b.item)
+                .fetch_one(&db)
+                .await
+                .expect("count B's rows")
+        }
+    };
+    let revisions = count("SELECT COUNT(*) FROM item_revision WHERE item_id = $1").await;
+    if revisions != 2 {
+        failures.push(format!("B's revisions changed from A: {revisions}, not 2"));
+    }
+    let comments = count("SELECT COUNT(*) FROM comment WHERE item_id = $1").await;
+    if comments != 1 {
+        failures.push(format!("B's comments changed from A: {comments}, not 1"));
+    }
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+        .bind(b.item)
+        .fetch_optional(&app.db)
+        .await
+        .expect("B's item");
+    if !title.as_deref().is_some_and(|t| t.starts_with(&b.marker)) {
+        failures.push(format!(
+            "B's item was retitled or deleted from A: {title:?}"
+        ));
+    }
+    let body: Option<String> = sqlx::query_scalar("SELECT body FROM comment WHERE id = $1")
+        .bind(b.comment)
+        .fetch_optional(&app.db)
+        .await
+        .expect("B's comment");
+    if !body.as_deref().is_some_and(|t| t.starts_with(&b.marker)) {
+        failures.push(format!(
+            "B's comment was edited or deleted from A: {body:?}"
+        ));
+    }
+    for tag in [b.tag, b.shared_tag] {
+        let label: Option<String> =
+            sqlx::query_scalar("SELECT label FROM category_tag WHERE id = $1")
+                .bind(tag)
+                .fetch_optional(&app.db)
+                .await
+                .expect("B's tag");
+        if !label.as_deref().is_some_and(|t| t.starts_with(&b.marker)) {
+            failures.push(format!(
+                "B's tag {tag} was renamed or deleted from A: {label:?}"
+            ));
+        }
+    }
+    // A root tag has one hierarchy row, with no parent.
+    let (roots, parents): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE parent_id IS NULL), \
+                COUNT(*) FILTER (WHERE parent_id IS NOT NULL) \
+         FROM category_tag_hierarchy WHERE tag_id = $1",
+    )
+    .bind(b.tag)
+    .fetch_one(&app.db)
+    .await
+    .expect("B's tag hierarchy");
+    if (roots, parents) != (1, 0) {
+        failures.push(format!(
+            "B's tag hierarchy changed from A: {roots} root row(s), {parents} parent(s)"
+        ));
+    }
+    let category: Option<String> = sqlx::query_scalar("SELECT label FROM category WHERE id = $1")
+        .bind(&b.category)
+        .fetch_optional(&app.db)
+        .await
+        .expect("B's category");
+    if !category
+        .as_deref()
+        .is_some_and(|t| t.starts_with(&b.marker))
+    {
+        failures.push(format!(
+            "B's category was renamed or deleted from A: {category:?}"
+        ));
+    }
+    failures
 }
 
 /// The `tenant_id` a row was stored with.
@@ -1043,18 +1512,12 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
         for path in [
             format!("/gather/{query_id}"),
             format!("/api/v1/query/{query_id}"),
+            format!("/api/v1/query/{query_id}/execute"),
         ] {
             let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
             if status != StatusCode::NOT_FOUND || body.contains(&b.marker) {
                 failures.push(format!("{path} on blog A: {status}, expected 404"));
             }
-        }
-        // Running it answers as running an unknown gather does (an error,
-        // not a 404, on this API, as before this part), and lists nothing.
-        let path = format!("/api/v1/query/{query_id}/execute");
-        let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &path, None).await;
-        if status.is_success() || body.contains(&b.marker) {
-            failures.push(format!("{path} on blog A: {status}, expected a refusal"));
         }
         let (status, body) = send(
             app,

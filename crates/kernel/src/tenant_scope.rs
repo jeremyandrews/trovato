@@ -123,6 +123,16 @@ pub const PER_BLOG_TABLES: &[&str] = &[
     "file_managed",
 ];
 
+/// Network tables that record every blog's activity but carry no
+/// `tenant_id` yet: in `host` mode nothing over them answers on a blog host,
+/// so a blog's admin cannot read another blog's titles from them.
+pub const NETWORK_ONLY_TABLES: &[&str] = &["audit_log"];
+
+/// Whether `table` is network only (see [`NETWORK_ONLY_TABLES`]).
+pub fn is_network_only_table(table: &str) -> bool {
+    NETWORK_ONLY_TABLES.contains(&table)
+}
+
 /// Whether `table` holds one blog's rows (see [`PER_BLOG_TABLES`]).
 pub fn is_per_blog_table(table: &str) -> bool {
     PER_BLOG_TABLES.contains(&table)

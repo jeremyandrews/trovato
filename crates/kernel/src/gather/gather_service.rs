@@ -1389,6 +1389,13 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
+        // A network only table answers nothing on a blog host, whatever
+        // asked (a registered gather is already hidden by `served_here`).
+        if crate::tenant_scope::on_blog_host()
+            && crate::tenant_scope::is_network_only_table(&definition.base_table)
+        {
+            anyhow::bail!("query not found");
+        }
         // Performance guardrails: validate definition before execution
         let validation_errors = Self::validate_definition_with(definition, scope.own_tables);
         if !validation_errors.is_empty() {
@@ -3806,8 +3813,14 @@ fn strip_copy_column(rows: &mut [serde_json::Value]) {
 /// Whether `query` is served on the current request's host: everywhere,
 /// except a network wide gather on a blog's own host in `host` mode (see
 /// [`QueryDefinition::network_wide`]).
+///
+/// A gather over a network only table (see
+/// [`crate::tenant_scope::NETWORK_ONLY_TABLES`]) is never served on a blog
+/// host either, flag or not.
 fn served_here(query: &GatherQuery) -> bool {
-    !(query.definition.network_wide && crate::tenant_scope::on_blog_host())
+    !((query.definition.network_wide
+        || crate::tenant_scope::is_network_only_table(&query.definition.base_table))
+        && crate::tenant_scope::on_blog_host())
 }
 
 #[cfg(test)]
