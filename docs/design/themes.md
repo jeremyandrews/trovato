@@ -93,8 +93,11 @@ statement was written (2026-11-23) are marked **changed**.
    'none'`, `X-Frame-Options: DENY` on every response through `apply()`, no
    per route override; `fonts.googleapis.com`, `fonts.gstatic.com`,
    `cdn.jsdelivr.net` and `style-src 'unsafe-inline'` allowed. `apply()`
-   already honours one route-set value (`Referrer-Policy: no-referrer`), which
-   is the pattern the frame override follows.
+   already honours one route-set header value (`Referrer-Policy: no-referrer`,
+   and only because it is the strictest). The frame override deliberately does
+   not follow that pattern: a route-set framing header is always overwritten,
+   and the override travels as a response extension (see "The one frame
+   override").
 8. **Inline styles.** **Changed:** `comments.html` no longer has an inline
    `display: none`; its one inline style is the indent
    (`margin-left: {{ comment.depth * 2 }}rem`). Script-toggled `display: none`
@@ -350,7 +353,7 @@ summary and byline, in `repeat(auto-fill, minmax(min(100%, 18rem), 1fr))`
 with 1.5rem gaps.
 
 Enum values are closed Rust enums parsed with `serde` (`deny_unknown_fields`
-on the settings struct); numbers are fixed steps, not free floats. Structural
+on writes; reads are lenient, see below); numbers are fixed steps, not free floats. Structural
 classes are built from the enum's own `&'static str`, never from the stored
 string. The one free text kind is alt text.
 
@@ -474,12 +477,15 @@ scheduled theme changes, settings import and export (BL candidates later).
   or image is deleted when no other setting or item references it.
 - **Serving.** `ItemService::servable_files` keeps its rule unchanged for
   every other file (today a managed file with no item reference is served
-  only to its signed in owner). The one addition: a file is servable to
+  only to its signed in owner or an administrator). The one addition: a file is servable to
   anyone when it is, at that moment, the validated value of an upload setting
   of the blog that owns it (`file_managed.tenant_id`), saved for that blog's current theme (`theme_settings.<resolved theme>`, not a theme saved for later), read from the per
   tenant theme map, and the request's tenant is that blog. `Permanent` status
   alone never makes a file public. When a setting changes or the theme map
-  drops the file, the grant ends with it. Test (j): an unreferenced
+  drops the file, the grant ends with it. A granted file is sent with
+  `Cache-Control: private, max-age=300`, not the `public` week other files
+  get, so no shared cache keeps a replaced logo or serves one blog's logo
+  under another blog's host. Test (j): an unreferenced
   `Permanent` file stays 404 to anonymous; the current logo is 200 on its own
   blog's host and 404 on another blog's host.
 - **Known gap on `b5356190`:** `FileService::store`'s INSERT does not write
@@ -908,7 +914,9 @@ and "Customise" and "Use this theme" buttons.
 **The preview (part (l)).**
 
 - `POST /admin/appearance/preview` (owner only, CSRF) validates the unsaved
-  settings with the same `ThemeSettings::validate` and writes them to the
+  settings with the same `ThemeSettings::validate` and the same offered and
+  installed check as a save (so an owner cannot preview another blog's
+  `extra_only` theme), and writes them to the
   owner's **session** under `theme_preview.<tenant>`; nothing else stores them.
 - `GET /_theme/preview` (owner only, the session's blog must be the host's
   blog) renders the blog's front page, or `?path=` a same blog content path
@@ -917,8 +925,8 @@ and "Customise" and "Use this theme" buttons.
   `services/reserved_path.rs` after stripping a language prefix, or starts
   with `/_theme`), resolved through the alias table to an item, category term
   or gather page and rendered by the front end page builder only, never
-  dispatched to another handler, and only when the item or term belongs to
-  the host's blog and passes the owner's own `view` access check. So the
+  dispatched to another handler, and only when the item, term or gather page belongs
+  to the host's blog and passes the owner's own `view` access check. So the
   frame override never wraps an account or admin page. Pages it does render
   may hold forms (comments, search), so the customise screen's frame is
   `<iframe sandbox="allow-same-origin">` (no `allow-scripts`, `allow-forms`,
@@ -936,8 +944,10 @@ and "Customise" and "Use this theme" buttons.
 - The preview page carries no inline style.
 - **The one frame override.** Only the `GET /_theme/preview` handler may send
   `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'`. It does so by
-  inserting a response *extension* (`FramePolicy::SameOrigin`, a type whose
-  constructor is `pub(crate)` in `security_headers.rs`), not a header, so no
+  inserting a response *extension* (`FramePolicy::SameOrigin`, a struct with a
+  private field and a `pub(crate)` constructor in `security_headers.rs`; a
+  layer that rebuilds the response drops it and so fails safe to `DENY`, and
+  the route test runs through the full router stack), not a header, so no
   plugin or other handler can produce it by setting a header.
   `inject_security_headers` takes `FramePolicy` out of `response.extensions()`
   and passes it to `apply(headers, security, is_https, frame)`: when present
@@ -1314,7 +1324,7 @@ assertion is shown failing in the pull request, then restored).
 | (d) | Owner scheme against reader choice (none stored, light, dark, device) and device mode (3 × 4 × 2): "Device" follows the device even on a blog fixed to the other mode, and with none stored the page follows the owner's setting; every colour property `base.css` reads (every `var(--x)` except `--radius*`, `--shadow*`, `--transition*`) is set by every palette in both modes, and every pair it draws meets its threshold. |
 | (e) | The licence check script fails on each fixture; the two family cap is refused on write. |
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
-| (j) | Upload ownership: a file id from another blog (once BG4e merges), a deleted file, an SVG, an oversized image are each refused; a dark mode without a dark logo renders the name as text. |
+| (j) | Upload ownership: a file id from another blog (by id guess or by replay; shipped in part (j) with the `tenant_id` bind in `FileService::store` if BG4e has not merged, never deferred), a deleted file, an SVG, an oversized image are each refused; every upload route stores the request's tenant, never the column default; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own blog's host and 404 on another blog's host; a replaced logo stops being served. |
 | (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
