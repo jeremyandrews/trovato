@@ -21,17 +21,21 @@
 @per_target 3.2
 
 # The work each shard does before its integration tests, in the same seconds,
-# warm (median of the same four runs; a shard that restored no cache is left
-# out): the unit and doc test steps of .github/workflows/ci.yml, which build
-# the kernel library as well. Shard 4 runs no unit or doc step, but before its
-# first test it waits for the disk space (40 to 116 s) and builds the kernel
-# library and the test fixture (95 to 155 s), which the other three do inside
-# their step. At 0, as it was, the partition gave shard 4 three minutes more
-# tests than the others, and it finished last in every run.
-@shard1 186
-@shard2 263
-@shard3 138
-@shard4 175
+# warm (medians over the B396 runs 46748047179 to 46787676793, each attempt;
+# a shard that restored no cache is left out): the unit and doc test steps of
+# .github/workflows/ci.yml, which build the kernel library as well. Shard 1's
+# `--lib` step is the heaviest: the kernel's unit test build waits for its
+# dev-dependencies, which include trovato-kernel-test-common and so the
+# kernel library itself, where it used to build alongside it. Shard 4 runs no
+# unit or doc step, but before its first test it waits for the disk space
+# (median 36 s) and builds the kernel library and the test fixture (its first
+# pass builds a median 182 s longer than shard 3's), which the other three do
+# inside their step. At 0, as it was before B396, the partition gave shard 4
+# three minutes more tests than the others, and it finished last in every run.
+@shard1 280
+@shard2 252
+@shard3 148
+@shard4 220
 
 trovato-kernel::access_administration_pages_test 5.2
 trovato-kernel::access_denied_page_test 3.7

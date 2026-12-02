@@ -79,6 +79,13 @@ now (measured locally, 2026-12-01). Put new shared helpers in the crate, not
 in a file beside `mod.rs`; a file there is compiled into every binary that
 includes it.
 
+The price is on shard 1. The crate is a dev-dependency of the kernel and
+depends on the kernel library, and cargo builds every dev-dependency before
+a package's unit tests, so the kernel's `--lib` unit test build now waits for
+the kernel library instead of building beside it. Shard 1's unit step went
+from about 185 s to about 280 s; its `@shard1` weight says so, and the
+partition gives it fewer integration targets.
+
 ### Four tests at a time inside a target
 
 `scripts/ci-test-shard.sh` sets `RUST_TEST_THREADS=4`, the runner's core
