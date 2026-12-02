@@ -93,67 +93,70 @@ pub async fn invoke_in(
     };
     recorded.record("outcome", outcome);
 
-    // An unknown tool has no effect to record and nothing to redact: it is
-    // answered and left out of the table.
-    let (tool, result) = match result {
-        Ok((tool, invoked)) => (Some(tool), Ok(invoked)),
-        Err((tool, error)) => (tool, Err(error)),
+    let tool_seen = match &result {
+        Ok((tool, _)) => Some(*tool),
+        Err((tool, _)) => *tool,
     };
-    if let Some(tool) = tool {
-        let denied = result.as_ref().err().is_some_and(ToolError::is_denial);
-        // A read by a person at a browser is not recorded; a refusal always is.
-        let interactive = principal.credential == super::principal::Credential::Session
-            && matches!(channel, Channel::Api | Channel::Form);
-        let skip = tool.effect() == Effect::Read && interactive && !denied;
-        if !skip {
-            let record = audit::Record {
-                tool: tool.name().to_string(),
-                effect: tool.effect().as_str().to_string(),
-                channel: channel.as_str().to_string(),
-                user_id: principal.user_id,
-                credential_id: principal.credential.id(),
-                credential_kind: principal.credential.kind().to_string(),
-                oauth_client_id: principal.credential.oauth_client_id().map(str::to_string),
-                input: audit::redact(&tool.input_schema(), &input),
-                outcome: outcome.to_string(),
-                proposal_id: None,
-                duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
-            };
-            if let Err(e) = audit::write(state.db(), record).await {
-                tracing::error!(error = %e, tool = tool.name(), "failed to record a tool invocation");
-            }
+    let preview = matches!(&result, Ok((_, Invoked::Description(_))));
+    let outcome = if preview { "preview" } else { outcome };
+    let result = result.map(|(_, invoked)| invoked).map_err(|(_, e)| e);
+    let tool = tool_seen;
+    let denied = result.as_ref().err().is_some_and(ToolError::is_denial);
+    // A read by a person at a browser is not recorded; a refusal always is.
+    let interactive = principal.credential == super::principal::Credential::Session
+        && matches!(channel, Channel::Api | Channel::Form);
+    let skip = tool.is_some_and(|t| t.effect() == Effect::Read) && interactive && !denied;
+    if !skip {
+        let record = audit::Record {
+            tool: tool.map_or_else(|| name.chars().take(64).collect(), |t| t.name().to_string()),
+            effect: tool.map_or("unknown", |t| t.effect().as_str()).to_string(),
+            channel: channel.as_str().to_string(),
+            user_id: principal.user_id,
+            credential_id: principal.credential.id(),
+            credential_kind: principal.credential.kind().to_string(),
+            oauth_client_id: principal.credential.oauth_client_id().map(str::to_string),
+            // Without a schema nothing can be told sensitive: store no input.
+            input: tool.map_or_else(
+                || serde_json::json!({}),
+                |t| audit::redact(t.input_schema_ref(), &input),
+            ),
+            outcome: outcome.to_string(),
+            proposal_id: None,
+            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        };
+        if let Err(e) = audit::write(state.db(), record).await {
+            tracing::error!(error = %e, tool = name, "failed to record a tool invocation");
         }
     }
     result
 }
 
-type Failed = (Option<Tool>, ToolError);
+type Failed<'r> = (Option<&'r Tool>, ToolError);
 
-async fn run(
-    registry: &Registry,
+async fn run<'r>(
+    registry: &'r Registry,
     state: &AppState,
     principal: &Principal,
     channel: Channel,
     name: &str,
     input: &Value,
     mode: Mode,
-) -> Result<(Tool, Invoked), Failed> {
+) -> Result<(&'r Tool, Invoked), Failed<'r>> {
     // 1. Find the tool.
     let Some(tool) = registry.get(name) else {
         return Err((None, ToolError::not_found(format!("unknown tool: {name}"))));
     };
-    let tool = tool.clone();
-    let fail = |tool: &Tool, error: ToolError| -> Failed { (Some(tool.clone()), error) };
+    let fail = |tool: &'r Tool, error: ToolError| -> Failed<'r> { (Some(tool), error) };
 
     // 2. Validate the input against the whole schema.
-    if let Err(error) = validate_input(&tool, input) {
-        return Err(fail(&tool, error));
+    if let Err(error) = validate_input(tool, input) {
+        return Err(fail(tool, error));
     }
 
     // 3. Resolve the principal: the account and its permissions, now.
     let user = match resolve_user(state, principal).await {
         Ok(user) => user,
-        Err(error) => return Err(fail(&tool, error)),
+        Err(error) => return Err(fail(tool, error)),
     };
 
     // 4. Check the permission.
@@ -163,31 +166,31 @@ async fn run(
         } else {
             ToolError::Unauthenticated
         };
-        return Err(fail(&tool, error));
+        return Err(fail(tool, error));
     }
 
     // 5. Check the credential grant.
-    if let Err(error) = credential_grant(&tool, principal, &user) {
-        return Err(fail(&tool, error));
+    if let Err(error) = credential_grant(tool, principal, &user) {
+        return Err(fail(tool, error));
     }
 
     // 6. Apply the rate limit for the principal and the effect.
-    if let Err(error) = rate_limit(state, &tool, principal, channel).await {
-        return Err(fail(&tool, error));
+    if let Err(error) = rate_limit(state, tool, principal).await {
+        return Err(fail(tool, error));
     }
 
     // 7. Apply the AI token budget when the channel is an AI one.
     if channel.is_ai()
         && let Err(error) = ai_budget(state, principal).await
     {
-        return Err(fail(&tool, error));
+        return Err(fail(tool, error));
     }
 
     // 8. Apply the write policy.
     if mode == Mode::Execute
-        && let Err(error) = write_policy(&tool, principal, channel)
+        && let Err(error) = write_policy(tool, principal, channel)
     {
-        return Err(fail(&tool, error));
+        return Err(fail(tool, error));
     }
 
     let ctx = ToolContext {
@@ -210,13 +213,13 @@ async fn run(
             }
             match tool.call_describe(ctx, input.clone()).await {
                 Ok(description) => Ok((tool, Invoked::Description(description))),
-                Err(error) => Err(fail(&tool, error)),
+                Err(error) => Err(fail(tool, error)),
             }
         }
         Mode::Execute => {
             let output = match tool.call_execute(ctx, input.clone()).await {
                 Ok(output) => output,
-                Err(error) => return Err(fail(&tool, error)),
+                Err(error) => return Err(fail(tool, error)),
             };
             // 10. In debug builds and tests, hold the output to its schema.
             #[cfg(debug_assertions)]
@@ -229,7 +232,7 @@ async fn run(
                     error = %e,
                     "tool output does not satisfy its output schema"
                 );
-                return Err(fail(&tool, ToolError::Internal));
+                return Err(fail(tool, ToolError::Internal));
             }
             Ok((tool, Invoked::Output(output)))
         }
@@ -286,12 +289,7 @@ fn write_policy(_tool: &Tool, _principal: &Principal, _channel: Channel) -> Resu
     Ok(())
 }
 
-async fn rate_limit(
-    state: &AppState,
-    tool: &Tool,
-    principal: &Principal,
-    channel: Channel,
-) -> Result<(), ToolError> {
+async fn rate_limit(state: &AppState, tool: &Tool, principal: &Principal) -> Result<(), ToolError> {
     let (bucket, limit) = match tool.effect() {
         Effect::Read => ("tool_read", READ_LIMIT_PER_MINUTE),
         Effect::Write | Effect::Destructive => ("tool_write", WRITE_LIMIT_PER_MINUTE),
@@ -299,7 +297,7 @@ async fn rate_limit(
     let who = principal
         .user_id
         .map_or_else(|| "anonymous".to_string(), |id| id.to_string());
-    let identifier = format!("{who}:{}", channel.as_str());
+    let identifier = who;
     state
         .rate_limiter()
         .check_limit(bucket, &identifier, limit, Duration::from_secs(60))
@@ -317,7 +315,17 @@ async fn ai_budget(state: &AppState, principal: &Principal) -> Result<(), ToolEr
     let Some(config) = budgets.get_config().await.map_err(ToolError::internal)? else {
         return Ok(());
     };
-    for provider in config.defaults.keys() {
+    // Every provider with a limit: a role default or this user's own override.
+    let mut providers: std::collections::BTreeSet<String> =
+        config.defaults.keys().cloned().collect();
+    providers.extend(
+        budgets
+            .get_all_user_overrides(state.db(), user_id)
+            .await
+            .map_err(ToolError::internal)?
+            .into_keys(),
+    );
+    for provider in &providers {
         let check = budgets
             .check_budget(state.db(), user_id, provider)
             .await
@@ -374,9 +382,12 @@ pub async fn describe_tool(
     principal: &Principal,
     name: &str,
 ) -> Result<ToolDescriptor, ToolError> {
-    catalog(state, principal)
-        .await?
-        .into_iter()
-        .find(|t| t.name == name)
-        .ok_or_else(|| ToolError::not_found(format!("unknown tool: {name}")))
+    let hidden = || ToolError::not_found(format!("unknown tool: {name}"));
+    let tool = registry().get(name).ok_or_else(hidden)?;
+    let user = resolve_user(state, principal).await?;
+    if user.can(tool.permission()) {
+        Ok(tool.descriptor())
+    } else {
+        Err(hidden())
+    }
 }

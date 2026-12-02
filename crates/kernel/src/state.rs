@@ -349,6 +349,10 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        // Build the tool registry now: a tool that breaks its rules refuses
+        // startup instead of the first request.
+        let _ = crate::tools::registry();
+
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 

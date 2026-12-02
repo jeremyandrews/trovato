@@ -97,10 +97,13 @@ fresh on every call. Until then the grant hook grants everything.
 A kernel table `tool_invocation` (not gated on the audit log plugin) holds:
 time, tool, effect, channel, user, credential id and kind, OAuth client id,
 input with `x-sensitive` values replaced by `"[redacted]"`, outcome (`ok`,
-`proposal`, or the error kind), proposal id, and duration.
+`preview` for a describe call that changed nothing, `proposal`, or the error
+kind), proposal id, and duration.
 
 Writes, proposals, applies and denials are recorded on every surface. Reads are
-recorded for every caller that is not an interactive browser session.
+recorded for every caller that is not an interactive browser session. A call to a
+tool that does not exist is a denial too: it is recorded with effect `unknown`
+and no input.
 Retention is site config (`tools.audit_retention_days`, default 90 days),
 pruned by cron. `/admin/reports/tools` lists and filters it. The existing
 `AuditTrail` content history stays as it is.

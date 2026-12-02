@@ -233,6 +233,11 @@ impl Tool {
         self.input_schema.clone()
     }
 
+    /// The input schema, borrowed.
+    pub fn input_schema_ref(&self) -> &Value {
+        &self.input_schema
+    }
+
     /// The output schema (JSON Schema 2020-12, an object).
     pub fn output_schema(&self) -> Value {
         self.output_schema.clone()

@@ -28,6 +28,15 @@ pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 /// marker so the table cannot be used as free storage.
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 
+/// Deepest schema traversal redaction follows.
+const MAX_DEPTH: usize = 64;
+
+/// Most days a row can be kept (100 years), so the cutoff cannot overflow.
+const MAX_RETENTION_DAYS: i64 = 36_500;
+
+/// Rows deleted per transaction when pruning.
+const PRUNE_BATCH: i64 = 5_000;
+
 /// `input` with every value its `schema` marks `x-sensitive` replaced.
 ///
 /// Walks `properties`, `items`, `additionalProperties`, `$ref` into `$defs`,
@@ -37,8 +46,9 @@ pub fn redact(schema: &Value, input: &Value) -> Value {
 }
 
 fn redact_at(root: &Value, schema: &Value, value: &Value, depth: usize) -> Value {
-    if depth > 24 {
-        return value.clone();
+    // Too deep to follow the schema: a secret may sit below, so store none of it.
+    if depth > MAX_DEPTH {
+        return Value::String(REDACTED.to_string());
     }
     let Some(schema_map) = schema.as_object() else {
         return value.clone();
@@ -138,15 +148,18 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
 
 /// The retention in days: the site's setting when it is a positive whole
 /// number, otherwise [`DEFAULT_RETENTION_DAYS`].
-pub async fn retention_days(pool: &PgPool) -> i64 {
-    match SiteConfig::get(pool, RETENTION_CONFIG_KEY).await {
-        Ok(Some(value)) => value
-            .as_i64()
-            .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
-            .filter(|days| *days > 0)
-            .unwrap_or(DEFAULT_RETENTION_DAYS),
-        _ => DEFAULT_RETENTION_DAYS,
-    }
+pub async fn retention_days(pool: &PgPool) -> Result<i64> {
+    let value = SiteConfig::get(pool, RETENTION_CONFIG_KEY)
+        .await
+        .context("failed to read the tool audit retention")?;
+    Ok(value
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .filter(|days| *days > 0)
+        .map_or(DEFAULT_RETENTION_DAYS, |days| days.min(MAX_RETENTION_DAYS)))
 }
 
 /// Delete rows older than the retention. Returns how many.
@@ -155,14 +168,25 @@ pub async fn retention_days(pool: &PgPool) -> i64 {
 ///
 /// A database failure.
 pub async fn prune(pool: &PgPool) -> Result<u64> {
-    let days = retention_days(pool).await;
+    let days = retention_days(pool).await?;
     let cutoff = chrono::Utc::now().timestamp() - days * 86_400;
-    let result = sqlx::query("DELETE FROM tool_invocation WHERE created < $1")
+    let mut total = 0;
+    // In batches, each committed, so a timeout keeps the progress made.
+    loop {
+        let result = sqlx::query(
+            "DELETE FROM tool_invocation WHERE id IN \
+             (SELECT id FROM tool_invocation WHERE created < $1 LIMIT $2)",
+        )
         .bind(cutoff)
+        .bind(PRUNE_BATCH)
         .execute(pool)
         .await
         .context("failed to prune tool invocations")?;
-    Ok(result.rows_affected())
+        total += result.rows_affected();
+        if result.rows_affected() < PRUNE_BATCH as u64 {
+            return Ok(total);
+        }
+    }
 }
 
 /// A row, as the report lists it.
@@ -240,4 +264,32 @@ pub async fn list(
     .await
     .context("failed to list tool invocations")?;
     Ok((rows, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_below_the_traversal_limit_is_not_stored() {
+        // A schema nested far deeper than redaction follows, secret at the leaf.
+        let mut schema = serde_json::json!({"type": "string", "x-sensitive": true});
+        let mut input = serde_json::json!("hunter2");
+        for _ in 0..(MAX_DEPTH + 10) {
+            schema = serde_json::json!({"type": "object", "properties": {"a": schema}});
+            input = serde_json::json!({"a": input});
+        }
+        let stored = redact(&schema, &input).to_string();
+        assert!(!stored.contains("hunter2"), "{stored}");
+    }
+
+    #[test]
+    fn a_shallow_secret_is_redacted() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"token": {"type": "string", "x-sensitive": true}, "n": {"type": "integer"}}
+        });
+        let stored = redact(&schema, &serde_json::json!({"token": "s", "n": 1}));
+        assert_eq!(stored, serde_json::json!({"token": REDACTED, "n": 1}));
+    }
 }

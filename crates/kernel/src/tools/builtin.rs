@@ -369,6 +369,11 @@ fn item_create() -> Tool {
                 .create(create, &ctx.user)
                 .await
                 .map_err(write_error)?;
+            let mut item = item;
+            ctx.state
+                .items()
+                .filter_item_fields(&mut item, &ctx.user, "view")
+                .await;
             Ok(ItemOut(
                 serde_json::to_value(&item).map_err(ToolError::internal)?,
             ))
@@ -454,12 +459,16 @@ fn item_update() -> Tool {
                 .await
                 .map_err(|e| item_error(e, id))?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
+            let mut item = item;
+            ctx.state
+                .items()
+                .filter_item_fields(&mut item, &ctx.user, "view")
+                .await;
             Ok(ItemOut(
                 serde_json::to_value(&item).map_err(ToolError::internal)?,
             ))
         },
     )
-    .idempotent(true)
     .with_describe(|ctx: ToolContext, input: ItemUpdateInput| async move {
         if let Some(title) = &input.title {
             check_title(title)?;
@@ -467,7 +476,7 @@ fn item_update() -> Tool {
         let item = ctx
             .state
             .items()
-            .load_for_view_filtered(input.id, &ctx.user, "view")
+            .load_for_view_filtered(input.id, &ctx.user, "update")
             .await
             .map_err(internal)?
             .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
@@ -549,7 +558,7 @@ fn item_delete() -> Tool {
         let item = ctx
             .state
             .items()
-            .load_for_view_filtered(input.id, &ctx.user, "view")
+            .load_for_view_filtered(input.id, &ctx.user, "delete")
             .await
             .map_err(internal)?
             .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
@@ -719,6 +728,11 @@ struct GatherRunInput {
     filters: Option<HashMap<String, Value>>,
 }
 
+/// `key` as one JSON Pointer reference token (RFC 6901).
+fn pointer_token(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
 fn filter_value(v: &Value) -> Result<FilterValue, &'static str> {
     match v {
         Value::String(s) => Ok(FilterValue::String(s.clone())),
@@ -756,7 +770,7 @@ fn gather_run() -> Tool {
             for (key, value) in input.filters.unwrap_or_default() {
                 let converted = filter_value(&value).map_err(|kind| {
                     ToolError::invalid(
-                        format!("/filters/{key}"),
+                        format!("/filters/{}", pointer_token(&key)),
                         format!("unsupported filter value type for key \"{key}\": {kind}"),
                     )
                 })?;
@@ -783,4 +797,18 @@ fn gather_run() -> Tool {
             })
         },
     )
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::pointer_token;
+
+    #[test]
+    fn a_key_with_slash_or_tilde_is_one_pointer_token() {
+        let doc = serde_json::json!({"filters": {"a/b": 1, "c~d": 2}});
+        for (key, want) in [("a/b", 1), ("c~d", 2)] {
+            let pointer = format!("/filters/{}", pointer_token(key));
+            assert_eq!(doc.pointer(&pointer), Some(&serde_json::json!(want)));
+        }
+    }
 }

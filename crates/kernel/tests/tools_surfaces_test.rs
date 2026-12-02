@@ -305,3 +305,73 @@ fn sensitive_input_is_redacted_in_the_audit_row() {
         assert!(!input.to_string().contains("hunter2"));
     });
 }
+
+#[test]
+fn an_unknown_tool_and_a_preview_are_recorded_and_told_apart() {
+    run_test(async {
+        use sqlx::Row;
+        let app = shared_app().await;
+        let user = admin_user(app, "tools_unknown").await;
+        let (_, raw) = token_for(app, user).await;
+
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/v1/tools/item_creat",
+            &raw,
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let recorded = rows(app, user).await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "a refusal of an unknown tool is recorded"
+        );
+        let rows = recorded;
+        assert_eq!(rows[0].get::<String, _>("tool"), "item_creat");
+        assert_eq!(rows[0].get::<String, _>("effect"), "unknown");
+        assert_eq!(rows[0].get::<String, _>("outcome"), "not_found");
+
+        // A preview of a delete changes nothing and is recorded as a preview.
+        let (status, created) = call(
+            app,
+            "POST",
+            "/api/v1/tools/item_create",
+            &raw,
+            Some(serde_json::json!({"content_type": "page", "title": "tools preview page"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (status, preview) = call(
+            app,
+            "POST",
+            "/api/v1/tools/item_delete?describe=1",
+            &raw,
+            Some(serde_json::json!({"id": id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        let (status, _) = call(
+            app,
+            "POST",
+            "/api/v1/tools/item_delete",
+            &raw,
+            Some(serde_json::json!({"id": id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let outcomes: Vec<String> = sqlx::query_scalar(
+            "SELECT outcome FROM tool_invocation WHERE user_id = $1 AND tool = 'item_delete' \
+             ORDER BY created, id",
+        )
+        .bind(user)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(outcomes, ["preview", "ok"]);
+    });
+}

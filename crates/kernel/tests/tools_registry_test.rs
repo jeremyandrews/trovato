@@ -169,7 +169,8 @@ fn redact_replaces_only_sensitive_values() {
 }
 
 /// Nothing outside `tools/invoke.rs` may run a handler: the two entry points
-/// the invoker calls are named here, and no other file may mention a call.
+/// the invoker calls are named here, and no other file may mention a call,
+/// however it is spelled (method or qualified path).
 #[test]
 fn only_the_invoker_calls_a_tool_handler() {
     fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
@@ -183,12 +184,13 @@ fn only_the_invoker_calls_a_tool_handler() {
                 scan(&path, hits);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let is_invoker = path.ends_with("crates/kernel/src/tools/invoke.rs");
+                let is_invoker = path.ends_with("crates/kernel/src/tools/invoke.rs")
+                    || path.ends_with("crates/kernel/src/tools/definition.rs");
                 let is_this_guard = path.ends_with("crates/kernel/tests/tools_registry_test.rs");
                 if is_invoker || is_this_guard {
                     continue;
                 }
-                for needle in [".call_execute(", ".call_describe("] {
+                for needle in ["call_execute(", "call_describe("] {
                     if text.contains(needle) {
                         hits.push(format!("{}: {needle}", path.display()));
                     }

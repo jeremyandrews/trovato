@@ -135,5 +135,13 @@ fn invalid_mcp_input_is_refused_before_the_handler_with_the_pointer() {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
         assert!(err.message.contains("/id"), "{}", err.message);
+        sqlx::query(
+            "DELETE FROM tool_invocation WHERE tool = 'item_get' AND channel = 'mcp' \
+             AND outcome = 'invalid_input' AND user_id = $1",
+        )
+        .bind(ctx.admin_user.id)
+        .execute(ctx.state.db())
+        .await
+        .unwrap();
     });
 }

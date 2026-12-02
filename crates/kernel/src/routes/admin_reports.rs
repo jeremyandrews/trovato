@@ -1074,6 +1074,7 @@ async fn files_requirement(state: &AppState) -> Requirement {
 /// invocation can fail ([`crate::tools::ToolError::kind`]).
 const TOOL_OUTCOMES: &[&str] = &[
     "ok",
+    "preview",
     "invalid_input",
     "unauthenticated",
     "forbidden",
@@ -1086,7 +1087,7 @@ const TOOL_OUTCOMES: &[&str] = &[
 ];
 
 /// The effects and channels the tools report filters on.
-const TOOL_EFFECTS: &[&str] = &["read", "write", "destructive"];
+const TOOL_EFFECTS: &[&str] = &["read", "write", "destructive", "unknown"];
 const TOOL_CHANNELS: &[&str] = &["api", "mcp", "assistant", "site_ai", "form"];
 
 /// GET /admin/reports/tools: what was asked of the site through the tool

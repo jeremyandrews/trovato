@@ -114,8 +114,7 @@ current server to see what you call today.
 - **Input is validated against the full schema.** An unknown property, a wrong
   type or a malformed UUID is refused, naming the offending value by JSON
   Pointer (`/id`), before the tool runs. Optional parameters are published as a
-  type union with `null` (`["integer", "null"]`) rather than `nullable: true`,
-  and the schema root no longer carries a Rust type name as its `title`.
+  type union with `null` (`["integer", "null"]`) rather than `nullable: true`.
 - **Results are structured.** A call answers with `structuredContent` (the
   JSON the tool returns, described by the tool's `outputSchema`); the text block
   carries the same JSON, compact rather than pretty printed. `item_delete`
