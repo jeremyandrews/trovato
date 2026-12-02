@@ -12,7 +12,8 @@ sees, lists, gathers, comments on, tags or edits another blog's items,
 revisions, comments, categories or tags, and everything written there is
 stored for that blog. Every gather is filtered to the request's blog unless
 its definition says `"network_wide": true`, and such a gather answers only on
-`NETWORK_HOST`, never on a blog's host. Still shared between blogs until
+`NETWORK_HOST`, never on a blog's host. The audit log, publishing a stage
+and changing the workflow stages are on `NETWORK_HOST` only. Still shared between blogs until
 later parts land: URL aliases, redirects, files, menus and tiles; in-process
 and Redis caches, plugin storage and queued jobs (cron, imports and the CLI
 still write to the default blog); site address, feeds and the sitemap;

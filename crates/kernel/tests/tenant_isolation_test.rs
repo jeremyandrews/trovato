@@ -1148,11 +1148,46 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
         })
         .await;
 
+        // Network wide writes a blog host may not make at all. Each refusal
+        // must name the network host, so it cannot pass as an unrelated
+        // failure (the stage id is one nothing has, so nothing would be
+        // published even if the guard were missing).
+        let network_only: Vec<(&str, String)> = tenant_scope::scope(on_a, async {
+            let stage = app
+                .state
+                .stage()
+                .publish(Uuid::now_v7())
+                .await
+                .map(|_| "published".to_string())
+                .unwrap_or_else(|e| e.to_string());
+            let tag = app
+                .state
+                .categories()
+                .create_tag(CreateTag {
+                    category_id: "stages".to_string(),
+                    label: format!("{} stage", b.marker),
+                    description: None,
+                    slug: None,
+                    weight: None,
+                    parent_ids: None,
+                })
+                .await
+                .map(|tag| format!("created {}", tag.id))
+                .unwrap_or_else(|e| e.to_string());
+            vec![("publish a stage", stage), ("add a stage tag", tag)]
+        })
+        .await;
+
         let mut failures: Vec<String> = attempts
             .into_iter()
             .filter(|(_, succeeded)| *succeeded)
             .map(|(what, _)| format!("{what}: succeeded from blog A"))
             .collect();
+        for (what, outcome) in network_only {
+            if !outcome.contains("network host") {
+                failures.push(format!("{what} on blog A was not refused: {outcome}"));
+            }
+        }
         let current: Option<Uuid> =
             sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
                 .bind(b.item)

@@ -681,12 +681,32 @@ gives jobs a tenant.
   on every read, and the category service's vocabulary and tag list caches
   key by blog in `host` mode (unchanged keys outside it).
 
+- **Gathers** over a per blog table add the request's blog to the base
+  table and to every join onto another per blog table (the join condition,
+  not the `WHERE`, so a left join to another blog's row comes back empty
+  rather than dropping the row). A gather over the network's `audit_log`,
+  which has no `tenant_id` yet and records every blog's titles, is not
+  served on a blog host at all, and nor is `/admin/reports/audit`.
+  `GET /api/v1/query/{id}/execute` now answers `404` for a gather it does
+  not know, or one not served on this host, as `GET /api/v1/query/{id}`
+  already did (it answered `500` before).
+- **Network wide writes refused on a blog host:** publishing a stage, and
+  creating, renaming or deleting a stage or a tag of the `stages`
+  vocabulary, run from the network host only, since they move or change
+  every blog's content at once. A new tag is checked against a vocabulary
+  the blog can see in the same insert, and a parent must be a tag of the
+  same blog.
+- **Work that outlives the request handler** keeps the scope: the
+  assistant's streamed reply (`tenant_scope::scoped_stream`) re-enters it on
+  every poll, since the body is polled after the middleware returned.
+
 **Left for later parts, named:** URL aliases, redirects, files, menus and
 tiles (part 3); caches, plugin storage (`host/db.rs` raw SQL from plugins,
 including the in-tree `trovato_book`, `trovato_series` and
 `trovato_scheduled_publishing`) and jobs (part 4); feeds, the sitemap and
-the startup-built routers (part 5); search (part 6); roles (part 7). Stage
-publishing (`stage::publish`) moves every blog's items on a stage at once,
-and record gathers over plugin tables (which carry no `tenant_id`) are not
-filtered; both are listed in the pull request as open findings.
+the startup-built routers (part 5); search (part 6); roles (part 7). Record
+gathers over plugin tables (which carry no `tenant_id`) are not filtered,
+the audit log gains a `tenant_id` only in a later part, and stage publishing
+per blog is not built (it is refused on a blog host instead); all are listed
+in the pull request as open findings.
 
