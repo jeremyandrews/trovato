@@ -95,6 +95,7 @@ fn a_skipped_alias_keeps_its_steps_and_its_menu_links_out() {
         menu_links: vec![StagedMenuLink {
             id: link_id,
             path: "/about".into(),
+            parent: None,
         }],
         other_stages: vec![OtherStageTouch {
             stage_id: other_stage(0),
@@ -152,7 +153,7 @@ fn an_item_changed_on_live_after_staging_is_live_modified() {
 
     // A Live copy changed before the stage copy was made is no conflict.
     let mut earlier = snapshot.clone();
-    earlier.live.items[0].changed = 10;
+    earlier.live.items[0].changed = 9;
     assert!(detect_conflicts(&earlier).is_empty());
 }
 
@@ -260,6 +261,7 @@ fn a_reference_to_an_item_not_on_live_is_held_and_reported() {
         menu_links: vec![StagedMenuLink {
             id: link_id,
             path: "/held".into(),
+            parent: None,
         }],
         ..PublishSnapshot::default()
     };
@@ -272,15 +274,152 @@ fn a_reference_to_an_item_not_on_live_is_held_and_reported() {
 }
 
 #[test]
-fn only_canonical_item_paths_are_references() {
+fn item_paths_in_each_form_the_route_takes_are_references() {
     let id = Uuid::from_u128(0x0193_a5a0_abcd_7000_8000_0000_0000_00ff);
-    assert_eq!(item_of_path(&format!("/item/{id}")), Some(id));
-    assert_eq!(item_of_path(&format!("/item/{}", id.simple())), None);
+    for path in item_paths(id) {
+        assert_eq!(item_of_path(&path), Some(id), "{path}");
+    }
+    assert_eq!(item_paths(id)[0], format!("/item/{id}"));
+    // Mixed case and the braced form are not written by anything.
     assert_eq!(
-        item_of_path(&format!("/item/{}", id.to_string().to_uppercase())),
+        item_of_path("/item/0193A5A0-abcd-7000-8000-0000000000ff"),
         None
     );
+    assert_eq!(item_of_path(&format!("/item/{}", id.braced())), None);
     assert_eq!(item_of_path("/about"), None);
+}
+
+#[test]
+fn an_upper_case_reference_to_an_item_not_on_live_is_held() {
+    let elsewhere = Uuid::from_u128(0x0193_a5a0_abcd_7000_8000_0000_0000_00ff);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        aliases: vec![StagedAlias {
+            id: Uuid::from_u128(1000),
+            alias: "/shouty".into(),
+            language: "en".into(),
+            source: format!("/item/{}", elsewhere.to_string().to_uppercase()),
+        }],
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+    assert!(plan.steps().is_empty(), "{:?}", plan.steps());
+    assert!(has_conflict(&plan, URL_ALIAS, "/shouty"));
+}
+
+#[test]
+fn deleting_an_item_spares_a_staged_alias_to_it_that_is_skipped() {
+    let doomed = item(0);
+    let alias_id = Uuid::from_u128(1000);
+    let link_id = Uuid::from_u128(2000);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        aliases: vec![StagedAlias {
+            id: alias_id,
+            alias: "/x".into(),
+            language: "en".into(),
+            source: format!("/item/{doomed}"),
+        }],
+        menu_links: vec![StagedMenuLink {
+            id: link_id,
+            path: "/x".into(),
+            parent: None,
+        }],
+        deletions: vec![Deletion::Item {
+            id: doomed,
+            deleted_at: 50,
+        }],
+        live: LiveState {
+            items: vec![live_item_row(doomed, doomed, 10)],
+            ..LiveState::default()
+        },
+        other_stages: vec![OtherStageTouch {
+            stage_id: other_stage(0),
+            touch: OtherTouch::Alias {
+                alias: "/x".into(),
+                language: "en".into(),
+            },
+        }],
+        ..PublishSnapshot::default()
+    };
+    let mut map = HashMap::new();
+    map.insert("url_alias:/x".to_string(), Resolution::Skip);
+    let plan = plan_publish(&snapshot, &ConflictResolution::PerEntity(map));
+    assert_eq!(plan.steps(), &[PublishStep::DeleteItem { id: doomed }]);
+
+    // Not skipped, the same alias and its link go with the item.
+    let plan = plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::DeleteItem { id: doomed },
+            PublishStep::DeleteAlias { id: alias_id },
+            PublishStep::DeleteMenuLink { id: link_id },
+        ]
+    );
+}
+
+#[test]
+fn a_child_menu_link_stays_with_a_parent_held_on_the_stage() {
+    let parent = Uuid::from_u128(2000);
+    let child = Uuid::from_u128(2001);
+    let grandchild = Uuid::from_u128(2002);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        menu_links: vec![
+            StagedMenuLink {
+                id: parent,
+                path: format!("/item/{}", item(5)),
+                parent: None,
+            },
+            StagedMenuLink {
+                id: child,
+                path: "/contact".into(),
+                parent: Some(parent),
+            },
+            StagedMenuLink {
+                id: grandchild,
+                path: "/contact".into(),
+                parent: Some(child),
+            },
+        ],
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+    assert!(plan.steps().is_empty(), "{:?}", plan.steps());
+    for id in [parent, child, grandchild] {
+        assert!(has_conflict(&plan, MENU_LINK, &id.to_string()), "{id}");
+    }
+
+    // With the parent's item on Live, all three move, parents first.
+    let mut on_live = snapshot.clone();
+    on_live.live.items.push(live_item_row(item(5), item(5), 1));
+    let plan = plan_publish(&on_live, &ConflictResolution::OverwriteAll);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::MoveMenuLink { id: parent },
+            PublishStep::MoveMenuLink { id: child },
+            PublishStep::MoveMenuLink { id: grandchild },
+        ]
+    );
+}
+
+#[test]
+fn a_live_edit_in_the_same_second_as_staging_is_live_modified() {
+    let live = item(0);
+    let copy = item(1);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        items: vec![staged_item(copy, live, 10)],
+        live: LiveState {
+            items: vec![live_item_row(live, live, 10)],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
+    assert!(matches!(plan, PublishPlan::Cancelled { .. }));
 }
 
 #[test]
@@ -338,10 +477,15 @@ fn place() -> impl Strategy<Value = Place> {
     ]
 }
 
+/// A path to pool item `n`, in any form `item_of_path` reads.
+fn item_path_any_form() -> impl Strategy<Value = String> {
+    (0..POOL, 0..4usize).prop_map(|(n, form)| item_paths(item(n))[form].clone())
+}
+
 /// A path an alias source or a menu link can have.
 fn path() -> impl Strategy<Value = String> {
     prop_oneof![
-        3 => (0..POOL).prop_map(|n| format!("/item/{}", item(n))),
+        3 => item_path_any_form(),
         2 => (0..ALIAS_TEXTS.len()).prop_map(|i| ALIAS_TEXTS[i].to_string()),
         1 => Just("/contact".to_string()),
     ]
@@ -350,7 +494,7 @@ fn path() -> impl Strategy<Value = String> {
 /// An alias source: an item path or a plain path.
 fn source() -> impl Strategy<Value = String> {
     prop_oneof![
-        4 => (0..POOL).prop_map(|n| format!("/item/{}", item(n))),
+        4 => item_path_any_form(),
         1 => Just("/contact".to_string()),
     ]
 }
@@ -384,7 +528,7 @@ struct Raw {
     places: Vec<Place>,
     staged_aliases: Vec<(usize, usize, String)>,
     live_aliases: Vec<(usize, usize, String)>,
-    staged_links: Vec<String>,
+    staged_links: Vec<(String, Option<usize>)>,
     live_links: Vec<String>,
     item_deletions: Vec<(u128, i64)>,
     alias_deletions: Vec<usize>,
@@ -400,7 +544,7 @@ fn raw() -> impl Strategy<Value = Raw> {
         prop::collection::vec(place(), POOL as usize),
         prop::collection::vec(alias_row(), 0..5),
         prop::collection::vec(alias_row(), 0..5),
-        prop::collection::vec(path(), 0..5),
+        prop::collection::vec((path(), prop::option::of(0..5usize)), 0..5),
         prop::collection::vec(path(), 0..5),
         prop::collection::vec((0..POOL, 0..20i64), 0..4),
         prop::collection::vec(0..5usize, 0..3),
@@ -487,10 +631,15 @@ fn build(raw: &Raw) -> PublishSnapshot {
             });
         }
     }
-    for (n, path) in raw.staged_links.iter().enumerate() {
+    for (n, (path, parent)) in raw.staged_links.iter().enumerate() {
+        // A parent among the links before it, so the tree has no cycle.
+        let parent = parent
+            .filter(|p| *p < n)
+            .map(|p| Uuid::from_u128(2000 + p as u128));
         snapshot.menu_links.push(StagedMenuLink {
             id: Uuid::from_u128(2000 + n as u128),
             path: path.clone(),
+            parent,
         });
     }
     for (n, path) in raw.live_links.iter().enumerate() {
@@ -624,6 +773,28 @@ fn any_link_path(s: &PublishSnapshot, id: Uuid) -> Option<&str> {
     })
 }
 
+/// The staged link that staged link `id` hangs under after the plan's
+/// deletes: its parent, or past a deleted one, that one's parent.
+fn staged_parent_after(s: &PublishSnapshot, plan: &PublishPlan, id: Uuid) -> Option<Uuid> {
+    let deleted: BTreeSet<Uuid> = plan
+        .steps()
+        .iter()
+        .filter_map(|st| match st {
+            PublishStep::DeleteMenuLink { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut parent = staged_link(s, id)?.parent;
+    while let Some(p) = parent {
+        let row = staged_link(s, p)?;
+        if !deleted.contains(&p) {
+            return Some(p);
+        }
+        parent = row.parent;
+    }
+    None
+}
+
 /// The ids the stage recorded deletions of, by kind.
 fn recorded(s: &PublishSnapshot) -> (BTreeSet<Uuid>, BTreeSet<Uuid>, BTreeSet<Uuid>) {
     let mut items = BTreeSet::new();
@@ -715,24 +886,18 @@ fn apply(s: &PublishSnapshot, world: &mut World, step: &PublishStep) {
 }
 
 /// The references in `world` that point at nothing: aliases and menu links
-/// to a missing item, and menu links to an alias path whose item was one of
-/// `gone` (items that existed before and do not now).
+/// to a missing item, and menu links to an alias path that was on Live (in
+/// `live_aliases`, Live's aliases before and after the publish) for an item
+/// that is now `gone`. A staged alias that never reaches Live is not a path
+/// on Live, so it gives a Live menu link nothing to point at.
 fn dangling(
-    s: &PublishSnapshot,
     world: &World,
     gone: &BTreeSet<Uuid>,
+    live_aliases: &std::collections::BTreeMap<Uuid, (String, String)>,
 ) -> BTreeSet<(&'static str, Uuid)> {
-    let alias_items: std::collections::BTreeMap<&str, Uuid> = s
-        .aliases
-        .iter()
-        .map(|a| (a.alias.as_str(), a.source.as_str()))
-        .chain(
-            s.live
-                .aliases
-                .iter()
-                .map(|a| (a.alias.as_str(), a.source.as_str())),
-        )
-        .filter_map(|(alias, source)| Some((alias, item_of_path(source)?)))
+    let alias_items: std::collections::BTreeMap<&str, Uuid> = live_aliases
+        .values()
+        .filter_map(|(alias, source)| Some((alias.as_str(), item_of_path(source)?)))
         .filter(|(_, item)| gone.contains(item))
         .collect();
     let mut out = BTreeSet::new();
@@ -778,6 +943,11 @@ proptest! {
             };
             if let Some(item) = reference {
                 prop_assert!(world.items.contains(&item), "{step:?} points at {item}, not on Live");
+            }
+            if let PublishStep::MoveMenuLink { id } = step
+                && let Some(parent) = staged_parent_after(&s, &plan, *id)
+            {
+                prop_assert!(world.links.contains_key(&parent), "{step:?} hangs under {parent}, not on Live");
             }
             apply(&s, &mut world, step);
         }
@@ -831,11 +1001,16 @@ proptest! {
                     }
                 }
                 PublishStep::DeleteAlias { id } if !alias_records.contains(id) => {
-                    // A cascade: its item is deleted, so not skipped.
+                    // A cascade: its item is deleted, so not skipped, and a
+                    // skipped staged alias is never what it deletes.
                     let item = item_of_path(any_alias_source(&s, *id).unwrap()).unwrap();
                     prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
+                    if let Some(a) = staged_alias(&s, *id) {
+                        prop_assert!(!skipped.contains(&(URL_ALIAS.into(), a.alias.clone())), "{step:?}");
+                    }
                 }
                 PublishStep::DeleteMenuLink { id } if !link_records.contains(id) => {
+                    prop_assert!(!skipped.contains(&(MENU_LINK.into(), id.to_string())), "{step:?}");
                     if let Some(item) = item_of_path(any_link_path(&s, *id).unwrap()) {
                         prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
                     }
@@ -862,7 +1037,7 @@ proptest! {
             if others(&OtherTouch::ItemGroup { group: i.group }) {
                 prop_assert!(reported(ITEM, &i.id.to_string(), true), "cross stage {i:?}");
             }
-            if s.live.items.iter().any(|l| l.group == i.group && l.id != i.id && l.changed > i.staged_at) {
+            if s.live.items.iter().any(|l| l.group == i.group && l.id != i.id && l.changed >= i.staged_at) {
                 prop_assert!(reported(ITEM, &i.id.to_string(), false), "live modified {i:?}");
             }
         }
@@ -873,7 +1048,7 @@ proptest! {
                 if others(&OtherTouch::ItemGroup { group: l.group }) {
                     prop_assert!(reported(ITEM, &id.to_string(), true), "cross stage deletion {d:?}");
                 }
-                if l.changed > *deleted_at {
+                if l.changed >= *deleted_at {
                     prop_assert!(reported(ITEM, &id.to_string(), false), "live modified deletion {d:?}");
                 }
             }
@@ -907,10 +1082,10 @@ proptest! {
             PublishStep::DeleteItem { id } => Some(*id),
             _ => None,
         }).collect();
-        let deleted_sources: BTreeSet<String> = deleted.iter().map(|id| format!("/item/{id}")).collect();
+        let to_deleted = |path: &str| item_of_path(path).is_some_and(|id| deleted.contains(&id));
         let cascaded_texts: BTreeSet<&str> = s.aliases.iter().map(|a| (a.alias.as_str(), a.source.as_str()))
             .chain(s.live.aliases.iter().map(|a| (a.alias.as_str(), a.source.as_str())))
-            .filter(|(_, source)| deleted_sources.contains(*source))
+            .filter(|(_, source)| to_deleted(source))
             .map(|(alias, _)| alias)
             .collect();
         for step in plan.steps() {
@@ -920,9 +1095,9 @@ proptest! {
                 PublishStep::MoveAlias { id } => staged_alias(&s, *id).is_some(),
                 PublishStep::MoveMenuLink { id } => staged_link(&s, *id).is_some(),
                 PublishStep::DeleteAlias { id } => alias_records.contains(id)
-                    || any_alias_source(&s, *id).is_some_and(|src| deleted_sources.contains(src)),
+                    || any_alias_source(&s, *id).is_some_and(to_deleted),
                 PublishStep::DeleteMenuLink { id } => link_records.contains(id)
-                    || any_link_path(&s, *id).is_some_and(|p| deleted_sources.contains(p) || cascaded_texts.contains(p)),
+                    || any_link_path(&s, *id).is_some_and(|p| to_deleted(p) || cascaded_texts.contains(p)),
                 PublishStep::DiscardDeletion { entity_type, entity_id } => s.deletions.iter().any(|d| matches!(d,
                     Deletion::Other { entity_type: t, entity_id: i } if t == entity_type && i == entity_id)),
                 PublishStep::PublishConfig { .. } | PublishStep::PublishCategory { .. } => false,
@@ -945,8 +1120,10 @@ proptest! {
             apply(&s, &mut after, step);
         }
         let gone: BTreeSet<Uuid> = before.items.difference(&after.items).copied().collect();
-        let was = dangling(&s, &before, &BTreeSet::new());
-        let now = dangling(&s, &after, &gone);
+        let mut live_aliases = before.aliases.clone();
+        live_aliases.extend(after.aliases.clone());
+        let was = dangling(&before, &BTreeSet::new(), &live_aliases);
+        let now = dangling(&after, &gone, &live_aliases);
         let new: Vec<_> = now.difference(&was).collect();
         prop_assert!(new.is_empty(), "dangling after publish: {new:?}");
     }

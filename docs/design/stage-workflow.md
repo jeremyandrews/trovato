@@ -237,9 +237,11 @@ code that only follows it.
   under the publish), then runs the steps in order, consecutive steps of one
   kind as one statement. The search index queue is told what the steps move
   and delete, and the caches are invalidated after the commit, as before.
-  `detect_conflicts` reads the same snapshot without locks and returns the
-  plan's conflicts, so what an editor is shown and what a publish decides
-  cannot differ.
+  `detect_conflicts` loads the snapshot the same way, without locks, and
+  returns the plan's conflicts, so what an editor is shown is decided by the
+  same rules as the publish. The publish loads its own snapshot afterwards:
+  anything that changed in between (a Live edit, another stage's work) is in
+  the conflicts the publish itself reports, and Cancel then writes nothing.
 
 **Conflicts.** Reported for:
 
@@ -251,13 +253,20 @@ code that only follows it.
   a copy of or deletes (`CrossStage`), or whose Live copy changed after the
   stage copy was made (`LiveModified`, from the copy's `created` and the Live
   copy's `changed`); and an item the stage deletes that another stage also
-  touches or that changed on Live after the deletion was recorded. Its
+  touches or that changed on Live after the deletion was recorded. Times
+  are whole seconds, so a Live change in the same second as the staging
+  counts as after it: a needless report costs one Overwrite, a missed one
+  loses the Live edit. Its
   entity id is the staged copy's (or deleted item's) id. No migration was
   needed: `item_group_id`, `created` and `changed` already hold this.
 - a staged alias or menu link whose item will not be on Live after the
   publish (`MissingTarget`): an item on another stage, an item that does not
   exist, or a staged item that is skipped. It is never moved, whatever the
-  resolution, and stays on its stage.
+  resolution, and stays on its stage. So does a staged menu link whose
+  staged parent stays on the stage: a child never reaches Live under a
+  parent that is not there. A path is read as an item reference in each form
+  the item route accepts and the kernel could have written: `/item/` and the
+  UUID hyphenated or simple, all lower case or all upper case.
 
 **Skip, Overwrite and Cancel now mean what they say.**
 
@@ -265,8 +274,9 @@ code that only follows it.
   names what depends on it. A skipped item keeps its staged aliases and menu
   links on the stage; a skipped deletion keeps the item, what points at it,
   and the deletion record; a skipped alias path keeps every staged alias with
-  that path, and the staged menu links to it, on the stage. Skip applies to
-  every conflict reported, the held references included.
+  that path, and the staged menu links to it, on the stage, even when the
+  same publish deletes the item it points at. Skip applies to every conflict
+  reported, the held references included.
 - **Overwrite** publishes the entity: the last publish wins. A `PerEntity`
   resolution that does not name a conflicted entity overwrites it, as before.
 - **Cancel** with any conflict writes nothing; with none it publishes.
@@ -277,15 +287,18 @@ points at it, exactly as deleting a Live item directly does
 on Live and on the stage to its `/item/{id}` path or to one of those aliases.
 The alternative, refusing the publish, was rejected because the direct delete
 path already chose removal and a publish should not decide the same question
-differently. Removed menu links promote their children, as
-`MenuLink::delete_in` does. References from other stages are left to those
+differently. A removed menu link hands its children, on any stage, to its
+own parent, as `MenuLink::delete_in` does for every menu link delete; that
+is part of what the `DeleteMenuLink` step means. A deletion record of an
+item, alias or menu link whose id is not a UUID fails the publish and stays
+recorded, rather than being dropped unapplied. References from other stages are left to those
 stages: when one is published, its reference to the deleted item is held
 back as a missing target.
 
 **Order.** Steps run config, categories, items, dependents. Within items:
 moves, then deletes. Within dependents: deletes, then alias moves, then menu
-link moves, then discarded records, so a moved alias never collides with a
-Live alias the same publish deletes. Each step's reference is satisfied by
+link moves (parents before children), then discarded records, so a moved
+alias never collides with a Live alias the same publish deletes. Each step's reference is satisfied by
 Live plus the steps before it.
 
 **Guarantees, held by property tests** (`stage/plan_tests.rs`, `proptest`
