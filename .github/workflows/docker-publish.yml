@@ -29,6 +29,11 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  # The BuildKit layer cache, a package of its own so the release package
+  # lists release tags alone. One tag per platform: buildcache-amd64 and
+  # buildcache-arm64. Spelled out because a workflow's env cannot read env:
+  # it is ${REGISTRY}/${IMAGE_NAME}-buildcache.
+  CACHE_IMAGE: ghcr.io/${{ github.repository }}-buildcache
 
 jobs:
   # Compute version once, share across jobs
@@ -108,6 +113,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
+            arch: amd64
             runner: ubuntu-latest
           # Both platforms build on every run, nightly and release alike. arm64
           # used to be release-only because it cross-built under QEMU and took
@@ -116,6 +122,7 @@ jobs:
           # tracks versions pulled one and got `no match for platform in
           # manifest`. A native arm64 runner removes the reason to skip it.
           - platform: linux/arm64
+            arch: arm64
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -137,8 +144,13 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.platform }}
-          cache-to: type=gha,scope=${{ matrix.platform }},mode=max
+          # The layer cache lives in GHCR, not the GitHub Actions cache: that
+          # holds 10 GB and is shared with CI's Rust caches, and the two
+          # platforms' mode=max caches took about 5.46 GB of it, evicting
+          # main's Rust caches so Test shards started cold.
+          # scripts/ci-check-no-gha-cache-to.sh keeps type=gha out of cache-to.
+          cache-from: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true
         timeout-minutes: 60
 
       - name: Export digest

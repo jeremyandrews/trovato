@@ -7,7 +7,8 @@
 # checks (scripts/ci-check-no-static-aws-keys.sh and
 # scripts/ci-check-pinned-images.sh), and the compose host port check
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
-# (scripts/ci-check-md-inputs.sh), the Coverage shard script
+# (scripts/ci-check-md-inputs.sh), the gha cache-to check
+# (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
 # (scripts/ci-coverage-shard.sh) and the Test job's step conditions. Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
@@ -790,6 +791,42 @@ expect "md inputs: a read file in both filters passes" 0 trig "      - 'NOTES.md
 " "      - 'NOTES.md'"
 printf 'fn t() { tokio::fs::write(dir.join("README.md"), "x"); }\n' > "$WORK/md/crates/k/tests/t.rs"
 expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
+
+# ── ci-check-no-gha-cache-to.sh (B421) ──────────────────────────────────────
+# A BuildKit cache exported to the Actions cache crowds CI's Rust caches out of
+# the shared 10 GB; Docker Publish's layer cache lives in GHCR.
+
+gha() { # gha <workflow text>: the check run on a directory holding it
+  rm -rf "$WORK/gha" && mkdir "$WORK/gha" && printf '%s\n' "$1" > "$WORK/gha/w.yml"
+  "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha"
+}
+expect "gha cache: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
+expect "gha cache: Docker Publish's old cache lines fail" 1 gha '        uses: docker/build-push-action@v6
+        with:
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,scope=${{ matrix.platform }},mode=max'
+expect "gha cache: Docker Publish's registry cache passes" 0 gha '        uses: docker/build-push-action@v6
+        with:
+          cache-from: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true'
+expect "gha cache: type=gha in cache-from alone passes" 0 gha '          cache-from: type=gha,scope=x'
+expect "gha cache: a quoted cache-to fails" 1 gha '          cache-to: "type=gha,mode=max"'
+expect "gha cache: a quoted key fails" 1 gha '          "cache-to": type=gha'
+expect "gha cache: a block cache-to fails" 1 gha '          cache-to: |
+            type=registry,ref=r:c
+            type=gha,scope=x,mode=max
+          push: true'
+expect "gha cache: a folded cache-to fails" 1 gha '          cache-to: >-
+            type=gha,mode=max'
+expect "gha cache: a line after the block is not part of it" 0 gha '          cache-to: |
+            type=registry,ref=r:c
+          cache-from: type=gha,scope=x'
+expect "gha cache: a commented-out cache-to passes" 0 gha '          # cache-to: type=gha,mode=max'
+expect "gha cache: the Cluster job's cluster-cook scope passes" 0 gha '          cache-to: type=gha,scope=cluster-cook,mode=max'
+expect "gha cache: a scope that only starts like an allowed one fails" 1 gha '          cache-to: type=gha,scope=cluster-cook-2,mode=max'
+expect "gha cache: a .yaml file is checked too" 1 bash -c 'd=$(mktemp -d) && printf "      cache-to: type=gha\n" > "$d/w.yaml" && "$0" "$d"' "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
+expect "gha cache: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/no-such-directory"
+expect "gha cache: a directory with no workflow fails" 1 bash -c 'd=$(mktemp -d) && "$0" "$d"' "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
 
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from
