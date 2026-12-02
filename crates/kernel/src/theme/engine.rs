@@ -2909,7 +2909,15 @@ mod tests {
             // Matched across the whole file, so an attribute alone on a
             // continuation line, or after a line break, is still found.
             for m in attribute.find_iter(&text) {
-                let line = text[..m.start() + 1].matches('\n').count() + 1;
+                // The line of the word itself: the match may start with a
+                // newline or a multibyte space, and `style` is ASCII, so its
+                // offset is always a character boundary.
+                let word = m.start()
+                    + m.as_str()
+                        .to_ascii_lowercase()
+                        .find("style")
+                        .expect("every match holds the word");
+                let line = text[..word].matches('\n').count() + 1;
                 found.push(format!("{}:{line}", path.display()));
             }
         }
@@ -2974,7 +2982,8 @@ mod tests {
         std::fs::write(
             &file,
             "{# no inline style here #}\n<p style=\"x\">\n<div\n    STYLE = \"y\">\n\
-             <a data-style=\"z\">\n<b class=\"q\"style=\"w\">\n<style>p{}</style>\n",
+             <a data-style=\"z\">\n<b class=\"q\"style=\"w\">\n<style>p{}</style>\n\
+             <i\u{a0}style=\"v\">\n<u\n style=\"t\">\n",
         )
         .unwrap();
         let found = inline_style_attributes(std::slice::from_ref(&file));
@@ -2983,7 +2992,7 @@ mod tests {
             .iter()
             .map(|f| f.rsplit(':').next().unwrap())
             .collect();
-        assert_eq!(lines, vec!["2", "4", "6", "7"], "{found:?}");
+        assert_eq!(lines, vec!["2", "4", "6", "7", "8", "10"], "{found:?}");
     }
 
     /// The account and login scripts show and hide with `hidden` and style
@@ -3076,7 +3085,7 @@ mod tests {
     /// BG27a: each comment carries its depth as a class
     /// (`comment--depth-0` to `comment--depth-6`), which `base.css` indents,
     /// not an inline margin. Beyond depth 6 the reply also carries
-    /// `comment--deep`, which holds the indent at depth 6 (depth 3 below 30rem).
+    /// `comment--deep`, which holds the indent at depth 6.
     #[test]
     fn the_comment_depth_class_renders_for_depths_zero_to_six() {
         let html = render_comment_thread(&[0, 1, 2, 3, 4, 5, 6, 7, 9]);
@@ -3097,8 +3106,13 @@ mod tests {
         }
         assert!(!html.contains("margin-left"), "no inline indent: {html}");
 
-        let css = std::fs::read_to_string(stock_templates().join("../static/css/base.css"))
-            .expect("read base.css");
+        // Compared with runs of white space folded to one space, so a
+        // reformatted rule still matches.
+        let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let css = fold(
+            &std::fs::read_to_string(stock_templates().join("../static/css/base.css"))
+                .expect("read base.css"),
+        );
         for depth in 1..=5 {
             let rule = format!(
                 ".comment--depth-{depth} {{ margin-inline-start: {}rem; }}",
@@ -3106,17 +3120,46 @@ mod tests {
             );
             assert!(css.contains(&rule), "base.css has `{rule}`");
         }
-        let cap = ".comment--depth-6,\n.comment--deep { margin-inline-start: 12rem; }";
+        let cap = ".comment--depth-6, .comment--deep { margin-inline-start: 12rem; }";
         assert!(css.contains(cap), "base.css has `{cap}`");
-        let phone = "@media (max-width: 30rem) {\n    .comment--depth-4,\n    .comment--depth-5,\n    .comment--depth-6,\n    .comment--deep { margin-inline-start: 6rem; }\n}";
-        assert!(
-            css.contains(phone),
-            "base.css caps the indent at depth 3 on a phone: `{phone}`"
+        assert_eq!(
+            css.matches(".comment--depth-").count(),
+            7,
+            "only the depth 0 colour and the six indent rules name a depth class, so nothing\
+             later overrides an indent"
         );
-        assert!(
-            css.find(phone) > css.find(cap),
-            "the phone cap follows the depth rules; at equal specificity it must come later to win"
-        );
+    }
+
+    /// BG27a: rules a theme that keeps the stock `page.html` and `site-nav.js`
+    /// depends on are kernel rules: they sit in `base.css`, which every theme
+    /// links, and not only in the stock look, which only the stock theme links.
+    #[test]
+    fn page_layout_and_menu_state_rules_are_in_the_kernel_sheet() {
+        let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let read = |name: &str| {
+            fold(
+                &std::fs::read_to_string(stock_templates().join(format!("../static/css/{name}")))
+                    .unwrap_or_else(|e| panic!("read {name}: {e}")),
+            )
+        };
+        let base = read("base.css");
+        let stock = read("theme.css");
+        for rule in [
+            ".page-layout { display: flex;",
+            ".page-layout__main { flex: 1;",
+            ".page-layout__sidebar { width: var(--sidebar-width);",
+            ".site-nav.site-nav--closed { display: none; }",
+            ".field-field_body .field__label, .field-field_content .field__label { display: none; }",
+            ".search-form.form { display: flex;",
+        ] {
+            assert!(base.contains(rule), "base.css has `{rule}`");
+        }
+        for selector in [".page-layout", ".field-field_body", ".search-form.form"] {
+            assert!(
+                !stock.contains(selector),
+                "`{selector}` is a kernel rule and lives only in base.css"
+            );
+        }
     }
 
     /// BG27a: `base.html` links the stock look (`theme.css`) only when the

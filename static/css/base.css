@@ -4,12 +4,13 @@
    Linked by templates/base.html for every theme, before the theme's own
    sheet. It holds the components every theme shares: messages, buttons,
    tables, comments, the pager, gather chrome and lists, form inputs, the
-   login card and the account pages. Every colour, radius, shadow and
-   timing it uses is a custom property declared in the :root block below,
-   whose values are the defaults a theme replaces in its own :root. The
-   stock theme's static/css/theme.css sets its palette there, so the stock
-   look is unchanged. Nothing here is stock decoration, and no rule here
-   takes the underline off links in running text.
+   login card, the account pages and the page layout. Every colour it uses,
+   and most radii, shadows and timings, are custom properties declared in the
+   :root block below, whose values are the defaults a theme replaces in its
+   own :root (a few small radii, such as the notices' 4px, are still
+   literal). The stock theme's static/css/theme.css sets its palette there,
+   so the stock look is unchanged. No rule here takes the underline off links
+   in running text.
 
    See docs/design/themes.md, "Stock CSS split".
    ═══════════════════════════════════════════════════════════════ */
@@ -65,6 +66,8 @@
     --rule-strong: #ddd;
 
     /* Shape and motion. */
+    --layout-gap: 2.5rem;
+    --sidebar-width: 300px;
     --radius: 0.5rem;
     --radius-lg: 0.75rem;
     --radius-xl: 1rem;
@@ -306,8 +309,10 @@ a {
     outline-offset: 2px;
 }
 
-/* Visually hidden but accessible to screen readers */
-.visually-hidden {
+/* Visually hidden but accessible to screen readers. `.sr-only` is the
+   older name, kept for the page builder editor. */
+.visually-hidden,
+.sr-only {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -315,8 +320,11 @@ a {
     margin: -1px;
     overflow: hidden;
     clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
     border: 0;
+}
+
+.visually-hidden {
+    white-space: nowrap;
 }
 
 /* Skip link — visible only on keyboard focus */
@@ -907,17 +915,6 @@ a {
     box-shadow: var(--shadow-xs);
 }
 
-.sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    border: 0;
-}
-
 /* ═══════════════════════════════════════════════════════════════
    EMPTY STATE
    ═══════════════════════════════════════════════════════════════ */
@@ -964,9 +961,9 @@ form select:focus {
 /* ═══════════════════════════════════════════════════════════════
    COMMENT DEPTH
    A reply indents 2rem per level from the start edge (the right, in a
-   right to left language), up to depth 6 (depth 3 below 30rem); a deeper reply also carries
-   comment--deep and stays at the capped indent, so a long thread keeps
-   room for its text on a phone.
+   right to left language), up to depth 6; a deeper reply also carries comment--deep and stays at
+   the depth 6 indent. The cap on phones (depth 3 below 30rem) belongs to
+   the comment structure work in part (f), not to this sheet.
    ═══════════════════════════════════════════════════════════════ */
 .comment--depth-1 { margin-inline-start: 2rem; }
 .comment--depth-2 { margin-inline-start: 4rem; }
@@ -975,16 +972,6 @@ form select:focus {
 .comment--depth-5 { margin-inline-start: 10rem; }
 .comment--depth-6,
 .comment--deep { margin-inline-start: 12rem; }
-
-/* Below 30rem the indent stops at depth 3 (6rem): at 320 CSS pixels a
-   depth 5 or 6 reply otherwise leaves 29 to 61 pixels of line and scrolls
-   the page sideways (WCAG 1.4.10). */
-@media (max-width: 30rem) {
-    .comment--depth-4,
-    .comment--depth-5,
-    .comment--depth-6,
-    .comment--deep { margin-inline-start: 6rem; }
-}
 
 /* ═══════════════════════════════════════════════════════════════
    LOGIN CARD: the passkey block (templates/user/login.html)
@@ -1184,6 +1171,24 @@ form select:focus {
     margin-top: 0.25rem;
 }
 
+/* The main column and the sidebar of templates/page.html, which every theme
+   that keeps that template renders. Layout, not look: a theme without these
+   rules gets its sidebar under the content at full width on every screen. */
+.page-layout {
+    display: flex;
+    gap: var(--layout-gap);
+}
+
+.page-layout__main {
+    flex: 1;
+    min-width: 0;
+}
+
+.page-layout__sidebar {
+    width: var(--sidebar-width);
+    flex-shrink: 0;
+}
+
 /* The closed state static/js/site-nav.js sets on the nav below 768px.
    Behaviour, not look: without it the Menu button reports the nav closed
    while it stays open. Two classes, so a theme's `.site-nav { display }`
@@ -1223,6 +1228,14 @@ form select:focus {
 @media (max-width: 768px) {
     .pager {
         flex-wrap: wrap;
+    }
+
+    .page-layout {
+        flex-direction: column;
+    }
+
+    .page-layout__sidebar {
+        width: 100%;
     }
 
     .login-form {

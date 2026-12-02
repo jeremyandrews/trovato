@@ -41,7 +41,7 @@ Three real blogs are the reference readers for every decision here:
 | (g) | Cronaca | (f) |
 | (h) | Pietra and Bolina | (f) |
 | (i) | Rivista and Pellicola | (f) |
-| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); the `tenant_id` bind in `FileService::store` (BG4e, or part (j) itself) |
+| (j) | Uploaded images: logo, dark logo, header image, favicon, with ownership checks | (c); uploads on blogs other than the default tenant's wait for BG4e |
 | (k) | Theme gallery and customise screen controls | (d), (e), (j) |
 | (l) | Owner only preview route, preview stylesheet, the one frame header override | (k) |
 
@@ -255,9 +255,10 @@ that follows the reader. That is the design below.
   their own classes, which they already had. Header navigation is stock look
   (`theme.css`); each theme styles its own, except the menu button's closed
   state (`.site-nav.site-nav--closed { display: none }`), which `site-nav.js`
-  relies on and so lives in `base.css`. The body field label rule and the
-  search box layout are kernel behaviour, not look, so they moved to
-  `base.css` too.
+  relies on and so lives in `base.css`. The page layout of `page.html` (the
+  main column and the sidebar, with their narrow screen rules), the body
+  field label rule and the search box layout are kernel layout and
+  behaviour, not look, so they moved to `base.css` too.
 - `theme.css` keeps only the stock look and its font `@import`, and is linked
   only when the rendering theme is the stock theme:
   `{% set rendering_theme = theme_name() %}` then
@@ -271,8 +272,7 @@ that follows the reader. That is the design below.
 - The comment indent becomes classes: `.comment--depth-1` to
   `.comment--depth-6` indent by 2rem per level with
   `margin-inline-start` (so right to left indents from the right), and depth
-  beyond 6 adds `comment--deep`, which stays at the depth 6 indent. Below 30rem the
-  indent stops at depth 3 (6rem). Part (f) replaces this with the nested
+  beyond 6 adds `comment--deep`, which stays at the depth 6 indent. Part (f) replaces this with the nested
   lists, comment headings and "In reply to <name>" text described in
   "Structure for assistive technology", in the kernel `comments.html` for
   every theme; the classes remain the visual layer.
@@ -297,12 +297,17 @@ running text, and the screenshots of that part show it.
 No dark mode, no new fonts, no `theme.css` versioning (part (c)).
 
 **Also changed, deliberately:** a reply deeper than 6 now stays at the depth
-6 indent (it was 14rem and more, which left a phone no room for the text), and
-the indent, the account tables' alignment and the Cancel link's gap use
-logical properties, so right to left pages mirror them. Below 30rem the
-indent stops at depth 3 (6rem), because at 320 CSS pixels a depth 5 or 6
-reply scrolled the page sideways (WCAG 1.4.10). Left to right pages wider
-than 30rem at depth 6 or less render identically.
+6 indent (a class per depth cannot follow an unbounded inline margin; the
+old 14rem and more left a phone no room for the text), and the indent, the
+account tables' alignment and the Cancel link's gap use logical properties,
+so right to left pages mirror them. Left to right pages at depth 6 or less
+render identically at every width. The account pages' widths and margins
+moved from `px` to the equal `rem` (400px is 25rem), so they are identical at
+the default text size and now follow a reader's larger browser text size,
+as every size in this design does ("Type and sizes"). The phone cap on the
+indent (depth 3 below 30rem, against the sideways scroll a depth 5 or 6
+reply causes at 320 CSS pixels) is part (f)'s, with the "In reply to"
+text that has to come with it.
 
 ### Settings schema (part (b))
 
@@ -407,7 +412,7 @@ warning at discovery, the same way a manifest that does not parse is today.
 |---|---|---|---|
 | `theme_default` | per blog | blog owner (allowlist) | a machine name |
 | `theme_settings.<machine name>` | per blog | blog owner (allowlist) | `{ "v": 1, "values": {…} }` |
-| `theme_css.<machine name>` | per blog | the kernel only, on save or recompile; outside the blog role allowlist | `{ "sha256": "…", "compiler": <n> }` |
+| `theme_css.<machine name>` | per blog | the kernel only, on save or recompile; outside the blog role allowlist | `{ "sha256": "…", "compiler": <n>, "settings_rev": <r> }` |
 | `themes_extra` | per blog | network administrator only, outside the blog role allowlist | list of machine names |
 | `themes_offered` | network only | network administrator | list of machine names |
 | `theme_network_default` | network only | network administrator | a machine name |
@@ -440,8 +445,13 @@ A missing per blog key means the theme's default (settings) or
 `theme_network_default` (choice), never the network blog's own value.
 
 **Theme choice.** The per process `ActiveThemes` becomes a per tenant map
-built from `site_config` and rebuilt on a `Themes` generation bump, the same
-pattern `tenant_domain` uses: no query per request. The request's
+built from `site_config` at start, the same pattern `tenant_domain` uses: no
+query per request. A save on one blog bumps that blog's own generation
+(`Themes` scoped by tenant id), and each process reloads only that blog's
+rows on the bump: one blog's save costs each server one blog's rows, not the
+network's. A change to a network only key (`themes_offered`,
+`theme_network_default`) bumps the network generation and rebuilds the whole
+map, which is rare and operator driven. The request's
 `TenantContext` selects the entry inside the existing `scope_request` task
 local, so `ThemeEngine::tera()` picks the blog's theme. A render outside that
 scope (a spawned task such as the password reset and welcome mails, which
@@ -456,8 +466,11 @@ The resolved theme for a blog is:
    sets `extra_only = true`, so a single site install and a self hosted
    install see no change) or in that blog's `themes_extra`, and
    is installed and loaded (not refused);
-2. otherwise `theme_network_default` if that is installed (missing means
-   `stock`);
+2. otherwise `theme_network_default`, checked again on every map rebuild:
+   it must be installed, loaded, not `extra_only`, and in `themes_offered`
+   when that key exists (missing means `stock`), so an operator who
+   withdraws or uninstalls it moves every blog that relied on it to `stock`
+   at once;
 3. otherwise `stock`.
 
 The same check runs on write: a value outside offered plus extra, or not
@@ -509,15 +522,18 @@ scheduled theme changes, settings import and export (BL candidates later).
 - **Known gap on `b5356190`:** `FileService::store`'s INSERT does not write
   `tenant_id`, so every `file_managed` row carries the column default, the
   default tenant, whatever blog uploaded it. Cross blog file isolation in
-  storage is BG4e's work. If BG4e has not merged when part (j) starts, part
-  (j) adds `tenant_id` to that INSERT itself, and every upload route passes
-  the request's tenant from `TenantContext` as `Some` (the existing routes in
-  `routes/file.rs` and `routes/plugin_api.rs` included; a kernel side change,
-  the plugin ABI is untouched), never `None`, so no blog's upload is labelled
-  the default tenant; `None` remains only for config import, which is
-  operator input. It ships its cross blog test (blog A's
-  owner cannot set blog B's file id, by id guess or by replay) in the same
-  pull request; it never relies on the column as it is today.
+  storage is BG4e's work, and part (j) does not take it on: it does not
+  touch that INSERT or the existing upload routes. Part (j) never trusts the
+  column as it is today. Until BG4e merges, upload settings are accepted
+  only on the default tenant's blog (a single site or self hosted install,
+  where every file is that blog's anyway, and where the `owner_id` check
+  still means an owner can name only their own uploads); on any other blog the screen
+  hides the four upload controls and a write that names a file is refused,
+  so no blog can name a file it cannot be shown to own. Once BG4e merges,
+  the same ownership check (`file_managed.tenant_id == blog`) holds for
+  every blog, the gate comes off, and part (j) adds its cross blog upload
+  test then (blog A's owner cannot set blog B's file id, by id guess or by
+  replay).
 - Uploaded images are served from the site's own origin. When file storage
   is S3 with a `base_url` on another host, the theme images are still linked
   through the origin's file route, and no CSP source is added for them.
@@ -553,7 +569,7 @@ scheduled theme changes, settings import and export (BL candidates later).
 - The URL is `/_theme/{sha256}.css`, on the blog's own host, where the hash is
   the SHA-256 (hex, 64 characters) of the compiled bytes, computed at save and
   stored beside the settings in its own per blog key, `theme_css.<machine
-  name>` = `{ "sha256": "…", "compiler": <n> }`, where `compiler` is a kernel
+  name>` = `{ "sha256": "…", "compiler": <n>, "settings_rev": <r> }`, where `compiler` is a kernel
   constant bumped whenever compilation output changes. So no request hashes
   anything, and the settings value itself holds only what the owner chose.
   The per tenant theme map (see "Theme choice") carries the stored hash, so
@@ -567,10 +583,14 @@ scheduled theme changes, settings import and export (BL candidates later).
     `Cache-Control: public, max-age=31536000, immutable`. If they hash
     differently (a kernel release changed compilation), serve this request
     with `Cache-Control: private, max-age=300`, never `immutable`, and insert under the new hash;
-    store the new hash only when this binary's `compiler` is greater than the
-    stored one (a conditional `UPDATE … WHERE compiler < $n`), so during a
-    zero downtime hand-over an old and a new binary never rewrite it back and
-    forth. The next page render links the new hash.
+    store the new hash with a compare and swap on both the compiler and the
+    settings it compiled: every save bumps `settings_rev` and writes its own
+    hash, compiler and revision in the same transaction as the settings, and
+    a recompile updates only `WHERE settings_rev = $compiled_rev AND compiler
+    <= $n`. So a recompile never overwrites the hash of a save that landed
+    after it read the settings, a binary can repair a row its own compiler
+    version wrote, and during a zero downtime hand-over an old binary never
+    rewrites a newer compiler's hash, so the two never go back and forth. The next page render links the new hash.
   - Any other hash: serve the blog's current sheet with
     `Cache-Control: private, max-age=300` (never `public`, so no shared cache
     stores other bytes under a hashed URL, which matters under
@@ -602,25 +622,34 @@ scheduled theme changes, settings import and export (BL candidates later).
   newlines, Unicode escapes) as every setting, and asserts that either
   validation refuses it or the compiled CSS contains only characters from
   `[a-z0-9#%.,()\-:;{}\s]` plus the kernel's own static strings, parses as
-  CSS with exactly the expected rule count, and contains none of the input.
+  CSS with exactly the expected rule count, and is byte for byte the
+  compilation of the typed settings the validator returned (so the output is
+  a function of the typed values only). A free string from the input never
+  appears in the output; a valid choice such as `dark` may, because it is the
+  kernel's own spelling, not the input's.
 
 ### Colour and contrast (part (d))
 
 - Each palette is designed in **OKLCH** for light and dark and defines these
   tokens per mode: `--page`, `--surface` (cards), `--surface-quote`,
   `--surface-code`, `--surface-header`, `--text`, `--text-muted`,
-  `--text-faint`, `--border`, `--on-header` (optional, see below), `--accent`
+  `--text-faint`, `--border`, `--accent`
   (before adjustment, the palette's own suggestion), and the state colours
   `--ok`, `--warn`, `--error`, `--diff-add`, `--diff-del`. A theme's default
   palette is the first it lists.
 - **Component properties.** The compiled sheet also sets every colour
   property `base.css` reads, by the role it plays there, never by the stock
-  name. Text: `--gray-900`, `--gray-800`, `--gray-700` = `--text`;
-  `--gray-500`, `--gray-600`, `--text-muted`, `--text-note` = `--text-muted`;
-  `--gray-400`, `--text-faint`, `--text-fainter` = `--text-faint`;
+  name. A palette token whose name `base.css` already reads (`--surface`,
+  `--text-muted`, `--text-faint`) is set to its concrete OKLCH value for
+  the mode, never aliased to itself (`--surface: var(--surface)` would be a
+  cycle and void every value that reads it); the compiler emits only
+  aliases between different names, and a unit test refuses an identity
+  alias. Text: `--gray-900`, `--gray-800`, `--gray-700` = `--text`;
+  `--gray-500`, `--gray-600`, `--text-note` = `--text-muted`;
+  `--gray-400`, `--text-fainter` = `--text-faint`;
   `--danger`, `--ink-error` = `--error`; `--success`, `--ink-ok` = `--ok`;
   `--warning`, `--ink-warn` = `--warn`. Fills: `--gray-50` = `--page`;
-  `--surface`, `--gray-100` = `--surface`; `--primary`, `--primary-dark` =
+  `--gray-100` = `--surface`; `--primary`, `--primary-dark` =
   adjusted `--accent`; `--on-primary` = `--on-accent`;
   `--gradient-primary` = `linear-gradient(var(--primary), var(--primary))`;
   `--primary-50`, `--primary-light` = `--surface` with the accent mixed in;
@@ -629,9 +658,8 @@ scheduled theme changes, settings import and export (BL candidates later).
   (`--primary-light`) with the adjusted accent at 3:1 against `--page` and
   `--surface`, so an input's focus indicator meets the 2px, 3:1 rule. The login card header and the skip link are fills, not
   text: part (d) points them at `--gradient-hero`, which is solid
-  `--surface-header`, with `--on-hero` and `--on-hero-muted` = `--on-header`
-  (or `--text` and `--text-muted` when the header keeps the page polarity),
-  never `--gray-900`, which is a text colour and turns light in dark mode.
+  `--surface-header`, with `--on-hero` and `--on-hero-muted` = `--text` and
+  `--text-muted` (the header shares the page's polarity), never `--gray-900`, which is a text colour and turns light in dark mode.
   Part (d) replaces `--gray-200` and `--gray-300` in `base.css` where they
   draw a text input, select or textarea border (new `--control-border`, 3:1
   against `--page`, `--surface` and the input's fill) and where they fill a
@@ -652,15 +680,13 @@ scheduled theme changes, settings import and export (BL candidates later).
   the palette thresholds (4.5:1 text, 3:1 control borders), so a kernel
   component never keeps the stock colours, or flips polarity, under another
   theme.
-- **One polarity per mode.** In light mode no surface has relative luminance
-  below 0.5; in dark mode none above 0.05. That is what lets one adjusted
-  accent reach 4.5:1 against every surface at once. The one exception is
-  `--surface-header`, which may take the other polarity (a dark masthead in
-  light mode). A palette that does so also defines `--on-header` at 7:1
-  against it; header text, navigation and the focus ring inside the header (its
-  `outline-color`) then use `--on-header`, with an underline or rule marking
-  the current item, never `--accent`; no accent fill sits on that surface,
-  and the accent tests skip it.
+- **One polarity per mode.** In light mode no surface, the header
+  (`--surface-header`) included, has relative luminance below 0.5; in dark
+  mode none above 0.05. That is what lets one adjusted accent reach 4.5:1
+  against every surface at once, and the accent tests check the header like
+  every other surface. So no theme offers a dark masthead on a light page or
+  the reverse: a header that should stand out is tinted within its mode's
+  bounds and marked off with a rule.
 - **Accent.** The owner picks one accent: from three suggested swatches (the chosen
   palette's own accent and the accents of the theme's other two palettes,
   each in the chosen palette's mode) or a colour input, always shown with its hex value and a plain
@@ -871,7 +897,10 @@ name = "Masthead green"
 ```
 
 `kernelnews.css` sets the masthead block's background to the palette's
-`--surface-header` and places the wordmark; everything else (lists, code,
+`--surface-header` and places the wordmark. The legacy masthead is dark green
+on a light page; here it is a pale green band in light mode and a deep green
+one in dark mode, because every surface shares its mode's polarity, and the
+wordmark ships in a light and a dark version; everything else (lists, code,
 quoted mail, diffs, comments, dark mode, fonts) is Cronaca's. The operator
 installs the directory and sets the blog's `themes_extra` to
 `["kernelnews"]`; the blog's owner then sees it beside the offered themes.
@@ -896,7 +925,8 @@ template but the masthead.
 - **Visual indent is capped on phones** (unless a theme section says
   otherwise, as Pietra and Cronaca do): below 30rem width, indent stops at
   depth 3 (6rem; deeper indents leave too little line and scroll the page
-  sideways), as built in part (a), and from depth 4 the comment
+  sideways at 320 CSS pixels), added in part (f) with this text, and from
+  depth 4 the comment
   shows "In reply to <name>" as text above its body. On wider screens the cap is
   depth 6, as built in part (a), and from depth 7 the comment shows "In reply
   to <name>" the same way.
@@ -1041,7 +1071,7 @@ repositories. Every theme offers Atkinson Hyperlegible Next and the system
 stacks in its font lists. Palettes below give the key OKLCH values; every other token is derived
 from them in the palette's own hue: `--surface` page L −0.02 (light) or
 +0.03 (dark); `--surface-quote` and `--surface-code` page L −0.035 or +0.05;
-`--surface-header` equals `--surface` (same polarity, no `--on-header`)
+`--surface-header` equals `--surface` (same polarity, like every surface)
 unless a theme section says otherwise; `--text-muted` and `--text-faint` on
 the text to page line at the lightness giving 5:1 against `--surface-code`;
 `--border` at 3:1 against `--page`; `--ok`, `--warn`, `--error` at hues 145,
@@ -1209,7 +1239,10 @@ sail: steady progress against the wind.
   comment (`<details open>`, open by default, works with scripts off)
   whose summary is state neutral ("Thread by <name>, n replies"), so the
   native expanded state is what a screen reader announces.
-- **Header styles:** `bar` (a solid `--surface-header` masthead, default),
+- **Header styles:** `bar` (a solid `--surface-header` masthead, default;
+  Cronaca's palettes set `--surface-header` 0.06 OKLCH lightness off the page
+  in their own hue, darker in light mode and lighter in dark mode, inside the
+  polarity bounds, with a 1px `--border` rule under it),
   `plain`.
 - **Palettes:**
   - *Terminale* (neutral): light page `oklch(0.985 0 0)`, text
@@ -1338,8 +1371,9 @@ hierarchy.*
   the navigation, which works with scripts off; default), `plain`. No sidebar.
 - **Palettes:**
   - *Camera oscura* (darkroom; Pellicola's `[defaults]` sets this palette,
-    `line_length = "narrow"` and `scheme = "dark"`, the only theme whose default scheme is not `device`;
-    the reader control still overrides it): dark page
+    and `line_length = "narrow"`; its scheme default is `device` like every
+    theme, so a reader on a light device sees the light mode until the owner
+    fixes `dark` or the reader picks it): dark page
     `oklch(0.19 0.005 260)`, text `oklch(0.90 0.005 260)`, accent
     `oklch(0.82 0.06 85)`; light page `oklch(0.97 0.003 260)`, text
     `oklch(0.24 0.005 260)`, accent `oklch(0.45 0.08 80)`.
@@ -1377,8 +1411,8 @@ assertion is shown failing in the pull request, then restored).
 | (b) | `themes_extra` written by a blog role is refused (the key is outside the blog role allowlist constant); written by a network administrator, accepted. |
 | (b) | An `extra_only` theme is refused on write and never listed for a blog whose `themes_extra` does not name it, with `themes_offered` missing. |
 | (b) | `base` cycle refused; depth over 3 refused; unknown base refuses the child; `base = "../x"` refused without a path join. |
-| (b) | Blog isolation: blog A's settings never render on blog B, by host, in one process, through the per tenant theme map, run with the page and edge caches on (page caches split by blog arrive with hosted tenancy's cache part; until then this guard runs with caches off and names that dependency). |
-| (b) | The per tenant theme map is rebuilt on a `Themes` generation bump: a save on one server is rendered by another without a restart. |
+| (b) | Blog isolation: blog A's settings never render on blog B, by host, in one process, through the per tenant theme map, run with the page and edge caches on. Part (b) does not wait for hosted tenancy's cache work: any in-process page or render cache a themed page passes through is keyed by tenant id (part (b) adds the tenant to the key where it is missing), and when `TENANT_RESOLUTION_METHOD=header` the edge cache layer adds `Vary` on the tenant header, so a cache hit never serves one blog's theme on another's request. |
+| (b) | A blog's save bumps only its own theme generation: another server renders it without a restart and reloads only that blog's rows; withdrawing `theme_network_default` from `themes_offered` renders `stock` on every blog that relied on it. |
 | (c) | CSS injection property test (above); HTML injection through alt text renders escaped. |
 | (c) | Stylesheet cache key: a request for blog B's hash on blog A's host gets A's sheet with `private, max-age=300` and inserts nothing; a malformed hash is 404; no response on the route sets a cookie; a stale hash after a kernel change is never `immutable`. |
 | (d) | Accent adjustment: for 24 hue inputs and every palette, the adjusted accent meets 4.5:1 and 3:1 against every surface in both modes; a deliberately unreachable input falls back to the palette accent. |
@@ -1387,7 +1421,7 @@ assertion is shown failing in the pull request, then restored).
 | (d) | Owner scheme against reader choice (none stored, light, dark, device) and device mode (3 × 4 × 2): "Device" follows the device even on a blog fixed to the other mode, and with none stored the page follows the owner's setting; every colour property `base.css` reads (every `var(--x)` except `--radius*`, `--shadow*`, `--transition*`) is set by every palette in both modes, and every pair it draws meets its threshold. |
 | (e) | The licence check script fails on each fixture; the two family cap is refused on write. |
 | (e) | `static/fonts/metrics.toml` matches the font files it describes (the test recomputes the overrides from each file). |
-| (j) | Upload ownership: a file id from another blog (by id guess or by replay; shipped in part (j) with the `tenant_id` bind in `FileService::store` if BG4e has not merged, never deferred), a deleted file, an SVG, an oversized image are each refused; every upload route stores the request's tenant, never the column default; a dark mode without a dark logo renders the name as text. |
+| (j) | Upload ownership: before BG4e merges, an upload setting written on any blog but the default tenant's is refused; a deleted file, an SVG, an oversized image and another user's unattached upload are each refused; once BG4e merges, a file id from another blog (by id guess or by replay) is refused, added in part (j) then; a dark mode without a dark logo renders the name as text. |
 | (j) | Serving: an unreferenced `Permanent` file stays 404 to anonymous; the current logo is 200 on its own blog's host and 404 on another blog's host; a replaced logo stops being served. |
 | (k) | The customise screen: every control reachable and operable by keyboard, no control change announces anything except through the one status region, which speaks only for an adjusted accent, a code font switch, and Save, Discard or Reset, axe clean. |
 | (l) | The frame override stays on one route; the preview stylesheet is never public (anonymous gets 403), never cached (`no-store`), never in the memory cache. |
@@ -1443,7 +1477,9 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
 
 - `static/css/base.css`: the kernel component sheet, now holding the comment,
   pager, gather chrome and list, empty state, form input, login card and
-  account page rules, plus the classes replacing inline styles, all through
+  account page rules, the page layout's main column and sidebar, the menu's
+  closed state, the body field label rule and the search box layout, plus
+  the classes replacing inline styles, all through
   custom properties declared in its `:root` with today's values. The bare
   `a { text-decoration: none }` and its `a:hover` underline are gone from it.
 - `static/css/theme.css`: only the stock look and its font import.
@@ -1453,11 +1489,11 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
   stock template set answering `stock` and each theme's set its machine name.
 - Public user templates and `comments.html`: no `style=` attribute left;
   script toggled `display: none` is the `hidden` attribute; the indent is
-  `comment--depth-N` (capped at 6, `comment--deep` beyond; capped at 3 below
-  30rem).
+  `comment--depth-N` (capped at 6, `comment--deep` beyond).
 - `static/js/passkey-login.js`, `passkeys.js`, `account-recover.js`: set
   `hidden` (and a class for the created method buttons) instead of inline
   styles.
 - Tests: the inline style guard (and its self test), the script guard, the
-  depth class render test, and the stock only `theme.css` link test.
+  depth class render test, the stock only `theme.css` link test, and the
+  guard that the page layout and menu state rules sit in `base.css`.
 - Contact sheet with the pixel diff results: `docs/images/bg27a/contact-sheet.png`.

@@ -833,21 +833,6 @@ html {
     min-height: calc(100vh - 200px);
 }
 
-.page-layout {
-    display: flex;
-    gap: 2.5rem;
-}
-
-.page-layout__main {
-    flex: 1;
-    min-width: 0;
-}
-
-.page-layout__sidebar {
-    width: 300px;
-    flex-shrink: 0;
-}
-
 /* ─── Breadcrumbs ───────────────────────────────────────────── */
 .breadcrumb {
     font-size: 0.8125rem;
@@ -1546,14 +1531,6 @@ html {
 
     .item__title {
         font-size: 1.75rem;
-    }
-
-    .page-layout {
-        flex-direction: column;
-    }
-
-    .page-layout__sidebar {
-        width: 100%;
     }
 
     .footer-nav {
