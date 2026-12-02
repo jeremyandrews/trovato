@@ -1,0 +1,256 @@
+//! The blog a request is scoped to, in `host` resolution mode (hosted
+//! tenancy part 2, `docs/design/hosted-tenancy.md`).
+//!
+//! [`crate::middleware::tenant::resolve_tenant`] runs every `host` mode
+//! request inside [`scope`], so the item, revision, comment and category
+//! models read the request's blog from here instead of taking it as an
+//! argument through every one of their few hundred callers (and through the
+//! frozen plugin API). Reads filter by it; writes store it.
+//!
+//! Outside a `host` mode request there is no scope at all: [`tenant`] is
+//! `None`, no read filters by tenant, and a write stores
+//! [`DEFAULT_TENANT_ID`], exactly what the column default stored before. That
+//! covers a single site install (the `default` and `header` modes) and code
+//! with no request (CLI, cron, import, a task spawned off a request), which
+//! keeps the default tenant until a later part gives jobs a tenant.
+
+use std::future::Future;
+
+use uuid::Uuid;
+
+use crate::models::tenant::DEFAULT_TENANT_ID;
+
+/// The blog a request was resolved to, and whether it arrived on the
+/// configured network host rather than on a blog's own host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    /// The resolved tenant: a blog, or [`DEFAULT_TENANT_ID`] on the network
+    /// host.
+    pub tenant: Uuid,
+    /// `true` on the configured network host (and on the exempt probe
+    /// paths), the only place a network wide gather answers.
+    pub network_host: bool,
+}
+
+tokio::task_local! {
+    static SCOPE: Scope;
+}
+
+/// Run `future` scoped to `scope`.
+pub async fn scope<F: Future>(scope: Scope, future: F) -> F::Output {
+    SCOPE.scope(scope, future).await
+}
+
+/// The current request's scope, `None` outside a `host` mode request.
+pub fn current() -> Option<Scope> {
+    SCOPE.try_with(|scope| *scope).ok()
+}
+
+/// The tenant reads are filtered to, `None` when nothing is filtered.
+pub fn tenant() -> Option<Uuid> {
+    current().map(|scope| scope.tenant)
+}
+
+/// The tenant a write stores: the request's blog, or the default tenant.
+pub fn write_tenant() -> Uuid {
+    tenant().unwrap_or(DEFAULT_TENANT_ID)
+}
+
+/// Whether a row stored for `row_tenant` is visible in the current scope.
+pub fn admits(row_tenant: Uuid) -> bool {
+    tenant().is_none_or(|tenant| tenant == row_tenant)
+}
+
+/// Whether the current request arrived on a blog's own host (never the
+/// network host): where a network wide gather must not answer.
+pub fn on_blog_host() -> bool {
+    current().is_some_and(|scope| !scope.network_host)
+}
+
+/// A stream polled inside the scope current where it was made.
+///
+/// A response body that is a stream (an SSE turn, say) is polled by the
+/// server after [`crate::middleware::tenant::resolve_tenant`] has returned,
+/// outside the request's scope; wrapping it here keeps every read and write
+/// it makes on the request's blog. Outside a scope it is the stream as is.
+pub fn scoped_stream<S: futures_core::Stream>(stream: S) -> ScopedStream<S> {
+    ScopedStream {
+        scope: current(),
+        inner: Box::pin(stream),
+    }
+}
+
+/// See [`scoped_stream`].
+pub struct ScopedStream<S> {
+    scope: Option<Scope>,
+    inner: std::pin::Pin<Box<S>>,
+}
+
+impl<S: futures_core::Stream> futures_core::Stream for ScopedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        match this.scope {
+            Some(scope) => SCOPE.sync_scope(scope, || this.inner.as_mut().poll_next(cx)),
+            None => this.inner.as_mut().poll_next(cx),
+        }
+    }
+}
+
+/// The tables that carry a `tenant_id` column and hold one blog's rows: a
+/// gather over any of them is filtered to the request's blog in `host` mode.
+pub const PER_BLOG_TABLES: &[&str] = &[
+    "item",
+    "item_revision",
+    "comment",
+    "category",
+    "category_tag",
+    "category_tag_hierarchy",
+    "url_alias",
+    "menu_link",
+    "tile",
+    "file_managed",
+];
+
+/// Network tables that record every blog's activity but carry no
+/// `tenant_id` yet: in `host` mode nothing over them answers on a blog host,
+/// so a blog's admin cannot read another blog's titles from them.
+pub const NETWORK_ONLY_TABLES: &[&str] = &["audit_log"];
+
+/// Whether `table` is network only (see [`NETWORK_ONLY_TABLES`]).
+pub fn is_network_only_table(table: &str) -> bool {
+    NETWORK_ONLY_TABLES.contains(&table)
+}
+
+/// Whether `table` holds one blog's rows (see [`PER_BLOG_TABLES`]).
+pub fn is_per_blog_table(table: &str) -> bool {
+    PER_BLOG_TABLES.contains(&table)
+}
+
+/// `" AND {column} = '{tenant}'"` in a scope, `""` outside one.
+///
+/// The tenant is inlined rather than bound so the filter rides on statements
+/// whose placeholders are numbered already, without renumbering them. It is
+/// a [`Uuid`] printed in its hyphenated hex form, so nothing a request sends
+/// can reach the SQL text through it.
+pub fn sql_filter(column: &str) -> String {
+    match tenant() {
+        Some(tenant) => format!(" AND {column} = '{tenant}'::uuid"),
+        None => String::new(),
+    }
+}
+
+/// The tags the current request's blog sees, as an `AND` condition on
+/// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
+/// the workflow stages (tags of the `stages` vocabulary), which every blog
+/// shares. Empty outside a scope.
+pub fn sql_filter_tag(prefix: &str) -> String {
+    match tenant() {
+        Some(tenant) => {
+            format!(" AND ({prefix}tenant_id = '{tenant}'::uuid OR {prefix}category_id = 'stages')")
+        }
+        None => String::new(),
+    }
+}
+
+/// Like [`sql_filter`], for a shared definition (a vocabulary): the
+/// network's own definitions are every blog's, a blog's own ones are that
+/// blog's alone.
+pub fn sql_filter_shared(column: &str) -> String {
+    match tenant() {
+        Some(tenant) if tenant != DEFAULT_TENANT_ID => {
+            format!(" AND {column} IN ('{tenant}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)")
+        }
+        Some(_) => format!(" AND {column} = '{DEFAULT_TENANT_ID}'::uuid"),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outside_a_scope_nothing_is_filtered() {
+        assert_eq!(tenant(), None);
+        assert_eq!(write_tenant(), DEFAULT_TENANT_ID);
+        assert!(admits(Uuid::now_v7()));
+        assert!(!on_blog_host());
+        assert_eq!(sql_filter("i.tenant_id"), "");
+        assert_eq!(sql_filter_shared("tenant_id"), "");
+    }
+
+    #[tokio::test]
+    async fn a_blog_scope_admits_only_its_own_rows() {
+        let blog = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        scope(
+            Scope {
+                tenant: blog,
+                network_host: false,
+            },
+            async {
+                assert_eq!(write_tenant(), blog);
+                assert!(admits(blog));
+                assert!(!admits(other));
+                assert!(!admits(DEFAULT_TENANT_ID));
+                assert_eq!(
+                    sql_filter_shared("tenant_id"),
+                    format!(" AND tenant_id IN ('{blog}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)")
+                );
+                assert_eq!(
+                    sql_filter_tag("t."),
+                    format!(" AND (t.tenant_id = '{blog}'::uuid OR t.category_id = 'stages')")
+                );
+                assert!(on_blog_host());
+                assert_eq!(
+                    sql_filter("tenant_id"),
+                    format!(" AND tenant_id = '{blog}'::uuid")
+                );
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_scoped_stream_keeps_its_scope_when_polled_outside_it() {
+        use tokio_stream::StreamExt;
+        let blog = Uuid::now_v7();
+        let stream = scope(
+            Scope {
+                tenant: blog,
+                network_host: false,
+            },
+            async { scoped_stream(async_stream::stream! { yield tenant(); }) },
+        )
+        .await;
+        // Polled here, after the scope above has ended.
+        let seen: Vec<_> = stream.collect().await;
+        assert_eq!(seen, vec![Some(blog)]);
+        assert_eq!(tenant(), None);
+    }
+
+    #[tokio::test]
+    async fn the_network_host_is_not_a_blog_host() {
+        scope(
+            Scope {
+                tenant: DEFAULT_TENANT_ID,
+                network_host: true,
+            },
+            async {
+                assert!(!on_blog_host());
+                assert!(admits(DEFAULT_TENANT_ID));
+                assert_eq!(
+                    sql_filter_shared("tenant_id"),
+                    format!(" AND tenant_id = '{DEFAULT_TENANT_ID}'::uuid")
+                );
+            },
+        )
+        .await;
+    }
+}

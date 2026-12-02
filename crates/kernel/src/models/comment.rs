@@ -318,13 +318,14 @@ impl Comment {
             .status
             .unwrap_or_else(|| CommentStatus::Published.as_i16());
 
-        let comment = sqlx::query_as::<_, Comment>(
-            r#"
-            INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
-            "#,
-        )
+        // The comment takes its item's blog, and only an item the request's
+        // blog can see takes one: on another blog's item nothing is written.
+        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
+            "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, tenant_id FROM item WHERE id = $2{} \
+             RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(id)
         .bind(input.item_id)
         .bind(input.parent_id)
@@ -335,11 +336,11 @@ impl Comment {
         .bind(status)
         .bind(now)
         .bind(now)
-        .fetch_one(executor)
+        .fetch_optional(executor)
         .await
         .context("failed to create comment")?;
 
-        Ok(comment)
+        comment.ok_or_else(|| anyhow::anyhow!("item not found: {}", input.item_id))
     }
 
     /// Find a comment by ID.
@@ -347,9 +348,11 @@ impl Comment {
         executor: E,
         id: Uuid,
     ) -> Result<Option<Self>> {
-        let comment = sqlx::query_as::<_, Comment>(
-            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth FROM comment WHERE id = $1",
-        )
+        // Another blog's comment does not exist in this request's blog.
+        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
+            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth FROM comment WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(id)
         .fetch_optional(executor)
         .await
@@ -375,7 +378,7 @@ impl Comment {
         item_id: Uuid,
         newest_first: bool,
     ) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(
+        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
             WITH RECURSIVE comment_tree AS (
                 -- Base case: top-level comments
@@ -385,7 +388,7 @@ impl Comment {
                        -- counts down from a far future instant when newest first.
                        ARRAY[lpad((CASE WHEN $3 THEN 99999999999 - created ELSE created END)::text, 12, '0') || id::text] AS sort_path
                 FROM comment
-                WHERE item_id = $1 AND parent_id IS NULL AND status = $2
+                WHERE item_id = $1 AND parent_id IS NULL AND status = $2{tenant}
 
                 UNION ALL
 
@@ -400,7 +403,8 @@ impl Comment {
             FROM comment_tree
             ORDER BY sort_path COLLATE "C"
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(item_id)
         .bind(CommentStatus::Published.as_i16())
         .bind(newest_first)
@@ -418,15 +422,16 @@ impl Comment {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(
+        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
             SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
             FROM comment
-            WHERE item_id = $1 AND status = $4
+            WHERE item_id = $1 AND status = $4{tenant}
             ORDER BY created DESC
             LIMIT $2 OFFSET $3
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(item_id)
         .bind(limit)
         .bind(offset)
@@ -440,27 +445,31 @@ impl Comment {
 
     /// Count comments for an item.
     pub async fn count_for_item(pool: &PgPool, item_id: Uuid) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM comment WHERE item_id = $1 AND status = $2")
-                .bind(item_id)
-                .bind(CommentStatus::Published.as_i16())
-                .fetch_one(pool)
-                .await
-                .context("failed to count comments for item")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE item_id = $1 AND status = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(item_id)
+        .bind(CommentStatus::Published.as_i16())
+        .fetch_one(pool)
+        .await
+        .context("failed to count comments for item")?;
 
         Ok(count)
     }
 
     /// List all comments (for admin moderation).
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(
+        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
             SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
             FROM comment
+            WHERE 1=1{tenant}
             ORDER BY created DESC
             LIMIT $1 OFFSET $2
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -476,10 +485,11 @@ impl Comment {
     /// writing, and a data export that quietly omitted what a moderator hid would
     /// not be a copy of their data.
     pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(
+        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, \
-             created, changed, depth FROM comment WHERE author_id = $1 ORDER BY created DESC",
-        )
+             created, changed, depth FROM comment WHERE author_id = $1{} ORDER BY created DESC",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(author_id)
         .fetch_all(pool)
         .await
@@ -494,11 +504,14 @@ impl Comment {
     /// because it feeds the trust ladder. This one answers "how much of my writing is
     /// here", which includes what a moderator hid.
     pub async fn count_by_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comment WHERE author_id = $1")
-            .bind(author_id)
-            .fetch_one(pool)
-            .await
-            .context("failed to count comments by author")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE author_id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(author_id)
+        .fetch_one(pool)
+        .await
+        .context("failed to count comments by author")?;
 
         Ok(count)
     }
@@ -509,13 +522,15 @@ impl Comment {
     /// comment is not evidence of anything, which is what stops a spammer from
     /// earning trust by posting into the queue.
     pub async fn approved_count_for_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM comment WHERE author_id = $1 AND status = $2")
-                .bind(author_id)
-                .bind(CommentStatus::Published.as_i16())
-                .fetch_one(pool)
-                .await
-                .context("failed to count approved comments for author")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE author_id = $1 AND status = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(author_id)
+        .bind(CommentStatus::Published.as_i16())
+        .fetch_one(pool)
+        .await
+        .context("failed to count approved comments for author")?;
 
         Ok(count)
     }
@@ -527,15 +542,16 @@ impl Comment {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(
+        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
             SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
             FROM comment
-            WHERE status = $1
+            WHERE status = $1{tenant}
             ORDER BY created DESC
             LIMIT $2 OFFSET $3
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(status)
         .bind(limit)
         .bind(offset)
@@ -573,6 +589,7 @@ impl Comment {
                 " AND (c.subject ILIKE ${n} OR c.body ILIKE ${n} OR u.name ILIKE ${n})"
             ));
         }
+        conditions.push_str(&crate::tenant_scope::sql_filter("c.tenant_id"));
         let from = "FROM comment c LEFT JOIN users u ON u.id = c.author_id WHERE 1=1";
         // Ties: newest first, then the id; a sort by `c.created` needs only
         // the id after it.
@@ -615,10 +632,13 @@ impl Comment {
 
     /// Count all comments.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comment")
-            .fetch_one(pool)
-            .await
-            .context("failed to count all comments")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM comment WHERE 1=1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .fetch_one(pool)
+        .await
+        .context("failed to count all comments")?;
 
         Ok(count)
     }
@@ -650,14 +670,15 @@ impl Comment {
         // it, including with `Some(None)` to clear it.
         let subject = input.subject.unwrap_or(existing.subject);
 
-        let comment = sqlx::query_as::<_, Comment>(
+        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
             UPDATE comment
             SET body = $1, body_format = $2, status = $3, changed = $4, subject = $5
-            WHERE id = $6
+            WHERE id = $6{tenant}
             RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(&body)
         .bind(&body_format)
         .bind(status)
@@ -673,11 +694,14 @@ impl Comment {
 
     /// Delete a comment.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM comment WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete comment")?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM comment WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to delete comment")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -688,25 +712,29 @@ impl Comment {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM comment WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete comment")?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM comment WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete comment")?;
 
         Ok(result.rows_affected() > 0)
     }
 
     /// Get replies to a comment.
     pub async fn get_replies(pool: &PgPool, comment_id: Uuid) -> Result<Vec<Self>> {
-        let comments = sqlx::query_as::<_, Comment>(
+        let comments = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
             SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
             FROM comment
-            WHERE parent_id = $1 AND status = $2
+            WHERE parent_id = $1 AND status = $2{tenant}
             ORDER BY created ASC
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(comment_id)
         .bind(CommentStatus::Published.as_i16())
         .fetch_all(pool)

@@ -51,6 +51,7 @@ pub mod state;
 pub mod system_log;
 pub mod tap;
 pub mod telemetry;
+pub mod tenant_scope;
 pub mod theme;
 pub mod timer;
 pub mod update_status;

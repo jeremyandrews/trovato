@@ -61,6 +61,11 @@ async fn audit_report(
     session: Session,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    // The audit log is the network's (it carries no `tenant_id` yet): a blog
+    // host in `host` mode does not have one to show.
+    if crate::tenant_scope::on_blog_host() {
+        return super::helpers::render_not_found();
+    }
     let user = match require_permission(&state, &session, PERMISSION).await {
         Ok(user) => user,
         Err(refusal) => return refusal,

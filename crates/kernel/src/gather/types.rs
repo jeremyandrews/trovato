@@ -101,6 +101,19 @@ pub struct QueryDefinition {
     /// its parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<GatherAccess>,
+
+    /// A gather over a per blog table that deliberately lists every blog's
+    /// rows, the network front page say (hosted tenancy part 2). In `host`
+    /// resolution mode every other gather is filtered to the request's blog,
+    /// and one flagged here is served on the configured network host only,
+    /// never on a blog's own host, where it does not exist. Absent, the
+    /// default, is filtered: a definition nobody thought about fails closed.
+    /// No effect in the `default` mode. Read from the top-level definition: a
+    /// registered gather flagged here is hidden on a blog host, and any
+    /// definition run with it (one a plugin builds in code, say) is refused
+    /// there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_wide: bool,
 }
 
 /// Access rule declared on a gather definition (`definition.access`).
@@ -332,6 +345,7 @@ impl Default for QueryDefinition {
             stage_aware: true,
             relevance_order: None,
             access: None,
+            network_wide: false,
         }
     }
 }
@@ -1605,6 +1619,7 @@ mod tests {
             base_table: "item".to_string(),
             record_type: None,
             access: None,
+            network_wide: false,
             item_type: Some("blog".to_string()),
             fields: vec![QueryField {
                 field_name: "title".to_string(),

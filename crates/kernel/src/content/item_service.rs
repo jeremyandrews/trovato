@@ -178,7 +178,10 @@ struct ItemServiceInner {
     dispatcher: Arc<TapDispatcher>,
     /// Services template for tap dispatch — cloned per invocation.
     tap_services: RequestServices,
-    cache: Cache<Uuid, Item>,
+    /// Keyed by id alone and shared by every blog, so each entry carries the
+    /// blog its item belongs to and every read checks it (hosted tenancy
+    /// part 2).
+    cache: Cache<Uuid, (Item, Uuid)>,
     /// Cached field access decisions keyed by "perm_hash:item_type:field_name:operation".
     /// Deny-wins aggregation result, 5-minute TTL. **Shared** (`Arc`) with the
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
@@ -1223,30 +1226,43 @@ impl ItemService {
     }
 
     /// The cached copy of item `id`, counted as an item cache hit or miss.
-    fn cached_item(&self, id: Uuid) -> Option<Item> {
+    ///
+    /// The cache is keyed by id alone and shared by every blog, so a cached
+    /// item of another blog than the request's is no item at all here, as
+    /// [`Item::find_by_id`] has it (hosted tenancy part 2).
+    ///
+    /// `None` is a miss; `Some(None)` is a hit on another blog's item, which
+    /// is settled here without a database read, so asking again and again
+    /// for a known foreign id costs no more than a hit.
+    fn cached_item(&self, id: Uuid) -> Option<Option<Item>> {
         self.inner
             .metrics
             .cache_lookup(CacheName::Item, self.inner.cache.get(&id))
+            .map(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item))
     }
 
     /// Load an item by ID.
     pub async fn load(&self, id: Uuid) -> Result<Option<Item>> {
         // Check cache first
-        if let Some(item) = self.cached_item(id) {
-            crate::edge_cache::tags::record_item(id);
-            return Ok(Some(item));
+        if let Some(cached) = self.cached_item(id) {
+            if cached.is_some() {
+                crate::edge_cache::tags::record_item(id);
+            }
+            return Ok(cached);
         }
 
-        // Load from database
-        let item = Item::find_by_id(&self.inner.pool, id).await?;
-
-        // Cache if found
-        if let Some(ref i) = item {
-            self.inner.cache.insert(id, i.clone());
-            crate::edge_cache::tags::record_item(id);
+        // Load from database, with its blog, which the cache keeps.
+        let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
+            return Ok(None);
+        };
+        self.inner.cache.insert(id, (item.clone(), tenant));
+        if !crate::tenant_scope::admits(tenant) {
+            // Another blog's item does not exist in this request's blog.
+            return Ok(None);
         }
+        crate::edge_cache::tags::record_item(id);
 
-        Ok(item)
+        Ok(Some(item))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -1259,23 +1275,29 @@ impl ItemService {
     /// (e.g., it was loaded by a direct UUID link).
     pub async fn load_with_overlay(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
         // Check cache first (cache is stage-agnostic — items have single stage_id)
-        if let Some(item) = self.cached_item(id) {
+        match self.cached_item(id) {
+            // Another blog's item: nothing to read.
+            Some(None) => return Ok(None),
             // Verify the item's stage is in our overlay list
-            if stage_ids.contains(&item.stage_id) {
+            Some(Some(item)) if stage_ids.contains(&item.stage_id) => {
                 crate::edge_cache::tags::record_item(id);
                 return Ok(Some(item));
             }
+            _ => {}
         }
 
         // Load from database — the item has a single stage_id
-        let item = Item::find_by_id(&self.inner.pool, id).await?;
+        let Some((item, tenant)) = Item::find_by_id_with_tenant(&self.inner.pool, id).await? else {
+            return Ok(None);
+        };
 
-        if let Some(ref i) = item {
-            // Only return if the item is in one of the visible stages
-            if stage_ids.contains(&i.stage_id) {
-                self.inner.cache.insert(id, i.clone());
+        // Only return if the item is in one of the visible stages, and of
+        // this request's blog.
+        if stage_ids.contains(&item.stage_id) {
+            self.inner.cache.insert(id, (item.clone(), tenant));
+            if crate::tenant_scope::admits(tenant) {
                 crate::edge_cache::tags::record_item(id);
-                return Ok(Some(i.clone()));
+                return Ok(Some(item));
             }
         }
 
@@ -3733,7 +3755,9 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group} ORDER BY title LIMIT $3"
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{group}{tenant} \
+             ORDER BY title LIMIT $3",
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_type)
         .bind(&pattern)

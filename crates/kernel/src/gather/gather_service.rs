@@ -534,14 +534,22 @@ impl GatherService {
     }
 
     /// Get a query by ID.
+    ///
+    /// A network wide gather does not exist on a blog's own host in `host`
+    /// mode (see [`QueryDefinition::network_wide`]).
     pub fn get_query(&self, query_id: &str) -> Option<GatherQuery> {
         self.metrics
             .cache_lookup(CacheName::GatherQuery, self.queries.get(query_id))
+            .filter(served_here)
     }
 
-    /// List all registered queries.
+    /// List all registered queries (those served on this request's host).
     pub fn list_queries(&self) -> Vec<GatherQuery> {
-        self.queries.iter().map(|(_k, v)| v).collect()
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(served_here)
+            .collect()
     }
 
     /// The outbound URL alias of `/gather/{query_id}`, with its row's
@@ -627,19 +635,23 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries.iter().map(|(_k, v)| v).find(|query| {
-            query.display.canonical_url.as_deref() == Some(path)
-                || query
-                    .display
-                    .feed
-                    .as_ref()
-                    .is_some_and(|feed| feed.path == path)
-                || query
-                    .display
-                    .routes
-                    .iter()
-                    .any(|route| route_pattern_matches(&route.path, path))
-        })
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(served_here)
+            .find(|query| {
+                query.display.canonical_url.as_deref() == Some(path)
+                    || query
+                        .display
+                        .feed
+                        .as_ref()
+                        .is_some_and(|feed| feed.path == path)
+                    || query
+                        .display
+                        .routes
+                        .iter()
+                        .any(|route| route_pattern_matches(&route.path, path))
+            })
     }
 
     /// The registered gather the kernel serves at exactly `path`: its
@@ -655,13 +667,17 @@ impl GatherService {
         {
             return Some(query);
         }
-        self.queries.iter().map(|(_k, v)| v).find(|query| {
-            query
-                .display
-                .routes
-                .iter()
-                .any(|route| route.params.is_empty() && route.path == path)
-        })
+        self.queries
+            .iter()
+            .map(|(_k, v)| v)
+            .filter(served_here)
+            .find(|query| {
+                query
+                    .display
+                    .routes
+                    .iter()
+                    .any(|route| route.params.is_empty() && route.path == path)
+            })
     }
 
     /// The URL of the page that lists items tagged `slug` in `category`: the
@@ -726,7 +742,12 @@ impl GatherService {
             return Ok(Vec::new());
         }
 
-        let cache_key = format!("{item_type}::{source_field}");
+        // Per blog in `host` mode: the values are the blog's own items'.
+        let tenant = crate::tenant_scope::sql_filter("tenant_id");
+        let cache_key = match crate::tenant_scope::tenant() {
+            Some(blog) => format!("{blog}::{item_type}::{source_field}"),
+            None => format!("{item_type}::{source_field}"),
+        };
 
         if let Some(cached) = self.metrics.cache_lookup(
             CacheName::GatherDistinct,
@@ -756,10 +777,10 @@ impl GatherService {
             // values costs 12 index probes, not a read of every item.
             format!(
                 "WITH RECURSIVE o(v) AS ( \
-                   (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1 \
+                   (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1{tenant} \
                       AND {reader} > '' ORDER BY 1 LIMIT 1) \
                    UNION ALL \
-                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1 \
+                   SELECT (SELECT {reader} FROM item WHERE type = '{item_type}' AND status = 1{tenant} \
                              AND {reader} > o.v ORDER BY 1 LIMIT 1) \
                    FROM o WHERE o.v IS NOT NULL) \
                  SELECT v FROM o WHERE v IS NOT NULL LIMIT $1"
@@ -769,7 +790,7 @@ impl GatherService {
                 "SELECT DISTINCT {reader} \
                  FROM item \
                  WHERE type = '{item_type}' \
-                   AND status = 1 \
+                   AND status = 1{tenant} \
                    AND {reader} IS NOT NULL \
                    AND {reader} <> '' \
                  ORDER BY 1 \
@@ -991,6 +1012,8 @@ impl GatherService {
                 None => sql.push_str(" AND FALSE"),
             }
         }
+        // The blog's own items only, in `host` mode.
+        sql.push_str(&crate::tenant_scope::sql_filter("item.tenant_id"));
         (sql, binds)
     }
 
@@ -1366,6 +1389,16 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
+        // A network wide definition, and any over a network only table,
+        // answers nothing on a blog host, whatever asked it (a registered
+        // gather is already hidden by `served_here`; this covers a definition
+        // run directly, one a plugin builds in code, say).
+        if crate::tenant_scope::on_blog_host()
+            && (definition.network_wide
+                || crate::tenant_scope::is_network_only_table(&definition.base_table))
+        {
+            anyhow::bail!("query not found");
+        }
         // Performance guardrails: validate definition before execution
         let validation_errors = Self::validate_definition_with(definition, scope.own_tables);
         if !validation_errors.is_empty() {
@@ -1511,7 +1544,26 @@ impl GatherService {
 
         // Build and execute queries (per_page clamped to the maximum above)
         let per_page = requested.min(max_page);
-        let builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec())
+        // In `host` mode every gather over a per blog table lists the
+        // request's blog only, unless it is network wide and this request is
+        // on the network host: a definition that says nothing fails closed.
+        let tenant_filter = crate::tenant_scope::current().filter(|scope| {
+            record_ctx.is_none()
+                && crate::tenant_scope::is_per_blog_table(&builder_def.base_table)
+                && !(builder_def.network_wide && scope.network_host)
+        });
+        // Joins onto a per blog table are the request's blog's whatever the
+        // base table is: a shared base row (a redirect, a record) must not
+        // lead to another blog's tag or item.
+        let join_filter = crate::tenant_scope::current()
+            .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
+        if let Some(scope) = tenant_filter {
+            builder = builder.with_tenant(scope.tenant);
+        } else if let Some(scope) = join_filter {
+            builder = builder.with_join_tenant(scope.tenant);
+        }
+        let builder = builder
             .with_group_predicate(group_predicate)
             .with_extensions(self.extensions.clone())
             .with_language(context.language.clone())
@@ -3766,6 +3818,19 @@ fn strip_copy_column(rows: &mut [serde_json::Value]) {
             obj.remove(field_sql::COPY_COLUMN);
         }
     }
+}
+
+/// Whether `query` is served on the current request's host: everywhere,
+/// except a network wide gather on a blog's own host in `host` mode (see
+/// [`QueryDefinition::network_wide`]).
+///
+/// A gather over a network only table (see
+/// [`crate::tenant_scope::NETWORK_ONLY_TABLES`]) is never served on a blog
+/// host either, flag or not.
+fn served_here(query: &GatherQuery) -> bool {
+    !((query.definition.network_wide
+        || crate::tenant_scope::is_network_only_table(&query.definition.base_table))
+        && crate::tenant_scope::on_blog_host())
 }
 
 #[cfg(test)]

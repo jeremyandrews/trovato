@@ -206,12 +206,15 @@ pub async fn tag_categories(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, category_id FROM category_tag WHERE id = ANY($1)")
-            .bind(ids)
-            .fetch_all(&mut *conn)
-            .await
-            .context("failed to read the categories of the tags a write names")?;
+    // Another blog's tag is no tag here (hosted tenancy part 2).
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, category_id FROM category_tag WHERE id = ANY($1){}",
+        crate::tenant_scope::sql_filter_tag("")
+    )))
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the categories of the tags a write names")?;
     Ok(rows.into_iter().collect())
 }
 
