@@ -1094,6 +1094,50 @@ impl ItemService {
             .await
     }
 
+    /// Change a stored item from type `from` to type `to` inside the
+    /// caller's transaction: the one place an item's type is written after
+    /// it is created.
+    ///
+    /// The caller writes the new revision (with the new type's fields, which
+    /// it has checked with no `previous`, the stored ones being the old
+    /// type's) in the same transaction, and clears the item caches once it
+    /// commits, as for any update (an import clears every cache). The `type`
+    /// column is written here, and the database trigger that queues the item
+    /// for search indexing fires on that update, so the search entry follows
+    /// the new type.
+    ///
+    /// What a type owns needs nothing else: URL aliases and redirects belong
+    /// to the item, not its type, and are left alone so old URLs keep
+    /// working (a path pattern applies when an alias is generated, never to
+    /// stored ones); comments, translations and revisions hang off the item
+    /// id; the comment and publishing defaults, tile visibility rules and
+    /// gather filters read the type at request time.
+    ///
+    /// Refused when `to` is not a content type, or the item is no longer
+    /// stored as `from`.
+    pub(crate) async fn change_type_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        if !crate::models::ItemType::exists(&self.inner.pool, to).await? {
+            anyhow::bail!("content type '{to}' does not exist");
+        }
+        let result = sqlx::query("UPDATE item SET type = $3 WHERE id = $1 AND type = $2")
+            .bind(id)
+            .bind(from)
+            .bind(to)
+            .execute(&mut **tx)
+            .await
+            .context("failed to change the item's type")?;
+        if result.rows_affected() != 1 {
+            anyhow::bail!("item {id} is no longer stored as a '{from}'");
+        }
+        Ok(())
+    }
+
     /// Whether items of `item_type` are moderated: its `moderation` setting
     /// ([`moderation::is_moderated`]). Asked on the write path and by the
     /// forms, never on a read; a type that cannot be read is not moderated.

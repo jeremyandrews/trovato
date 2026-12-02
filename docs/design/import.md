@@ -61,7 +61,7 @@ The item as it is now: its current revision.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `item_type` | yes | Content type machine name; must exist. |
+| `item_type` | yes | Content type machine name; must exist. A different type from the stored item's changes its type (below). |
 | `title` | yes | Non-empty, at most 1000 bytes (the forms' limit). |
 | `author_id` | yes | A user id, stored or on an earlier line. |
 | `created` | yes | Authored on. |
@@ -79,6 +79,21 @@ The comparison that decides *unchanged* covers the item: `title`, `author_id`,
 `status`, `promote`, `sticky`, `language`, `fields`, `created`, `changed` and
 `comment_mode`. `revision_id`, `revision_author_id` and `log` describe the
 revision a create or a change writes, and do not make a change on their own.
+
+**Changing an item's type.** An `item_type` that differs from the stored
+item's changes the item to the new type, as a new revision, so a post a
+migration filed wrongly (a story that was really a blog post) is corrected by
+importing again. The record carries the new type's fields, and they are
+checked against the new type alone: the stored fields belong to the old type
+and are never consulted, so a value the new type refuses fails the import
+naming the field, and a type that does not exist fails it too. A type change
+counts as a change even when every other value matches. The revision `log`
+defaults to `Type changed from A to B`. The old revisions stay as they were,
+under the item. The item keeps its id, author, dates, comments, translations,
+URL aliases and redirects: an alias is never rewritten by a type change, so
+old URLs keep working. File references are synced to the new fields as for
+any change. The change is written by `ItemService::change_type_in`, inside the
+import's transaction.
 
 `comment_mode` is the item's own override of its content type's comment
 setting (`crates/kernel/src/content/comment_settings.rs`): `inherit` defers to
