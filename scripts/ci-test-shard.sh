@@ -190,14 +190,13 @@ RUNNER_VAR="CARGO_TARGET_$(printf '%s' "$HOST" | tr '[:lower:]-' '[:upper:]_')_R
 export "$RUNNER_VAR=env RUSTC_BOOTSTRAP=1"
 
 CARGO_TEST="${CARGO_TEST:-cargo test}"
-PKGS=" --workspace"
 FLAGS=$(printf '%s\n' "$MINE" | awk '{printf " --test %s", $2}')
-echo "::group::$CARGO_TEST$PKGS$FLAGS"
+echo "::group::$CARGO_TEST --workspace$FLAGS"
 # Unquoted on purpose: CARGO_TEST and FLAGS are built-up argument lists.
 # shellcheck disable=SC2086
 # MINE goes in through the environment: BSD awk refuses a newline in `-v`.
 # --no-fail-fast: one failing target must not hide the targets after it.
-$CARGO_TEST --no-fail-fast $PKGS $FLAGS -- -Z unstable-options --report-time 2>&1 \
+$CARGO_TEST --no-fail-fast --workspace $FLAGS -- -Z unstable-options --report-time 2>&1 \
   | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk"
 echo "::endgroup::"
 

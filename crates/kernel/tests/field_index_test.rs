@@ -640,6 +640,22 @@ fn the_plan_check_finds_reads_of_the_document() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// A template kept by a running process outlives another run's cleanup of
+/// stale scratch databases, however old it is, and can still be copied.
+#[tokio::test]
+async fn a_kept_template_survives_cleanup_while_its_run_lasts() {
+    const LABEL: &str = "field_index_kept";
+    ScratchDb::drop_stale(LABEL).await;
+    let name = ScratchDb::create(LABEL).await.keep_as_template().await;
+    ScratchDb::drop_stale_older_than(LABEL, Duration::ZERO).await;
+    let copy = ScratchDb::create_from_template("field_index_kept_copy", &name).await;
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(copy.pool())
+        .await
+        .unwrap();
+    assert_eq!(one, 1);
+}
+
 /// Every filter, sort, exposed and contextual filter and facet shape on a
 /// marked field is planned through that field's index: no statement reads
 /// `item` with a sequential scan, each uses a field index (`item_fx_`, or the

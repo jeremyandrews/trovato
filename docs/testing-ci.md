@@ -204,6 +204,9 @@ shard's test binaries, and on shard 4 the kernel library too.
 
 | Run | Shard | Setup | Unit | Build | Pass 1 tests | Pass 2 | Wall |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 45438628822, three shards, when the budget was set | 1 | 84 | 123 | 353 | 176 | 174 | 15.3 min |
+| | 2 | 77 | 181 | 441 | 136 | 134 | 16.2 min |
+| | 3 | 87 | 96 | 533 | 251 | 233 | 20.1 min |
 | 46720291922, before | 1 | 104 | 175 | 423 | 237 | 225 | 19.5 min |
 | | 2 | 78 | 427 (cold cache) | 415 | 183 | 178 | 21.5 min |
 | | 3 | 101 | 203 | 584 | 279 | 272 | 24.1 min |
@@ -214,8 +217,10 @@ shard's test binaries, and on shard 4 the kernel library too.
 | | 4 | 106 | 48 | 425 | 263 | 253 | 18.4 min |
 
 Run 46748047179, the same change before the `--workspace` fix below, took
-18.3, 20.7, 15.0 and 14.2 minutes. Run 45438628822, when the budget was first
-set at three shards, took 15 to 20.
+18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
+test time per shard roughly doubled (104 new targets, about 470 s a pass in
+all), and the build grew with the number of binaries until the fixture
+stopped being compiled into each.
 
 B396 found three causes for the growth from 20 minutes to 27. Building was
 the largest: each new test file paid about six seconds of compiling
@@ -244,9 +249,15 @@ Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
 (`pass-N.tests`), the doc tests' (`doc.txt`), and the nextest JUnit report. To
 rebalance, take a recent run's artifacts and set each target's weight to the
-sum of its two passes; set the `@shard` lines to what each shard's unit or doc
-step took, and `@per_target` to what building one test binary costs (pass 1's
-step time minus its targets' own times, over the number of targets). The
+sum of its two passes. Set the `@shard` lines to what each shard does before
+its first integration test: for shards 1 to 3, their unit or doc step, which
+builds the kernel library too; for shard 4, which has no such step, its wait
+for the disk space plus the kernel library and fixture build at the start of
+its first pass (the log's `Compiling trovato-kernel` to its first test binary).
+Set `@per_target` to what building one test binary costs: pass 1's step time
+minus its targets' own times, less that library build on shard 4, over the
+number of targets. Count each fixed cost once, in `@shard` or in
+`@per_target`, never both. The
 partition is longest first onto the least loaded shard, so the weights only
 need to be right relative to each other.
 

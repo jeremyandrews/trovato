@@ -5,8 +5,9 @@
 #
 # Source: the median of four warm CI runs at four shards, 46704884985,
 # 46713247133 and 46720291922 on main and 46748047179 on the B396 pull request
-# (2026-12-01), from their test-timings-shard-N artifacts. All 294 targets are
-# listed. field_index_test is from 46748047179 alone: B396 seeds its fixture
+# (2026-12-01), from their test-timings-shard-N artifacts. group_test and
+# group_access_agreement_test, added after them, are from run 46771296832.
+# Every target there was on 2026-12-02 is listed. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
 
 # What a target not listed here is scheduled at.
@@ -161,6 +162,8 @@ trovato-kernel::gather_test 0.0
 trovato-kernel::gather_tile_test 8.2
 trovato-kernel::gather_translation_overlay_test 3.6
 trovato-kernel::gather_wrapped_field_values_test 3.6
+trovato-kernel::group_access_agreement_test 6.5
+trovato-kernel::group_test 7.5
 trovato-kernel::i18n_plural_catalogue_test 3.1
 trovato-kernel::import_delete_test 16.5
 trovato-kernel::import_security_events_test 7.6
