@@ -1328,7 +1328,7 @@ fn plugin_http_to_an_unallowed_loopback_address_is_still_refused() {
             "the fence must refuse the request before it reaches the server"
         );
         assert!(
-            matches!(outcome, trovato_kernel::tap::DispatchOutcome::Failed),
+            matches!(outcome, trovato_kernel::tap::DispatchOutcome::Failed(_)),
             "the plugin's own http_request call should have failed the whole tap: {outcome:?}"
         );
     });
