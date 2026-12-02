@@ -650,3 +650,705 @@ fn group_agreement_fixture_leaves_nothing() {
         assert_eq!(left, 0, "deleting a group item leaves no group rows");
     });
 }
+
+/// Groups (B298b): every surface that lists items agrees with the item check.
+///
+/// The same matrix as [`group_rule_check_and_predicate_agree`] (the three
+/// group types, their roles, the twelve items and the memberships), with
+/// real users who sign in, so the REST endpoints answer them through their
+/// sessions. For every user it asserts that each surface returns exactly the
+/// items `check_access` admits for `view`, within that surface's own
+/// documented scope:
+///
+/// - Gather: everything the check admits.
+/// - The Postgres search backend (`SearchService` over
+///   `ItemService::search_visibility`, the statement the search pages, the
+///   search API, the AI chat retrieval and the MCP tool share): everything
+///   the check admits, and the reported total is that many, on a page that
+///   holds them all and on a page of one.
+/// - The Pagefind backend (`indexable_documents_for`, what the static index
+///   and the native index are built from): the published items the check
+///   admits to the anonymous visitor.
+/// - `GET /api/v1/items?type=` and `GET /api/v1/items/{type}`: the published
+///   items of that type the check admits (every status for an
+///   administrator, as the endpoint documents), and a total of that many.
+/// - `GET /api/v1/items/autocomplete`: the published items of that type the
+///   check admits.
+/// - `GET /sitemap.xml`, as the anonymous visitor: the published items the
+///   check admits to them.
+///
+/// There is no plugin search host call: `search-index-enqueue` only queues
+/// items for the static index, which the Pagefind cell covers.
+///
+/// Written before the surfaces learn group rules, and not edited by the steps
+/// that implement them.
+mod every_listing_surface {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use trovato_kernel::models::User;
+
+    const PASSWORD: &str = "test-password-123";
+
+    /// A real user who signs in: their id, session cookies and the context
+    /// the server builds for them.
+    struct Person {
+        name: &'static str,
+        cookies: String,
+        ctx: UserContext,
+    }
+
+    async fn context_of(app: &common::TestApp, id: Uuid) -> UserContext {
+        let user = User::find_by_id(&app.db, id)
+            .await
+            .expect("load user")
+            .expect("user exists");
+        trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await
+    }
+
+    async fn signed_in(
+        app: &common::TestApp,
+        name: &'static str,
+        perms: &[&str],
+        made: &std::sync::Arc<std::sync::Mutex<Vec<Uuid>>>,
+    ) -> Person {
+        let (id, cookies) = common::user_holding(app, "b298b", perms).await;
+        made.lock().unwrap().push(id);
+        Person {
+            name,
+            cookies,
+            ctx: context_of(app, id).await,
+        }
+    }
+
+    async fn get(app: &common::TestApp, path: &str, cookies: &str) -> (StatusCode, String) {
+        let response = app
+            .request_with_cookies(
+                Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("build request"),
+                cookies,
+            )
+            .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024 * 1024)
+            .await
+            .expect("read body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The ids in a `Page` answer, and its total.
+    fn page_ids(body: &str) -> (BTreeSet<Uuid>, u64) {
+        let v: serde_json::Value = serde_json::from_str(body).expect("page json");
+        let ids = v["data"]
+            .as_array()
+            .expect("page data")
+            .iter()
+            .filter_map(|e| e["id"].as_str())
+            .map(|s| Uuid::parse_str(s).unwrap())
+            .collect();
+        (ids, v["total"].as_u64().expect("page total"))
+    }
+
+    #[test]
+    fn every_listing_surface_agrees_with_the_item_check() {
+        run_test(async {
+            let app = shared_app().await;
+            let sfx = Uuid::now_v7().simple().to_string();
+            let sfx = &sfx[sfx.len() - 10..];
+            let marker = format!("B298surf{sfx}");
+            let doc = format!("b298sdoc{sfx}");
+            let pub_t = format!("b298spub{sfx}");
+            let priv_t = format!("b298spriv{sfx}");
+            let club_t = format!("b298sclub{sfx}");
+            let made: std::sync::Arc<std::sync::Mutex<Vec<Uuid>>> = Default::default();
+
+            // Cleanup first, so a failing assert still leaves nothing behind.
+            let cleanup = {
+                let db = app.db.clone();
+                let groups = app.state.groups().clone();
+                let marker = marker.clone();
+                let types = vec![doc.clone(), pub_t.clone(), priv_t.clone(), club_t.clone()];
+                let made = made.clone();
+                move || {
+                    let (db, groups, marker, types, made) = (
+                        db.clone(),
+                        groups.clone(),
+                        marker.clone(),
+                        types.clone(),
+                        made.clone(),
+                    );
+                    async move {
+                        let like = format!("%{marker}%");
+                        let ids: Vec<Uuid> =
+                            sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
+                                .bind(&like)
+                                .fetch_all(&db)
+                                .await
+                                .unwrap_or_default();
+                        for t in &types[1..] {
+                            let _ = groups.delete_type(t).await;
+                        }
+                        sqlx::query(
+                            "DELETE FROM group_relationship WHERE group_id = ANY($1) \
+                             OR (target_type = 'item' AND target_id = ANY($1))",
+                        )
+                        .bind(&ids)
+                        .execute(&db)
+                        .await
+                        .ok();
+                        sqlx::query("DELETE FROM group_stats WHERE group_id = ANY($1)")
+                            .bind(&ids)
+                            .execute(&db)
+                            .await
+                            .ok();
+                        sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                            .bind(&ids)
+                            .execute(&db)
+                            .await
+                            .ok();
+                        for t in &types {
+                            let _ = ItemType::delete(&db, t).await;
+                        }
+                        let users: Vec<Uuid> = made.lock().unwrap().clone();
+                        sqlx::query("DELETE FROM item WHERE author_id = ANY($1)")
+                            .bind(&users)
+                            .execute(&db)
+                            .await
+                            .ok();
+                        sqlx::query(
+                            "DELETE FROM group_relationship \
+                             WHERE target_type = 'user' AND target_id = ANY($1)",
+                        )
+                        .bind(&users)
+                        .execute(&db)
+                        .await
+                        .ok();
+                        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+                            .bind(&users)
+                            .execute(&db)
+                            .await
+                            .ok();
+                    }
+                }
+            };
+            defer_cleanup(cleanup.clone());
+
+            app.state
+                .content_types()
+                .create(&doc, "B298 doc", None, serde_json::json!({ "fields": [] }))
+                .await
+                .expect("create doc type");
+            let content = vec![GroupContentType {
+                item_type: doc.clone(),
+                cardinality: 2,
+            }];
+            let mut pub_type = GroupType::new(&pub_t, "Public", GroupVisibility::Public);
+            pub_type.content_types = content.clone();
+            pub_type.roles = vec![
+                role(
+                    "visitor",
+                    RoleScope::Outsider,
+                    &[ANON, AUTH],
+                    false,
+                    &["view group", "view content"],
+                ),
+                role(
+                    "member",
+                    RoleScope::Insider,
+                    &[AUTH],
+                    false,
+                    &[
+                        "view group",
+                        "view content",
+                        "view own unpublished content",
+                        "update own content",
+                    ],
+                ),
+                role(
+                    "editor",
+                    RoleScope::Individual,
+                    &[],
+                    false,
+                    &[
+                        "view unpublished content",
+                        "update any content",
+                        "delete any content",
+                    ],
+                ),
+            ];
+            let mut priv_type = GroupType::new(&priv_t, "Private", GroupVisibility::Private);
+            priv_type.content_types = content.clone();
+            priv_type.roles = vec![
+                role(
+                    "visitor",
+                    RoleScope::Outsider,
+                    &[ANON, AUTH],
+                    false,
+                    &["view group", "view content"],
+                ),
+                role(
+                    "member",
+                    RoleScope::Insider,
+                    &[AUTH],
+                    false,
+                    &[
+                        "view group",
+                        "view content",
+                        "view own unpublished content",
+                        "update own content",
+                        "delete own content",
+                    ],
+                ),
+                role(
+                    "editor",
+                    RoleScope::Individual,
+                    &[],
+                    false,
+                    &["view unpublished content", "update any content"],
+                ),
+                role("manager", RoleScope::Individual, &[], true, &[]),
+            ];
+            let mut club_type = GroupType::new(&club_t, "Club", GroupVisibility::Public);
+            club_type.content_types = content.clone();
+            club_type.governs = vec!["view".to_string()];
+            club_type.roles = vec![
+                role(
+                    "visitor",
+                    RoleScope::Outsider,
+                    &[ANON, AUTH],
+                    false,
+                    &["view group"],
+                ),
+                role(
+                    "member",
+                    RoleScope::Insider,
+                    &[AUTH],
+                    false,
+                    &["view group", "view content", "view unpublished content"],
+                ),
+            ];
+            for t in [&pub_type, &priv_type, &club_type] {
+                app.state
+                    .groups()
+                    .save_type(t)
+                    .await
+                    .expect("save group type");
+            }
+
+            // Real users, signed in.
+            let site = ["access content", "update any content"];
+            let anonymous = Person {
+                name: "anonymous",
+                cookies: String::new(),
+                ctx: trovato_kernel::routes::helpers::anonymous_user_context(&app.state).await,
+            };
+            let admin_name = common::username("b298badm");
+            app.create_test_admin(&admin_name, PASSWORD, &format!("{admin_name}@example.com"))
+                .await;
+            let admin_id = common::user_id_of(app, &admin_name).await;
+            made.lock().unwrap().push(admin_id);
+            let admin = Person {
+                name: "admin",
+                cookies: app.login(&admin_name, PASSWORD).await,
+                ctx: context_of(app, admin_id).await,
+            };
+            let bypass = signed_in(
+                app,
+                "bypass",
+                &["access content", "bypass group access"],
+                &made,
+            )
+            .await;
+            let outsider = signed_in(app, "outsider", &site, &made).await;
+            let insider = signed_in(app, "insider", &site, &made).await;
+            let individual = signed_in(app, "individual", &site, &made).await;
+            let pending = signed_in(app, "pending", &site, &made).await;
+            assert!(admin.ctx.is_admin(), "the admin is a site administrator");
+
+            let creator_id = real_user(app).await;
+            let creator = UserContext::administrator(creator_id, vec![]);
+            let groups = app.state.groups();
+            let ga = groups
+                .create_group(&pub_t, &format!("{marker} group A"), 1, &creator)
+                .await
+                .expect("create group A")
+                .id;
+            let gb = groups
+                .create_group(&priv_t, &format!("{marker} group B"), 1, &creator)
+                .await
+                .expect("create group B")
+                .id;
+            let gc = groups
+                .create_group(&club_t, &format!("{marker} group C"), 1, &creator)
+                .await
+                .expect("create group C")
+                .id;
+
+            let nobody = Uuid::nil();
+            let t = |n: &str| format!("{marker} {n}");
+            let i0 = make_item(app, &doc, t("ungrouped published"), nobody, 1).await;
+            let i1 = make_item(app, &doc, t("ungrouped draft"), nobody, 0).await;
+            let i5 = make_item(app, &doc, t("A published"), nobody, 1).await;
+            let i6 = make_item(app, &doc, t("A draft"), nobody, 0).await;
+            let i7 = make_item(app, &doc, t("B published"), nobody, 1).await;
+            let i8 = make_item(app, &doc, t("B draft by insider"), insider.ctx.id, 0).await;
+            let i9 = make_item(app, &doc, t("A and B published"), nobody, 1).await;
+            let i10 = make_item(app, &doc, t("C published"), nobody, 1).await;
+            let i11 = make_item(
+                app,
+                &doc,
+                t("B published by individual"),
+                individual.ctx.id,
+                1,
+            )
+            .await;
+            for (g, i) in [
+                (ga, i5),
+                (ga, i6),
+                (gb, i7),
+                (gb, i8),
+                (ga, i9),
+                (gb, i9),
+                (gc, i10),
+                (gb, i11),
+            ] {
+                groups.add_content(g, i).await.expect("add content");
+            }
+            let items: Vec<(&str, Uuid)> = vec![
+                ("i0 ungrouped published", i0),
+                ("i1 ungrouped draft", i1),
+                ("i2 group A (public)", ga),
+                ("i3 group B (private)", gb),
+                ("i4 group C (club)", gc),
+                ("i5 A published", i5),
+                ("i6 A draft", i6),
+                ("i7 B published", i7),
+                ("i8 B draft by insider", i8),
+                ("i9 A and B published", i9),
+                ("i10 C published", i10),
+                ("i11 B published by individual", i11),
+            ];
+            let all_ids: Vec<Uuid> = items.iter().map(|(_, id)| *id).collect();
+
+            for g in [ga, gb, gc] {
+                groups
+                    .add_member(g, insider.ctx.id, MemberState::Active)
+                    .await
+                    .expect("insider joins");
+            }
+            groups
+                .add_member(gb, individual.ctx.id, MemberState::Active)
+                .await
+                .expect("individual joins B");
+            groups
+                .set_individual_roles(gb, individual.ctx.id, &["editor".to_string()])
+                .await
+                .expect("individual role");
+            for g in [ga, gb] {
+                groups
+                    .add_member(g, pending.ctx.id, MemberState::Pending)
+                    .await
+                    .expect("pending member");
+            }
+
+            let mut loaded: HashMap<Uuid, Item> = HashMap::new();
+            for id in &all_ids {
+                loaded.insert(*id, Item::find_by_id(&app.db, *id).await.unwrap().unwrap());
+            }
+            let published: BTreeSet<Uuid> = all_ids
+                .iter()
+                .copied()
+                .filter(|id| loaded[id].status == 1)
+                .collect();
+            let of_type = |t: &str| -> BTreeSet<Uuid> {
+                all_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| loaded[id].item_type == t)
+                    .collect()
+            };
+            let name = |id: &Uuid| items.iter().find(|(_, i)| i == id).map(|(n, _)| *n);
+            let names = |set: &BTreeSet<Uuid>| -> Vec<String> {
+                set.iter().filter_map(name).map(str::to_string).collect()
+            };
+
+            let people: Vec<&Person> = vec![
+                &anonymous,
+                &admin,
+                &bypass,
+                &outsider,
+                &insider,
+                &individual,
+                &pending,
+            ];
+            let type_names = [doc.clone(), pub_t.clone(), priv_t.clone(), club_t.clone()];
+            let mut failures: Vec<String> = Vec::new();
+            let mut cells = 0usize;
+            let mut surfaces: BTreeSet<&'static str> = BTreeSet::new();
+            fn compare(
+                surface: &'static str,
+                who: &str,
+                got: &BTreeSet<Uuid>,
+                want: &BTreeSet<Uuid>,
+                names: &dyn Fn(&BTreeSet<Uuid>) -> Vec<String>,
+                surfaces: &mut BTreeSet<&'static str>,
+                failures: &mut Vec<String>,
+            ) {
+                surfaces.insert(surface);
+                if got != want {
+                    failures.push(format!(
+                        "{who} {surface}: got {:?}, check_access admits {:?}",
+                        names(got),
+                        names(want)
+                    ));
+                }
+            }
+
+            for p in &people {
+                let user = &p.ctx;
+                let mut allowed: BTreeSet<Uuid> = BTreeSet::new();
+                for id in &all_ids {
+                    cells += 1;
+                    if app
+                        .state
+                        .items()
+                        .check_access(&loaded[id], "view", user)
+                        .await
+                        .expect("check_access")
+                    {
+                        allowed.insert(*id);
+                    }
+                }
+                let allowed_published: BTreeSet<Uuid> =
+                    allowed.intersection(&published).copied().collect();
+
+                // Gather.
+                let seen = gather_ids(app, user, &marker).await;
+                compare(
+                    "gather",
+                    p.name,
+                    &seen,
+                    &allowed,
+                    &names,
+                    &mut surfaces,
+                    &mut failures,
+                );
+
+                // The Postgres search backend: results and the reported total.
+                let visibility = app
+                    .state
+                    .items()
+                    .search_visibility(user, &[LIVE_STAGE_ID])
+                    .await;
+                let found = app
+                    .state
+                    .search()
+                    .search_unrecorded(&marker, &visibility, 100, 0)
+                    .await
+                    .expect("search runs");
+                let found_ids: BTreeSet<Uuid> = found.results.iter().map(|r| r.id).collect();
+                compare(
+                    "search",
+                    p.name,
+                    &found_ids,
+                    &allowed,
+                    &names,
+                    &mut surfaces,
+                    &mut failures,
+                );
+                if found.total != allowed.len() as i64 {
+                    failures.push(format!(
+                        "{} search: total {} but check_access admits {}",
+                        p.name,
+                        found.total,
+                        allowed.len()
+                    ));
+                }
+                let one = app
+                    .state
+                    .search()
+                    .search_unrecorded(&marker, &visibility, 1, 0)
+                    .await
+                    .expect("search runs");
+                if one.total != allowed.len() as i64 {
+                    failures.push(format!(
+                        "{} search (page of one): total {} but check_access admits {}",
+                        p.name,
+                        one.total,
+                        allowed.len()
+                    ));
+                }
+
+                // The REST lists, through the viewer's session.
+                let may_list = user.is_admin() || user.has_permission("access content");
+                for t in &type_names {
+                    let in_type: BTreeSet<Uuid> = of_type(t);
+                    let scope = if user.is_admin() {
+                        &allowed
+                    } else {
+                        &allowed_published
+                    };
+                    let want: BTreeSet<Uuid> = scope.intersection(&in_type).copied().collect();
+                    for path in [
+                        format!("/api/v1/items?type={t}&per_page=100"),
+                        format!("/api/v1/items/{t}?per_page=100"),
+                    ] {
+                        let (status, body) = get(app, &path, &p.cookies).await;
+                        if !may_list {
+                            surfaces.insert("rest list");
+                            if status == StatusCode::OK {
+                                failures.push(format!(
+                                    "{} {path}: answered 200 without access content",
+                                    p.name
+                                ));
+                            }
+                            continue;
+                        }
+                        assert_eq!(status, StatusCode::OK, "{} {path}: {body}", p.name);
+                        let (got, total) = page_ids(&body);
+                        compare(
+                            "rest list",
+                            p.name,
+                            &got,
+                            &want,
+                            &names,
+                            &mut surfaces,
+                            &mut failures,
+                        );
+                        if total != want.len() as u64 {
+                            failures.push(format!(
+                                "{} {path}: total {total} but check_access admits {}",
+                                p.name,
+                                want.len()
+                            ));
+                        }
+                    }
+                    let want_ac: BTreeSet<Uuid> =
+                        allowed_published.intersection(&in_type).copied().collect();
+                    let path =
+                        format!("/api/v1/items/autocomplete?type={t}&q={marker}&per_page=50");
+                    let (status, body) = get(app, &path, &p.cookies).await;
+                    assert_eq!(status, StatusCode::OK, "{} {path}: {body}", p.name);
+                    let (got, _) = page_ids(&body);
+                    compare(
+                        "rest autocomplete",
+                        p.name,
+                        &got,
+                        &want_ac,
+                        &names,
+                        &mut surfaces,
+                        &mut failures,
+                    );
+                }
+
+                // The anonymous visitor's surfaces: the sitemap and the
+                // Pagefind export.
+                if !user.authenticated {
+                    let (status, xml) = get(app, "/sitemap.xml", "").await;
+                    assert_eq!(status, StatusCode::OK, "sitemap served");
+                    let aliases: Vec<(String, String)> = sqlx::query_as(
+                        "SELECT source, alias FROM url_alias WHERE source = ANY($1)",
+                    )
+                    .bind(
+                        all_ids
+                            .iter()
+                            .map(|id| format!("/item/{id}"))
+                            .collect::<Vec<_>>(),
+                    )
+                    .fetch_all(&app.db)
+                    .await
+                    .expect("aliases");
+                    let listed: BTreeSet<Uuid> = all_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            let source = format!("/item/{id}");
+                            xml.contains(&format!("{source}</loc>"))
+                                || aliases.iter().any(|(s, a)| {
+                                    *s == source && xml.contains(&format!("{a}</loc>"))
+                                })
+                        })
+                        .collect();
+                    compare(
+                        "sitemap",
+                        p.name,
+                        &listed,
+                        &allowed_published,
+                        &names,
+                        &mut surfaces,
+                        &mut failures,
+                    );
+
+                    let docs = trovato_kernel::cron::indexable_documents_for(
+                        &app.db,
+                        app.state.items(),
+                        Some(&all_ids),
+                    )
+                    .await
+                    .expect("pagefind documents");
+                    let indexed: BTreeSet<Uuid> = docs.iter().map(|d| d.id).collect();
+                    compare(
+                        "pagefind",
+                        p.name,
+                        &indexed,
+                        &allowed_published,
+                        &names,
+                        &mut surfaces,
+                        &mut failures,
+                    );
+                }
+            }
+
+            assert!(
+                failures.is_empty(),
+                "surface disagreements:\n{}",
+                failures.join("\n")
+            );
+            assert!(cells >= 7 * 12, "matrix has {cells} cells");
+            assert_eq!(
+                surfaces,
+                [
+                    "gather",
+                    "pagefind",
+                    "rest autocomplete",
+                    "rest list",
+                    "search",
+                    "sitemap"
+                ]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+                "every surface was checked"
+            );
+            eprintln!(
+                "group surface agreement: {} users x {} items = {cells} view cells over 3 group types; \
+                 surfaces: {:?}",
+                people.len(),
+                items.len(),
+                surfaces
+            );
+
+            // Clean up now and prove nothing is left.
+            cleanup().await;
+            let users: Vec<Uuid> = made.lock().unwrap().clone();
+            let left: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM item WHERE title LIKE $1 OR id = ANY($2)) \
+                 + (SELECT COUNT(*) FROM group_relationship \
+                    WHERE group_id = ANY($2) OR target_id = ANY($2) OR target_id = ANY($3)) \
+                 + (SELECT COUNT(*) FROM group_stats WHERE group_id = ANY($2)) \
+                 + (SELECT COUNT(*) FROM group_type WHERE machine_name = ANY($4)) \
+                 + (SELECT COUNT(*) FROM item_type WHERE type = ANY($4)) \
+                 + (SELECT COUNT(*) FROM users WHERE id = ANY($3))",
+            )
+            .bind(format!("%{marker}%"))
+            .bind(&all_ids)
+            .bind(&users)
+            .bind(type_names.to_vec())
+            .fetch_one(&app.db)
+            .await
+            .expect("leftover count");
+            assert_eq!(left, 0, "the surface fixture leaves nothing behind");
+        });
+    }
+}
