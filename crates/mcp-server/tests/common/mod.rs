@@ -119,6 +119,15 @@ impl TestContext {
         }
     }
 
+    /// Build an MCP server instance for the unprivileged user.
+    pub fn unprivileged_mcp_server(&self) -> TrovatoMcpServer {
+        TrovatoMcpServer::new(
+            self.state.clone(),
+            "test_token_for_mcp".to_string(),
+            self.unprivileged_user_ctx.clone(),
+        )
+    }
+
     /// Build an MCP server instance for the admin user.
     pub fn mcp_server(&self) -> TrovatoMcpServer {
         TrovatoMcpServer::new(
