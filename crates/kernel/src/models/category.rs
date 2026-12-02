@@ -529,6 +529,11 @@ impl Tag {
         let now = chrono::Utc::now().timestamp();
         let id = Uuid::now_v7();
 
+        // The workflow stages are the network's (hosted tenancy part 2).
+        if input.category_id == "stages" && crate::tenant_scope::on_blog_host() {
+            anyhow::bail!("stages are changed on the network host only");
+        }
+
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
         if input.slug.as_deref().is_none_or(str::is_empty) {
@@ -536,12 +541,16 @@ impl Tag {
         }
 
         // Insert tag
-        sqlx::query(
+        // Only into a vocabulary this request's blog sees: its own or the
+        // network's (hosted tenancy part 2); no row otherwise.
+        let inserted = sqlx::query(AssertSqlSafe(format!(
             r#"
             INSERT INTO category_tag (id, category_id, label, description, slug, weight, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
+            WHERE EXISTS (SELECT 1 FROM category WHERE id = $2{})
             "#,
-        )
+            crate::tenant_scope::sql_filter_shared("tenant_id")
+        )))
         .bind(id)
         .bind(&input.category_id)
         .bind(&input.label)
@@ -554,6 +563,9 @@ impl Tag {
         .execute(&mut *tx)
         .await
         .context("failed to insert tag")?;
+        if inserted.rows_affected() == 0 {
+            anyhow::bail!("category not found: {}", input.category_id);
+        }
 
         // Insert hierarchy entries
         if let Some(ref parent_ids) = input.parent_ids {
@@ -889,11 +901,14 @@ impl Tag {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
         // Remove existing hierarchy entries
-        sqlx::query("DELETE FROM category_tag_hierarchy WHERE tag_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to delete existing hierarchy")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM category_tag_hierarchy WHERE tag_id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to delete existing hierarchy")?;
 
         // Insert new hierarchy entries
         if parent_ids.is_empty() {
@@ -923,12 +938,15 @@ impl Tag {
 
         // Update changed timestamp
         let now = chrono::Utc::now().timestamp();
-        sqlx::query("UPDATE category_tag SET changed = $1 WHERE id = $2")
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to update tag timestamp")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE category_tag SET changed = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to update tag timestamp")?;
 
         tx.commit().await.context("failed to commit transaction")?;
 
@@ -940,11 +958,14 @@ impl Tag {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
         // Remove NULL parent if this was a root tag
-        sqlx::query("DELETE FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id IS NULL")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to remove root status")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id IS NULL{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to remove root status")?;
 
         // Insert new parent
         sqlx::query(
@@ -960,12 +981,15 @@ impl Tag {
 
         // Update changed timestamp
         let now = chrono::Utc::now().timestamp();
-        sqlx::query("UPDATE category_tag SET changed = $1 WHERE id = $2")
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to update tag timestamp")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE category_tag SET changed = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to update tag timestamp")?;
 
         tx.commit().await.context("failed to commit transaction")?;
 
@@ -977,12 +1001,15 @@ impl Tag {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
         // Remove the parent
-        sqlx::query("DELETE FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id = $2")
-            .bind(id)
-            .bind(parent_id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to remove parent")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .bind(parent_id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to remove parent")?;
 
         // Check if tag has any remaining parents
         let has_parents: bool = sqlx::query_scalar(
@@ -1007,12 +1034,15 @@ impl Tag {
 
         // Update changed timestamp
         let now = chrono::Utc::now().timestamp();
-        sqlx::query("UPDATE category_tag SET changed = $1 WHERE id = $2")
-            .bind(now)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to update tag timestamp")?;
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE category_tag SET changed = $1 WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to update tag timestamp")?;
 
         tx.commit().await.context("failed to commit transaction")?;
 

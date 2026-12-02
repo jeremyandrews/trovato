@@ -539,11 +539,15 @@ async fn set_parents(
 ) -> Result<StatusCode, AppError> {
     authorize_category_mutation(&state, &session, &headers).await?;
 
-    state
+    let found = state
         .categories()
         .set_parents(id, &input.parent_ids)
         .await
         .map_err(AppError::internal)?;
+    if !found {
+        // Another blog's tag, in `host` mode.
+        return Err(AppError::not_found_id("tag", id));
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }

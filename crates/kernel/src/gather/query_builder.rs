@@ -595,12 +595,30 @@ impl GatherQueryBuilder {
             ))
             .equals((Alias::new(&rel.name), Alias::new(&rel.foreign_field)));
 
-            query.join_as(
-                join_type,
-                Alias::new(&rel.target_table),
-                Alias::new(&rel.name),
-                on_condition,
-            );
+            // A joined per blog table is the request's blog's rows only, as
+            // the base table is (hosted tenancy part 2); without a tenant the
+            // join is what it was.
+            match self.tenant_id {
+                Some(tid) if crate::tenant_scope::is_per_blog_table(&rel.target_table) => {
+                    let on = sea_query::Condition::all()
+                        .add(on_condition)
+                        .add(Expr::col((Alias::new(&rel.name), Alias::new("tenant_id"))).eq(tid));
+                    query.join_as(
+                        join_type,
+                        Alias::new(&rel.target_table),
+                        Alias::new(&rel.name),
+                        on,
+                    );
+                }
+                _ => {
+                    query.join_as(
+                        join_type,
+                        Alias::new(&rel.target_table),
+                        Alias::new(&rel.name),
+                        on_condition,
+                    );
+                }
+            }
         }
     }
 

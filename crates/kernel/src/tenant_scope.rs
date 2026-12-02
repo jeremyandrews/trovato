@@ -74,6 +74,40 @@ pub fn on_blog_host() -> bool {
     current().is_some_and(|scope| !scope.network_host)
 }
 
+/// A stream polled inside the scope current where it was made.
+///
+/// A response body that is a stream (an SSE turn, say) is polled by the
+/// server after [`crate::middleware::tenant::resolve_tenant`] has returned,
+/// outside the request's scope; wrapping it here keeps every read and write
+/// it makes on the request's blog. Outside a scope it is the stream as is.
+pub fn scoped_stream<S: futures_core::Stream>(stream: S) -> ScopedStream<S> {
+    ScopedStream {
+        scope: current(),
+        inner: Box::pin(stream),
+    }
+}
+
+/// See [`scoped_stream`].
+pub struct ScopedStream<S> {
+    scope: Option<Scope>,
+    inner: std::pin::Pin<Box<S>>,
+}
+
+impl<S: futures_core::Stream> futures_core::Stream for ScopedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        match this.scope {
+            Some(scope) => SCOPE.sync_scope(scope, || this.inner.as_mut().poll_next(cx)),
+            None => this.inner.as_mut().poll_next(cx),
+        }
+    }
+}
+
 /// The tables that carry a `tenant_id` column and hold one blog's rows: a
 /// gather over any of them is filtered to the request's blog in `host` mode.
 pub const PER_BLOG_TABLES: &[&str] = &[
@@ -170,6 +204,24 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_scoped_stream_keeps_its_scope_when_polled_outside_it() {
+        use tokio_stream::StreamExt;
+        let blog = Uuid::now_v7();
+        let stream = scope(
+            Scope {
+                tenant: blog,
+                network_host: false,
+            },
+            async { scoped_stream(async_stream::stream! { yield tenant(); }) },
+        )
+        .await;
+        // Polled here, after the scope above has ended.
+        let seen: Vec<_> = stream.collect().await;
+        assert_eq!(seen, vec![Some(blog)]);
+        assert_eq!(tenant(), None);
     }
 
     #[tokio::test]

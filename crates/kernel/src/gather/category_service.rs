@@ -331,22 +331,30 @@ impl CategoryService {
         Tag::get_tag_and_descendant_ids(&self.pool, id).await
     }
 
-    /// Set the parents of a tag.
-    pub async fn set_parents(&self, id: Uuid, parent_ids: &[Uuid]) -> Result<()> {
+    /// Set the parents of a tag. `false`, and nothing written, for a tag of
+    /// another blog than a `host` mode request's (hosted tenancy part 2);
+    /// outside one it is always `true`, as before.
+    pub async fn set_parents(&self, id: Uuid, parent_ids: &[Uuid]) -> Result<bool> {
         // Get tag to know which category cache to invalidate
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        if tag.is_none() && crate::tenant_scope::tenant().is_some() {
+            return Ok(false);
+        }
         Tag::set_parents(&self.pool, id, parent_ids).await?;
 
         if let Some(t) = tag {
             self.invalidate_cache(&t.category_id);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Add a parent to a tag.
     pub async fn add_parent(&self, id: Uuid, parent_id: Uuid) -> Result<()> {
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        if tag.is_none() && crate::tenant_scope::tenant().is_some() {
+            anyhow::bail!("tag not found");
+        }
         Tag::add_parent(&self.pool, id, parent_id).await?;
 
         if let Some(t) = tag {
@@ -359,6 +367,9 @@ impl CategoryService {
     /// Remove a parent from a tag.
     pub async fn remove_parent(&self, id: Uuid, parent_id: Uuid) -> Result<()> {
         let tag = Tag::find_by_id(&self.pool, id).await?;
+        if tag.is_none() && crate::tenant_scope::tenant().is_some() {
+            anyhow::bail!("tag not found");
+        }
         Tag::remove_parent(&self.pool, id, parent_id).await?;
 
         if let Some(t) = tag {
