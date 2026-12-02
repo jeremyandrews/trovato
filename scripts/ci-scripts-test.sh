@@ -796,8 +796,8 @@ expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
 # A BuildKit cache exported to the Actions cache crowds CI's Rust caches out of
 # the shared 10 GB; Docker Publish's layer cache lives in GHCR.
 
-gha() { # gha <workflow text>: the check run on a directory holding it
-  rm -rf "$WORK/gha" && mkdir "$WORK/gha" && printf '%s\n' "$1" > "$WORK/gha/w.yml"
+gha() { # gha <workflow text> [file name]: the check run on a directory holding it
+  rm -rf "$WORK/gha" && mkdir "$WORK/gha" && printf '%s\n' "$1" > "$WORK/gha/${2:-w.yml}"
   "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha"
 }
 expect "gha cache: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
@@ -822,11 +822,20 @@ expect "gha cache: a line after the block is not part of it" 0 gha '          ca
             type=registry,ref=r:c
           cache-from: type=gha,scope=x'
 expect "gha cache: a commented-out cache-to passes" 0 gha '          # cache-to: type=gha,mode=max'
-expect "gha cache: the Cluster job's cluster-cook scope passes" 0 gha '          cache-to: type=gha,scope=cluster-cook,mode=max'
-expect "gha cache: a scope that only starts like an allowed one fails" 1 gha '          cache-to: type=gha,scope=cluster-cook-2,mode=max'
-expect "gha cache: a .yaml file is checked too" 1 bash -c 'd=$(mktemp -d) && printf "      cache-to: type=gha\n" > "$d/w.yaml" && "$0" "$d"' "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
+expect "gha cache: the cluster-cook scope in ci.yml passes" 0 gha '          cache-to: type=gha,scope=cluster-cook,mode=max' ci.yml
+gha '          cache-to: type=gha,scope=cluster-cook,mode=max' ci.yml > "$WORK/gha.out" 2>&1 || true
+expect "gha cache: a passed exception is named in the output" 0 grep -q '^allowed: .*ci.yml:1:.*scope=cluster-cook' "$WORK/gha.out"
+expect "gha cache: the cluster-cook scope in any other workflow fails" 1 gha '          cache-to: type=gha,scope=cluster-cook,mode=max' docker-publish.yml
+expect "gha cache: a scope that only starts like an allowed one fails" 1 gha '          cache-to: type=gha,scope=cluster-cook-2,mode=max' ci.yml
+expect "gha cache: a flow mapping fails" 1 gha "        with: {context: ., cache-to: 'type=gha,mode=max'}"
+expect "gha cache: a flow mapping with gha in cache-from alone passes" 0 gha '        with: {cache-to: type=registry, cache-from: type=gha}'
+expect "gha cache: a local exporter whose path holds type=gha passes" 0 gha '          cache-to: type=local,dest=/tmp/type=gha'
+expect "gha cache: a registry tag ending in type=gha passes" 0 gha '          cache-to: type=registry,ref=ghcr.io/example/cache:type=gha'
+expect "gha cache: type=gha after another attribute fails" 1 gha '          cache-to: mode=max,type=gha'
+expect "gha cache: a .yaml file is checked too" 1 gha '      cache-to: type=gha' w.yaml
 expect "gha cache: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/no-such-directory"
-expect "gha cache: a directory with no workflow fails" 1 bash -c 'd=$(mktemp -d) && "$0" "$d"' "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
+rm -rf "$WORK/gha-empty" && mkdir "$WORK/gha-empty"
+expect "gha cache: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha-empty"
 
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from

@@ -13,14 +13,22 @@
 # started cold (B421). A layer cache belongs in the registry
 # (`type=registry`), which Docker Publish already pushes to.
 #
-# One gha cache is let through, by its scope: the Cluster job's
-# `cluster-cook` in ci.yml. It holds the Dockerfile's `cook` stage alone, for
+# A `type=gha` counts only as the exporter's own `type` attribute: at the
+# start of the value or after a comma, a space, a quote or a `{`. So
+# `type=local,dest=/tmp/type=gha` or a registry tag ending in `type=gha` is
+# not one. The key is found at the start of a line, after a list item's `- `,
+# or inside a flow mapping such as `with: {cache-to: type=gha}`.
+#
+# One gha cache is let through: the Cluster job's `cluster-cook` scope, in
+# ci.yml and nowhere else. It holds the Dockerfile's `cook` stage alone, for
 # one platform, and only pushes to main write it; every pull request reads it
-# without a registry login. Moving it is its own change. Any other gha
-# export, or a new scope, fails.
+# without a registry login. Moving it is its own change. The scan names it
+# whenever it passes it. Any other gha export fails, including that scope in
+# any other workflow.
 set -euo pipefail
 
-ALLOWED_SCOPES=(cluster-cook)
+# <workflow file name>:<scope>
+ALLOWED=(ci.yml:cluster-cook)
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ "$#" -eq 0 ]; then
@@ -44,47 +52,70 @@ if [ "${#files[@]}" -eq 0 ]; then
 fi
 
 bad=0
+allowed_seen=0
 for file in "${files[@]}"; do
-  # Print `line:text` for every line of a cache-to value that names type=gha.
-  # A block value runs on while lines are indented deeper than the key.
-  hits=$(awk -v allowed="${ALLOWED_SCOPES[*]}" '
+  # Print `bad:<line>:<text>` or `allowed:<line>:<text>` for every line of a
+  # cache-to value that names type=gha. A block value (`|`, `>` or nothing
+  # after the colon) runs on while lines are indented deeper than the key.
+  name=$(basename "$file")
+  scopes=""
+  for a in "${ALLOWED[@]}"; do
+    [ "${a%%:*}" = "$name" ] && scopes="$scopes ${a#*:}"
+  done
+  while IFS= read -r line; do
+    kind=${line%%:*}
+    rest=${line#*:}
+    if [ "$kind" = bad ]; then
+      echo "::error file=$file,line=${rest%%:*}::cache-to uses type=gha; the Actions cache is 10 GB and shared with CI's Rust caches, so export the layer cache to the registry (type=registry) instead"
+      echo "    $file:$rest"
+      bad=1
+    elif [ "$kind" = allowed ]; then
+      echo "allowed: $file:$rest (a named exception in $(basename "$0"))"
+      allowed_seen=$((allowed_seen + 1))
+    fi
+  done < <(awk -v scopes="$scopes" -v q="'" '
+    BEGIN {
+      d = "[ \t,\"" q "{]"
+      e = "[ \t,\"" q "}]"
+      gha = "(^|" d ")type=gha(" e "|$)"
+      key = "[\"" q "]?cache-to[\"" q "]?[ \t]*:"
+      n = split(scopes, allow, " ")
+    }
     function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
-    # A gha export is a hit unless its scope is one of the allowed ones.
-    function hit(s,    n, i, a) {
-      if (s !~ /type=gha/) return 0
-      n = split(allowed, a, " ")
+    function report(s, text,    i) {
+      if (s !~ gha) return
       for (i = 1; i <= n; i++)
-        if (s ~ ("scope=" a[i] "([,\"\x27 \t]|$)")) return 0
-      return 1
+        if (s ~ ("scope=" allow[i] e) || s ~ ("scope=" allow[i] "$")) { print "allowed:" FNR ":" text; return }
+      print "bad:" FNR ":" text
     }
     /^[ \t]*#/ { next }
     inblock {
       if ($0 ~ /^[ \t]*$/) next
-      if (indent($0) > keyindent) {
-        if (hit($0)) print FNR ":" $0
-        next
-      }
+      if (indent($0) > keyindent) { report($0, $0); next }
       inblock = 0
     }
-    /^[ \t]*(- )?["\x27]?cache-to["\x27]?[ \t]*:/ {
-      keyindent = indent($0)
-      value = $0
-      sub(/^[^:]*:/, "", value)
-      sub(/[ \t]+#.*$/, "", value)
-      if (hit(value)) print FNR ":" $0
-      if (value ~ /^[ \t]*[|>][-+0-9]*[ \t]*$/ || value ~ /^[ \t]*$/) inblock = 1
+    {
+      line = $0
+      sub(/[ \t]+#.*$/, "", line)
+      if (match(line, "^[ \t]*(- )?" key)) {
+        value = substr(line, RSTART + RLENGTH)
+        report(value, $0)
+        if (value ~ /^[ \t]*[|>][-+0-9]*[ \t]*$/ || value ~ /^[ \t]*$/) { keyindent = indent($0); inblock = 1 }
+      } else if (match(line, "[{,][ \t]*" key)) {
+        # A flow mapping: the value ends at the next key or the closing brace.
+        value = substr(line, RSTART + RLENGTH)
+        if (match(value, ",[ \t]*[\"" q "]?[A-Za-z_-]+[\"" q "]?[ \t]*:")) value = substr(value, 1, RSTART - 1)
+        report(value, $0)
+      }
     }
   ' "$file")
-  if [ -n "$hits" ]; then
-    while IFS= read -r hit; do
-      echo "::error file=$file,line=${hit%%:*}::cache-to uses type=gha; the Actions cache is 10 GB and shared with CI's Rust caches, so export the layer cache to the registry (type=registry) instead"
-      echo "    $file:$hit"
-    done <<< "$hits"
-    bad=1
-  fi
 done
 
 if [ "$bad" -eq 0 ]; then
-  echo "no cache-to uses type=gha in ${#files[@]} workflow file(s)"
+  if [ "$allowed_seen" -gt 0 ]; then
+    echo "no cache-to uses type=gha in ${#files[@]} workflow file(s) beyond the $allowed_seen named exception(s) above"
+  else
+    echo "no cache-to uses type=gha in ${#files[@]} workflow file(s)"
+  fi
 fi
 exit "$bad"

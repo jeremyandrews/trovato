@@ -29,11 +29,6 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  # The BuildKit layer cache, a package of its own so the release package
-  # lists release tags alone. One tag per platform: buildcache-amd64 and
-  # buildcache-arm64. Spelled out because a workflow's env cannot read env:
-  # it is ${REGISTRY}/${IMAGE_NAME}-buildcache.
-  CACHE_IMAGE: ghcr.io/${{ github.repository }}-buildcache
 
 jobs:
   # Compute version once, share across jobs
@@ -136,6 +131,14 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The BuildKit layer cache, a package of its own so the release package
+      # lists release tags alone; one tag per platform, buildcache-amd64 and
+      # buildcache-arm64. Derived here because neither a workflow's nor a
+      # job's env can read env, and spelling the registry and image name out
+      # again would let the cache drift from the image it caches.
+      - name: Name the layer cache image
+        run: echo "CACHE_IMAGE=${REGISTRY}/${IMAGE_NAME}-buildcache" >> "$GITHUB_ENV"
 
       - name: Build and push by digest
         id: build

@@ -6,5 +6,6 @@ repository's 10 GB Actions cache, which CI's Rust caches share, so the Rust
 caches main saved were evicted and Test shards started cold. The registry cache
 keeps `mode=max`, and a new check, `scripts/ci-check-no-gha-cache-to.sh`, run
 by `scripts/ci-scripts-test.sh`, fails any workflow that exports a `cache-to`
-of `type=gha`, with the Cluster job's single platform `cluster-cook` cache as
-its one named exception.
+of `type=gha`. Its one named exception is the Cluster job's single platform
+`cluster-cook` cache, allowed in `ci.yml` alone and named in the check's
+output whenever it passes.
