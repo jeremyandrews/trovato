@@ -109,6 +109,9 @@ uuid = { workspace = true }
 # Used by the lib's own unit tests as well as the integration fixtures, which is
 # why it is a dev-dependency of this crate and not only of the test binaries.
 trovato-test-utils = { path = "../test-utils" }
+# The integration tests' shared fixture (`mod common;` re-exports it), a
+# library so it is compiled once rather than into every test binary (B396).
+trovato-kernel-test-common = { path = "../kernel-test-common" }
 webauthn-authenticator-rs = { version = "0.5.5", default-features = false, features = ["softpasskey"] }
 # The TLS server side of the stand-ins in tls_connections_test.rs (already in
 # the tree through lettre and the TLS features of sqlx, redis and fred).
