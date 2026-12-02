@@ -573,6 +573,11 @@ pub async fn item_load(
 
 Publishing a stage atomically applies all changes to Live.
 
+> As built, a publish is one pure plan carried out in one transaction, with
+> item conflicts reported and Skip, Overwrite and Cancel honoured per entity;
+> see [stage-workflow.md section 9](stage-workflow.md#9-publishing-a-stage-b400e).
+> The sketch below is the original design and is kept for its history.
+
 ```rust
 pub async fn stage_publish(
     db: &PgPool, cache: &CacheLayer, stage_id: &str,
