@@ -48,6 +48,8 @@ pub enum GroupError {
     MemberLimit(u32),
     #[error("the anonymous user cannot be a member")]
     AnonymousMember,
+    #[error("user {0} does not exist")]
+    NoUser(Uuid),
     #[error("user {0} is not a member of the group")]
     NotMember(Uuid),
     #[error("'{0}' is not an individual role of this group type")]
@@ -560,8 +562,9 @@ impl GroupService {
     // -----------------------------------------------------------------------
 
     /// Make `user_id` a member of `group_id` in `state`, or change the state
-    /// of their membership. Refused for the anonymous user, and when it would
-    /// take the group's active members past the type's `max_members`.
+    /// of their membership. Refused for the anonymous user, for an id that is
+    /// not a user, and when it would take the group's active members past the
+    /// type's `max_members`.
     pub async fn add_member(
         &self,
         group_id: Uuid,
@@ -573,6 +576,10 @@ impl GroupService {
         }
         let mut tx = self.pool.begin().await?;
         let (group, t) = self.lock_group(&mut tx, group_id).await?;
+        // Before anything else: a membership row left for an id that is not
+        // a user is neither confirmed nor promoted, and a full group does not
+        // answer for an unknown user.
+        lock_member_user(&mut tx, user_id).await?;
         let current: Option<String> = sqlx::query_scalar(
             "SELECT state FROM group_relationship WHERE group_id = $1 \
              AND kind = 'member' AND target_type = 'user' AND target_id = $2",
@@ -824,6 +831,7 @@ impl GroupSeed {
         .await
         .context("create group stats")?;
         if let Some(user) = self.member {
+            lock_member_user(tx, user).await?;
             let id = insert_member(tx, group_id, user, Some(user), MemberState::Active).await?;
             for role in &self.roles {
                 sqlx::query(
@@ -840,6 +848,26 @@ impl GroupSeed {
     }
 }
 
+/// Refuse `user_id` as a member unless it is a user, and hold its row until
+/// the transaction commits. Every write of a member relationship calls this
+/// first, in its own transaction.
+async fn lock_member_user(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+    // A member is a user: `target_id` has no foreign key, and a membership
+    // naming no user would count toward `max_members` with no user deletion
+    // ever to remove it. Hold the user's row until this commits, so deleting the user
+    // waits for the membership and its trigger then removes it with the user.
+    let user: Option<i32> = sqlx::query_scalar("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("lock member user")?;
+    if user.is_none() {
+        return Err(GroupError::NoUser(user_id).into());
+    }
+    Ok(())
+}
+
+/// Write a member relationship. The caller has called [`lock_member_user`].
 async fn insert_member(
     tx: &mut Transaction<'_, Postgres>,
     group_id: Uuid,
@@ -847,13 +875,6 @@ async fn insert_member(
     owner: Option<Uuid>,
     state: MemberState,
 ) -> Result<Uuid> {
-    // Hold the user's row until this commits, so deleting the user waits for
-    // the membership and its trigger then removes it with the user.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await
-        .context("lock member user")?;
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO group_relationship \

@@ -21,6 +21,12 @@
 //! Written before the rule source, and not edited by the steps that
 //! implement it.
 //!
+//! Unfrozen once, approved by the repository owner on 2026-12-02 for
+//! "[B423] Group members must be real users; agreement leftover check covers
+//! the matrix", for exactly two edits: the leftover test's member is a real
+//! user, and the matrix's cleanup reports its failures and checks that no row
+//! the matrix created is left behind.
+//!
 //! Requires Postgres + Redis (the shared `TestApp`).
 
 mod common;
@@ -225,40 +231,96 @@ fn group_rule_check_and_predicate_agree() {
         let priv_t = format!("b298priv{sfx}");
         let club_t = format!("b298club{sfx}");
 
-        // Cleanup first, so a failing assert still leaves nothing behind.
+        // Cleanup first, so a failing assert still leaves nothing behind. It
+        // runs after the users' own cleanups, reports every deletion that
+        // failed, and then checks that no row the matrix made is left: its
+        // items (by marker and by id), its types, the groups' relationships,
+        // membership roles and stats, and its users.
+        let made = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Uuid>::new()));
         {
             let db = app.db.clone();
-            let (marker, types) = (
+            let (marker, types, made) = (
                 marker.clone(),
                 vec![doc.clone(), pub_t.clone(), priv_t.clone(), club_t.clone()],
+                made.clone(),
             );
             let groups = app.state.groups().clone();
             defer_cleanup(move || async move {
+                let mut failed: Vec<String> = Vec::new();
                 let like = format!("%{marker}%");
                 let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE title LIKE $1")
                     .bind(&like)
                     .fetch_all(&db)
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_else(|e| {
+                        failed.push(format!("find items: {e}"));
+                        Vec::new()
+                    });
                 for t in &types[1..] {
-                    let _ = groups.delete_type(t).await;
+                    if let Err(e) = groups.delete_type(t).await {
+                        failed.push(format!("delete group type {t}: {e:#}"));
+                    }
                 }
-                sqlx::query(
+                if let Err(e) = sqlx::query(
                     "DELETE FROM group_relationship WHERE group_id = ANY($1) \
                      OR (target_type = 'item' AND target_id = ANY($1))",
                 )
                 .bind(&ids)
                 .execute(&db)
                 .await
-                .ok();
-                sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                {
+                    failed.push(format!("delete relationships: {e}"));
+                }
+                if let Err(e) = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
                     .bind(&ids)
                     .execute(&db)
                     .await
-                    .ok();
-                for t in &types {
-                    let _ = ItemType::delete(&db, t).await;
+                {
+                    failed.push(format!("delete items: {e}"));
                 }
+                for t in &types {
+                    if let Err(e) = ItemType::delete(&db, t).await {
+                        failed.push(format!("delete item type {t}: {e:#}"));
+                    }
+                }
+
+                // Nothing the matrix made is left behind.
+                let mut made: Vec<Uuid> = made.lock().unwrap().clone();
+                made.extend(&ids);
+                let left: Result<Vec<(String, i64)>, sqlx::Error> = sqlx::query_as(
+                    "SELECT 'item', COUNT(*) FROM item \
+                       WHERE title LIKE $1 OR id = ANY($2) OR type = ANY($3) \
+                     UNION ALL SELECT 'item_type', COUNT(*) FROM item_type WHERE type = ANY($3) \
+                     UNION ALL SELECT 'group_type', COUNT(*) FROM group_type \
+                       WHERE machine_name = ANY($3) \
+                     UNION ALL SELECT 'group_relationship', COUNT(*) FROM group_relationship \
+                       WHERE group_id = ANY($2) OR target_id = ANY($2) \
+                     UNION ALL SELECT 'group_membership_role', COUNT(*) \
+                       FROM group_membership_role r \
+                       JOIN group_relationship gr ON gr.id = r.relationship_id \
+                       WHERE gr.group_id = ANY($2) OR gr.target_id = ANY($2) \
+                     UNION ALL SELECT 'group_stats', COUNT(*) FROM group_stats \
+                       WHERE group_id = ANY($2) \
+                     UNION ALL SELECT 'users', COUNT(*) FROM users WHERE id = ANY($2)",
+                )
+                .bind(&like)
+                .bind(&made)
+                .bind(&types)
+                .fetch_all(&db)
+                .await;
+                match left {
+                    Ok(rows) => failed.extend(
+                        rows.into_iter()
+                            .filter(|(_, n)| *n > 0)
+                            .map(|(table, n)| format!("{n} {table} rows left behind")),
+                    ),
+                    Err(e) => failed.push(format!("count leftovers: {e}")),
+                }
+                assert!(
+                    failed.is_empty(),
+                    "the matrix's cleanup failed:\n{}",
+                    failed.join("\n")
+                );
             });
         }
 
@@ -409,6 +471,13 @@ fn group_rule_check_and_predicate_agree() {
 
         // Groups, created by someone outside the matrix.
         let creator = UserContext::administrator(real_user(app).await, vec![]);
+        made.lock().unwrap().extend([
+            outsider.id,
+            insider.id,
+            individual.id,
+            pending.id,
+            creator.id,
+        ]);
         let groups = app.state.groups();
         let ga = groups
             .create_group(&pub_t, &format!("{marker} group A"), 1, &creator)
@@ -465,6 +534,7 @@ fn group_rule_check_and_predicate_agree() {
             ("i11 B published by individual", i11),
         ];
         let all_ids: Vec<Uuid> = items.iter().map(|(_, id)| *id).collect();
+        made.lock().unwrap().extend(&all_ids);
 
         // Memberships.
         for g in [ga, gb, gc] {
@@ -619,7 +689,7 @@ fn group_agreement_fixture_leaves_nothing() {
             .await
             .expect("create group")
             .id;
-        let member = Uuid::now_v7();
+        let member = real_user(app).await;
         groups
             .add_member(g, member, MemberState::Active)
             .await
