@@ -843,8 +843,24 @@ impl ThemeEngine {
         })
     }
 
+    /// Register `theme_name()` on `tera`, answering `name`.
+    fn register_theme_name(tera: &mut Tera, name: &str) {
+        let name = tera::Value::String(name.to_string());
+        tera.register_function(
+            "theme_name",
+            move |_: &std::collections::HashMap<String, tera::Value>| Ok(name.clone()),
+        );
+    }
+
     /// Register custom Tera filters.
     fn register_filters(tera: &mut Tera, locale: Option<Arc<LocaleService>>) {
+        // `theme_name()`: the machine name of the theme whose template set is
+        // rendering, `stock` here. [`Self::with_themes`] registers it again
+        // on each theme's set with that theme's name, so `base.html` links
+        // the stock look (`theme.css`) only for the stock theme
+        // (docs/design/themes.md, "Stock CSS split").
+        Self::register_theme_name(tera, super::registry::STOCK);
+
         // `asset_version()`: the string a template appends to a kernel
         // stylesheet's URL (`?v=...`), so a release that changes the file is
         // fetched afresh rather than served from a day-old cache. The kernel
@@ -1248,7 +1264,10 @@ impl ThemeEngine {
             let mut dirs = base_dirs.to_vec();
             dirs.push(templates);
             match Self::build_tera(&dirs, locale.clone()) {
-                Ok(tera) => self.themes.push((info, tera)),
+                Ok(mut tera) => {
+                    Self::register_theme_name(&mut tera, &info.machine_name);
+                    self.themes.push((info, tera));
+                }
                 Err(e) => {
                     tracing::error!(
                         theme = %info.machine_name,
@@ -2867,5 +2886,231 @@ mod tests {
             "data": { "text": "This is <b>bold</b> and <i>italic</i>." }
         }]));
         assert_eq!(html, "<p>This is <b>bold</b> and <i>italic</i>.</p>");
+    }
+
+    /// The stock templates directory.
+    fn stock_templates() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates")
+    }
+
+    /// Every `style=` attribute in `files`, as `path:line`: the attribute
+    /// name `style` (any case) after whitespace, then optional spaces and `=`.
+    /// A Tera comment or prose that only mentions inline styles does not
+    /// match. A file that cannot be read fails the caller.
+    fn inline_style_attributes(files: &[std::path::PathBuf]) -> Vec<String> {
+        let attribute = regex::Regex::new(r"(?i)\sstyle\s*=").expect("the pattern compiles");
+        let mut found = Vec::new();
+        for path in files {
+            let bytes = std::fs::read(path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            let text = String::from_utf8_lossy(&bytes);
+            // Matched across the whole file, so an attribute alone on a
+            // continuation line, or after a line break, is still found.
+            for m in attribute.find_iter(&text) {
+                let line = text[..m.start() + 1].matches('\n').count() + 1;
+                found.push(format!("{}:{line}", path.display()));
+            }
+        }
+        found
+    }
+
+    /// The public user templates (every file under `templates/user/`) and
+    /// the comment thread.
+    fn public_user_templates() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let entries = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+            for entry in entries {
+                let path = entry
+                    .unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()))
+                    .path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let templates = stock_templates();
+        let mut files = Vec::new();
+        walk(&templates.join("user"), &mut files);
+        files.push(templates.join("elements/comments.html"));
+        files
+    }
+
+    /// BG27a: no public user template and not the comment thread carries an
+    /// inline `style=`. Their look comes from classes in `static/css/base.css`
+    /// driven by custom properties, so a theme restyles them; an inline value
+    /// (`color: #777`, a computed indent) ignores every theme and failed
+    /// contrast. A script shows and hides with the `hidden` attribute.
+    #[test]
+    fn no_public_user_template_or_comment_thread_has_an_inline_style() {
+        let files = public_user_templates();
+        assert!(
+            files.len() >= 14,
+            "the user templates are not where this test looks: {files:?}"
+        );
+        let found = inline_style_attributes(&files);
+        assert!(
+            found.is_empty(),
+            "an inline style= attribute in a public user template or the comment \
+             thread; use a class in static/css/base.css (docs/design/themes.md, \
+             \"Stock CSS split\"), and the hidden attribute for what a script \
+             shows:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The scan behind that guard finds an attribute in any case, on a line
+    /// of its own and with spaces around `=`, and skips prose about styles.
+    #[test]
+    fn the_inline_style_scan_finds_every_form_of_the_attribute() {
+        let dir =
+            std::env::temp_dir().join(format!("bg27a_style_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("probe.html");
+        std::fs::write(
+            &file,
+            "{# no inline style here #}\n<p style=\"x\">\n<div\n    STYLE = \"y\">\n<a data-style=\"z\">\n",
+        )
+        .unwrap();
+        let found = inline_style_attributes(std::slice::from_ref(&file));
+        std::fs::remove_dir_all(&dir).ok();
+        let lines: Vec<&str> = found.iter().map(|f| f.rsplit(':').next().unwrap()).collect();
+        assert_eq!(lines, vec!["2", "4"], "{found:?}");
+    }
+
+    /// The comment thread with one comment at each depth in `depths`.
+    fn render_comment_thread(depths: &[i16]) -> String {
+        let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        let comments: Vec<serde_json::Value> = depths
+            .iter()
+            .map(|depth| {
+                serde_json::json!({
+                    "id": format!("c{depth}"),
+                    "depth": depth,
+                    "created": 1_764_000_000,
+                    "author_name": "Ada",
+                    "author_url": "",
+                    "subject": "",
+                    "body_html": "<p>Hi</p>",
+                    "can_edit": false,
+                    "can_delete": false,
+                })
+            })
+            .collect();
+        let mut ctx = tera::Context::new();
+        ctx.insert("comments", &comments);
+        ctx.insert("total", &comments.len());
+        ctx.insert("comment_outcome", "");
+        ctx.insert("can_reply", &false);
+        ctx.insert("can_comment", &false);
+        ctx.insert("comments_open", &true);
+        ctx.insert("user_logged_in", &true);
+        ctx.insert("item_id", "i1");
+        ctx.insert("language_prefix", "");
+        ctx.insert("comment_page", &1);
+        ctx.insert("comment_pages", &1);
+        ctx.insert("current_path", "/item/i1");
+        ctx.insert("comment_form", "");
+        engine
+            .tera()
+            .render("elements/comments.html", &ctx)
+            .expect("the comment thread renders")
+    }
+
+    /// The `class` attribute of the comment with id `c{depth}`.
+    fn comment_class(html: &str, depth: i16) -> String {
+        let marker = format!("id=\"comment-c{depth}\"");
+        let at = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("no comment at depth {depth}: {html}"));
+        let open = html[..at].rfind("<article").expect("the comment's article");
+        let tag = &html[open..at];
+        let start = tag.find("class=\"").expect("a class attribute") + 7;
+        let end = start + tag[start..].find('"').expect("a closing quote");
+        tag[start..end].to_string()
+    }
+
+    /// BG27a: each comment carries its depth as a class
+    /// (`comment--depth-0` to `comment--depth-6`), which `base.css` indents,
+    /// not an inline margin. Beyond depth 6 the reply also carries
+    /// `comment--deep`, which holds the indent at depth 6.
+    #[test]
+    fn the_comment_depth_class_renders_for_depths_zero_to_six() {
+        let html = render_comment_thread(&[0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        for depth in 0..=6 {
+            let class = comment_class(&html, depth);
+            assert_eq!(
+                class,
+                format!("comment comment--depth-{depth}"),
+                "depth {depth}"
+            );
+        }
+        for depth in [7, 9] {
+            assert_eq!(
+                comment_class(&html, depth),
+                format!("comment comment--depth-{depth} comment--deep"),
+                "depth {depth} is capped"
+            );
+        }
+        assert!(!html.contains("margin-left"), "no inline indent: {html}");
+
+        let css = std::fs::read_to_string(stock_templates().join("../static/css/base.css"))
+            .expect("read base.css");
+        for depth in 1..=6 {
+            let rem = depth * 2;
+            assert!(
+                css.contains(&format!(".comment--depth-{depth}"))
+                    && css.contains(&format!("margin-inline-start: {rem}rem")),
+                "base.css indents depth {depth} by {rem}rem"
+            );
+        }
+        assert!(css.contains(".comment--deep"), "base.css caps the indent");
+    }
+
+    /// BG27a: `base.html` links the stock look (`theme.css`) only when the
+    /// stock theme renders; a theme that keeps the stock `base.html` gets
+    /// `base.css` without it.
+    #[test]
+    fn theme_css_is_linked_only_by_the_stock_theme() {
+        let themes_root = std::env::temp_dir().join(format!(
+            "bg27a_themes_{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        let dir = themes_root.join("plainer");
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let info = super::super::registry::ThemeInfo {
+            machine_name: "plainer".into(),
+            name: "Plainer".into(),
+            description: String::new(),
+            screenshot: None,
+            dir: Some(dir.clone()),
+        };
+        let stock = stock_templates();
+        let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+            .unwrap()
+            .with_themes(vec![info], std::slice::from_ref(&stock), None);
+
+        let mut ctx = tera::Context::new();
+        ctx.insert("messages", &Vec::<String>::new());
+        ctx.insert("content", "");
+        let render = |engine: &ThemeEngine| engine.tera().render("base.html", &ctx).unwrap();
+
+        let stock_html = render(&engine);
+        assert!(stock_html.contains("/static/css/base.css?v="), "{stock_html}");
+        assert!(stock_html.contains("/static/css/theme.css"), "{stock_html}");
+
+        engine.set_active(ActiveThemes {
+            default: "plainer".into(),
+            admin: "stock".into(),
+        });
+        let theme_html = render(&engine);
+        std::fs::remove_dir_all(&themes_root).ok();
+        assert!(theme_html.contains("/static/css/base.css?v="), "{theme_html}");
+        assert!(
+            !theme_html.contains("/static/css/theme.css"),
+            "a non-stock theme does not get the stock look: {theme_html}"
+        );
     }
 }

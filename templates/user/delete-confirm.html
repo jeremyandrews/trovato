@@ -3,11 +3,11 @@
 {% block title %}{{ t(s="Delete my account") }}{% endblock %}
 
 {% block content %}
-<div style="max-width: 560px; margin: 60px auto; padding: 2rem;">
-    <h1 style="margin-bottom: 1rem;">{{ t(s="Delete {name}?", name=username) }}</h1>
+<div class="account-page account-page--delete">
+    <h1 class="account-page__title account-page__title--snug">{{ t(s="Delete {name}?", name=username) }}</h1>
 
     {% if last_admin %}
-    <div style="background: #fee; border: 1px solid #c00; padding: 1rem; margin-bottom: 1rem; border-radius: 4px;">
+    <div class="notice notice--error notice--spaced">
         <strong>{{ t(s="This cannot be done.") }}</strong> {{ t(s="You are the only active administrator.") }}
         {{ t(s="Make somebody else an administrator first, or the site would be left with nobody who can administer it.") }}
     </div>
@@ -16,7 +16,7 @@
 
     <p>{{ t(s="This is not reversible.") }} {{ t(s="Here is exactly what happens.") }}</p>
 
-    <h2 style="margin-top: 1.5rem; font-size: 1.1rem;">{{ t(s="Deleted") }}</h2>
+    <h2 class="account-page__section--small">{{ t(s="Deleted") }}</h2>
     <ul>
         <li>{{ t(s="Your account, including your username and the email address {email}.", email=email) }}</li>
         <li>{{ t(s="Your password and any passkeys.") }}</li>
@@ -24,16 +24,16 @@
         <li>{{ t(s="Every signed-in session, on every device, including this one.") }}</li>
     </ul>
 
-    <h2 style="margin-top: 1.5rem; font-size: 1.1rem;">{{ t(s="Kept, but no longer yours") }}</h2>
+    <h2 class="account-page__section--small">{{ t(s="Kept, but no longer yours") }}</h2>
     <ul>
         <li>{{ t(s="{count} item you wrote.", plural="{count} items you wrote.", count=items) }}</li>
         <li>{{ t(s="{count} comment you wrote.", plural="{count} comments you wrote.", count=comments) }}</li>
     </ul>
     <p>{{ t(s="They stay on the site, attributed to Anonymous.") }}</p>
-    <p style="color: #555;">{{ t(s="They are not deleted because other people took part in those conversations, and removing one side of a discussion damages everyone else's record of it.") }}
+    <p class="text-muted">{{ t(s="They are not deleted because other people took part in those conversations, and removing one side of a discussion damages everyone else's record of it.") }}
     {{ t(s="If you want a specific item or comment gone, delete it before deleting your account.") }}</p>
 
-    <h2 style="margin-top: 1.5rem; font-size: 1.1rem;">{{ t(s="Before you go") }}</h2>
+    <h2 class="account-page__section--small">{{ t(s="Before you go") }}</h2>
     <p>{{ t(s="If you want a copy of your data, download it first: after this you cannot.") }}
     <a href="/user/data-export">{{ t(s="Download a copy of your data") }}</a></p>
     <p>{{ t(s="A confirmation goes to {email}.", email=email) }}</p>

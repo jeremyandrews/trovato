@@ -1,6 +1,24 @@
+/* ═══════════════════════════════════════════════════════════════
+   The kernel component sheet.
+
+   Linked by templates/base.html for every theme, before the theme's own
+   sheet. It holds the components every theme shares: messages, buttons,
+   tables, comments, the pager, gather chrome and lists, form inputs, the
+   login card and the account pages. Every colour, radius, shadow and
+   timing it uses is a custom property declared in the :root block below,
+   whose values are the defaults a theme replaces in its own :root. The
+   stock theme's static/css/theme.css sets its palette there, so the stock
+   look is unchanged. Nothing here is stock decoration, and no rule here
+   takes the underline off links in running text.
+
+   See docs/design/themes.md, "Stock CSS split".
+   ═══════════════════════════════════════════════════════════════ */
+
 :root {
     --primary: #2563eb;
     --primary-dark: #1d4ed8;
+    --primary-light: #dbeafe;
+    --primary-50: #eff6ff;
     --danger: #dc2626;
     --success: #16a34a;
     --warning: #d97706;
@@ -8,9 +26,59 @@
     --gray-100: #f3f4f6;
     --gray-200: #e5e7eb;
     --gray-300: #d1d5db;
+    --gray-400: #9ca3af;
     --gray-500: #6b7280;
+    --gray-600: #4b5563;
     --gray-700: #374151;
+    --gray-800: #1f2937;
     --gray-900: #111827;
+
+    /* Surfaces and the text on fills. */
+    --surface: white;
+    --on-primary: white;
+    --on-hero: white;
+    --on-hero-muted: rgba(255, 255, 255, 0.6);
+    --gradient-primary: linear-gradient(var(--primary), var(--primary));
+    --gradient-hero: linear-gradient(var(--gray-900), var(--gray-900));
+
+    /* Account pages: text, notices and table rules. */
+    --text-muted: #555;
+    --text-note: #666;
+    --text-faint: #777;
+    --text-fainter: #888;
+    --ink-ok: #060;
+    --ink-error: #a00;
+    --ink-warn: #a60;
+    --notice-error-bg: #fee;
+    --notice-error-border: #c00;
+    --notice-ok-bg: #efe;
+    --notice-ok-border: #0a0;
+    --notice-warn-bg: #ffd;
+    --notice-warn-border: #cc0;
+    --message-error-bg: #fef2f2;
+    --message-error-border: #fecaca;
+    --message-ok-bg: #f0fdf4;
+    --message-ok-border: #bbf7d0;
+    --message-warn-bg: #fffbeb;
+    --message-warn-border: #fde68a;
+    --rule: #eee;
+    --rule-strong: #ddd;
+
+    /* Shape and motion. */
+    --radius-sm: 0.375rem;
+    --radius: 0.5rem;
+    --radius-lg: 0.75rem;
+    --radius-xl: 1rem;
+    --radius-2xl: 1.5rem;
+    --radius-full: 9999px;
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.03);
+    --shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.06), 0 2px 4px -2px rgba(0, 0, 0, 0.04);
+    --shadow-lg: 0 20px 30px -8px rgba(0, 0, 0, 0.1), 0 8px 12px -6px rgba(0, 0, 0, 0.04);
+    --shadow-table: 0 1px 3px rgba(0, 0, 0, 0.1);
+    --shadow-glow: 0 0 0 transparent;
+    --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+    --transition: 200ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 * {
@@ -28,11 +96,6 @@ body {
 
 a {
     color: var(--primary);
-    text-decoration: none;
-}
-
-a:hover {
-    text-decoration: underline;
 }
 
 .container {
@@ -53,22 +116,22 @@ a:hover {
 }
 
 .message--error {
-    background: #fef2f2;
+    background: var(--message-error-bg);
     color: var(--danger);
-    border: 1px solid #fecaca;
+    border: 1px solid var(--message-error-border);
 }
 
 .message--success,
 .message--status {
-    background: #f0fdf4;
+    background: var(--message-ok-bg);
     color: var(--success);
-    border: 1px solid #bbf7d0;
+    border: 1px solid var(--message-ok-border);
 }
 
 .message--warning {
-    background: #fffbeb;
+    background: var(--message-warn-bg);
     color: var(--warning);
-    border: 1px solid #fde68a;
+    border: 1px solid var(--message-warn-border);
 }
 
 /* Buttons */
@@ -86,7 +149,7 @@ a:hover {
 
 .button--primary {
     background: var(--primary);
-    color: white;
+    color: var(--on-primary);
 }
 
 .button--primary:hover {
@@ -105,7 +168,7 @@ a:hover {
 
 .button--danger {
     background: var(--danger);
-    color: white;
+    color: var(--on-primary);
 }
 
 .button-link {
@@ -126,10 +189,10 @@ a:hover {
 .table {
     width: 100%;
     border-collapse: collapse;
-    background: white;
+    background: var(--surface);
     border-radius: 0.5rem;
     overflow: hidden;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    box-shadow: var(--shadow-table);
 }
 
 .table th,
@@ -276,9 +339,851 @@ a:hover {
     height: auto;
     padding: 0.75rem 1.5rem;
     background: var(--gray-900);
-    color: white;
+    color: var(--on-primary);
     font-size: 1rem;
     font-weight: 600;
     text-decoration: none;
     z-index: 10000;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   GATHER QUERY CHROME
+   ═══════════════════════════════════════════════════════════════ */
+.gather-query {
+    margin-bottom: 2rem;
+}
+
+.gather-query__title {
+    font-size: 1.75rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    margin: 0 0 0.375rem 0;
+    color: var(--gray-900);
+}
+
+.gather-query__description {
+    color: var(--gray-500);
+    font-size: 0.9375rem;
+    margin: 0 0 1.5rem 0;
+    line-height: 1.6;
+}
+
+/* ─── Exposed filters ───────────────────────────────────────── */
+.gather-exposed-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: flex-end;
+    margin-bottom: 1.75rem;
+    padding: 1.25rem 1.5rem;
+    background: var(--surface);
+    border: 1px solid var(--gray-200);
+    border-radius: var(--radius-2xl);
+    box-shadow: var(--shadow-xs);
+}
+
+/* The form pipeline draws the form (routes::gather::exposed_filter_form). */
+.gather-exposed-filters .form-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+}
+
+.gather-exposed-filters label {
+    font-size: 0.6875rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--gray-500);
+}
+
+.gather-exposed-filters .form-select,
+.gather-exposed-filters .form-text {
+    padding: 0.5rem 0.875rem;
+    font-size: 0.875rem;
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius);
+    transition: all var(--transition-fast);
+    background: var(--gray-50);
+    color: var(--gray-800);
+    font-family: inherit;
+}
+
+.gather-exposed-filters .form-select:focus,
+.gather-exposed-filters .form-text:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-light);
+    background: var(--surface);
+}
+
+.gather-exposed-filters .form-actions {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.gather-exposed-filters .form-submit,
+.gather-exposed-filters .btn,
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.5rem 1.25rem;
+    background: var(--gradient-primary);
+    color: var(--on-primary);
+    border: none;
+    border-radius: var(--radius-full);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+    text-decoration: none;
+    box-shadow: var(--shadow-xs);
+    font-family: inherit;
+}
+
+.gather-exposed-filters .form-submit:hover,
+.gather-exposed-filters .btn:hover,
+.btn:hover {
+    opacity: 0.9;
+    box-shadow: var(--shadow-sm), var(--shadow-glow);
+    transform: translateY(-1px);
+}
+
+.gather-exposed-filters .btn--secondary,
+.btn--secondary {
+    background: var(--gray-100);
+    color: var(--gray-600);
+    box-shadow: none;
+}
+
+.gather-exposed-filters .btn--secondary:hover,
+.btn--secondary:hover {
+    background: var(--gray-200);
+    box-shadow: none;
+    transform: none;
+    opacity: 1;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   PAGER
+   ═══════════════════════════════════════════════════════════════ */
+.pager {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    margin-top: 2.5rem;
+    padding-top: 2rem;
+    border-top: 2px solid var(--gray-100);
+}
+
+.pager a, .pager span {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 2.5rem;
+    height: 2.5rem;
+    padding: 0 0.625rem;
+    border-radius: var(--radius-full);
+    font-size: 0.875rem;
+    font-weight: 500;
+    text-decoration: none;
+    transition: all var(--transition-fast);
+}
+
+.pager a {
+    color: var(--gray-600);
+    background: var(--surface);
+    border: 1.5px solid var(--gray-200);
+}
+
+.pager a:hover {
+    background: var(--primary-50);
+    border-color: var(--primary);
+    color: var(--primary);
+    text-decoration: none;
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-xs);
+}
+
+.pager .pager__current {
+    background: var(--gradient-primary);
+    color: var(--on-primary);
+    border: none;
+    font-weight: 700;
+    box-shadow: var(--shadow-sm), var(--shadow-glow);
+}
+
+.pager__count {
+    color: var(--gray-400);
+    font-size: 0.8125rem;
+    margin-left: 0.5rem;
+}
+
+/* Pager — list-based variant used by gather templates */
+.pager__items {
+    display: flex;
+    gap: 0.375rem;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    justify-content: center;
+}
+
+.pager__item--active span {
+    background: var(--gradient-primary);
+    color: var(--on-primary);
+    border: none;
+    font-weight: 700;
+    box-shadow: var(--shadow-sm), var(--shadow-glow);
+}
+
+.pager__ellipsis {
+    border: none !important;
+    background: none !important;
+}
+
+/* ─── Gather list / row fallback styles ─────────────────────── */
+.gather-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.gather-list__item {
+    padding: 1.25rem;
+    border-bottom: 1px solid var(--gray-100);
+    transition: background var(--transition-fast);
+}
+
+.gather-list__item:last-child {
+    border-bottom: none;
+}
+
+.gather-list__item:hover {
+    background: var(--gray-50);
+}
+
+.gather-row__title {
+    margin: 0 0 0.25rem 0;
+    font-size: 1.125rem;
+    font-weight: 600;
+}
+
+.gather-row__title a {
+    color: var(--gray-900);
+    text-decoration: none;
+    transition: color var(--transition-fast);
+}
+
+.gather-row__title a:hover {
+    color: var(--primary);
+}
+
+.gather-row__date {
+    font-size: 0.8125rem;
+    color: var(--gray-400);
+}
+
+.gather-row__summary {
+    margin: 0.5rem 0 0 0;
+    color: var(--gray-600);
+    line-height: 1.65;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   LOGIN PAGE
+   ═══════════════════════════════════════════════════════════════ */
+.login-page {
+    display: flex;
+    justify-content: center;
+    padding: 2rem 1rem 4rem;
+}
+
+.login-card {
+    width: 100%;
+    max-width: 420px;
+    background: var(--surface);
+    border: 1px solid var(--gray-200);
+    border-radius: var(--radius-2xl);
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+}
+
+.login-card__header {
+    background: var(--gradient-hero);
+    padding: 2.5rem 2.5rem 2rem;
+    text-align: center;
+    position: relative;
+    overflow: hidden;
+}
+
+.login-card__title {
+    color: var(--on-hero);
+    font-size: 1.75rem;
+    font-weight: 800;
+    margin: 0 0 0.25rem;
+    position: relative;
+}
+
+.login-card__subtitle {
+    color: var(--on-hero-muted);
+    font-size: 0.9375rem;
+    margin: 0;
+    position: relative;
+}
+
+.login-form {
+    padding: 2rem 2.5rem;
+}
+
+/* The login form on the access-denied page a visitor who is not signed in is
+   shown (templates/error.html). */
+.error-page__login {
+    max-width: 24rem;
+    margin: 1.5rem 0;
+    padding: 0;
+}
+
+.login-form__field {
+    margin-bottom: 1.25rem;
+}
+
+.login-form__label {
+    display: block;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--gray-700);
+    margin-bottom: 0.375rem;
+}
+
+.login-form__input {
+    width: 100%;
+    padding: 0.75rem 1rem;
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius-lg);
+    font-size: 0.9375rem;
+    font-family: inherit;
+    color: var(--gray-800);
+    background: var(--gray-50);
+    transition: all var(--transition-fast);
+}
+
+.login-form__input:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-light);
+    background: var(--surface);
+}
+
+.login-form__input::placeholder {
+    color: var(--gray-400);
+}
+
+.login-form__options {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1.5rem;
+    font-size: 0.875rem;
+}
+
+.login-form__remember {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--gray-600);
+    cursor: pointer;
+}
+
+.login-form__forgot {
+    color: var(--primary);
+    font-weight: 500;
+    font-size: 0.8125rem;
+}
+
+.login-form__submit {
+    width: 100%;
+    padding: 0.875rem;
+    background: var(--gradient-primary);
+    color: var(--on-primary);
+    border: none;
+    border-radius: var(--radius-full);
+    font-size: 1rem;
+    font-weight: 700;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all var(--transition);
+    box-shadow: var(--shadow-sm);
+}
+
+.login-form__submit:hover {
+    opacity: 0.9;
+    transform: translateY(-1px);
+    box-shadow: var(--shadow), var(--shadow-glow);
+}
+
+.login-card__footer {
+    text-align: center;
+    padding: 1.25rem 2.5rem 2rem;
+    color: var(--gray-500);
+    font-size: 0.875rem;
+    border-top: 1px solid var(--gray-100);
+}
+
+.login-card__footer a {
+    font-weight: 600;
+}
+/* ═══════════════════════════════════════════════════════════════
+   COMMENTS
+   ═══════════════════════════════════════════════════════════════ */
+.comments {
+    margin-top: 3rem;
+    padding-top: 2.5rem;
+    border-top: 2px solid var(--gray-100);
+}
+
+.comments__title {
+    font-size: 1.5rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    margin-bottom: 1.5rem;
+}
+
+.comments__list {
+    margin-bottom: 2rem;
+}
+
+.comments__empty {
+    color: var(--gray-400);
+    font-style: italic;
+    padding: 2rem;
+    text-align: center;
+    background: var(--surface);
+    border: 2px dashed var(--gray-200);
+    border-radius: var(--radius-2xl);
+}
+
+.comment {
+    padding: 1.25rem 1.5rem;
+    margin-bottom: 1rem;
+    background: var(--surface);
+    border-radius: var(--radius-xl);
+    border-left: 3px solid var(--gray-200);
+    box-shadow: var(--shadow-xs);
+    transition: box-shadow var(--transition-fast);
+}
+
+.comment:hover {
+    box-shadow: var(--shadow-sm);
+}
+
+.comment--depth-0 {
+    border-left-color: var(--primary);
+}
+
+.comment__header {
+    display: flex;
+    gap: 1rem;
+    align-items: baseline;
+    margin-bottom: 0.75rem;
+}
+
+.comment__author {
+    font-weight: 700;
+    color: var(--gray-900);
+    font-size: 0.9375rem;
+}
+
+.comment__date {
+    font-size: 0.8125rem;
+    color: var(--gray-400);
+}
+
+.comment__body {
+    color: var(--gray-700);
+    line-height: 1.7;
+}
+
+.comment__body p {
+    margin: 0 0 0.75rem 0;
+}
+
+.comment__body p:last-child {
+    margin-bottom: 0;
+}
+
+.comment__footer {
+    margin-top: 0.75rem;
+}
+
+.comment__links {
+    display: flex;
+    gap: 1rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.comment__reply-link,
+.comment__edit-link,
+.comment__delete-link {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--primary);
+    text-decoration: none;
+    transition: color var(--transition-fast);
+}
+
+.comment__reply-link:hover,
+.comment__edit-link:hover,
+.comment__delete-link:hover {
+    color: var(--primary-dark);
+}
+
+.comment-form-wrapper {
+    background: var(--surface);
+    padding: 1.75rem;
+    border-radius: var(--radius-2xl);
+    margin-top: 2rem;
+    border: 1px solid var(--gray-200);
+    box-shadow: var(--shadow-xs);
+}
+
+.comment-form__title {
+    font-size: 1.125rem;
+    font-weight: 700;
+    margin-bottom: 1rem;
+}
+
+.comment-form .form-group {
+    margin-bottom: 1rem;
+}
+
+.comment-form textarea {
+    width: 100%;
+    padding: 0.75rem 1rem;
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius);
+    font-family: inherit;
+    font-size: 0.9375rem;
+    resize: vertical;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.comment-form textarea:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-light);
+}
+
+.replying-indicator {
+    font-size: 0.875rem;
+    color: var(--gray-500);
+}
+
+.cancel-reply {
+    background: none;
+    border: none;
+    color: var(--primary);
+    cursor: pointer;
+    font-size: 0.875rem;
+    padding: 0;
+    margin-left: 0.5rem;
+    font-weight: 600;
+}
+
+.cancel-reply:hover {
+    color: var(--primary-dark);
+}
+
+.comments__login-prompt {
+    background: var(--surface);
+    padding: 2rem;
+    border-radius: var(--radius-2xl);
+    text-align: center;
+    color: var(--gray-500);
+    border: 1px solid var(--gray-200);
+    box-shadow: var(--shadow-xs);
+}
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    border: 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   EMPTY STATE
+   ═══════════════════════════════════════════════════════════════ */
+.gather-empty {
+    text-align: center;
+    color: var(--gray-400);
+    font-size: 1rem;
+    padding: 3rem 1rem;
+    background: var(--surface);
+    border: 2px dashed var(--gray-200);
+    border-radius: var(--radius-2xl);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   FORM INPUTS (global)
+   ═══════════════════════════════════════════════════════════════ */
+form input[type="text"],
+form input[type="password"],
+form input[type="email"],
+form input[type="search"],
+form textarea,
+form select {
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius);
+    padding: 0.5rem 0.875rem;
+    font-size: 0.875rem;
+    font-family: inherit;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+    background: var(--surface);
+    color: var(--gray-800);
+}
+
+form input[type="text"]:focus,
+form input[type="password"]:focus,
+form input[type="email"]:focus,
+form input[type="search"]:focus,
+form textarea:focus,
+form select:focus {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px var(--primary-light);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   COMMENT DEPTH
+   A reply indents 2rem per level from the start edge (the right, in a
+   right to left language), up to depth 6; a deeper reply also carries
+   comment--deep and stays at the depth 6 indent, so a long thread keeps
+   room for its text on a phone.
+   ═══════════════════════════════════════════════════════════════ */
+.comment--depth-1 { margin-inline-start: 2rem; }
+.comment--depth-2 { margin-inline-start: 4rem; }
+.comment--depth-3 { margin-inline-start: 6rem; }
+.comment--depth-4 { margin-inline-start: 8rem; }
+.comment--depth-5 { margin-inline-start: 10rem; }
+.comment--depth-6,
+.comment--deep { margin-inline-start: 12rem; }
+
+/* ═══════════════════════════════════════════════════════════════
+   LOGIN CARD: the passkey block (templates/user/login.html)
+   ═══════════════════════════════════════════════════════════════ */
+.login-card__passkey {
+    margin-top: 1rem;
+}
+
+.login-card__passkey-message {
+    margin-top: 0.75rem;
+}
+
+.login-card__passkey-note {
+    margin-top: 1rem;
+    color: var(--text-faint);
+    font-size: 0.9em;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   ACCOUNT PAGES (templates/user/*.html)
+   One centred column; the modifier sets its width.
+   ═══════════════════════════════════════════════════════════════ */
+.account-page {
+    max-width: 45rem;
+    margin: 3.75rem auto;
+    padding: 2rem;
+}
+
+.account-page--register {
+    max-width: 25rem;
+    margin-top: 6.25rem;
+    margin-bottom: 6.25rem;
+}
+
+.account-page--profile { max-width: 31.25rem; }
+.account-page--recover { max-width: 32.5rem; }
+.account-page--delete { max-width: 35rem; }
+.account-page--sessions { max-width: 51.25rem; }
+
+.account-page__title { margin-bottom: 1.5rem; }
+.account-page__title--tight { margin-bottom: 0.5rem; }
+.account-page__title--snug { margin-bottom: 1rem; }
+
+/* The sentence under the title. */
+.account-page__lede {
+    color: var(--text-muted);
+    margin-bottom: 1.5rem;
+}
+
+.account-page__section { margin-top: 2.5rem; }
+.account-page__section--first { margin-top: 2rem; }
+.account-page__section--step { margin-top: 1.5rem; }
+.account-page__section--small {
+    margin-top: 1.5rem;
+    font-size: 1.1rem;
+}
+
+.account-page__back { margin-top: 2rem; }
+.account-page__aside { margin-top: 1.5rem; }
+.account-page__aside--centered { text-align: center; }
+.account-page__inline-link { margin-left: 1rem; }
+
+/* The box a script writes its outcome into; hidden until it does. */
+.account-page__message {
+    padding: 1rem;
+    margin-bottom: 1rem;
+    border-radius: 4px;
+}
+
+.account-page__register { margin: 1.5rem 0; }
+
+.text-muted { color: var(--text-muted); }
+.text-faint { color: var(--text-faint); }
+.text-warn { color: var(--ink-warn); }
+
+.account-page__note {
+    color: var(--text-note);
+    font-size: 0.875rem;
+}
+
+/* Notices: a bordered box, by kind. */
+.notice {
+    padding: 1rem;
+    border-radius: 4px;
+}
+
+.notice--spaced { margin-bottom: 1rem; }
+.notice--error {
+    background: var(--notice-error-bg);
+    border: 1px solid var(--notice-error-border);
+}
+.notice--ok {
+    background: var(--notice-ok-bg);
+    border: 1px solid var(--notice-ok-border);
+}
+.notice--warn {
+    background: var(--notice-warn-bg);
+    border: 1px solid var(--notice-warn-border);
+}
+
+.notice--token { margin-bottom: 1.5rem; }
+.notice__lead { margin-top: 0; }
+.notice__foot { margin-bottom: 0.75rem; }
+
+/* Buttons the account scripts drive. */
+.account-page .account-button {
+    padding: 0.6rem 1.2rem;
+    cursor: pointer;
+}
+
+.account-page .account-button:disabled { cursor: default; }
+.account-page .account-button--large { font-size: 1rem; }
+.account-page .account-button--small { padding: 0.5rem 1rem; }
+.account-page .account-button--wide {
+    padding: 0.75rem 1.5rem;
+    font-size: 1rem;
+}
+.account-page .account-button--method {
+    display: block;
+    margin: 0.5rem 0;
+}
+
+.account-page .account-row-button { cursor: pointer; }
+
+.button.account-download {
+    display: inline-block;
+    padding: 0.75rem 1.5rem;
+    font-size: 1rem;
+}
+
+.account-page .account-input {
+    width: 100%;
+    padding: 0.5rem;
+    font-size: 1rem;
+    margin-bottom: 0.75rem;
+}
+
+.account-page .account-input--token {
+    font-family: monospace;
+    font-size: 0.95rem;
+    margin-bottom: 0;
+}
+
+/* Sessions, passkeys and tokens lists. */
+.account-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.account-table--spaced { margin-top: 0.5rem; }
+
+.account-table thead tr {
+    text-align: left;
+    border-bottom: 2px solid var(--rule-strong);
+}
+
+.account-table th { padding: 0.5rem 0; }
+
+.account-table tbody tr { border-bottom: 1px solid var(--rule); }
+
+.account-table td { padding: 0.6rem 0; }
+
+.account-table--gutter td { padding: 0.6rem 0.5rem 0.6rem 0; }
+
+.account-table td.account-table__muted { color: var(--text-muted); }
+
+.account-table td.account-table__actions {
+    padding: 0.6rem 0;
+    text-align: right;
+}
+
+.account-table__actions--nowrap { white-space: nowrap; }
+
+.account-table__current {
+    color: var(--ink-ok);
+    font-size: 0.85em;
+}
+
+.account-table__detail {
+    color: var(--text-fainter);
+    font-size: 0.8em;
+    margin-top: 0.2rem;
+}
+
+.account-table__tag {
+    color: var(--text-faint);
+    font-size: 0.85em;
+}
+
+.account-table__flag {
+    color: var(--ink-error);
+    font-size: 0.85em;
+    margin-top: 0.25rem;
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   NARROW SCREENS
+   ═══════════════════════════════════════════════════════════════ */
+@media (max-width: 768px) {
+    .pager {
+        flex-wrap: wrap;
+    }
+
+    .login-form {
+        padding: 1.5rem;
+    }
+
+    .login-card__header {
+        padding: 2rem 1.5rem 1.5rem;
+    }
 }

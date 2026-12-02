@@ -62,7 +62,7 @@
   // (webauthn_available is false): nothing below applies.
   if (!button) { return; }
   if (!window.PublicKeyCredential) {
-    document.getElementById("passkey-unsupported").style.display = "block";
+    document.getElementById("passkey-unsupported").hidden = false;
     button.disabled = true;
     return;
   }
