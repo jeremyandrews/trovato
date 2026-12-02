@@ -715,9 +715,10 @@ gives jobs a tenant.
   back empty there) until plugin storage is scoped per blog in part 4.
   Default mode, cron, the CLI and the network host are unchanged.
 - **Caches:** a cached item of another blog answers "not found" without a
-  database read, and a tag write drops only the writing blog's list of
-  that vocabulary (a stage change, on the network host, drops every
-  blog's).
+  database read. A tag write still clears every blog's tag lists: the
+  cache generation bump that tells the other servers clears the whole kind
+  everywhere, the writing server included, so per blog invalidation needs
+  per blog generations (caches are part 4).
 - **Work that outlives the request handler** keeps the scope: the
   assistant's streamed reply (`tenant_scope::scoped_stream`) re-enters it on
   every poll, since the body is polled after the middleware returned.

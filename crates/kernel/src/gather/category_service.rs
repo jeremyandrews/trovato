@@ -5,7 +5,6 @@
 
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
-use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::{
     Category, CreateCategory, CreateTag, Tag, TagWithDepth, UpdateCategory, UpdateTag,
 };
@@ -398,16 +397,11 @@ impl CategoryService {
     /// Invalidate a category's tag list, here and on every other server (which
     /// clear all their category caches). Call it after the write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
-        match crate::tenant_scope::tenant() {
-            // A workflow stage is in every blog's list of the `stages`
-            // vocabulary, and only the network host changes one.
-            Some(tenant) if tenant == DEFAULT_TENANT_ID && category_id == "stages" => {
-                self.tag_cache.invalidate_all();
-            }
-            // Any other tag is in its own blog's list alone: the other
-            // blogs' lists of the same vocabulary stay warm.
-            Some(_) => self.tag_cache.invalidate(&Self::tag_cache_key(category_id)),
-            None => self.tag_cache.invalidate(category_id),
+        if crate::tenant_scope::tenant().is_some() {
+            // Each blog holds its own copy of a shared vocabulary's list.
+            self.tag_cache.invalidate_all();
+        } else {
+            self.tag_cache.invalidate(category_id);
         }
         bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);

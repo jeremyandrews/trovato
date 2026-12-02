@@ -75,6 +75,12 @@ fn admin_context() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
+/// Taken shared by every test here, and alone by the one that watches the
+/// item cache: another test's write bumps the cache generations, which clears
+/// the whole cache on this server within a poll, and that must not land in
+/// the middle of the watching test.
+static CACHE_TURN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// How many running tests of this file use the fixture type: the last one to
 /// finish removes it, so the suite leaves no type behind.
 static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
@@ -981,6 +987,7 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
 fn a_request_on_blog_a_never_reaches_blog_b() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
         let (host_a, _tenant_a) = seed_blog(app, "bg4d-a", admin).await;
@@ -1074,6 +1081,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
 fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-sa", admin).await;
@@ -1373,6 +1381,7 @@ async fn stored_tenant(app: &TestApp, sql: &'static str, id: Uuid) -> Option<Uui
 fn every_write_on_blog_a_stores_blog_a() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (host_a, tenant_a) = seed_blog(app, "bg4d-w", admin).await;
@@ -1570,6 +1579,7 @@ fn every_write_on_blog_a_stores_blog_a() {
 fn a_network_wide_gather_answers_on_the_network_host_only() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
         let (host_a, _) = seed_blog(app, "bg4d-n", admin).await;
@@ -1651,12 +1661,12 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
 
 /// What a blog sees but does not own (the workflow stages, the network's
 /// vocabularies) it cannot change, re-parent or expand into another blog's
-/// tree; and the item and tag list caches answer for the right blog without
-/// doing more work than a hit.
+/// tree.
 #[test]
 fn a_blog_cannot_change_what_it_only_sees() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-oa", admin).await;
@@ -1664,10 +1674,6 @@ fn a_blog_cannot_change_what_it_only_sees() {
         let b = seed_b(app, tenant_b, admin).await;
         let on_a = Scope {
             tenant: tenant_a,
-            network_host: false,
-        };
-        let on_b = Scope {
-            tenant: tenant_b,
             network_host: false,
         };
         let categories = app.state.categories();
@@ -1780,83 +1786,6 @@ fn a_blog_cannot_change_what_it_only_sees() {
             failures.push(format!("B's tag expanded outside a request: {unscoped:?}"));
         }
 
-        // A known foreign item is answered from the cache: once A has asked
-        // for B's item, even the row moving onto A is not read again until
-        // the cache is told.
-        let items = app.state.items();
-        let first = tenant_scope::scope(on_a, items.load(b.item)).await;
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
-            .bind(tenant_a)
-            .bind(b.item)
-            .execute(&app.db)
-            .await
-            .expect("move B's item onto A");
-        let again = tenant_scope::scope(on_a, items.load(b.item)).await;
-        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
-            .bind(tenant_b)
-            .bind(b.item)
-            .execute(&app.db)
-            .await
-            .expect("move B's item back");
-        items.invalidate(b.item);
-        if !matches!(first, Ok(None)) || !matches!(again, Ok(None)) {
-            failures.push(format!(
-                "a cached foreign item was read again: first {:?}, again {:?}",
-                first.map(|i| i.map(|i| i.title)),
-                again.map(|i| i.map(|i| i.title))
-            ));
-        }
-
-        // A tag A adds to a shared vocabulary leaves B's warm list of it a
-        // hit: B's tag renamed behind the cache's back still lists by its
-        // cached label.
-        let warm = tenant_scope::scope(on_b, categories.list_tags(&b.shared_category))
-            .await
-            .expect("B's list");
-        let a_tag = tenant_scope::scope(
-            on_a,
-            categories.create_tag(CreateTag {
-                category_id: b.shared_category.clone(),
-                label: "A's own tag".to_string(),
-                description: None,
-                slug: None,
-                weight: None,
-                parent_ids: None,
-            }),
-        )
-        .await
-        .expect("A's tag");
-        sqlx::query("UPDATE category_tag SET label = 'renamed behind the cache' WHERE id = $1")
-            .bind(b.shared_tag)
-            .execute(&app.db)
-            .await
-            .expect("rename B's tag");
-        let after = tenant_scope::scope(on_b, categories.list_tags(&b.shared_category))
-            .await
-            .expect("B's list again");
-        sqlx::query("UPDATE category_tag SET label = $1 WHERE id = $2")
-            .bind(format!("{} tag", b.marker))
-            .bind(b.shared_tag)
-            .execute(&app.db)
-            .await
-            .expect("restore B's tag");
-        sqlx::query("DELETE FROM category_tag WHERE id = $1")
-            .bind(a_tag.id)
-            .execute(&app.db)
-            .await
-            .expect("remove A's tag");
-        categories.clear_local();
-        let labels = |tags: &[trovato_kernel::models::Tag]| {
-            tags.iter().map(|t| t.label.clone()).collect::<Vec<_>>()
-        };
-        if labels(&after) != labels(&warm) {
-            failures.push(format!(
-                "B's warm tag list was dropped by A's write: {:?} then {:?}",
-                labels(&warm),
-                labels(&after)
-            ));
-        }
-
         failures.extend(b_is_intact(app, &b).await);
         assert!(
             failures.is_empty(),
@@ -1874,6 +1803,7 @@ fn a_blog_cannot_change_what_it_only_sees() {
 fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-pa", admin).await;
@@ -1973,6 +1903,7 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
 fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
     run_test(async {
         let app = host_app();
+        let _turn = CACHE_TURN.read().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-ga", admin).await;
@@ -2071,6 +2002,52 @@ fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
             "{} failure(s):\n{}",
             failures.len(),
             failures.join("\n")
+        );
+    });
+}
+
+/// A known foreign item is answered from the item cache: once A has asked
+/// for B's item, A asking again costs no database read, so even the row
+/// moving onto A is not seen until the cache is told.
+#[test]
+fn a_known_foreign_item_is_answered_from_the_cache() {
+    run_test(async {
+        let app = host_app();
+        // Alone: no other test's write may clear the cache meanwhile.
+        let _turn = CACHE_TURN.write().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4d-ca", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4d-cb", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        // Let the seed's own generation bumps clear what they will first.
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+        let on_a = Scope {
+            tenant: tenant_a,
+            network_host: false,
+        };
+        let items = app.state.items();
+        let first = tenant_scope::scope(on_a, items.load(b.item)).await;
+        // A direct statement: no generation bump, no cache clear.
+        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+            .bind(tenant_a)
+            .bind(b.item)
+            .execute(&app.db)
+            .await
+            .expect("move B's item onto A");
+        let again = tenant_scope::scope(on_a, items.load(b.item)).await;
+        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+            .bind(tenant_b)
+            .bind(b.item)
+            .execute(&app.db)
+            .await
+            .expect("move B's item back");
+        items.invalidate(b.item);
+        assert!(
+            matches!(first, Ok(None)) && matches!(again, Ok(None)),
+            "a cached foreign item was read again: first {:?}, again {:?}",
+            first.map(|i| i.map(|i| i.title)),
+            again.map(|i| i.map(|i| i.title))
         );
     });
 }
