@@ -537,7 +537,8 @@ two migrations to sort after `main`'s newest, added the two tests part 1
 still owed (a blog's `env:NAME` setting is returned literally; a redirect or
 alias source of `/it/user/login` or `/search` is refused at write time) and
 landed it. Per-blog `SITE_URL`, first planned for part 1, moved to part 5.
-Parts 2 to 8 are not started; see "Left for a follow-up part" at the end.
+Part 2 has since landed (see "What part 2 built (BG4d)"); parts 3 to 8 are
+not started; see "Left for a follow-up part" at the end.
 
 **Built, tested and passing:**
 
@@ -696,6 +697,27 @@ gives jobs a tenant.
   every blog's content at once. A new tag is checked against a vocabulary
   the blog can see in the same insert, and a parent must be a tag of the
   same blog.
+- **Joins from a shared base table** (a redirect, a record) onto a per blog
+  table reach the request's blog's rows only (and the network's
+  vocabularies and the workflow stages, which every blog sees). A
+  `network_wide` definition run directly on a blog host, not through the
+  registry, is refused as an unknown gather would be.
+- **Shared things a blog sees but does not own** (the network's
+  vocabularies, the workflow stages): an update from a blog host changes
+  nothing and reports nothing updated, a stage cannot be re-parented there,
+  and expanding a tag for a gather filter walks only the blog's own tree. A
+  parent that does not exist or is another blog's is refused and the
+  hierarchy left as it was (in every mode). A comment or forward revision is
+  written only on an item the request's blog can see.
+- **Plugin SQL** names no tenant, so on a blog host a plugin's raw or
+  structured statement over a per blog table is refused with the
+  `table-not-declared` code (the series navigation and book listings come
+  back empty there) until plugin storage is scoped per blog in part 4.
+  Default mode, cron, the CLI and the network host are unchanged.
+- **Caches:** a cached item of another blog answers "not found" without a
+  database read, and a tag write drops only the writing blog's list of
+  that vocabulary (a stage change, on the network host, drops every
+  blog's).
 - **Work that outlives the request handler** keeps the scope: the
   assistant's streamed reply (`tenant_scope::scoped_stream`) re-enters it on
   every poll, since the body is polled after the middleware returned.
@@ -703,7 +725,8 @@ gives jobs a tenant.
 **Left for later parts, named:** URL aliases, redirects, files, menus and
 tiles (part 3); caches, plugin storage (`host/db.rs` raw SQL from plugins,
 including the in-tree `trovato_book`, `trovato_series` and
-`trovato_scheduled_publishing`) and jobs (part 4); feeds, the sitemap and
+`trovato_scheduled_publishing`, refused on a blog host until then) and jobs
+(part 4); feeds, the sitemap and
 the startup-built routers (part 5); search (part 6); roles (part 7). Record
 gathers over plugin tables (which carry no `tenant_id`) are not filtered,
 the audit log gains a `tenant_id` only in a later part, and stage publishing

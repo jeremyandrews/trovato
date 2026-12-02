@@ -997,9 +997,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["comment.admin.post".statements."insert:comment:9cc882b5"]
+["comment.admin.post".statements."insert:comment:a973671a"]
 count = 1
-sql = "insert into comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) values ($?, (select tenant_id from item where id = $?)) returning id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth"
+sql = "insert into comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) select $?, tenant_id from item where id = $? returning id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth"
 
 ["comment.admin.post".statements."insert:mail_outbox:1ff65cab"]
 count = 1

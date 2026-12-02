@@ -13,7 +13,11 @@ revisions, comments, categories or tags, and everything written there is
 stored for that blog. Every gather is filtered to the request's blog unless
 its definition says `"network_wide": true`, and such a gather answers only on
 `NETWORK_HOST`, never on a blog's host. The audit log, publishing a stage
-and changing the workflow stages are on `NETWORK_HOST` only. Still shared between blogs until
+and changing the workflow stages are on `NETWORK_HOST` only. Plugins that
+read or write content through their own SQL (the in-tree series navigation
+and book listings, say) name no blog, so on a blog's host their queries over
+content tables are refused and those features show nothing there until
+plugin storage is scoped per blog. Still shared between blogs until
 later parts land: URL aliases, redirects, files, menus and tiles; in-process
 and Redis caches, plugin storage and queued jobs (cron, imports and the CLI
 still write to the default blog); site address, feeds and the sitemap;

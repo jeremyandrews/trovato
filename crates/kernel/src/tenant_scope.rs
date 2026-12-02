@@ -61,13 +61,6 @@ pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)
 }
 
-/// Whether a shared definition stored for `row_tenant` (a vocabulary, the
-/// workflow stages) is visible: the network's own definitions are every
-/// blog's, a blog's own ones are that blog's alone.
-pub fn admits_shared(row_tenant: Uuid) -> bool {
-    row_tenant == DEFAULT_TENANT_ID || admits(row_tenant)
-}
-
 /// Whether the current request arrived on a blog's own host (never the
 /// network host): where a network wide gather must not answer.
 pub fn on_blog_host() -> bool {
@@ -164,7 +157,9 @@ pub fn sql_filter_tag(prefix: &str) -> String {
     }
 }
 
-/// Like [`sql_filter`], for a shared definition (see [`admits_shared`]).
+/// Like [`sql_filter`], for a shared definition (a vocabulary): the
+/// network's own definitions are every blog's, a blog's own ones are that
+/// blog's alone.
 pub fn sql_filter_shared(column: &str) -> String {
     match tenant() {
         Some(tenant) if tenant != DEFAULT_TENANT_ID => {
@@ -204,8 +199,14 @@ mod tests {
                 assert!(admits(blog));
                 assert!(!admits(other));
                 assert!(!admits(DEFAULT_TENANT_ID));
-                assert!(admits_shared(DEFAULT_TENANT_ID));
-                assert!(!admits_shared(other));
+                assert_eq!(
+                    sql_filter_shared("tenant_id"),
+                    format!(" AND tenant_id IN ('{blog}'::uuid, '{DEFAULT_TENANT_ID}'::uuid)")
+                );
+                assert_eq!(
+                    sql_filter_tag("t."),
+                    format!(" AND (t.tenant_id = '{blog}'::uuid OR t.category_id = 'stages')")
+                );
                 assert!(on_blog_host());
                 assert_eq!(
                     sql_filter("tenant_id"),

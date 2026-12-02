@@ -751,10 +751,13 @@ impl Item {
         moderation_state: &str,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
-        sqlx::query(
+        // The revision takes its item's blog, and only an item the request's
+        // blog can see takes one: on another blog's item nothing is written.
+        let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id) \
-             VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, (SELECT tenant_id FROM item WHERE id = $2))",
-        )
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id FROM item WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(revision_id)
         .bind(id)
         .bind(author_id)
@@ -766,6 +769,9 @@ impl Item {
         .execute(pool)
         .await
         .context("failed to insert a forward revision")?;
+        if inserted.rows_affected() == 0 {
+            anyhow::bail!("item not found: {id}");
+        }
         Ok(revision_id)
     }
 

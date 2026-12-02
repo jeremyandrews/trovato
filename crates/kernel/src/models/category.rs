@@ -210,7 +210,7 @@ impl Category {
         let hierarchy = input.hierarchy.unwrap_or(current.hierarchy);
         let weight = input.weight.unwrap_or(current.weight);
 
-        sqlx::query(AssertSqlSafe(format!(
+        let updated = sqlx::query(AssertSqlSafe(format!(
             r#"
             UPDATE category
             SET label = $1, description = $2, hierarchy = $3, weight = $4
@@ -226,6 +226,11 @@ impl Category {
         .execute(pool)
         .await
         .context("failed to update category")?;
+        // A shared vocabulary reads on a blog host but is the network's to
+        // change: nothing was updated, so nothing is reported as updated.
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
 
         Self::find_by_id(pool, id).await
     }
@@ -582,16 +587,7 @@ impl Tag {
             } else {
                 // Insert parent relationships
                 for parent_id in parent_ids {
-                    sqlx::query(
-                        "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT t.id, p.id, t.tenant_id FROM category_tag t \
-                     JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1",
-                    )
-                    .bind(id)
-                    .bind(parent_id)
-                    .execute(&mut *tx)
-                    .await
-                    .context("failed to insert hierarchy")?;
+                    Self::insert_parent(&mut tx, id, *parent_id, "").await?;
                 }
             }
         } else {
@@ -631,7 +627,7 @@ impl Tag {
         };
         let weight = input.weight.unwrap_or(current.weight);
 
-        sqlx::query(AssertSqlSafe(format!(
+        let updated = sqlx::query(AssertSqlSafe(format!(
             r#"
             UPDATE category_tag
             SET label = $1, description = $2, slug = $3, weight = $4, changed = $5
@@ -648,6 +644,11 @@ impl Tag {
         .execute(pool)
         .await
         .context("failed to update tag")?;
+        // A workflow stage reads on a blog host but is the network's to
+        // change: nothing was updated, so nothing is reported as updated.
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
 
         Self::find_by_id(pool, id).await
     }
@@ -871,23 +872,42 @@ impl Tag {
     }
 
     /// Get tag IDs of a tag and all its descendants (for category filtering).
+    ///
+    /// In a `host` mode request only tags the request's blog sees are
+    /// expanded: another blog's tag yields nothing, and the walk never
+    /// follows into another blog's tree. Outside one the statement is as it
+    /// was.
     pub async fn get_tag_and_descendant_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        let (seen, joined) = if crate::tenant_scope::tenant().is_some() {
+            (
+                format!(
+                    " WHERE EXISTS (SELECT 1 FROM category_tag WHERE id = $1{})",
+                    Self::sql_filter("")
+                ),
+                format!(
+                    " INNER JOIN category_tag t ON t.id = h.tag_id{}",
+                    Self::sql_filter("t.")
+                ),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
             r#"
             WITH RECURSIVE descendants AS (
                 -- Base case: the tag itself
-                SELECT $1::uuid as id
+                SELECT $1::uuid as id{seen}
 
                 UNION ALL
 
                 -- Recursive case: children
                 SELECT h.tag_id
                 FROM category_tag_hierarchy h
-                INNER JOIN descendants d ON h.parent_id = d.id
+                INNER JOIN descendants d ON h.parent_id = d.id{joined}
             )
             SELECT id FROM descendants
-            "#,
-        )
+            "#
+        )))
         .bind(id)
         .fetch_all(pool)
         .await
@@ -896,9 +916,63 @@ impl Tag {
         Ok(ids)
     }
 
+    /// Lock in that tag `id` is one the request's blog may re-parent: it
+    /// exists and is the blog's own (a workflow stage, which every blog sees,
+    /// is the network's to change). Outside a `host` request: that it exists.
+    async fn require_own_tag(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
+        let own: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM category_tag WHERE id = $1{})",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to check the tag")?;
+        if !own {
+            anyhow::bail!("tag not found: {id}");
+        }
+        Ok(())
+    }
+
+    /// Link tag `id` under `parent_id` in `tx`, refusing a parent that does
+    /// not exist or belongs to another blog than the tag, so the caller's
+    /// transaction rolls back rather than leave the tag with fewer parents
+    /// than asked.
+    async fn insert_parent(
+        tx: &mut sqlx::PgConnection,
+        id: Uuid,
+        parent_id: Uuid,
+        on_conflict: &str,
+    ) -> Result<()> {
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM category_tag t \
+             JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1)",
+        )
+        .bind(id)
+        .bind(parent_id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to check the parent tag")?;
+        if !linked {
+            anyhow::bail!("parent tag not found: {parent_id}");
+        }
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
+             SELECT t.id, p.id, t.tenant_id FROM category_tag t \
+             JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1{on_conflict}"
+        )))
+        .bind(id)
+        .bind(parent_id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to insert hierarchy")?;
+        Ok(())
+    }
+
     /// Set the parents of a tag (replaces existing parents).
     pub async fn set_parents(pool: &PgPool, id: Uuid, parent_ids: &[Uuid]) -> Result<()> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
+        Self::require_own_tag(&mut tx, id).await?;
 
         // Remove existing hierarchy entries
         sqlx::query(AssertSqlSafe(format!(
@@ -923,16 +997,7 @@ impl Tag {
             .context("failed to insert root hierarchy")?;
         } else {
             for parent_id in parent_ids {
-                sqlx::query(
-                    "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT t.id, p.id, t.tenant_id FROM category_tag t \
-                     JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1",
-                )
-                .bind(id)
-                .bind(parent_id)
-                .execute(&mut *tx)
-                .await
-                .context("failed to insert hierarchy")?;
+                Self::insert_parent(&mut tx, id, *parent_id, "").await?;
             }
         }
 
@@ -956,6 +1021,7 @@ impl Tag {
     /// Add a parent to a tag.
     pub async fn add_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
+        Self::require_own_tag(&mut tx, id).await?;
 
         // Remove NULL parent if this was a root tag
         sqlx::query(AssertSqlSafe(format!(
@@ -968,16 +1034,7 @@ impl Tag {
         .context("failed to remove root status")?;
 
         // Insert new parent
-        sqlx::query(
-            "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT t.id, p.id, t.tenant_id FROM category_tag t \
-                     JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1 ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(parent_id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to add parent")?;
+        Self::insert_parent(&mut tx, id, parent_id, " ON CONFLICT DO NOTHING").await?;
 
         // Update changed timestamp
         let now = chrono::Utc::now().timestamp();
@@ -999,6 +1056,7 @@ impl Tag {
     /// Remove a parent from a tag.
     pub async fn remove_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
+        Self::require_own_tag(&mut tx, id).await?;
 
         // Remove the parent
         sqlx::query(AssertSqlSafe(format!(

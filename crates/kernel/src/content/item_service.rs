@@ -1230,19 +1230,25 @@ impl ItemService {
     /// The cache is keyed by id alone and shared by every blog, so a cached
     /// item of another blog than the request's is no item at all here, as
     /// [`Item::find_by_id`] has it (hosted tenancy part 2).
-    fn cached_item(&self, id: Uuid) -> Option<Item> {
+    ///
+    /// `None` is a miss; `Some(None)` is a hit on another blog's item, which
+    /// is settled here without a database read, so asking again and again
+    /// for a known foreign id costs no more than a hit.
+    fn cached_item(&self, id: Uuid) -> Option<Option<Item>> {
         self.inner
             .metrics
             .cache_lookup(CacheName::Item, self.inner.cache.get(&id))
-            .and_then(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item))
+            .map(|(item, tenant)| crate::tenant_scope::admits(tenant).then_some(item))
     }
 
     /// Load an item by ID.
     pub async fn load(&self, id: Uuid) -> Result<Option<Item>> {
         // Check cache first
-        if let Some(item) = self.cached_item(id) {
-            crate::edge_cache::tags::record_item(id);
-            return Ok(Some(item));
+        if let Some(cached) = self.cached_item(id) {
+            if cached.is_some() {
+                crate::edge_cache::tags::record_item(id);
+            }
+            return Ok(cached);
         }
 
         // Load from database, with its blog, which the cache keeps.
@@ -1269,12 +1275,15 @@ impl ItemService {
     /// (e.g., it was loaded by a direct UUID link).
     pub async fn load_with_overlay(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
         // Check cache first (cache is stage-agnostic — items have single stage_id)
-        if let Some(item) = self.cached_item(id) {
+        match self.cached_item(id) {
+            // Another blog's item: nothing to read.
+            Some(None) => return Ok(None),
             // Verify the item's stage is in our overlay list
-            if stage_ids.contains(&item.stage_id) {
+            Some(Some(item)) if stage_ids.contains(&item.stage_id) => {
                 crate::edge_cache::tags::record_item(id);
                 return Ok(Some(item));
             }
+            _ => {}
         }
 
         // Load from database — the item has a single stage_id

@@ -1389,10 +1389,13 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
-        // A network only table answers nothing on a blog host, whatever
-        // asked (a registered gather is already hidden by `served_here`).
+        // A network wide definition, and any over a network only table,
+        // answers nothing on a blog host, whatever asked it (a registered
+        // gather is already hidden by `served_here`; this covers a definition
+        // run directly, one a plugin builds in code, say).
         if crate::tenant_scope::on_blog_host()
-            && crate::tenant_scope::is_network_only_table(&definition.base_table)
+            && (definition.network_wide
+                || crate::tenant_scope::is_network_only_table(&definition.base_table))
         {
             anyhow::bail!("query not found");
         }
@@ -1549,9 +1552,16 @@ impl GatherService {
                 && crate::tenant_scope::is_per_blog_table(&builder_def.base_table)
                 && !(builder_def.network_wide && scope.network_host)
         });
+        // Joins onto a per blog table are the request's blog's whatever the
+        // base table is: a shared base row (a redirect, a record) must not
+        // lead to another blog's tag or item.
+        let join_filter = crate::tenant_scope::current()
+            .filter(|scope| !(builder_def.network_wide && scope.network_host));
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
+        } else if let Some(scope) = join_filter {
+            builder = builder.with_join_tenant(scope.tenant);
         }
         let builder = builder
             .with_group_predicate(group_predicate)

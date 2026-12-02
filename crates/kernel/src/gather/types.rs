@@ -110,8 +110,8 @@ pub struct QueryDefinition {
     /// default, is filtered: a definition nobody thought about fails closed.
     /// No effect in the `default` mode. Read from the top-level definition: a
     /// registered gather flagged here is hidden on a blog host, and any
-    /// definition run with it (one a plugin builds in code, say) is filtered
-    /// there all the same.
+    /// definition run with it (one a plugin builds in code, say) is refused
+    /// there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_wide: bool,
 }

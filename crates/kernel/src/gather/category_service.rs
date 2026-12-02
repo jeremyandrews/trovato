@@ -5,6 +5,7 @@
 
 use crate::cache::generation::{CacheKind, bump};
 use crate::metrics::{CacheName, Metrics};
+use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::{
     Category, CreateCategory, CreateTag, Tag, TagWithDepth, UpdateCategory, UpdateTag,
 };
@@ -337,7 +338,7 @@ impl CategoryService {
     pub async fn set_parents(&self, id: Uuid, parent_ids: &[Uuid]) -> Result<bool> {
         // Get tag to know which category cache to invalidate
         let tag = Tag::find_by_id(&self.pool, id).await?;
-        if tag.is_none() && crate::tenant_scope::tenant().is_some() {
+        if !Self::reparentable_here(tag.as_ref()) {
             return Ok(false);
         }
         Tag::set_parents(&self.pool, id, parent_ids).await?;
@@ -349,10 +350,21 @@ impl CategoryService {
         Ok(true)
     }
 
+    /// Whether a tag found by id may be re-parented by this request: in a
+    /// `host` mode request it must be one the request's blog sees, and on a
+    /// blog's host not a workflow stage, which every blog sees but only the
+    /// network host changes. Outside a request the model's own checks rule.
+    fn reparentable_here(tag: Option<&Tag>) -> bool {
+        if crate::tenant_scope::tenant().is_none() {
+            return true;
+        }
+        tag.is_some_and(|t| !(t.category_id == "stages" && crate::tenant_scope::on_blog_host()))
+    }
+
     /// Add a parent to a tag.
     pub async fn add_parent(&self, id: Uuid, parent_id: Uuid) -> Result<()> {
         let tag = Tag::find_by_id(&self.pool, id).await?;
-        if tag.is_none() && crate::tenant_scope::tenant().is_some() {
+        if !Self::reparentable_here(tag.as_ref()) {
             anyhow::bail!("tag not found");
         }
         Tag::add_parent(&self.pool, id, parent_id).await?;
@@ -367,7 +379,7 @@ impl CategoryService {
     /// Remove a parent from a tag.
     pub async fn remove_parent(&self, id: Uuid, parent_id: Uuid) -> Result<()> {
         let tag = Tag::find_by_id(&self.pool, id).await?;
-        if tag.is_none() && crate::tenant_scope::tenant().is_some() {
+        if !Self::reparentable_here(tag.as_ref()) {
             anyhow::bail!("tag not found");
         }
         Tag::remove_parent(&self.pool, id, parent_id).await?;
@@ -386,11 +398,16 @@ impl CategoryService {
     /// Invalidate a category's tag list, here and on every other server (which
     /// clear all their category caches). Call it after the write commits.
     pub fn invalidate_cache(&self, category_id: &str) {
-        if crate::tenant_scope::tenant().is_some() {
-            // Each blog holds its own copy of a shared vocabulary's list.
-            self.tag_cache.invalidate_all();
-        } else {
-            self.tag_cache.invalidate(category_id);
+        match crate::tenant_scope::tenant() {
+            // A workflow stage is in every blog's list of the `stages`
+            // vocabulary, and only the network host changes one.
+            Some(tenant) if tenant == DEFAULT_TENANT_ID && category_id == "stages" => {
+                self.tag_cache.invalidate_all();
+            }
+            // Any other tag is in its own blog's list alone: the other
+            // blogs' lists of the same vocabulary stay warm.
+            Some(_) => self.tag_cache.invalidate(&Self::tag_cache_key(category_id)),
+            None => self.tag_cache.invalidate(category_id),
         }
         bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);

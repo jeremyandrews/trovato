@@ -24,8 +24,8 @@ use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{
-    Comment, CreateCategory, CreateComment, CreateItem, CreateTag, UpdateCategory, UpdateComment,
-    UpdateTag,
+    Comment, CreateCategory, CreateComment, CreateItem, CreateTag, Item, UpdateCategory,
+    UpdateComment, UpdateTag,
 };
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
@@ -75,7 +75,27 @@ fn admin_context() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
+/// How many running tests of this file use the fixture type: the last one to
+/// finish removes it, so the suite leaves no type behind.
+static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+
+/// The fixture item type, for the length of the calling test. Register it
+/// before anything of the type is made: cleanups run last first, so it is
+/// removed after the test's items are.
 async fn ensure_item_type(app: &TestApp) {
+    let mut users = TYPE_USERS.lock().await;
+    *users += 1;
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let mut users = TYPE_USERS.lock().await;
+        *users -= 1;
+        if *users == 0 {
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(ITEM_TYPE)
+                .execute(&db)
+                .await;
+        }
+    });
     let mut tx = app.db.begin().await.expect("begin type seed");
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(TYPE_SEED_LOCK)
@@ -102,6 +122,7 @@ async fn ensure_item_type(app: &TestApp) {
         )
         .await
         .ok();
+    drop(users);
 }
 
 async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Uuid) {
@@ -280,8 +301,8 @@ struct BlogB {
     shared_tag: Uuid,
 }
 
+/// Callers take [`ensure_item_type`] first, before any blog is seeded.
 async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> BlogB {
-    ensure_item_type(app).await;
     let marker = format!("bg4dmark{}", &Uuid::now_v7().simple().to_string()[20..]);
 
     let item = create_item(app, &format!("{marker} item"), author).await;
@@ -960,6 +981,7 @@ fn judge(row: &Row, status: StatusCode, body: &str, marker: &str) -> Option<Stri
 fn a_request_on_blog_a_never_reaches_blog_b() {
     run_test(async {
         let app = host_app();
+        ensure_item_type(app).await;
         let (admin, cookies_network) = admin_on(app, NETWORK_HOST).await;
         let (host_a, _tenant_a) = seed_blog(app, "bg4d-a", admin).await;
         let (host_b, tenant_b) = seed_blog(app, "bg4d-b", admin).await;
@@ -1052,6 +1074,7 @@ fn a_request_on_blog_a_never_reaches_blog_b() {
 fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
     run_test(async {
         let app = host_app();
+        ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_host_a, tenant_a) = seed_blog(app, "bg4d-sa", admin).await;
         let (_host_b, tenant_b) = seed_blog(app, "bg4d-sb", admin).await;
@@ -1152,6 +1175,37 @@ fn a_service_write_scoped_to_blog_a_never_touches_blog_b() {
                         .delete_category(&b.category)
                         .await
                         .unwrap_or(false),
+                ),
+                (
+                    "comment on B's item through the model",
+                    Comment::create(
+                        &app.db,
+                        CreateComment {
+                            item_id: b.item,
+                            parent_id: None,
+                            author_id: admin,
+                            subject: None,
+                            body: "commented from blog A".to_string(),
+                            body_format: None,
+                            status: Some(1),
+                        },
+                    )
+                    .await
+                    .is_ok(),
+                ),
+                (
+                    "add a forward revision to B's item",
+                    Item::insert_forward_revision(
+                        &app.db,
+                        b.item,
+                        admin,
+                        "drafted from blog A",
+                        &json!({}),
+                        None,
+                        "draft",
+                    )
+                    .await
+                    .is_ok(),
                 ),
             ]
         })
@@ -1516,6 +1570,7 @@ fn every_write_on_blog_a_stores_blog_a() {
 fn a_network_wide_gather_answers_on_the_network_host_only() {
     run_test(async {
         let app = host_app();
+        ensure_item_type(app).await;
         let (admin, network_cookies) = admin_on(app, NETWORK_HOST).await;
         let (host_a, _) = seed_blog(app, "bg4d-n", admin).await;
         let (_, tenant_b) = seed_blog(app, "bg4d-nb", admin).await;
@@ -1591,5 +1646,431 @@ fn a_network_wide_gather_answers_on_the_network_host_only() {
             failures.push("core.all_items on the network host listed B's item".to_string());
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+/// What a blog sees but does not own (the workflow stages, the network's
+/// vocabularies) it cannot change, re-parent or expand into another blog's
+/// tree; and the item and tag list caches answer for the right blog without
+/// doing more work than a hit.
+#[test]
+fn a_blog_cannot_change_what_it_only_sees() {
+    run_test(async {
+        let app = host_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4d-oa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4d-ob", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        let on_a = Scope {
+            tenant: tenant_a,
+            network_host: false,
+        };
+        let on_b = Scope {
+            tenant: tenant_b,
+            network_host: false,
+        };
+        let categories = app.state.categories();
+
+        // Two workflow stages, the network's, which every blog sees.
+        let mut stages = Vec::new();
+        for n in 0..2 {
+            let stage = categories
+                .create_tag(CreateTag {
+                    category_id: "stages".to_string(),
+                    label: format!("{} stage {n}", b.marker),
+                    description: None,
+                    slug: None,
+                    weight: None,
+                    parent_ids: None,
+                })
+                .await
+                .expect("seed a stage");
+            stages.push(stage.id);
+        }
+        let db = app.db.clone();
+        let cleanup = stages.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM category_tag WHERE id = ANY($1)")
+                .bind(&cleanup)
+                .execute(&db)
+                .await;
+        });
+
+        let mut failures = Vec::new();
+        let (reparented, added, stage_renamed, vocabulary_renamed, expanded) =
+            tenant_scope::scope(on_a, async {
+                (
+                    categories.set_parents(stages[0], &[stages[1]]).await,
+                    categories.add_parent(stages[0], stages[1]).await,
+                    categories
+                        .update_tag(
+                            stages[0],
+                            UpdateTag {
+                                label: Some("renamed from blog A".to_string()),
+                                description: None,
+                                slug: None,
+                                weight: None,
+                            },
+                        )
+                        .await,
+                    categories
+                        .update_category(
+                            &b.shared_category,
+                            UpdateCategory {
+                                label: Some("renamed from blog A".to_string()),
+                                description: None,
+                                hierarchy: None,
+                                weight: None,
+                            },
+                        )
+                        .await,
+                    categories.get_tag_with_descendants(b.tag).await,
+                )
+            })
+            .await;
+        if !matches!(reparented, Ok(false)) {
+            failures.push(format!("reparenting a stage on A: {reparented:?}"));
+        }
+        if added.is_ok() {
+            failures.push("adding a parent to a stage on A succeeded".to_string());
+        }
+        if !matches!(stage_renamed, Ok(None)) {
+            failures.push(format!("renaming a stage on A reported {stage_renamed:?}"));
+        }
+        if !matches!(vocabulary_renamed, Ok(None)) {
+            failures.push(format!(
+                "renaming a shared vocabulary on A reported {vocabulary_renamed:?}"
+            ));
+        }
+        match expanded {
+            Ok(ids) if ids.is_empty() => {}
+            other => failures.push(format!("B's tag expanded on A: {other:?}")),
+        }
+        let (stage_parents, stage_label): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM category_tag_hierarchy \
+                     WHERE tag_id = $1 AND parent_id IS NOT NULL), \
+                    (SELECT label FROM category_tag WHERE id = $1)",
+        )
+        .bind(stages[0])
+        .fetch_one(&app.db)
+        .await
+        .expect("the stage");
+        if stage_parents != 0 || !stage_label.starts_with(&b.marker) {
+            failures.push(format!(
+                "a stage changed from A: {stage_parents} parent(s), label {stage_label}"
+            ));
+        }
+        let vocabulary: String = sqlx::query_scalar("SELECT label FROM category WHERE id = $1")
+            .bind(&b.shared_category)
+            .fetch_one(&app.db)
+            .await
+            .expect("the shared vocabulary");
+        if !vocabulary.starts_with("shared ") {
+            failures.push(format!(
+                "the shared vocabulary changed from A: {vocabulary}"
+            ));
+        }
+        // Outside a request the expansion is what it was.
+        let unscoped = categories
+            .get_tag_with_descendants(b.tag)
+            .await
+            .expect("expand");
+        if unscoped != vec![b.tag] {
+            failures.push(format!("B's tag expanded outside a request: {unscoped:?}"));
+        }
+
+        // A known foreign item is answered from the cache: once A has asked
+        // for B's item, even the row moving onto A is not read again until
+        // the cache is told.
+        let items = app.state.items();
+        let first = tenant_scope::scope(on_a, items.load(b.item)).await;
+        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+            .bind(tenant_a)
+            .bind(b.item)
+            .execute(&app.db)
+            .await
+            .expect("move B's item onto A");
+        let again = tenant_scope::scope(on_a, items.load(b.item)).await;
+        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+            .bind(tenant_b)
+            .bind(b.item)
+            .execute(&app.db)
+            .await
+            .expect("move B's item back");
+        items.invalidate(b.item);
+        if !matches!(first, Ok(None)) || !matches!(again, Ok(None)) {
+            failures.push(format!(
+                "a cached foreign item was read again: first {:?}, again {:?}",
+                first.map(|i| i.map(|i| i.title)),
+                again.map(|i| i.map(|i| i.title))
+            ));
+        }
+
+        // A tag A adds to a shared vocabulary leaves B's warm list of it a
+        // hit: B's tag renamed behind the cache's back still lists by its
+        // cached label.
+        let warm = tenant_scope::scope(on_b, categories.list_tags(&b.shared_category))
+            .await
+            .expect("B's list");
+        let a_tag = tenant_scope::scope(
+            on_a,
+            categories.create_tag(CreateTag {
+                category_id: b.shared_category.clone(),
+                label: "A's own tag".to_string(),
+                description: None,
+                slug: None,
+                weight: None,
+                parent_ids: None,
+            }),
+        )
+        .await
+        .expect("A's tag");
+        sqlx::query("UPDATE category_tag SET label = 'renamed behind the cache' WHERE id = $1")
+            .bind(b.shared_tag)
+            .execute(&app.db)
+            .await
+            .expect("rename B's tag");
+        let after = tenant_scope::scope(on_b, categories.list_tags(&b.shared_category))
+            .await
+            .expect("B's list again");
+        sqlx::query("UPDATE category_tag SET label = $1 WHERE id = $2")
+            .bind(format!("{} tag", b.marker))
+            .bind(b.shared_tag)
+            .execute(&app.db)
+            .await
+            .expect("restore B's tag");
+        sqlx::query("DELETE FROM category_tag WHERE id = $1")
+            .bind(a_tag.id)
+            .execute(&app.db)
+            .await
+            .expect("remove A's tag");
+        categories.clear_local();
+        let labels = |tags: &[trovato_kernel::models::Tag]| {
+            tags.iter().map(|t| t.label.clone()).collect::<Vec<_>>()
+        };
+        if labels(&after) != labels(&warm) {
+            failures.push(format!(
+                "B's warm tag list was dropped by A's write: {:?} then {:?}",
+                labels(&warm),
+                labels(&after)
+            ));
+        }
+
+        failures.extend(b_is_intact(app, &b).await);
+        assert!(
+            failures.is_empty(),
+            "{} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// A parent that does not exist, or is another blog's, is refused and
+/// leaves the tag's hierarchy as it was, inside a `host` request and outside
+/// one.
+#[test]
+fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
+    run_test(async {
+        let app = host_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4d-pa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4d-pb", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        let on_a = Scope {
+            tenant: tenant_a,
+            network_host: false,
+        };
+        let categories = app.state.categories();
+        let hierarchy = |tag: Uuid| {
+            let db = app.db.clone();
+            async move {
+                sqlx::query_as::<_, (Option<Uuid>,)>(
+                    "SELECT parent_id FROM category_tag_hierarchy WHERE tag_id = $1 \
+                     ORDER BY parent_id NULLS FIRST",
+                )
+                .bind(tag)
+                .fetch_all(&db)
+                .await
+                .expect("hierarchy")
+            }
+        };
+        let nowhere = Uuid::now_v7();
+        let mut failures = Vec::new();
+
+        // Outside a request: B's root tag, and a parent that does not exist.
+        let before = hierarchy(b.tag).await;
+        let set = categories.set_parents(b.tag, &[nowhere]).await;
+        let added = categories.add_parent(b.tag, nowhere).await;
+        if set.is_ok() || added.is_ok() {
+            failures.push(format!(
+                "a missing parent was accepted: set {set:?}, add {added:?}"
+            ));
+        }
+        if hierarchy(b.tag).await != before {
+            failures.push("a missing parent changed B's tag hierarchy".to_string());
+        }
+
+        // On A: A's own tag, and B's tag as its parent.
+        let own = tenant_scope::scope(
+            on_a,
+            categories.create_tag(CreateTag {
+                category_id: b.shared_category.clone(),
+                label: "A's tag".to_string(),
+                description: None,
+                slug: None,
+                weight: None,
+                parent_ids: None,
+            }),
+        )
+        .await
+        .expect("A's tag");
+        let created = tenant_scope::scope(
+            on_a,
+            categories.create_tag(CreateTag {
+                category_id: b.shared_category.clone(),
+                label: "A's child of B".to_string(),
+                description: None,
+                slug: None,
+                weight: None,
+                parent_ids: Some(vec![b.tag]),
+            }),
+        )
+        .await;
+        let before = hierarchy(own.id).await;
+        let (set, added) = tenant_scope::scope(on_a, async {
+            (
+                categories.set_parents(own.id, &[b.tag]).await,
+                categories.add_parent(own.id, b.tag).await,
+            )
+        })
+        .await;
+        if created.is_ok() || set.is_ok() || added.is_ok() {
+            failures.push(format!(
+                "B's tag was accepted as a parent on A: create {:?}, set {set:?}, add {added:?}",
+                created.map(|t| t.id)
+            ));
+        }
+        if hierarchy(own.id).await != before {
+            failures.push("refusing B's tag as a parent changed A's tag".to_string());
+        }
+        failures.extend(b_is_intact(app, &b).await);
+        assert!(
+            failures.is_empty(),
+            "{} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// A gather over a shared table (redirects) joining tags reaches only the
+/// request's blog's tags; and a network wide definition run directly on a
+/// blog host is refused.
+#[test]
+fn a_gather_from_a_shared_table_joins_only_this_blogs_tags() {
+    run_test(async {
+        let app = host_app();
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4d-ga", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4d-gb", admin).await;
+        let b = seed_b(app, tenant_b, admin).await;
+        common::ensure_plugin_tables(app, "trovato_redirects");
+        let slug: String = sqlx::query_scalar("SELECT slug FROM category_tag WHERE id = $1")
+            .bind(b.tag)
+            .fetch_one(&app.db)
+            .await
+            .expect("B's tag slug");
+        let source = format!("/{}", b.marker);
+        sqlx::query("INSERT INTO redirect (source, destination) VALUES ($1, $2)")
+            .bind(&source)
+            .bind(&slug)
+            .execute(&app.db)
+            .await
+            .expect("seed a redirect");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM redirect WHERE source = $1")
+                .bind(&source)
+                .execute(&db)
+                .await;
+        });
+        let definition: trovato_kernel::gather::QueryDefinition = serde_json::from_value(json!({
+            "base_table": "redirect",
+            "stage_aware": false,
+            "fields": [
+                { "field_name": "source", "table_alias": null, "label": null },
+                { "field_name": "label", "table_alias": "t", "label": "tag_label" }
+            ],
+            "relationships": [{
+                "name": "t",
+                "target_table": "category_tag",
+                "join_type": "left",
+                "local_field": "destination",
+                "foreign_field": "slug"
+            }]
+        }))
+        .expect("definition");
+        let display = trovato_kernel::gather::QueryDisplay {
+            items_per_page: Some(50),
+            ..Default::default()
+        };
+        let context = trovato_kernel::gather::QueryContext {
+            viewer: Some(admin_context()),
+            ..Default::default()
+        };
+        let run = |definition: trovato_kernel::gather::QueryDefinition| {
+            let display = display.clone();
+            let context = context.clone();
+            async move {
+                app.state
+                    .gather()
+                    .execute_definition(
+                        &definition,
+                        &display,
+                        1,
+                        std::collections::HashMap::new(),
+                        LIVE_STAGE_ID,
+                        &context,
+                    )
+                    .await
+                    .map(|result| serde_json::to_string(&result.items).unwrap_or_default())
+            }
+        };
+        let mut failures = Vec::new();
+
+        // Positive control: outside a request the join reaches B's tag.
+        match run(definition.clone()).await {
+            Ok(rows) if rows.contains(&format!("{} tag", b.marker)) => {}
+            other => failures.push(format!("the join outside a request: {other:?}")),
+        }
+        let on_a = Scope {
+            tenant: tenant_a,
+            network_host: false,
+        };
+        match tenant_scope::scope(on_a, run(definition.clone())).await {
+            Ok(rows) if !rows.contains(&format!("{} tag", b.marker)) => {}
+            other => failures.push(format!("the join on blog A: {other:?}")),
+        }
+
+        let network_wide: trovato_kernel::gather::QueryDefinition =
+            serde_json::from_value(json!({ "base_table": "item", "network_wide": true }))
+                .expect("definition");
+        if let Ok(rows) = tenant_scope::scope(on_a, run(network_wide)).await {
+            failures.push(format!(
+                "a network wide definition answered on blog A: {} byte(s)",
+                rows.len()
+            ));
+        }
+        failures.extend(b_is_intact(app, &b).await);
+        assert!(
+            failures.is_empty(),
+            "{} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     });
 }

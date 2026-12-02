@@ -318,13 +318,14 @@ impl Comment {
             .status
             .unwrap_or_else(|| CommentStatus::Published.as_i16());
 
-        let comment = sqlx::query_as::<_, Comment>(
-            r#"
-            INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, (SELECT tenant_id FROM item WHERE id = $2))
-            RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth
-            "#,
-        )
+        // The comment takes its item's blog, and only an item the request's
+        // blog can see takes one: on another blog's item nothing is written.
+        let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
+            "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, tenant_id) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, tenant_id FROM item WHERE id = $2{} \
+             RETURNING id, item_id, parent_id, author_id, subject, body, body_format, status, created, changed, depth",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
         .bind(id)
         .bind(input.item_id)
         .bind(input.parent_id)
@@ -335,11 +336,11 @@ impl Comment {
         .bind(status)
         .bind(now)
         .bind(now)
-        .fetch_one(executor)
+        .fetch_optional(executor)
         .await
         .context("failed to create comment")?;
 
-        Ok(comment)
+        comment.ok_or_else(|| anyhow::anyhow!("item not found: {}", input.item_id))
     }
 
     /// Find a comment by ID.

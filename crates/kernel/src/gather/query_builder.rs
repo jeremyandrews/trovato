@@ -52,6 +52,11 @@ pub struct GatherQueryBuilder {
     /// When set, adds `WHERE tenant_id = $id` to all queries.
     /// `None` means no tenant filtering (backward compatible).
     tenant_id: Option<Uuid>,
+    /// The tenant whose rows a join onto a per blog table may reach
+    /// (hosted tenancy part 2). Set by [`Self::with_tenant`], and on its own
+    /// by [`Self::with_join_tenant`] for a gather whose base table is shared:
+    /// a shared base row must not lead to another blog's tag or item.
+    join_tenant_id: Option<Uuid>,
     /// The viewer whose SQL-expressible access is pushed into the query as a
     /// mandatory predicate (Story 3.4). `None` disables the SQL predicate
     /// (item-access is then enforced entirely by the post-fetch pass); a viewer
@@ -91,6 +96,7 @@ impl GatherQueryBuilder {
             extensions: None,
             language: None,
             tenant_id: None,
+            join_tenant_id: None,
             viewer: None,
             record_published_column: None,
             field_kinds: HashMap::new(),
@@ -111,6 +117,7 @@ impl GatherQueryBuilder {
             extensions: None,
             language: None,
             tenant_id: None,
+            join_tenant_id: None,
             viewer: None,
             record_published_column: None,
             field_kinds: HashMap::new(),
@@ -133,6 +140,15 @@ impl GatherQueryBuilder {
     /// Set the tenant ID for multi-tenant query filtering.
     pub fn with_tenant(mut self, tenant_id: Uuid) -> Self {
         self.tenant_id = Some(tenant_id);
+        self.join_tenant_id = Some(tenant_id);
+        self
+    }
+
+    /// Restrict joins onto per blog tables to `tenant_id`'s rows (and the
+    /// shared ones a blog sees: the network's vocabularies, the workflow
+    /// stages) without filtering the base table.
+    pub fn with_join_tenant(mut self, tenant_id: Uuid) -> Self {
+        self.join_tenant_id = Some(tenant_id);
         self
     }
 
@@ -596,13 +612,24 @@ impl GatherQueryBuilder {
             .equals((Alias::new(&rel.name), Alias::new(&rel.foreign_field)));
 
             // A joined per blog table is the request's blog's rows only, as
-            // the base table is (hosted tenancy part 2); without a tenant the
-            // join is what it was.
-            match self.tenant_id {
+            // the base table is (hosted tenancy part 2), plus what a blog
+            // shares: the network's vocabularies and the workflow stages, as
+            // the category models read them. Without a tenant the join is
+            // what it was.
+            match self.join_tenant_id {
                 Some(tid) if crate::tenant_scope::is_per_blog_table(&rel.target_table) => {
-                    let on = sea_query::Condition::all()
-                        .add(on_condition)
-                        .add(Expr::col((Alias::new(&rel.name), Alias::new("tenant_id"))).eq(tid));
+                    let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+                    let visible = match rel.target_table.as_str() {
+                        "category" => sea_query::Condition::any()
+                            .add(tenant_col.clone().eq(tid))
+                            .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
+                        "category_tag" => sea_query::Condition::any().add(tenant_col.eq(tid)).add(
+                            Expr::col((Alias::new(&rel.name), Alias::new("category_id")))
+                                .eq("stages"),
+                        ),
+                        _ => sea_query::Condition::all().add(tenant_col.eq(tid)),
+                    };
+                    let on = sea_query::Condition::all().add(on_condition).add(visible);
                     query.join_as(
                         join_type,
                         Alias::new(&rel.target_table),
