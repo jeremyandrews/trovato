@@ -65,6 +65,27 @@ The integration targets of one shard build and run in a single `cargo test`
 invocation, so a target in another package (`trovato-mcp`) does not rebuild the
 kernel under different features.
 
+### The shared fixture is a library
+
+Every integration target is its own test binary, and every binary compiles
+what it includes. The shared fixture (`TestApp`, `shared_app`, `run_test` and
+the rest) is the crate `trovato-kernel-test-common`, in
+`crates/kernel-test-common`, so it is compiled once per shard;
+`crates/kernel/tests/common/mod.rs` re-exports it, and a test file still says
+`mod common;`. Until B396 it was that module's own source, compiled again into
+each of some 250 binaries: 3.6 of a binary's 4.4 seconds to build, and with
+four build jobs, building every kernel test binary took 336 s against 111 s
+now (measured locally, 2026-12-01). Put new shared helpers in the crate, not
+in a file beside `mod.rs`; a file there is compiled into every binary that
+includes it.
+
+The price is on shard 1. The crate is a dev-dependency of the kernel and
+depends on the kernel library, and cargo builds every dev-dependency before
+a package's unit tests, so the kernel's `--lib` unit test build now waits for
+the kernel library instead of building beside it. Shard 1's unit step went
+from about 185 s to about 280 s; its `@shard1` weight says so, and the
+partition gives it fewer integration targets.
+
 ### Four tests at a time inside a target
 
 `scripts/ci-test-shard.sh` sets `RUST_TEST_THREADS=4`, the runner's core
@@ -145,7 +166,7 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | --- | --- | --- |
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
-| A Test shard | 30 minutes: expected 20, plus half | `timeout-minutes` on the Test job |
+| A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
 
@@ -179,15 +200,71 @@ parser (`scripts/ci-test-timings.awk`), the guard and the shard script's target
 checks against made-up output; it runs first on shard 1 and in
 `scripts/pre-commit-check.sh`.
 
+### Where a Test shard's minutes go
+
+Measured 2026-12-01 from the job step times and the `test-timings-shard-N`
+artifacts, in seconds. *Setup* is the runner, the containers, the toolchain,
+the cache restore, the WASM plugins, Node, Pagefind and MinIO. *Unit* is the
+shard's unit or doc step (shard 4: the wait for disk space). *Build* is the
+first integration pass less its tests' own time: compiling and linking the
+shard's test binaries, and on shard 4 the kernel library too.
+
+| Run | Shard | Setup | Unit | Build | Pass 1 tests | Pass 2 | Wall |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 45438628822, three shards, when the budget was set | 1 | 84 | 123 | 353 | 176 | 174 | 15.3 min |
+| | 2 | 77 | 181 | 441 | 136 | 134 | 16.2 min |
+| | 3 | 87 | 96 | 533 | 251 | 233 | 20.1 min |
+| 46720291922, before | 1 | 104 | 175 | 423 | 237 | 225 | 19.5 min |
+| | 2 | 78 | 427 (cold cache) | 415 | 183 | 178 | 21.5 min |
+| | 3 | 101 | 203 | 584 | 279 | 272 | 24.1 min |
+| | 4 | 105 | 116 | 631 | 392 | 369 | 27.0 min |
+| 46754833195, after | 1 | 94 | 287 | 258 | 293 | 294 | 20.5 min |
+| | 2 | 107 | 299 | 294 | 257 | 237 | 20.0 min |
+| | 3 | 101 | 137 | 258 | 295 | 281 | 18.0 min |
+| | 4 | 106 | 48 | 425 | 263 | 253 | 18.4 min |
+
+Run 46748047179, the same change before the `--workspace` fix below, took
+18.3, 20.7, 15.0 and 14.2 minutes. Against 45438628822, the pass 1 and 2
+test time per shard roughly doubled (104 new targets, about 470 s a pass in
+all), and the build grew with the number of binaries until the fixture
+stopped being compiled into each.
+
+B396 found three causes for the growth from 20 minutes to 27. Building was
+the largest: each new test file paid about six seconds of compiling
+`tests/common` again, and some 100 were added in a week (see "The shared
+fixture is a library"). Shards 1 and 2 compiled the kernel library twice,
+because their unit step selected the whole workspace and the integration step
+selected packages with `-p`, which resolves other features (trovato-mcp turns
+on clap's `env`); `scripts/ci-test-shard.sh` now passes `--workspace`. And
+`@shard4` was 0 though shard 4 builds the kernel library and waits for the
+disk before its first test, so it was planned three minutes of tests too
+many. `field_index_test`, the slowest target, now copies one seeded template
+database per test instead of seeding twelve, which took it from 146 to 174 s
+to 71 s over both passes.
+
+Runner speed alone moves a shard by two minutes or so: run 46754833195's
+tests took a fifth longer than 46748047179's on the same commit's partition.
+A shard that restores no cache (8 of 25 shard starts in the runs above, most
+of them before B371 stopped pull requests saving caches) spends another four
+to six minutes building dependencies. If warm shards settle above 20 minutes
+again, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
+unit and doc steps to their own job.
+
 ## Remeasuring
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
 (`pass-N.tests`), the doc tests' (`doc.txt`), and the nextest JUnit report. To
 rebalance, take a recent run's artifacts and set each target's weight to the
-sum of its two passes; set the `@shard` lines to what each shard's unit or doc
-step took, and `@per_target` to what building one test binary costs (pass 1's
-step time minus its targets' own times, over the number of targets). The
+sum of its two passes. Set the `@shard` lines to what each shard does before
+its first integration test: for shards 1 to 3, their unit or doc step, which
+builds the kernel library too; for shard 4, which has no such step, its wait
+for the disk space plus the kernel library and fixture build at the start of
+its first pass (the log's `Compiling trovato-kernel` to its first test binary).
+Set `@per_target` to what building one test binary costs: pass 1's step time
+minus its targets' own times, less that library build on shard 4, over the
+number of targets. Count each fixed cost once, in `@shard` or in
+`@per_target`, never both. The
 partition is longest first onto the least loaded shard, so the weights only
 need to be right relative to each other.
 

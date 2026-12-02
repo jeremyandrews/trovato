@@ -267,8 +267,17 @@ pub fn site_options() -> trovato_kernel::generate::GenerateOptions {
 
 /// A directory holding links to the [`SITE_PLUGINS`] directories only.
 fn site_plugins_dir() -> std::path::PathBuf {
-    // A fixed place under `target/`, replaced each run, so runs leave nothing.
-    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("perf-plugins");
+    // A fixed place under `target/`, replaced each run, so runs leave nothing:
+    // `<target>/tmp`, which is what CARGO_TARGET_TMPDIR names. That variable is
+    // set only when an integration test itself is compiled, not this library,
+    // so the directory is found from the test binary, `<target>/<profile>/deps/`.
+    let dir = std::env::current_exe()
+        .expect("the test binary's path")
+        .ancestors()
+        .nth(3)
+        .expect("a test binary under <target>/<profile>/deps")
+        .join("tmp")
+        .join("perf-plugins");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the perf plugin directory");
     for name in SITE_PLUGINS {

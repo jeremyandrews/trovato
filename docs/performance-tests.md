@@ -16,7 +16,7 @@ later when somebody looks at a graph. Timings belong to the benchmark
 on a pull request.
 
 The tests live in `crates/kernel/tests/performance_test.rs`. The harness is
-`crates/kernel/tests/common/perf.rs`. The expected numbers are in
+`crates/kernel-test-common/src/perf.rs`. The expected numbers are in
 `crates/kernel/tests/fixtures/performance_counts.toml`.
 
 ## Writing a performance test
