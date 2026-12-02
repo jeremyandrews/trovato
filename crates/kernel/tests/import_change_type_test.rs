@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! B347: an `item` record whose `type` differs from the stored item's
 //! changes the item to the new type, as a new revision.
 
