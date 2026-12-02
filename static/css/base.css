@@ -1184,6 +1184,31 @@ form select:focus {
     margin-top: 0.25rem;
 }
 
+/* Hide field labels for body/content fields — show only the value.
+   Other scalar fields keep their label; it carries its own separator. */
+.field-field_body .field__label,
+.field-field_content .field__label {
+    display: none;
+}
+
+/* The search page's box: the field and its button on one row, as before the
+   form renderer drew them in a form item and an actions row (B83c). */
+.search-form.form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: center;
+}
+
+.search-form.form > .form-item {
+    flex: 1 1 16rem;
+    margin: 0;
+}
+
+.search-form.form > .form-actions {
+    margin: 0;
+}
+
 /* ═══════════════════════════════════════════════════════════════
    NARROW SCREENS
    ═══════════════════════════════════════════════════════════════ */

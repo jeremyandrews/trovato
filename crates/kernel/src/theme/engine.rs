@@ -3113,6 +3113,10 @@ mod tests {
             css.contains(phone),
             "base.css caps the indent at depth 3 on a phone: `{phone}`"
         );
+        assert!(
+            css.find(phone) > css.find(cap),
+            "the phone cap follows the depth rules; at equal specificity it must come later to win"
+        );
     }
 
     /// BG27a: `base.html` links the stock look (`theme.css`) only when the

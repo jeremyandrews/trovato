@@ -251,8 +251,11 @@ that follows the reader. That is the design below.
   `a:hover` underline, which only made sense against it). `theme.css`
   already repeats both rules, so the stock look keeps links without
   underlines while a new theme inherits underlined links in running text.
-  Navigation, buttons, pager links and comment action links keep no
-  underline through their own classes, which they already had.
+  Buttons, pager links and comment action links keep no underline through
+  their own classes, which they already had. Header navigation is stock look
+  (`theme.css`); each theme styles its own. The body field label rule and the
+  search box layout are kernel behaviour, not look, so they moved to
+  `base.css` too.
 - `theme.css` keeps only the stock look and its font `@import`, and is linked
   only when the rendering theme is the stock theme:
   `{% set rendering_theme = theme_name() %}` then
@@ -605,7 +608,9 @@ scheduled theme changes, settings import and export (BL candidates later).
   against `--page`, `--surface` and the input's fill) and the
   `.button--secondary` fill (new `--button-secondary`, with `--text` on it at
   4.5:1); `--rule`, `--rule-strong` and the remaining `--gray-200` rules =
-  `--border`. `--notice-*-bg` and `--message-*-bg` are `--ok`, `--warn` or
+  `--border`. `--notice-*-border` and `--message-*-border` are `--ok`,
+  `--warn` or `--error` (3:1 against `--surface`). `--notice-*-bg` and
+  `--message-*-bg` are `--ok`, `--warn` or
   `--error` mixed into `--surface`, with their text at 4.5:1 on them;
   `.button--danger` text is whichever of `--text` and `--page` reaches 4.5:1
   on `--error`. Shape and motion properties (`--radius*`, `--shadow*`,
@@ -690,9 +695,13 @@ scheduled theme changes, settings import and export (BL candidates later).
   :root[data-scheme=device] {…} }`, so a reader who picks "Device" always
   follows their device, whatever the owner fixed. A test (part (d)) renders
   each owner setting against each reader choice, no stored choice
-  included, and device mode (3 × 4 × 2) and checks the resolved page colour. Each scheme block sets
-  `color-scheme` to its own mode (`:root` with no fixed scheme sets
-  `light dark`), so form controls and scrollbars follow the scheme shown.
+  included, and device mode (3 × 4 × 2) and checks the resolved page colour
+  and the root's computed `color-scheme`. Each scheme block sets
+  `color-scheme` to its own mode, and `:root[data-scheme=light]` and
+  `:root[data-scheme=dark]` always set `color-scheme: light` and
+  `color-scheme: dark` even when that mode's tokens sit on `:root` (`:root`
+  with no fixed scheme sets `light dark`, which only the device then
+  resolves), so form controls and scrollbars follow the scheme shown.
 - **Dark palettes:** never pure black backgrounds or pure white body text:
   background OKLCH L at least 0.18; body text L at most 0.95; body text
   contrast between 7:1 and 15:1; APCA |Lc| at least 75 for body text (90
@@ -846,7 +855,8 @@ template but the masthead.
   depth 3 (6rem; deeper indents leave too little line and scroll the page
   sideways), as built in part (a), and from depth 4 the comment
   shows "In reply to <name>" as text above its body. On wider screens the cap is
-  depth 6, as built in part (a).
+  depth 6, as built in part (a), and from depth 7 the comment shows "In reply
+  to <name>" the same way.
 - Images render the post's alt text; `alt=""` only when the author marked the
   image decorative; the caption is never repeated as alt (a `figcaption` with
   the same text as the alt is a test failure). A grid link's accessible name
@@ -1397,4 +1407,4 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
   styles.
 - Tests: the inline style guard (and its self test), the script guard, the
   depth class render test, and the stock only `theme.css` link test.
-- Screenshots and pixel diff: `docs/images/bg27a/`.
+- Contact sheet with the pixel diff results: `docs/images/bg27a/contact-sheet.png`.
