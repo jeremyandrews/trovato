@@ -314,15 +314,17 @@ only where a theme lists them.
 | `density` | token | `airy`, `regular`, `compact` | spacing scale; body line height never under 1.5 |
 | `sidebar` | structural | at most three of `none`, `left`, `right` (`right` is the inline end and `left` the inline start, so they swap sides on right to left pages; the screen labels them "After the text" and "Before the text" there) | a class on `<body>` |
 | `header_style` | structural | at most three per theme, from the theme's list | a class on `<body>` |
-| `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser) and the grouping (`sections` by promoted category, `titles` by year with an `h2` per year, otherwise none); never a template per value |
+| `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
 | `featured_images` | structural | at most `on`, `off`; a theme may list only `on` (Pellicola does); Bolina, Pietra and Rivista list `on`, `off` (default `on`); Cronaca and Foglio do not list it and show no list images | a class on `<body>`; `off` hides the item's image in lists and signatures, never on the post page |
 | `logo`, `logo_dark`, `header_image`, `favicon` | upload | a file id (see "Uploaded images") | markup only, never CSS |
 | `logo_alt`, `header_image_alt` | text | plain text, 1 to 150 characters after trimming, no character of general category Cc or Cf (so no bidi overrides U+202A to U+202E or U+2066 to U+2069) | HTML through autoescape only |
 | `header_image_decorative` | bool | `true`, `false` | empty `alt` when true |
 
 **Content fields themes read.** By machine name, when the item's type has
-them: `field_image` (the featured image; otherwise the first image in the
-body), `field_place` (short text), `field_conditions` (short text, at most 60
+them: `field_image` (the featured image; otherwise, in teaser shapes and
+signatures only, the first image in the body; in `full` and on the post page
+an item without `field_image` shows no separate lead photo, so no image
+appears twice), `field_place` (short text), `field_conditions` (short text, at most 60
 characters), `field_position` (latitude and longitude, validated). A missing
 field leaves its cell out; no theme requires one. The demo seed creates them.
 
@@ -335,7 +337,17 @@ palette surface, not a photo).
 **Image boxes (every theme):** the header image shows at
 `aspect-ratio: 3 / 1` (2 / 1 below 40rem), `object-fit: cover`, at most 40vh
 tall, with `width` and `height` attributes. The logo shows at most 3rem tall
-(2.25rem below 40rem) and 16rem wide, keeping its own ratio.
+(2.25rem below 40rem) and 16rem wide, keeping its own ratio. The
+header image renders only in a `photo` header style; the customise screen
+shows the header image control only in themes that list `photo` (Bolina,
+Pietra), and `photo` with no image uploaded renders as the theme's first
+header style. List and signature images: Bolina's log thumbnail 1:1 at
+4.5rem; cards, Rivista section items, Rivista's lead and Bolina's strip
+photo 3:2; Pietra's lead photo keeps its own ratio, at most 70vh tall; all
+crop with `object-fit: cover` except Pietra's. `cards` (every theme that
+offers it): the shared teaser on a `--surface` card, image above title, then
+summary and byline, in `repeat(auto-fill, minmax(min(100%, 18rem), 1fr))`
+with 1.5rem gaps.
 
 Enum values are closed Rust enums parsed with `serde` (`deny_unknown_fields`
 on the settings struct); numbers are fixed steps, not free floats. Structural
@@ -358,12 +370,14 @@ sidebar = ["none", "right"]
 fonts = ["atkinson-hyperlegible-next", "literata", "source-serif-4", "system-sans", "system-serif"]
 header_style = ["plain", "photo"]
 post_list = ["log", "cards", "full"]
+featured_images = ["on", "off"]
 
 [defaults]
 palette = "bonaccia"
 font_heading = "atkinson-hyperlegible-next"
 font_body = "literata"
 post_list = "log"
+featured_images = "on"
 header_style = "plain"
 sidebar = "none"
 line_length = "medium"
@@ -400,8 +414,9 @@ bounds and the theme's declared options, checks the two web font family cap,
 checks upload ownership, derives the adjusted accent and returns the value
 to store. A `theme_settings.<machine name>` write is refused unless that theme
 is offered to the blog (`themes_offered` or its `themes_extra`) and installed,
-the same check as `theme_default`. Reads parse the stored JSON through the same
-function; a value that no longer validates (a kernel release narrowed a
+the same check as `theme_default`. Reads parse the stored JSON field by field
+(`deny_unknown_fields` applies to writes only; on read an unknown key is
+ignored and logged once); a value that no longer validates (a kernel release narrowed a
 bound, a theme dropped a palette, an uploaded file was deleted) is replaced
 **per field** by the theme's default and logged once at `warn`, so one bad
 field never unstyles a blog.
@@ -692,6 +707,9 @@ scheduled theme changes, settings import and export (BL candidates later).
   `airy` 1.7 and 1.25, `regular` 1.6 and 1, `compact` 1.55 and 0.75.
   Headings 1.15 to 1.3.
 - Measure (`--measure`) 45, 62 or 75 `ch` by `line_length`.
+- Breakpoints: "on phones" means below 40rem and "on desktop" 40rem and
+  wider, unless a section names another width (Cronaca's two columns and
+  Rivista's three item rows from 60rem, two items a row from 40rem).
 
 ### Fonts (part (e))
 
@@ -966,8 +984,8 @@ test is moved, not the test).
 No two themes share a default post list style, so no two share both the
 default list and the front page signature. The signature belongs to the theme,
 not the list style: Bolina's strip and Rivista's lead stay above whichever
-`post_list` is chosen, Cronaca's aside lives in its sidebar, and Pietra's
-and Foglio's signatures are their default list and change with it.
+`post_list` is chosen, Cronaca's aside lives in its sidebar, and Pietra's,
+Foglio's and Pellicola's signatures are their default list and change with it.
 
 | Theme | For | Default post list | Front page signature |
 |---|---|---|---|
@@ -1184,8 +1202,8 @@ hierarchy.*
   (uppercase with 0.08em letter spacing and a rule on the inline start side,
   Rivista's mark; not synthesised small caps), never colour only.
 - **Post list `sections` (default):** posts grouped under section headings
-  (one per category the owner promotes; with none promoted, the four
-  categories with the most recent posts), each section a row of three items
+  (one per category, the four
+  categories with the most recent posts; choosing sections is a later BL candidate), each section a row of three items
   (image above title, then summary and byline) on desktop, one column on
   phones. Also offered: `cards`, `dense`.
 - **Front page signature, lead story over sections:** the newest promoted
@@ -1244,7 +1262,7 @@ hierarchy.*
   (Pellicola's default `narrow`);
   galleries as a vertical sequence, not a carousel.
 - **Header style:** `minimal` (name and a `<details><summary>Menu</summary>` disclosure holding
-  the navigation, which works with scripts off; default), `plain`.
+  the navigation, which works with scripts off; default), `plain`. No sidebar.
 - **Palettes:**
   - *Camera oscura* (darkroom; Pellicola's `[defaults]` sets this palette,
     `line_length = "narrow"` and `scheme = "dark"`, the only theme whose default scheme is not `device`;
