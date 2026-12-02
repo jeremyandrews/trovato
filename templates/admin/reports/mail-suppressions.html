@@ -10,8 +10,9 @@
 
 {% block page_title %}{{ t(s="Suppressed addresses") }}{% endblock page_title %}
 
+{% block page_intro %}<p class="page-intro">{{ t(s="No blog on the network mails these addresses. A hard bounce or an address added here stops all mail; a spam complaint stops bulk mail only.") }} <a href="/admin/reports/mail">{{ t(s="Back to the mail log") }}</a></p>{% endblock page_intro %}
+
 {% block content %}
-<p>{{ t(s="No blog on the network mails these addresses. A hard bounce or an address added here stops all mail; a spam complaint stops bulk mail only.") }} <a href="/admin/reports/mail">{{ t(s="Back to the mail log") }}</a></p>
 
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}

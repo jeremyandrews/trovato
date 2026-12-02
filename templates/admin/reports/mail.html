@@ -11,12 +11,9 @@
 
 {% block page_title %}{% if owner %}{{ t(s="Blog mail") }}{% else %}{{ t(s="Mail log") }}{% endif %}{% endblock page_title %}
 
+{% block page_intro %}{% if owner %}<p class="page-intro">{{ t(s="The mail this blog sent and is sending, kept for {days} days.", days=retention_days) }}</p>{% else %}<p class="page-intro">{{ t(s="Every message the network sent and is sending, kept for {days} days.", days=retention_days) }} <a href="/admin/reports/mail/suppressions">{{ t(s="Suppressed addresses") }}</a></p>{% endif %}{% endblock page_intro %}
+
 {% block content %}
-{% if owner %}
-<p>{{ t(s="The mail this blog sent and is sending, kept for {days} days.", days=retention_days) }}</p>
-{% else %}
-<p>{{ t(s="Every message the network sent and is sending, kept for {days} days.", days=retention_days) }} <a href="/admin/reports/mail/suppressions">{{ t(s="Suppressed addresses") }}</a></p>
-{% endif %}
 
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}

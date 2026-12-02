@@ -9,8 +9,9 @@
 
 {% block page_title %}{{ t(s="Message {id}", id=message.id) }}{% endblock page_title %}
 
+{% block page_intro %}<p class="page-intro"><a href="/admin/reports/mail">{{ t(s="Back to the mail log") }}</a></p>{% endblock page_intro %}
+
 {% block content %}
-<p><a href="/admin/reports/mail">{{ t(s="Back to the mail log") }}</a></p>
 
 <section class="admin-card" aria-labelledby="mail-status-heading">
     <h2 id="mail-status-heading" class="report-heading">{{ t(s="Status") }}</h2>
