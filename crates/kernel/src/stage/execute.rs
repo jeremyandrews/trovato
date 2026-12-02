@@ -36,7 +36,7 @@ fn for_key_share(lock: bool) -> &'static str {
 }
 
 /// Load what publishing `source` onto `target` depends on. With `lock`, the
-/// rows the publish writes or depends on are locked as the module says.
+/// rows the publish writes or depends on are locked as the file header says.
 pub(crate) async fn load_snapshot(
     tx: &mut Transaction<'_, Postgres>,
     source: Uuid,

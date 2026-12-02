@@ -9,17 +9,28 @@
 //! 3. **Items**: Content items (depend on types and categories)
 //! 4. **Dependents**: Menus, aliases, etc. (reference content)
 //!
-//! All phases execute within a single database transaction. If any phase fails,
-//! the entire transaction rolls back.
+//! A publish is decided by one pure function, [`plan::plan_publish`], from a
+//! snapshot of what the stage and Live hold ([`plan::PublishSnapshot`]) to an
+//! ordered list of writes or a cancel ([`plan::PublishPlan`]). `execute.rs`
+//! loads the snapshot inside the publish transaction and carries the steps out
+//! in that same transaction; it writes nothing the plan does not name. If any
+//! step fails, the entire transaction rolls back.
 //!
 //! ## Conflict Detection
 //!
-//! Before publishing, the system detects potential conflicts:
-//! - **Cross-stage conflicts**: Multiple stages have changes to the same entity
-//! - **Live-modified conflicts**: Live version was changed after staging began
+//! The plan reports, before any write:
+//! - **Cross-stage conflicts**: another stage has the same config entity, the
+//!   same alias path and language, or a copy (or deletion) of the same logical
+//!   item (`item_group_id`).
+//! - **Live-modified conflicts**: the Live config revision, or the Live copy of
+//!   an item, changed after the stage's version was made (or after the stage
+//!   recorded its deletion).
+//! - **Missing targets**: a staged alias or menu link whose item will not be
+//!   on Live; it stays on the stage whatever the resolution.
 //!
-//! Conflicts are reported but don't block publish (warn-only mode).
-//! Users can choose to Skip, Overwrite, or Cancel per conflict.
+//! The publisher resolves them with Skip (the entity and what depends on it
+//! stay where they are), Overwrite (publish it; the last publish wins) or
+//! Cancel (publish nothing if there is any conflict).
 
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
