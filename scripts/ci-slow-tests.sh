@@ -80,6 +80,8 @@ FAILED=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
   BEGIN {
     while ((getline line < allow) > 0) {
       if (line ~ /^[ \t]*(#|$)/) continue
+      # `@target` lines belong to the per target budget, scripts/ci-time-budgets.sh.
+      if (line ~ /^[ \t]*@target[ \t]/) continue
       n = split(line, f, "|")
       if (n < 3) { printf "malformed line in .config/slow-tests.txt (want name | seconds | reason): %s\n", line; continue }
       name = f[1]; gsub(/^[ \t]+|[ \t]+$/, "", name)

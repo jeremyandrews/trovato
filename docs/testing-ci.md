@@ -6,7 +6,7 @@ test lands, and the time budget that keeps a pull request's wait short.
 ## How CI is split
 
 Every job starts at once, so the slowest job is how long a pull request waits.
-The test work is in three jobs.
+The test work is in three jobs, and a fourth holds it to its time budgets.
 
 **Test**, four shards. Each shard is one runner with its own Postgres and
 Redis. Every shard runs:
@@ -25,7 +25,12 @@ Redis. Every shard runs:
    twice, against the same database, then the guards that the second pass did
    not grow the shared fixture and that the shared conference fixture is unique.
 
-3. The slow test budget (below).
+3. The slow test budget, then the target and shard time budgets (below, and
+   "Keeping tests short").
+
+**Test time budgets**, one small job after the four shards: the weights
+drift and suite gates, which need every shard's timings, and on `main` a job
+summary of each shard and the suite against their budgets.
 
 **Cluster** builds the release image and runs `cluster_test` against two
 kernels behind a proxy, under nextest.
@@ -153,7 +158,8 @@ Nowhere in particular: there is no list to add it to.
 - A doc test runs in shard 3.
 - A new file in `crates/*/tests/` is found by `cargo metadata` and given to one
   shard. Until its time is recorded in `.config/ci-test-weights.txt` it is
-  scheduled at the `@default` weight.
+  scheduled at the `@default` weight, and once it measures over twice that,
+  the weights drift gate fails until its line is added.
 
 An integration target must pass alone on a fresh database: the shard it lands
 in, and which targets share its database, change whenever the weights do. If it
@@ -166,6 +172,9 @@ plugin enabled, enable it; never rely on a target that sorts before it.
 | --- | --- | --- |
 | One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
 | An allowlisted test | twice its recorded time | the same |
+| One target, both passes | 60 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
+| A shard's integration passes | 1200 s | the same |
+| The suite's integration passes | 5% over the last `suite` baseline | the same |
 | A Test shard | 30 minutes: expected 20, plus half (measured 2026-12-01, below) | `timeout-minutes` on the Test job |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Cluster | 40 minutes: expected 27 (a pull request that changes `Cargo.lock`: 24 and 30 in two runs), plus half | `timeout-minutes` on the Cluster job |
@@ -250,11 +259,84 @@ to six minutes building dependencies. If warm shards settle above 20 minutes
 again, the recorded remedy is backlog key `ci-split-unit-doc-job`: move the
 unit and doc steps to their own job.
 
+## Keeping tests short
+
+The 30 s line stops one slow test. It did not stop the growth B396 undid:
+no test crossed it, and the time came from many tests under it, from
+building a binary per new test file, and from weights that no longer matched
+the targets. The only signal was the 30 minute cancel, after the cause had
+merged. Four more gates now read the timings each shard records, never a
+job's wall clock, so a set of artifacts always gets the same answer. Their
+numbers live in one file, `.config/ci-budgets.txt`, with the runs they were
+measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
+
+| Gate | Where it runs | Budget | Fails when |
+| --- | --- | --- | --- |
+| Target | each Test shard, step *Target time budget* | `target 60` | a target's two passes add up to more than 60 s, or more than twice its `@target` line in `.config/slow-tests.txt` |
+| Shard | each Test shard, step *Shard time budget* | `shard 1200` | the shard's two integration passes, building and linking included, take more than 1200 s; it prints the shard's ten most expensive targets |
+| Weights drift | *Test time budgets* job, after the four shards | `drift 2` | a target measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it), or an unlisted target measures over twice `@default` |
+| Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | the four shards' passes add up to more than 5% over the baseline |
+
+How each one measures:
+
+- **Target** sums libtest's `finished in` for the target over both passes
+  (`pass-N.txt`), the time it holds its shard. Not the sum of its tests' own
+  times: four run at once, and a test waiting for a lock is charged the wait,
+  so that sum counts the same second up to four times (`field_index_test`:
+  435 test-seconds in 126 s).
+- **Shard** adds `pass-1.time` and `pass-2.time`, which
+  `scripts/ci-test-shard.sh` writes (`PASS_TIME_FILE`): the first pass
+  builds and links the shard's test binaries and runs them, the second runs
+  them again. Setup, the cache restore and the unit step are left out; they
+  vary with the runner, not with the tests. A shard that restored no exact
+  cache (`cache-hit.txt`, rust-cache's output) builds its dependencies too,
+  so it is reported, not failed.
+- **Weights drift** and **Suite ratchet** need every shard, so they run in
+  the *Test time budgets* job, which downloads the four `test-timings-shard-N`
+  artifacts once the Test shards pass. The suite is reported, not failed, if
+  any shard restored no exact cache. On a push to `main` both warn instead
+  of failing (the pull request already passed them), and the job summary
+  shows each shard against its budget and the suite against its baseline,
+  so drift is visible before it fails anyone.
+
+Every report a gate reads must exist and hold a number; a missing or empty
+one fails the gate. `scripts/ci-scripts-test.sh` tests each gate under and
+over its budget against made up timings.
+
+### Fixing a red gate
+
+Each message names the file to edit and the line to write. There are three
+ways out, and a reviewer sees which one was taken:
+
+1. **Make the test faster.** The shard gate's table and the target gate's
+   list say where the time went. This is the fix to try first.
+2. **Rebalance the weights.** A drift failure gives the exact line for
+   `.config/ci-test-weights.txt`; write it in the same pull request, and the
+   partition moves the target where it fits. A shard over budget while the
+   suite is inside its own usually means the weights are stale: refresh them
+   (below) and the shards even out.
+3. **Raise a budget, with a reason a reviewer reads.** For one target, an
+   `@target <package>::<target> | <seconds> | <reason>` line in
+   `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
+   a new last line in `.config/ci-budgets.txt`: `suite <seconds> | <date and
+   run>: <why the added time is worth it>`. A pull request that made the
+   suite faster may add a lower one. The `shard` budget moves only with the
+   Test job's `timeout-minutes` and the table above.
+
+The first baselines (2026-12-02), from the warm runs after B396 listed in the
+budgets file: the slowest target off the allowlist took 46.6 s; shards took
+566 to 1090 s; the suite 2817 to 3679 s, so the baseline is 3700 s, the
+slowest run rounded up, since runner speed alone moves the total by about
+ten percent. Against the B396 "before" runs 46713247133 and 46720291922 the
+shard gate fails shard 4 (1469 and 1392 s).
+
 ## Remeasuring
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
-(`pass-N.tests`), the doc tests' (`doc.txt`), and the nextest JUnit report. To
+(`pass-N.tests`), each pass's seconds (`pass-N.time`), whether the shard
+restored an exact cache (`cache-hit.txt`), the doc tests' (`doc.txt`), and the
+nextest JUnit report. To
 rebalance, take a recent run's artifacts and set each target's weight to the
 sum of its two passes. Set the `@shard` lines to what each shard does before
 its first integration test: for shards 1 to 3, their unit or doc step, which
