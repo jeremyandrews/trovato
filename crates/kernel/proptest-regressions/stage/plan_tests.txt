@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5b8994e47049c4043418198ca7418ac02d487a9f2191c732e0090bba1384d2cb # shrinks to raw = Raw { places: [Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Elsewhere, Live { group: 0, changed: 0 }], staged_aliases: [(1, 1, "/item/00000000-0000-0000-0000-000000000007"), (1, 0, "/item/00000000-0000-0000-0000-000000000003")], live_aliases: [], staged_links: [], live_links: [], item_deletions: [], alias_deletions: [], link_deletions: [], other_deletions: 0, config: [], live_config: [], other_stages: [] }, resolution = SkipAll
+cc b6b312d40d51ded1dec43900bdda1bea9071512586551b23d1c18bbe64142858 # shrinks to raw = Raw { places: [Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }, Live { group: 0, changed: 0 }], staged_aliases: [(1, 0, "/item/00000000-0000-0000-0000-000000000006")], live_aliases: [], staged_links: [], live_links: ["/a1"], item_deletions: [(5, 0)], alias_deletions: [], link_deletions: [], other_deletions: 0, config: [], live_config: [], other_stages: [] }, resolution = SkipAll

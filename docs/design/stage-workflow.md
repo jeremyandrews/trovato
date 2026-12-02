@@ -78,11 +78,9 @@ tutorial chapter says so.
 ## 4. What moves with the item
 
 An item's URL aliases and menu links on the source stage move to the target in
-the same transaction as the item row. `stage/mod.rs` already moves a whole
-stage's aliases and menu links (`publish_dependents_to_target`); that SQL is
-narrowed by an optional item, and both the whole-stage publish and the
-one-item move call it, so there is one statement per table rather than a
-second copy beside it. An item's dependents are the aliases whose `source` is
+the same transaction as the item row, through `stage::move_dependents`,
+whose SQL is narrowed by an optional item. (A whole-stage publish no longer
+calls it: since B400e it moves the rows its plan names, section 9.) An item's dependents are the aliases whose `source` is
 `/item/{id}` and the menu links whose `path` is `/item/{id}`, on the source
 stage. A conflict (the target already has an alias with that path) fails the
 move and rolls back the item, rather than overwriting the target's row.
@@ -207,3 +205,107 @@ count and the page share one `WHERE`.
 **Pagefind is Live only.** The static index is built from published Live items
 (`cron/pagefind.rs`) and served to everyone, so it never contains a stage's
 content; an editor reading a stage uses the server-side search.
+
+## 9. Publishing a stage (B400e)
+
+Until B400e a stage publish detected some conflicts (config in two stages,
+config changed on Live, an alias path in two stages), returned early on
+Cancel, built the list of entities to skip and then never used it: every
+write ran regardless, so Skip behaved as Overwrite. Items had no conflict
+detection at all, and nothing checked what a publish left pointing at
+nothing.
+
+**Decision.** A publish is decided by one pure function and carried out by
+code that only follows it.
+
+- `stage/plan.rs`: `plan_publish(snapshot, resolution) -> PublishPlan`.
+  `PublishSnapshot` is plain values: the stage's items (id, item group, when
+  the copy was made), aliases, menu links and staged config, its deletion
+  records, the Live rows the publish depends on or removes, and what the
+  other stages hold of the same entities. `PublishPlan` is `Cancelled {
+  conflicts }` or `Writes { conflicts, steps }`, each step a plain enum:
+  `PublishConfig`, `PublishCategory` (both never planned: config and
+  categories are not stageable yet), `MoveItem`, `DeleteItem`,
+  `DeleteAlias`, `DeleteMenuLink`, `MoveAlias`, `MoveMenuLink` and
+  `DiscardDeletion` (a deletion record of a kind the publish does not
+  apply, dropped as it always was). The function is synchronous, total and
+  free of I/O, every type is serializable, and it is a chain of small named
+  functions, so a formal model can mirror it one function at a time.
+- `stage/execute.rs`: loads the snapshot inside the publish transaction,
+  locking what the steps write (`FOR UPDATE`) and every Live item a staged
+  alias or menu link points at (`FOR KEY SHARE`, so it cannot be deleted
+  under the publish), then runs the steps in order, consecutive steps of one
+  kind as one statement. The search index queue is told what the steps move
+  and delete, and the caches are invalidated after the commit, as before.
+  `detect_conflicts` reads the same snapshot without locks and returns the
+  plan's conflicts, so what an editor is shown and what a publish decides
+  cannot differ.
+
+**Conflicts.** Reported for:
+
+- a staged config entity another stage also stages, or whose Live revision
+  is newer than the staged one (as before);
+- a staged alias whose path and language another stage also has (as
+  before), its entity id being the alias path;
+- a staged item whose logical item (`item_group_id`) another stage also has
+  a copy of or deletes (`CrossStage`), or whose Live copy changed after the
+  stage copy was made (`LiveModified`, from the copy's `created` and the Live
+  copy's `changed`); and an item the stage deletes that another stage also
+  touches or that changed on Live after the deletion was recorded. Its
+  entity id is the staged copy's (or deleted item's) id. No migration was
+  needed: `item_group_id`, `created` and `changed` already hold this.
+- a staged alias or menu link whose item will not be on Live after the
+  publish (`MissingTarget`): an item on another stage, an item that does not
+  exist, or a staged item that is skipped. It is never moved, whatever the
+  resolution, and stays on its stage.
+
+**Skip, Overwrite and Cancel now mean what they say.**
+
+- **Skip** leaves the entity where it is: no step names it, and no step
+  names what depends on it. A skipped item keeps its staged aliases and menu
+  links on the stage; a skipped deletion keeps the item, what points at it,
+  and the deletion record; a skipped alias path keeps every staged alias with
+  that path, and the staged menu links to it, on the stage. Skip applies to
+  every conflict reported, the held references included.
+- **Overwrite** publishes the entity: the last publish wins. A `PerEntity`
+  resolution that does not name a conflicted entity overwrites it, as before.
+- **Cancel** with any conflict writes nothing; with none it publishes.
+
+**No dangling references.** Deleting an item in a publish removes what
+points at it, exactly as deleting a Live item directly does
+(`Item::delete_in`): its aliases on Live and on the stage, and the menu links
+on Live and on the stage to its `/item/{id}` path or to one of those aliases.
+The alternative, refusing the publish, was rejected because the direct delete
+path already chose removal and a publish should not decide the same question
+differently. Removed menu links promote their children, as
+`MenuLink::delete_in` does. References from other stages are left to those
+stages: when one is published, its reference to the deleted item is held
+back as a missing target.
+
+**Order.** Steps run config, categories, items, dependents. Within items:
+moves, then deletes. Within dependents: deletes, then alias moves, then menu
+link moves, then discarded records, so a moved alias never collides with a
+Live alias the same publish deletes. Each step's reference is satisfied by
+Live plus the steps before it.
+
+**Guarantees, held by property tests** (`stage/plan_tests.rs`, `proptest`
+over random snapshots and resolutions; run at 10,000 cases each):
+
+1. steps run in phase order and each step's reference is on Live or put
+   there by an earlier step;
+2. Cancel with any conflict yields no steps, and only Cancel cancels;
+3. a skipped entity and its dependents appear in no step;
+4. every entity touched by another stage or changed on Live after staging
+   is reported (checked against an independent oracle);
+5. every step names an entity of the stage: a staged row, a deletion it
+   recorded, or a reference to an item the same plan deletes;
+6. the published state has no dangling reference the publish made;
+7. a snapshot survives a JSON round trip and plans the same.
+
+**What did not change.** The counts (`items_published` is the items moved,
+`items_deleted` the items deleted, `dependents_published` the aliases and
+menu links moved; with nothing skipped, the same numbers as before), the
+cache invalidation after commit, a staged alias that collides with a Live
+alias of the same path still failing the publish on the unique constraint
+rather than overwriting it, and config staging (still reported, never
+written).
