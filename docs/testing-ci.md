@@ -6,26 +6,30 @@ test lands, and the time budget that keeps a pull request's wait short.
 ## How CI is split
 
 Every job starts at once, so the slowest job is how long a pull request waits.
-The test work is in three jobs.
+The test work is in four jobs.
+
+**Unit and doc tests** (`unit`), one runner with its own Postgres and Redis
+(some unit tests use them) and the WASM plugins (some load them). It runs, in
+order, each step whatever the one before it did:
+
+1. the migration compatibility rule, on its own so a failure says what it is;
+2. every library unit test (`--lib`), under nextest;
+3. every binary target's unit tests (`--bins`), under nextest;
+4. every doc test (`--doc`), under cargo;
+5. the slow test budget (below), over both JUnit reports and the doc timings.
+
+Until B422 these ran one part on each of Test shards 1 to 3, before that
+shard's integration tests, and so set the slowest shard's time. The job
+restores the Test job's dependency cache and saves none of its own.
 
 **Test**, four shards. Each shard is one runner with its own Postgres and
 Redis. Every shard runs:
 
-1. One part of the unit and doc tests, chosen so the first three come out
-   even (shard 4 has none, and the partition gives it more integration
-   targets instead):
-
-   | Shard | Runs | Runner |
-   | --- | --- | --- |
-   | 1 | the migration compatibility rule, then every library unit test (`--lib`) | nextest |
-   | 2 | every binary target's unit tests (`--bins`) | nextest |
-   | 3 | every doc test (`--doc`) | cargo |
-
-2. Its share of the integration test targets (`scripts/ci-test-shard.sh`),
+1. Its share of the integration test targets (`scripts/ci-test-shard.sh`),
    twice, against the same database, then the guards that the second pass did
    not grow the shared fixture and that the shared conference fixture is unique.
 
-3. The slow test budget (below).
+2. The slow test budget (below), over both passes.
 
 **Cluster** builds the release image and runs `cluster_test` against two
 kernels behind a proxy, under nextest.
@@ -34,17 +38,20 @@ kernels behind a proxy, under nextest.
 The number it reports gates nothing, but the job runs every test again under
 instrumentation and can fail like any other. It ran only after a merge until
 B371, and so failed on every push to `main` for two days while every pull
-request showed green. Each shard runs the same part of the unit tests as the
-Test shard of its number (no doc tests) and the same integration targets,
+request showed green. Shard 1 runs the library unit tests and shard 2 the
+binary targets' (no doc tests; this is how the Test shards split them before
+B422), and each runs the same integration targets as the Test shard of its
+number,
 through `scripts/ci-test-shard.sh` with `CARGO_TEST="cargo llvm-cov
 --no-report"`, once: `SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-coverage-shard.sh`
 is the whole step. Both parts always run, so a failing unit test does not
 hide the integration targets. Sharded for disk as much as for time: one
 runner holding every instrumented test binary ran out of space.
 
-In the Test job too, a failing unit, doc or migration rule step does not skip
-the integration passes: those steps run on the outcome of the setup step
-before them, not on the default `success()`.
+In the Unit and doc tests job, a failing migration rule or unit step does not
+skip the steps after it: each runs on the outcome of the plugin build, not on
+the default `success()`. In the Test job, every step from the disk wait on
+runs on the outcome of the step before it in the integration chain.
 
 ### Unit tests under nextest, integration targets under libtest
 
@@ -79,12 +86,12 @@ now (measured locally, 2026-12-01). Put new shared helpers in the crate, not
 in a file beside `mod.rs`; a file there is compiled into every binary that
 includes it.
 
-The price is on shard 1. The crate is a dev-dependency of the kernel and
-depends on the kernel library, and cargo builds every dev-dependency before
-a package's unit tests, so the kernel's `--lib` unit test build now waits for
-the kernel library instead of building beside it. Shard 1's unit step went
-from about 185 s to about 280 s; its `@shard1` weight says so, and the
-partition gives it fewer integration targets.
+The price is on the library unit tests. The crate is a dev-dependency of
+the kernel and depends on the kernel library, and cargo builds every
+dev-dependency before a package's unit tests, so the kernel's `--lib` unit
+test build waits for the kernel library instead of building beside it. On
+shard 1 that step went from about 185 s to about 280 s, which is why B422
+moved the unit and doc tests out of the shards into their own job.
 
 ### Four tests at a time inside a target
 
@@ -149,8 +156,8 @@ build takes a quarter less CPU. A local build is unchanged.
 
 Nowhere in particular: there is no list to add it to.
 
-- A unit test (`#[test]` in `src/`) runs in the shard that runs its target kind.
-- A doc test runs in shard 3.
+- A unit test (`#[test]` in `src/`) or a doc test runs in the Unit and doc
+  tests job.
 - A new file in `crates/*/tests/` is found by `cargo metadata` and given to one
   shard. Until its time is recorded in `.config/ci-test-weights.txt` it is
   scheduled at the `@default` weight.
@@ -194,9 +201,12 @@ guard prints: `<binary id> <test name>` for a unit test, `<package>::<target>
 <test name>` for an integration test, `doc::<crate>` for doc tests, or a bare
 `<package>::<target>` for a target as above.
 
-The budget step of each shard passes every report that shard should have, and
-fails on one that is missing or empty. `scripts/ci-scripts-test.sh` tests the
-parser (`scripts/ci-test-timings.awk`), the guard and the shard script's target
+The budget step of each shard, and of the Unit and doc tests job, passes
+every report that job should have, and fails on one that is missing or empty.
+Both unit steps write nextest's JUnit report to the same path, so each copies
+it aside (`target/ci-timings/unit-lib.xml`, `unit-bins.xml`) before the next
+overwrites it. `scripts/ci-scripts-test.sh` tests the parser
+(`scripts/ci-test-timings.awk`), the guard and the shard script's target
 checks against made-up output; it runs first on shard 1 and in
 `scripts/pre-commit-check.sh`.
 
@@ -253,17 +263,16 @@ unit and doc steps to their own job.
 ## Remeasuring
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
-line per integration target per pass (`pass-N.txt`), one per integration test
-(`pass-N.tests`), the doc tests' (`doc.txt`), and the nextest JUnit report. To
-rebalance, take a recent run's artifacts and set each target's weight to the
-sum of its two passes. Set the `@shard` lines to what each shard does before
-its first integration test: for shards 1 to 3, their unit or doc step, which
-builds the kernel library too; for shard 4, which has no such step, its wait
-for the disk space plus the kernel library and fixture build at the start of
-its first pass (the log's `Compiling trovato-kernel` to its first test binary).
-Set `@per_target` to what building one test binary costs: pass 1's step time
-minus its targets' own times, less that library build on shard 4, over the
-number of targets. Count each fixed cost once, in `@shard` or in
+line per integration target per pass (`pass-N.txt`) and one per integration
+test (`pass-N.tests`). The Unit and doc tests job uploads `test-timings-unit`:
+the two JUnit reports and the doc tests' timings (`doc.txt`). To rebalance,
+take a recent run's artifacts and set each target's weight to the sum of its
+two passes. Set the `@shard` lines to what each shard does before its first
+integration test: its wait for the disk space plus the kernel library and
+fixture build at the start of its first pass (the log's `Compiling
+trovato-kernel` to its first test binary). Set `@per_target` to what building
+one test binary costs: pass 1's step time minus its targets' own times, less
+that library build, over the number of targets. Count each fixed cost once, in `@shard` or in
 `@per_target`, never both. The
 partition is longest first onto the least loaded shard, so the weights only
 need to be right relative to each other.
