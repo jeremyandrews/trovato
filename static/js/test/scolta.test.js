@@ -203,3 +203,16 @@ test('formatInline rejects a same-site-looking path that a browser would resolve
     'a stripped control character must not turn one slash into two',
   );
 });
+
+test('formatInline rejects a path whose dot segments normalize to a host reference', () => {
+  assert.equal(
+    formatInline('[click here](/a/..//evil.example/phish)'),
+    'click here',
+    'a path that normalizes to a leading // is a host reference, not a path',
+  );
+  assert.equal(
+    formatInline('[the item](/a/../item/x)'),
+    '<a href="/item/x" target="_blank" rel="noopener">the item</a>',
+    'a normalizing path that stays a single-slash path still renders',
+  );
+});

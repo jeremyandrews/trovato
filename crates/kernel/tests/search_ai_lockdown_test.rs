@@ -256,18 +256,13 @@ fn anon_with_access() -> UserContext {
 fn summarize_refuses_the_old_free_text_shape() {
     run_test(async {
         let app = shared_app().await;
-        // Axum's `Json<T>` rejection for a field `deny_unknown_fields` refuses
-        // is 422, the kernel's established status for a body that fails to
-        // deserialize into its target type (see e.g.
-        // `category_reference_test.rs`'s `the_json_api_saves_tags_and_answers_422...`),
-        // not the hand-rolled 400 the handler itself answers with below.
         let (status, body) = post_json(
             app,
             "/api/v1/search/summarize",
             serde_json::json!({"query": "rust", "context": "anything the browser likes"}),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
         let (status, body) = post_json(
             app,
@@ -275,7 +270,7 @@ fn summarize_refuses_the_old_free_text_shape() {
             serde_json::json!({"query": "rust", "excerpts": [{"title": "t", "url": "/u", "text": "x"}]}),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     });
 }
 
@@ -290,7 +285,7 @@ fn followup_refuses_the_old_query_and_history_shape() {
             serde_json::json!({"query": "and then?", "history": []}),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     });
 }
 
@@ -369,7 +364,8 @@ fn context_drops_a_field_the_viewer_may_not_see() {
                 url: format!("/item/{person}"),
             }],
         )
-        .await;
+        .await
+        .expect("context");
 
         assert!(
             context.contains(&bio),
@@ -437,6 +433,12 @@ fn summarize_resolves_a_result_url_through_its_alias() {
         assert!(
             sent_the_title,
             "a result named only by its alias must still resolve to the item and reach the provider: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|b| b.to_string().contains(&format!("URL: {alias_path}"))),
+            "the prompt must carry the result's URL so the model can cite it: {captured:?}"
         );
     });
 }
@@ -720,5 +722,137 @@ fn followup_oversized_body_is_refused_with_413() {
         )
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    });
+}
+
+// =============================================================================
+// Follow-up shape, aggregate size, and character limits.
+// =============================================================================
+
+/// An explicit unlimited anonymous budget for this file's provider, so a test
+/// about prompt content is not sensitive to usage other tests logged.
+async fn unlimited_anonymous(app: &TestApp) {
+    SiteConfig::set(
+        &app.db,
+        "ai_token_budgets",
+        serde_json::json!({
+            "period": "monthly",
+            "action_on_limit": "deny",
+            "defaults": {PROVIDER: {"anonymous user": 0}},
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+/// A follow-up with no messages, or one that ends on an assistant turn (so
+/// the question the length bound checks is not the one being answered), is
+/// refused before the provider is reached.
+#[test]
+fn followup_must_end_with_a_user_question() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(LOCK.lock().await);
+        let (base_url, stub) = serve_stub().await;
+        configure(app, &base_url, SearchSettings::default()).await;
+        unlimited_anonymous(app).await;
+
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({"messages": []}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({"messages": [
+                {"role": "user", "content": "q".repeat(5000)},
+                {"role": "assistant", "content": "answer"},
+            ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            stub.captured_bodies().is_empty(),
+            "neither request may reach the provider: {:?}",
+            stub.captured_bodies()
+        );
+    });
+}
+
+/// Assistant turns are client supplied and not counted as turns, so the
+/// conversation as a whole is what is bounded: piling on assistant messages
+/// cannot grow the prompt past the opening message plus `max_followups`
+/// messages' worth, and the newest question survives.
+#[test]
+fn followup_conversation_is_bounded_in_aggregate() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(LOCK.lock().await);
+        let (base_url, stub) = serve_stub().await;
+        configure(app, &base_url, SearchSettings::default()).await;
+        unlimited_anonymous(app).await;
+
+        let mut messages = vec![serde_json::json!({"role": "user", "content": "opening"})];
+        for _ in 0..8 {
+            messages.push(serde_json::json!({"role": "assistant", "content": "word ".repeat(380)}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": "the newest question"}));
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({ "messages": messages }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let captured = stub.captured_bodies();
+        let prompt = captured[0]["messages"].to_string();
+        assert!(prompt.contains("the newest question"), "{prompt}");
+        assert!(
+            prompt.matches("assistant: ").count() <= 4,
+            "assistant turns must be bounded by the aggregate allowance (eight were sent)"
+        );
+        assert!(
+            prompt.len() < 8_500,
+            "prompt grew to {} bytes",
+            prompt.len()
+        );
+    });
+}
+
+/// The summary size setting counts characters: a text of non-ASCII
+/// characters that fits the allowance in characters, but not in bytes, is
+/// sent whole.
+#[test]
+fn summary_size_counts_characters_not_bytes() {
+    run_test(async {
+        let app = shared_app().await;
+        common::hold_until_cleanup(LOCK.lock().await);
+        let (base_url, stub) = serve_stub().await;
+        let settings = SearchSettings {
+            ai_summary_max_chars: 100,
+            ..SearchSettings::default()
+        };
+        configure(app, &base_url, settings).await;
+        unlimited_anonymous(app).await;
+
+        let text = "é".repeat(80);
+        let id = make_conference(app, "T", true, &text).await;
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/summarize",
+            serde_json::json!({"query": "q", "results": [{"url": format!("/item/{id}")}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let captured = stub.captured_bodies();
+        assert!(
+            captured[0]["messages"].to_string().contains(&text),
+            "all 80 characters fit a 100 character allowance: {captured:?}"
+        );
     });
 }

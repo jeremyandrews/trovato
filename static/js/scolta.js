@@ -78,7 +78,6 @@
       AI_EXPAND_QUERY: s.AI_EXPAND_QUERY ?? true,
       AI_SUMMARIZE: s.AI_SUMMARIZE ?? true,
       AI_SUMMARY_TOP_N: s.AI_SUMMARY_TOP_N ?? 5,
-      AI_SUMMARY_MAX_CHARS: s.AI_SUMMARY_MAX_CHARS ?? 2000,
       EXPAND_PRIMARY_WEIGHT: s.EXPAND_PRIMARY_WEIGHT ?? 0.7,
       AI_MAX_FOLLOWUPS: s.AI_MAX_FOLLOWUPS ?? 3,
 
@@ -346,7 +345,7 @@
       const resp = await fetch(endpoints.summarize, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: fullQuery, results: resultRefs }),
+        body: JSON.stringify({ query, results: resultRefs }),
         signal: abortController?.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -451,7 +450,7 @@
   // content or excerpt this script has locally travels to the endpoint.
   function toResultRefs(results) {
     return results
-      .map(r => r.data.meta?.url || "")
+      .map(r => r.data.meta?.url || r.data.url || "")
       .filter(url => url)
       .map(url => ({ url }));
   }
@@ -535,6 +534,11 @@
             return linkText;
           }
           const path = sameSite.pathname + sameSite.search + sameSite.hash;
+          // Dot segments can normalize `/a/..//evil.example` to a path
+          // that starts with `//`, which a browser reads as a host.
+          if (path.startsWith('//')) {
+            return linkText;
+          }
           return `<a href="${path}" target="_blank" rel="noopener">${linkText}</a>`;
         }
         if (absolute.protocol !== 'http:' && absolute.protocol !== 'https:') {

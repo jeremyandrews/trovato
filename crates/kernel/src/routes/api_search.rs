@@ -13,8 +13,10 @@
 //! the stock page's use of it. The follow-up endpoint also enforces the turn cap
 //! there.
 //!
-//! **The server builds its own prompt.** Neither `summarize` nor `followup`
-//! takes prompt text from the browser: both take `results: [{ "url": ... }]`,
+//! **The server builds its own prompt from the content.** The browser supplies the
+//! visitor's query and, on follow-up, the conversation so far (earlier assistant
+//! turns cannot be verified, so they are only size bounded). The content of the
+//! search results never comes from it: `summarize` and `followup` take `results: [{ "url": ... }]`,
 //! resolve each URL to an item (`resolve_result_url`) and run it through
 //! [`crate::content::item_service::ItemService::filter_page_for_view`] for the
 //! calling viewer, so a caller gets context built only from what they may see,
@@ -25,6 +27,7 @@
 //! [`SearchSettings::ai_summary_max_chars`], and the turn cap on follow-up.
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -162,7 +165,7 @@ async fn expand_query(
     }
     let (_viewer, caller) = match ai_caller(&state, &session).await {
         Ok(v) => v,
-        Err(refusal) => return refusal,
+        Err(e) => return e.into_response(),
     };
 
     if body.query.trim().is_empty() {
@@ -295,11 +298,7 @@ pub fn expansion_cache_key(query: &str, site_name: &str, site_slogan: &str) -> S
 ///
 /// No CSRF required: read-only search enhancement. Takes result URLs, not
 /// text: see the module documentation.
-async fn summarize(
-    State(state): State<AppState>,
-    session: Session,
-    Json(body): Json<SummarizeRequest>,
-) -> Response {
+async fn summarize(State(state): State<AppState>, session: Session, raw: Bytes) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.summarize {
         return stage_off("The search summary");
@@ -307,6 +306,10 @@ async fn summarize(
     let (viewer, caller) = match ai_caller(&state, &session).await {
         Ok(v) => v,
         Err(refusal) => return refusal,
+    };
+    let body: SummarizeRequest = match parse_body(&raw) {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
     };
 
     if body.query.trim().is_empty() {
@@ -317,7 +320,13 @@ async fn summarize(
     }
 
     let context_text =
-        build_results_context(state.db(), state.items(), &viewer, &settings, &body.results).await;
+        match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
+            .await
+        {
+            Ok(text) => text,
+            Err(e) => return e.into_response(),
+        };
+
     if context_text.is_empty() {
         // Nothing the caller named resolved to anything they may see: answer
         // with an empty summary rather than ask the provider to summarize
@@ -337,11 +346,7 @@ async fn summarize(
 ///
 /// No CSRF required: read-only search enhancement. Takes result URLs, not
 /// text, exactly as `summarize` does: see the module documentation.
-async fn followup(
-    State(state): State<AppState>,
-    session: Session,
-    Json(body): Json<FollowupRequest>,
-) -> Response {
+async fn followup(State(state): State<AppState>, session: Session, raw: Bytes) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.followup {
         return stage_off("Follow-up");
@@ -349,6 +354,10 @@ async fn followup(
     let (viewer, caller) = match ai_caller(&state, &session).await {
         Ok(v) => v,
         Err(refusal) => return refusal,
+    };
+    let body: FollowupRequest = match parse_body(&raw) {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
     };
 
     // A role outside the two the prompt is built from is refused outright,
@@ -380,32 +389,27 @@ async fn followup(
         .into_response();
     }
 
-    // The newest turn is the follow-up question; the same length bound
-    // `/api/v1/search`, `expand` and `summarize` hold a query to applies here.
-    if let Some(last) = body.messages.last()
-        && is_user_role(&last.role)
-        && let Some(refusal) = query_too_long(&last.content)
-    {
+    // The newest turn must be the visitor's follow-up question: a request
+    // with no question, or one ending on an assistant turn, would spend a
+    // provider call on nothing the length bound could check. The same length
+    // bound `/api/v1/search`, `expand` and `summarize` hold a query to applies
+    // to it.
+    let Some(last) = body.messages.last().filter(|m| is_user_role(&m.role)) else {
+        return AppError::bad_request("A follow-up must end with a question").into_response();
+    };
+    if let Some(refusal) = query_too_long(&last.content) {
         return refusal;
     }
 
-    let max_chars = settings.ai_summary_max_chars as usize;
-    let mut user_prompt = body
-        .messages
-        .iter()
-        .map(|m| {
-            let role = if is_user_role(&m.role) {
-                "user"
-            } else {
-                "assistant"
-            };
-            format!("{role}: {}", truncate_on_word(&m.content, max_chars))
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut user_prompt = conversation_text(&body.messages, &settings);
 
     let results_context =
-        build_results_context(state.db(), state.items(), &viewer, &settings, &body.results).await;
+        match build_results_context(state.db(), state.items(), &viewer, &settings, &body.results)
+            .await
+        {
+            Ok(text) => text,
+            Err(e) => return e.into_response(),
+        };
     if !results_context.is_empty() {
         user_prompt.push_str(&format!(
             "\n\nAdditional search results for this follow-up:\n{results_context}",
@@ -447,6 +451,58 @@ fn stage_off(stage: &str) -> Response {
     .into_response()
 }
 
+/// Parse a JSON request body, answering 400 (not the extractor's 422) for
+/// anything that does not fit the strict request shape, so an old client
+/// sending free text the server no longer accepts gets one clear status.
+fn parse_body<T: serde::de::DeserializeOwned>(raw: &Bytes) -> Result<T, AppError> {
+    serde_json::from_slice(raw)
+        .map_err(|e| AppError::bad_request(format!("Invalid request body: {e}")))
+}
+
+/// Cut `s` to at most `max_chars` characters (not bytes, so a non-ASCII
+/// visitor gets the whole allowance the setting names), on a word boundary.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        None => s.to_string(),
+        Some((byte_limit, _)) => truncate_on_word(s, byte_limit),
+    }
+}
+
+/// The conversation as prompt text. Each message is cut to
+/// `ai_summary_max_chars`, and the messages after the opening one to
+/// `max_followups` messages' worth between them: the opening message is always
+/// kept, and when the rest exceeds what is left, the oldest of them go first.
+/// Assistant turns are client supplied and cannot be verified; this bound is
+/// what stops them growing the prompt.
+fn conversation_text(messages: &[Message], settings: &SearchSettings) -> String {
+    let max_chars = settings.ai_summary_max_chars as usize;
+    let line = |m: &Message, limit: usize| {
+        let role = if is_user_role(&m.role) {
+            "user"
+        } else {
+            "assistant"
+        };
+        format!("{role}: {}", truncate_chars(&m.content, limit))
+    };
+
+    let Some((first, rest)) = messages.split_first() else {
+        return String::new();
+    };
+    let mut remaining = settings.max_followups as usize * max_chars;
+    let mut kept = Vec::new();
+    for m in rest.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let text = line(m, max_chars.min(remaining));
+        remaining = remaining.saturating_sub(text.chars().count());
+        kept.push(text);
+    }
+    kept.push(line(first, max_chars));
+    kept.reverse();
+    kept.join("\n\n")
+}
+
 /// Whether a message role names the visitor's turn, case-insensitively.
 fn is_user_role(role: &str) -> bool {
     role.eq_ignore_ascii_case("user")
@@ -480,18 +536,23 @@ fn last_exchange(body: &FollowupRequest) -> Option<(&str, &str)> {
 /// lookup is not spent on the common case; an alias that does not exist, or
 /// resolves to something other than `/item/<uuid>` (a plugin-owned source),
 /// answers `None`.
-async fn resolve_result_url(pool: &sqlx::PgPool, url: &str) -> Option<Uuid> {
+async fn resolve_result_url(pool: &sqlx::PgPool, url: &str) -> Result<Option<Uuid>, AppError> {
     if let Some(id) = url
         .strip_prefix("/item/")
         .and_then(|id| Uuid::parse_str(id).ok())
     {
-        return Some(id);
+        return Ok(Some(id));
     }
-    let alias = UrlAlias::find_by_alias(pool, url).await.ok().flatten()?;
-    alias
+    let Some(alias) = UrlAlias::find_by_alias(pool, url)
+        .await
+        .map_err(AppError::internal)?
+    else {
+        return Ok(None);
+    };
+    Ok(alias
         .source
         .strip_prefix("/item/")
-        .and_then(|id| Uuid::parse_str(id).ok())
+        .and_then(|id| Uuid::parse_str(id).ok()))
 }
 
 /// Every string a field's JSON value carries, structured (`{"value": ...}`,
@@ -528,7 +589,7 @@ fn item_context_text(item: &Item, max_chars: usize) -> String {
         }
     }
     let text = text_of(&parts.join(" "));
-    truncate_on_word(&text, max_chars)
+    truncate_chars(&text, max_chars)
 }
 
 /// Resolve a request's result URLs to items the viewer may see, and build the
@@ -552,15 +613,25 @@ pub async fn build_results_context(
     viewer: &UserContext,
     settings: &SearchSettings,
     results: &[ResultRef],
-) -> String {
+) -> Result<String, AppError> {
     let top_n = settings.ai_summary_top_n as usize;
     let max_chars = settings.ai_summary_max_chars as usize;
 
+    // Item id to the URL the request named it by, so the prompt carries the
+    // address the model is told to cite. A URL naming an item already seen is
+    // not resolved to a second copy. A storage failure is an error, not a
+    // missing result: the caller must not be billed for a half-built summary.
+    let mut urls: std::collections::HashMap<Uuid, &str> = std::collections::HashMap::new();
     let mut candidates = Vec::new();
     for result in results.iter().take(top_n) {
-        if let Some(id) = resolve_result_url(pool, &result.url).await
-            && let Ok(Some(item)) = items.load(id).await
-        {
+        let Some(id) = resolve_result_url(pool, &result.url).await? else {
+            continue;
+        };
+        if urls.contains_key(&id) {
+            continue;
+        }
+        if let Some(item) = items.load(id).await.map_err(AppError::internal)? {
+            urls.insert(id, result.url.as_str());
             candidates.push(item);
         }
     }
@@ -569,12 +640,19 @@ pub async fn build_results_context(
         .filter_page_for_view(candidates, viewer, "view", top_n)
         .await;
 
-    visible
+    Ok(visible
         .iter()
         .enumerate()
-        .map(|(i, item)| format!("[{}] {}", i + 1, item_context_text(item, max_chars)))
+        .map(|(i, item)| {
+            let url = urls.get(&item.id).copied().unwrap_or_default();
+            format!(
+                "[{}] URL: {url}\n{}",
+                i + 1,
+                item_context_text(item, max_chars)
+            )
+        })
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n"))
 }
 
 /// The refusal for a query longer than the kernel accepts anywhere, or `None`

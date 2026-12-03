@@ -205,10 +205,17 @@ next index build.
 
 `/api/v1/search/expand`, `/summarize` and `/followup` read the settings first
 and answer 404 with a short JSON error when their stage is off, before any cache
-or provider work. None of the three takes prompt text from the browser:
-`/summarize` and `/followup` take `results: [{url}]`, the server resolves each
+or provider work. The browser still supplies the visitor's query on all three, and a follow-up
+takes the conversation so far (earlier assistant turns included, which the
+server cannot verify, so they are only size bounded). What it no longer
+supplies is the content of the search results: `/summarize` and `/followup` take `results: [{url}]`, the server resolves each
 URL to an item and reads only what the calling viewer may see
-(`ItemService::filter_page_for_view`), cut to `ai_summary_max_chars` per item.
+(`ItemService::filter_page_for_view`), cut to `ai_summary_max_chars` characters per item. Each result reaches the
+model with its URL. A follow-up cuts each message to `ai_summary_max_chars`, and
+the messages after the opening one to `max_followups` times that between them
+(oldest dropped first). A follow-up must end on a `user` message. A request body
+that does not fit the strict shape (an old client sending `context`, say) is
+refused with 400.
 `/followup`'s `messages` must carry a role of `user` or `assistant`
 (case-insensitively) or the request is refused with 400; it then answers 400 to
 a conversation holding more `user` turns than `max_followups` plus one (the
