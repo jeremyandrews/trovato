@@ -406,3 +406,8 @@ needs `use stages`.
 `docs/cli-reference.md`), the JSON API (`/api/v1/stages`,
 `docs/api-reference.md`) and the MCP tools `list_stages`, `review_stage`,
 `publish_stage` and `discard_from_stage`.
+
+A transcript of the command line against a running kernel, with a seeded
+stage holding one conflict of each kind and a deletion with a Live alias, is
+in `stage-review-transcript/` (the seed and the script that produced it are
+beside it).
