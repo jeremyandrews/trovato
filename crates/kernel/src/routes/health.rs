@@ -272,6 +272,54 @@ pub fn waiting_router() -> Router {
         .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
 }
 
+/// The socket `serve` binds while it waits for its schema
+/// (`MIGRATE_ON_START=false`), and the probe-only server answering on it.
+pub struct WaitingServer {
+    listener: std::net::TcpListener,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl WaitingServer {
+    /// Answer the probes with [`waiting_router`] on `listener` (nonblocking).
+    pub fn start(listener: std::net::TcpListener) -> std::io::Result<Self> {
+        let probe_listener = tokio::net::TcpListener::from_std(listener.try_clone()?)?;
+        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            axum::serve(probe_listener, waiting_router())
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+        });
+        Ok(Self {
+            listener,
+            stop: Some(stop),
+            task: Some(task),
+        })
+    }
+
+    /// Main's behaviour, split in two for the reproduction.
+    pub async fn stop_accepting(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+    }
+
+    pub async fn hand_over(mut self) -> std::io::Result<tokio::net::TcpListener> {
+        self.stop_accepting().await;
+        tokio::net::TcpListener::from_std(self.listener)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

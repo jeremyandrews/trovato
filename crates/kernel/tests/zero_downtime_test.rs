@@ -1924,6 +1924,70 @@ async fn a_half_sent_request_does_not_hold_up_the_hand_over() {
     server.stop().await;
 }
 
+/// Send `request` on `stream` and read until the server closes it; `None`
+/// when the server closed or reset it without answering, or took 10 s.
+async fn exchange(stream: &mut TcpStream, request: &str) -> Option<String> {
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut response = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .ok()?;
+    if read.is_err() && response.is_empty() {
+        return None;
+    }
+    (!response.is_empty()).then(|| String::from_utf8_lossy(&response).into_owned())
+}
+
+/// A probe on a connection the waiting server has already accepted, but has
+/// read nothing from yet, is answered after the hand-over starts instead of
+/// being closed unanswered, and the next connection goes to the full server.
+///
+/// In process, no database: the order is forced, not timed. The backlog is
+/// accepted in order, so once a second connection has its answer the first
+/// one has been accepted too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_accepted_before_the_hand_over_is_answered() {
+    let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let mut waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
+
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    let mut answered = TcpStream::connect(addr).await.unwrap();
+    let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let first = exchange(&mut answered, &probe).await;
+    assert!(
+        first
+            .as_deref()
+            .is_some_and(|r| r.starts_with("HTTP/1.1 200")),
+        "{first:?}"
+    );
+
+    // The silent connection is accepted and has sent nothing: hand over now,
+    // and only then send its request.
+    waiting.stop_accepting().await;
+    let handed_over = tokio::spawn(waiting.hand_over());
+    let response = exchange(&mut silent, &probe).await;
+    assert!(
+        response
+            .as_deref()
+            .is_some_and(|r| r.starts_with("HTTP/1.1 200")),
+        "an accepted probe went unanswered across the hand-over: {response:?}"
+    );
+
+    // The full server gets the socket, and what arrives next.
+    let listener = handed_over.await.unwrap().unwrap();
+    let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "full" }));
+    let full = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    let response = exchange(&mut next, &probe).await;
+    assert!(
+        response.as_deref().is_some_and(|r| r.ends_with("full")),
+        "{response:?}"
+    );
+    full.abort();
+}
+
 /// SIGTERM while a `MIGRATE_ON_START=false` server builds its application
 /// (after the schema is ready, before it serves) is not lost: the signal is
 /// listened for once, from the start, and the server drains and exits.
