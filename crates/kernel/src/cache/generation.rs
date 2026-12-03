@@ -269,12 +269,12 @@ impl Generations {
         })
     }
 
-    /// [`bump_all`](crate::cache::generation::bump_all) against this hash.
+    /// [`bump_all`] against this hash.
     pub fn bump(self: &Arc<Self>, kind: CacheKind) {
         self.bump_all(&[kind]);
     }
 
-    /// [`bump_all`](crate::cache::generation::bump_all) against this hash:
+    /// [`bump_all`] against this hash:
     /// sent from a background task, owed when it fails.
     pub fn bump_all(self: &Arc<Self>, kinds: &[CacheKind]) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -310,7 +310,7 @@ impl Generations {
         self.owed_set().extend(kinds.iter().copied());
     }
 
-    /// [`spawn_watcher`](crate::cache::generation::spawn_watcher) on this hash.
+    /// [`spawn_watcher`] on this hash.
     pub fn spawn_watcher<F, Fut>(self: &Arc<Self>, clear: F)
     where
         F: Fn(CacheKind) -> Fut + Send + 'static,
