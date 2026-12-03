@@ -7,6 +7,12 @@
 //! [`crate::routes::gather_routes::build_gather_route_router`] uses for gather
 //! route aliases.
 //!
+//! Which feed serves which path is settled by [`plan_feeds`], gathers in
+//! query id order so the outcome is the same on every start. RSS and Atom
+//! paths are claimed separately: two RSS paths that derive one Atom path
+//! (`/blog/feed`, `/blog/feed.xml`) are both served, sharing the Atom document
+//! within one gather; across two gathers the later one is served as RSS only.
+//!
 //! # Why this is kernel rather than a plugin
 //!
 //! Feeds are a feature, and the kernel-minimality rule sends features to
@@ -113,7 +119,7 @@ use uuid::Uuid;
 use crate::content::FilterPipeline;
 use crate::content::body_field::{BODY_FIELD_NAMES, field_text};
 use crate::content::page_meta::{plain_text, truncate_on_word};
-use crate::gather::types::{GatherFeed, GatherQuery, GatherRouteParam};
+use crate::gather::types::{GatherFeed, GatherQuery, GatherRouteParam, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::routes::gather::ExecuteParams;
 use crate::routes::gather_routes::{RouteParamError, resolve_route_params};
@@ -173,8 +179,9 @@ struct FeedConfig {
     query_id: String,
     /// RSS path, as declared (a pattern when the feed takes an argument).
     path: String,
-    /// Atom path, derived from `path`.
-    atom_path: String,
+    /// Atom path, derived from `path`; `None` when another gather serves
+    /// the derived path, so this feed is served as RSS only.
+    atom_path: Option<String>,
     /// Channel / feed title.
     title: String,
     /// Channel description / Atom subtitle.
@@ -219,7 +226,9 @@ enum HomePath {
 pub struct FeedLink {
     /// Path the RSS document is served at.
     pub path: String,
-    /// Path the Atom document is served at.
+    /// Path the Atom document is served at; empty when this link carries no
+    /// Atom URL (the feed is served as RSS only, or another path of the same
+    /// feed already advertises its Atom document).
     pub atom_path: String,
     /// Human-readable feed title.
     pub title: String,
@@ -230,31 +239,318 @@ fn declared_paths(feed: &GatherFeed) -> impl Iterator<Item = &String> {
     std::iter::once(&feed.path).chain(feed.paths.iter())
 }
 
+/// What the feed router serves for one declared RSS path, once every
+/// collision has been settled ([`plan_feeds`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFeed {
+    /// The gather the path belongs to.
+    pub query_id: String,
+    /// The RSS path, as declared (a pattern when the feed takes an argument).
+    pub path: String,
+    /// Whether the RSS path is served. `false` only when another declaration
+    /// already holds the same path.
+    pub served: bool,
+    /// The Atom path this feed serves and advertises: its derived sibling,
+    /// unless another gather derives the same one first, in which case this
+    /// feed is served as RSS only and advertises no Atom URL.
+    pub atom: Option<String>,
+    /// Whether this declaration registers the Atom route. Paths of one gather
+    /// that derive the same Atom path share one route: the first registers it.
+    pub serves_atom: bool,
+}
+
+/// Every feed the router serves, settled once from the gathers at startup.
+#[derive(Debug, Clone, Default)]
+pub struct FeedPlan {
+    feeds: Vec<PlannedFeed>,
+}
+
+impl FeedPlan {
+    /// Every declared path that could be registered, in registration order:
+    /// gathers by query id, each gather's paths as declared.
+    pub fn feeds(&self) -> &[PlannedFeed] {
+        &self.feeds
+    }
+
+    /// The settled entry for `path` of gather `query_id`, if it was planned.
+    pub fn get(&self, query_id: &str, path: &str) -> Option<&PlannedFeed> {
+        self.feeds
+            .iter()
+            .find(|feed| feed.query_id == query_id && feed.path == path)
+    }
+}
+
+/// One usable declared feed path, with what it registers.
+struct DeclaredFeed<'a> {
+    query: &'a GatherQuery,
+    path: &'a String,
+    atom: String,
+    binding: Option<GatherRouteParam>,
+    /// The RSS and Atom routes as axum sees them: two patterns that differ
+    /// only in their argument's name are one route.
+    path_key: String,
+    atom_key: String,
+}
+
+/// Every usable path `query` declares, in declaration order. An unusable one
+/// is skipped with a warning when `warn` is set: a path that is not absolute or
+/// takes more than one argument, an argument the gather's `display.routes`
+/// does not bind, or a path with no `.atom` sibling of its own.
+fn usable_paths(query: &GatherQuery, warn: bool) -> Vec<DeclaredFeed<'_>> {
+    let Some(feed) = query.display.feed.as_ref() else {
+        return Vec::new();
+    };
+    let mut usable = Vec::new();
+    for path in declared_paths(feed) {
+        let argument = match path_argument(path) {
+            Ok(argument) => argument,
+            Err(reason) => {
+                if warn {
+                    tracing::warn!(
+                        query_id = %query.query_id,
+                        path = %path,
+                        reason,
+                        "skipping feed with an unusable path"
+                    );
+                }
+                continue;
+            }
+        };
+        let binding = match argument.as_deref() {
+            None => None,
+            Some(segment) => match binding_for(query, segment) {
+                Some(binding) => Some(binding),
+                None => {
+                    if warn {
+                        tracing::warn!(
+                            query_id = %query.query_id,
+                            path = %path,
+                            segment,
+                            "skipping feed whose argument no display.routes parameter binds"
+                        );
+                    }
+                    continue;
+                }
+            },
+        };
+        let Some(atom) = atom_path(path) else {
+            if warn {
+                tracing::warn!(
+                    query_id = %query.query_id,
+                    path = %path,
+                    "skipping feed whose path has no distinct .atom sibling"
+                );
+            }
+            continue;
+        };
+        let route_key = |p: &str| match argument.as_deref() {
+            Some(segment) => p.replace(&format!("{{{segment}}}"), "{}"),
+            None => p.to_string(),
+        };
+        let (path_key, atom_key) = (route_key(path), route_key(&atom));
+        usable.push(DeclaredFeed {
+            query,
+            path,
+            atom,
+            binding,
+            path_key,
+            atom_key,
+        });
+    }
+    usable
+}
+
+/// The gathers in registration order: by query id, so which of two colliding
+/// declarations wins never depends on the order the registry lists them in,
+/// which changes between starts.
+fn by_query_id(queries: &[GatherQuery]) -> Vec<&GatherQuery> {
+    let mut sorted: Vec<&GatherQuery> = queries.iter().collect();
+    sorted.sort_by(|a, b| a.query_id.cmp(&b.query_id));
+    sorted
+}
+
+/// Settle which feed serves which path. Logs nothing: the router, built from
+/// the same gathers, logs every path it skips ([`build_feed_router`]).
+///
+/// RSS and Atom paths are claimed separately, gathers in query id order:
+///
+/// - a declared RSS path is skipped only when that RSS path itself is
+///   already held, by an earlier gather or an earlier path of the same one;
+/// - an Atom path already derived by another gather is not registered again:
+///   the later feed is served as RSS only and advertises no Atom URL;
+/// - paths of one gather that derive the same Atom path (`/blog/feed` and
+///   `/blog/feed.xml`) share one Atom route.
+pub fn plan_feeds(queries: &[GatherQuery]) -> FeedPlan {
+    settle(queries, false).0
+}
+
+/// [`plan_feeds`], with each served declaration beside its settled entry, and
+/// logging only when `warn` is set.
+fn settle(queries: &[GatherQuery], warn: bool) -> (FeedPlan, Vec<(DeclaredFeed<'_>, PlannedFeed)>) {
+    // Route key → the gather holding it, and whether as its Atom path.
+    let mut taken: HashMap<String, (&str, FeedFormat)> = HashMap::new();
+    let mut feeds = Vec::new();
+    let mut declared = Vec::new();
+
+    for query in by_query_id(queries) {
+        for feed in usable_paths(query, warn) {
+            let query_id = query.query_id.as_str();
+            if let Some((holder, _)) = taken.get(&feed.path_key) {
+                if warn {
+                    tracing::warn!(
+                        query_id,
+                        path = %feed.path,
+                        served_by = %holder,
+                        "skipping feed path already served by gather {holder}; \
+                         rename one of the two"
+                    );
+                }
+                feeds.push(PlannedFeed {
+                    query_id: query_id.to_string(),
+                    path: feed.path.clone(),
+                    served: false,
+                    atom: None,
+                    serves_atom: false,
+                });
+                continue;
+            }
+            taken.insert(feed.path_key.clone(), (query_id, FeedFormat::Rss));
+
+            let (atom, serves_atom) = match taken.get(&feed.atom_key) {
+                None => {
+                    taken.insert(feed.atom_key.clone(), (query_id, FeedFormat::Atom));
+                    (Some(feed.atom.clone()), true)
+                }
+                Some((holder, FeedFormat::Atom)) if *holder == query_id => {
+                    (Some(feed.atom.clone()), false)
+                }
+                Some((holder, _)) => {
+                    if warn {
+                        tracing::warn!(
+                            query_id,
+                            path = %feed.path,
+                            atom_path = %feed.atom,
+                            served_by = %holder,
+                            "serving feed as RSS only: its Atom path is already served by \
+                             gather {holder}; rename one of the two paths"
+                        );
+                    }
+                    (None, false)
+                }
+            };
+            let planned = PlannedFeed {
+                query_id: query_id.to_string(),
+                path: feed.path.clone(),
+                served: true,
+                atom,
+                serves_atom,
+            };
+            feeds.push(planned.clone());
+            declared.push((feed, planned));
+        }
+    }
+
+    (FeedPlan { feeds }, declared)
+}
+
+/// Why `display`'s feed cannot be saved as gather `query_id` beside `others`:
+/// one message per declared path whose RSS path, or derived Atom path, another
+/// gather's feed already declares or derives, naming that gather and the path.
+///
+/// Paths of the same gather that derive one Atom path are not a collision:
+/// they share it. `others` may include `query_id` itself (the stored copy of
+/// the gather being saved); it is ignored.
+pub fn feed_path_conflicts(
+    query_id: &str,
+    display: &QueryDisplay,
+    others: &[GatherQuery],
+) -> Vec<String> {
+    let candidate = GatherQuery {
+        query_id: query_id.to_string(),
+        label: String::new(),
+        description: None,
+        definition: Default::default(),
+        display: display.clone(),
+        plugin: String::new(),
+        created: 0,
+        changed: 0,
+    };
+    let own = usable_paths(&candidate, false);
+    if own.is_empty() {
+        return Vec::new();
+    }
+
+    let mut messages = Vec::new();
+    for other in by_query_id(others) {
+        if other.query_id == query_id {
+            continue;
+        }
+        for theirs in usable_paths(other, false) {
+            for mine in &own {
+                let message = if mine.path_key == theirs.path_key {
+                    format!(
+                        "Feed path {} is already the feed path of gather '{}'. Rename one of \
+                         the two.",
+                        mine.path, other.query_id
+                    )
+                } else if mine.atom_key == theirs.atom_key {
+                    format!(
+                        "Feed path {} gives the Atom path {}, which gather '{}' already gives \
+                         from its feed path {}. Rename one of the two paths.",
+                        mine.path, mine.atom, other.query_id, theirs.path
+                    )
+                } else if mine.path_key == theirs.atom_key || mine.atom_key == theirs.path_key {
+                    format!(
+                        "Feed path {} collides with gather '{}''s feed path {}. Rename one of \
+                         the two.",
+                        mine.path, other.query_id, theirs.path
+                    )
+                } else {
+                    continue;
+                };
+                if !messages.contains(&message) {
+                    messages.push(message);
+                }
+            }
+        }
+    }
+    messages
+}
+
 /// Every feed declared by a gather query that takes no argument, for the
 /// `<link rel="alternate">` tags on every page. A feed with an argument is
 /// advertised only on the page showing the same argument
 /// ([`argument_feed_links`]).
 ///
-/// Sorted by path so the head is stable between restarts rather than following
-/// registry iteration order.
+/// Only what the router serves ([`plan_feeds`]): a skipped path is not
+/// advertised, and an Atom URL appears once, on the path that registers it,
+/// never on a feed served as RSS only. Sorted by path so the head is stable
+/// between restarts rather than following registry iteration order.
 pub fn feed_links(queries: &[GatherQuery]) -> Vec<FeedLink> {
-    let mut links: Vec<FeedLink> = queries
+    feed_links_in(&settle(queries, false).0, queries)
+}
+
+/// [`feed_links`] from an already settled plan.
+pub fn feed_links_in(plan: &FeedPlan, queries: &[GatherQuery]) -> Vec<FeedLink> {
+    let titles: HashMap<&str, String> = queries
         .iter()
-        .flat_map(|query| {
-            let title = feed_title(query);
-            query
-                .display
-                .feed
-                .iter()
-                .flat_map(declared_paths)
-                .filter(|path| matches!(path_argument(path), Ok(None)))
-                .filter_map(move |path| {
-                    Some(FeedLink {
-                        path: path.clone(),
-                        atom_path: atom_path(path)?,
-                        title: title.clone(),
-                    })
-                })
+        .map(|query| (query.query_id.as_str(), feed_title(query)))
+        .collect();
+    let mut links: Vec<FeedLink> = plan
+        .feeds()
+        .iter()
+        .filter(|feed| feed.served && matches!(path_argument(&feed.path), Ok(None)))
+        .map(|feed| FeedLink {
+            path: feed.path.clone(),
+            atom_path: if feed.serves_atom {
+                feed.atom.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
+            title: titles
+                .get(feed.query_id.as_str())
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
     links.sort_by(|a, b| a.path.cmp(&b.path));
@@ -267,24 +563,57 @@ pub fn feed_links(queries: &[GatherQuery]) -> Vec<FeedLink> {
 /// `/blog/author/jeremy` advertises is `/blog/author/jeremy/feed.xml`.
 ///
 /// `segments` are the page route's raw path segments, before resolution, which
-/// is what the feed's own path takes.
+/// is what the feed's own path takes. Settled as if `query` were the only
+/// gather; a page uses [`argument_feed_links_in`] with the plan the router was
+/// built from.
 pub fn argument_feed_links(
+    query: &GatherQuery,
+    segments: &HashMap<String, String>,
+) -> Vec<FeedLink> {
+    argument_feed_links_in(
+        &settle(std::slice::from_ref(query), false).0,
+        query,
+        segments,
+    )
+}
+
+/// [`argument_feed_links`] against `plan`: a path the router skipped is not
+/// advertised, and a feed served as RSS only advertises no Atom URL. A path
+/// the plan does not know (a gather saved since startup, which the router
+/// will serve after the next restart) is settled as if `query` were alone.
+pub fn argument_feed_links_in(
+    plan: &FeedPlan,
     query: &GatherQuery,
     segments: &HashMap<String, String>,
 ) -> Vec<FeedLink> {
     let Some(feed) = query.display.feed.as_ref() else {
         return Vec::new();
     };
+    let alone = settle(std::slice::from_ref(query), false).0;
     let title = feed_title(query);
     declared_paths(feed)
         .filter_map(|path| {
             let segment = path_argument(path).ok()??;
             let value = segments.get(&segment)?;
             binding_for(query, &segment)?;
-            let atom = atom_path(path)?;
+            let planned = plan
+                .get(&query.query_id, path)
+                .or_else(|| alone.get(&query.query_id, path))?;
+            if !planned.served {
+                return None;
+            }
+            let atom = if planned.serves_atom {
+                planned
+                    .atom
+                    .as_deref()
+                    .map(|atom| fill(atom, &segment, value))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             Some(FeedLink {
                 path: fill(path, &segment, value),
-                atom_path: fill(&atom, &segment, value),
+                atom_path: atom,
                 title: argument_title(&title, value),
             })
         })
@@ -385,152 +714,94 @@ fn argument_title(title: &str, value: &str) -> String {
 
 /// Build a router serving every gather query that declares a feed.
 ///
-/// Called once at startup after gather queries are loaded. Entries are skipped
-/// with a warning when they are unusable rather than absent: a path that is not
-/// absolute or takes more than one argument, an argument the gather's
-/// `display.routes` does not bind, or a path that collides with a feed already
-/// registered — axum panics on a route conflict, and a config entity must not
-/// be able to take the process down by declaring a duplicate.
+/// Called once at startup after gather queries are loaded. Which feed serves
+/// which path is settled by [`plan_feeds`], gathers in query id order, so the
+/// outcome is the same on every start whatever order `queries` comes in. A
+/// declaration that cannot be served is skipped with a warning naming its
+/// gather and path rather than registered: axum panics on a route conflict,
+/// and a config entity must not be able to take the process down by declaring
+/// a duplicate.
 pub fn build_feed_router(queries: &[GatherQuery]) -> Router<AppState> {
     let mut router = Router::new();
-    let mut registered: HashSet<String> = HashSet::new();
 
-    for query in queries {
-        let Some(feed) = query.display.feed.as_ref() else {
+    for (feed, planned) in settle(queries, true).1 {
+        let query = feed.query;
+        let canonical = query
+            .display
+            .canonical_url
+            .clone()
+            .filter(|p| p.starts_with('/'));
+        let home_path = feed
+            .binding
+            .as_ref()
+            .and_then(|binding| argument_home_path(query, &binding.segment))
+            .or(canonical)
+            .map(HomePath::Fixed)
+            .unwrap_or(HomePath::GatherDefault);
+        let Some(declared) = query.display.feed.as_ref() else {
             continue;
         };
 
-        for path in declared_paths(feed) {
-            let argument = match path_argument(path) {
-                Ok(argument) => argument,
-                Err(reason) => {
-                    tracing::warn!(
-                        query_id = %query.query_id,
-                        path = %path,
-                        reason,
-                        "skipping feed with an unusable path"
-                    );
-                    continue;
-                }
-            };
-            let binding = match argument.as_deref() {
-                None => None,
-                Some(segment) => match binding_for(query, segment) {
-                    Some(binding) => Some(binding),
-                    None => {
-                        tracing::warn!(
-                            query_id = %query.query_id,
-                            path = %path,
-                            segment,
-                            "skipping feed whose argument no display.routes parameter binds"
-                        );
-                        continue;
-                    }
-                },
-            };
-            let Some(atom) = atom_path(path) else {
-                tracing::warn!(
-                    query_id = %query.query_id,
-                    path = %path,
-                    "skipping feed whose path has no distinct .atom sibling"
-                );
-                continue;
-            };
-
-            // Two patterns that differ only in their argument's name are one
-            // route to axum.
-            let route_key = |p: &str| match argument.as_deref() {
-                Some(segment) => p.replace(&format!("{{{segment}}}"), "{}"),
-                None => p.to_string(),
-            };
-            let (path_key, atom_key) = (route_key(path), route_key(&atom));
-            if registered.contains(&path_key) || registered.contains(&atom_key) {
-                tracing::warn!(
-                    query_id = %query.query_id,
-                    path = %path,
-                    "skipping duplicate feed path"
-                );
-                continue;
-            }
-            registered.insert(path_key);
-            registered.insert(atom_key);
-
-            let canonical = query
-                .display
-                .canonical_url
+        let config = Arc::new(FeedConfig {
+            query_id: query.query_id.clone(),
+            path: feed.path.clone(),
+            atom_path: planned.atom.clone(),
+            title: feed_title(query),
+            description: declared
+                .description
                 .clone()
-                .filter(|p| p.starts_with('/'));
-            let home_path = argument
-                .as_deref()
-                .and_then(|segment| argument_home_path(query, segment))
-                .or(canonical)
-                .map(HomePath::Fixed)
-                .unwrap_or(HomePath::GatherDefault);
+                .or_else(|| query.description.clone())
+                .unwrap_or_default(),
+            items: declared.items.clamp(1, MAX_FEED_ITEMS),
+            full_content: declared.full_content,
+            home_path,
+            query_changed: query.changed,
+            argument: feed.binding.clone(),
+        });
 
-            let config = Arc::new(FeedConfig {
-                query_id: query.query_id.clone(),
-                path: path.clone(),
-                atom_path: atom.clone(),
-                title: feed_title(query),
-                description: feed
-                    .description
-                    .clone()
-                    .or_else(|| query.description.clone())
-                    .unwrap_or_default(),
-                items: feed.items.clamp(1, MAX_FEED_ITEMS),
-                full_content: feed.full_content,
-                home_path,
-                query_changed: query.changed,
-                argument: binding,
-            });
+        tracing::info!(
+            query_id = %query.query_id,
+            path = %feed.path,
+            atom_path = planned.atom.as_deref().unwrap_or("(none)"),
+            "registering feed"
+        );
 
-            tracing::info!(
-                query_id = %query.query_id,
-                path = %path,
-                atom_path = %atom,
-                "registering feed"
-            );
-
-            for (route_path, format) in [(path, FeedFormat::Rss), (&atom, FeedFormat::Atom)] {
-                let config = Arc::clone(&config);
-                router = if config.argument.is_some() {
-                    router.route(
-                        route_path,
-                        get(
-                            move |state: State<AppState>,
-                                  session: Session,
-                                  headers: HeaderMap,
-                                  Path(segments): Path<HashMap<String, String>>| {
-                                let config = Arc::clone(&config);
-                                async move {
-                                    serve_feed(state, session, headers, &config, format, segments)
-                                        .await
-                                }
-                            },
-                        ),
-                    )
-                } else {
-                    router.route(
-                        route_path,
-                        get(
-                            move |state: State<AppState>, session: Session, headers: HeaderMap| {
-                                let config = Arc::clone(&config);
-                                async move {
-                                    serve_feed(
-                                        state,
-                                        session,
-                                        headers,
-                                        &config,
-                                        format,
-                                        HashMap::new(),
-                                    )
+        let mut routes = vec![(feed.path.as_str(), FeedFormat::Rss)];
+        if planned.serves_atom {
+            routes.push((feed.atom.as_str(), FeedFormat::Atom));
+        }
+        for (route_path, format) in routes {
+            let config = Arc::clone(&config);
+            router = if config.argument.is_some() {
+                router.route(
+                    route_path,
+                    get(
+                        move |state: State<AppState>,
+                              session: Session,
+                              headers: HeaderMap,
+                              Path(segments): Path<HashMap<String, String>>| {
+                            let config = Arc::clone(&config);
+                            async move {
+                                serve_feed(state, session, headers, &config, format, segments)
                                     .await
-                                }
-                            },
-                        ),
-                    )
-                };
-            }
+                            }
+                        },
+                    ),
+                )
+            } else {
+                router.route(
+                    route_path,
+                    get(
+                        move |state: State<AppState>, session: Session, headers: HeaderMap| {
+                            let config = Arc::clone(&config);
+                            async move {
+                                serve_feed(state, session, headers, &config, format, HashMap::new())
+                                    .await
+                            }
+                        },
+                    ),
+                )
+            };
         }
     }
 
@@ -729,7 +1000,11 @@ async fn serve_feed(
         description: &config.description,
         home_url: format!("{site_url}{home_path}"),
         rss_url: format!("{site_url}{rss_path}"),
-        atom_url: format!("{site_url}{}", filled(&config.atom_path)),
+        atom_url: config
+            .atom_path
+            .as_deref()
+            .map(|atom| format!("{site_url}{}", filled(atom)))
+            .unwrap_or_default(),
         updated: validators.last_modified.unwrap_or(config.query_changed),
     };
 
@@ -1451,7 +1726,7 @@ mod tests {
         FeedConfig {
             query_id: "q".to_string(),
             path: "/rss/q.xml".to_string(),
-            atom_path: "/rss/q.atom".to_string(),
+            atom_path: Some("/rss/q.atom".to_string()),
             title: "Q".to_string(),
             description: "D".to_string(),
             items: 20,
@@ -1585,6 +1860,66 @@ mod tests {
         assert_eq!(feed_links(&queries).len(), 2);
         // Building the router must not panic either.
         let _router = build_feed_router(&queries);
+    }
+
+    /// Gathers are settled in query id order, so the plan is the same in every
+    /// input order, and RSS and Atom paths are claimed separately.
+    #[test]
+    fn the_plan_follows_query_ids_not_input_order() {
+        let mut own = feed("/own/feed");
+        own.paths.push("/own/feed.xml".to_string());
+        let queries = vec![
+            query("b", "B", Some(feed("/blog/feed.xml"))),
+            query("a", "A", Some(feed("/blog/feed"))),
+            query("c", "C", Some(feed("/blog/feed"))),
+            query("d", "D", Some(own)),
+        ];
+        let mut reversed = queries.clone();
+        reversed.reverse();
+        assert_eq!(plan_feeds(&queries).feeds(), plan_feeds(&reversed).feeds());
+
+        let plan = plan_feeds(&queries);
+        let a = plan.get("a", "/blog/feed").unwrap();
+        assert!(a.served && a.serves_atom);
+        assert_eq!(a.atom.as_deref(), Some("/blog/feed.atom"));
+        let b = plan.get("b", "/blog/feed.xml").unwrap();
+        assert!(b.served && !b.serves_atom && b.atom.is_none(), "{b:?}");
+        assert!(!plan.get("c", "/blog/feed").unwrap().served);
+        let own = plan.get("d", "/own/feed.xml").unwrap();
+        assert!(own.served && !own.serves_atom);
+        assert_eq!(
+            own.atom.as_deref(),
+            Some("/own/feed.atom"),
+            "shared, not lost"
+        );
+    }
+
+    #[test]
+    fn a_feed_path_another_gather_serves_is_a_conflict() {
+        let others = vec![
+            query("blog", "Blog", Some(feed("/blog/feed"))),
+            query("mine", "Mine", Some(feed("/elsewhere.xml"))),
+        ];
+        let display = |f: GatherFeed| QueryDisplay {
+            feed: Some(f),
+            ..QueryDisplay::default()
+        };
+
+        let same = feed_path_conflicts("mine", &display(feed("/blog/feed")), &others);
+        assert_eq!(same.len(), 1, "{same:?}");
+        assert!(same[0].contains("'blog'") && same[0].contains("/blog/feed"));
+
+        let atom = feed_path_conflicts("mine", &display(feed("/blog/feed.xml")), &others);
+        assert_eq!(atom.len(), 1, "{atom:?}");
+        assert!(atom[0].contains("'blog'") && atom[0].contains("/blog/feed.atom"));
+
+        let mut own = feed("/own/feed");
+        own.paths.push("/own/feed.xml".to_string());
+        assert!(feed_path_conflicts("mine", &display(own), &others).is_empty());
+        assert!(
+            feed_path_conflicts("blog", &display(feed("/blog/feed")), &others).is_empty(),
+            "a gather never collides with its own stored copy"
+        );
     }
 
     #[test]

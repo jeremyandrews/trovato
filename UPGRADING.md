@@ -98,6 +98,23 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Feeds that share an Atom path are all served; saving a second one is refused
+
+Two feed paths whose Atom sibling is the same (`/blog/feed` and
+`/blog/feed.xml` both give `/blog/feed.atom`) are now both served as RSS. Before,
+the second was dropped entirely, and which one survived changed from start to
+start. Within one gather the two paths share one Atom document. Across two
+gathers, the gather whose query id sorts first serves the Atom document and
+the other is served as RSS only.
+
+Who it affects: a site with such a pair across two gathers. Its next save of
+either gather, in the admin form or through `trovato config import`, is refused
+with an error naming the other gather and the path. To find out before you
+upgrade, look in the startup log for `serving feed as RSS only` or `skipping
+feed path already served`. The fix: rename one of the two paths, so that their
+Atom siblings differ (for example `/blog/feed.xml` to `/blog/rss.xml`), or move
+both paths into one gather's `feed.paths`.
+
 ### Stored redirects under `/user/` are served again, except over kernel account routes
 
 Who: a site with redirects whose source is under `/user/`, such as the

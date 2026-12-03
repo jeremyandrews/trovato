@@ -479,6 +479,20 @@ fn read_query(
     (definition, display, errors)
 }
 
+/// A feed path of `display` that another gather's feed already declares, or
+/// whose derived Atom path another gather's already derives: refused here,
+/// naming that gather, rather than skipped by the router at the next start.
+fn feed_path_errors(
+    state: &AppState,
+    query_id: &str,
+    display: &QueryDisplay,
+) -> Vec<ValidationError> {
+    GatherService::validate_feed_paths(query_id, display, &state.gather().list_queries())
+        .into_iter()
+        .map(ValidationError::form)
+        .collect()
+}
+
 // =============================================================================
 // Handlers
 // =============================================================================
@@ -640,6 +654,7 @@ async fn create_submit(
     }
     let (definition, display, query_errors) = read_query(&values, None);
     errors.extend(query_errors);
+    errors.extend(feed_path_errors(&state, &values.query_id, &display));
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, QUERY_FORM_ID, errors).await {
@@ -755,6 +770,7 @@ async fn save_submit(
     }
     let (definition, display, query_errors) = read_query(&values, Some(&existing));
     errors.extend(query_errors);
+    errors.extend(feed_path_errors(&state, &id, &display));
 
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, QUERY_FORM_ID, errors).await {

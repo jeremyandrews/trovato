@@ -819,6 +819,7 @@ pub async fn import_config_with_env(
 
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
+    validate_gather_feeds(storage, &parsed, &mut failures).await;
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
@@ -967,6 +968,58 @@ pub async fn import_config_with_env(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Refuse a gather in the set whose feed path, or derived Atom path, another
+/// gather's feed already declares or derives: the check the admin form runs
+/// ([`crate::gather::GatherService::validate_feed_paths`]), against the
+/// gathers as they will stand once the set is written (the stored ones, each
+/// replaced by the set's copy of the same id, and the set's new ones).
+async fn validate_gather_feeds(
+    storage: &dyn ConfigStorage,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let Some(incoming) = parsed.get(entity_types::GATHER_QUERY) else {
+        return;
+    };
+    let incoming: Vec<(&str, &GatherQuery)> = incoming
+        .iter()
+        .filter_map(|pe| Some((pe.filename.as_str(), pe.entity.as_gather_query()?)))
+        .collect();
+    if incoming.iter().all(|(_, q)| q.display.feed.is_none()) {
+        return;
+    }
+    let stored = match storage.list(entity_types::GATHER_QUERY, None).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: "(gather queries)".to_string(),
+                error: format!("failed to read the stored gathers: {e:#}"),
+            });
+            return;
+        }
+    };
+    let replaced: HashSet<&str> = incoming.iter().map(|(_, q)| q.query_id.as_str()).collect();
+    let mut after: Vec<GatherQuery> = stored
+        .into_iter()
+        .filter_map(ConfigEntity::into_gather_query)
+        .filter(|q| !replaced.contains(q.query_id.as_str()))
+        .collect();
+    after.extend(incoming.iter().map(|(_, q)| (*q).clone()));
+
+    for (filename, query) in &incoming {
+        for error in crate::gather::GatherService::validate_feed_paths(
+            &query.query_id,
+            &query.display,
+            &after,
+        ) {
+            failures.push(ConfigImportFailure {
+                filename: (*filename).to_string(),
+                error,
+            });
+        }
+    }
 }
 
 /// Resolve every reference the import set makes, against the set and then the

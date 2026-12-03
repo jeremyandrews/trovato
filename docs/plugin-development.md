@@ -344,7 +344,28 @@ replaced, or `.atom` appended when it has none, so `/blog/feed.xml` is also
 rather than declared so every feed has Atom with no config change and there is
 no second path to keep unique. Both are advertised on every page with
 `<link rel="alternate">` (the `feeds` template variable: `path`, `atom_path`,
-`title`).
+`title`; `atom_path` is empty on a link that carries no Atom URL).
+
+**Two feeds, one Atom path.** Two RSS paths can derive the same Atom path:
+`/blog/feed` and `/blog/feed.xml` both give `/blog/feed.atom`. The router
+claims RSS paths and Atom paths separately, gathers in query id order, so the
+outcome is the same on every start:
+
+- Every declared RSS path is served, unless another declaration already holds
+  that same RSS path. Then the gather whose query id sorts first serves it, and
+  the other is skipped with a warning naming both gathers and the path.
+- Paths of one gather that derive one Atom path share it: `path: /blog/feed`
+  with `paths: [/blog/feed.xml]` serves both RSS paths and one
+  `/blog/feed.atom`, all the same feed. The head advertises the Atom document
+  once.
+- When two gathers derive one Atom path, the one whose query id sorts first
+  serves it. The other is served as RSS only, advertises no Atom URL, and the
+  startup log warns naming both gathers.
+
+Saving a gather through the admin form, or importing one with
+`trovato config import`, refuses a feed path that another gather's feed already
+declares, or whose derived Atom path another gather's already derives, naming
+that gather and the path. Rename one of the two paths.
 
 **The channel link.** RSS `<link>` and Atom `<link rel="alternate">` point at
 the page the feed is a feed of — the address a visitor actually uses, not the
