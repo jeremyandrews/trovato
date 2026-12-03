@@ -19,7 +19,7 @@
 //!
 //! A bump that fails, Redis being unreachable, is owed: the writing server
 //! remembers the kind and its poller sends the bump with its next successful
-//! read. The process's watcher starts from a baseline read before the server
+//! read. A server's watcher starts from a baseline read before the server
 //! fills any cache; without one, its first read clears every kind. A clear
 //! whose reload from Postgres failed is tried again on every poll until it
 //! takes. `verification/tla/CacheGenerations.tla` models all of this, and
@@ -244,31 +244,48 @@ impl ClearOutcome for bool {
     }
 }
 
-/// Read the generations once, as the baseline the process's watcher starts
-/// from: call it before the server first fills any cache. Without a baseline
-/// a watcher clears every kind on its first successful read, since a write may
-/// have landed between the caches filling and that read.
-pub async fn take_baseline() {
-    if let Some(global) = GLOBAL.get() {
-        global.take_baseline().await;
-    }
+/// What the generations on one Redis were when a server started, for its
+/// watcher to compare its first read with.
+pub struct Baseline(Snapshot);
+
+/// Read the generations on `redis` once, before the server first fills any
+/// cache, and hand the result to [`spawn_watcher_from`]. `None` when Redis
+/// cannot be read; the watcher then clears every kind on its first successful
+/// read, since a write may have landed between the caches filling and that
+/// read.
+pub async fn take_baseline(redis: &redis::Client) -> Option<Baseline> {
+    Generations::new(redis.clone(), GENERATION_KEY)
+        .read_once()
+        .await
+        .map(Baseline)
 }
 
 /// Poll the counters forever, calling `clear` for each kind that changed, and
-/// for every kind when Redis restarted, failed over or lost the hash.
+/// for every kind when Redis restarted, failed over or lost the hash. With no
+/// baseline, the first successful read clears every kind.
 ///
-/// A watcher on the Redis [`init`] was given starts from the baseline
-/// [`take_baseline`] read, and also sends the bumps this process owes. Any
-/// other watcher clears every kind on its first successful read.
+/// A watcher on the Redis [`init`] was given also sends the bumps this
+/// process owes.
 pub fn spawn_watcher<F, Fut, O>(redis: redis::Client, clear: F)
 where
     F: Fn(CacheKind) -> Fut + Send + 'static,
     Fut: Future<Output = O> + Send,
     O: ClearOutcome,
 {
+    spawn_watcher_from(redis, None, clear);
+}
+
+/// [`spawn_watcher`], starting from what [`take_baseline`] read.
+pub fn spawn_watcher_from<F, Fut, O>(redis: redis::Client, baseline: Option<Baseline>, clear: F)
+where
+    F: Fn(CacheKind) -> Fut + Send + 'static,
+    Fut: Future<Output = O> + Send,
+    O: ClearOutcome,
+{
+    let seen = baseline.map(|Baseline(snapshot)| snapshot);
     match GLOBAL.get() {
-        Some(global) if same_redis(&global.redis, &redis) => global.spawn_watcher(clear),
-        _ => Generations::new(redis, GENERATION_KEY).spawn_watcher(clear),
+        Some(global) if same_redis(&global.redis, &redis) => global.watch(seen, clear),
+        _ => Generations::new(redis, GENERATION_KEY).watch(seen, clear),
     }
 }
 
@@ -360,38 +377,56 @@ impl Generations {
         self.owed_set().extend(kinds.iter().copied());
     }
 
-    /// [`take_baseline`] for this hash. A read that fails leaves no
-    /// baseline, and the watcher then clears everything on its first read.
+    /// [`take_baseline`] for this hash, kept for the next
+    /// [`Self::spawn_watcher`].
     pub async fn take_baseline(&self) {
+        let read = self.read_once().await;
+        *self.baseline.lock().unwrap_or_else(|e| e.into_inner()) = read;
+    }
+
+    /// One read on a connection of its own; `None`, with a warning, when it
+    /// fails.
+    async fn read_once(&self) -> Option<Snapshot> {
         let read = match self.redis.bounded_connection().await {
             Ok(mut conn) => self.poll_with_fallback(&mut conn, &mut true).await,
             Err(e) => Err(e),
         };
         match read {
-            Ok(snapshot) => {
-                *self.baseline.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            Ok(snapshot) => Some(snapshot),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "cannot read cache generations at startup; every cache is cleared once \
+                     they can be read"
+                );
+                None
             }
-            Err(e) => warn!(
-                error = %e,
-                "cannot read cache generations at startup; every cache is cleared once they \
-                 can be read"
-            ),
         }
     }
 
-    /// [`spawn_watcher`] on this hash.
+    /// [`spawn_watcher`] on this hash, from the baseline
+    /// [`Self::take_baseline`] kept, if any.
     pub fn spawn_watcher<F, Fut, O>(self: &Arc<Self>, clear: F)
     where
         F: Fn(CacheKind) -> Fut + Send + 'static,
         Fut: Future<Output = O> + Send,
         O: ClearOutcome,
     {
-        let this = Arc::clone(self);
-        let baseline = this
+        let baseline = self
             .baseline
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        self.watch(baseline, clear);
+    }
+
+    fn watch<F, Fut, O>(self: &Arc<Self>, baseline: Option<Snapshot>, clear: F)
+    where
+        F: Fn(CacheKind) -> Fut + Send + 'static,
+        Fut: Future<Output = O> + Send,
+        O: ClearOutcome,
+    {
+        let this = Arc::clone(self);
         tokio::spawn(async move {
             let mut seen: Option<Snapshot> = baseline;
             // Kinds whose last clear did not take effect.

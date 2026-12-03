@@ -433,8 +433,7 @@ impl AppState {
         // Cache generations (`cache::generation`): read them now, before this
         // server fills any cache, so its watcher starts from what was current
         // before anything was cached and sees every write after it.
-        crate::cache::generation::init(&redis);
-        crate::cache::generation::take_baseline().await;
+        let generations_baseline = crate::cache::generation::take_baseline(&redis).await;
 
         // Create config storage
         // File service with local storage. Created here because config storage
@@ -1601,11 +1600,16 @@ impl AppState {
         // Cache generations (`cache::generation`): writes from here bump, and
         // a bump from any server clears that cache here. A single server runs
         // this too; it then only ever sees its own bumps.
+        crate::cache::generation::init(state.redis());
         let watched = state.clone();
-        crate::cache::generation::spawn_watcher(state.redis().clone(), move |kind| {
-            let state = watched.clone();
-            async move { state.clear_local_cache(kind).await }
-        });
+        crate::cache::generation::spawn_watcher_from(
+            state.redis().clone(),
+            generations_baseline,
+            move |kind| {
+                let state = watched.clone();
+                async move { state.clear_local_cache(kind).await }
+            },
+        );
 
         Ok(state)
     }
