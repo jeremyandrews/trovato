@@ -60,6 +60,23 @@ fn skips_redirects(path: &str) -> bool {
         || path == "/"
 }
 
+/// Whether `path` is a kernel account route behind a site language prefix
+/// (`/it/user/login`). A direct request never needs this: language
+/// negotiation runs outside this middleware and has already stripped the
+/// prefix. A Drupal `/?q=it/user/login` names the prefixed path itself, so
+/// it is judged here, against the site's languages, before any stored row
+/// for it is looked up.
+fn is_language_prefixed_account_route(path: &str, languages: &[String]) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let Some((first, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    languages.iter().any(|l| l == first)
+        && crate::routes::account::is_account_route(&format!("/{tail}"))
+}
+
 /// The path a Drupal non-clean URL names (`/?q=node/96` → `/node/96`), and the
 /// rest of its query string, for a request at the site root.
 ///
@@ -166,6 +183,7 @@ pub async fn check_redirect(
         // `/?q=user/login` reaches the real login route, whatever an older
         // stored redirect for `/user/login` says.
         if !skips_redirects(&old_path)
+            && !is_language_prefixed_account_route(&old_path, &state.known_languages())
             && let Some(cache) = state.redirect_cache()
             && let Ok(Some(redirect)) = cache.find(state.db(), &old_path, language).await
             && validate_redirect_destination(&redirect.destination)
@@ -186,10 +204,12 @@ pub async fn check_redirect(
         return next.run(request).await;
     }
 
-    // Fail closed: a route the router matched under `/user` that the
-    // account definition does not know is still a kernel page. (A known
-    // pattern was already judged above, with its parameters: `/user/{id}`
-    // matched for `/user/1` is not a kernel page.)
+    // Fail closed for a direct request: a route the router matched under
+    // `/user` that the account definition does not know is still a kernel
+    // page. (A known pattern was already judged above, with its parameters:
+    // `/user/{id}` matched for `/user/1` is not a kernel page.) A `/?q=` link
+    // and the writers know only the definition, so every `/user` route
+    // belongs in it.
     if let Some(matched) = request.extensions().get::<axum::extract::MatchedPath>() {
         let pattern = matched.as_str();
         if (pattern == "/user" || pattern.starts_with("/user/"))
@@ -284,6 +304,28 @@ mod tests {
         assert_eq!(with_query("/new#top", Some("page=2")), "/new?page=2#top");
         assert_eq!(with_query("/new", None), "/new");
         assert_eq!(with_query("/new", Some("")), "/new");
+    }
+
+    #[test]
+    fn a_language_prefixed_account_route_is_recognised() {
+        let languages = ["en".to_string(), "it".to_string()];
+        assert!(is_language_prefixed_account_route(
+            "/it/user/login",
+            &languages
+        ));
+        assert!(is_language_prefixed_account_route("/it/user", &languages));
+        assert!(!is_language_prefixed_account_route(
+            "/it/user/1",
+            &languages
+        ));
+        assert!(!is_language_prefixed_account_route(
+            "/tv/user/login",
+            &languages
+        ));
+        assert!(!is_language_prefixed_account_route(
+            "/user/login",
+            &languages
+        ));
     }
 
     #[test]

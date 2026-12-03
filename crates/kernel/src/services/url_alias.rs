@@ -58,7 +58,7 @@ impl UrlAliasService {
     pub async fn create(&self, mut input: CreateUrlAlias) -> Result<UrlAlias> {
         input.source = normalize_path(&input.source);
         input.alias = normalize_path(&input.alias);
-        if crate::services::reserved_path::is_reserved(&self.pool, &input.alias).await? {
+        if crate::services::reserved_path::is_reserved_alias(&self.pool, &input.alias).await? {
             anyhow::bail!("{} is a kernel path and cannot be aliased", input.alias);
         }
         let alias = UrlAlias::create(&self.pool, input).await?;
@@ -71,7 +71,7 @@ impl UrlAliasService {
         input.source = input.source.as_deref().map(normalize_path);
         input.alias = input.alias.as_deref().map(normalize_path);
         if let Some(alias) = &input.alias
-            && crate::services::reserved_path::is_reserved(&self.pool, alias).await?
+            && crate::services::reserved_path::is_reserved_alias(&self.pool, alias).await?
         {
             anyhow::bail!("{alias} is a kernel path and cannot be aliased");
         }
@@ -98,7 +98,7 @@ impl UrlAliasService {
     /// A kernel path is refused here exactly as in [`Self::create`].
     pub async fn set_for_item(&self, item: &Item, alias: &str) -> Result<UrlAlias> {
         let alias = normalize_path(alias);
-        if crate::services::reserved_path::is_reserved(&self.pool, &alias).await? {
+        if crate::services::reserved_path::is_reserved_alias(&self.pool, &alias).await? {
             anyhow::bail!("{alias} is a kernel path and cannot be aliased");
         }
         let alias = UrlAlias::upsert_for_source(

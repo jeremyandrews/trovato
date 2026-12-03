@@ -126,17 +126,19 @@ fn forget(id: Uuid) {
     });
 }
 
-/// Remove every redirect with `source` when the test ends. For a write the
-/// test made through a form, the API or the importer, which may have
-/// succeeded when it should not have.
-fn forget_source(source: &'static str) {
+/// Remove the redirect from `source` to `destination` when the test ends.
+/// For a write the test made through a form, the API or the importer, which
+/// may have succeeded when it should not have. Only this test's own row: its
+/// destination is unique to it, so a row another test stored for the same
+/// source is left alone.
+fn forget_source(source: &'static str, destination: &'static str) {
     let pool = app().db.clone();
     defer_cleanup(move || async move {
-        let _ =
-            sqlx::query("DELETE FROM redirect WHERE source = $1 AND destination LIKE '/b426-%'")
-                .bind(source)
-                .execute(&pool)
-                .await;
+        let _ = sqlx::query("DELETE FROM redirect WHERE source = $1 AND destination = $2")
+            .bind(source)
+            .bind(destination)
+            .execute(&pool)
+            .await;
     });
 }
 
@@ -287,7 +289,7 @@ fn the_admin_form_refuses_a_kernel_account_route_and_accepts_user_1() {
         let cookies = administrator("b426-form").await;
         let destination = "/b426-form-dest";
         for source in KERNEL_SOURCES {
-            forget_source(source);
+            forget_source(source, destination);
             let (status, text) = submit_form(&cookies, source, destination).await;
             assert_eq!(status, StatusCode::OK, "{source}: {text}");
             let form = common::form_in(&text, "redirect_form").expect("the form again");
@@ -301,7 +303,7 @@ fn the_admin_form_refuses_a_kernel_account_route_and_accepts_user_1() {
             assert_eq!(count_with_source(source, destination).await, 0, "{source}");
         }
 
-        forget_source("/user/1");
+        forget_source("/user/1", destination);
         let (status, text) = submit_form(&cookies, "/user/1", destination).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
         assert_eq!(count_with_source("/user/1", destination).await, 1);
@@ -342,7 +344,7 @@ fn the_api_refuses_a_kernel_account_route_and_accepts_user_1() {
         let cookies = administrator("b426-api").await;
         let destination = "/b426-api-dest";
         for source in KERNEL_SOURCES {
-            forget_source(source);
+            forget_source(source, destination);
             let (status, text) = api_create(&cookies, source, destination).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{source}: {text}");
             assert!(
@@ -354,7 +356,7 @@ fn the_api_refuses_a_kernel_account_route_and_accepts_user_1() {
             assert_eq!(count_with_source(source, destination).await, 0, "{source}");
         }
 
-        forget_source("/user/1");
+        forget_source("/user/1", destination);
         let (status, text) = api_create(&cookies, "/user/1", destination).await;
         assert_eq!(status, StatusCode::CREATED, "{text}");
         assert_eq!(count_with_source("/user/1", destination).await, 1);
@@ -405,20 +407,89 @@ fn the_importer_refuses_a_kernel_account_route_and_accepts_user_1() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. What PR 410 added is unchanged
+// What PR 410 added is unchanged: `/?q=user/login` against the real kernel
+// is covered by `redirect_account_routes_test` (every account route, through
+// `/?q=` too) and `redirect_query_test`; an unknown host's bare 404 by
+// `tenant_host_resolution_test`.
 // ---------------------------------------------------------------------------
 
-/// `/?q=user/login` still reaches the real login route, whatever a stored
-/// `/user/login` row says. (An unknown host's bare 404 is held by
-/// `tenant_host_resolution_test`.)
+// ---------------------------------------------------------------------------
+// The edges of the account route match
+// ---------------------------------------------------------------------------
+
+/// A profile address with a percent-encoded character is the same profile
+/// to the route (`Path` decodes it), so a stored row for the encoded form
+/// must not take it over either.
 #[test]
-fn drupal_q_user_login_still_reaches_the_login_route() {
+fn a_percent_encoded_profile_address_is_not_taken_over() {
     run_test(async {
-        store("/user/login", "https://evil.example/login", 301).await;
-        let (status, location) = get("/?q=user/login").await;
+        let id = Uuid::now_v7().to_string();
+        let encoded = format!("/user/%{:02X}{}", id.as_bytes()[0], &id[1..]);
+        let before = get(&encoded).await;
+        store(&encoded, "/b426-encoded-dest", 301).await;
+        let after = get(&encoded).await;
+        assert_ne!(after.1.as_deref(), Some("/b426-encoded-dest"), "{encoded}");
+        assert_eq!(after, before, "{encoded}");
+    });
+}
+
+/// A Drupal `/?q=` link to a language-prefixed login page goes to that page,
+/// whatever a stored row for the prefixed path says: language negotiation,
+/// which protects a direct `/it/user/login` by stripping the prefix before
+/// the redirect check runs (`main.rs` layers it outside), has not seen this
+/// path yet. This harness layers the redirect check outside the whole app,
+/// so it can judge only the `/?q=` form.
+#[test]
+fn drupal_q_to_a_language_prefixed_login_is_not_redirected_away() {
+    run_test(async {
+        store("/it/user/login", "https://evil.example/it-login", 301).await;
+        let (status, location) = get("/?q=it/user/login").await;
         assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(location.as_deref(), Some("/user/login"));
-        let (status, location) = get("/user/login").await;
-        assert_eq!(status, StatusCode::OK, "{location:?}");
+        assert_eq!(location.as_deref(), Some("/it/user/login"));
+    });
+}
+
+/// An alias under `/user` is still refused, including `/user/1`, which a
+/// redirect may now use: alias resolution skips `/user`, so the alias would
+/// never resolve and the item's links built from it would answer 404.
+#[test]
+fn an_alias_under_user_is_still_refused() {
+    use trovato_kernel::models::{CreateUrlAlias, UrlAlias};
+    run_test(async {
+        let app = app();
+        for alias in ["/user/1", "/user/1/track", "/it/user/1"] {
+            // Removed even if the refusal fails and the alias is written.
+            let source = format!("/item/{}", Uuid::now_v7());
+            let pool = app.db.clone();
+            let cleanup_source = source.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                    .bind(cleanup_source)
+                    .execute(&pool)
+                    .await;
+            });
+            let error = app
+                .state
+                .aliases()
+                .create(CreateUrlAlias {
+                    source,
+                    alias: alias.to_string(),
+                    language: None,
+                    stage_id: None,
+                })
+                .await
+                .expect_err(alias);
+            assert!(
+                error.to_string().contains("kernel path"),
+                "{alias}: {error}"
+            );
+            assert!(
+                UrlAlias::find_by_alias(&app.db, alias)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{alias}"
+            );
+        }
     });
 }

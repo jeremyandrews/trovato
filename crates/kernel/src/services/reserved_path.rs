@@ -12,7 +12,10 @@
 //! Under `/user` the rule is the kernel's account routes themselves
 //! (`crate::routes::account`, the definition the router serves them from),
 //! not the whole prefix: `/user/login` or `/user/verify/<token>` is refused,
-//! a Drupal profile path such as `/user/1` is not (B426). Elsewhere it is an
+//! a Drupal profile path such as `/user/1` is not (B426). An alias is
+//! still refused for all of `/user` ([`is_reserved_alias`]): alias
+//! resolution skips that prefix, so an alias there would never resolve.
+//! Elsewhere it is an
 //! explicit reserved-prefix list: the prefixes below are `check_redirect`'s
 //! own system-path skip list (`crates/kernel/src/middleware/redirect.rs`)
 //! plus `/search`, `/cron` and `/_tenant`, so a write can never create a
@@ -87,6 +90,20 @@ where
     Ok(found.is_some())
 }
 
+/// Whether `path`, taken literally, may not be a URL alias: everything
+/// [`is_reserved_path`] refuses, and all of `/user`. Alias resolution skips
+/// `/user` (`crate::middleware::path_alias`), so an alias there would never
+/// resolve and every link built from it would answer 404.
+pub fn is_reserved_alias_path(path: &str) -> bool {
+    is_reserved_path(path) || path == "/user" || path.starts_with("/user/")
+}
+
+/// [`is_reserved`] for a URL alias: [`is_reserved_alias_path`], as written
+/// or behind a site language prefix.
+pub async fn is_reserved_alias(pool: &sqlx::PgPool, path: &str) -> anyhow::Result<bool> {
+    reserved_by(pool, path, is_reserved_alias_path).await
+}
+
 /// For an admin form: push a validation error on `field` when `path` is
 /// reserved, so the form shows why it was refused rather than a server
 /// error. `path` is a submitted alias or redirect source; a query string is
@@ -98,13 +115,34 @@ pub async fn check_form_field(
     path: &str,
     errors: &mut Vec<crate::form::ValidationError>,
 ) {
+    check_field(pool, field, path, errors, is_reserved_path).await;
+}
+
+/// [`check_form_field`] for an alias field: refuses all of `/user` too
+/// ([`is_reserved_alias_path`]).
+pub async fn check_alias_form_field(
+    pool: &sqlx::PgPool,
+    field: &str,
+    path: &str,
+    errors: &mut Vec<crate::form::ValidationError>,
+) {
+    check_field(pool, field, path, errors, is_reserved_alias_path).await;
+}
+
+async fn check_field(
+    pool: &sqlx::PgPool,
+    field: &str,
+    path: &str,
+    errors: &mut Vec<crate::form::ValidationError>,
+    test: fn(&str) -> bool,
+) {
     let path = path.trim();
     let path = path.split_once('?').map_or(path, |(p, _)| p);
     if path.is_empty() {
         return;
     }
     let path = crate::services::url_alias::normalize_path(path);
-    if is_reserved(pool, &path).await.unwrap_or(false) {
+    if reserved_by(pool, &path, test).await.unwrap_or(false) {
         errors.push(crate::form::ValidationError::field(
             field,
             format!("{path} is a kernel path and cannot be used here."),
@@ -180,6 +218,15 @@ mod tests {
     #[test]
     fn a_path_that_merely_contains_user_is_not_caught_by_accident() {
         assert!(!is_reserved_path("/user-guide"));
+    }
+
+    #[test]
+    fn every_path_under_user_is_reserved_for_an_alias() {
+        for path in ["/user", "/user/1", "/user/1/track", "/user/login"] {
+            assert!(is_reserved_alias_path(path), "{path}");
+        }
+        assert!(!is_reserved_alias_path("/user-guide"));
+        assert!(!is_reserved_alias_path("/about"));
     }
 
     #[test]
