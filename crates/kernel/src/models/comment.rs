@@ -296,6 +296,41 @@ pub fn normalize_subject(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A comment with neither a subject nor a body: nothing to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSubjectOrBody;
+
+impl NoSubjectOrBody {
+    /// The refusal as a form or an API client shows it.
+    pub const MESSAGE: &'static str = "A comment needs a subject or a body.";
+}
+
+impl std::fmt::Display for NoSubjectOrBody {
+    /// The refusal as an import report lists it, beside the other record
+    /// errors, which start in lower case.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a comment needs a subject or a body")
+    }
+}
+
+impl std::error::Error for NoSubjectOrBody {}
+
+/// The one rule for what a comment must hold: a subject or a body, either
+/// will do. `subject` is the [`normalize_subject`]d one; a subject or a body
+/// of nothing but whitespace counts as none.
+///
+/// Import, the comment forms (new comment and edit), the moderation form and
+/// the JSON API all ask this, so the rule cannot drift between them. Older
+/// sites (Drupal 4 and 5) stored comments with a subject and no body, and a
+/// migrated site keeps them.
+pub fn require_subject_or_body(subject: Option<&str>, body: &str) -> Result<(), NoSubjectOrBody> {
+    if subject.is_some_and(|s| !s.trim().is_empty()) || !body.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(NoSubjectOrBody)
+    }
+}
+
 /// Whether an already-[`normalize_subject`]d subject is within the stored
 /// length limit. Counts characters, not bytes, so the limit means the same
 /// thing to the person typing as it does to the column.
@@ -653,22 +688,52 @@ impl Comment {
     }
 
     /// [`Self::update`] on `conn`, which may be a transaction.
+    ///
+    /// The row is locked from the read to the write, and an update that
+    /// touches the subject or the body is checked against
+    /// [`require_subject_or_body`] on what it would store: a field the input
+    /// leaves out keeps the stored value as it is now, not as the caller last
+    /// saw it, so two edits that each leave one field cannot together leave
+    /// neither.
+    ///
+    /// # Errors
+    ///
+    /// [`NoSubjectOrBody`] (in the `anyhow` error) when the update would
+    /// leave the comment with neither; nothing is written then.
     pub async fn update_in(
         conn: &mut sqlx::PgConnection,
         id: Uuid,
         input: UpdateComment,
     ) -> Result<Option<Self>> {
-        let Some(existing) = Self::find_by_id(&mut *conn, id).await? else {
+        use sqlx::Connection;
+
+        // A savepoint when `conn` is already in a transaction.
+        let mut tx = conn.begin().await.context("failed to begin")?;
+        let existing = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
+            "SELECT id, item_id, parent_id, author_id, subject, body, body_format, status, \
+             created, changed, depth FROM comment WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock the comment")?;
+        let Some(existing) = existing else {
             return Ok(None);
         };
 
         let now = chrono::Utc::now().timestamp();
+        let content_changes = input.body.is_some() || input.subject.is_some();
         let body = input.body.unwrap_or(existing.body);
         let body_format = input.body_format.unwrap_or(existing.body_format);
         let status = input.status.unwrap_or(existing.status);
         // `None` (no `subject` key at all) leaves it alone; `Some(_)` replaces
         // it, including with `Some(None)` to clear it.
         let subject = input.subject.unwrap_or(existing.subject);
+        // A status change alone is moderation, not an edit: it is not asked.
+        if content_changes {
+            require_subject_or_body(subject.as_deref(), &body)?;
+        }
 
         let comment = sqlx::query_as::<_, Comment>(AssertSqlSafe(format!(
             r#"
@@ -685,9 +750,10 @@ impl Comment {
         .bind(now)
         .bind(&subject)
         .bind(id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await
         .context("failed to update comment")?;
+        tx.commit().await.context("failed to commit")?;
 
         Ok(comment)
     }
@@ -919,6 +985,24 @@ mod tests {
         assert_eq!(
             normalize_subject(Some("  Breaking   News  ")),
             Some("Breaking   News".to_string())
+        );
+    }
+
+    /// A subject or a body, either will do; neither is refused, and whitespace
+    /// is nothing.
+    #[test]
+    fn a_comment_needs_a_subject_or_a_body() {
+        assert_eq!(require_subject_or_body(Some("Subject"), ""), Ok(()));
+        assert_eq!(require_subject_or_body(None, "Body"), Ok(()));
+        assert_eq!(require_subject_or_body(Some("Subject"), "Body"), Ok(()));
+        assert_eq!(require_subject_or_body(None, ""), Err(NoSubjectOrBody));
+        assert_eq!(
+            require_subject_or_body(Some("  "), " \n\t "),
+            Err(NoSubjectOrBody)
+        );
+        assert_eq!(
+            NoSubjectOrBody.to_string(),
+            "a comment needs a subject or a body"
         );
     }
 
