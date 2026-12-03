@@ -13,6 +13,78 @@ SELECT COUNT(*) FROM (SELECT "comment"."status", COUNT(*) AS "n" FROM "comment" 
 == synthetic #5
 SELECT "item".* FROM "item" WHERE "item"."title" IS NOT NULL AND "item"."status" = 1 AND "item"."type" = 'page' LIMIT 20 OFFSET 0
 SELECT COUNT(*) FROM "item" WHERE "item"."title" IS NOT NULL AND "item"."status" = 1 AND "item"."type" = 'page'
+== default view core.published_items
+-- anonymous rows
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."created" DESC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+-- no viewer rows
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."created" DESC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1' AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+== default view core.items_by_type
+-- anonymous rows
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."type" = '' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."created" DESC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1' AND "item"."type" = '' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+-- no viewer rows
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."type" = '' AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."created" DESC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1' AND "item"."type" = '' AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+== default view core.items_by_author
+-- anonymous rows
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."created" DESC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1' AND "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+-- no viewer rows
+SELECT "item".* FROM "item" WHERE "item"."status" = '1' AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."created" DESC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1' AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+== default view core.all_items
+-- anonymous rows
+SELECT "item".* FROM "item" WHERE "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."changed" DESC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = 1 AND "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+-- no viewer rows
+SELECT "item".* FROM "item" WHERE "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "item"."changed" DESC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "item" WHERE "item"."stage_id" = '0193a5a0-0000-7000-8000-000000000001'
+== default view core.comment_list
+-- anonymous rows
+SELECT "comment".* FROM "comment" ORDER BY "comment"."created" DESC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "comment"
+-- no viewer rows
+SELECT "comment".* FROM "comment" ORDER BY "comment"."created" DESC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "comment"
+== default view core.url_aliases
+-- anonymous rows
+SELECT "url_alias".* FROM "url_alias" WHERE "url_alias"."alias" ILIKE '%%' ORDER BY "url_alias"."alias" ASC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "url_alias" WHERE "url_alias"."alias" ILIKE '%%'
+-- no viewer rows
+SELECT "url_alias".* FROM "url_alias" WHERE "url_alias"."alias" ILIKE '%%' ORDER BY "url_alias"."alias" ASC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "url_alias" WHERE "url_alias"."alias" ILIKE '%%'
+== default view core.roles
+-- anonymous rows
+SELECT "role".* FROM "role" ORDER BY "role"."weight" ASC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "role"
+-- no viewer rows
+SELECT "role".* FROM "role" ORDER BY "role"."weight" ASC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "role"
+== default view core.content_types
+-- anonymous rows
+SELECT "content_type".* FROM "content_type" ORDER BY "content_type"."label" ASC LIMIT 20 OFFSET 0
+-- anonymous count
+SELECT COUNT(*) FROM "content_type"
+-- no viewer rows
+SELECT "content_type".* FROM "content_type" ORDER BY "content_type"."label" ASC LIMIT 20 OFFSET 0
+-- no viewer count
+SELECT COUNT(*) FROM "content_type"
 == plugins/trovato_audit_log/migrations/002_gather_queries.sql #1
 -- anonymous rows
 SELECT "audit_log".* FROM "audit_log" WHERE "audit_log"."stage_id" = '0193a5a0-0000-7000-8000-000000000001' ORDER BY "audit_log"."created" DESC LIMIT 20 OFFSET 0

@@ -12,7 +12,7 @@
 use super::gather_service::is_denied_gather_table;
 use sea_query::{Alias, Cond, Expr, SimpleExpr};
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use uuid::Uuid;
 
 /// Which rows of a table a gather may read.
@@ -112,11 +112,11 @@ const BUILT_IN: &[&str] = &[
     "file_managed",
 ];
 
-static REGISTRY: LazyLock<RwLock<HashMap<String, JoinableTable>>> = LazyLock::new(|| {
+static REGISTRY: LazyLock<RwLock<HashMap<String, Arc<JoinableTable>>>> = LazyLock::new(|| {
     RwLock::new(
         BUILT_IN
             .iter()
-            .map(|t| ((*t).to_string(), JoinableTable::open(t)))
+            .map(|t| ((*t).to_string(), Arc::new(JoinableTable::open(t))))
             .collect(),
     )
 });
@@ -150,7 +150,7 @@ pub fn register_joinable_table(table: JoinableTable) -> Result<(), String> {
     REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(table.table.clone(), table);
+        .insert(table.table.clone(), Arc::new(table));
     Ok(())
 }
 
@@ -163,7 +163,7 @@ pub fn unregister_joinable_table(table: &str) {
 }
 
 /// The registration for `table`, unless the denylist refuses it.
-pub fn joinable_table(table: &str) -> Option<JoinableTable> {
+pub fn joinable_table(table: &str) -> Option<Arc<JoinableTable>> {
     if is_denied_gather_table(table) {
         return None;
     }
@@ -176,7 +176,11 @@ pub fn joinable_table(table: &str) -> Option<JoinableTable> {
 
 /// Whether `table` is registered and not denied.
 pub fn is_joinable_table(table: &str) -> bool {
-    joinable_table(table).is_some()
+    !is_denied_gather_table(table)
+        && REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(table)
 }
 
 #[cfg(test)]

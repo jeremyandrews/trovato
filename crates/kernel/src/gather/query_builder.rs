@@ -702,9 +702,13 @@ impl GatherQueryBuilder {
             out.push(scope.predicate(&rel.name, self.viewer_id()));
         }
         for condition in &rel.conditions {
-            if let Some(expr) = self.build_scoped_condition(condition, Some(&rel.name)) {
-                out.push(expr);
-            }
+            // A condition that resolves to nothing (a list, an absent URL
+            // argument) restricts the relationship; dropping it would widen
+            // the join and could multiply rows.
+            out.push(
+                self.build_scoped_condition(condition, Some(&rel.name))
+                    .unwrap_or_else(|| Expr::cust("FALSE")),
+            );
         }
         out
     }
@@ -771,6 +775,14 @@ impl GatherQueryBuilder {
 
     /// AND every `exists` relationship no filter names into the query.
     fn add_unreferenced_exists(&self, query: &mut SelectStatement) {
+        if !self
+            .definition
+            .relationships
+            .iter()
+            .any(|r| r.mode == RelationshipMode::Exists)
+        {
+            return;
+        }
         let referenced: HashSet<&str> = self
             .definition
             .all_filters()
@@ -800,6 +812,12 @@ impl GatherQueryBuilder {
             .sorts
             .iter()
             .any(|s| s.table_alias.is_some())
+            || (!self.definition.relationships.is_empty()
+                && self
+                    .definition
+                    .all_filters()
+                    .iter()
+                    .any(|f| f.table_alias.is_some()))
             || self.definition.relationships.iter().any(|r| {
                 r.mode == RelationshipMode::Exists
                     || !r.conditions.is_empty()
@@ -831,7 +849,7 @@ impl GatherQueryBuilder {
     /// `(field, value)` when `filter` is an equality on a served text field:
     /// the comparison [`Self::combined_containment`] can repeat.
     fn served_text_equality(&self, filter: &QueryFilter) -> Option<(String, String)> {
-        if filter.operator != FilterOperator::Equals {
+        if filter.operator != FilterOperator::Equals || filter.table_alias.is_some() {
             return None;
         }
         let key = self.top_level_key(&filter.field)?;

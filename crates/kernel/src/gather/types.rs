@@ -316,18 +316,23 @@ impl QueryDefinition {
         out
     }
 
-    /// Whether any filter, top level or grouped, names the item the page
-    /// shows ([`ContextualValue::CurrentItem`] or
+    /// Whether any filter (top level or grouped) or relationship condition
+    /// names the item the page shows ([`ContextualValue::CurrentItem`] or
     /// [`ContextualValue::CurrentItemField`], B186).
     pub fn names_current_item(&self) -> bool {
-        self.all_filters().iter().any(|filter| {
+        let names_item = |filter: &QueryFilter| {
             matches!(
                 filter.value,
                 FilterValue::Contextual(
                     ContextualValue::CurrentItem | ContextualValue::CurrentItemField(_)
                 )
             )
-        })
+        };
+        self.all_filters().into_iter().any(names_item)
+            || self
+                .relationships
+                .iter()
+                .any(|r| r.conditions.iter().any(names_item))
     }
 
     /// Every filter, top level and grouped, to rewrite in place.

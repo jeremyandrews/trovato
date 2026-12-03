@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Every stock gather definition keeps its SQL (B379a).
 //!
-//! Collects each gather definition seeded by a kernel or plugin migration,
+//! Collects each gather definition seeded by a kernel or plugin migration and
+//! each default view the kernel registers,
 //! builds its row query and count query as an anonymous viewer and as no
 //! viewer, and compares the text with `fixtures/stock_gather_sql.txt`, which
 //! was generated from the builder as it was before relationship modes,
@@ -142,6 +143,18 @@ fn snapshot() -> String {
             builder.build_count()
         ));
     }
+    for query in trovato_kernel::gather::GatherService::default_views() {
+        out.push_str(&format!("== default view {}\n", query.query_id));
+        for (label, viewer) in [
+            ("anonymous", Some(UserContext::anonymous())),
+            ("no viewer", None),
+        ] {
+            let builder = GatherQueryBuilder::new(query.definition.clone(), LIVE_STAGE_ID)
+                .with_viewer(viewer);
+            out.push_str(&format!("-- {label} rows\n{}\n", builder.build(1, 20)));
+            out.push_str(&format!("-- {label} count\n{}\n", builder.build_count()));
+        }
+    }
     for file in migrations() {
         let sql = std::fs::read_to_string(&file).unwrap();
         let mut n = 0;
@@ -180,6 +193,10 @@ fn snapshot() -> String {
 fn every_stock_gather_keeps_its_sql() {
     let golden = repo_root().join("crates/kernel/tests/fixtures/stock_gather_sql.txt");
     let now = snapshot();
+    assert!(
+        now.contains("== default view core.published_items"),
+        "the kernel's default views are missing from the snapshot"
+    );
     assert!(
         now.matches("== ").count() >= 5,
         "found too few stock definitions: the migration scan is broken"

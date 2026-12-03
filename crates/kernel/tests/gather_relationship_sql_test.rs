@@ -226,6 +226,27 @@ fn nested_exists_and_a_sort_through_a_join_compile() {
     );
     let count = GatherQueryBuilder::new(def(count_sort_json()), LIVE_STAGE_ID).build_count();
     println!("count:\n{count}\n");
+    assert_eq!(
+        count,
+        "SELECT COUNT(*) FROM \"item\" INNER JOIN \"test_count\" AS \"cnt\" ON \"item\".\"id\" = \"cnt\".\"item_id\""
+    );
+
+    let mut json = follow_feed_json();
+    json["relationships"][0]["conditions"][0]["value"] =
+        serde_json::json!("0193a5a0-0000-7000-8000-0000000000aa");
+    let builder = GatherQueryBuilder::new(def(json), LIVE_STAGE_ID);
+    let page_two = builder.build(2, 20);
+    println!("page two:\n{page_two}\n");
+    assert_eq!(
+        page_two,
+        "SELECT \"item\".* FROM \"item\" WHERE \"item\".\"status\" = '1' AND EXISTS(SELECT 1 FROM \"test_follow\" AS \"f\" WHERE \"f\".\"followed_id\" = \"item\".\"author_id\" AND \"f\".\"follower_id\" = '0193a5a0-0000-7000-8000-0000000000aa') ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC LIMIT 20 OFFSET 20"
+    );
+    let follow_count = builder.build_count();
+    println!("follow count:\n{follow_count}\n");
+    assert_eq!(
+        follow_count,
+        "SELECT COUNT(*) FROM \"item\" WHERE \"item\".\"status\" = '1' AND EXISTS(SELECT 1 FROM \"test_follow\" AS \"f\" WHERE \"f\".\"followed_id\" = \"item\".\"author_id\" AND \"f\".\"follower_id\" = '0193a5a0-0000-7000-8000-0000000000aa')"
+    );
 }
 
 #[test]
@@ -243,8 +264,10 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
         .with_viewer(Some(viewer(me)))
         .build(1, 21);
     println!("private rows, exists:\n{sql}\n");
-    assert!(sql.contains("\"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa'"));
-    assert!(sql.contains(other));
+    assert_eq!(
+        sql,
+        "SELECT \"item\".* FROM \"item\" WHERE EXISTS(SELECT 1 FROM \"test_bookmark\" AS \"bm\" WHERE \"bm\".\"item_id\" = \"item\".\"id\" AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000aa' AND \"bm\".\"user_id\" = '0193a5a0-0000-7000-8000-0000000000cc') LIMIT 21 OFFSET 0"
+    );
     let json = serde_json::json!({
         "base_table": "item", "stage_aware": false,
         "relationships": [{"name": "bm", "target_table": "test_bookmark", "join_type": "left",
@@ -254,7 +277,10 @@ fn a_private_table_scope_is_in_every_subquery_and_join() {
         .with_viewer(None)
         .build(1, 21);
     println!("private rows, join, anonymous:\n{sql}\n");
-    assert!(sql.contains(&format!("\"bm\".\"user_id\" = '{}'", Uuid::nil())));
+    assert_eq!(
+        sql,
+        "SELECT \"item\".* FROM \"item\" LEFT JOIN \"test_bookmark\" AS \"bm\" ON \"item\".\"id\" = \"bm\".\"item_id\" AND \"bm\".\"user_id\" = '00000000-0000-0000-0000-000000000000' LIMIT 21 OFFSET 0"
+    );
 }
 
 #[test]
@@ -678,7 +704,12 @@ fn related_table_filters_and_sorts_return_the_right_rows() {
             .bind(ITEM_TYPE)
             .execute(&app.db)
             .await
-            .ok();
+            .expect("delete the seeded item type");
+        let left_types: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item_type WHERE type = $1")
+            .bind(ITEM_TYPE)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
 
         let left_tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ANY($1)",
@@ -698,9 +729,77 @@ fn related_table_filters_and_sorts_return_the_right_rows() {
             .await
             .unwrap();
         assert_eq!(
-            (left_tables, left_items, left_users),
-            (0, 0, 0),
+            (left_tables, left_items, left_users, left_types),
+            (0, 0, 0, 0),
             "test leftovers"
         );
     });
+}
+
+#[test]
+fn a_right_join_to_a_scoped_table_is_refused() {
+    register_tables();
+    let errors = GatherService::validate_definition(&def(serde_json::json!({
+        "base_table": "item",
+        "relationships": [{"name": "bm", "target_table": "test_bookmark", "join_type": "right",
+            "local_field": "id", "foreign_field": "item_id"}]
+    })));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("'bm'") && e.contains("right join")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_list_value_does_not_bind_a_unique_key_and_never_drops_out_of_the_on_clause() {
+    register_tables();
+    let json = serde_json::json!({
+        "base_table": "item", "stage_aware": false,
+        "relationships": [{"name": "f", "target_table": "test_follow",
+            "local_field": "author_id", "foreign_field": "followed_id",
+            "conditions": [{"field": "follower_id", "operator": "equals",
+                "value": ["0193a5a0-0000-7000-8000-0000000000aa"]}]}]
+    });
+    let errors = GatherService::validate_definition(&def(json.clone()));
+    assert!(
+        errors.iter().any(|e| e.contains("unique key")),
+        "{errors:?}"
+    );
+    // A condition with no usable value restricts the join rather than vanishing.
+    let sql = GatherQueryBuilder::new(def(json), LIVE_STAGE_ID).build(1, 21);
+    assert!(sql.contains("AND (FALSE)"), "{sql}");
+}
+
+#[test]
+fn a_filter_on_a_join_gets_the_id_tie_breaker() {
+    register_tables();
+    let sql = GatherQueryBuilder::new(
+        def(serde_json::json!({
+            "base_table": "item", "stage_aware": false,
+            "relationships": [{"name": "cnt", "target_table": "test_count",
+                "local_field": "id", "foreign_field": "item_id"}],
+            "filters": [{"field": "n", "table_alias": "cnt", "operator": "greater_than", "value": 1}],
+            "sorts": [{"field": "created", "direction": "desc"}]
+        })),
+        LIVE_STAGE_ID,
+    )
+    .build(1, 21);
+    println!("filter on a join:\n{sql}\n");
+    assert!(
+        sql.contains("ORDER BY \"item\".\"created\" DESC, \"item\".\"id\" DESC"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn a_condition_naming_the_current_item_counts_as_naming_it() {
+    let d = def(serde_json::json!({
+        "base_table": "item",
+        "relationships": [{"name": "f", "target_table": "test_follow", "mode": "exists",
+            "local_field": "author_id", "foreign_field": "followed_id",
+            "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_item"}]}]
+    }));
+    assert!(d.names_current_item());
 }

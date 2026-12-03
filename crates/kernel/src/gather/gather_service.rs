@@ -194,6 +194,17 @@ const PLUGIN_STATEMENT_TIMEOUT: &str = "5s";
 /// comes back with (see `resolve_url_filters`).
 const URL_FIELD: &str = "url";
 
+/// Whether `filter` is the item URL filter: the base item's `url`, not a
+/// column or `exists` relationship of a joined table that is called `url`.
+fn is_url_filter(filter: &QueryFilter) -> bool {
+    filter.field == URL_FIELD
+        && filter.table_alias.is_none()
+        && !matches!(
+            filter.operator,
+            FilterOperator::Exists | FilterOperator::NotExists
+        )
+}
+
 /// What a plugin-submitted definition may reach, decided by the `query` host
 /// from the plugin's allowlist before the definition gets here.
 #[derive(Debug, Clone, Default)]
@@ -1913,10 +1924,7 @@ impl GatherService {
     ) -> Result<QueryDefinition> {
         if definition.base_table != "item"
             || definition.record_type.is_some()
-            || !definition
-                .all_filters()
-                .iter()
-                .any(|f| f.field == URL_FIELD)
+            || !definition.all_filters().iter().any(|f| is_url_filter(f))
         {
             return Ok(definition);
         }
@@ -1925,7 +1933,7 @@ impl GatherService {
         for filter in definition
             .all_filters()
             .into_iter()
-            .filter(|f| f.field == URL_FIELD)
+            .filter(|f| is_url_filter(f))
         {
             paths.extend(url_filter_paths(filter)?);
         }
@@ -1942,7 +1950,7 @@ impl GatherService {
         for filter in definition
             .all_filters_mut()
             .into_iter()
-            .filter(|f| f.field == URL_FIELD)
+            .filter(|f| is_url_filter(f))
         {
             let mut ids: Vec<FilterValue> = url_filter_paths(filter)?
                 .iter()
@@ -2262,7 +2270,11 @@ impl GatherService {
                 filter.field = target.to_string();
             }
         }
-        for sort in &mut definition.sorts {
+        for sort in &mut definition
+            .sorts
+            .iter_mut()
+            .filter(|s| s.table_alias.is_none())
+        {
             if let Some(target) = def.resolve_field(&sort.field) {
                 sort.field = target.to_string();
             }
@@ -2931,9 +2943,24 @@ impl GatherService {
     /// These provide standard queries that can replace hardcoded SQL
     /// throughout the admin interface and front-end.
     pub async fn register_default_views(&self) -> Result<()> {
+        for query in Self::default_views() {
+            let query_id = query.query_id.clone();
+            // Only register if not already in the database (don't overwrite customizations)
+            if self.get_query(&query_id).is_none() {
+                self.register_query(query)
+                    .await
+                    .context(format!("failed to register default view '{query_id}'"))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The stock views [`Self::register_default_views`] registers.
+    pub fn default_views() -> Vec<GatherQuery> {
         use super::types::{DisplayFormat, PagerConfig, PagerStyle, QuerySort, SortDirection};
 
-        let defaults = vec![
+        vec![
             // ── 23.7: Core Content Gather Views ──
             GatherQuery {
                 query_id: "core.published_items".to_string(),
@@ -3200,19 +3227,7 @@ impl GatherService {
                 plugin: "core".to_string(),
                 ..Default::default()
             },
-        ];
-
-        for query in defaults {
-            let query_id = query.query_id.clone();
-            // Only register if not already in the database (don't overwrite customizations)
-            if self.get_query(&query_id).is_none() {
-                self.register_query(query)
-                    .await
-                    .context(format!("failed to register default view '{query_id}'"))?;
-            }
-        }
-
-        Ok(())
+        ]
     }
 
     /// Validate a query definition for safety and correctness.
@@ -3377,26 +3392,14 @@ impl GatherService {
                 "Too many exists relationships: {exists} (maximum {MAX_EXISTS_RELATIONSHIPS})"
             ));
         }
+        // An oversized definition is refused as it is; checking each of its
+        // relationships further would only repeat work on a rejected input.
+        if !errors.is_empty() {
+            return errors;
+        }
 
         let find = |name: &str| rels.iter().position(|r| r.name == name);
-        let simple_operator = |op: &FilterOperator| {
-            matches!(
-                op,
-                FilterOperator::Equals
-                    | FilterOperator::NotEquals
-                    | FilterOperator::Contains
-                    | FilterOperator::StartsWith
-                    | FilterOperator::EndsWith
-                    | FilterOperator::GreaterThan
-                    | FilterOperator::LessThan
-                    | FilterOperator::GreaterOrEqual
-                    | FilterOperator::LessOrEqual
-                    | FilterOperator::In
-                    | FilterOperator::NotIn
-                    | FilterOperator::IsNull
-                    | FilterOperator::IsNotNull
-            )
-        };
+        let simple_operator = |op: &FilterOperator| op.is_column_comparison();
 
         for (index, rel) in rels.iter().enumerate() {
             let who = format!("Relationship '{}'", rel.name);
@@ -3436,7 +3439,6 @@ impl GatherService {
             }
 
             // Where local_field lives.
-            let mut local_exists = false;
             if let Some(local) = rel.local_table.as_deref()
                 && local != definition.base_table
             {
@@ -3448,7 +3450,7 @@ impl GatherService {
                         errors.push(format!("{who}: local_table cannot be itself"));
                     }
                     Some(i) => {
-                        local_exists = rels[i].mode == RelationshipMode::Exists;
+                        let local_exists = rels[i].mode == RelationshipMode::Exists;
                         if rel.mode == RelationshipMode::Join && (local_exists || i > index) {
                             errors.push(format!(
                                 "{who}: a join can only start from the base table or an \
@@ -3458,7 +3460,6 @@ impl GatherService {
                     }
                 }
             }
-            let _ = local_exists;
 
             // Nesting depth (and cycles) of an exists chain.
             if rel.mode == RelationshipMode::Exists {
@@ -3485,6 +3486,18 @@ impl GatherService {
 
             let registered = super::joinable::joinable_table(&rel.target_table);
             if let Some(table) = &registered {
+                // A right join keeps every right hand row, so a row scope in ON
+                // would not hide another viewer's rows.
+                if rel.join_type == crate::gather::types::JoinType::Right
+                    && rel.mode == RelationshipMode::Join
+                    && table.row_scope.is_some()
+                {
+                    errors.push(format!(
+                        "{who}: a right join to the scoped table '{}' could expose rows \
+                         outside its scope; use an inner or left join",
+                        rel.target_table
+                    ));
+                }
                 if !table.allows_column(&rel.foreign_field) {
                     errors.push(format!(
                         "{who}: column '{}' of '{}' may not be read by a gather",
@@ -3500,7 +3513,10 @@ impl GatherService {
                                 c.field == *column
                                     && c.table_alias.is_none()
                                     && c.operator == FilterOperator::Equals
-                                    && !matches!(c.value, FilterValue::Null(()))
+                                    && !matches!(
+                                        c.value,
+                                        FilterValue::Null(()) | FilterValue::List(_)
+                                    )
                             })
                     };
                     if !table.unique_keys.iter().any(|key| key.iter().all(bound)) {

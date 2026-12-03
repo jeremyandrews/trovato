@@ -466,6 +466,7 @@ asserts it, and the rows).
 ```json
 {
   "base_table": "item",
+  "stage_aware": false,
   "filters": [{"field": "status", "operator": "equals", "value": 1}],
   "relationships": [{
     "name": "f", "target_table": "test_follow", "mode": "exists",
@@ -484,51 +485,71 @@ SELECT "item".* FROM "item" WHERE "item"."status" = '1'
 ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
-**Followed author or bookmarked item, excluding one author.** Add a second
-`exists` relationship `bm` on `test_bookmark` (`local_field` `id`,
-`foreign_field` `item_id`) and a third `nb` that matches the author to exclude,
-then:
+**Followed author or bookmarked item, excluding one author.** Three `exists`
+relationships (`f` follows, `bm` bookmarks, `nb` matches the author to
+exclude), an OR group for the first two and a `not_exists` for the third:
 
 ```json
 {
+  "base_table": "item",
+  "stage_aware": false,
+  "relationships": [
+    {"name": "f", "target_table": "test_follow", "mode": "exists",
+     "local_field": "author_id", "foreign_field": "followed_id",
+     "conditions": [{"field": "follower_id", "operator": "equals", "value": "current_user"}]},
+    {"name": "bm", "target_table": "test_bookmark", "mode": "exists",
+     "local_field": "id", "foreign_field": "item_id"},
+    {"name": "nb", "target_table": "test_follow", "mode": "exists",
+     "local_field": "author_id", "foreign_field": "followed_id",
+     "conditions": [{"field": "followed_id", "operator": "equals", "value": "<excluded author uuid>"}]}
+  ],
   "filter_groups": [{"conjunction": "or", "filters": [
     {"field": "f", "operator": "exists"},
     {"field": "bm", "operator": "exists"}
   ]}],
-  "filters": [{"field": "nb", "operator": "not_exists"}]
+  "filters": [{"field": "nb", "operator": "not_exists"}],
+  "sorts": [{"field": "created", "direction": "desc"}]
 }
 ```
 
 ```sql
-... WHERE (NOT EXISTS(SELECT 1 FROM "test_follow" AS "nb"
-                      WHERE "nb"."followed_id" = "item"."author_id"
-                        AND "nb"."followed_id" = '<excluded author>'))
-  AND (EXISTS(SELECT 1 FROM "test_follow" AS "f" WHERE ... )
+SELECT "item".* FROM "item"
+WHERE (NOT EXISTS(SELECT 1 FROM "test_follow" AS "nb"
+                  WHERE "nb"."followed_id" = "item"."author_id"
+                    AND "nb"."followed_id" = '<excluded author uuid>'))
+  AND (EXISTS(SELECT 1 FROM "test_follow" AS "f"
+              WHERE "f"."followed_id" = "item"."author_id"
+                AND "f"."follower_id" = '<viewer uuid>')
        OR EXISTS(SELECT 1 FROM "test_bookmark" AS "bm"
                  WHERE "bm"."item_id" = "item"."id"
                    AND "bm"."user_id" = '<viewer uuid>'))
-ORDER BY "item"."created" DESC, "item"."id" DESC
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
 **Items in a group the current user belongs to**, chained with `local_table`:
 
 ```json
-"relationships": [
-  {"name": "gc", "target_table": "test_group_content", "mode": "exists",
+{
+  "base_table": "item",
+  "stage_aware": false,
+  "relationships": [
+    {"name": "gc", "target_table": "test_group_content", "mode": "exists",
    "local_field": "id", "foreign_field": "item_id"},
   {"name": "gm", "target_table": "test_group_member", "mode": "exists",
    "local_table": "gc", "local_field": "group_id", "foreign_field": "group_id",
    "conditions": [{"field": "user_id", "operator": "equals", "value": "current_user"}]}
-]
+  ],
+  "sorts": [{"field": "created", "direction": "desc"}]
+}
 ```
 
 ```sql
-... WHERE EXISTS(SELECT 1 FROM "test_group_content" AS "gc"
+SELECT "item".* FROM "item" WHERE EXISTS(SELECT 1 FROM "test_group_content" AS "gc"
                  WHERE "gc"."item_id" = "item"."id"
                    AND EXISTS(SELECT 1 FROM "test_group_member" AS "gm"
                               WHERE "gm"."group_id" = "gc"."group_id"
                                 AND "gm"."user_id" = '<viewer uuid>'))
-ORDER BY "item"."created" DESC, "item"."id" DESC
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 ```
 
 **Sort by a related count**, through a `join` and `table_alias`:
@@ -550,13 +571,47 @@ ORDER BY "cnt"."n" DESC, "item"."id" DESC LIMIT 21 OFFSET 0
 The count query is `SELECT COUNT(*) FROM "item" INNER JOIN ...` with the same
 join, which is one row per item because `test_count` is unique on `item_id`.
 
+**Page two and the count** of the follow feed use the same predicate. Page two
+(`LIMIT 20 OFFSET 20`) ends `... AND "f"."follower_id" = '<viewer uuid>')
+ORDER BY "item"."created" DESC, "item"."id" DESC LIMIT 20 OFFSET 20`, and the
+count is:
+
+```sql
+SELECT COUNT(*) FROM "item" WHERE "item"."status" = '1'
+  AND EXISTS(SELECT 1 FROM "test_follow" AS "f"
+             WHERE "f"."followed_id" = "item"."author_id"
+               AND "f"."follower_id" = '<viewer uuid>')
+```
+
+**Private rows.** A relationship to a table with `OwnerIsViewer` always gets
+the viewer's own rows, even when a condition names someone else. This `exists`
+on `test_bookmark` with `{"field": "user_id", "operator": "equals", "value":
+"<other user uuid>"}` compiles to both predicates, so it matches nothing:
+
+```sql
+SELECT "item".* FROM "item"
+WHERE EXISTS(SELECT 1 FROM "test_bookmark" AS "bm"
+             WHERE "bm"."item_id" = "item"."id"
+               AND "bm"."user_id" = '<viewer uuid>'
+               AND "bm"."user_id" = '<other user uuid>')
+LIMIT 21 OFFSET 0
+```
+
+For the anonymous viewer, `<viewer uuid>` is the nil uuid
+`00000000-0000-0000-0000-000000000000`, which owns no rows: a left join to
+`test_bookmark` gets `ON "item"."id" = "bm"."item_id" AND "bm"."user_id" =
+'00000000-0000-0000-0000-000000000000'`, and the follow feed returns no rows.
+A condition with no usable value (a list, an absent URL argument) compiles to
+`FALSE` rather than disappearing. A right join to a scoped table is refused,
+since a right join keeps rows the scope removes from `ON`.
+
 #### Registering a joinable table
 
 A gather may only reach tables in the joinable registry
 (`trovato_kernel::gather::joinable`). The seven tables joinable before it
 existed (`item`, `item_translation`, `category`, `category_tag`,
 `category_tag_hierarchy`, `url_alias`, `file_managed`) are registered open. The
-kernel or a plugin registers another at startup:
+kernel registers another at startup from Rust (a Wasm plugin has no declaration for this yet, so a plugin reaches its own tables through the plugin table allowlist):
 
 ```rust
 register_joinable_table(JoinableTable {

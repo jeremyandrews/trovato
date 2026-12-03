@@ -57,6 +57,10 @@ pub const MAX_SORTS: usize = 8;
 /// Relationships a plugin definition may carry: the validator's join cap.
 pub const MAX_RELATIONSHIPS: usize = 3;
 
+/// Most `exists` (semi join) relationships a plugin definition may carry; they
+/// are counted apart from joins, as in the service.
+pub const MAX_EXISTS_RELATIONSHIPS: usize = 8;
+
 /// `group_by` columns, and aggregates, a plugin definition may carry.
 pub const MAX_AGGREGATES: usize = 8;
 
@@ -131,8 +135,16 @@ pub fn plan(
     if definition.sorts.len() > MAX_SORTS {
         return Err(bound("sorts"));
     }
-    if definition.relationships.len() > MAX_RELATIONSHIPS {
+    let exists = definition
+        .relationships
+        .iter()
+        .filter(|r| r.mode == crate::gather::types::RelationshipMode::Exists)
+        .count();
+    if definition.relationships.len() - exists > MAX_RELATIONSHIPS {
         return Err(bound("relationships"));
+    }
+    if exists > MAX_EXISTS_RELATIONSHIPS {
+        return Err(bound("exists relationships"));
     }
     if !definition.includes.is_empty() {
         return Err(invalid("includes are not accepted from a plugin"));
