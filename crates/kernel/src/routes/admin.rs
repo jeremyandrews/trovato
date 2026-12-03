@@ -1290,7 +1290,8 @@ async fn edit_comment_submit(
         && crate::models::comment::require_subject_or_body(subject.as_deref(), &values.body)
             .is_err()
     {
-        errors.push(ValidationError::form(
+        errors.push(ValidationError::field(
+            "body",
             crate::models::comment::NoSubjectOrBody::MESSAGE,
         ));
     }

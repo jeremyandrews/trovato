@@ -402,8 +402,8 @@ fn the_json_api_posts_a_comment_with_only_a_subject() {
     run_test(async {
         let app = shared_app().await;
         ensure_item_type(app).await;
-        let item = create_item(app, "B348 JSON create").await;
         let (cookies, _) = member(app).await;
+        let item = create_item(app, "B348 JSON create").await;
         let uri = format!("/api/v1/item/{item}/comments");
 
         let (status, body) = send_json(
@@ -461,8 +461,8 @@ fn the_json_api_edits_a_comment_down_to_its_subject() {
     run_test(async {
         let app = shared_app().await;
         ensure_item_type(app).await;
-        let item = create_item(app, "B348 JSON edit").await;
         let (cookies, me) = member(app).await;
+        let item = create_item(app, "B348 JSON edit").await;
         let titled = comment(app, item, me, Some("B348 kept subject"), "<p>Some text</p>").await;
         let untitled = comment(app, item, me, None, "<p>Only text</p>").await;
 
@@ -518,8 +518,8 @@ fn the_comment_form_posts_a_comment_with_only_a_subject() {
     run_test(async {
         let app = shared_app().await;
         ensure_item_type(app).await;
-        let item = create_item(app, "B348 form create").await;
         let (cookies, _) = member(app).await;
+        let item = create_item(app, "B348 form create").await;
         let uri = format!("/api/item/{item}/comments");
 
         let html = page(app, &cookies, &format!("/item/{item}")).await;
@@ -572,8 +572,8 @@ fn the_edit_form_saves_a_comment_with_only_a_subject() {
     run_test(async {
         let app = shared_app().await;
         ensure_item_type(app).await;
-        let item = create_item(app, "B348 form edit").await;
         let (cookies, me) = member(app).await;
+        let item = create_item(app, "B348 form edit").await;
         let id = comment(app, item, me, None, "<p>Before</p>").await;
         let uri = format!("/comment/{id}/edit");
 
@@ -622,6 +622,93 @@ fn the_edit_form_saves_a_comment_with_only_a_subject() {
         assert_eq!(
             stored(app, id).await,
             (Some("B348 edited subject".to_string()), String::new()),
+            "a refused edit changes nothing"
+        );
+    });
+}
+
+/// The moderation edit form: a comment edited down to its subject is saved,
+/// and the moderation list shows its subject with no empty preview; one
+/// edited down to nothing is shown the form again with the reason.
+#[test]
+fn the_moderation_form_saves_a_comment_with_only_a_subject() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let (_, me) = member(app).await;
+        let name = common::username("b348_mod");
+        let cookies = app
+            .create_and_login_admin(&name, "test-password-123", &format!("{name}@example.com"))
+            .await;
+        let admin_id = common::user_id_of(app, &name).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(admin_id)
+                .execute(&pool)
+                .await;
+        });
+        let item = create_item(app, "B348 moderation edit").await;
+        let id = comment(app, item, me, None, "<p>Moderated</p>").await;
+        let uri = format!("/admin/content/comments/{id}/edit");
+        let subject = format!("B348 moderated {}", Uuid::now_v7().simple());
+
+        let form = page(app, &cookies, &uri).await;
+        let (status, body) = post_form(
+            app,
+            &cookies,
+            &uri,
+            format!(
+                "subject={}&body=&status=1&{}",
+                urlencoding::encode(&subject),
+                common::form_fields(&form, "comment_edit_form")
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert_eq!(
+            stored(app, id).await,
+            (Some(subject.clone()), String::new())
+        );
+
+        let list = page(
+            app,
+            &cookies,
+            &format!(
+                "/admin/content/comments?q={}",
+                urlencoding::encode(&subject)
+            ),
+        )
+        .await;
+        let start = list
+            .find(&format!("id=\"row-{id}\""))
+            .unwrap_or_else(|| panic!("the comment must be listed:\n{list}"));
+        let row = &list[start..start + list[start..].find("</th>").unwrap()];
+        assert!(row.contains(&subject), "{row}");
+        assert!(
+            !row.contains("class=\"comment-preview\""),
+            "a comment with no body must show no empty preview: {row}"
+        );
+
+        let form = page(app, &cookies, &uri).await;
+        let (status, body) = post_form(
+            app,
+            &cookies,
+            &uri,
+            format!(
+                "subject=+&body=+&status=1&{}",
+                common::form_fields(&form, "comment_edit_form")
+            ),
+        )
+        .await;
+        assert_ne!(status, StatusCode::SEE_OTHER, "{body}");
+        assert!(
+            body.contains("A comment needs a subject or a body."),
+            "the form must say why: {body}"
+        );
+        assert_eq!(
+            stored(app, id).await,
+            (Some(subject), String::new()),
             "a refused edit changes nothing"
         );
     });

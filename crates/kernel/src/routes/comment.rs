@@ -442,7 +442,10 @@ async fn create_comment(
                 Ok(subject)
                     if require_subject_or_body(subject.as_deref(), &submission.body).is_err() =>
                 {
-                    vec![crate::form::ValidationError::form(NoSubjectOrBody::MESSAGE)]
+                    vec![crate::form::ValidationError::field(
+                        "body",
+                        NoSubjectOrBody::MESSAGE,
+                    )]
                 }
                 _ => Vec::new(),
             };
@@ -1861,7 +1864,10 @@ async fn edit_submit(
     match &subject {
         Ok(subject) => {
             if require_subject_or_body(subject.as_deref(), &body).is_err() {
-                errors.push(crate::form::ValidationError::form(NoSubjectOrBody::MESSAGE));
+                errors.push(crate::form::ValidationError::field(
+                    "body",
+                    NoSubjectOrBody::MESSAGE,
+                ));
             }
         }
         Err(_) => errors.push(crate::form::ValidationError::form(format!(
@@ -2498,10 +2504,6 @@ mod tests {
         );
     }
 
-    /// The behaviour the defect was about: a comment created into the review
-    /// queue must not mail the content author. Under a hold-for-review default
-    /// the old code mailed the full text of every held comment, including the
-    /// ones moderation exists to catch.
     fn mailed(subject: Option<&str>, body: &str) -> Comment {
         Comment {
             id: Uuid::nil(),
@@ -2542,6 +2544,10 @@ mod tests {
         assert!(render_body(NEW_COMMENT_FORMAT, "Text").contains("Text"));
     }
 
+    /// The behaviour the defect was about: a comment created into the review
+    /// queue must not mail the content author. Under a hold-for-review default
+    /// the old code mailed the full text of every held comment, including the
+    /// ones moderation exists to catch.
     #[test]
     fn a_comment_created_into_the_queue_does_not_notify() {
         for status in [PENDING, SPAM, UNPUBLISHED] {

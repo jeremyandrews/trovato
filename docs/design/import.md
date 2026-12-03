@@ -133,8 +133,9 @@ decides what visitors may post, and a closed thread keeps the comments it
 already has. Older sites (Drupal 4 and 5) stored comments with a subject and
 no body; such a record imports, and the thread shows its subject with no empty
 body under it. The rule is the one the comment forms and the JSON API apply
-(`require_subject_or_body` in `models/comment.rs`). A stored comment is not moved to another item or parent (its
-depth was set when it was written); its other values are updated in place.
+(`require_subject_or_body` in `models/comment.rs`). A stored comment is not
+moved to another item or parent (its depth was set when it was written); its
+other values are updated in place.
 
 ### `alias`
 
