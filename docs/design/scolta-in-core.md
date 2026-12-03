@@ -141,24 +141,19 @@ The bundle contains no `eval` and no inline `<script>`. It does write inline
 `style=` attributes.
 
 **How sites get the bundle.** The WordPress, Node and Python packages each commit
-a copy. The Laravel package, and the GPL-licensed binding, read it from
+a copy. The Laravel package and the other PHP adapter read it from
 scolta-php in `vendor/` and deploy it at run time (`scolta-core/ASSETS.md`).
 
-**Lessons from the GPL-licensed binding, close to Trovato's shape.**
+**What a server side binding has to settle.** Any binding that writes the
+index for a content system decides four things. The sections below answer each
+one for Trovato, or name the queued work that will:
 
-- It queues an incremental rebuild on content writes, processed by an
-  external worker command.
-- Its AI routes require an explicit permission, and are flood limited per IP
-  and site-wide.
-- The API key comes only from the environment or site configuration.
-- **Its access control is weaker than Trovato's.** Its content gatherer runs
-  with access checks disabled and decides what is indexed by published status
-  alone. It renders the body as anonymous but takes the title and mapped
-  fields straight from storage, and it never consults the host system's own
-  access grants. Its README says so (`README.md:429`).
-
-Trovato should not copy that gatherer. Its own `indexable_documents` is already
-stricter.
+- when the index is rebuilt after a content write, and what process does it;
+- which permission the AI routes require, and how they are rate limited;
+- where the API key comes from;
+- which content reaches the index. For Trovato the answer is the access rule
+  in section 5: `indexable_documents` runs every candidate through the same
+  item and field access checks a page view uses, as the anonymous visitor.
 
 **Release cadence.** scolta-core was tagged five times from May to June 2026 and
 not since. scolta-php's newest tag is v1.3.0 (2026-08-20) with `2.0.0-dev` on
@@ -275,9 +270,7 @@ Scolta never decides what that is.**
   item page shows them.
 - **Scolta reads the index; it never writes it.** Under D, no Scolta code runs
   server side except pure functions over a query and its text. The browser
-  bundle can only fetch files the kernel already chose to publish. That is the
-  difference from the GPL-licensed binding, whose gatherer decides by status
-  alone.
+  bundle can only fetch files the kernel already chose to publish.
 - **No per-role indexes.** A static index cannot be partly private. Pagefind
   fetches chunks with plain GETs, so a role index would need authenticated
   serving of every chunk, a second build per role, and invalidation on every

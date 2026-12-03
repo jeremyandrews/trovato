@@ -14,7 +14,7 @@ A plain glossary of Trovato's own terms.
 | Tile | A renderable content region that can be placed in a Slot. |
 | Slot | A layout region in a theme where Tiles are placed. |
 | Category / Tag | Hierarchical and flat classification for items. |
-| Category hierarchy | The parent/child relationships between Categories that give a vocabulary its tree structure. |
+| Category hierarchy | The parent/child links between the Tags of a Category (`category_tag_hierarchy`). A Tag may have more than one parent, so the hierarchy is a graph, not a strict tree. |
 | Record | A row-based content abstraction a plugin declares for its own data, distinct from items. |
 | Stage | A content staging environment, such as live, draft or campaign. |
 | Stage association | The record tying a staged config or content change to the Stage it was made in. |

@@ -22,47 +22,32 @@ WASM is the only option that gives us runtime loading, language flexibility, a s
 
 Wasmtime's `Store` is `!Send` and `!Sync`. We cannot share a Store across threads. A naive design that holds mutable `Store<PluginState>` per plugin in the `PluginRegistry` means only one request can invoke taps at a time. For a web server handling concurrent requests, this is a showstopper.
 
-**The Solution: Pooled Instantiation Model.** We compile plugins once (the `Plugin` struct is `Send+Sync`). For *each HTTP request*, we grab a fresh `Store` from a pool, instantiate the plugin, run the taps, and drop the Store at the end of the request. The pooling allocator makes instantiation cheap (~5µs).
+**The Solution: Pooled Instantiation Model.** The Kernel compiles each plugin once (the compiled module is `Send+Sync`). For *each tap call*, it builds a fresh `Store`, instantiates the plugin in it, calls the export, and drops the `Store` when the call returns. The engine uses Wasmtime's pooling allocator, which makes instantiation cheap (~5µs), so a fresh instance per call costs little. Store Lifecycle below states what this means for plugin state.
 
 ### The Request State
 
-This struct is passed to every tap invocation, ensuring isolation. It lazily instantiates only the plugins needed for that request.
+`RequestState` (`crates/kernel/src/tap/request_state.rs`) is passed to every tap invocation. It carries what a call needs to know about the request it serves; it holds no `Store` and no `Instance`.
 
 ```rust
 pub struct RequestState {
-    pub db: PgPool,
-    pub redis: redis::Client,
-    pub current_user_id: Uuid,
-    pub stage_id: Option<String>,
-    // Shared memory for plugins within this request (replaces global variables)
-    pub context: Arc<tokio::sync::Mutex<RequestContext>>,
-    // Live instances for this request
-    stores: tokio::sync::Mutex<HashMap<String, (Store<PluginState>, Instance)>>,
-}
-
-impl RequestState {
-    // Lazily instantiate plugins only when needed
-    pub async fn get_or_create_store(
-        &self, engine: &Engine, compiled: &CompiledPlugin,
-    ) -> Result<&mut (Store<PluginState>, Instance), PluginError> {
-        let mut stores = self.stores.lock().await;
-        if !stores.contains_key(&compiled.name) {
-            // Pool allocator makes this cheap (~5µs)
-            let mut store = Store::new(engine, PluginState::new(
-                self.db.clone(), self.context.clone(),
-            ));
-            let mut linker = Linker::new(engine);
-            link_host_functions(&mut linker)?;
-
-            let instance = linker.instantiate_async(
-                &mut store, &compiled.plugin,
-            ).await?;
-            stores.insert(compiled.name.clone(), (store, instance));
-        }
-        Ok(stores.get_mut(&compiled.name).unwrap())
-    }
+    /// User context for this request.
+    pub user: UserContext,
+    /// Per-request key-value store for plugin communication.
+    pub context: HashMap<String, String>,
+    /// Shared services.
+    services: Option<RequestServices>,
+    /// Plugin-to-plugin invocation depth, bounded by the kernel.
+    pub(crate) invocation_depth: u32,
+    /// Where the queue drain learns the id of the call it dispatched.
+    pub(crate) invocation_sink: Option<Arc<AtomicU64>>,
+    /// The stages a read made for this request draws on.
+    pub(crate) read_stages: Vec<Uuid>,
+    /// The language the page is rendered in, where known.
+    pub(crate) language: Option<String>,
 }
 ```
+
+The dispatcher hands each call its own `RequestState` value, and `instantiate_and_call_export` (`crates/kernel/src/tap/dispatcher.rs`) wraps it in a new `PluginState` inside a new `Store`. A plugin-to-plugin call through `invoke_plugin` gets a clone of its caller's state with the invocation depth raised by one.
 
 ### The WASM Proof-of-Concept (Phase 0)
 

@@ -550,7 +550,7 @@ The theme layer is deliberately simple. Omitted: render arrays with `#weight` or
 
 ## 10. The Form API
 
-You never write raw HTML forms. You define a form as a `Form` struct whose elements are a map of names to `FormElement` values, which can themselves hold child elements, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state.
+A form built with the Form API is defined as a `Form` struct whose elements are a map of names to `FormElement` values, which can themselves hold child elements, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state. Not every form goes through it: a few are still written as HTML, such as the chat tile's message form (`chat_widget` in `crates/kernel/src/services/tile.rs`), and a plugin may return its own HTML.
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]

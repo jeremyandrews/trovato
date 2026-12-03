@@ -54,33 +54,17 @@ permission system, or a second place the plugin API can break.
 
 ## 2. What other systems teach
 
-**An earlier CMS's Rules module.** A widely used automation addon: triggers
-(events), conditions and actions, configured through a multi-step admin UI,
-exported as code or Features. What site builders used: content publish
-notifications, role grants on registration, scheduled unpublish, simple
-field-to-field copies. What went wrong: performance (a "react on save" rule
-that itself saved the same entity re-triggered the same rule — unbounded
-recursion was common enough that Rules shipped its own recursion-prevention
-flag), debugging (a rule that silently did nothing because a condition typo'd
-a machine name, with no run log to point at), and the PHP-eval-style "execute
-custom PHP" action, which was both a known security liability (arbitrary PHP
-as a rule action is arbitrary code execution gated only by whoever could edit
-a rule) and the one escape hatch every nontrivial site ended up relying on
-because the fixed condition set did not cover their case. Upgrades were
-brittle: a renamed or removed entity property broke a rule silently, visible
-only when the action stopped firing.
-
-**ECA, that CMS's newer, BPMN-style successor.** Replaces Rules' flat condition/action lists with a
-BPMN-style model (start event, gateways, end event), aimed at modeling
-multi-step business processes rather than single react-to-event automations.
-Site builders who need "if A then B else C then D" branching like it; site
-builders who need "when X happens, do Y" find it heavier than the job, and the
-visual modeler is itself a maintenance surface (importing/exporting BPMN XML,
-keeping the diagram and the generated plugin config in sync). What to copy:
-ECA's explicit gateway nodes make branching legible in a way Rules' nested
-condition groups do not. What to avoid: a visual canvas is a second UI to keep
-accessible, keyboard-navigable and working without JavaScript, for a job a
-form can do.
+**Failure modes this design rules out.** An automation layer built from
+triggers, conditions and actions fails in known ways, and each one shapes a
+choice below. A rule that saves the item it reacts to fires itself again, so
+recursion needs a guard from the first release. A rule that silently does
+nothing, because a condition names a machine name that does not exist, needs
+a run log to point at and a builder that never asks for a typed machine name.
+A field that is renamed or removed must not break a rule silently. An action
+that runs arbitrary code is arbitrary code execution for whoever can edit a
+rule, and it becomes the escape hatch every nontrivial site relies on. A
+visual canvas for branching processes is a second UI to keep accessible,
+keyboard navigable and working without JavaScript, for a job a form can do.
 
 **WordPress automation (Uncanny Automator, AutomatorWP).** Pure
 trigger-plus-action, no conditions beyond "this trigger's own filters" in the
@@ -114,11 +98,9 @@ list (not a BPMN canvas) because the ten worked examples are all single-chain
 automations, not multi-branch processes; one typed event catalogue the kernel
 owns (not per-integration ad hoc triggers); a fixed condition and action
 vocabulary with no code escape hatch, because the hosted-network threat model
-is exactly the one n8n's and Rules' code steps were never built to survive;
-an explicit run log and a recursion guard from day one, because both were
-bolted onto Rules years after launch in response to real incidents, and
-retrofitting either into a stored rule format is harder than shipping them
-from the start.
+is exactly the one a code step is never built to survive;
+an explicit run log and a recursion guard from day one, because retrofitting
+either into a stored rule format is harder than shipping them from the start.
 
 ## 3. Shape of the system
 
@@ -389,18 +371,16 @@ syntax, just a nested structure the builder UI assembles):
   the rule-size limit the builder UI enforces (a flat list is also just a
   one-level `and`).
 
-**No general expression language**, and the survey argues why directly:
-the earlier Rules module's "execute custom PHP" action was the admission that the fixed
-set didn't cover every case, and it was also the one feature nobody could
-secure, review or upgrade — exactly the risk a hosted network with untrusted
-blog owners cannot carry (it is also explicitly out of scope: "Rules that run
-arbitrary user code"). The fixed set above is chosen to cover the comparisons
-the ten worked examples need and the comparisons Rules' and ECA's most
-common condition usage shows site builders actually reach for (field compare,
-role, bundle/type, simple counts) — not a subset arrived at by guessing. If a
-future case needs a comparison this list does not have, the answer is one
-more `FilterOperator`-shaped primitive added the same additive way events are,
-not a mini-language that can express it and everything else besides.
+**No general expression language.** An action or condition that runs
+arbitrary code is the one feature nobody can secure, review or upgrade, which
+is exactly the risk a hosted network with untrusted blog owners cannot carry.
+It is also explicitly out of scope: "Rules that run arbitrary user code". The
+fixed set above is chosen to cover the comparisons the ten worked examples
+need and the comparisons site builders most often reach for (field compare,
+role, item type, simple counts). If a future case needs a comparison this
+list does not have, the answer is one more `FilterOperator` shaped primitive,
+added the same additive way events are, not a mini language that can express
+it and everything else besides.
 
 ## 6. Actions
 
@@ -746,18 +726,16 @@ a field widget already does) — built on the existing `FormService` /
 `FormBuilder` pipeline BG11's custom forms already use, so it gets the same
 accessibility and no-JavaScript operation as every other content form for
 free, rather than a second rendering path to keep working. A visual flow
-(BPMN-style) editor is explicitly out of scope — the survey's ECA finding is
-why: a canvas is a second UI surface to keep accessible and keep in sync with
-its underlying config, for a job every one of the ten worked examples does
-with a flat when/if/then.
+(BPMN style) editor is explicitly out of scope, because a canvas is a second
+UI surface to keep accessible and keep in sync with its underlying config,
+for a job every one of the ten worked examples does with a flat when/if/then.
 
 Two rules the builder follows everywhere, stated once rather than repeated
 per condition and action: **every value that names an existing thing is a
 dropdown of that blog's own named things** — a form by its title, a
 vocabulary by its name, a Gather view by its name, a configured plan or
-webhook partner by its label, never a typed machine name, which is exactly
-the "typo'd machine name" failure mode the survey's earlier Rules module
-finding calls out. And **when more than one rule listens on the same event, the list
+webhook partner by its label, never a typed machine name, so a rule cannot
+silently do nothing because of a mistyped machine name. And **when more than one rule listens on the same event, the list
 is reorderable** — a plain "move up / move down" control per rule, the
 builder-visible form of the `weight` ordering [section 7](#7-execution)
 already defines, not a number a blogger is asked to assign by hand.
