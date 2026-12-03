@@ -730,7 +730,7 @@ gives jobs a tenant.
   every poll, since the body is polled after the middleware returned.
 
 **Left for later parts, named:** URL aliases, redirects, files, menus and
-tiles (part 3); caches, plugin storage (`host/db.rs` raw SQL from plugins,
+tiles (part 3, built: see "What part 3 built"); caches, plugin storage (`host/db.rs` raw SQL from plugins,
 including the in-tree `trovato_book`, `trovato_series` and
 `trovato_scheduled_publishing`, refused on a blog host until then) and jobs
 (part 4); feeds, the sitemap and
@@ -740,3 +740,66 @@ the audit log gains a `tenant_id` only in a later part, and stage publishing
 per blog is not built (it is refused on a blog host instead); all are listed
 in the pull request as open findings.
 
+
+## What part 3 built (BG4e)
+
+Re-verified against `main` first. The recheck matched the design for
+`url_alias` (unique on `(alias, language, stage_id)`, `tenant_id` unread),
+`redirect` (no `tenant_id`; the cache key `(source, language)`) and
+`menu_link` and `tile` (`tenant_id` unread). It differed in three places:
+
+- `FileService::upload` passed `None` as the tenant and so stored no tenant
+  at all: `store` never wrote `file_managed.tenant_id` (every file stayed on
+  the default tenant through the column default) and used the tenant only to
+  pick the storage URI prefix. It now stores the request's blog.
+- `file_managed` rows with no matching row were served as "unmanaged" files,
+  so simply filtering the row lookup by blog would have turned another
+  blog's file into an unmanaged one and served it. The access check
+  (`ItemService::file_access`) still finds the row, whatever blog it is on,
+  and answers `Denied` for a blog the request is not on, which every serving
+  route already turns into the same `404` a missing file gets.
+- `menu_link` had one unique index on `(path, menu_name, stage_id)` that
+  two blogs would collide on; `tile` has no uniqueness over its machine name
+  (the index was dropped with its column when stages moved to tags).
+
+**What changed.**
+
+- `url_alias`: migration `20261223000001` makes the unique key
+  `(tenant_id, alias, language, stage_id)`. Every read, update and delete
+  in `models/url_alias.rs` carries the request's blog in the statement that
+  already ran (no statement added), a create stores it, and `pathauto`'s
+  "is this alias taken" check looks at the blog's own aliases. Config
+  import's `ON CONFLICT` names the new key, and so do the two plugin seeds
+  (`trovato_media`, `trovato_blog`) that named the old one.
+- `redirect` (the `trovato_redirects` plugin): its migration `004` adds
+  `tenant_id` (existing rows on the default tenant), deletes only the older
+  of any two rows that already shared a source and language (the lookup
+  never returned them: it takes the newest) and makes
+  `(tenant_id, source, language)` unique (a constraint, so config import
+  re-keys a colliding row; a redirect written twice with one source and
+  language is refused now, where it was stored behind the newer one).
+  `RedirectCache` is keyed
+  `(tenant_id, source, language)`; the 10,000 entry cap is still one cap
+  for every blog.
+- Files: migration `20261223000002` adds `file_reference.tenant_id`
+  (backfilled from the item). Reads, listings, counts, updates and deletes of
+  `file_managed` filter by blog; a file of another blog is never servable,
+  not even to an administrator. A write that names one (by path or by a
+  File field id) is not refused, since a refusal would tell the writer the
+  file exists: the reference insert skips it, as it skips a file that does
+  not exist, and the write's permission check treats it as absent. The
+  accessibility report and the menu list counts read the blog's own rows
+  only.
+- Menu links and tiles: reads and writes filter by blog; migration
+  `20261223000003` makes the menu link key `(tenant_id, path, menu_name,
+  stage_id)`; the config menu cache is keyed by blog.
+
+**Left for the startup router part.** `MenuRegistry` is built once at
+startup from the plugins' menu declarations, with no blog; it holds the
+network's own routes and nothing per blog, so it needed no change. Blog menu
+links are read per request from `menu_link` through the (now blog keyed)
+cache. Routers a plugin builds at startup remain the network's. Also not
+done here, by the task's scope: the sitemap's own `url_alias` read, the stage
+publish statements over `url_alias` and `menu_link`, and the nightly
+temporary file cleanup run across every blog's rows by design (it has no
+request).

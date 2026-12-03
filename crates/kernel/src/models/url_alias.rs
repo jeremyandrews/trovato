@@ -80,6 +80,12 @@ pub struct UpdateUrlAlias {
     pub stage_id: Option<Uuid>,
 }
 
+/// Put the request's blog filter where `/*TENANT*/` stands in `sql`: an
+/// `AND tenant_id = ...` in `host` mode, nothing otherwise.
+fn scoped(sql: &str) -> String {
+    sql.replace("/*TENANT*/", &crate::tenant_scope::sql_filter("tenant_id"))
+}
+
 impl UrlAlias {
     /// Create a new URL alias.
     pub async fn create(pool: &PgPool, input: CreateUrlAlias) -> Result<Self> {
@@ -90,8 +96,8 @@ impl UrlAlias {
 
         let alias = sqlx::query_as::<_, UrlAlias>(
             r#"
-            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $6)
+            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
             RETURNING id, source, alias, language, stage_id, created, changed
             "#,
         )
@@ -101,6 +107,7 @@ impl UrlAlias {
         .bind(&language)
         .bind(stage_id)
         .bind(now)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to create url alias")?;
@@ -111,10 +118,10 @@ impl UrlAlias {
 
     /// Find a URL alias by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let alias = sqlx::query_as::<_, UrlAlias>(
+        let alias = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             "SELECT id, source, alias, language, stage_id, created, changed \
-             FROM url_alias WHERE id = $1",
-        )
+             FROM url_alias WHERE id = $1 /*TENANT*/",
+        )))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -142,16 +149,16 @@ impl UrlAlias {
         stage_id: Uuid,
         language: &str,
     ) -> Result<Option<Self>> {
-        let alias = sqlx::query_as::<_, UrlAlias>(
+        let alias = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             r#"
             SELECT id, source, alias, language, stage_id, created, changed
             FROM url_alias
-            WHERE alias = $1 AND stage_id = $2
+            WHERE alias = $1 AND stage_id = $2 /*TENANT*/
             ORDER BY CASE WHEN language = $3 THEN 0 WHEN language = 'en' THEN 1 ELSE 2 END,
                      created DESC, id DESC
             LIMIT 1
             "#,
-        )
+        )))
         .bind(alias_path)
         .bind(stage_id)
         .bind(language)
@@ -186,21 +193,29 @@ impl UrlAlias {
         let Some(lowered) = candidates.last() else {
             return Ok(None);
         };
-        let found = sqlx::query_as::<_, AliasMatch>(
+        let found = sqlx::query_as::<_, AliasMatch>(AssertSqlSafe(
             r#"
             SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
                    (a.alias = ANY($1)) AS exact,
                    (SELECT o.alias FROM url_alias o
-                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $3
+                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $3 /*TENANT_O*/
                      ORDER BY o.created DESC, o.id DESC LIMIT 1) AS own_alias
             FROM url_alias a
-            WHERE (a.alias = ANY($1) OR lower(a.alias) = lower($2)) AND a.stage_id = $4
+            WHERE (a.alias = ANY($1) OR lower(a.alias) = lower($2)) AND a.stage_id = $4 /*TENANT_A*/
             ORDER BY (a.alias = ANY($1)) DESC,
                      CASE WHEN a.language = $3 THEN 0 WHEN a.language = 'en' THEN 1 ELSE 2 END,
                      a.created DESC, a.id DESC
             LIMIT 1
-            "#,
-        )
+            "#
+            .replace(
+                "/*TENANT_A*/",
+                &crate::tenant_scope::sql_filter("a.tenant_id"),
+            )
+            .replace(
+                "/*TENANT_O*/",
+                &crate::tenant_scope::sql_filter("o.tenant_id"),
+            ),
+        ))
         .bind(candidates)
         .bind(*lowered)
         .bind(language)
@@ -219,14 +234,14 @@ impl UrlAlias {
     /// Every alias of a source path, on every stage and in every language,
     /// most recent first.
     pub async fn find_all_by_source(pool: &PgPool, source: &str) -> Result<Vec<Self>> {
-        let aliases = sqlx::query_as::<_, UrlAlias>(
+        let aliases = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             r#"
             SELECT id, source, alias, language, stage_id, created, changed
             FROM url_alias
-            WHERE source = $1
+            WHERE source = $1 /*TENANT*/
             ORDER BY created DESC, id DESC
             "#,
-        )
+        )))
         .bind(source)
         .fetch_all(pool)
         .await
@@ -242,14 +257,14 @@ impl UrlAlias {
         stage_id: Uuid,
         language: &str,
     ) -> Result<Vec<Self>> {
-        let aliases = sqlx::query_as::<_, UrlAlias>(
+        let aliases = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             r#"
             SELECT id, source, alias, language, stage_id, created, changed
             FROM url_alias
-            WHERE source = $1 AND stage_id = $2 AND language = $3
+            WHERE source = $1 AND stage_id = $2 AND language = $3 /*TENANT*/
             ORDER BY created DESC, id DESC
             "#,
-        )
+        )))
         .bind(source)
         .bind(stage_id)
         .bind(language)
@@ -276,15 +291,15 @@ impl UrlAlias {
         stage_id: Uuid,
         language: &str,
     ) -> Result<Option<String>> {
-        let alias: Option<String> = sqlx::query_scalar(
+        let alias: Option<String> = sqlx::query_scalar(AssertSqlSafe(scoped(
             r#"
             SELECT alias
             FROM url_alias
-            WHERE source = $1 AND stage_id = $2
+            WHERE source = $1 AND stage_id = $2 /*TENANT*/
             ORDER BY (language = $3) DESC, created DESC, id DESC
             LIMIT 1
             "#,
-        )
+        )))
         .bind(source)
         .bind(stage_id)
         .bind(language)
@@ -307,15 +322,15 @@ impl UrlAlias {
         pool: &PgPool,
         source: &str,
     ) -> Result<Option<(String, i64)>> {
-        let row: Option<(String, i64)> = sqlx::query_as(
+        let row: Option<(String, i64)> = sqlx::query_as(AssertSqlSafe(scoped(
             r#"
             SELECT alias, changed
             FROM url_alias
-            WHERE source = $1 AND stage_id = $2
+            WHERE source = $1 AND stage_id = $2 /*TENANT*/
             ORDER BY (language = $3) DESC, created DESC, id DESC
             LIMIT 1
             "#,
-        )
+        )))
         .bind(source)
         .bind(LIVE_STAGE_ID)
         .bind("en")
@@ -346,14 +361,14 @@ impl UrlAlias {
             return Ok(std::collections::HashMap::new());
         }
 
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(scoped(
             r#"
             SELECT DISTINCT ON (source) source, alias
             FROM url_alias
-            WHERE source = ANY($1) AND stage_id = $2
+            WHERE source = ANY($1) AND stage_id = $2 /*TENANT*/
             ORDER BY source, (language = $3) DESC, created DESC, id DESC
             "#,
-        )
+        )))
         .bind(sources)
         .bind(stage_id)
         .bind(language)
@@ -384,14 +399,14 @@ impl UrlAlias {
             return Ok(std::collections::HashMap::new());
         }
 
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(scoped(
             r#"
             SELECT DISTINCT ON (source) source, alias
             FROM url_alias
-            WHERE source = ANY($1) AND stage_id = ANY($2)
+            WHERE source = ANY($1) AND stage_id = ANY($2) /*TENANT*/
             ORDER BY source, (language = $3) DESC, created DESC, id DESC
             "#,
-        )
+        )))
         .bind(sources)
         .bind(stage_ids)
         .bind(language)
@@ -491,7 +506,7 @@ impl UrlAlias {
             FROM (
                 SELECT DISTINCT ON (alias) alias, source
                 FROM url_alias
-                WHERE alias = ANY($1) AND stage_id = ANY($2)
+                WHERE alias = ANY($1) AND stage_id = ANY($2){tenant}
                 ORDER BY alias, array_position($2, stage_id),
                          CASE WHEN language = $3 THEN 0 WHEN language = 'en' THEN 1 ELSE 2 END,
                          created DESC, id DESC
@@ -500,7 +515,8 @@ impl UrlAlias {
                    ON i.id = CASE WHEN a.source ~ '^/item/[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$'
                                   THEN substring(a.source FROM 7)::uuid END
             {translation}
-            "#
+            "#,
+            tenant = crate::tenant_scope::sql_filter("tenant_id"),
         );
         let mut query = sqlx::query(AssertSqlSafe(sql))
             .bind(aliases)
@@ -547,14 +563,14 @@ impl UrlAlias {
             return Ok(std::collections::HashMap::new());
         }
 
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(scoped(
             r#"
             SELECT DISTINCT ON (alias) alias, source
             FROM url_alias
-            WHERE alias = ANY($1) AND stage_id = ANY($2)
+            WHERE alias = ANY($1) AND stage_id = ANY($2) /*TENANT*/
             ORDER BY alias, (language = $3) DESC, created DESC, id DESC
             "#,
-        )
+        )))
         .bind(aliases)
         .bind(stage_ids)
         .bind(language)
@@ -588,14 +604,14 @@ impl UrlAlias {
         let stage_id = input.stage_id.unwrap_or(existing.stage_id);
         let now = chrono::Utc::now().timestamp();
 
-        let updated = sqlx::query_as::<_, UrlAlias>(
+        let updated = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             r#"
             UPDATE url_alias
             SET source = $1, alias = $2, language = $3, stage_id = $4, changed = $5
-            WHERE id = $6
+            WHERE id = $6 /*TENANT*/
             RETURNING id, source, alias, language, stage_id, created, changed
             "#,
-        )
+        )))
         .bind(&source)
         .bind(&alias)
         .bind(&language)
@@ -612,11 +628,13 @@ impl UrlAlias {
 
     /// Delete a URL alias.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM url_alias WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete url alias")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM url_alias WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to delete url alias")?;
         crate::menu::invalidate_config_menus();
 
         Ok(result.rows_affected() > 0)
@@ -628,21 +646,25 @@ impl UrlAlias {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM url_alias WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete url alias")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM url_alias WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete url alias")?;
         Ok(result.rows_affected() > 0)
     }
 
     /// Delete all aliases for a source path.
     pub async fn delete_by_source(pool: &PgPool, source: &str) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(source)
-            .execute(pool)
-            .await
-            .context("failed to delete url aliases by source")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM url_alias WHERE source = $1 /*TENANT*/",
+        )))
+        .bind(source)
+        .execute(pool)
+        .await
+        .context("failed to delete url aliases by source")?;
         crate::menu::invalidate_config_menus();
 
         Ok(result.rows_affected())
@@ -656,24 +678,27 @@ impl UrlAlias {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         source: &str,
     ) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM url_alias WHERE source = $1")
-            .bind(source)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete url aliases by source")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM url_alias WHERE source = $1 /*TENANT*/",
+        )))
+        .bind(source)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete url aliases by source")?;
         Ok(result.rows_affected())
     }
 
     /// List all URL aliases with pagination.
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let aliases = sqlx::query_as::<_, UrlAlias>(
+        let aliases = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             r#"
             SELECT id, source, alias, language, stage_id, created, changed
             FROM url_alias
+            WHERE true /*TENANT*/
             ORDER BY created DESC, id DESC
             LIMIT $1 OFFSET $2
             "#,
-        )
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -685,10 +710,12 @@ impl UrlAlias {
 
     /// Count all URL aliases.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM url_alias")
-            .fetch_one(pool)
-            .await
-            .context("failed to count all url aliases")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(scoped(
+            "SELECT COUNT(*) FROM url_alias WHERE true /*TENANT*/",
+        )))
+        .fetch_one(pool)
+        .await
+        .context("failed to count all url aliases")?;
 
         Ok(count)
     }
@@ -707,10 +734,11 @@ impl UrlAlias {
         offset: i64,
     ) -> Result<(Vec<Self>, i64)> {
         let condition = if like.is_some() {
-            " WHERE (alias ILIKE $1 OR source ILIKE $1)"
+            " WHERE (alias ILIKE $1 OR source ILIKE $1) /*TENANT*/"
         } else {
-            ""
+            " WHERE true /*TENANT*/"
         };
+        let condition = scoped(condition);
         let n = usize::from(like.is_some());
         // Ties: newest first, then the id; a sort by `created` needs only
         // the id after it.
@@ -758,14 +786,14 @@ impl UrlAlias {
         language: &str,
         excluding_stage: Uuid,
     ) -> Result<Vec<Self>> {
-        let aliases = sqlx::query_as::<_, UrlAlias>(
+        let aliases = sqlx::query_as::<_, UrlAlias>(AssertSqlSafe(scoped(
             r#"
             SELECT id, source, alias, language, stage_id, created, changed
             FROM url_alias
-            WHERE alias = $1 AND language = $2 AND stage_id != $3 AND stage_id != $4
+            WHERE alias = $1 AND language = $2 AND stage_id != $3 AND stage_id != $4 /*TENANT*/
             ORDER BY created DESC
             "#,
-        )
+        )))
         .bind(alias_path)
         .bind(language)
         .bind(excluding_stage)
