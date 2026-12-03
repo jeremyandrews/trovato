@@ -122,13 +122,14 @@ level to DEBUG. sqlx then builds the event for every statement, inside a
 request or not: the first four words and a copy of the SQL, a few
 microseconds next to a round trip. Every `log::debug!` in a dependency also
 reaches the dispatcher before it is dropped. The log output is unchanged, and
-every statement in a request is counted. Under a `RUST_LOG` with a DEBUG
-directive, such as `info,tower_http=debug,sqlx=warn` (the default before
-B428), the `log` bridge is at DEBUG already and sqlx builds the event for
-every statement without the listener, so the listener changes nothing there
-and counts the same statements. The only alternative, a plain layer that vetoes the event globally,
-would also silence sqlx's slow statement warnings outside requests, which is a
-behaviour change. The cost is measured against `main` (see "Measurements" in
+every statement run while a request's profile is in scope is counted (the
+front page lookup runs before the profile starts; see BL-169). Under a
+`RUST_LOG` with a DEBUG directive, such as `info,tower_http=debug,sqlx=warn`
+(the default before B428), the `log` bridge is at DEBUG already and sqlx
+builds the event for every statement without the listener, so the listener
+changes nothing there and counts the same statements. The only alternative,
+a plain layer that vetoes the event globally, would also silence sqlx's
+slow statement warnings outside requests, which is a behaviour change. The cost is measured against `main` (see "Measurements" in
 the report of each part).
 
 **Fingerprints.** A fingerprint names a statement without its values:

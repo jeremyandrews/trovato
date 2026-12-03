@@ -26,6 +26,18 @@ pub const TARGET: &str = "gander";
 /// The log filter when `RUST_LOG` is not set.
 pub const DEFAULT_LOG_FILTER: &str = "info,sqlx=warn";
 
+/// The log filter the server runs with, given the value of `RUST_LOG`.
+///
+/// A `RUST_LOG` that parses wins in full; with none, or one that does not
+/// parse, the filter is [`DEFAULT_LOG_FILTER`], as `main` always chose.
+/// `RUST_LOG=info,tower_http=debug,sqlx=warn` logs every request at DEBUG,
+/// which the default does not.
+pub fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .and_then(|value| tracing_subscriber::EnvFilter::builder().parse(value).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
 /// The server's `tracing` subscriber: the `fmt` log under `filter`, the query
 /// listener, the site log (`log`, at `INFO` and above), and, when `export`
 /// holds a provider, the layer that exports Gander spans through it.
@@ -217,6 +229,47 @@ pub fn server_address(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::layer::Layer;
+
+    /// The most verbose level `filter` can enable anywhere.
+    fn most_verbose(filter: &tracing_subscriber::EnvFilter) -> Option<LevelFilter> {
+        <tracing_subscriber::EnvFilter as Layer<tracing_subscriber::Registry>>::max_level_hint(
+            filter,
+        )
+    }
+
+    #[test]
+    fn with_no_rust_log_the_filter_is_the_default_and_logs_nothing_at_debug() {
+        let filter = log_filter(None);
+        assert_eq!(filter.to_string(), default_filter_text());
+        assert_eq!(most_verbose(&filter), Some(LevelFilter::INFO));
+    }
+
+    #[test]
+    fn rust_log_wins_in_full() {
+        let filter = log_filter(Some("info,tower_http=debug,sqlx=warn"));
+        assert_eq!(most_verbose(&filter), Some(LevelFilter::DEBUG));
+        assert!(filter.to_string().contains("tower_http=debug"), "{filter}");
+        // Quieter than the default wins too.
+        assert_eq!(
+            most_verbose(&log_filter(Some("error"))),
+            Some(LevelFilter::ERROR)
+        );
+    }
+
+    #[test]
+    fn a_rust_log_that_does_not_parse_falls_back_to_the_default() {
+        assert_eq!(
+            log_filter(Some("info,tower_http=nonsense[")).to_string(),
+            default_filter_text()
+        );
+    }
+
+    /// The default filter, as text.
+    fn default_filter_text() -> String {
+        tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER).to_string()
+    }
 
     #[test]
     fn a_cache_bin_is_the_name_segment_only() {

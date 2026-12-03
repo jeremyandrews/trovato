@@ -13,9 +13,10 @@
 //! default `RUST_LOG` (`info,sqlx=warn`) has no DEBUG directive, so it is this
 //! layer's DEBUG hint that makes sqlx build it for every statement (the first
 //! four words and a copy of the SQL), and the event is dropped outside a
-//! request; every statement in a request is counted. Under a filter with a
-//! DEBUG directive (`tower_http=debug`, the default before B428) sqlx builds it
-//! anyway. See "2. Per-request counters" in
+//! request; every statement run while the request's profile is in scope is
+//! counted (not the front page lookup that runs before it, BL-169). Under a
+//! filter with a DEBUG directive (`tower_http=debug`, the default before
+//! B428) sqlx builds it anyway. See "2. Per-request counters" in
 //! `docs/design/tracing-and-performance-tests.md`.
 
 use std::time::Duration;
