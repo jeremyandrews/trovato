@@ -1333,3 +1333,141 @@ fn plugin_http_to_an_unallowed_loopback_address_is_still_refused() {
         );
     });
 }
+
+/// [`load_purge_http_dispatcher`], with a fuel budget of one instruction, so
+/// every call into the plugin traps: a purge plugin that fails.
+fn load_failing_purge_http_dispatcher() -> std::sync::Arc<trovato_kernel::tap::TapDispatcher> {
+    let config = trovato_kernel::plugin::PluginConfig {
+        limits: trovato_kernel::plugin::limits::ResourceLimits {
+            enable_fuel: true,
+            fuel_limit: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut runtime = trovato_kernel::plugin::PluginRuntime::new(&config).expect("create runtime");
+    runtime
+        .load_plugin(&plugins_dir().join("trovato_cdn_purge_http"))
+        .expect("load trovato_cdn_purge_http (build its wasm first)");
+    let runtime = std::sync::Arc::new(runtime);
+    let registry = std::sync::Arc::new(trovato_kernel::tap::TapRegistry::from_plugins(&runtime));
+    std::sync::Arc::new(trovato_kernel::tap::TapDispatcher::new(runtime, registry))
+}
+
+/// Set up `trovato_cdn_purge_http` against a recording server, and have the
+/// plugin's url setting removed when the test ends. Returns the dispatcher,
+/// the app, the plugin's queue drainer and the recorded bodies.
+async fn recording_purge_plugin() -> (
+    std::sync::Arc<trovato_kernel::tap::TapDispatcher>,
+    TestApp,
+    trovato_kernel::cron::CronService,
+    std::sync::Arc<Mutex<Vec<String>>>,
+) {
+    const URL_KEY: &str = "plugin.trovato_cdn_purge_http.url";
+    let (mock_url, bodies) = recording_server().await;
+    trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
+    let dispatcher = load_purge_http_dispatcher();
+    let app = TestApp::with_config(small_pool).await;
+    trovato_kernel::models::SiteConfig::set(&app.db, URL_KEY, serde_json::json!(mock_url))
+        .await
+        .expect("configure the purge plugin's url");
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        let _ = trovato_kernel::models::SiteConfig::delete(&db, URL_KEY).await;
+    });
+    let redis = redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis client");
+    let mut cron = trovato_kernel::cron::CronService::new(redis, app.db.clone());
+    cron.set_tap_dispatcher(dispatcher.clone());
+    (dispatcher, app, cron, bodies)
+}
+
+/// Whether some recorded purge POST names `tag`.
+fn a_purge_named(bodies: &Mutex<Vec<String>>, tag: &str) -> bool {
+    bodies
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|b| serde_json::from_str::<serde_json::Value>(b).ok())
+        .any(|sent| {
+            sent["tags"]
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|t| t == tag))
+        })
+}
+
+/// A purge the plugin fails is not dropped: the next drain sends the same
+/// tags to that plugin again, and they reach the CDN.
+#[test]
+fn a_purge_the_plugin_failed_is_sent_again_by_the_next_drain() {
+    run_test(async {
+        let _guard = TEST_SERIAL.lock().await;
+        let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
+        {
+            let tag = format!("item:{}", Uuid::now_v7());
+            trovato_kernel::edge_cache::purge([tag.clone()]);
+
+            let failing = load_failing_purge_http_dispatcher();
+            let outcome = trovato_kernel::edge_cache::drain_now_with(&failing, &app.db).await;
+            assert_eq!(
+                outcome,
+                trovato_kernel::edge_cache::DrainOutcome::Failed,
+                "a plugin out of fuel fails the dispatch"
+            );
+
+            let outcome = trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            assert!(
+                matches!(
+                    &outcome,
+                    trovato_kernel::edge_cache::DrainOutcome::Dispatched { tags, all: false }
+                        if tags.contains(&tag)
+                ),
+                "the next drain should send the failed tag again, got {outcome:?}"
+            );
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            assert!(
+                a_purge_named(&bodies, &tag),
+                "the failed purge never reached the CDN"
+            );
+        }
+    });
+}
+
+/// A drain whose caller stops waiting still dispatches what it took: the
+/// admin's manual purge awaits a drain, and a browser that leaves the page
+/// must not take the pending tags of every other write with it.
+#[test]
+fn a_drain_whose_caller_stops_waiting_still_dispatches_what_it_took() {
+    run_test(async {
+        let _guard = TEST_SERIAL.lock().await;
+        let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
+        {
+            let tag = format!("item:{}", Uuid::now_v7());
+            trovato_kernel::edge_cache::purge([tag.clone()]);
+
+            // Dropped after its first poll, which takes the pending set.
+            let abandoned = tokio::time::timeout(
+                std::time::Duration::ZERO,
+                trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db),
+            )
+            .await;
+            assert!(
+                abandoned.is_err(),
+                "the drain should still have been running"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !a_purge_named(&bodies, &tag) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the abandoned drain's tag never reached the CDN"
+                );
+                cron.drain_plugin_queues()
+                    .await
+                    .expect("drain the plugin queue");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    });
+}

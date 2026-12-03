@@ -434,6 +434,11 @@ impl AppState {
             .await
             .context("Redis PING failed")?;
 
+        // Cache generations (`cache::generation`): read them now, before this
+        // server fills any cache, so its watcher starts from what was current
+        // before anything was cached and sees every write after it.
+        let generations_baseline = crate::cache::generation::take_baseline(&redis).await;
+
         // Create config storage
         // File service with local storage. Created here because config storage
         // stores the bytes of `file` config entities through it.
@@ -1601,10 +1606,14 @@ impl AppState {
         // this too; it then only ever sees its own bumps.
         crate::cache::generation::init(state.redis());
         let watched = state.clone();
-        crate::cache::generation::spawn_watcher(state.redis().clone(), move |kind| {
-            let state = watched.clone();
-            async move { state.clear_local_cache(kind).await }
-        });
+        crate::cache::generation::spawn_watcher_from(
+            state.redis().clone(),
+            generations_baseline,
+            move |kind| {
+                let state = watched.clone();
+                async move { state.clear_local_cache(kind).await }
+            },
+        );
 
         Ok(state)
     }
@@ -1618,8 +1627,10 @@ impl AppState {
     }
 
     /// Clear this server's cache of `kind`, without bumping: what a bump from
-    /// any server, this one included, does here.
-    async fn clear_local_cache(&self, kind: crate::cache::generation::CacheKind) {
+    /// any server, this one included, does here. `false` when a reload from
+    /// Postgres failed and the old entries are still in use: the watcher then
+    /// tries again on its next poll.
+    async fn clear_local_cache(&self, kind: crate::cache::generation::CacheKind) -> bool {
         use crate::cache::generation::CacheKind;
         match kind {
             CacheKind::Permissions => self.permissions().clear_local(),
@@ -1627,19 +1638,23 @@ impl AppState {
             CacheKind::Items => self.items().clear_local(),
             CacheKind::FieldAccess => self.items().flush_field_access_cache(),
             CacheKind::ContentTypes => {
-                if let Err(e) = self.content_types().reload_from_db().await {
+                let reloaded = self.content_types().reload_from_db().await;
+                if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload content types after a bump");
                 }
                 // A field marked or unmarked elsewhere (another server, a config
                 // import): bring its index in line (B207).
                 self.reconcile_field_indexes();
+                return reloaded.is_ok();
             }
             CacheKind::Categories => self.categories().clear_local(),
             CacheKind::Gather => {
-                if let Err(e) = self.gather().refresh_local().await {
+                let reloaded = self.gather().refresh_local().await;
+                if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload gather queries after a bump");
                 }
                 self.reconcile_field_indexes();
+                return reloaded.is_ok();
             }
             CacheKind::Redirects => self.inner.redirect_cache.clear(),
             CacheKind::Locale => {
@@ -1647,6 +1662,7 @@ impl AppState {
                     && let Err(e) = locale.reload().await
                 {
                     warn!(error = %e, "failed to reload locale strings after a bump");
+                    return false;
                 }
             }
             CacheKind::Menus => {
@@ -1656,6 +1672,7 @@ impl AppState {
             CacheKind::Languages => {
                 if let Err(e) = self.reload_languages().await {
                     warn!(error = %e, "failed to reload languages after a bump");
+                    return false;
                 }
             }
             CacheKind::SiteConfig => {
@@ -1669,6 +1686,7 @@ impl AppState {
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                    return false;
                 }
             }
             CacheKind::TenantDomains => {
@@ -1680,16 +1698,20 @@ impl AppState {
                 ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
                 {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
+                    return false;
                 }
             }
             CacheKind::GroupTypes => {
                 let rules = self.inner.items.group_rules();
                 if let Err(e) = rules.reload().await {
                     warn!(error = %e, "failed to reload group types after a bump");
+                    // Emptied rather than kept: nothing stale is served, so
+                    // this clear took effect.
                     rules.clear();
                 }
             }
         }
+        true
     }
 
     /// The configuration request handling reads.
