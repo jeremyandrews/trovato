@@ -867,7 +867,7 @@ pub fn is_valid_machine_name(name: &str) -> bool {
 /// layer is absent (a unit test of a handler); with the layer in place a
 /// browser gets the site's themed `error.html` and any other caller the
 /// `AppError` body (see [`crate::middleware::error_page`]).
-fn error_page(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error_page(status: StatusCode, message: &str) -> Response {
     let marker = crate::middleware::ErrorPage {
         status,
         message: message.to_string(),
@@ -1153,19 +1153,43 @@ pub async fn viewer_stage(
         .find(|s| *s != LIVE_STAGE_ID)
 }
 
-/// The stage a save by `viewer` is placed in (B441): as [`viewer_stage`]
-/// decides it for a read, except that a failed stage lookup is an error, not
-/// Live. A read may fall back to Live; a save meant for a stage must never
-/// land on Live because the lookup failed.
+/// A save the session placed in a stage that it cannot go to: the stage is
+/// gone, or the account may no longer work in stages. The save is refused
+/// rather than written on Live; the message says what to do.
+#[derive(Debug)]
+pub struct StageWriteRefused(pub &'static str);
+
+impl std::fmt::Display for StageWriteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for StageWriteRefused {}
+
+/// The stage a save by `viewer` is placed in (B441): `None` only when the
+/// session works on Live. A read may fall back to Live; a save never does.
+/// A session stage that cannot be read, is not a stage id, no longer exists,
+/// or that the account may no longer use fails the save
+/// ([`StageWriteRefused`] for the last two) instead of writing Live.
 pub async fn write_stage(
     state: &AppState,
     viewer: &UserContext,
     session: &Session,
 ) -> anyhow::Result<Option<Uuid>> {
-    let Some(requested) = session_stage(session).await else {
+    use anyhow::Context as _;
+    let stored: Option<String> = session
+        .get::<Option<String>>(crate::routes::auth::SESSION_ACTIVE_STAGE)
+        .await
+        .context("the session's stage could not be read")?
+        .flatten();
+    let Some(stored) = stored else {
         return Ok(None);
     };
-    if requested == LIVE_STAGE_ID || !viewer.can(crate::content::USE_STAGES) {
+    let requested: Uuid = stored
+        .parse()
+        .context("the session's stage is not a stage id")?;
+    if requested == LIVE_STAGE_ID {
         return Ok(None);
     }
     let exists = state
@@ -1173,15 +1197,29 @@ pub async fn write_stage(
         .stage_view()
         .await
         .map(|view| view.stage(requested).is_some());
-    write_stage_of(requested, exists)
+    write_stage_of(requested, viewer.can(crate::content::USE_STAGES), exists)
 }
 
-/// [`write_stage`]'s decision for a session stage other than Live that the
-/// viewer may use, given whether it exists (or why that could not be told).
-fn write_stage_of(requested: Uuid, exists: anyhow::Result<bool>) -> anyhow::Result<Option<Uuid>> {
+/// [`write_stage`]'s decision for a session stage other than Live, given
+/// whether the viewer may use stages and whether it exists (or why that
+/// could not be told).
+fn write_stage_of(
+    requested: Uuid,
+    permitted: bool,
+    exists: anyhow::Result<bool>,
+) -> anyhow::Result<Option<Uuid>> {
+    if !permitted {
+        return Err(StageWriteRefused(
+            "This account may no longer work in stages: switch to Live, then save again.",
+        )
+        .into());
+    }
     match exists {
         Ok(true) => Ok(Some(requested)),
-        Ok(false) => Ok(None),
+        Ok(false) => Err(StageWriteRefused(
+            "The stage you are working in no longer exists: switch stages, then save again.",
+        )
+        .into()),
         Err(e) => Err(e.context("the stage this save belongs to could not be read")),
     }
 }
@@ -1189,15 +1227,26 @@ fn write_stage_of(requested: Uuid, exists: anyhow::Result<bool>) -> anyhow::Resu
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod write_stage_tests {
-    use super::write_stage_of;
+    use super::{StageWriteRefused, write_stage_of};
     use uuid::Uuid;
 
     #[test]
     fn a_failed_stage_lookup_fails_the_save_instead_of_writing_live() {
         let stage = Uuid::now_v7();
-        assert!(write_stage_of(stage, Err(anyhow::anyhow!("pool timed out"))).is_err());
-        assert_eq!(write_stage_of(stage, Ok(true)).unwrap(), Some(stage));
-        assert_eq!(write_stage_of(stage, Ok(false)).unwrap(), None);
+        assert!(write_stage_of(stage, true, Err(anyhow::anyhow!("pool timed out"))).is_err());
+        assert_eq!(write_stage_of(stage, true, Ok(true)).unwrap(), Some(stage));
+    }
+
+    #[test]
+    fn a_stage_gone_or_no_longer_permitted_refuses_the_save_instead_of_writing_live() {
+        let stage = Uuid::now_v7();
+        for refused in [
+            write_stage_of(stage, true, Ok(false)),
+            write_stage_of(stage, false, Ok(true)),
+        ] {
+            let e = refused.unwrap_err();
+            assert!(e.downcast_ref::<StageWriteRefused>().is_some(), "{e:#}");
+        }
     }
 }
 

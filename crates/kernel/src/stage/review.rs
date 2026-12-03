@@ -603,8 +603,10 @@ pub struct ReviewDetails {
     pub alias_paths: HashMap<Uuid, String>,
     /// Other stages' labels.
     pub stage_labels: HashMap<Uuid, String>,
-    /// Who made each pending revision, by revision id (B441).
-    pub revision_authors: HashMap<Uuid, String>,
+    /// Who made each pending revision and when, by revision id (B441): the
+    /// stage's latest edit of the item, so the review names one edit's
+    /// author and time together.
+    pub revision_authors: HashMap<Uuid, (Option<String>, i64)>,
 }
 
 /// A staged menu link's own fields that the snapshot does not hold: they
@@ -781,15 +783,17 @@ pub async fn load_details(
 
     let revisions: Vec<Uuid> = snapshot.revisions.iter().map(|r| r.revision).collect();
     let rows = sqlx::query(
-        "SELECT r.id, u.name FROM item_revision r JOIN users u ON u.id = r.author_id \
-         WHERE r.id = ANY($1)",
+        "SELECT r.id, u.name, r.created FROM item_revision r \
+         LEFT JOIN users u ON u.id = r.author_id WHERE r.id = ANY($1)",
     )
     .bind(&revisions)
     .fetch_all(&mut **tx)
     .await
     .context("failed to load the pending revisions' authors")?;
     for r in &rows {
-        details.revision_authors.insert(r.get("id"), r.get("name"));
+        details
+            .revision_authors
+            .insert(r.get("id"), (r.get("name"), r.get("created")));
     }
     Ok(details)
 }
@@ -1009,8 +1013,19 @@ pub fn build_review(
             id: r.item,
             change: ItemChange::Changed,
             title: r.title.clone(),
-            staged_by: details.revision_authors.get(&r.revision).cloned(),
-            staged_at: Some(r.staged_at),
+            // Who made the revision the stage holds now, and when: one
+            // edit's author and time, never the first edit's time beside
+            // the latest one's author.
+            staged_by: details
+                .revision_authors
+                .get(&r.revision)
+                .and_then(|(name, _)| name.clone()),
+            staged_at: Some(
+                details
+                    .revision_authors
+                    .get(&r.revision)
+                    .map_or(r.staged_at, |(_, at)| *at),
+            ),
             live_item_id: live.map(|l| l.id),
             live_revision_id: item_detail(r.item).revision,
             outcome: outcome(

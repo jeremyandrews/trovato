@@ -469,6 +469,11 @@ pub enum WriteDenied {
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
     CommentMode,
+    /// An edit in a stage would change what a revision does not hold: the
+    /// item's promotion, sticky placement, author or authored on time. A
+    /// stage's pending revision carries title, fields and status, so the
+    /// change could never reach Live; it is made on Live instead (B441).
+    LiveOnlyInStage,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -500,6 +505,11 @@ impl std::fmt::Display for WriteDenied {
             Self::CommentMode => write!(
                 f,
                 "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
+            ),
+            Self::LiveOnlyInStage => write!(
+                f,
+                "an edit in a stage cannot change an item's promotion, sticky placement, author \
+                 or authored on time: switch to Live to change them"
             ),
         }
     }
@@ -1936,11 +1946,28 @@ impl ItemService {
             .await
     }
 
+    /// Whether `input` changes what an item revision does not hold: the
+    /// promotion, sticky placement, author or authored on time of `existing`.
+    /// Asking for the value already stored is no change; the authored on
+    /// time is compared to the minute, the precision the edit form posts it
+    /// in, so a form saved as it was rendered changes nothing.
+    fn changes_live_only(input: &UpdateItem, existing: &Item) -> bool {
+        input.promote.is_some_and(|v| v != existing.promote)
+            || input.sticky.is_some_and(|v| v != existing.sticky)
+            || input.author_id.is_some_and(|v| v != existing.author_id)
+            || input
+                .created
+                .is_some_and(|v| v.div_euclid(60) != existing.created.div_euclid(60))
+    }
+
     /// The stage an edit of `item` in `stage` is a pending revision in: the
-    /// stage, unless it is Live, the item's own stage, or the edit moves the
-    /// item (`moves`, the explicit workflow move, which stays a move).
+    /// stage, when it is not Live, the item is a Live item, and the edit does
+    /// not move it (`moves`, the explicit workflow move, which stays a move).
+    /// A publish makes a pending revision current on a Live item only, so an
+    /// item of another stage is never given one: it saves on its own stage,
+    /// as an item of that stage always has.
     pub fn revision_stage(item: &Item, stage: Option<Uuid>, moves: bool) -> Option<Uuid> {
-        stage.filter(|s| *s != LIVE_STAGE_ID && *s != item.stage_id && !moves)
+        stage.filter(|s| *s != LIVE_STAGE_ID && item.stage_id == LIVE_STAGE_ID && !moves)
     }
 
     /// [`Self::update_moderated`] made with the session in `stage`.
@@ -2062,6 +2089,11 @@ impl ItemService {
             input.created,
             Some((existing.author_id, existing.created)),
         )?;
+        // A stage's revision holds title, fields and status only: anything
+        // else the edit would change is refused, never accepted and dropped.
+        if in_stage.is_some() && Self::changes_live_only(&input, &existing) {
+            return Err(WriteDenied::LiveOnlyInStage.into());
+        }
         let gated_fields = self
             .gate_field_writes(
                 user,
@@ -2132,25 +2164,33 @@ impl ItemService {
         };
 
         if let Some(stage) = in_stage {
-            let title = input.title.as_deref().unwrap_or(&existing.title);
-            let fields = input.fields.as_ref().unwrap_or(&existing.fields);
+            // The item is not saved past this point, so its title and fields
+            // are moved into the result rather than copied.
+            let title = input
+                .title
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut existing.title));
+            let fields = input
+                .fields
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut existing.fields));
             let status = input.status.unwrap_or(existing.status);
             let revision_id = Item::insert_stage_revision(
                 &self.inner.pool,
                 id,
                 stage,
                 user.id,
-                title,
+                &title,
                 status,
-                fields,
+                &fields,
                 input.log.as_deref(),
                 moderated_state,
                 base,
             )
             .await?;
-            let mut staged = existing.clone();
-            staged.title = title.to_string();
-            staged.fields = fields.clone();
+            let mut staged = existing;
+            staged.title = title;
+            staged.fields = fields;
             staged.status = status;
             staged.stage_id = stage;
             info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");

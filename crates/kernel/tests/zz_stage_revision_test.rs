@@ -1918,6 +1918,10 @@ fn a_publish_takes_the_item_before_the_pointer() {
             .unwrap();
 
         let mut writer = app.db.begin().await.unwrap();
+        let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
         sqlx::query("SELECT id FROM item WHERE id = $1 FOR UPDATE")
             .bind(item.id)
             .fetch_one(&mut *writer)
@@ -1929,14 +1933,16 @@ fn a_publish_takes_the_item_before_the_pointer() {
                 .publish_with_resolution(s, ConflictResolution::OverwriteAll)
                 .await
         });
-        // Wait for the publish to be waiting on a lock.
+        // Wait until this publish is blocked by this writer, on its item
+        // lock: only this test's writer holds that item, so the backend it
+        // blocks is this publish, and it is waiting before the pointer.
         let mut waiting = false;
-        for _ in 0..100 {
+        for _ in 0..200 {
             let n: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                 AND query LIKE '%stage_item_revision%' OR (wait_event_type = 'Lock' \
-                 AND query LIKE '%FROM item%FOR SHARE%')",
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM item%FOR SHARE%'",
             )
+            .bind(writer_pid)
             .fetch_one(&app.db)
             .await
             .unwrap();
@@ -1946,7 +1952,7 @@ fn a_publish_takes_the_item_before_the_pointer() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(waiting, "the publish waits for the locked item");
+        assert!(waiting, "the publish waits for this writer's item lock");
         sqlx::query("SET LOCAL lock_timeout = '5s'")
             .execute(&mut *writer)
             .await
@@ -1962,5 +1968,577 @@ fn a_publish_takes_the_item_before_the_pointer() {
         assert!(got.is_ok(), "the writer gets the pointer: {got:?}");
         let result = publish.await.unwrap().unwrap();
         assert!(result.success, "{result:?}");
+    });
+}
+
+// =============================================================================
+// Saves the stage cannot hold
+// =============================================================================
+
+/// A form opened in S and submitted after S was deleted fails: the save is
+/// never written on Live in its place.
+#[test]
+fn a_save_in_a_stage_that_is_gone_is_refused_not_written_on_live() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441gone").await;
+        let (user, cookies) = admin(app, "b441gone").await;
+        let marker = unique();
+        let item = page(
+            app,
+            LIVE_STAGE_ID,
+            user,
+            &format!("b441 gone live {marker}"),
+        )
+        .await;
+        let live = live_row(&app.db, item.id).await;
+        let revisions = revision_count(&app.db, item.id).await;
+
+        switch(app, &cookies, Some(s)).await;
+        let path = format!("/item/{}/edit", item.id);
+        let (status, html) = get(app, &path, &cookies).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        app.stage()
+            .delete_stage(s)
+            .await
+            .expect("an empty stage deletes");
+        let (status, body) = post_form(
+            app,
+            &path,
+            &cookies,
+            format!(
+                "{}&title={}",
+                form_tokens(&html),
+                urlencoding::encode(&format!("b441 gone saved {marker}"))
+            ),
+        )
+        .await;
+        let _ = switch_back(app, &cookies).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(live_row(&app.db, item.id).await, live, "Live is unchanged");
+        assert_eq!(
+            revision_count(&app.db, item.id).await,
+            revisions,
+            "no revision"
+        );
+    });
+}
+
+/// Back to Live, whatever the session's stage is now.
+async fn switch_back(app: &TestApp, cookies: &str) -> StatusCode {
+    let request = Request::post("/admin/stage/switch")
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::test_ip_for(cookies))
+        .header("x-csrf-token", csrf(app, cookies).await);
+    app.request_with_cookies(
+        request.body(Body::from(r#"{"stage_id":null}"#)).unwrap(),
+        cookies,
+    )
+    .await
+    .status()
+}
+
+/// A revision holds title, fields and status. An edit in a stage that would
+/// change the item's sticky placement or author is refused before anything
+/// is written, rather than saved without it; asking for the values already
+/// stored is no change.
+#[test]
+fn a_stage_save_changing_what_a_revision_cannot_hold_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441lo").await;
+        let (user, _) = admin(app, "b441lo").await;
+        let (other, _) = admin(app, "b441lo2").await;
+        let item = page(app, LIVE_STAGE_ID, user, "b441 live only").await;
+        let live = live_row(&app.db, item.id).await;
+
+        for input in [
+            UpdateItem {
+                sticky: Some(1 - item.sticky),
+                ..retitle("b441 live only sticky")
+            },
+            UpdateItem {
+                author_id: Some(other),
+                ..retitle("b441 live only author")
+            },
+        ] {
+            let err = app
+                .state
+                .items()
+                .update_in_stage(item.id, input, s, &editor(user))
+                .await
+                .expect_err("refused");
+            assert_eq!(
+                err.downcast_ref::<trovato_kernel::content::WriteDenied>(),
+                Some(&trovato_kernel::content::WriteDenied::LiveOnlyInStage),
+                "{err:#}"
+            );
+        }
+        assert!(
+            pointer(&app.db, s, item.id).await.is_none(),
+            "nothing staged"
+        );
+        assert_eq!(live_row(&app.db, item.id).await, live, "Live is unchanged");
+
+        // The stored values, as a form posts them, are no change.
+        let unchanged = UpdateItem {
+            sticky: Some(item.sticky),
+            promote: Some(item.promote),
+            author_id: Some(item.author_id),
+            created: Some(item.created - item.created.rem_euclid(60)),
+            ..retitle("b441 live only same")
+        };
+        app.state
+            .items()
+            .update_in_stage(item.id, unchanged, s, &editor(user))
+            .await
+            .unwrap();
+        assert!(pointer(&app.db, s, item.id).await.is_some());
+    });
+}
+
+/// An item of stage T edited with the session in S saves on T, as an item
+/// of a stage always has: S gets no pending revision, which no publish
+/// could make current (a publish does so on Live items only).
+#[test]
+fn an_item_of_another_stage_is_never_given_a_pending_revision() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441os").await;
+        let t = stage(app, "b441ot").await;
+        let (user, _) = admin(app, "b441os").await;
+        let item = page(app, t, user, "b441 on t").await;
+        app.state
+            .items()
+            .update_in_stage(
+                item.id,
+                retitle("b441 on t edited from s"),
+                s,
+                &editor(user),
+            )
+            .await
+            .unwrap();
+        assert!(
+            pointer(&app.db, s, item.id).await.is_none(),
+            "no pointer in S"
+        );
+        let (stage_id, title): (Uuid, String) =
+            sqlx::query_as("SELECT stage_id, title FROM item WHERE id = $1")
+                .bind(item.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!((stage_id, title.as_str()), (t, "b441 on t edited from s"));
+    });
+}
+
+/// The stage pointer is written only for a revision of its own item made in
+/// its own stage: a mismatched pair is refused, never shown as another
+/// item's content.
+#[test]
+fn a_pointer_to_another_items_revision_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441pm").await;
+        let (user, _) = admin(app, "b441pm").await;
+        let a = page(app, LIVE_STAGE_ID, user, "b441 pointer a").await;
+        let b = page(app, LIVE_STAGE_ID, user, "b441 pointer b").await;
+        app.state
+            .items()
+            .update_in_stage(b.id, retitle("b441 pointer b staged"), s, &editor(user))
+            .await
+            .unwrap();
+        let (b_revision, _) = pointer(&app.db, s, b.id).await.unwrap();
+        let mut conn = app.db.acquire().await.unwrap();
+        let refused = Item::point_stage_at(
+            &mut conn,
+            s,
+            a.id,
+            b_revision,
+            a.current_revision_id,
+            user,
+            0,
+        )
+        .await;
+        assert!(refused.is_err(), "another item's revision is refused");
+        // Nor a Live revision of the item itself.
+        let refused = Item::point_stage_at(
+            &mut conn,
+            s,
+            a.id,
+            a.current_revision_id.unwrap(),
+            a.current_revision_id,
+            user,
+            0,
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "a revision not made in the stage is refused"
+        );
+        drop(conn);
+        assert!(pointer(&app.db, s, a.id).await.is_none());
+    });
+}
+
+// =============================================================================
+// Reads and review
+// =============================================================================
+
+/// The admin content list in S decides access on the version it shows: a
+/// viewer who may read the published Live row but not an unpublished staged
+/// version of someone else's item does not see the staged title.
+#[test]
+fn the_admin_list_in_a_stage_decides_access_on_the_version_it_shows() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441al").await;
+        let (author, _) = admin(app, "b441al").await;
+        let (_, viewer) = common::user_holding(
+            app,
+            "b441alv",
+            &["access content", "access content overview", "use stages"],
+        )
+        .await;
+        let marker = unique();
+        let item = page(
+            app,
+            LIVE_STAGE_ID,
+            author,
+            &format!("b441 al live {marker}"),
+        )
+        .await;
+        let staged_title = format!("b441 al staged {marker}");
+        app.state
+            .items()
+            .update_in_stage(
+                item.id,
+                UpdateItem {
+                    status: Some(0),
+                    ..retitle(&staged_title)
+                },
+                s,
+                &editor(author),
+            )
+            .await
+            .unwrap();
+
+        let list = format!("/admin/content?q={marker}");
+        let (status, on_live) = get(app, &list, &viewer).await;
+        assert_eq!(status, StatusCode::OK, "{on_live}");
+        assert!(
+            on_live.contains(&format!("b441 al live {marker}")),
+            "Live lists it"
+        );
+        switch(app, &viewer, Some(s)).await;
+        let (status, in_stage) = get(app, &list, &viewer).await;
+        switch(app, &viewer, None).await;
+        assert_eq!(status, StatusCode::OK, "{in_stage}");
+        assert!(
+            !in_stage.contains(&staged_title),
+            "the unpublished staged version is not shown to a viewer who may not read it"
+        );
+    });
+}
+
+/// Review names one edit: the author and the time of the revision the stage
+/// holds now, not the first edit's time beside the latest edit's author.
+#[test]
+fn review_names_the_author_and_time_of_the_same_edit() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441rv").await;
+        let (alice, _) = admin(app, "b441alice").await;
+        let (bob, _) = admin(app, "b441bob").await;
+        let item = page(app, LIVE_STAGE_ID, alice, "b441 review live").await;
+        app.state
+            .items()
+            .update_in_stage(item.id, retitle("b441 review alice"), s, &editor(alice))
+            .await
+            .unwrap();
+        // Alice's edit was yesterday.
+        sqlx::query(
+            "UPDATE stage_item_revision SET staged_at = staged_at - 86400 \
+             WHERE stage_id = $1 AND item_id = $2",
+        )
+        .bind(s)
+        .bind(item.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .items()
+            .update_in_stage(item.id, retitle("b441 review bob"), s, &editor(bob))
+            .await
+            .unwrap();
+        let (pending, _) = pointer(&app.db, s, item.id).await.unwrap();
+        let (bob_name, bob_at): (String, i64) = sqlx::query_as(
+            "SELECT u.name, r.created FROM item_revision r JOIN users u ON u.id = r.author_id \
+             WHERE r.id = $1",
+        )
+        .bind(pending)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+
+        let review = app
+            .stage()
+            .review(s, &editor(alice), &resolution_from(&[], false))
+            .await
+            .unwrap();
+        let reviewed = review.items.iter().find(|i| i.id == item.id).unwrap();
+        assert_eq!(reviewed.staged_by.as_deref(), Some(bob_name.as_str()));
+        assert_eq!(
+            reviewed.staged_at,
+            Some(bob_at),
+            "Bob's time with Bob's name"
+        );
+    });
+}
+
+// =============================================================================
+// Concurrent publishes
+// =============================================================================
+
+/// Two publishes that share a Live item (two stages with a pending revision
+/// of it, or one stage published twice at once) never deadlock: one waits
+/// for the other, and both finish.
+#[test]
+fn concurrent_publishes_of_one_item_do_not_deadlock() {
+    run_test(async {
+        let app = shared_app().await;
+        let (user, _) = admin(app, "b441cp").await;
+        for round in 0..4 {
+            let s = stage(app, "b441cps").await;
+            let t = stage(app, "b441cpt").await;
+            let item = page(
+                app,
+                LIVE_STAGE_ID,
+                user,
+                &format!("b441 concurrent {round}"),
+            )
+            .await;
+            for stage in [s, t] {
+                app.state
+                    .items()
+                    .update_in_stage(
+                        item.id,
+                        retitle(&format!("b441 concurrent {stage}")),
+                        stage,
+                        &editor(user),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let publish = |stage: Uuid| {
+                let publisher = app.stage().clone();
+                tokio::spawn(async move {
+                    publisher
+                        .publish_with_resolution(stage, ConflictResolution::OverwriteAll)
+                        .await
+                })
+            };
+            // Two stages, and the first of them twice.
+            let runs = [publish(s), publish(t), publish(s)];
+            for run in runs {
+                let outcome = run.await.unwrap();
+                assert!(outcome.is_ok(), "round {round}: {outcome:?}");
+            }
+            assert!(pointer(&app.db, s, item.id).await.is_none());
+            assert!(pointer(&app.db, t, item.id).await.is_none());
+        }
+    });
+}
+
+// =============================================================================
+// Copies the conversion must not convert
+// =============================================================================
+
+/// Before the conversion, as the migrations run: a copy its own stage
+/// deletes is removed, never made a pending revision; a copy of another
+/// tenant's item leaves the group and stays on its stage.
+#[test]
+fn copies_the_conversion_must_not_convert_are_set_aside() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441sa").await;
+        let (user, _) = admin(app, "b441sa").await;
+        let now = chrono::Utc::now().timestamp();
+
+        // A copy S deletes, with S's alias to it.
+        let original = page(app, LIVE_STAGE_ID, user, "b441 set aside original").await;
+        let deleted = insert_copy(app, s, original.id, user, "b441 set aside deleted", now).await;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ($1, 'item', $2, $3)",
+        )
+        .bind(s)
+        .bind(deleted.to_string())
+        .bind(now)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let alias = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created) \
+             VALUES ($1, $2, $3, 'en', $4, 0)",
+        )
+        .bind(alias)
+        .bind(format!("/item/{deleted}"))
+        .bind(format!("/b441-set-aside-{}", unique()))
+        .bind(s)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let pool = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM url_alias WHERE id = $1")
+                .bind(alias)
+                .execute(&pool)
+                .await;
+        });
+
+        // A copy of an item in another tenant.
+        let tenant = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $3)")
+            .bind(tenant)
+            .bind("b441 other tenant")
+            .bind(format!("b441_{}", unique()))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let foreign = page(app, LIVE_STAGE_ID, user, "b441 set aside foreign").await;
+        sqlx::query("UPDATE item SET tenant_id = $1 WHERE id = $2")
+            .bind(tenant)
+            .bind(foreign.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let pool = app.db.clone();
+        let foreign_id = foreign.id;
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(foreign_id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM tenant WHERE id = $1")
+                .bind(tenant)
+                .execute(&pool)
+                .await;
+        });
+        let detached = insert_copy(app, s, foreign.id, user, "b441 set aside detached", now).await;
+
+        let set_aside: serde_json::Value =
+            sqlx::query_scalar("SELECT stage_set_aside_unconvertible_copies($1)")
+                .bind(s)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            set_aside,
+            serde_json::json!({"copies_deleted_by_their_stage": 1, "copies_of_another_tenant": 1})
+        );
+        let converted: serde_json::Value =
+            sqlx::query_scalar("SELECT stage_retire_item_copies($1)")
+                .bind(s)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(converted["copies"], 0, "{converted}");
+
+        let exists = |id: Uuid| {
+            let pool = app.db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM item WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(exists(deleted).await, 0, "the deleted copy is gone");
+        assert!(
+            pointer(&app.db, s, original.id).await.is_none(),
+            "never a revision"
+        );
+        assert!(
+            !alias_exists(app, alias).await,
+            "its stage alias went with it"
+        );
+        let group: Uuid = sqlx::query_scalar("SELECT item_group_id FROM item WHERE id = $1")
+            .bind(detached)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(group, detached, "the foreign copy is its own item now");
+        assert!(pointer(&app.db, s, foreign.id).await.is_none());
+        let foreign_revisions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM item_revision WHERE item_id = $1 AND stage_id IS NOT NULL",
+        )
+        .bind(foreign.id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            foreign_revisions, 0,
+            "nothing written to the other tenant's item"
+        );
+    });
+}
+
+// =============================================================================
+// The latest revision's cost
+// =============================================================================
+
+/// The latest Live revision reads a bounded number of revision rows,
+/// however many revisions the item has made on Live and however many a
+/// stage left unpublished.
+#[test]
+fn the_latest_revision_reads_a_bounded_number_of_revisions() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441lb").await;
+        let (user, _) = admin(app, "b441lb").await;
+        let item = page(app, LIVE_STAGE_ID, user, "b441 bounded").await;
+        // 300 Live revisions, then 300 unpublished stage revisions after them.
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, stage_id) \
+             SELECT gen_random_uuid(), $1, $2, 'r', 1, '{}', 1000 + g, \
+                    CASE WHEN g > 300 THEN $3::uuid END \
+             FROM generate_series(1, 600) g",
+        )
+        .bind(item.id)
+        .bind(user)
+        .bind(s)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        sqlx::query("ANALYZE item_revision")
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+            Item::latest_revision_sql()
+        )))
+        .bind(item.id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        fn revision_rows(node: &serde_json::Value) -> f64 {
+            let own = if node["Relation Name"] == "item_revision" {
+                node["Actual Rows"].as_f64().unwrap_or(0.0)
+                    * node["Actual Loops"].as_f64().unwrap_or(1.0)
+                    + node["Rows Removed by Filter"].as_f64().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            own + node["Plans"]
+                .as_array()
+                .map_or(0.0, |plans| plans.iter().map(revision_rows).sum())
+        }
+        let read = revision_rows(&plan[0]["Plan"]);
+        assert!(read <= 4.0, "{read} revision rows read: {plan:#}");
     });
 }
