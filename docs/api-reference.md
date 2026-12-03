@@ -556,6 +556,81 @@ the ancestors in their order.
 
 ---
 
+## Stages
+
+Review what publishing a stage will change, then publish exactly that
+(`docs/design/stage-workflow.md`, section 10). `{id}` is a stage's UUID or
+machine name. Listing needs `use stages`; the rest need `publish stages`, and
+answer 403 without it. POSTs need `X-CSRF-Token` with a session cookie, or a
+Bearer token.
+
+### List Stages
+
+```
+GET /api/v1/stages
+```
+
+**Response (200):** `[{"id", "machine_name", "label", "is_live", "has_changes"}]`.
+
+### Review a Stage
+
+```
+GET /api/v1/stages/{id}/review?overwrite=item:<id>&overwrite=url_alias:/about&cancel_on_conflict=false
+```
+
+Writes nothing. Every conflict is planned as Skip unless named by an
+`overwrite` parameter (repeatable, `type:id`); `cancel_on_conflict=true`
+plans to publish nothing if there is any conflict.
+
+**Response (200):** a `StageReview`: `items`, `aliases`, `menu_links` and
+`deletions` (each entry with a `key` and an `outcome` of `publishes`,
+`removed` or `held_back`; each deletion with `takes_with_aliases` and
+`takes_with_menu_links`), `conflicts` (`code` of `cross_stage`,
+`live_modified` or `missing_target`, `entity_key`, `label`, `other_stage`,
+`live_changed_at`, `live_changed_by`, `choice`, `skip_keeps`,
+`overwrite_loses`), `held_back` (`key`, `reason`, `detail`), `counts` and
+`fingerprint`.
+
+### Publish a Stage
+
+```
+POST /api/v1/stages/{id}/publish
+Content-Type: application/json
+
+{"fingerprint": "<hex from the review>", "overwrite": ["item:<id>"], "cancel_on_conflict": false}
+```
+
+The `overwrite` list and `cancel_on_conflict` must be the ones the review was
+asked with: the fingerprint covers the plan for them.
+
+**Response (200):** a `PublishOutcome`: `publish_id` (the publish record,
+`null` when cancelled or failed), `fingerprint`, `result` (`success`,
+`items_published`, `items_deleted`, `dependents_published`, `conflicts`,
+`failed_phase`, `error_message`) and `items` (each item changed or deleted
+with `live_revision_before` and `live_revision_after`).
+
+**Response (409):** the stage or Live changed since the review; nothing was
+written. `{"error": "stale_review", "message", "review": <StageReview>}`, the
+review holding the fingerprint to publish it as it is now.
+
+### Discard from a Stage
+
+```
+POST /api/v1/stages/{id}/discard
+Content-Type: application/json
+
+{"entity": "item:<id>", "preview": false}
+```
+
+Removes one entry from the stage, never touching Live: `item:<id>` (with the
+stage's aliases and menu links to it), `url_alias:<id or path>`,
+`menu_link:<id>` or `deletion:<type>:<id>`. With `"preview": true` it only
+answers what would go. **Response (200):** `{"stage_id", "entity_key",
+"removed": {"items", "aliases", "menu_links", "deletions"}}`; 404 when the
+stage holds no such entry.
+
+---
+
 ## Batch Operations
 
 ### Create Batch

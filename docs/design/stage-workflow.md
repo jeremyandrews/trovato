@@ -277,8 +277,9 @@ code that only follows it.
   that path, and the staged menu links to it, on the stage, even when the
   same publish deletes the item it points at. Skip applies to every conflict
   reported, the held references included.
-- **Overwrite** publishes the entity: the last publish wins. A `PerEntity`
-  resolution that does not name a conflicted entity overwrites it, as before.
+- **Overwrite** publishes the entity: the last publish wins. Since B429 a
+  `PerEntity` resolution that does not name a conflicted entity skips it
+  (section 10); before, it overwrote it.
 - **Cancel** with any conflict writes nothing; with none it publishes.
 
 **No dangling references.** Deleting an item in a publish removes what
@@ -322,3 +323,91 @@ cache invalidation after commit, a staged alias that collides with a Live
 alias of the same path still failing the publish on the unique constraint
 rather than overwriting it, and config staging (still reported, never
 written).
+
+## 10. Review, then publish what was reviewed (B429)
+
+Until B429 nothing reached `StageService::publish` but tests, nothing listed
+what a stage would change, and nothing tied a publish to what anyone had
+looked at: between reading the conflicts and publishing, the stage or Live
+could change and the publish would carry the change through unseen.
+
+**Review.** `StageService::review(stage, viewer, &resolution) -> StageReview`
+loads the snapshot without locks, in a read only transaction, the way
+`detect_conflicts` does, asks `plan_publish` for the plan under the given
+resolution, and describes it (`stage/review.rs`, all of it serde):
+
+- changes grouped by kind: items (`new`, `changed` or `deleted`, with title,
+  who staged it, when, and the Live revision a changed or deleted item
+  replaces), URL aliases, menu links, and deletion records, each item
+  deletion listing the Live aliases and menu links it takes with it (from the
+  plan's dependent delete steps);
+- conflicts, each with a stable `code` (`cross_stage`, `live_modified`,
+  `missing_target`), the `entity_key` an Overwrite names (`type:id`, as
+  `ConflictResolution` reads it), a label, the other stage by name only when
+  the viewer holds `use stages` (otherwise "another stage"), when Live
+  changed and who changed it when its current revision records the author,
+  and two sentences: what Skip keeps and what Overwrite loses ("Overwrite
+  replaces the Live edit Anna made on 1 December.");
+- held back: every entry that will not publish, and why (`skipped`,
+  `missing_target`, `depends_on_skipped`, or `cancelled`);
+- counts, and a `fingerprint`.
+
+Every entry carries a `key` (`item:{id}`, `url_alias:{id}`,
+`menu_link:{id}`, `deletion:{type}:{id}`), the key discard takes.
+
+**Fingerprint.** SHA-256, hex, of the canonical JSON (object keys sorted) of
+three things: the snapshot with every collection sorted, the plan for the
+resolution reviewed, and the current revision id of every item the snapshot
+names. The snapshot is sorted before it is planned, so the same rows give the
+same plan and the same fingerprint whether they were read locked or not. The
+revisions are there because a staged copy edited again keeps its `created`,
+which is all the snapshot holds of it.
+
+**Publish what was reviewed.**
+`StageService::publish_reviewed(stage, user, &resolution, fingerprint)` loads
+the locked snapshot inside the publish transaction, plans it and recomputes
+the fingerprint. A mismatch returns a `StaleReview` error carrying a fresh
+review and writes nothing; otherwise the steps run exactly as every publish
+runs them (`execute.rs`, unchanged), and the outcome (`PublishOutcome`) holds
+the record id, the fingerprint, the `PublishResult` (now serde) and each item
+changed. The resolution must be the one the review was asked for: the
+fingerprint covers the plan for it, so a review without an Overwrite and a
+publish with one do not match.
+
+**Skip by default.** Wherever a resolution names some conflicts, an unnamed
+conflict is Skip (`ConflictResolution::resolution_for`). The surfaces build
+the resolution from an `overwrite` list (Overwrite for each key named, Skip
+for every other conflict) or `cancel_on_conflict` (Cancel). So nothing on
+Live is overwritten without someone naming it. `plan_publish` itself did not
+change.
+
+**Publish record.** Each publish that writes adds one `stage_publish` row in
+the same transaction: id, stage id and label, the user (none for the command
+line), started and finished times, fingerprint, the resolution, the plan,
+the counts (published, deleted, dependents, conflicts, skipped) and, per item
+moved or deleted, Live's revision before and after. The row has no foreign
+keys, so it outlives the stage and the user. `StageService::publishes(stage)`
+and `publish_record(id)` read them. The audit row of a publish now also
+records the dependents, conflicts and skipped counts and the record id.
+
+**Discard.** `StageService::discard(stage, user, key)` removes one entry from
+the stage and never touches Live: a staged item with the stage's aliases and
+menu links pointing at it, a staged alias (by row id, or every staged alias
+of a path), a staged menu link, or a deletion record (Live keeps the item,
+which it never lost). It is audited. `discard_preview` returns the same set
+without removing it, for a confirm step.
+
+**Permission.** `publish stages` covers review, publish and discard. A
+migration grants it to every role holding `administer site`. Listing stages
+needs `use stages`.
+
+**Surfaces**, each a permission check and one service call: the command line
+(`trovato stage list | review | publish | discard | publishes`,
+`docs/cli-reference.md`), the JSON API (`/api/v1/stages`,
+`docs/api-reference.md`) and the MCP tools `list_stages`, `review_stage`,
+`publish_stage` and `discard_from_stage`.
+
+A transcript of the command line against a running kernel, with a seeded
+stage holding one conflict of each kind and a deletion with a Live alias, is
+in `stage-review-transcript/` (the seed and the script that produced it are
+beside it).

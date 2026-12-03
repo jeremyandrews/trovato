@@ -169,6 +169,12 @@ enum Commands {
         #[command(subcommand)]
         action: ItemAction,
     },
+    /// Review, publish and discard stage content (B429): see what publishing a
+    /// stage will change, then publish exactly that.
+    Stage {
+        #[command(subcommand)]
+        action: StageAction,
+    },
     /// Import content from another site, keeping each record's id and dates.
     ///
     /// Reads newline delimited JSON, one record per line
@@ -508,6 +514,67 @@ enum UserAction {
 }
 
 #[derive(Subcommand)]
+enum StageAction {
+    /// List the stages, with whether each has changes to publish.
+    List,
+    /// What publishing a stage would change, its conflicts with what Skip
+    /// keeps and what Overwrite loses, what is held back, and the
+    /// fingerprint `publish` needs. Writes nothing.
+    Review {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// Print the review as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Plan with Overwrite for this conflict (`type:id`, as the review
+        /// names it); every other conflict is skipped. Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Plan to publish nothing if there is any conflict.
+        #[arg(long)]
+        cancel_on_conflict: bool,
+    },
+    /// Publish a stage exactly as reviewed. Refused (exit nonzero, the new
+    /// review printed) when the stage or Live changed since the review the
+    /// fingerprint came from. Give the same --overwrite and
+    /// --cancel-on-conflict as the review.
+    Publish {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// The fingerprint `trovato stage review` printed.
+        #[arg(long)]
+        fingerprint: String,
+        /// Overwrite this conflict; every other conflict is skipped.
+        /// Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Publish nothing if there is any conflict.
+        #[arg(long)]
+        cancel_on_conflict: bool,
+        /// Print the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one entry from a stage, never touching Live: `item:<id>` (with
+    /// the stage's aliases and menu links to it), `url_alias:<id or path>`,
+    /// `menu_link:<id>` or `deletion:<type>:<id>`.
+    Discard {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// The entry's key, as the review names it.
+        entity: String,
+    },
+    /// The publish records of a stage, newest first, or one record by id.
+    Publishes {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// One record, in full, as JSON.
+        #[arg(long)]
+        id: Option<Uuid>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ItemAction {
     /// Delete a past revision of an item: what an operator reaches for a
     /// revision nothing in the UI should offer deleting through a browser (a
@@ -562,9 +629,12 @@ async fn main() -> Result<()> {
 
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
-    let log_receiver = init_tracing()?;
-
     let cli = Cli::parse();
+    // `trovato stage` prints reviews and outcomes (`--json` among them) on
+    // stdout for a script to read, so its log lines go to stderr. Every
+    // other command logs where it always has.
+    let log_to_stderr = matches!(cli.command, Some(Commands::Stage { .. }));
+    let log_receiver = init_tracing(log_to_stderr)?;
 
     let result = match cli.command {
         None | Some(Commands::Serve) => run_server(log_receiver).await,
@@ -593,6 +663,7 @@ async fn main() -> Result<()> {
         Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
+        Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
         Some(Commands::Migrate {
             status,
@@ -2099,6 +2170,143 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
     Ok(())
 }
 
+/// Run a `trovato stage` command through `StageService`, as the operator
+/// (the administrator bypass every CLI command runs with).
+async fn run_stage_command(action: StageAction) -> Result<()> {
+    use crate::stage::review::{StaleReview, render_text, resolution_from};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+    let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+    let stages = state.stage();
+
+    match action {
+        StageAction::List => {
+            for stage in stages.list_stages().await? {
+                let pending = if stage.id == models::stage::LIVE_STAGE_ID {
+                    "live"
+                } else if stages.has_changes(stage.id).await? {
+                    "has changes"
+                } else {
+                    "no changes"
+                };
+                println!(
+                    "{}  {}  ({}, {})",
+                    stage.machine_name, stage.id, stage.label, pending
+                );
+            }
+        }
+        StageAction::Review {
+            stage,
+            json,
+            overwrite,
+            cancel_on_conflict,
+        } => {
+            let stage = stages.require_stage(&stage).await?;
+            let resolution = resolution_from(&overwrite, cancel_on_conflict);
+            let review = stages.review(stage.id, &operator, &resolution).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&review)?);
+            } else {
+                print!("{}", render_text(&review));
+            }
+        }
+        StageAction::Publish {
+            stage,
+            fingerprint,
+            overwrite,
+            cancel_on_conflict,
+            json,
+        } => {
+            let stage = stages.require_stage(&stage).await?;
+            let resolution = resolution_from(&overwrite, cancel_on_conflict);
+            match stages
+                .publish_reviewed(stage.id, &operator, &resolution, &fingerprint)
+                .await
+            {
+                Ok(outcome) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else if outcome.result.success {
+                        println!(
+                            "Published '{}': {} items published, {} deleted, {} aliases and menu links. Record {}.",
+                            stage.machine_name,
+                            outcome.result.items_published,
+                            outcome.result.items_deleted,
+                            outcome.result.dependents_published,
+                            outcome
+                                .publish_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if !outcome.result.success {
+                        anyhow::bail!(
+                            "nothing was published: {}",
+                            outcome.result.error_message.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&stale.review)?);
+                        } else {
+                            print!("{}", render_text(&stale.review));
+                        }
+                        anyhow::bail!(
+                            "the stage or Live changed since that review; nothing was published. \
+                             Read the review above and publish with --fingerprint {}",
+                            stale.review.fingerprint
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        StageAction::Discard { stage, entity } => {
+            let stage = stages.require_stage(&stage).await?;
+            let outcome = stages.discard(stage.id, &operator, &entity).await?;
+            let r = &outcome.removed;
+            println!(
+                "Discarded '{}' from '{}': {} items, {} aliases, {} menu links, {} deletions. Live is unchanged.",
+                entity,
+                stage.machine_name,
+                r.items.len(),
+                r.aliases.len(),
+                r.menu_links.len(),
+                r.deletions.len()
+            );
+        }
+        StageAction::Publishes { stage, id } => {
+            let stage = stages.require_stage(&stage).await?;
+            if let Some(id) = id {
+                let record = stages
+                    .publish_record(id)
+                    .await?
+                    .filter(|r| r.stage_id == stage.id)
+                    .with_context(|| format!("no publish record {id} of this stage"))?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                for r in stages.publishes(stage.id).await? {
+                    println!(
+                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
+                        r.id,
+                        r.started,
+                        r.counts.items_published,
+                        r.counts.items_deleted,
+                        r.counts.dependents_published,
+                        r.counts.conflicts,
+                        r.counts.skipped
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve a username and a role name, or say which one was not found.
 ///
 /// Both lookups are by name rather than id, because a name is what an operator
@@ -2480,7 +2688,7 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
 /// How long shutdown waits for the last exported spans to be sent.
 const EXPORT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn init_tracing() -> Result<system_log::SystemLogReceiver> {
+fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
     let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
@@ -2493,7 +2701,12 @@ fn init_tracing() -> Result<system_log::SystemLogReceiver> {
     } else {
         None
     };
-    telemetry::subscriber(std::io::stdout, filter, log_layer, provider).init();
+    let writer = if to_stderr {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
+    telemetry::subscriber(writer, filter, log_layer, provider).init();
     if export.otlp {
         info!(
             service = %export.service_name,

@@ -30,7 +30,19 @@
 //!
 //! The publisher resolves them with Skip (the entity and what depends on it
 //! stay where they are), Overwrite (publish it; the last publish wins) or
-//! Cancel (publish nothing if there is any conflict).
+//! Cancel (publish nothing if there is any conflict). A resolution that names
+//! some conflicts skips every one it does not name.
+//!
+//! ## Review, then publish what was reviewed
+//!
+//! [`StageService::review`] reads, without locks, what a publish with a given
+//! resolution would change ([`review::StageReview`]), with a fingerprint of
+//! the snapshot and plan. [`StageService::publish_reviewed`] recomputes that
+//! fingerprint from the locked snapshot inside the publish transaction and
+//! publishes only when it matches ([`review::StaleReview`] otherwise), then
+//! writes a `stage_publish` record in the same transaction.
+//! [`StageService::discard`] removes one entry from the stage, never touching
+//! Live.
 
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -43,6 +55,8 @@ use crate::models::stage::{CreateStage, LIVE_STAGE_ID, Stage, UpdateStage};
 
 mod execute;
 pub mod plan;
+pub mod review;
+mod service;
 
 /// Identifies which publish phase is executing. Phases run in declaration
 /// order, which is also their `Ord` order.
@@ -174,7 +188,9 @@ pub enum Resolution {
 /// Skip leaves a conflicted entity, and everything that depends on it, where
 /// it is; Overwrite publishes it (the last publish wins); Cancel publishes
 /// nothing when there is any conflict. A `PerEntity` map that does not name a
-/// conflicted entity publishes it, as Overwrite does.
+/// conflicted entity skips it: Skip is the default wherever a resolution
+/// names some conflicts, so nothing on Live is overwritten without an
+/// explicit choice.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictResolution {
@@ -198,14 +214,14 @@ impl ConflictResolution {
             ConflictResolution::OverwriteAll => Some(Resolution::Overwrite),
             ConflictResolution::PerEntity(map) => {
                 let key = format!("{entity_type}:{entity_id}");
-                map.get(&key).copied()
+                Some(map.get(&key).copied().unwrap_or(Resolution::Skip))
             }
         }
     }
 }
 
 /// Result of a stage publish operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PublishResult {
     /// Whether the publish succeeded.
     pub success: bool,
@@ -574,20 +590,9 @@ impl StageService {
         if crate::tenant_scope::on_blog_host() {
             anyhow::bail!("stage publishing runs from the network host only");
         }
-        let result = self.publish_resolved(stage_id, resolution).await?;
+        let result = self.publish_resolved(stage_id, resolution.clone()).await?;
         if result.success {
-            self.audit
-                .record(
-                    "publish",
-                    "stage",
-                    stage_id,
-                    None,
-                    serde_json::json!({
-                        "items_published": result.items_published,
-                        "items_deleted": result.items_deleted,
-                    }),
-                )
-                .await;
+            self.audit_publish(&result, &resolution, None, None).await;
         }
         Ok(result)
     }
@@ -671,15 +676,7 @@ impl StageService {
             "stage publish completed"
         );
 
-        // Cache invalidation AFTER transaction commits
-        self.cache.invalidate_stage(source).await;
-        // The publish moved aliases and menu links onto Live.
-        crate::menu::invalidate_config_menus();
-        // ... and items: every server's item cache holds them on the old stage.
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
-        // Items, aliases and menus all moved onto Live at once: tell the CDN
-        // everything changed rather than naming each one.
-        crate::edge_cache::purge_everything();
+        self.after_publish_commit(source).await;
 
         let mut result = PublishResult::success_with_conflicts(
             source,
@@ -689,6 +686,49 @@ impl StageService {
         );
         result.dependents_published = counts.dependents_published;
         Ok(result)
+    }
+}
+
+impl StageService {
+    /// What every committed publish must do after its commit: drop what the
+    /// caches hold of the stage and of Live.
+    async fn after_publish_commit(&self, source: Uuid) {
+        self.cache.invalidate_stage(source).await;
+        // The publish moved aliases and menu links onto Live.
+        crate::menu::invalidate_config_menus();
+        // ... and items: every server's item cache holds them on the old stage.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        // Items, aliases and menus all moved onto Live at once: tell the CDN
+        // everything changed rather than naming each one.
+        crate::edge_cache::purge_everything();
+    }
+
+    /// The audit row of a successful publish: what it wrote, how many
+    /// conflicts it saw and how many the resolution skipped.
+    async fn audit_publish(
+        &self,
+        result: &PublishResult,
+        resolution: &ConflictResolution,
+        actor: Option<Uuid>,
+        publish_id: Option<Uuid>,
+    ) {
+        let skipped = plan::skipped_entities(&result.conflicts, resolution).len();
+        self.audit
+            .record(
+                "publish",
+                "stage",
+                result.stage_id,
+                actor,
+                serde_json::json!({
+                    "items_published": result.items_published,
+                    "items_deleted": result.items_deleted,
+                    "dependents_published": result.dependents_published,
+                    "conflicts": result.conflicts.len(),
+                    "skipped": skipped,
+                    "publish_id": publish_id,
+                }),
+            )
+            .await;
     }
 }
 
@@ -857,7 +897,11 @@ mod tests {
             per_entity.resolution_for("config", "abc"),
             Some(Resolution::Overwrite)
         );
-        assert_eq!(per_entity.resolution_for("other", "xyz"), None);
+        // An entity the map does not name is skipped (B429).
+        assert_eq!(
+            per_entity.resolution_for("other", "xyz"),
+            Some(Resolution::Skip)
+        );
     }
 
     #[test]
