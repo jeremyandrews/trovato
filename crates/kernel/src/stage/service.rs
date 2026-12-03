@@ -348,8 +348,9 @@ impl StageService {
     }
 
     /// Remove one entry from the stage: a staged item (with the stage's
-    /// aliases and menu links pointing at it), a staged alias, a staged menu
-    /// link, or a deletion record. Live is never touched. Audited.
+    /// aliases and menu links pointing at it), a pending revision of a Live
+    /// item (the pointer and the revision it names), a staged alias, a staged
+    /// menu link, or a deletion record. Live is never touched. Audited.
     pub async fn discard(
         &self,
         stage_id: Uuid,
@@ -408,6 +409,29 @@ impl StageService {
         } = &target
         {
             delete_deletion_records(&mut tx, stage_id, entity_type, entity_id).await?;
+        }
+        if !removed.revisions.is_empty() {
+            // The pointer, then the revision it named: never a Live one (a
+            // pending revision is not current until a publish, which drops
+            // the pointer), and none another stage points at.
+            let revisions: Vec<Uuid> = sqlx::query_scalar(
+                "DELETE FROM stage_item_revision WHERE stage_id = $1 AND item_id = ANY($2) \
+                 RETURNING revision_id",
+            )
+            .bind(stage_id)
+            .bind(&removed.revisions)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to discard pending revisions")?;
+            sqlx::query(
+                "DELETE FROM item_revision r WHERE r.id = ANY($1) \
+                 AND NOT EXISTS (SELECT 1 FROM item i WHERE i.current_revision_id = r.id) \
+                 AND NOT EXISTS (SELECT 1 FROM stage_item_revision p WHERE p.revision_id = r.id)",
+            )
+            .bind(&revisions)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete discarded revisions")?;
         }
         tx.commit().await.context("failed to commit the discard")?;
 
@@ -548,6 +572,18 @@ async fn discard_set(
             .fetch_all(&mut **tx)
             .await
             .context("failed to find the staged menu links")?;
+        }
+        DiscardTarget::Revision(id) => {
+            preview.revisions = stage_ids(
+                format!(
+                    "SELECT item_id FROM stage_item_revision WHERE stage_id = $1 \
+                     AND item_id::text = ANY($2){lock_clause}"
+                ),
+                vec![id.to_string()],
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the pending revision")?;
         }
         DiscardTarget::AliasId(id) => {
             preview.aliases = stage_ids(

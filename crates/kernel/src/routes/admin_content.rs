@@ -195,7 +195,14 @@ async fn list_content(
         );
         shown.push(item);
     }
-    let items = shown;
+    let mut items = shown;
+    // In a stage the list shows the stage's version of each item it changed
+    // (B441): one query for the page, none on Live.
+    if let Some(stage) = super::helpers::viewer_stage(&state, &viewer, &session).await
+        && let Err(e) = state.items().overlay_pending_page(&mut items, stage).await
+    {
+        tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
+    }
 
     // Each shown item's translations, in one query, as rows under it: only
     // those in the filtered language when the list is filtered by one.

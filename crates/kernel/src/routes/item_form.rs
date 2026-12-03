@@ -1196,6 +1196,9 @@ pub(crate) async fn apply_menu(
             MenuProblem::ParentGone => {
                 "The menu link was not changed: the parent link chosen is no longer available."
             }
+            MenuProblem::OnLive => {
+                "The menu link was not changed: it is on Live, and an edit in a stage does not change Live."
+            }
             MenuProblem::Failed(e) => {
                 tracing::warn!(error = %e, item_id = %item.id, "failed to save the item's menu link");
                 "The menu link could not be saved."
@@ -1212,6 +1215,9 @@ enum MenuProblem {
     /// The parent chosen is not a link the item's link can go under (any
     /// more): deleted, in another menu, or the link's own or one under it.
     ParentGone,
+    /// The item's link is on Live and the save is in a stage (B441): a
+    /// stage never changes Live.
+    OnLive,
     /// Reading or writing the links failed.
     Failed(anyhow::Error),
 }
@@ -1232,9 +1238,17 @@ async fn save_menu_link(
     if current.as_ref().map(|c| c.id) != shown && current.is_some() {
         return Err(MenuProblem::ChangedMeanwhile);
     }
+    // A save in a stage writes the stage's rows; a link on Live is Live's
+    // (B441): a change to it is refused, an unchanged one is left alone.
+    let on_live = |link: &crate::models::MenuLink| {
+        item.stage_id != crate::models::stage::LIVE_STAGE_ID && link.stage_id != item.stage_id
+    };
 
     if !posted.contains("menu_enabled") {
         if let Some(link) = current {
+            if on_live(&link) {
+                return Err(MenuProblem::OnLive);
+            }
             state
                 .menu_links()
                 .delete(link.id)
@@ -1307,6 +1321,9 @@ async fn save_menu_link(
     {
         // Nothing to change: no write, and the menus keep their cache.
         return Ok(());
+    }
+    if on_live(&link) {
+        return Err(MenuProblem::OnLive);
     }
     if link.menu_name != menu {
         // The links under it move with it.

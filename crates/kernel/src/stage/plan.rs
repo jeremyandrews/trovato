@@ -22,9 +22,14 @@
 //! - A skipped entity, and every entity that depends on it, appears in no step.
 //! - Every staged or deleted entity also touched by another stage, or changed
 //!   on Live after it was staged, is reported as a conflict.
-//! - Every step names an entity of the stage: a staged entity, a deletion the
-//!   stage recorded, or an alias or menu link (on Live or on the stage) that
-//!   points at an item the same plan deletes.
+//! - Every step names an entity of the stage: a staged entity, a pending
+//!   revision, a deletion the stage recorded, or an alias or menu link (on
+//!   Live or on the stage) that points at an item the same plan deletes.
+//! - A stage's change to a Live item is a pending revision of that item
+//!   (B441), published by `PublishRevision` on the same item id; a staged
+//!   copy of a Live item (a second row of its `item_group_id`) is malformed,
+//!   reported as `StagedCopy` and never moved, so no item and no logical item
+//!   is ever on Live twice.
 //! - The published state has no reference the publish left dangling: deleting
 //!   an item removes the aliases and menu links pointing at it, as deleting a
 //!   Live item directly does (`Item::delete_in`), and an alias or menu link
@@ -175,6 +180,35 @@ pub struct LiveConfig {
     pub changed: i64,
 }
 
+/// A revision of an existing item pending in the stage
+/// (`stage_item_revision`, B441): what a publish makes the item's current
+/// revision, on the same item id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRevision {
+    /// The item.
+    pub item: Uuid,
+    /// Its logical item (`item.item_group_id`), for other stages' touches.
+    pub group: Uuid,
+    /// The revision pending in the stage.
+    pub revision: Uuid,
+    /// The item's current revision when the stage first edited it; `None`
+    /// when that revision is gone.
+    pub base: Option<Uuid>,
+    /// When the stage first edited it.
+    pub staged_at: i64,
+    /// The pending revision's title, for the conflict label.
+    pub title: String,
+}
+
+/// The current revision of a Live item the stage has a pending revision of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveCurrent {
+    /// The item.
+    pub item: Uuid,
+    /// Its current revision.
+    pub revision: Option<Uuid>,
+}
+
 /// What Live (the publish target) holds that the plan needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveState {
@@ -186,13 +220,18 @@ pub struct LiveState {
     pub menu_links: Vec<LiveMenuLink>,
     /// Config entities.
     pub config: Vec<LiveConfig>,
+    /// The current revision of each Live item the stage has a pending
+    /// revision of (B441).
+    #[serde(default)]
+    pub current: Vec<LiveCurrent>,
 }
 
 /// One thing another stage holds of an entity this stage also touches.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OtherTouch {
-    /// A copy of, or a deletion of, the logical item `group`.
+    /// A copy of, a deletion of, or a pending revision of (B441) the logical
+    /// item `group`.
     ItemGroup {
         /// The `item_group_id`.
         group: Uuid,
@@ -243,6 +282,9 @@ pub struct PublishSnapshot {
     pub live: LiveState,
     /// What other stages hold of the same entities.
     pub other_stages: Vec<OtherStageTouch>,
+    /// The stage's pending revisions of existing items (B441).
+    #[serde(default)]
+    pub revisions: Vec<PendingRevision>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -305,6 +347,14 @@ pub enum PublishStep {
         /// `stage_deletion.entity_id`.
         entity_id: String,
     },
+    /// Make the stage's pending revision of a Live item its current revision,
+    /// on the same item id, and drop the stage's pointer to it (B441).
+    PublishRevision {
+        /// The item.
+        item: Uuid,
+        /// The revision that becomes current.
+        revision: Uuid,
+    },
 }
 
 impl PublishStep {
@@ -313,7 +363,9 @@ impl PublishStep {
         match self {
             PublishStep::PublishConfig { .. } => PublishPhase::ConfigTypes,
             PublishStep::PublishCategory { .. } => PublishPhase::Categories,
-            PublishStep::MoveItem { .. } | PublishStep::DeleteItem { .. } => PublishPhase::Items,
+            PublishStep::MoveItem { .. }
+            | PublishStep::DeleteItem { .. }
+            | PublishStep::PublishRevision { .. } => PublishPhase::Items,
             PublishStep::DeleteAlias { .. }
             | PublishStep::DeleteMenuLink { .. }
             | PublishStep::MoveAlias { .. }
@@ -414,6 +466,10 @@ pub fn detect_conflicts(snapshot: &PublishSnapshot) -> Vec<ConflictInfo> {
     conflicts.extend(alias_cross_stage(snapshot, &index));
     conflicts.extend(item_cross_stage(snapshot, &index));
     conflicts.extend(item_live_modified(snapshot, &index));
+    conflicts.extend(revision_cross_stage(snapshot, &index));
+    conflicts.extend(revision_live_modified(snapshot, &index));
+    conflicts.extend(staged_copies(snapshot, &index));
+    conflicts.extend(revision_missing(snapshot, &index));
     conflicts
 }
 
@@ -427,6 +483,8 @@ struct SnapshotIndex<'a> {
     live_groups: HashMap<Uuid, Vec<&'a LiveItem>>,
     /// The newest Live revision of each config entity.
     live_config: HashMap<(&'a str, &'a str), i64>,
+    /// The current revision of each Live item with a pending revision.
+    live_current: HashMap<Uuid, Option<Uuid>>,
 }
 
 impl<'a> SnapshotIndex<'a> {
@@ -454,6 +512,12 @@ impl<'a> SnapshotIndex<'a> {
             live_items: snapshot.live.items.iter().map(|l| (l.id, l)).collect(),
             live_groups,
             live_config,
+            live_current: snapshot
+                .live
+                .current
+                .iter()
+                .map(|c| (c.item, c.revision))
+                .collect(),
         }
     }
 
@@ -628,6 +692,102 @@ fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<
         .collect()
 }
 
+/// A conflict on item `id` labelled with `title` when it has one.
+fn labelled(id: Uuid, title: &str, conflict_type: ConflictType) -> ConflictInfo {
+    let conflict = ConflictInfo::new(ITEM, id.to_string(), conflict_type);
+    if title.is_empty() {
+        conflict
+    } else {
+        conflict.with_label(title)
+    }
+}
+
+/// Pending revisions of items another stage also touches (a pending
+/// revision, a copy or a deletion of the same logical item).
+fn revision_cross_stage(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
+    snapshot
+        .revisions
+        .iter()
+        .filter_map(|r| {
+            let other_stages = index.other_stages_touching(&OtherTouch::ItemGroup { group: r.group });
+            (!other_stages.is_empty()).then(|| item_conflict(r.item, &r.title, other_stages))
+        })
+        .collect()
+}
+
+/// Pending revisions whose item's current revision on Live is not the one
+/// the stage started from: Live was saved after the stage's first edit.
+/// Decided by revision ids, not by times; the times are for the report.
+fn revision_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
+    snapshot
+        .revisions
+        .iter()
+        .filter_map(|r| {
+            let current = index.live_current.get(&r.item)?;
+            (*current != r.base).then(|| {
+                let live_changed = index.live_items.get(&r.item).map_or(0, |l| l.changed);
+                labelled(
+                    r.item,
+                    &r.title,
+                    ConflictType::LiveModified {
+                        staged_at: r.staged_at,
+                        live_changed,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+/// Pending revisions of items not on Live (gone, or never there): nothing to
+/// make current, so each is held and reported.
+fn revision_missing(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
+    snapshot
+        .revisions
+        .iter()
+        .filter(|r| !index.live_items.contains_key(&r.item))
+        .map(|r| {
+            labelled(
+                r.item,
+                &r.title,
+                ConflictType::MissingTarget {
+                    target: format!("/item/{}", r.item),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The Live item a staged item is a copy of: a Live row of its logical item
+/// that is not itself. A stage change to a Live item is a pending revision
+/// (B441); a copy is malformed and never moves.
+fn copy_of<'a>(index: &SnapshotIndex<'a>, staged: &StagedItem) -> Option<&'a LiveItem> {
+    index
+        .live_groups
+        .get(&staged.group)?
+        .iter()
+        .copied()
+        .filter(|l| l.id != staged.id)
+        .min_by_key(|l| l.id)
+}
+
+/// Staged items that are copies of Live items: each reported, and held
+/// whatever the resolution.
+fn staged_copies(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|s| {
+            let live = copy_of(index, s)?;
+            Some(labelled(
+                s.id,
+                &s.title,
+                ConflictType::StagedCopy { live_item: live.id },
+            ))
+        })
+        .collect()
+}
+
 // ── Resolution ──────────────────────────────────────────────────────────────
 
 /// The conflicted entities the resolution skips, as `(entity_type, entity_id)`.
@@ -683,7 +843,7 @@ pub fn item_paths(id: Uuid) -> [String; 4] {
 /// The items phase, and what it leaves on Live.
 #[derive(Debug, Clone, Default)]
 struct ItemsPlan {
-    /// MoveItem steps, then DeleteItem steps.
+    /// MoveItem steps, then PublishRevision steps, then DeleteItem steps.
     steps: Vec<PublishStep>,
     /// Staged items moved to Live.
     moved: BTreeSet<Uuid>,
@@ -691,12 +851,17 @@ struct ItemsPlan {
     deleted: BTreeSet<Uuid>,
 }
 
-/// Move every staged item and delete every item the stage deletes, except
-/// skipped ones.
+/// Move every staged item, publish every pending revision and delete every
+/// item the stage deletes, except skipped ones. A staged copy of a Live item
+/// is refused: it never moves, whatever the resolution, and is reported
+/// ([`ConflictType::StagedCopy`]). A pending revision publishes only onto an
+/// item on Live that this plan does not delete.
 fn plan_items(snapshot: &PublishSnapshot, skipped: &BTreeSet<(String, String)>) -> ItemsPlan {
+    let index = SnapshotIndex::of(snapshot);
     let moved: BTreeSet<Uuid> = snapshot
         .items
         .iter()
+        .filter(|i| copy_of(&index, i).is_none())
         .map(|i| i.id)
         .filter(|id| !item_skipped(skipped, *id))
         .collect();
@@ -705,9 +870,24 @@ fn plan_items(snapshot: &PublishSnapshot, skipped: &BTreeSet<(String, String)>) 
         .map(|(id, _)| id)
         .filter(|id| !item_skipped(skipped, *id))
         .collect();
+    let revisions: BTreeMap<Uuid, Uuid> = snapshot
+        .revisions
+        .iter()
+        .filter(|r| !item_skipped(skipped, r.item))
+        .filter(|r| index.live_items.contains_key(&r.item) && !deleted.contains(&r.item))
+        .map(|r| (r.item, r.revision))
+        .collect();
     let steps = moved
         .iter()
         .map(|id| PublishStep::MoveItem { id: *id })
+        .chain(
+            revisions
+                .iter()
+                .map(|(item, revision)| PublishStep::PublishRevision {
+                    item: *item,
+                    revision: *revision,
+                }),
+        )
         .chain(deleted.iter().map(|id| PublishStep::DeleteItem { id: *id }))
         .collect();
     ItemsPlan {

@@ -596,7 +596,7 @@ fn the_admin_content_list_in_the_stage_shows_its_version() {
             )
             .await
             .unwrap();
-        let path = format!("/admin/content?title={marker}");
+        let path = format!("/admin/content?q={marker}");
         let (_, live) = get(app, &path, &cookies).await;
         assert!(live.contains(&format!("b441 list live {marker}")), "{live}");
         switch(app, &cookies, Some(s)).await;

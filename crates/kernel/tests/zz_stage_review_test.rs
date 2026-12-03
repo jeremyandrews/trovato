@@ -3,9 +3,9 @@
 //! (B429), through `StageService`, the JSON API and the `trovato stage` CLI.
 //!
 //! One seeded stage holds one of everything a review shows: a new item with
-//! a staged alias and menu link, a copy of a Live item edited on Live after
-//! it was staged (live modified), a copy of a Live item another stage also
-//! has a copy of (cross stage), a staged alias to an item on another stage
+//! a staged alias and menu link, a stage revision of a Live item edited on
+//! Live after it was staged (live modified), a stage revision of a Live item
+//! another stage also has a revision of (cross stage), a staged alias to an item on another stage
 //! (missing target), and a deletion of a Live item with a Live alias and a
 //! Live menu link to it.
 //!
@@ -47,10 +47,13 @@ struct Seed {
     new_alias: Uuid,
     new_link: Uuid,
     live1: Uuid,
-    copy1: Uuid,
+    /// The stage's pending revision of `live1`.
+    pending1: Uuid,
     live2: Uuid,
-    copy2: Uuid,
-    other_copy2: Uuid,
+    /// The stage's pending revision of `live2`.
+    pending2: Uuid,
+    /// The other stage's pending revision of `live2`.
+    other_pending2: Uuid,
     other_item: Uuid,
     held_alias: Uuid,
     held_alias_path: String,
@@ -66,10 +69,7 @@ impl Seed {
         vec![
             self.new_item,
             self.live1,
-            self.copy1,
             self.live2,
-            self.copy2,
-            self.other_copy2,
             self.other_item,
             self.doomed,
         ]
@@ -142,6 +142,66 @@ async fn add_revision(pool: &PgPool, item: Uuid, author: Uuid, title: &str, at: 
         .await
         .expect("set current revision");
     revision
+}
+
+/// A pending revision of `item` in `stage`, made at `at`, based on the
+/// item's current revision then: the item row is not touched.
+async fn add_pending(
+    pool: &PgPool,
+    stage: Uuid,
+    item: Uuid,
+    author: Uuid,
+    title: &str,
+    at: i64,
+) -> Uuid {
+    let revision = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, stage_id) \
+         VALUES ($1, $2, $3, $4, 1, '{}', $5, $6)",
+    )
+    .bind(revision)
+    .bind(item)
+    .bind(author)
+    .bind(title)
+    .bind(at)
+    .bind(stage)
+    .execute(pool)
+    .await
+    .expect("create pending revision");
+    sqlx::query(
+        "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, base_revision_id, staged_by, staged_at) \
+         SELECT $1, id, $2, current_revision_id, $3, $4 FROM item WHERE id = $5",
+    )
+    .bind(stage)
+    .bind(revision)
+    .bind(author)
+    .bind(at)
+    .bind(item)
+    .execute(pool)
+    .await
+    .expect("point the stage at its revision");
+    revision
+}
+
+/// The stage's pending revision of `item`, if it still has one.
+async fn pending_of(pool: &PgPool, stage: Uuid, item: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT revision_id FROM stage_item_revision WHERE stage_id = $1 AND item_id = $2",
+    )
+    .bind(stage)
+    .bind(item)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// The item's current (Live) revision.
+async fn current_of(pool: &PgPool, item: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+        .bind(item)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 async fn insert_alias(pool: &PgPool, stage: Uuid, source: &str, alias: &str) -> Uuid {
@@ -226,20 +286,19 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
         now - 1000,
     )
     .await;
-    let (copy1, r) = insert_item(
+    let pending1 = add_pending(
         pool,
         stage.id,
+        live1,
         author,
         "B429 live one staged",
-        Some(live1),
         now - 500,
     )
     .await;
-    revisions.insert(copy1, r);
     let r = add_revision(pool, live1, author, "B429 live one", now - 100).await;
     revisions.insert(live1, r);
 
-    // Cross stage: another stage has a copy of the same item.
+    // Cross stage: another stage has a revision of the same item.
     let (live2, r) = insert_item(
         pool,
         LIVE_STAGE_ID,
@@ -250,26 +309,24 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     )
     .await;
     revisions.insert(live2, r);
-    let (copy2, r) = insert_item(
+    let pending2 = add_pending(
         pool,
         stage.id,
+        live2,
         author,
         "B429 live two staged",
-        Some(live2),
         now - 500,
     )
     .await;
-    revisions.insert(copy2, r);
-    let (other_copy2, r) = insert_item(
+    let other_pending2 = add_pending(
         pool,
         other.id,
+        live2,
         author,
         "B429 live two elsewhere",
-        Some(live2),
         now - 500,
     )
     .await;
-    revisions.insert(other_copy2, r);
 
     // Missing target: a staged alias to an item on the other stage.
     let (other_item, r) =
@@ -319,10 +376,10 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
         new_alias,
         new_link,
         live1,
-        copy1,
+        pending1,
         live2,
-        copy2,
-        other_copy2,
+        pending2,
+        other_pending2,
         other_item,
         held_alias,
         held_alias_path,
@@ -401,13 +458,23 @@ async fn rows_of(pool: &PgPool, seed: &Seed) -> String {
     .fetch_all(pool)
     .await
     .unwrap();
+    let pending: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT stage_id, item_id, revision_id FROM stage_item_revision \
+         WHERE stage_id = ANY($1) ORDER BY 1, 2",
+    )
+    .bind(vec![seed.stage, seed.other])
+    .fetch_all(pool)
+    .await
+    .unwrap();
     let publishes: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish WHERE stage_id = $1")
             .bind(seed.stage)
             .fetch_one(pool)
             .await
             .unwrap();
-    format!("{items:?}\n{aliases:?}\n{links:?}\n{deletions:?}\npublishes {publishes}")
+    format!(
+        "{items:?}\n{aliases:?}\n{links:?}\n{deletions:?}\n{pending:?}\npublishes {publishes}"
+    )
 }
 
 async fn stage_of(pool: &PgPool, table: &str, id: Uuid) -> Option<Uuid> {
@@ -470,13 +537,13 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
             Some(seed.author_name.as_str())
         );
         assert!(item(seed.new_item).staged_at.is_some());
-        assert_eq!(item(seed.copy1).change, ItemChange::Changed);
+        assert_eq!(item(seed.live1).change, ItemChange::Changed);
         assert_eq!(
-            item(seed.copy1).live_revision_id,
+            item(seed.live1).live_revision_id,
             Some(seed.revisions[&seed.live1]),
             "a changed item names the Live revision it replaces"
         );
-        assert_eq!(item(seed.copy2).change, ItemChange::Changed);
+        assert_eq!(item(seed.live2).change, ItemChange::Changed);
         assert_eq!(item(seed.doomed).change, ItemChange::Deleted);
         assert_eq!(item(seed.doomed).title, "B429 doomed");
         assert_eq!(review.items.len(), 4, "{:#?}", review.items);
@@ -519,7 +586,7 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
                 .find(|c| c.entity_key == key)
                 .unwrap_or_else(|| panic!("conflict {key}: {:#?}", review.conflicts))
         };
-        let live_modified = conflict(&format!("item:{}", seed.copy1));
+        let live_modified = conflict(&format!("item:{}", seed.live1));
         assert_eq!(live_modified.code, ConflictCode::LiveModified);
         assert_eq!(
             live_modified.live_changed_by.as_deref(),
@@ -533,7 +600,7 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
         );
         assert!(!live_modified.skip_keeps.is_empty());
 
-        let cross = conflict(&format!("item:{}", seed.copy2));
+        let cross = conflict(&format!("item:{}", seed.live2));
         assert_eq!(cross.code, ConflictCode::CrossStage);
         assert_eq!(
             cross.other_stage.as_deref(),
@@ -552,11 +619,11 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
             "{held:?}"
         );
         assert!(
-            held.contains(&format!("item:{}", seed.copy1).as_str()),
+            held.contains(&format!("revision:{}", seed.live1).as_str()),
             "{held:?}"
         );
         assert!(
-            held.contains(&format!("item:{}", seed.copy2).as_str()),
+            held.contains(&format!("revision:{}", seed.live2).as_str()),
             "{held:?}"
         );
         assert!(review.held_back.iter().all(|h| !h.detail.is_empty()));
@@ -580,7 +647,7 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
             .review(
                 seed.stage,
                 &operator(),
-                &resolution_from(&[format!("item:{}", seed.copy1)], false),
+                &resolution_from(&[format!("item:{}", seed.live1)], false),
             )
             .await
             .expect("review with an overwrite");
@@ -599,7 +666,7 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
         let cross = hidden
             .conflicts
             .iter()
-            .find(|c| c.entity_key == format!("item:{}", seed.copy2))
+            .find(|c| c.entity_key == format!("item:{}", seed.live2))
             .unwrap();
         assert_eq!(cross.other_stage.as_deref(), Some("another stage"));
         assert!(!hidden.conflicts.iter().any(|c| {
@@ -688,7 +755,7 @@ fn a_conflict_with_no_explicit_choice_is_skipped() {
 
         // Only the cross stage item is named, and it is overwritten.
         let mut map = HashMap::new();
-        map.insert(format!("item:{}", seed.copy2), Resolution::Overwrite);
+        map.insert(format!("item:{}", seed.live2), Resolution::Overwrite);
         let resolution = ConflictResolution::PerEntity(map);
         let review = app
             .stage()
@@ -703,9 +770,9 @@ fn a_conflict_with_no_explicit_choice_is_skipped() {
         assert!(outcome.result.success, "{:?}", outcome.result.error_message);
 
         assert_eq!(
-            stage_of(&app.db, "item", seed.copy1).await,
-            Some(seed.stage),
-            "the unnamed live modified conflict is skipped: the copy stays staged"
+            pending_of(&app.db, seed.stage, seed.live1).await,
+            Some(seed.pending1),
+            "the unnamed live modified conflict is skipped: the revision stays staged"
         );
         let live_title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
             .bind(seed.live1)
@@ -714,10 +781,11 @@ fn a_conflict_with_no_explicit_choice_is_skipped() {
             .unwrap();
         assert_eq!(live_title, "B429 live one", "Live keeps its edit");
         assert_eq!(
-            stage_of(&app.db, "item", seed.copy2).await,
-            Some(LIVE_STAGE_ID),
+            current_of(&app.db, seed.live2).await,
+            Some(seed.pending2),
             "the named Overwrite publishes"
         );
+        assert_eq!(pending_of(&app.db, seed.stage, seed.live2).await, None);
         assert_eq!(
             stage_of(&app.db, "item", seed.new_item).await,
             Some(LIVE_STAGE_ID),
@@ -741,12 +809,12 @@ fn a_conflict_with_no_explicit_choice_is_skipped() {
             .await
             .expect("publish");
         assert_eq!(
-            stage_of(&app.db, "item", seed2.copy1).await,
-            Some(seed2.stage)
+            pending_of(&app.db, seed2.stage, seed2.live1).await,
+            Some(seed2.pending1)
         );
         assert_eq!(
-            stage_of(&app.db, "item", seed2.copy2).await,
-            Some(seed2.stage)
+            pending_of(&app.db, seed2.stage, seed2.live2).await,
+            Some(seed2.pending2)
         );
         assert_eq!(
             stage_of(&app.db, "item", seed2.new_item).await,
@@ -765,7 +833,7 @@ fn a_publish_writes_one_record_with_each_items_live_revisions() {
     run_test(async {
         let app = shared_app().await;
         let seed = seed(&app.db, "b429pr").await;
-        let resolution = resolution_from(&[format!("item:{}", seed.copy1)], false);
+        let resolution = resolution_from(&[format!("item:{}", seed.live1)], false);
         let review = app
             .stage()
             .review(seed.stage, &operator(), &resolution)
@@ -808,13 +876,10 @@ fn a_publish_writes_one_record_with_each_items_live_revisions() {
         );
         // Overwritten: the Live revision it replaced, then the staged one.
         assert_eq!(
-            entry(seed.copy1).live_revision_before,
+            entry(seed.live1).live_revision_before,
             Some(seed.revisions[&seed.live1])
         );
-        assert_eq!(
-            entry(seed.copy1).live_revision_after,
-            Some(seed.revisions[&seed.copy1])
-        );
+        assert_eq!(entry(seed.live1).live_revision_after, Some(seed.pending1));
         // Deleted: nothing after.
         assert_eq!(
             entry(seed.doomed).live_revision_before,
@@ -822,7 +887,7 @@ fn a_publish_writes_one_record_with_each_items_live_revisions() {
         );
         assert_eq!(entry(seed.doomed).live_revision_after, None);
         // Skipped by default: not changed, so not recorded.
-        assert!(!record.items.iter().any(|i| i.item_id == seed.copy2));
+        assert!(!record.items.iter().any(|i| i.item_id == seed.live2));
         assert_eq!(record.items.len(), 3, "{:#?}", record.items);
 
         cleanup(&app.db, &seed).await;
@@ -873,8 +938,8 @@ fn discarding_a_staged_item_removes_it_and_its_staged_references_only() {
 
             // The rest of the stage is untouched.
             assert_eq!(
-                stage_of(&app.db, "item", seed.copy1).await,
-                Some(seed.stage)
+                pending_of(&app.db, seed.stage, seed.live1).await,
+                Some(seed.pending1)
             );
             let review = app
                 .stage()
@@ -1220,10 +1285,10 @@ fn the_cli_reviews_publishes_and_discards() {
         );
 
         // Publish with one Overwrite.
-        let copy1 = format!("item:{}", seed.copy1);
+        let overwrite = format!("item:{}", seed.live1);
         let ran = trovato(
             &url,
-            &["stage", "review", &machine, "--json", "--overwrite", &copy1],
+            &["stage", "review", &machine, "--json", "--overwrite", &overwrite],
         )
         .await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
@@ -1238,22 +1303,19 @@ fn the_cli_reviews_publishes_and_discards() {
                 "--fingerprint",
                 &fingerprint,
                 "--overwrite",
-                &copy1,
+                &overwrite,
             ],
         )
         .await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
-        assert_eq!(
-            stage_of(db.pool(), "item", seed.copy1).await,
-            Some(LIVE_STAGE_ID)
-        );
+        assert_eq!(current_of(db.pool(), seed.live1).await, Some(seed.pending1));
         assert_eq!(
             stage_of(db.pool(), "item", seed.new_item).await,
             Some(LIVE_STAGE_ID)
         );
         assert_eq!(
-            stage_of(db.pool(), "item", seed.copy2).await,
-            Some(seed.stage),
+            pending_of(db.pool(), seed.stage, seed.live2).await,
+            Some(seed.pending2),
             "the cross stage conflict was not named: skipped"
         );
         let records: i64 =
@@ -1265,7 +1327,7 @@ fn the_cli_reviews_publishes_and_discards() {
         assert_eq!(records, 1);
         let _ = seed.other;
         let _ = seed.live2;
-        let _ = seed.other_copy2;
+        let _ = seed.other_pending2;
         let _ = seed.other_item;
     });
 }

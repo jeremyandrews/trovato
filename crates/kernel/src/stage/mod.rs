@@ -27,6 +27,9 @@
 //!   recorded its deletion).
 //! - **Missing targets**: a staged alias or menu link whose item will not be
 //!   on Live; it stays on the stage whatever the resolution.
+//! - **Staged copies**: a staged item that copies a Live item, which a stage
+//!   no longer makes (B441: a change to a Live item is a pending revision of
+//!   it, published by `PublishRevision`); it is never published.
 //!
 //! The publisher resolves them with Skip (the entity and what depends on it
 //! stay where they are), Overwrite (publish it; the last publish wins) or
@@ -110,6 +113,15 @@ pub enum ConflictType {
         /// The path it points at.
         target: String,
     },
+    /// A staged item that is a copy of a Live item (a second row of its
+    /// `item_group_id`), the representation stages used before B441. A
+    /// change to a Live item is a pending revision of it now, so a copy is
+    /// never published, whatever the resolution; the B441 migration
+    /// (`stage_retire_item_copies`) converts one.
+    StagedCopy {
+        /// The Live item it copies.
+        live_item: Uuid,
+    },
 }
 
 impl std::fmt::Display for ConflictType {
@@ -132,6 +144,12 @@ impl std::fmt::Display for ConflictType {
                 write!(
                     f,
                     "points at {target}, which will not be on live; held on the stage"
+                )
+            }
+            ConflictType::StagedCopy { live_item } => {
+                write!(
+                    f,
+                    "a copy of live item {live_item}; a stage change to a live item is a revision of it, so the copy is held on the stage"
                 )
             }
         }
@@ -511,7 +529,8 @@ impl StageService {
     }
 
     /// Check if a stage has any pending changes: anything a publish would
-    /// carry (an item, config, a URL alias, a menu link, or a deletion).
+    /// carry (an item, a pending revision, config, a URL alias, a menu link,
+    /// or a deletion).
     pub async fn has_changes(&self, stage_id: Uuid) -> Result<bool> {
         Ok(self
             .stages_with_changes(&[stage_id])
@@ -539,7 +558,8 @@ impl StageService {
              OR EXISTS (SELECT 1 FROM config_stage_association WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM url_alias WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM menu_link WHERE stage_id = s.id) \
-             OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id)",
+             OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM stage_item_revision WHERE stage_id = s.id)",
         )
         .bind(&ids)
         .fetch_all(&self.pool)

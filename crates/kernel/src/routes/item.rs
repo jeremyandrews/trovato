@@ -495,9 +495,12 @@ async fn view_item(
     Query(query): Query<ViewItemQuery>,
 ) -> Result<Html<String>, AppError> {
     let user = get_user_context(&session, &state).await;
+    // The session's stage, for a holder of `use stages`: its pending
+    // revision of the item is what the page shows (B441).
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
 
     // Load item with view tap invocation
-    let (mut item, render_outputs) = match state.items().load_for_view(id, &user).await {
+    let (mut item, render_outputs) = match state.items().load_for_view_in(id, &user, stage).await {
         Ok(Some(data)) => data,
         Ok(None) => {
             return Err(AppError::with_status(
@@ -1904,10 +1907,12 @@ async fn edit_item_form(
     Path(id): Path<Uuid>,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
+    // In a stage the form edits the stage's version of the item (B441).
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
 
     let item = state
         .items()
-        .load(id)
+        .load_in_stage(id, stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
@@ -1960,13 +1965,23 @@ async fn update_item(
     request: ItemSubmission,
 ) -> Result<Response, AppError> {
     let user = get_user_context(&session, &state).await;
+    // A save in a stage is a revision of the item pending in that stage
+    // (B441), built over the stage's version of it.
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
+    let row_stage = state
+        .items()
+        .load(id)
+        .await
+        .ok()
+        .flatten()
+        .map(|i| i.stage_id);
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is.
     let (fields, form_state) = if request.posted.is_some() {
         let stored = state
             .items()
-            .load(id)
+            .load_in_stage(id, stage)
             .await
             .map_err(|e| AppError::internal_ctx(e, "load item"))?
             .ok_or_else(|| AppError::not_found_id("item", id))?;
@@ -1996,7 +2011,7 @@ async fn update_item(
         // item or type, or a user who may not edit it, is the service's 404 or
         // 403 to give, before anything about the body is said.
         if request.fields.is_some()
-            && let Ok(Some(stored)) = state.items().load(id).await
+            && let Ok(Some(stored)) = state.items().load_in_stage(id, stage).await
             && let Some(content_type) = state.content_types().get(&stored.item_type)
             && state
                 .items()
@@ -2032,17 +2047,32 @@ async fn update_item(
         return Err(refusal);
     }
 
+    let moves = input.stage_id.is_some();
     match state
         .items()
-        .update_moderated(id, input, request.moderation_state.as_deref(), &user)
+        .update_moderated_in(
+            id,
+            input,
+            request.moderation_state.as_deref(),
+            stage,
+            &user,
+        )
         .await
     {
         Ok(Some(item)) => {
             release_edit_lock(&state, &user, id).await;
+            // A stage revision's item carries the stage, so the alias and a
+            // new menu link are written on the stage, never on Live.
+            let staged_revision = stage.is_some()
+                && !moves
+                && row_stage.is_some_and(|row| Some(row) != stage)
+                && Some(item.stage_id) == stage;
             super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), false)
                 .await;
 
-            if let Some(mode) = request.comment_mode.as_deref() {
+            // The comment setting is on the item row, not revisioned: a stage
+            // edit of a Live item leaves it as it is.
+            if let Some(mode) = request.comment_mode.as_deref().filter(|_| !staged_revision) {
                 state
                     .items()
                     .set_comment_mode(item.id, mode, &user)
@@ -3014,9 +3044,10 @@ async fn get_item_api(
     // item-level access (absent ⇒ 404) and drops fields this viewer may not see.
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
+    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
     let item = state
         .items()
-        .load_for_view_filtered(id, &user, "view")
+        .load_for_view_filtered_in(id, &user, "view", stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
