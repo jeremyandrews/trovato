@@ -1,5 +1,6 @@
 //! HTTP route handlers.
 
+pub mod account;
 pub mod admin;
 pub mod admin_access_rules;
 pub mod admin_ai_assistant;

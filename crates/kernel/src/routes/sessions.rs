@@ -431,13 +431,33 @@ async fn admin_revoke_session(
     }
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/sessions",
+        param: super::account::Param::Any,
+        methods: || get(sessions_page),
+    },
+    super::account::AccountRoute {
+        path: "/user/sessions/{device_id}/rename",
+        param: super::account::Param::Any,
+        methods: || post(rename_session),
+    },
+    super::account::AccountRoute {
+        path: "/user/sessions/{device_id}/revoke",
+        param: super::account::Param::Any,
+        methods: || post(revoke_session),
+    },
+    super::account::AccountRoute {
+        path: "/user/sessions/revoke-others",
+        param: super::account::Param::Any,
+        methods: || post(revoke_other_sessions),
+    },
+];
+
 /// The session-management router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/user/sessions", get(sessions_page))
-        .route("/user/sessions/{device_id}/rename", post(rename_session))
-        .route("/user/sessions/{device_id}/revoke", post(revoke_session))
-        .route("/user/sessions/revoke-others", post(revoke_other_sessions))
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .route("/admin/users/{user_id}/sessions", get(admin_sessions_page))
         .route(
             "/admin/users/{user_id}/sessions/{device_id}/revoke",

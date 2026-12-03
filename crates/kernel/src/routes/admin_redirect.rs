@@ -685,7 +685,9 @@ async fn api_create_redirect(
             &input.language,
         )
         .await
-        .map_err(|e| AppError::with_status(StatusCode::BAD_REQUEST, e.to_string()))?;
+        // `{e:#}`: the service wraps the reason (a kernel path, a loop) in
+        // its own context, which alone says only that the write failed.
+        .map_err(|e| AppError::with_status(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
     Ok((StatusCode::CREATED, Json(redirect.into())))
 }
@@ -710,7 +712,9 @@ async fn api_update_redirect(
             &input.language,
         )
         .await
-        .map_err(|e| AppError::with_status(StatusCode::BAD_REQUEST, e.to_string()))?
+        // `{e:#}`: the service wraps the reason (a kernel path, a loop) in
+        // its own context, which alone says only that the write failed.
+        .map_err(|e| AppError::with_status(StatusCode::BAD_REQUEST, format!("{e:#}")))?
         .ok_or_else(|| AppError::not_found_id("redirect", id.to_string()))?;
 
     Ok(Json(redirect.into()))
