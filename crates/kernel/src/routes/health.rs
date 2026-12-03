@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(connections.len(), 1);
         tokio::time::timeout(Duration::from_secs(10), listener.inner.accept())
             .await
-            .expect("the second connection left the backlog")
+            .unwrap()
             .unwrap();
 
         connections.close();
