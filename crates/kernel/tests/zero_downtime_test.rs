@@ -1976,7 +1976,7 @@ async fn a_probe_accepted_before_the_hand_over_is_answered() {
     );
 
     // The full server gets the socket, and what arrives next.
-    let listener = handed_over.await.unwrap().unwrap();
+    let listener = within(handed_over).await.unwrap().unwrap();
     let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "full" }));
     let full = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut next = TcpStream::connect(addr).await.unwrap();
@@ -1988,72 +1988,119 @@ async fn a_probe_accepted_before_the_hand_over_is_answered() {
     full.abort();
 }
 
+/// `future`, or a failure after 10 s: a stalled hand-over fails the test
+/// rather than hanging it.
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("stalled for 10 s")
+}
+
 /// Read from `stream` until `needle` has arrived.
 async fn read_until(stream: &mut TcpStream, needle: &str) {
     let mut seen = Vec::new();
     let mut chunk = [0u8; 1024];
     while !String::from_utf8_lossy(&seen).contains(needle) {
-        let n = stream.read(&mut chunk).await.unwrap();
+        let n = within(stream.read(&mut chunk)).await.unwrap();
         assert!(n > 0, "closed before {needle:?}: {seen:?}");
         seen.extend_from_slice(&chunk[..n]);
     }
 }
 
-/// The hand-over stays bounded with the probe server's own connections: one
-/// idle between requests on a kept-alive connection is closed at once, and
-/// one that never sends a request is closed after the bound, not waited for.
+/// A probe server on a port of its own, and its address.
+fn waiting_server() -> (trovato_kernel::routes::health::WaitingServer, String) {
+    let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap().to_string();
+    let waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
+    (waiting, addr)
+}
+
+/// A connection that has had one probe answered and is kept alive.
+async fn kept_alive(addr: &str) -> TcpStream {
+    let mut stream = within(TcpStream::connect(addr)).await.unwrap();
+    let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    stream.write_all(probe.as_bytes()).await.unwrap();
+    read_until(&mut stream, "alive").await;
+    stream
+}
+
+/// Whether the server has closed `stream` (within 10 s).
+async fn closed(stream: &mut TcpStream) -> bool {
+    let mut rest = Vec::new();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// The hand-over does not wait on the probe server's own connections: one
+/// idle between requests on a kept-alive connection is closed at once, one
+/// that never sends a request is closed at the bound, and meanwhile the full
+/// server already answers what arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hand_over_closes_idle_and_silent_probe_connections() {
-    async fn waiting_server() -> (trovato_kernel::routes::health::WaitingServer, String) {
-        let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
-        std_listener.set_nonblocking(true).unwrap();
-        let addr = std_listener.local_addr().unwrap().to_string();
-        let waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
-        (waiting, addr)
-    }
-    async fn kept_alive(addr: &str) -> TcpStream {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\n\r\n");
-        stream.write_all(probe.as_bytes()).await.unwrap();
-        read_until(&mut stream, "alive").await;
-        stream
-    }
-    async fn closed(stream: &mut TcpStream) -> bool {
-        let mut rest = Vec::new();
-        matches!(
-            tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await,
-            Ok(Ok(0) | Err(_))
-        )
-    }
-
-    // Only an idle kept-alive connection: closed, and no wait for the bound.
-    let (waiting, addr) = waiting_server().await;
+    let (waiting, addr) = waiting_server();
     let mut idle = kept_alive(&addr).await;
+    // Accepted: the connection behind it in the backlog has been answered.
+    let mut silent = within(TcpStream::connect(&addr)).await.unwrap();
+    drop(kept_alive(&addr).await);
+
     let started = Instant::now();
-    waiting.hand_over().await.unwrap();
+    let listener = within(waiting.hand_over()).await.unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "an idle connection held the hand-over for {:?}",
+        "the waiting server's connections held the hand-over for {:?}",
         started.elapsed()
     );
     assert!(closed(&mut idle).await, "the idle connection stayed open");
 
-    // A connection that never sends: accepted (the one after it has been
-    // answered), then closed once the bound has passed.
-    let (waiting, addr) = waiting_server().await;
-    let mut silent = TcpStream::connect(&addr).await.unwrap();
-    drop(kept_alive(&addr).await);
-    let started = Instant::now();
-    waiting.hand_over().await.unwrap();
-    let took = started.elapsed();
+    // The full server answers while the silent connection is still open.
+    let app = axum::Router::new().route("/health/live", axum::routing::get(|| async { "full" }));
+    let full = tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut next = within(TcpStream::connect(&addr)).await.unwrap();
+    let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let response = exchange(&mut next, &probe).await;
     assert!(
-        took >= Duration::from_secs(2) && took < Duration::from_secs(10),
-        "{took:?}"
+        response.as_deref().is_some_and(|r| r.ends_with("full")),
+        "{response:?}"
     );
+    let mut nothing = [0u8; 1];
+    assert!(
+        matches!(silent.try_read(&mut nothing), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the silent connection was closed before the full server answered: {:?}",
+        silent.try_read(&mut nothing)
+    );
+
     assert!(
         closed(&mut silent).await,
         "the silent connection stayed open"
     );
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "the silent connection was closed before the bound: {:?}",
+        started.elapsed()
+    );
+    full.abort();
+}
+
+/// A waiting server dropped without a hand-over (the build after the schema
+/// wait failed) closes its connections and releases the port.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_waiting_server_releases_its_port() {
+    let (waiting, addr) = waiting_server();
+    let mut accepted = kept_alive(&addr).await;
+    drop(waiting);
+    assert!(
+        closed(&mut accepted).await,
+        "an accepted connection stayed open"
+    );
+    within(async {
+        while TcpStream::connect(&addr).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 /// SIGTERM while a `MIGRATE_ON_START=false` server builds its application

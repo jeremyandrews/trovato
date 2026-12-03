@@ -279,23 +279,30 @@ pub fn waiting_router() -> Router {
         .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
 }
 
-/// How long a hand-over waits for the connections the waiting server has
-/// accepted before it closes what is left of them.
+/// How long the waiting server's accepted connections get, from the start of
+/// the hand-over, before what is left of them is closed.
 const HAND_OVER_BOUND: Duration = Duration::from_secs(2);
 
 /// The socket `serve` binds while it waits for its schema
 /// (`MIGRATE_ON_START=false`), and the probe-only server answering on it.
+///
+/// Dropped without [`hand_over`](Self::hand_over), it stops serving, closes
+/// its connections and releases the port.
 pub struct WaitingServer {
-    listener: std::net::TcpListener,
+    /// `None` only once handed over.
+    listener: Option<std::net::TcpListener>,
     /// Cancelled when the hand-over starts: accept nothing more, close idle
     /// kept-alive connections, answer the rest with `Connection: close`.
     stop: CancellationToken,
-    /// Cancelled when the hand-over has waited [`HAND_OVER_BOUND`]: every
+    /// Cancelled once the connections have had [`HAND_OVER_BOUND`]: every
     /// connection still open reads end of file and closes.
     cut: CancellationToken,
     /// One token per accepted connection, dropped when it closes.
     connections: TaskTracker,
-    /// The accept loop; it never ends by itself.
+    /// Resolves once the accept loop has seen the stop, by which time every
+    /// connection it accepted is tracked in `connections`.
+    stopped: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The server: the accept loop, never ending by itself, under axum.
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -306,11 +313,13 @@ impl WaitingServer {
         let stop = CancellationToken::new();
         let cut = CancellationToken::new();
         let connections = TaskTracker::new();
+        let (stopped_tx, stopped) = tokio::sync::oneshot::channel();
         let probe_listener = ProbeListener {
             inner: tokio::net::TcpListener::from_std(listener.try_clone()?)?,
             stop: stop.clone(),
             cut: cut.clone(),
             connections: connections.clone(),
+            accepting: Some(stopped_tx),
         };
         let stopping = stop.clone();
         let app = waiting_router().layer(axum::middleware::map_response(
@@ -333,52 +342,87 @@ impl WaitingServer {
             let _ = axum::serve(probe_listener, app).await;
         });
         Ok(Self {
-            listener,
+            listener: Some(listener),
             stop,
             cut,
             connections,
+            stopped: Some(stopped),
             task,
         })
     }
 
-    /// Start the hand-over: from now on no connection is accepted, so every
-    /// new one waits in the socket's backlog for the full server. A connection
-    /// already accepted is still answered, once, with `Connection: close`,
-    /// whether its request arrived before this or arrives after; one idle
-    /// between requests on a kept-alive connection is closed.
+    /// Start the hand-over: from the accept loop's next turn no connection is
+    /// accepted, so every new one waits in the socket's backlog for the full
+    /// server. A connection already accepted is still answered, once, with
+    /// `Connection: close`, whether its request arrived before this or
+    /// arrives after; one idle between requests on a kept-alive connection is
+    /// closed.
     pub fn stop_accepting(&self) {
         self.stop.cancel();
     }
 
     /// Stop answering probes and give the socket to the full server.
     ///
-    /// No connection is dropped unanswered on the way: those still in the
-    /// backlog are left there for the full server, and every one the waiting
-    /// server has accepted gets an answer to the request it sends within the
-    /// bound below (see [`stop_accepting`](Self::stop_accepting)). What a
-    /// client may lose is
-    /// only a request it sends on a kept-alive connection after an answer
-    /// already told it `Connection: close`, or after that connection sat
-    /// idle when the hand-over started, as with any server closing an idle
-    /// connection.
+    /// The socket is handed over as soon as the waiting server has stopped
+    /// accepting, without waiting for the connections it already has: those
+    /// finish alongside the full server. No connection is dropped unanswered
+    /// on the way. Those still in the backlog are left there for the full
+    /// server, and every one the waiting server has accepted gets an answer
+    /// to the request it sends within 2 seconds of the start of the
+    /// hand-over (see [`stop_accepting`](Self::stop_accepting)). After that,
+    /// whatever is left (a client holding a half-sent request, or one that
+    /// never sends) is closed.
     ///
-    /// Bounded: the waiting server's connections get 2 seconds to
-    /// finish, after which whatever is left (a client holding a half-sent
-    /// request, or one that never sends) is closed and the hand-over goes on,
-    /// so it never hangs.
-    pub async fn hand_over(self) -> std::io::Result<tokio::net::TcpListener> {
+    /// What a client may lose is a request it sends on a kept-alive
+    /// connection after an answer already told it `Connection: close`, or
+    /// after that connection sat idle when the hand-over started, as with any
+    /// server closing an idle connection. A pipelined request whose bytes
+    /// were split around an earlier answer counts as idle too, and a client
+    /// that pipelines must be ready to send such a request again (RFC 9112,
+    /// section 9.3.2).
+    ///
+    /// Never hangs: waiting for the accept loop to stop is bounded too.
+    pub async fn hand_over(mut self) -> std::io::Result<tokio::net::TcpListener> {
         self.stop_accepting();
-        self.connections.close();
-        if tokio::time::timeout(HAND_OVER_BOUND, self.connections.wait())
-            .await
-            .is_err()
-        {
-            self.cut.cancel();
+        let deadline = tokio::time::Instant::now() + HAND_OVER_BOUND;
+        if let Some(stopped) = self.stopped.take() {
+            // Ok or closed: either way the loop accepts nothing more.
+            let _ = tokio::time::timeout_at(deadline, stopped).await;
         }
-        // The accept loop accepts nothing once stopped, and every connection
-        // it did accept already runs in a task of its own.
-        self.task.abort();
-        tokio::net::TcpListener::from_std(self.listener)
+        // The loop now waits forever without accepting. It stays until the
+        // connections are done: ending axum's server starts the graceful
+        // shutdown of every connection it accepted, which closes one that
+        // has not sent its request yet.
+        let server = self.task.abort_handle();
+        let connections = self.connections.clone();
+        let cut = self.cut.clone();
+        connections.close();
+        tokio::spawn(async move {
+            if tokio::time::timeout_at(deadline, connections.wait())
+                .await
+                .is_err()
+            {
+                cut.cancel();
+            }
+            server.abort();
+        });
+        let Some(listener) = self.listener.take() else {
+            return Err(std::io::Error::other(
+                "the waiting server was already handed over",
+            ));
+        };
+        tokio::net::TcpListener::from_std(listener)
+    }
+}
+
+impl Drop for WaitingServer {
+    fn drop(&mut self) {
+        // Not handed over: stop serving now and close every connection.
+        if self.listener.is_some() {
+            self.stop.cancel();
+            self.cut.cancel();
+            self.task.abort();
+        }
     }
 }
 
@@ -389,6 +433,11 @@ struct ProbeListener {
     stop: CancellationToken,
     cut: CancellationToken,
     connections: TaskTracker,
+    /// Dropped once the loop has seen the stop. A socket accepted before
+    /// that is tracked before `accept` returns it, and the server hands it
+    /// to a task of its own before calling `accept` again, so when this is
+    /// dropped every accepted connection is tracked.
+    accepting: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl axum::serve::Listener for ProbeListener {
@@ -399,8 +448,12 @@ impl axum::serve::Listener for ProbeListener {
         loop {
             let accepted = tokio::select! {
                 biased;
-                () = self.stop.cancelled() => std::future::pending().await,
-                accepted = self.inner.accept() => accepted,
+                () = self.stop.cancelled() => None,
+                accepted = self.inner.accept() => Some(accepted),
+            };
+            let Some(accepted) = accepted else {
+                self.accepting = None;
+                return std::future::pending().await;
             };
             match accepted {
                 Ok((stream, addr)) => {
@@ -423,7 +476,12 @@ impl axum::serve::Listener for ProbeListener {
                             | std::io::ErrorKind::ConnectionAborted
                             | std::io::ErrorKind::ConnectionReset
                     ) => {}
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                Err(_) => {
+                    tokio::select! {
+                        () = self.stop.cancelled() => {}
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
             }
         }
     }
@@ -554,6 +612,67 @@ impl ProbeConnection {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Once the accept loop says it has stopped, every connection it accepted
+    /// is tracked, and a connection still in the backlog stays there for the
+    /// full server: the hand-over can never miss one accepted at the moment
+    /// it starts.
+    #[tokio::test]
+    async fn the_accept_loop_tracks_what_it_accepted_before_it_says_it_stopped() {
+        use axum::serve::Listener as _;
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let connections = TaskTracker::new();
+        let (accepting, mut stopped) = tokio::sync::oneshot::channel();
+        let mut listener = ProbeListener {
+            inner: tokio::net::TcpListener::from_std(std_listener).unwrap(),
+            stop: stop.clone(),
+            cut: CancellationToken::new(),
+            connections: connections.clone(),
+            accepting: Some(accepting),
+        };
+
+        let _first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await;
+        // The stop lands while the accepted socket is still on its way to a
+        // task of its own, and another connection waits in the backlog.
+        stop.cancel();
+        let _second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(
+            stopped
+                .try_recv()
+                .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty),
+            "stopped before the loop took another turn"
+        );
+        assert_eq!(connections.len(), 1, "the accepted socket is tracked");
+
+        // The loop's next turn sees the stop: it accepts nothing and says so.
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("accepted after the stop"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(
+            stopped
+                .try_recv()
+                .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Closed),
+            "the loop did not say it stopped"
+        );
+        assert_eq!(connections.len(), 1);
+        tokio::time::timeout(Duration::from_secs(10), listener.inner.accept())
+            .await
+            .expect("the second connection left the backlog")
+            .unwrap();
+
+        connections.close();
+        drop(accepted);
+        tokio::time::timeout(Duration::from_secs(10), connections.wait())
+            .await
+            .unwrap();
+    }
 
     fn request(peer: impl Into<std::net::IpAddr>, headers: &[(&str, &str)]) -> Request {
         let mut builder = axum::http::Request::get("/health");
