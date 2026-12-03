@@ -8,10 +8,16 @@ moderation form), so it could not be changed in one.
 
 There is now one rule, `require_subject_or_body` in `models/comment.rs`, and
 every one of those paths asks it. A comment with a subject and an empty or
-absent body is imported, posted and saved, its body stored as the empty string;
-a comment with neither is still refused everywhere, with "a comment needs a
-subject or a body". The body field on the comment, edit and moderation forms is
-no longer marked required, and the JSON API takes a post with no `body` key.
+absent body is imported, posted and saved, its body stored as the empty string.
+A comment with neither is still refused everywhere: an import report lists it
+as `a comment needs a subject or a body`, and the forms and the JSON API say
+"A comment needs a subject or a body." The model asks the same rule again
+where it writes, with the row locked, of what it would store: a JSON edit that
+leaves one field out keeps that field as it is at the moment of the write, so
+two edits saved at once, one clearing the subject and one the body, cannot
+together leave a comment with neither. The body field on the comment, edit
+and moderation forms is no longer marked required, and the JSON API takes a
+post with no `body` key.
 
 A subject only comment renders cleanly: the thread and the single comment view
 print no empty body wrapper, the moderation list shows no empty preview, and

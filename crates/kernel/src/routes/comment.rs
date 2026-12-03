@@ -1066,6 +1066,11 @@ async fn update_comment(
         .update(id, input, &user_ctx)
         .await
         .map_err(|e| {
+            // Another edit, saved since the check above, emptied the field
+            // this one leaves out: the model refuses what would be stored.
+            if let Some(refusal) = e.downcast_ref::<NoSubjectOrBody>() {
+                return no_subject_or_body(*refusal);
+            }
             tracing::error!(error = %e, "failed to update comment");
             AppError::with_status(
                 StatusCode::INTERNAL_SERVER_ERROR,

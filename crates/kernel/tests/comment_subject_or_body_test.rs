@@ -134,30 +134,17 @@ async fn member(app: &TestApp) -> (String, Uuid) {
             .await;
     });
 
-    let role_id = common::create_test_role(app, &common::username("b348_role")).await;
-    for permission in [
-        "post comments",
-        "access content",
-        "skip comment approval",
-        "edit own comments",
-    ] {
-        sqlx::query(
-            "INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(role_id)
-        .bind(permission)
-        .execute(&app.db)
-        .await
-        .expect("grant permission");
-    }
-    sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(user_id)
-        .bind(role_id)
-        .execute(&app.db)
-        .await
-        .expect("assign role");
-    app.state.permissions().invalidate_all();
+    common::grant_via_role(
+        app,
+        user_id,
+        &[
+            "post comments",
+            "access content",
+            "skip comment approval",
+            "edit own comments",
+        ],
+    )
+    .await;
     (cookies, user_id)
 }
 
@@ -711,5 +698,63 @@ fn the_moderation_form_saves_a_comment_with_only_a_subject() {
             (Some(subject), String::new()),
             "a refused edit changes nothing"
         );
+    });
+}
+
+/// The rule holds where the comment is written, against the row as it is at
+/// that moment. An edit that clears only the subject was checked against a
+/// comment that still had a body; if another edit has cleared the body since,
+/// the model refuses the write instead of storing neither, and leaves the
+/// row as it was. A status change alone is not asked.
+#[test]
+fn an_update_that_would_leave_neither_is_refused_where_it_is_written() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let (_, me) = member(app).await;
+        let item = create_item(app, "B348 stale edit").await;
+        // The state another, already saved, edit left: a subject and no body.
+        let id = comment(app, item, me, Some("B348 only the subject"), "").await;
+
+        let error = app
+            .state
+            .comments()
+            .update(
+                id,
+                trovato_kernel::models::UpdateComment {
+                    subject: Some(None),
+                    ..Default::default()
+                },
+                &admin(),
+            )
+            .await
+            .expect_err("an update leaving neither is refused");
+        assert!(
+            error
+                .downcast_ref::<trovato_kernel::models::comment::NoSubjectOrBody>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            stored(app, id).await,
+            (Some("B348 only the subject".to_string()), String::new()),
+            "nothing is written"
+        );
+
+        let unpublished = app
+            .state
+            .comments()
+            .update(
+                id,
+                trovato_kernel::models::UpdateComment {
+                    status: Some(0),
+                    ..Default::default()
+                },
+                &admin(),
+            )
+            .await
+            .expect("a status change alone is not asked")
+            .expect("the comment");
+        assert_eq!(unpublished.status, 0);
     });
 }
