@@ -124,6 +124,7 @@ async fn sorted_titles(
         base_table: "item".to_string(),
         item_type: Some(ITEM_TYPE.to_string()),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),
@@ -132,6 +133,7 @@ async fn sorted_titles(
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            table_alias: None,
             field: sort_field.to_string(),
             direction,
             nulls,

@@ -86,6 +86,7 @@ fn semantic_filter_without_provider_returns_empty_not_all() {
             base_table: "item".to_string(),
             item_type: Some("conference".to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::SemanticSimilarity,
                 value: FilterValue::String("rust web assembly conference".to_string()),
@@ -145,6 +146,7 @@ fn id_in_rewrite_selects_only_listed_items() {
             base_table: "item".to_string(),
             item_type: Some("conference".to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::In,
                 value: FilterValue::List(ids.iter().copied().map(FilterValue::Uuid).collect()),
@@ -153,6 +155,7 @@ fn id_in_rewrite_selects_only_listed_items() {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -302,6 +305,7 @@ fn embedding_search_feeds_gather_when_pgvector_available() {
             base_table: "item".to_string(),
             item_type: Some("conference".to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::In,
                 value: FilterValue::List(ids.into_iter().map(FilterValue::Uuid).collect()),
@@ -427,6 +431,7 @@ fn semantic_relevance_order_default_and_sort_override() {
             base_table: "item".to_string(),
             item_type: Some("conference".to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::In,
                 value: FilterValue::List(ranked.iter().copied().map(FilterValue::Uuid).collect()),
@@ -463,6 +468,7 @@ fn semantic_relevance_order_default_and_sort_override() {
         // Explicit sort by title: alphabetical order wins over relevance.
         let sorted = QueryDefinition {
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,

@@ -581,6 +581,7 @@ fn a_gather_filters_on_promote_and_sorts_sticky_first() {
         }
 
         let filter = |field: &str, operator, value| QueryFilter {
+            table_alias: None,
             field: field.to_string(),
             operator,
             value,
@@ -601,11 +602,13 @@ fn a_gather_filters_on_promote_and_sorts_sticky_first() {
             ],
             sorts: vec![
                 QuerySort {
+                    table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    table_alias: None,
                     field: "id".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,

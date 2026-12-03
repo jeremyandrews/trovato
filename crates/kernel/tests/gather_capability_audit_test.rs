@@ -132,6 +132,7 @@ async fn create_item(app: &TestApp, marker: &str, label: &str, fields: serde_jso
 
 fn marker_filter(marker: &str) -> QueryFilter {
     QueryFilter {
+        table_alias: None,
         field: "title".to_string(),
         operator: FilterOperator::Contains,
         value: FilterValue::String(marker.to_string()),
@@ -203,6 +204,7 @@ fn pagination_reports_the_true_total_across_every_page() {
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![marker_filter(&marker)],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -397,6 +399,7 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
                     base_table: "item".to_string(),
                     item_type: Some(ITEM_TYPE.to_string()),
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "fields.field_weight".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -414,6 +417,7 @@ fn a_plural_include_lists_a_table_of_contents_in_weight_order() {
             base_table: "item".to_string(),
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "title".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::String(format!("{marker} book")),
@@ -497,6 +501,9 @@ fn a_manual_relationship_cannot_join_on_a_jsonb_field_value() {
             item_type: Some(ITEM_TYPE.to_string()),
             filters: vec![marker_filter(&marker)],
             relationships: vec![QueryRelationship {
+                mode: Default::default(),
+                conditions: Vec::new(),
+                local_table: None,
                 name: "photo".to_string(),
                 target_table: "file_managed".to_string(),
                 join_type: Default::default(),
@@ -602,6 +609,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             filters: vec![
                 marker_filter(&marker),
                 QueryFilter {
+                    table_alias: None,
                     field: "created".to_string(),
                     operator: FilterOperator::GreaterOrEqual,
                     value: FilterValue::Integer(year_2020_start),
@@ -610,6 +618,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
                     widget: Default::default(),
                 },
                 QueryFilter {
+                    table_alias: None,
                     field: "created".to_string(),
                     operator: FilterOperator::LessThan,
                     value: FilterValue::Integer(year_2021_start),
@@ -641,6 +650,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             filters: vec![
                 marker_filter(&marker),
                 QueryFilter {
+                    table_alias: None,
                     field: "created".to_string(),
                     operator: FilterOperator::GreaterOrEqual,
                     value: FilterValue::Contextual(ContextualValue::UrlArg("year".to_string())),
@@ -652,6 +662,7 @@ fn a_literal_epoch_range_filters_created_but_a_bare_year_does_not() {
             // The assertion below compares two rows in order; without a sort
             // the order is the plan's, and CI has seen it swap.
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -724,11 +735,13 @@ fn featured_first_works_via_sticky_then_created_random_order_has_no_variant() {
             filters: vec![marker_filter(&marker)],
             sorts: vec![
                 QuerySort {
+                    table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
