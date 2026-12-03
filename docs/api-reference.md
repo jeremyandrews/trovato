@@ -571,6 +571,8 @@ GET /api/v1/stages
 ```
 
 **Response (200):** `[{"id", "machine_name", "label", "is_live", "has_changes"}]`.
+`has_changes` is true when the stage holds an item, config, a URL alias, a
+menu link or a deletion.
 
 ### Review a Stage
 
@@ -600,14 +602,18 @@ Content-Type: application/json
 {"fingerprint": "<hex from the review>", "overwrite": ["item:<id>"], "cancel_on_conflict": false}
 ```
 
-The `overwrite` list and `cancel_on_conflict` must be the ones the review was
-asked with: the fingerprint covers the plan for them.
+Ask for the plan the review was asked for: the fingerprint covers the plan,
+so an `overwrite` list or `cancel_on_conflict` that changes the plan does not
+match the review, while an `overwrite` key that names no conflict changes
+nothing.
 
 **Response (200):** a `PublishOutcome`: `publish_id` (the publish record,
 `null` when cancelled or failed), `fingerprint`, `result` (`success`,
 `items_published`, `items_deleted`, `dependents_published`, `conflicts`,
 `failed_phase`, `error_message`) and `items` (each item changed or deleted
-with `live_revision_before` and `live_revision_after`).
+with `live_revision_before` and `live_revision_after`). A failed phase is
+rolled back; `error_message` names the phase, and the cause is in the server
+log.
 
 **Response (409):** the stage or Live changed since the review; nothing was
 written. `{"error": "stale_review", "message", "review": <StageReview>}`, the
@@ -627,7 +633,11 @@ stage's aliases and menu links to it), `url_alias:<id or path>`,
 `menu_link:<id>` or `deletion:<type>:<id>`. With `"preview": true` it only
 answers what would go. **Response (200):** `{"stage_id", "entity_key",
 "removed": {"items", "aliases", "menu_links", "deletions"}}`; 404 when the
-stage holds no such entry.
+stage holds no such entry; 400 for a staged menu link that a menu link not on
+the stage hangs under, since removing it would change that link.
+
+Review, publish and discard answer 400 on a blog's own host: stages are
+worked on from the network host.
 
 ---
 

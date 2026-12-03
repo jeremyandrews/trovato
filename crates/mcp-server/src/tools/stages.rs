@@ -5,15 +5,13 @@
 use rmcp::ErrorData as McpError;
 use rmcp::model::*;
 
+use trovato_kernel::content::PUBLISH_STAGES;
 use trovato_kernel::stage::review::{StageRequestError, StaleReview, resolution_from};
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
 
 use crate::server::{DiscardFromStageParams, PublishStageParams, ReviewStageParams};
 use crate::tools::{internal_err, require_mcp_permission, to_json};
-
-/// The permission that reviews, publishes and discards.
-const PUBLISH_STAGES: &str = "publish stages";
 
 /// A stage service error as an MCP error: a stale review carries the fresh
 /// review as its data, a missing stage or entry and a refusal are invalid
@@ -44,17 +42,24 @@ pub async fn list_stages(
 ) -> Result<CallToolResult, McpError> {
     require_mcp_permission(user_ctx, "use stages")?;
     let stages = state.stage().list_stages().await.map_err(map_err)?;
-    let mut out = Vec::with_capacity(stages.len());
-    for stage in stages {
-        let has_changes = state.stage().has_changes(stage.id).await.map_err(map_err)?;
-        out.push(serde_json::json!({
-            "id": stage.id,
-            "machine_name": stage.machine_name,
-            "label": stage.label,
-            "is_live": stage.id == trovato_kernel::LIVE_STAGE_ID,
-            "has_changes": has_changes,
-        }));
-    }
+    let ids: Vec<_> = stages.iter().map(|s| s.id).collect();
+    let with_changes = state
+        .stage()
+        .stages_with_changes(&ids)
+        .await
+        .map_err(map_err)?;
+    let out: Vec<serde_json::Value> = stages
+        .iter()
+        .map(|stage| {
+            serde_json::json!({
+                "id": stage.id,
+                "machine_name": stage.machine_name,
+                "label": stage.label,
+                "is_live": stage.id == trovato_kernel::LIVE_STAGE_ID,
+                "has_changes": with_changes.contains(&stage.id),
+            })
+        })
+        .collect();
     Ok(text(to_json(&out)?))
 }
 
