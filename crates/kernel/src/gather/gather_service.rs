@@ -710,6 +710,14 @@ impl GatherService {
     /// smallest id, then the shortest path, wins, so the answer does not depend
     /// on the order of the in-memory query cache.
     pub fn tag_url(&self, category: &str, slug: &str) -> Option<String> {
+        self.tag_route(category)
+            .map(|(path, placeholder)| path.replace(&placeholder, slug))
+    }
+
+    /// The route template and its `{segment}` placeholder that serves the terms
+    /// of `category` ([`Self::tag_url`] without the slug substituted), so a
+    /// listing of many terms searches the cached routes once.
+    fn tag_route(&self, category: &str) -> Option<(String, String)> {
         self.queries
             .iter()
             .flat_map(|(_k, query)| {
@@ -730,7 +738,7 @@ impl GatherService {
                     .collect::<Vec<_>>()
             })
             .min_by(|a, b| (&a.0, a.1.len(), &a.1).cmp(&(&b.0, b.1.len(), &b.1)))
-            .map(|(_, path, placeholder)| path.replace(&placeholder, slug))
+            .map(|(_, path, placeholder)| (path, placeholder))
     }
 
     /// Maximum number of distinct values returned by [`Self::fetch_distinct_values`].
@@ -1493,8 +1501,16 @@ impl GatherService {
         // field targets) the builder and field-access pass need. `None` for every
         // Item gather, leaving its definition — and emitted SQL — untouched.
         let record_ctx = self.resolve_record_context(&mut resolved_definition)?;
-        if let Some(rc) = &record_ctx {
-            Self::check_term_category_filter(&resolved_definition, rc)?;
+        let term_category = match &record_ctx {
+            Some(rc) => Self::check_term_category_filter(&resolved_definition, rc)?,
+            None => None,
+        };
+        // An owned vocabulary's terms are not for a viewer who may not read it
+        // (B189): no rows and no total, the same answer as a missing one.
+        if let Some(category) = &term_category
+            && !self.term_category_readable(category, &viewer).await?
+        {
+            return Ok(GatherResult::empty(page, requested.min(max_page)));
         }
 
         // Resolve category hierarchy for HasTagOrDescendants filters
@@ -1646,7 +1662,7 @@ impl GatherService {
             // per-item over-fetch loop — fetch the page and refine fields through
             // the same FR-8 seam Items use.
             let (rows, capped) = self
-                .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc, is_star)
+                .fetch_record_page(&builder, &viewer, page, per_page, &mut tx, rc)
                 .await?;
             (rows, capped, None)
         } else {
@@ -1911,11 +1927,18 @@ impl GatherService {
     }
 
     /// [`Self::resolve_row_urls`]'s analog for a `category_term` gather (B185):
-    /// give each term row a `url`, its alias when one exists, else its term page (`tag_url`), else `/tag/{id}`
-    /// otherwise. A term has no stage of its own (`stage_aware` is cleared for
-    /// every record gather), but a `url_alias` row is still looked up for the
-    /// read's stages, the same way an Item's is, a site may publish a term's
-    /// alias only in some stages.
+    /// give each term row a `url`, its alias when one exists, else the page of
+    /// the gather route that maps its category, else the term's JSON
+    /// resource (`/api/v1/tag/{id}`, the one address the kernel serves a term
+    /// at without a site-defined route or alias). Each is prefixed for the
+    /// request's active language, as an Item's is. A term has no stage of its
+    /// own (`stage_aware` is cleared for every record gather), but a
+    /// `url_alias` row is still looked up for the read's stages, the same way
+    /// an Item's is.
+    ///
+    /// A row from an explicit field list may omit the term's `category_id` or
+    /// `slug`; both are read for the page's terms in one query, and the
+    /// category's route is searched once, not once per row.
     async fn resolve_term_row_urls(
         &self,
         rows: &mut [serde_json::Value],
@@ -1926,14 +1949,15 @@ impl GatherService {
             return;
         }
 
-        let sources: Vec<String> = rows
+        let ids: Vec<Uuid> = rows
             .iter()
             .filter_map(row_id)
-            .map(|id| format!("/tag/{id}"))
+            .filter_map(|id| id.parse().ok())
             .collect();
-        if sources.is_empty() {
+        if ids.is_empty() {
             return;
         }
+        let sources: Vec<String> = ids.iter().map(|id| format!("/tag/{id}")).collect();
 
         let language = context.language.as_deref().unwrap_or("en");
         let aliases =
@@ -1944,19 +1968,72 @@ impl GatherService {
                     HashMap::new()
                 });
 
+        // Category and slug for the terms whose row did not carry them.
+        let missing: Vec<Uuid> = rows
+            .iter()
+            .filter(|row| row.get("category_id").is_none() || row.get("slug").is_none())
+            .filter_map(row_id)
+            .filter_map(|id| id.parse().ok())
+            .collect();
+        let mut stored: HashMap<String, (String, String)> = HashMap::new();
+        if !missing.is_empty() {
+            match sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+                "SELECT id, category_id, slug FROM category_tag WHERE id = ANY($1)",
+            )
+            .bind(&missing)
+            .fetch_all(&self.pool)
+            .await
+            {
+                Ok(found) => {
+                    stored = found
+                        .into_iter()
+                        .map(|(id, category, slug)| {
+                            (id.to_string(), (category, slug.unwrap_or_default()))
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to read term slugs for gather row URLs");
+                }
+            }
+        }
+
+        let prefix = crate::i18n::request_language_prefix();
+        let mut routes: HashMap<String, Option<(String, String)>> = HashMap::new();
         for row in rows.iter_mut() {
             let Some(id) = row_id(row) else { continue };
             let source = format!("/tag/{id}");
-            // Alias first; else the page of the gather route that maps this
-            // term's category (what a term page is), else the term's own path.
-            let url = aliases.get(&source).cloned().or_else(|| {
-                let category = row.get("category_id")?.as_str()?;
-                let slug = row.get("slug")?.as_str().filter(|s| !s.is_empty())?;
-                self.tag_url(category, slug)
-            });
-            let url = url.unwrap_or(source);
+            let url = match aliases.get(&source) {
+                Some(alias) => alias.clone(),
+                None => {
+                    let text = |key: &str| {
+                        row.get(key)
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                stored
+                                    .get(&id)
+                                    .map(|(c, s)| if key == "slug" { s.clone() } else { c.clone() })
+                            })
+                    };
+                    let routed = text("category_id")
+                        .zip(text("slug").filter(|s| !s.is_empty()))
+                        .and_then(|(category, slug)| {
+                            let route = routes
+                                .entry(category.clone())
+                                .or_insert_with(|| self.tag_route(&category));
+                            route
+                                .as_ref()
+                                .map(|(path, placeholder)| path.replace(placeholder, &slug))
+                        });
+                    routed.unwrap_or_else(|| format!("/api/v1/tag/{id}"))
+                }
+            };
             if let Some(object) = row.as_object_mut() {
-                object.insert("url".to_string(), serde_json::Value::String(url));
+                object.insert(
+                    "url".to_string(),
+                    serde_json::Value::String(format!("{prefix}{url}")),
+                );
             }
         }
     }
@@ -2369,8 +2446,22 @@ impl GatherService {
         }))
     }
 
+    /// The bound category of a `category_term` gather (B185): the value of a
+    /// top-level `category_id = <value>` filter. Top-level filters are always
+    /// ANDed with everything else, so this constrains every returned term; a
+    /// filter inside a group (which may sit under an OR) never counts.
+    fn term_category_of(definition: &QueryDefinition) -> Option<String> {
+        definition.filters.iter().find_map(|f| {
+            (f.field == "category_id" && f.operator == FilterOperator::Equals)
+                .then(|| f.value.as_string())
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    }
+
     /// Refuse a `category_term` gather (B185) with no bound filter on its
-    /// category.
+    /// category, and return the bound category id for one that has it.
     ///
     /// `category_tag` holds every vocabulary's terms in one shared table, so a
     /// gather with no `category` constraint would list them all together
@@ -2381,37 +2472,46 @@ impl GatherService {
     /// filter has by now been dropped, see
     /// [`Self::resolve_exposed_filters`]), so a gather that only *looks*
     /// filtered at save time but leaves the choice to an unanswered exposed
-    /// filter is refused too, not just one that never declared a filter at
-    /// all. A no-op for every other gather (Item or another record type).
+    /// filter is refused too. Only a top-level equality counts, the same rule
+    /// save-time validation applies. `Ok(None)` for every other gather.
     fn check_term_category_filter(
         definition: &QueryDefinition,
         record_ctx: &RecordContext,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if record_ctx.name != CATEGORY_TERM_RECORD_TYPE {
-            return Ok(());
+            return Ok(None);
         }
-        let bound = definition.all_filters().iter().any(|f| {
-            f.field == "category_id"
-                && f.operator == FilterOperator::Equals
-                && f.value.as_string().is_some_and(|s| !s.trim().is_empty())
-        });
-        if !bound {
-            anyhow::bail!(
+        match Self::term_category_of(definition) {
+            Some(category) => Ok(Some(category)),
+            None => anyhow::bail!(
                 "a category-term gather must filter on 'category' with a bound value, \
                  or it would list every vocabulary's terms together"
-            );
+            ),
         }
-        Ok(())
+    }
+
+    /// Whether `viewer` may read the terms of vocabulary `category` (B189): a
+    /// site-wide vocabulary reads for everyone; an owned one only for someone
+    /// who may read every vocabulary. (The per-owner plugin grant the category
+    /// API also honours needs the plugin runtime, which a gather does not
+    /// hold, so it is not consulted here and an owner's own users see an
+    /// owned vocabulary through the category API, not a gather.) A missing
+    /// vocabulary reads as empty.
+    async fn term_category_readable(&self, category: &str, viewer: &UserContext) -> Result<bool> {
+        let Some(vocabulary) = self.categories.get_category(category).await? else {
+            return Ok(true);
+        };
+        Ok(vocabulary.owner().is_none()
+            || crate::content::owned_vocabulary::sees_every_vocabulary(viewer))
     }
 
     /// Rename a record gather's structural output keys to their logical names
     /// (`id`, `title`, `created`, `changed`) when the record type's physical
     /// column differs, so a row from `SELECT <table>.*` carries the same keys
     /// an Item row does, what the stock gather templates (`row.title`,
-    /// `row.id`) read. A no-op for a record type whose physical names already
-    /// match (every record type before B185, including the `event_record`
-    /// fixture). Only applied to the whole-row (`is_star`) case: an explicit
-    /// field list already controls its own output keys.
+    /// `row.id`) read. Applied to the built-in `category_term` type only (its `title` is
+    /// the `label` column), whole-row or an explicit field list alike, so a
+    /// plugin record type keeps the physical keys its templates already read.
     fn rename_record_structural_keys(rows: &mut [serde_json::Value], record_ctx: &RecordContext) {
         for row in rows.iter_mut() {
             let Some(obj) = row.as_object_mut() else {
@@ -2447,7 +2547,6 @@ impl GatherService {
         per_page: u32,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         record_ctx: &RecordContext,
-        is_star: bool,
     ) -> Result<(Vec<serde_json::Value>, bool)> {
         let offset = (page.saturating_sub(1) as u64) * u64::from(per_page);
         let main_sql = builder.build_window(offset, u64::from(per_page.max(1)));
@@ -2461,7 +2560,7 @@ impl GatherService {
         if let Some(items) = self.item_access.get() {
             Self::apply_record_field_filtering(items, viewer, &mut rows, record_ctx).await;
         }
-        if is_star {
+        if record_ctx.name == CATEGORY_TERM_RECORD_TYPE {
             Self::rename_record_structural_keys(&mut rows, record_ctx);
         }
 

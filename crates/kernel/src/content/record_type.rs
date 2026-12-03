@@ -223,6 +223,14 @@ impl RecordTypeRegistry {
         content_type_names: &HashSet<String>,
         admitted: &HashMap<String, RecordTypeDef>,
     ) -> Result<(), String> {
+        // `category_term` is the kernel's own built-in record type; the gather
+        // service dispatches its term behaviour on that name, so no plugin may
+        // declare it.
+        if decl.name == CATEGORY_TERM_RECORD_TYPE {
+            return Err(format!(
+                "name '{CATEGORY_TERM_RECORD_TYPE}' is reserved for the kernel's built-in record type"
+            ));
+        }
         // Effective-allowlist cross-check (WASM-2 / D-19): a plugin may only
         // expose a table it is itself allowed to touch.
         if let Err(e) = policy.check_table(&decl.table) {
@@ -378,6 +386,17 @@ mod tests {
         assert!(reg.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].reason.contains("effective DB allowlist"));
+    }
+
+    #[test]
+    fn rejects_the_reserved_builtin_name() {
+        let policy = policy_with_tables(&["category_tag"]);
+        let decls = vec![decl(CATEGORY_TERM_RECORD_TYPE, "category_tag")];
+        let (reg, errors) =
+            RecordTypeRegistry::build([("events", &policy, decls.as_slice())], &HashSet::new());
+        assert!(reg.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].reason.contains("reserved"));
     }
 
     #[test]
