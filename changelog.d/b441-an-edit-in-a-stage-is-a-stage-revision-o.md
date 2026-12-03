@@ -31,8 +31,20 @@ into a pending revision of the original, moving the stage's aliases and menu
 links to the original's path, its comments to the original and its file
 references with them, keeping its translations aside in
 `stage_retired_copy_translation`, and dropping the copy. It prints what it
-converted. A publish now refuses any copy left over (`staged_copy`), and any
-two staged rows of one item, rather than moving them to Live. In a stage, an edit of a Live item cannot change its Live menu link
-or comment settings, clearing its alias clears only the stage's alias, and its
-translations are edited on Live. A save whose stage cannot be read fails
-instead of landing on Live.
+converted. A migration before it sets aside the copies it must not convert:
+a copy its own stage deletes is removed rather than made a pending revision,
+and a copy of another tenant's item (only imported data holds one) stays its
+own item. A stage that still holds a copy, or two staged rows of one item,
+publishes nothing until the copy is discarded (`staged_copy`).
+
+In a stage, an edit of a Live item cannot change its Live menu link or comment
+settings, and one that would change its promotion, sticky placement, author or
+authored on time is refused, since a revision does not hold them; clearing its
+alias clears only the stage's alias, and its translations are edited on Live.
+An item of another stage edited from a stage saves on its own stage. A save
+whose stage cannot be read fails, and one whose stage was deleted or that the
+account may no longer use is refused, instead of landing on Live. Publishes
+run one at a time, so two that share an item cannot deadlock; review names the
+author and time of the same edit; and the latest revision of an item is read
+through a new partial index, `item_revision_live_latest`, at a cost that does
+not grow with its history.

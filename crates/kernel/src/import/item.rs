@@ -159,7 +159,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     // A change to an existing item while a stage other than Live is the
     // default stage (the one an import puts new items on) is that stage's
     // pending revision of the item (B441): never a copy, and never a write
-    // to Live before the stage publishes.
+    // to Live before the stage publishes. Only a Live item has one; an item
+    // of another stage is written on its own stage.
     // Read only for an existing item: a new one goes where the insert puts
     // it, which reads the default stage itself.
     let default_stage: Option<Uuid> = match &stored {
@@ -170,7 +171,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         None => None,
     };
     if let Some(stored) = &stored
-        && let Some(stage) = default_stage.filter(|s| *s != LIVE_STAGE_ID && *s != stored.stage_id)
+        && let Some(stage) =
+            default_stage.filter(|s| *s != LIVE_STAGE_ID && stored.stage_id == LIVE_STAGE_ID)
     {
         if type_change.is_some() {
             anyhow::bail!(

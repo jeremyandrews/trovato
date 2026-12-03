@@ -515,10 +515,13 @@ async fn refuse_in_stage(
                 "The item could not be read; nothing was saved."
             }
         },
-        Err(e) => {
-            tracing::error!(error = %e, item_id = %id, "the stage of a save could not be read");
-            "The stage you are working in could not be read; nothing was saved."
-        }
+        Err(e) => match e.downcast_ref::<super::helpers::StageWriteRefused>() {
+            Some(refused) => refused.0,
+            None => {
+                tracing::error!(error = %e, item_id = %id, "the stage of a save could not be read");
+                "The stage you are working in could not be read; nothing was saved."
+            }
+        },
     };
     flash::set(session, flash::Level::Warning, message.to_string()).await;
     Some(Redirect::to(&format!("/admin/content/{id}/translate")).into_response())
