@@ -101,8 +101,8 @@ impl RecordTypeDef {
 /// sorted, paged) the same way it lists `item` rows or a plugin's record type.
 ///
 /// Registered directly by [`RecordTypeRegistry::with_builtin`] rather than
-/// through a plugin manifest — `category_tag` is a kernel-owned table, not any
-/// plugin's migration-owned table or declared `db_tables` allowlist entry — so
+/// through a plugin manifest, `category_tag` is a kernel-owned table, not any
+/// plugin's migration-owned table or declared `db_tables` allowlist entry, so
 /// the usual `RecordTypeRegistry::admit` allowlist check does not apply to it.
 pub const CATEGORY_TERM_RECORD_TYPE: &str = "category_term";
 
@@ -110,7 +110,7 @@ pub const CATEGORY_TERM_RECORD_TYPE: &str = "category_term";
 /// (`category_tag`), with `category` (the vocabulary machine name),
 /// `description`, `weight` and `slug` as logical fields alongside the
 /// structural `id`/`title`(`label`)/`created`/`changed` columns every record
-/// type carries. `title` maps to `label` — the term's name — since
+/// type carries. `title` maps to `label`, the term's name, since
 /// `category_tag` has no column literally named `title`.
 ///
 /// No `published_column`: a term carries no draft/publish state of its own, so
@@ -273,7 +273,7 @@ impl RecordTypeRegistry {
         self.types.is_empty()
     }
 
-    /// Register a kernel-owned built-in record type (B185) — one not declared
+    /// Register a kernel-owned built-in record type (B185), one not declared
     /// by any plugin manifest, and so not subject to `Self::admit`'s
     /// effective-DB-allowlist check (there is no owning plugin to check it
     /// against). Still refuses a name collision with a plugin-declared record

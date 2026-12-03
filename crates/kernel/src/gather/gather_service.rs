@@ -1911,10 +1911,10 @@ impl GatherService {
     }
 
     /// [`Self::resolve_row_urls`]'s analog for a `category_term` gather (B185):
-    /// give each term row a `url`, its alias when one exists and `/term/{id}`
+    /// give each term row a `url`, its alias when one exists, else its term page (`tag_url`), else `/tag/{id}`
     /// otherwise. A term has no stage of its own (`stage_aware` is cleared for
     /// every record gather), but a `url_alias` row is still looked up for the
-    /// read's stages, the same way an Item's is — a site may publish a term's
+    /// read's stages, the same way an Item's is, a site may publish a term's
     /// alias only in some stages.
     async fn resolve_term_row_urls(
         &self,
@@ -1929,7 +1929,7 @@ impl GatherService {
         let sources: Vec<String> = rows
             .iter()
             .filter_map(row_id)
-            .map(|id| format!("/term/{id}"))
+            .map(|id| format!("/tag/{id}"))
             .collect();
         if sources.is_empty() {
             return;
@@ -1940,14 +1940,21 @@ impl GatherService {
             UrlAlias::canonical_aliases_for_stages(&self.pool, &sources, stage_ids, language)
                 .await
                 .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "failed to resolve term gather row URLs, falling back to /term/{{id}}");
+                    tracing::warn!(error = %e, "failed to resolve term gather row URLs, falling back to the term page");
                     HashMap::new()
                 });
 
         for row in rows.iter_mut() {
             let Some(id) = row_id(row) else { continue };
-            let source = format!("/term/{id}");
-            let url = aliases.get(&source).cloned().unwrap_or(source);
+            let source = format!("/tag/{id}");
+            // Alias first; else the page of the gather route that maps this
+            // term's category (what a term page is), else the term's own path.
+            let url = aliases.get(&source).cloned().or_else(|| {
+                let category = row.get("category_id")?.as_str()?;
+                let slug = row.get("slug")?.as_str().filter(|s| !s.is_empty())?;
+                self.tag_url(category, slug)
+            });
+            let url = url.unwrap_or(source);
             if let Some(object) = row.as_object_mut() {
                 object.insert("url".to_string(), serde_json::Value::String(url));
             }
@@ -2367,12 +2374,12 @@ impl GatherService {
     ///
     /// `category_tag` holds every vocabulary's terms in one shared table, so a
     /// gather with no `category` constraint would list them all together
-    /// rather than one vocabulary. Checked here — after
+    /// rather than one vocabulary. Checked here, after
     /// [`Self::resolve_record_context`] has rewritten the logical `category`
     /// filter field to its physical `category_id` column, and after exposed
     /// filters are already resolved (an exposed-but-unanswered `category`
     /// filter has by now been dropped, see
-    /// [`Self::resolve_exposed_filters`]) — so a gather that only *looks*
+    /// [`Self::resolve_exposed_filters`]), so a gather that only *looks*
     /// filtered at save time but leaves the choice to an unanswered exposed
     /// filter is refused too, not just one that never declared a filter at
     /// all. A no-op for every other gather (Item or another record type).
@@ -2400,7 +2407,7 @@ impl GatherService {
     /// Rename a record gather's structural output keys to their logical names
     /// (`id`, `title`, `created`, `changed`) when the record type's physical
     /// column differs, so a row from `SELECT <table>.*` carries the same keys
-    /// an Item row does — what the stock gather templates (`row.title`,
+    /// an Item row does, what the stock gather templates (`row.title`,
     /// `row.id`) read. A no-op for a record type whose physical names already
     /// match (every record type before B185, including the `event_record`
     /// fixture). Only applied to the whole-row (`is_star`) case: an explicit

@@ -33,7 +33,7 @@ fn database_url() -> String {
 
 /// A standalone `GatherService` wired exactly like `AppState::new` wires one
 /// for the built-in `category_term` record type: no plugin, no item service
-/// (field-level access is irrelevant here — only the `category_tag` columns
+/// (field-level access is irrelevant here, only the `category_tag` columns
 /// this record type maps are ever read).
 fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
     let registry = RecordTypeRegistry::default()
@@ -63,7 +63,7 @@ fn wire(pool: sqlx::PgPool) -> Arc<GatherService> {
 /// test gets its own so parallel test functions never see one another's terms.
 /// `Uuid::new_v4()` (not `now_v7()`): two ids minted microseconds apart in the
 /// same test share a v7's leading timestamp bits, and this is used in full as
-/// the id (`category.id` is 32 chars — exactly one hex UUID with no room for a
+/// the id (`category.id` is 32 chars, exactly one hex UUID with no room for a
 /// prefix).
 fn fresh_category_id() -> String {
     Uuid::new_v4().simple().to_string()
@@ -114,10 +114,12 @@ fn context() -> QueryContext {
         viewer: Some(UserContext::anonymous()),
         url_args: HashMap::new(),
         language: None,
+        current_item_id: None,
+        current_item_fields: None,
     }
 }
 
-/// A term gather filtered to one category, sorted weight then name — the
+/// A term gather filtered to one category, sorted weight then name, the
 /// shape a site writes to list a vocabulary's terms.
 fn term_gather(category_id: &str) -> QueryDefinition {
     QueryDefinition {
@@ -129,17 +131,20 @@ fn term_gather(category_id: &str) -> QueryDefinition {
             exposed: false,
             exposed_label: None,
             widget: Default::default(),
+            table_alias: None,
         }],
         sorts: vec![
             QuerySort {
                 field: "weight".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
+                table_alias: None,
             },
             QuerySort {
                 field: "title".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
+                table_alias: None,
             },
         ],
         ..Default::default()
@@ -284,7 +289,7 @@ async fn term_gather_carries_alias_when_set_else_term_path() {
     UrlAlias::create(
         &pool,
         CreateUrlAlias {
-            source: format!("/term/{aliased}"),
+            source: format!("/tag/{aliased}"),
             alias: format!("/nice-term-{}", &aliased.simple().to_string()[..8]),
             language: None,
             stage_id: Some(LIVE_STAGE_ID),
@@ -321,8 +326,8 @@ async fn term_gather_carries_alias_when_set_else_term_path() {
     let plain_url = row(plain).get("url").and_then(|v| v.as_str()).unwrap();
     assert_eq!(
         plain_url,
-        format!("/term/{plain}"),
-        "falls back to /term/{{id}} with no alias set"
+        format!("/tag/{plain}"),
+        "falls back to /tag/{{id}} with no alias set"
     );
 
     cleanup(&pool, &[&cat]).await;
@@ -367,6 +372,7 @@ async fn term_gather_without_a_bound_category_filter_is_refused() {
             exposed: true,
             exposed_label: None,
             widget: Default::default(),
+            table_alias: None,
         }],
         ..Default::default()
     };
