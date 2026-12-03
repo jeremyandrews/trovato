@@ -111,11 +111,10 @@ in the `redirect` table and the request answered 404. Now a redirect under
 `/user/verify/<token>`, `/user/profile` and every other account page, and a
 real account's `/user/<uuid>`). Those are never redirected away, whatever the
 row's status code, and a write of one is refused as a kernel path, now by the
-importer too. A site that imported Drupal `/user/N` redirects needs no action:
-they work as soon as the new release serves. To see which stored rows stay
-unserved, list the sources under `/user` with
-`SELECT source FROM redirect WHERE source = '/user' OR source LIKE '/user/%';`
-and compare them with the kernel's account pages.
+importer too. A URL alias under `/user` stays refused, `/user/1` included:
+alias resolution never serves that prefix. A site that imported Drupal
+`/user/N` redirects needs no action: they work as soon as the new release
+serves.
 
 ### The default log no longer writes each request at DEBUG
 
