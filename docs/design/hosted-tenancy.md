@@ -580,8 +580,8 @@ not started; see "Left for a follow-up part" at the end.
   a site with no `tv` language stays an ordinary path. Wired into
   `Redirect::create`/`update` and `UrlAliasService::create`, `update` and
   `set_for_item` (the item form's alias field); the admin redirect and alias
-  forms show a refusal as a form error. Operator-only writers (the Drupal
-  importer, config import, pathauto, gather's canonical redirects) do not
+  forms show a refusal as a form error. Operator-only writers (`trovato
+  import`, config import, pathauto, gather's canonical redirects) do not
   call it. This is a reduction from the design's "the full set of
   registered route paths": there is no index a plain function can query
   without a `Router` reference, and building one is exactly the
@@ -591,7 +591,7 @@ not started; see "Left for a follow-up part" at the end.
   `/user/login` can no longer win over the real login route).
   B426 narrowed both halves to the kernel's own account routes
   (`routes::account`, the table the router serves them from): a stored
-  redirect from any other path under `/user/`, such as an imported Drupal
+  redirect from any other path under `/user/`, such as an imported
   `/user/1`, is served again and may be written, and the importer refuses
   an account route too.
 - `services::tenant_service::create_blog`, and `trovato blog create
@@ -626,7 +626,7 @@ not started; see "Left for a follow-up part" at the end.
   `CacheKind::TenantDomains` bump, the directory reloads every minute, so a
   bump missed at startup or a failed reload cannot leave a removed domain
   routed. The certificate check's bearer secret is an operator token the
-  API token middleware leaves alone, as for `/metrics`, and a Drupal
+  API token middleware leaves alone, as for `/metrics`, and a non-clean
   `/?q=user/...` link reaches the real route like `/user/...` does.
   `NETWORK_HOST` and `BASE_DOMAIN` are normalised exactly as a request's
   `Host` is.

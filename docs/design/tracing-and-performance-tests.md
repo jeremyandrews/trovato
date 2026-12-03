@@ -7,8 +7,8 @@
 
 Every request, query, cache call, plugin call and queue job in Trovato can be
 traced. CI fails when a change adds a database query or a cache call to a page,
-using exact counts the way Drupal's Gander performance tests do. A data
-generator makes tests against large sites repeatable. An operator can send
+using exact counts. A data generator makes tests against large sites
+repeatable. An operator can send
 traces to any OpenTelemetry backend, and tracing costs nothing when it is off.
 
 Trovato is about to host many blogs and has to scale to installs holding

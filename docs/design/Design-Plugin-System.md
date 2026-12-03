@@ -22,47 +22,32 @@ WASM is the only option that gives us runtime loading, language flexibility, a s
 
 Wasmtime's `Store` is `!Send` and `!Sync`. We cannot share a Store across threads. A naive design that holds mutable `Store<PluginState>` per plugin in the `PluginRegistry` means only one request can invoke taps at a time. For a web server handling concurrent requests, this is a showstopper.
 
-**The Solution: Pooled Instantiation Model.** We compile plugins once (the `Plugin` struct is `Send+Sync`). For *each HTTP request*, we grab a fresh `Store` from a pool, instantiate the plugin, run the taps, and drop the Store at the end of the request. The pooling allocator makes instantiation cheap (~5µs).
+**The Solution: Pooled Instantiation Model.** The Kernel compiles each plugin once (the compiled module is `Send+Sync`). For *each tap call*, it builds a fresh `Store`, instantiates the plugin in it, calls the export, and drops the `Store` when the call returns. The engine uses Wasmtime's pooling allocator, which makes instantiation cheap (~5µs), so a fresh instance per call costs little. Store Lifecycle below states what this means for plugin state.
 
 ### The Request State
 
-This struct is passed to every tap invocation, ensuring isolation. It lazily instantiates only the plugins needed for that request.
+`RequestState` (`crates/kernel/src/tap/request_state.rs`) is passed to every tap invocation. It carries what a call needs to know about the request it serves; it holds no `Store` and no `Instance`.
 
 ```rust
 pub struct RequestState {
-    pub db: PgPool,
-    pub redis: redis::Client,
-    pub current_user_id: Uuid,
-    pub stage_id: Option<String>,
-    // Shared memory for plugins within this request (replaces global variables)
-    pub context: Arc<tokio::sync::Mutex<RequestContext>>,
-    // Live instances for this request
-    stores: tokio::sync::Mutex<HashMap<String, (Store<PluginState>, Instance)>>,
-}
-
-impl RequestState {
-    // Lazily instantiate plugins only when needed
-    pub async fn get_or_create_store(
-        &self, engine: &Engine, compiled: &CompiledPlugin,
-    ) -> Result<&mut (Store<PluginState>, Instance), PluginError> {
-        let mut stores = self.stores.lock().await;
-        if !stores.contains_key(&compiled.name) {
-            // Pool allocator makes this cheap (~5µs)
-            let mut store = Store::new(engine, PluginState::new(
-                self.db.clone(), self.context.clone(),
-            ));
-            let mut linker = Linker::new(engine);
-            link_host_functions(&mut linker)?;
-
-            let instance = linker.instantiate_async(
-                &mut store, &compiled.plugin,
-            ).await?;
-            stores.insert(compiled.name.clone(), (store, instance));
-        }
-        Ok(stores.get_mut(&compiled.name).unwrap())
-    }
+    /// User context for this request.
+    pub user: UserContext,
+    /// Per-request key-value store for plugin communication.
+    pub context: HashMap<String, String>,
+    /// Shared services.
+    services: Option<RequestServices>,
+    /// Plugin-to-plugin invocation depth, bounded by the kernel.
+    pub(crate) invocation_depth: u32,
+    /// Where the queue drain learns the id of the call it dispatched.
+    pub(crate) invocation_sink: Option<Arc<AtomicU64>>,
+    /// The stages a read made for this request draws on.
+    pub(crate) read_stages: Vec<Uuid>,
+    /// The language the page is rendered in, where known.
+    pub(crate) language: Option<String>,
 }
 ```
+
+The dispatcher hands each call its own `RequestState` value, and `instantiate_and_call_export` (`crates/kernel/src/tap/dispatcher.rs`) wraps it in a new `PluginState` inside a new `Store`. A plugin-to-plugin call through `invoke_plugin` gets a clone of its caller's state with the invocation depth raised by one.
 
 ### The WASM Proof-of-Concept (Phase 0)
 
@@ -143,7 +128,7 @@ plugins/
     blog.wasm            # compiled plugin
 ```
 
-The `info.toml` file (replaces Drupal's `.info` files):
+The `info.toml` file (the plugin's metadata manifest):
 
 ```toml
 name = "blog"
@@ -226,13 +211,14 @@ A plugin only exports ONE variant — whichever its code uses. The routing works
 3. **At dispatch time:** The Kernel checks the recorded `data_mode` and calls the corresponding export name.
 4. **On mismatch:** If `.info.toml` says `"handle"` but the plugin doesn't export `tap-item-view`, wasmtime returns a `MissingExport` error at first invocation. This is caught as a `PluginError` and logged. The fix is to align `.info.toml` with the function signature.
 
-### Store Reuse Within a Request
+### Store Lifecycle
 
-The `RequestState` keys stores by plugin name (see `get_or_create_store` above). This means:
+The Kernel instantiates a plugin's module fresh for every tap call: a new `Store` and a new `Instance` each time, even when the same plugin handles two different taps (e.g., `tap_item_view` and `tap_menu`) in the same request. This means:
 
-- **Within a single request**, if the same plugin handles two different taps (e.g., `tap_item_view` and `tap_menu`), the same `Store` and `Instance` are reused. The plugin's WASM linear memory persists across tap calls within that request. Plugins can use global variables for per-request state — similar to Drupal's `static` function variables.
-- **Between requests**, Stores are dropped and returned to the pool. No state carries over. Every request starts clean.
-- **Between plugins**, Stores are separate. Plugin A cannot access Plugin B's WASM memory. Communication between plugins uses host functions (`invoke_plugin`) or shared database state.
+- **Within a single request**, a plugin's WASM linear memory does not carry over from one tap call to the next. Global variables are reset to their initial state on every call; they cannot hold per-request state across calls.
+- **Between requests**, nothing carries over either. Every call starts clean.
+- **Between plugins**, instances are always separate. Plugin A cannot access Plugin B's WASM memory. Communication between plugins uses host functions (`invoke_plugin`) or shared database state.
+- A plugin that needs data to survive across calls must store it outside its own memory, for example in the database or through a host function, since the Kernel does not keep that memory around for it.
 
 ### Stage Context in Tap Invocations
 
@@ -432,13 +418,9 @@ fn visit(
 
 ## 4. The Tap System
 
-### How Drupal 6 Taps Worked
-
-In Drupal 6, taps were "magic functions." If you named a function `blog_node_view()` in your `blog.plugin` file, Drupal would call it when any item was viewed. The discovery mechanism was literally `function_exists()` at runtime.
-
-We can't do that in Rust/WASM. Instead, plugins declare their taps in `.info.toml`, and the Kernel builds a registry at startup.
-
 ### The Tap Registry
+
+Plugins declare their taps in `.info.toml`, and the Kernel builds a registry at startup.
 
 ```rust
 use std::collections::HashMap;

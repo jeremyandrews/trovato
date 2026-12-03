@@ -1,13 +1,13 @@
 # Trovato
 
-A content management system built in Rust, reimagining Drupal 6's mental model with modern foundations: WASM-sandboxed plugins, JSONB field storage, a JSON Render Tree for security, and Stages from day one.
+A content management system built in Rust with modern foundations: WASM-sandboxed plugins, JSONB field storage, a JSON Render Tree for security, and Stages from day one.
 
 **Codebase:** https://github.com/jeremyandrews/trovato
 **Design docs:** v2.1 (Feb 2026)
 
 ## What It Is
 
-Drupal 6's strengths (everything is an item, bolt-on fields via CCK, Gather for querying, taps for extensibility) rebuilt in Rust with:
+Trovato's core model (everything is an item, fields can be added to any item type, Gather for querying, taps for extensibility) built in Rust with:
 
 - **Axum + Tokio** for async HTTP
 - **PostgreSQL** with hybrid relational/JSONB schema (no more N+1 JOINs for fields)
@@ -16,7 +16,7 @@ Drupal 6's strengths (everything is an item, bolt-on fields via CCK, Gather for 
 - **Stages** for content staging baked into the schema from the start
 - **Redis** for sessions, cache, distributed locks
 - **SeaQuery** for type-safe Gather query building
-- **Gander-style observability** middleware
+- **Gander profiling** middleware
 
 ## Key Design Decisions
 
@@ -55,7 +55,7 @@ See [Phases](Phases.md) for the development roadmap.
 - [Web Layer & Sessions](Design-Web-Layer.md) — HTTP routing, middleware, sessions, authentication
 - [Plugin & Tap System](Design-Plugin-System.md) — WASM plugin loading, tap dispatch, SDK
 - [Render Tree & Forms](Design-Render-Theme.md) — JSON render pipeline, Form API
-- [Content Model](Design-Content-Model.md) — Items/CCK, stages, revisions, categories
+- [Content Model](Design-Content-Model.md): items, fields, stages, revisions, categories
 - [Gather Query Engine](Design-Query-Engine.md) — Dynamic query builder
 - [Infrastructure](Design-Infrastructure.md) — Files, cron, search, caching, error handling
 - [Project Meta](Design-Project-Meta.md) — Benchmarks, migration, structure, deps, roadmap, decisions, gaps
@@ -70,7 +70,7 @@ See [Phases](Phases.md) for the development roadmap.
 - [Bottega needs](bottega-needs.md) — A multi-author, multi-blog host checked against `main`: what is present, what is missing, what blocks launch
 
 **Reference:**
-- [Terminology](Terminology.md) — Drupal → Trovato naming map
+- [Terminology](Terminology.md): a glossary of Trovato's terms
 
 ## Open Questions / Gaps (from Section 22)
 
