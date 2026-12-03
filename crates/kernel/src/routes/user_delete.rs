@@ -720,17 +720,38 @@ fn too_many(retry_after: u64) -> Response {
         .into_response()
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/delete",
+        param: super::account::Param::Any,
+        methods: || get(delete_start),
+    },
+    super::account::AccountRoute {
+        path: "/user/delete/reauth",
+        param: super::account::Param::Any,
+        methods: || post(delete_reauth),
+    },
+    super::account::AccountRoute {
+        path: "/user/delete/passkey/start",
+        param: super::account::Param::Any,
+        methods: || post(passkey_start),
+    },
+    super::account::AccountRoute {
+        path: "/user/delete/passkey/finish",
+        param: super::account::Param::Any,
+        methods: || post(passkey_finish),
+    },
+    super::account::AccountRoute {
+        path: "/user/delete/confirm",
+        param: super::account::Param::Any,
+        methods: || get(delete_confirm_form).post(delete_confirm_submit),
+    },
+];
+
 /// Account-deletion routes.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/user/delete", get(delete_start))
-        .route("/user/delete/reauth", post(delete_reauth))
-        .route("/user/delete/passkey/start", post(passkey_start))
-        .route("/user/delete/passkey/finish", post(passkey_finish))
-        .route(
-            "/user/delete/confirm",
-            get(delete_confirm_form).post(delete_confirm_submit),
-        )
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
 }
 
 #[cfg(test)]

@@ -302,12 +302,21 @@ async fn resubscribe(
     Redirect::to("/user/profile").into_response()
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/mail/unsubscribe/{token}",
+        param: super::account::Param::Any,
+        methods: || get(confirm).post(unsubscribe),
+    },
+    super::account::AccountRoute {
+        path: "/user/mail/resubscribe",
+        param: super::account::Param::Any,
+        methods: || post(resubscribe),
+    },
+];
+
 /// The unsubscribe and resubscribe routes.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/user/mail/unsubscribe/{token}",
-            get(confirm).post(unsubscribe),
-        )
-        .route("/user/mail/resubscribe", post(resubscribe))
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
 }

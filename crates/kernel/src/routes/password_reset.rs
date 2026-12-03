@@ -565,15 +565,21 @@ async fn reset_password(state: &AppState, token: &str, password: &str) -> Result
     Ok(true)
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/password-reset",
+        param: super::account::Param::Any,
+        methods: || get(request_form).post(request_reset),
+    },
+    super::account::AccountRoute {
+        path: "/user/password-reset/{token}",
+        param: super::account::Param::Any,
+        methods: || get(validate_token).post(set_password),
+    },
+];
+
 /// Create the password reset router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route(
-            "/user/password-reset",
-            get(request_form).post(request_reset),
-        )
-        .route(
-            "/user/password-reset/{token}",
-            get(validate_token).post(set_password),
-        )
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
 }
