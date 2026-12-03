@@ -483,6 +483,14 @@ fn related_table_filters_and_sorts_return_the_right_rows() {
         let app = shared_app().await;
         ensure_item_type(app).await;
         register_tables();
+        // A run that failed midway leaves its tables; start clean.
+        sqlx::query(
+            "DROP TABLE IF EXISTS test_follow, test_bookmark, test_count, \
+             test_group_content, test_group_member",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
         for ddl in [
             "CREATE TABLE test_follow (follower_id uuid NOT NULL, followed_id uuid NOT NULL, \
              created bigint NOT NULL DEFAULT 0, UNIQUE (follower_id, followed_id))",
