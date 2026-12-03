@@ -3230,6 +3230,25 @@ impl GatherService {
         ]
     }
 
+    /// Validate the feed of gather `query_id`, displayed as `display`, against
+    /// every other gather in `others` (which may include the gather's own
+    /// stored copy; it is ignored): one message per feed path whose RSS path,
+    /// or derived Atom path, another gather's feed already declares or
+    /// derives, naming that gather and the path.
+    ///
+    /// The one check the admin form and `trovato config import` both run before
+    /// a gather is written, so a second feed on a taken path is refused when it
+    /// is saved rather than skipped at the next start
+    /// ([`crate::routes::feed::plan_feeds`]). Paths of one gather that derive
+    /// the same Atom path share it and are accepted.
+    pub fn validate_feed_paths(
+        query_id: &str,
+        display: &QueryDisplay,
+        others: &[GatherQuery],
+    ) -> Vec<String> {
+        crate::routes::feed::feed_path_conflicts(query_id, display, others)
+    }
+
     /// Validate a query definition for safety and correctness.
     ///
     /// Returns a list of validation errors. Empty list means valid.
