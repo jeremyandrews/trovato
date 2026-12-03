@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -151,18 +151,60 @@ fn two_staged_items_of_one_logical_item_never_both_reach_live() {
         2
     );
 
-    // The item whose id names the group is the original: it moves, its copy
-    // does not.
+    // The item whose id names the group is the original: its copy is the
+    // conflict, and while the copy is there nothing moves; once it is gone
+    // the original moves.
     let mut with_original = snapshot.clone();
     with_original.items[0].id = shared;
     let plan = plan_publish(&with_original, &ConflictResolution::OverwriteAll);
+    assert!(plan.steps().is_empty(), "{plan:?}");
     assert_eq!(
-        plan.steps()
+        detect_conflicts(&with_original)
             .iter()
-            .filter(|s| matches!(s, PublishStep::MoveItem { .. }))
+            .map(|c| c.entity_id.clone())
             .collect::<Vec<_>>(),
-        vec![&PublishStep::MoveItem { id: shared }]
+        vec![item(2).to_string()]
     );
+    with_original.items.truncate(1);
+    let plan = plan_publish(&with_original, &ConflictResolution::OverwriteAll);
+    assert_eq!(plan.steps(), &[PublishStep::MoveItem { id: shared }]);
+}
+
+#[test]
+fn a_snapshot_holding_a_copy_publishes_nothing_whatever_the_resolution() {
+    // A copy of a Live item beside an unrelated new page: the snapshot is
+    // malformed, so the page waits with the copy, under every resolution.
+    let live = item(0);
+    let copy = item(1);
+    let page = item(2);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        items: vec![staged_item(copy, live, 10), staged_item(page, page, 10)],
+        live: LiveState {
+            items: vec![live_item_row(live, live, 5)],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    for resolution in [
+        ConflictResolution::Cancel,
+        ConflictResolution::SkipAll,
+        ConflictResolution::OverwriteAll,
+    ] {
+        let plan = plan_publish(&snapshot, &resolution);
+        assert!(plan.steps().is_empty(), "{resolution:?}: {plan:?}");
+        assert!(
+            plan.conflicts()
+                .iter()
+                .any(|c| c.conflict_type == ConflictType::StagedCopy { live_item: live }),
+            "{resolution:?}: {plan:?}"
+        );
+    }
+    // Without the copy the page publishes.
+    let mut clean = snapshot.clone();
+    clean.items.remove(0);
+    let plan = plan_publish(&clean, &ConflictResolution::OverwriteAll);
+    assert_eq!(plan.steps(), &[PublishStep::MoveItem { id: page }]);
 }
 
 #[test]
@@ -1425,11 +1467,16 @@ proptest! {
         let plan = plan_publish(&s, &resolution);
         let group_of = |id: Uuid| s.items.iter().find(|i| i.id == id).map(|i| i.group);
         let mut rows: Vec<(Uuid, Uuid)> = s.live.items.iter().map(|l| (l.id, l.group)).collect();
-        let doubled = |rows: &[(Uuid, Uuid)]| -> BTreeSet<Uuid> {
-            let mut seen = BTreeSet::new();
-            rows.iter().filter(|(_, g)| !seen.insert(*g)).map(|(_, g)| *g).collect()
+        // Live rows per logical item, counted: a group already doubled on
+        // Live (bad data the generator allows) must not get a third row.
+        let per_group = |rows: &[(Uuid, Uuid)]| -> BTreeMap<Uuid, usize> {
+            let mut counts = BTreeMap::new();
+            for (_, g) in rows {
+                *counts.entry(*g).or_insert(0) += 1;
+            }
+            counts
         };
-        let before = doubled(&rows);
+        let before = per_group(&rows);
         for step in plan.steps() {
             match step {
                 PublishStep::MoveItem { id } => rows.push((*id, group_of(*id).unwrap())),
@@ -1442,8 +1489,13 @@ proptest! {
         }
         let ids: BTreeSet<Uuid> = rows.iter().map(|(i, _)| *i).collect();
         prop_assert_eq!(ids.len(), rows.len(), "an item on Live twice: {:?}", rows);
-        let after = doubled(&rows);
-        prop_assert!(after.is_subset(&before), "a logical item gained a Live row: {:?}", after.difference(&before).collect::<Vec<_>>());
+        for (group, count) in per_group(&rows) {
+            let allowed = before.get(&group).copied().unwrap_or(0).max(1);
+            prop_assert!(
+                count <= allowed,
+                "logical item {group} has {count} Live rows after the plan, {allowed} allowed"
+            );
+        }
     }
 
     /// The decision survives a JSON round trip of its input.

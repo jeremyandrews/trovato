@@ -151,6 +151,15 @@ impl StageService {
             .begin()
             .await
             .context("failed to start transaction")?;
+        // One publish at a time, whatever the stage, taken before any row
+        // lock. Two publishes can lock the same Live item (both stages have
+        // a pending revision of it, or one stage published twice at once),
+        // and each would hold a share lock on it while waiting to write it:
+        // a deadlock. Serialized, the second waits here holding nothing.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('stage_publish'))")
+            .execute(&mut *tx)
+            .await
+            .context("failed to wait for other publishes")?;
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
         let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.covered());

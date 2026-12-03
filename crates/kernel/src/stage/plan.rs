@@ -440,6 +440,19 @@ pub fn plan_publish(snapshot: &PublishSnapshot, resolution: &ConflictResolution)
     if matches!(resolution, ConflictResolution::Cancel) && !conflicts.is_empty() {
         return PublishPlan::Cancelled { conflicts };
     }
+    // A snapshot that still holds a copy of a Live item is malformed (B441:
+    // a stage holds revisions, never copies), and is refused whole, whatever
+    // the resolution: the plan names the conflicts and writes nothing, so
+    // nothing in the stage is published until the copy is gone.
+    if conflicts
+        .iter()
+        .any(|c| matches!(c.conflict_type, ConflictType::StagedCopy { .. }))
+    {
+        return PublishPlan::Writes {
+            conflicts,
+            steps: Vec::new(),
+        };
+    }
 
     // A second pass only when the resolution skips a held reference.
     let skipped = skipped_entities(&conflicts, resolution);

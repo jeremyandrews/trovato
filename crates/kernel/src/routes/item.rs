@@ -1970,24 +1970,24 @@ async fn update_item(
     // (B441), built over the stage's version of it.
     let stage = super::helpers::write_stage(&state, &user, &session)
         .await
-        .map_err(|e| AppError::internal_ctx(e, "read the stage of the save"))?;
-    let row_stage = state
+        .map_err(
+            |e| match e.downcast_ref::<super::helpers::StageWriteRefused>() {
+                Some(refused) => AppError::conflict(refused.0),
+                None => AppError::internal_ctx(e, "read the stage of the save"),
+            },
+        )?;
+    // The stage's version of the item; the overlay keeps the row's own stage.
+    let stored = state
         .items()
-        .load(id)
+        .load_in_stage(id, stage)
         .await
-        .ok()
-        .flatten()
-        .map(|i| i.stage_id);
+        .map_err(|e| AppError::internal_ctx(e, "load item"))?
+        .ok_or_else(|| AppError::not_found_id("item", id))?;
+    let row_stage = stored.stage_id;
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is.
     let (fields, form_state) = if request.posted.is_some() {
-        let stored = state
-            .items()
-            .load_in_stage(id, stage)
-            .await
-            .map_err(|e| AppError::internal_ctx(e, "load item"))?
-            .ok_or_else(|| AppError::not_found_id("item", id))?;
         let content_type = state
             .content_types()
             .get(&stored.item_type)
@@ -2052,7 +2052,7 @@ async fn update_item(
 
     // Naming the stage the item is already on is no move (the service clears
     // it), so it does not make a stage save a Live one here either.
-    let moves = input.stage_id.is_some_and(|to| Some(to) != row_stage);
+    let moves = input.stage_id.is_some_and(|to| to != row_stage);
     match state
         .items()
         .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
@@ -2064,7 +2064,7 @@ async fn update_item(
             // new menu link are written on the stage, never on Live.
             let staged_revision = stage.is_some()
                 && !moves
-                && row_stage.is_some_and(|row| Some(row) != stage)
+                && Some(row_stage) != stage
                 && Some(item.stage_id) == stage;
             super::item_form::apply_url_alias(
                 &state,
