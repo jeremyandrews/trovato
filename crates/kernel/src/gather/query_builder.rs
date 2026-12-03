@@ -660,6 +660,13 @@ impl GatherQueryBuilder {
                         Self::cust_or_null(Some(self.base_title_sql(table))),
                         Alias::new(field.result_key()),
                     );
+                } else if field.field_name == "fields" && self.pending_applies_to(table) {
+                    // The whole fields object, as a path into it is: the
+                    // stage's pending revision over the Live row.
+                    query.expr_as(
+                        Self::cust_or_null(Some(self.base_fields_sql(table))),
+                        Alias::new(field.result_key()),
+                    );
                 } else {
                     // Regular column
                     query.column((Alias::new(table), Alias::new(&field.field_name)));
@@ -3168,5 +3175,39 @@ mod tests {
             sql1, sql2,
             "with_language(None) should produce identical SQL"
         );
+    }
+
+    /// A gather that projects the whole `fields` column, read in a stage,
+    /// returns the stage's pending fields over Live's, as a path into them
+    /// and `SELECT *` do; on Live the column is read as it is.
+    #[test]
+    fn an_explicit_fields_projection_in_a_stage_reads_the_pending_revision() {
+        let stage = Uuid::now_v7();
+        let def = || QueryDefinition {
+            base_table: "item".to_string(),
+            fields: vec![
+                QueryField {
+                    field_name: "id".to_string(),
+                    table_alias: None,
+                    label: None,
+                },
+                QueryField {
+                    field_name: "fields".to_string(),
+                    table_alias: None,
+                    label: None,
+                },
+            ],
+            stage_aware: true,
+            ..Default::default()
+        };
+        let staged =
+            GatherQueryBuilder::new_with_stages(def(), vec![stage, LIVE_STAGE_ID]).build(1, 10);
+        assert!(
+            staged.contains("COALESCE(\"_sr\".\"fields\", \"item\".\"fields\") AS \"fields\""),
+            "{staged}"
+        );
+        let live = GatherQueryBuilder::new(def(), LIVE_STAGE_ID).build(1, 10);
+        assert!(!live.contains("_sr"), "{live}");
+        assert!(live.contains("\"item\".\"fields\""), "{live}");
     }
 }

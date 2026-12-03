@@ -1203,11 +1203,20 @@ impl ItemService {
     /// title and fields of a draft ahead of the published revision, over the
     /// item row. `None` for an item whose type is not moderated. One query
     /// more than a load, on the edit form only.
-    pub async fn load_for_moderation(&self, item: &Item) -> Result<Option<(&'static str, Item)>> {
+    /// In a stage (`stage`, for an item that is not the stage's own) the
+    /// editor works on the stage's pending revision, not on a draft on Live.
+    pub async fn load_for_moderation(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(&'static str, Item)>> {
         if !self.is_moderated(&item.item_type).await {
             return Ok(None);
         }
-        let latest = Item::latest_revision(&self.inner.pool, item.id).await?;
+        let latest = match Self::revision_stage(item, stage, false) {
+            Some(stage) => Item::pending_revision(&self.inner.pool, stage, item.id).await?,
+            None => Item::latest_revision(&self.inner.pool, item.id).await?,
+        };
         let state = Self::moderation_state_of(item, latest.as_ref());
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
@@ -1387,16 +1396,16 @@ impl ItemService {
         .fetch_all(&self.inner.pool)
         .await
         .context("failed to read the stage's pending revisions")?;
-        let by_id: HashMap<Uuid, (String, i16, serde_json::Value, i64)> = rows
+        let mut by_id: HashMap<Uuid, (String, i16, serde_json::Value, i64)> = rows
             .into_iter()
             .map(|(id, title, status, fields, created)| (id, (title, status, fields, created)))
             .collect();
         for item in items.iter_mut() {
-            if let Some((title, status, fields, created)) = by_id.get(&item.id) {
-                item.title = title.clone();
-                item.status = *status;
-                item.fields = fields.clone();
-                item.changed = *created;
+            if let Some((title, status, fields, created)) = by_id.remove(&item.id) {
+                item.title = title;
+                item.status = status;
+                item.fields = fields;
+                item.changed = created;
             }
         }
         Ok(())
@@ -1967,16 +1976,21 @@ impl ItemService {
             anyhow::bail!("access denied");
         }
 
+        // A stage change is a move, decided by the workflow (the edit access
+        // just checked is the other half of the rule). Asking for the stage the
+        // item is already on is no move at all, so it is cleared before the
+        // save is placed: naming the item's own stage never turns a stage save
+        // into a Live one.
+        if input.stage_id == Some(existing.stage_id) {
+            input.stage_id = None;
+        }
+        // The current revision the edit is built from, as read: a stage's
+        // first edit records it as the base, so a Live save after this read
+        // is a `live_modified` conflict rather than taken for the base.
+        let base = existing.current_revision_id;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
-        }
-
-        // A stage change is a move, decided by the workflow (the edit access
-        // just checked is the other half of the rule). Asking for the stage the
-        // item is already on is no move at all.
-        if input.stage_id == Some(existing.stage_id) {
-            input.stage_id = None;
         }
         if let Some(to) = input.stage_id {
             let view = self.stage_view().await?;
@@ -1992,7 +2006,12 @@ impl ItemService {
         let mut moderated_state = None;
         let mut forward = false;
         if self.is_moderated(&existing.item_type).await {
-            let latest = Item::latest_revision(&self.inner.pool, id).await?;
+            // In a stage the edit continues the stage's own revision (none
+            // yet: the Live item as it is), never a draft on Live.
+            let latest = match in_stage {
+                Some(stage) => Item::pending_revision(&self.inner.pool, stage, id).await?,
+                None => Item::latest_revision(&self.inner.pool, id).await?,
+            };
             let from = Self::moderation_state_of(&existing, latest.as_ref());
             let requested = match (moderation_state, input.status) {
                 (Some(name), _) => Some(name),
@@ -2126,6 +2145,7 @@ impl ItemService {
                 fields,
                 input.log.as_deref(),
                 moderated_state,
+                base,
             )
             .await?;
             let mut staged = existing.clone();

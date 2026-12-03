@@ -160,11 +160,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     // default stage (the one an import puts new items on) is that stage's
     // pending revision of the item (B441): never a copy, and never a write
     // to Live before the stage publishes.
-    let default_stage: Option<Uuid> =
-        sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
+    // Read only for an existing item: a new one goes where the insert puts
+    // it, which reads the default stage itself.
+    let default_stage: Option<Uuid> = match &stored {
+        Some(_) => sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
             .fetch_optional(&mut *run.tx)
             .await
-            .context("failed to read the default stage")?;
+            .context("failed to read the default stage")?,
+        None => None,
+    };
     if let Some(stored) = &stored
         && let Some(stage) = default_stage.filter(|s| *s != LIVE_STAGE_ID && *s != stored.stage_id)
     {
@@ -375,20 +379,16 @@ async fn import_pending_revision(
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the stage's revision")?;
-    sqlx::query(
-        "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, base_revision_id, \
-         staged_by, staged_at) VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (stage_id, item_id) DO UPDATE SET revision_id = EXCLUDED.revision_id",
+    Item::point_stage_at(
+        &mut run.tx,
+        stage,
+        stored.id,
+        revision_id,
+        stored.current_revision_id,
+        revision_author,
+        r.changed,
     )
-    .bind(stage)
-    .bind(stored.id)
-    .bind(revision_id)
-    .bind(stored.current_revision_id)
-    .bind(revision_author)
-    .bind(r.changed)
-    .execute(&mut *run.tx)
-    .await
-    .context("failed to point the stage at its revision")?;
+    .await?;
     Ok(Outcome::Updated)
 }
 

@@ -114,6 +114,32 @@ impl UrlAliasService {
         Ok(alias)
     }
 
+    /// Remove `item`'s aliases on its own stage (`item.stage_id`) only: what an
+    /// edit in a stage clears, so Live's address and other stages' stay.
+    pub async fn clear_for_item_on_its_stage(&self, item: &Item) -> Result<u64> {
+        let source = format!("/item/{}", item.id);
+        let removed = sqlx::query("DELETE FROM url_alias WHERE source = $1 AND stage_id = $2")
+            .bind(&source)
+            .bind(item.stage_id)
+            .execute(&self.pool)
+            .await
+            .context("failed to delete the stage's url aliases")?
+            .rows_affected();
+        if removed > 0 {
+            crate::menu::invalidate_config_menus();
+            self.audit
+                .record(
+                    "delete",
+                    "url_alias",
+                    &source,
+                    None,
+                    serde_json::json!({ "source": source, "count": removed, "stage_id": item.stage_id }),
+                )
+                .await;
+        }
+        Ok(removed)
+    }
+
     /// Remove every alias of `item`. Returns how many there were.
     pub async fn clear_for_item(&self, item: &Item) -> Result<u64> {
         let source = format!("/item/{}", item.id);

@@ -1404,10 +1404,10 @@ fn describe_conflict(
             conflict.code = ConflictCode::StagedCopy;
             conflict.target = Some(format!("/item/{live_item}"));
             conflict.skip_keeps = format!(
-                "It stays on this stage either way: {quoted} is a copy of Live item {live_item}, and a change to a Live item is a revision of it now."
+                "It stays on this stage either way: {quoted} is a copy of item {live_item}, and a change to an item is a revision of it now."
             );
             conflict.overwrite_loses = format!(
-                "Overwrite cannot publish it either: Live would hold {live_item} twice. The B441 migration turns the copy into a pending revision."
+                "Overwrite cannot publish it either: Live would hold two rows of item {live_item}. The B441 migration turns a copy of a Live item into a pending revision."
             );
         }
         ConflictType::MissingTarget { target } => {
@@ -1583,8 +1583,7 @@ pub fn published_items(
     plan: &PublishPlan,
     details: &ReviewDetails,
 ) -> Vec<PublishedItem> {
-    let revision = |id: Uuid| details.items.get(&id).and_then(|d| d.revision);
-    let revision_of = revision;
+    let current_revision = |id: Uuid| details.items.get(&id).and_then(|d| d.revision);
     let lookup = Lookup::of(snapshot);
     let mut out = Vec::new();
     for step in plan.steps() {
@@ -1602,8 +1601,8 @@ pub fn published_items(
                     } else {
                         ItemChange::New
                     },
-                    live_revision_before: live.and_then(|l| revision(l.id)),
-                    live_revision_after: revision(*id),
+                    live_revision_before: live.and_then(|l| current_revision(l.id)),
+                    live_revision_after: current_revision(*id),
                 });
             }
             PublishStep::PublishRevision { item, revision } => {
@@ -1614,7 +1613,7 @@ pub fn published_items(
                     item_id: *item,
                     title: r.title.clone(),
                     change: ItemChange::Changed,
-                    live_revision_before: revision_of(*item),
+                    live_revision_before: current_revision(*item),
                     live_revision_after: Some(*revision),
                 });
             }
@@ -1628,7 +1627,7 @@ pub fn published_items(
                     item_id: *id,
                     title,
                     change: ItemChange::Deleted,
-                    live_revision_before: revision(*id),
+                    live_revision_before: current_revision(*id),
                     live_revision_after: None,
                 });
             }

@@ -124,6 +124,48 @@ fn a_skipped_alias_keeps_its_steps_and_its_menu_links_out() {
 }
 
 #[test]
+fn two_staged_items_of_one_logical_item_never_both_reach_live() {
+    // Two staged rows share group 9, which nothing on Live has: one publish
+    // must not put two rows of it on Live.
+    let shared = item(9);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        items: vec![
+            staged_item(item(1), shared, 10),
+            staged_item(item(2), shared, 10),
+        ],
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+    let moved = plan
+        .steps()
+        .iter()
+        .filter(|s| matches!(s, PublishStep::MoveItem { .. }))
+        .count();
+    assert_eq!(moved, 0, "{plan:?}");
+    assert_eq!(
+        detect_conflicts(&snapshot)
+            .iter()
+            .filter(|c| c.conflict_type == ConflictType::StagedCopy { live_item: shared })
+            .count(),
+        2
+    );
+
+    // The item whose id names the group is the original: it moves, its copy
+    // does not.
+    let mut with_original = snapshot.clone();
+    with_original.items[0].id = shared;
+    let plan = plan_publish(&with_original, &ConflictResolution::OverwriteAll);
+    assert_eq!(
+        plan.steps()
+            .iter()
+            .filter(|s| matches!(s, PublishStep::MoveItem { .. }))
+            .collect::<Vec<_>>(),
+        vec![&PublishStep::MoveItem { id: shared }]
+    );
+}
+
+#[test]
 fn an_item_changed_on_live_after_staging_is_live_modified() {
     let live = item(0);
     let copy = item(1);
@@ -1373,10 +1415,10 @@ proptest! {
         prop_assert!(new.is_empty(), "dangling after publish: {new:?}");
     }
 
-    /// After any plan no item id is on Live twice, and no logical item on
-    /// Live gains a second Live row: a stage's change to a Live item
-    /// publishes as a revision of it, and a copy is never moved beside its
-    /// original. (A group with no Live row has no Live item to duplicate.)
+    /// After any plan no item id is on Live twice, and no logical item gains
+    /// a second Live row: a stage's change to a Live item publishes as a
+    /// revision of it, and a copy (of a Live item, or of another staged
+    /// item) is never moved beside its original.
     #[test]
     fn no_item_or_logical_item_is_on_live_twice_after_a_plan(raw in raw(), resolution in resolution()) {
         let s = build(&raw);
@@ -1400,8 +1442,7 @@ proptest! {
         }
         let ids: BTreeSet<Uuid> = rows.iter().map(|(i, _)| *i).collect();
         prop_assert_eq!(ids.len(), rows.len(), "an item on Live twice: {:?}", rows);
-        let on_live: BTreeSet<Uuid> = s.live.items.iter().map(|l| l.group).collect();
-        let after: BTreeSet<Uuid> = doubled(&rows).intersection(&on_live).copied().collect();
+        let after = doubled(&rows);
         prop_assert!(after.is_subset(&before), "a logical item gained a Live row: {:?}", after.difference(&before).collect::<Vec<_>>());
     }
 

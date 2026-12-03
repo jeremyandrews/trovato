@@ -1705,7 +1705,8 @@ async fn create_item(
     if let Some(posted) = request.posted.as_ref() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
     }
-    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true).await;
+    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true, false)
+        .await;
 
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
@@ -1967,7 +1968,9 @@ async fn update_item(
     let user = get_user_context(&session, &state).await;
     // A save in a stage is a revision of the item pending in that stage
     // (B441), built over the stage's version of it.
-    let stage = super::helpers::viewer_stage(&state, &user, &session).await;
+    let stage = super::helpers::write_stage(&state, &user, &session)
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "read the stage of the save"))?;
     let row_stage = state
         .items()
         .load(id)
@@ -2047,7 +2050,9 @@ async fn update_item(
         return Err(refusal);
     }
 
-    let moves = input.stage_id.is_some();
+    // Naming the stage the item is already on is no move (the service clears
+    // it), so it does not make a stage save a Live one here either.
+    let moves = input.stage_id.is_some_and(|to| Some(to) != row_stage);
     match state
         .items()
         .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
@@ -2061,8 +2066,14 @@ async fn update_item(
                 && !moves
                 && row_stage.is_some_and(|row| Some(row) != stage)
                 && Some(item.stage_id) == stage;
-            super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), false)
-                .await;
+            super::item_form::apply_url_alias(
+                &state,
+                &item,
+                request.url_alias.as_deref(),
+                false,
+                staged_revision,
+            )
+            .await;
 
             // The comment setting is on the item row, not revisioned: a stage
             // edit of a Live item leaves it as it is.

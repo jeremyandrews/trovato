@@ -500,18 +500,27 @@ async fn refuse_in_stage(
     user_ctx: &crate::tap::UserContext,
     id: Uuid,
 ) -> Option<Response> {
-    let stage = super::helpers::viewer_stage(state, user_ctx, session).await?;
-    let item = state.items().load(id).await.ok().flatten()?;
-    if item.stage_id == stage {
-        return None;
-    }
-    flash::set(
-        session,
-        flash::Level::Warning,
-        "Translations are not saved in a stage: switch to Live to change this item's translations."
-            .to_string(),
-    )
-    .await;
+    // What cannot be read refuses, as a save meant for a stage must never
+    // land on Live because a lookup failed.
+    let message = match super::helpers::write_stage(state, user_ctx, session).await {
+        Ok(None) => return None,
+        Ok(Some(stage)) => match state.items().load(id).await {
+            Ok(Some(item)) if item.stage_id == stage => return None,
+            Ok(None) => return None,
+            Ok(Some(_)) => {
+                "Translations are not saved in a stage: switch to Live to change this item's translations."
+            }
+            Err(e) => {
+                tracing::error!(error = %e, item_id = %id, "loading the item to translate failed");
+                "The item could not be read; nothing was saved."
+            }
+        },
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "the stage of a save could not be read");
+            "The stage you are working in could not be read; nothing was saved."
+        }
+    };
+    flash::set(session, flash::Level::Warning, message.to_string()).await;
     Some(Redirect::to(&format!("/admin/content/{id}/translate")).into_response())
 }
 

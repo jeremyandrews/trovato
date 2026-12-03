@@ -77,7 +77,20 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     // The stage's pending revisions of existing items (B441), the pointers
-    // locked for the publish that consumes them.
+    // locked for the publish that consumes them. The items come first, as
+    // every writer of a pointer that also locks its item (an import) takes
+    // the item before the pointer: the same order, so neither waits on the
+    // other in a cycle.
+    if lock {
+        sqlx::query(
+            "SELECT id FROM item WHERE id IN \
+             (SELECT item_id FROM stage_item_revision WHERE stage_id = $1) ORDER BY id FOR SHARE",
+        )
+        .bind(source)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to lock the items the stage has revisions of")?;
+    }
     let rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT p.item_id, i.item_group_id, p.revision_id, p.base_revision_id, p.staged_at, \
          r.title FROM stage_item_revision p \
@@ -768,13 +781,33 @@ async fn publish_revisions(
             items.len()
         );
     }
+    // Each item's file references follow its published fields, as on any
+    // save; a type's field definitions are read once for the batch.
+    let mut definitions = HashMap::new();
     for row in &rows {
         let id: Uuid = row.get("id");
         let item_type: String = row.get("type");
         let fields: serde_json::Value = row.get("fields");
-        crate::content::file_refs::sync_item_file_references_for(tx, id, &item_type, &fields)
-            .await?;
+        if !definitions.contains_key(&item_type) {
+            let loaded = crate::content::file_refs::load_field_definitions(tx, &item_type).await?;
+            definitions.insert(item_type.clone(), loaded);
+        }
+        let refs =
+            crate::content::file_refs::extract_file_references(&fields, &definitions[&item_type]);
+        crate::content::file_refs::sync_item_file_references(tx, id, &refs).await?;
     }
+    // From now on these revisions are Live history, published now.
+    sqlx::query(
+        "INSERT INTO stage_published_revision (revision_id, item_id, published_at) \
+         SELECT revision_id, item_id, $2 FROM unnest($1::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
+         ON CONFLICT (revision_id) DO NOTHING",
+    )
+    .bind(&items)
+    .bind(now)
+    .bind(&revisions)
+    .execute(&mut **tx)
+    .await
+    .context("failed to record the published revisions")?;
     sqlx::query("DELETE FROM stage_item_revision WHERE stage_id = $1 AND item_id = ANY($2)")
         .bind(source)
         .bind(&items)

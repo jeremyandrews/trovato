@@ -113,13 +113,15 @@ pub enum ConflictType {
         /// The path it points at.
         target: String,
     },
-    /// A staged item that is a copy of a Live item (a second row of its
-    /// `item_group_id`), the representation stages used before B441. A
-    /// change to a Live item is a pending revision of it now, so a copy is
-    /// never published, whatever the resolution; the B441 migration
-    /// (`stage_retire_item_copies`) converts one.
+    /// A staged item that is a copy (a second row of its `item_group_id`):
+    /// of a Live item, the representation stages used before B441, or of
+    /// another of the stage's items. A change to an existing item is a
+    /// pending revision of it now, so a copy is never published, whatever the
+    /// resolution; the B441 migration (`stage_retire_item_copies`) converts a
+    /// copy of a Live item.
     StagedCopy {
-        /// The Live item it copies.
+        /// The item it copies: the Live row, or the logical item it shares
+        /// with another staged item.
         live_item: Uuid,
     },
 }

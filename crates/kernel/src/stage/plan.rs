@@ -485,6 +485,8 @@ struct SnapshotIndex<'a> {
     live_config: HashMap<(&'a str, &'a str), i64>,
     /// The current revision of each Live item with a pending revision.
     live_current: HashMap<Uuid, Option<Uuid>>,
+    /// How many of the stage's own items share each logical item.
+    staged_groups: HashMap<Uuid, usize>,
 }
 
 impl<'a> SnapshotIndex<'a> {
@@ -507,8 +509,13 @@ impl<'a> SnapshotIndex<'a> {
                 .or_insert(l.changed);
             *changed = (*changed).max(l.changed);
         }
+        let mut staged_groups: HashMap<Uuid, usize> = HashMap::new();
+        for i in &snapshot.items {
+            *staged_groups.entry(i.group).or_default() += 1;
+        }
         Self {
             others,
+            staged_groups,
             live_items: snapshot.live.items.iter().map(|l| (l.id, l)).collect(),
             live_groups,
             live_config,
@@ -759,17 +766,22 @@ fn revision_missing(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<Co
         .collect()
 }
 
-/// The Live item a staged item is a copy of: a Live row of its logical item
-/// that is not itself. A stage change to a Live item is a pending revision
-/// (B441); a copy is malformed and never moves.
-fn copy_of<'a>(index: &SnapshotIndex<'a>, staged: &StagedItem) -> Option<&'a LiveItem> {
-    index
-        .live_groups
-        .get(&staged.group)?
-        .iter()
-        .copied()
-        .filter(|l| l.id != staged.id)
-        .min_by_key(|l| l.id)
+/// The item a staged item is a copy of, if it is one: a Live row of its
+/// logical item that is not itself, or, when no Live row has it, the logical
+/// item another of the stage's items shares with it (the item whose id names
+/// the group is the original and is no copy). A stage change to an existing
+/// item is a pending revision (B441); a copy is malformed and never moves, so
+/// one publish never puts two rows of one logical item on Live.
+fn copy_of(index: &SnapshotIndex<'_>, staged: &StagedItem) -> Option<Uuid> {
+    if let Some(live) = index.live_groups.get(&staged.group).and_then(|rows| {
+        rows.iter()
+            .filter(|l| l.id != staged.id)
+            .min_by_key(|l| l.id)
+    }) {
+        return Some(live.id);
+    }
+    let shared = index.staged_groups.get(&staged.group).copied().unwrap_or(0) > 1;
+    (shared && staged.id != staged.group).then_some(staged.group)
 }
 
 /// Staged items that are copies of Live items: each reported, and held
@@ -779,11 +791,11 @@ fn staged_copies(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<Confl
         .items
         .iter()
         .filter_map(|s| {
-            let live = copy_of(index, s)?;
+            let copied = copy_of(index, s)?;
             Some(labelled(
                 s.id,
                 &s.title,
-                ConflictType::StagedCopy { live_item: live.id },
+                ConflictType::StagedCopy { live_item: copied },
             ))
         })
         .collect()

@@ -7,13 +7,34 @@
 -- its stage's aliases and menu links to any form of `/item/{copy}` (the four
 -- `stage::plan::item_paths` reads) are repointed to `/item/{original}`; its
 -- comments and file references move to the original; then the copy row is
--- deleted. The original's base revision is its newest Live revision made
--- before the copy was, so a Live edit after the copy is still a
--- `live_modified` conflict, as it was. Two copies of one item on one stage:
--- the newer one is the pending revision, the older one stays as history.
+-- deleted. The original's base revision is the revision Live showed when the
+-- copy was made: its current revision when that is no newer than the copy
+-- (the same second counts as before, and a draft ahead of it is never taken
+-- for it), else its newest Live revision no newer than the copy. A Live edit
+-- after the copy is still a `live_modified` conflict, as it was. Two copies
+-- of one item on one stage: the newer one is the pending revision, the older
+-- one stays as history.
+--
+-- Translations are not revisioned, so a copy's translations cannot become
+-- part of the pending revision. They are kept, row for row, in
+-- `stage_retired_copy_translation` (with the copy, the original and the
+-- stage they belonged to) before the copy goes, rather than dropped.
 --
 -- The function is kept so a later check (and the B441 test) can run it on
 -- one stage; `p_stage` NULL is every stage. It returns what it did.
+CREATE TABLE IF NOT EXISTS stage_retired_copy_translation (
+    copy_id UUID NOT NULL,
+    original_id UUID NOT NULL,
+    stage_id UUID NOT NULL,
+    language VARCHAR(12) NOT NULL,
+    title TEXT NOT NULL,
+    fields JSONB NOT NULL,
+    created BIGINT,
+    changed BIGINT,
+    retired_at BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::bigint,
+    PRIMARY KEY (copy_id, language)
+);
+
 CREATE OR REPLACE FUNCTION stage_retire_item_copies(p_stage UUID DEFAULT NULL)
 RETURNS JSONB AS $$
 DECLARE
@@ -51,10 +72,15 @@ BEGIN
         ORDER BY (o.id = c.item_group_id) DESC, o.created, o.id
         LIMIT 1;
 
-        SELECT r.id INTO base FROM item_revision r
-        WHERE r.item_id = original AND r.stage_id IS NULL AND r.created < c.created
-        ORDER BY r.created DESC, r.id DESC
-        LIMIT 1;
+        SELECT r.id INTO base FROM item o
+        JOIN item_revision r ON r.id = o.current_revision_id
+        WHERE o.id = original AND r.created <= c.created;
+        IF base IS NULL THEN
+            SELECT r.id INTO base FROM item_revision r
+            WHERE r.item_id = original AND r.stage_id IS NULL AND r.created <= c.created
+            ORDER BY r.created DESC, r.id DESC
+            LIMIT 1;
+        END IF;
 
         new_revision := gen_random_uuid();
         INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created,
@@ -101,13 +127,19 @@ BEGIN
         GET DIAGNOSTICS moved = ROW_COUNT;
         n_files := n_files + moved;
 
-        -- A copy's translations were the stage's, and translations are not
-        -- revisioned: they are counted, and go with the copy. The table is
-        -- the translation plugin's, so it may not exist.
+        -- A copy's translations are kept aside (see above), then go with
+        -- the copy. The table is the translation plugin's, so it may not
+        -- exist.
         IF to_regclass('item_translation') IS NOT NULL THEN
-            EXECUTE 'DELETE FROM item_translation WHERE item_id = $1' USING c.id;
+            EXECUTE 'INSERT INTO stage_retired_copy_translation '
+                    '(copy_id, original_id, stage_id, language, title, fields, created, changed) '
+                    'SELECT item_id, $2, $3, language, title, fields, created, changed '
+                    'FROM item_translation WHERE item_id = $1 '
+                    'ON CONFLICT (copy_id, language) DO NOTHING'
+                USING c.id, original, c.stage_id;
             GET DIAGNOSTICS moved = ROW_COUNT;
             n_translations := n_translations + moved;
+            EXECUTE 'DELETE FROM item_translation WHERE item_id = $1' USING c.id;
         END IF;
 
         DELETE FROM stage_deletion
@@ -124,7 +156,7 @@ BEGIN
         'file_references_moved', n_files,
         'aliases_repointed', n_aliases,
         'menu_links_repointed', n_links,
-        'translations_dropped', n_translations
+        'translations_kept_aside', n_translations
     );
 END;
 $$ LANGUAGE plpgsql;

@@ -574,13 +574,13 @@ async fn discard_set(
             .context("failed to find the staged menu links")?;
         }
         DiscardTarget::Revision(id) => {
-            preview.revisions = stage_ids(
-                format!(
-                    "SELECT item_id FROM stage_item_revision WHERE stage_id = $1 \
-                     AND item_id::text = ANY($2){lock_clause}"
-                ),
-                vec![id.to_string()],
-            )
+            // By its primary key (stage, item): one row, whatever the stage holds.
+            preview.revisions = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+                "SELECT item_id FROM stage_item_revision WHERE stage_id = $1 \
+                 AND item_id = $2{lock_clause}"
+            )))
+            .bind(stage_id)
+            .bind(*id)
             .fetch_all(&mut **tx)
             .await
             .context("failed to find the pending revision")?;
