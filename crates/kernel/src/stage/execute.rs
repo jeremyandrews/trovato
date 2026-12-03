@@ -6,7 +6,9 @@
 //! deletion records, the items it deletes and the Live aliases and menu links
 //! those deletions remove) and holds a `FOR KEY SHARE` lock on every Live
 //! item a staged alias or menu link points at, so none of them can be deleted
-//! between the plan and the commit. Conflict detection reads without locks.
+//! between the plan and the commit, and a `FOR SHARE` lock on the Live copy of
+//! every staged item, so none can be edited in that time either. Conflict
+//! detection reads without locks.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -28,6 +30,11 @@ use crate::models::stage::LIVE_STAGE_ID;
 /// ` FOR UPDATE` when `lock`, else nothing.
 fn for_update(lock: bool) -> &'static str {
     if lock { " FOR UPDATE" } else { "" }
+}
+
+/// ` FOR SHARE` when `lock`, else nothing.
+fn for_share(lock: bool) -> &'static str {
+    if lock { " FOR SHARE" } else { "" }
 }
 
 /// ` FOR KEY SHARE` when `lock`, else nothing.
@@ -214,12 +221,16 @@ async fn load_live(
         .await
         .context("failed to load the referenced items")?,
     );
-    // Live copies of the staged items, for the live modified check.
+    // Live copies of the staged items, for the live modified check. Locked
+    // against an edit until the publish commits, so a Live edit cannot land
+    // between the plan (and a reviewed publish's fingerprint) and the commit
+    // unseen: one in flight is waited for and then read.
     rows.extend(
-        sqlx::query(
+        sqlx::query(AssertSqlSafe(format!(
             "SELECT id, item_group_id, changed, title, stage_id FROM item \
-             WHERE item_group_id = ANY($1) AND stage_id = $2 AND id <> ALL($3) ORDER BY id",
-        )
+             WHERE item_group_id = ANY($1) AND stage_id = $2 AND id <> ALL($3) ORDER BY id{}",
+            for_share(lock)
+        )))
         .bind(&groups)
         .bind(target)
         .bind(&staged)
