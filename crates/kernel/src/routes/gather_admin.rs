@@ -487,6 +487,11 @@ fn feed_path_errors(
     query_id: &str,
     display: &QueryDisplay,
 ) -> Vec<ValidationError> {
+    // Most saves declare no feed: nothing to compare, so the registry is not
+    // copied for them.
+    if display.feed.is_none() {
+        return Vec::new();
+    }
     GatherService::validate_feed_paths(query_id, display, &state.gather().list_queries())
         .into_iter()
         .map(ValidationError::form)

@@ -263,6 +263,11 @@ pub struct PlannedFeed {
 #[derive(Debug, Clone, Default)]
 pub struct FeedPlan {
     feeds: Vec<PlannedFeed>,
+    /// `(query_id, path)` → index into `feeds`, so a page's lookup is one
+    /// hash probe per argument path.
+    index: HashMap<(String, String), usize>,
+    /// Every gather the plan was settled from, feed or none.
+    known: HashSet<String>,
 }
 
 impl FeedPlan {
@@ -274,9 +279,29 @@ impl FeedPlan {
 
     /// The settled entry for `path` of gather `query_id`, if it was planned.
     pub fn get(&self, query_id: &str, path: &str) -> Option<&PlannedFeed> {
-        self.feeds
-            .iter()
-            .find(|feed| feed.query_id == query_id && feed.path == path)
+        self.index
+            .get(&(query_id.to_string(), path.to_string()))
+            .map(|&n| &self.feeds[n])
+    }
+
+    /// Whether gather `query_id` was among the gathers the plan was settled
+    /// from.
+    pub fn knows(&self, query_id: &str) -> bool {
+        self.known.contains(query_id)
+    }
+
+    fn new(feeds: Vec<PlannedFeed>, known: HashSet<String>) -> Self {
+        let mut index = HashMap::new();
+        for (n, feed) in feeds.iter().enumerate() {
+            index
+                .entry((feed.query_id.clone(), feed.path.clone()))
+                .or_insert(n);
+        }
+        Self {
+            feeds,
+            index,
+            known,
+        }
     }
 }
 
@@ -450,7 +475,8 @@ fn settle(queries: &[GatherQuery], warn: bool) -> (FeedPlan, Vec<(DeclaredFeed<'
         }
     }
 
-    (FeedPlan { feeds }, declared)
+    let known = queries.iter().map(|q| q.query_id.clone()).collect();
+    (FeedPlan::new(feeds, known), declared)
 }
 
 /// Why `display`'s feed cannot be saved as gather `query_id` beside `others`:
@@ -487,19 +513,21 @@ pub fn feed_path_conflicts(
         }
         for theirs in usable_paths(other, false) {
             for mine in &own {
-                let message = if mine.path_key == theirs.path_key {
+                let message = if overlap(&mine.path_key, &theirs.path_key) {
                     format!(
                         "Feed path {} is already the feed path of gather '{}'. Rename one of \
                          the two.",
                         mine.path, other.query_id
                     )
-                } else if mine.atom_key == theirs.atom_key {
+                } else if overlap(&mine.atom_key, &theirs.atom_key) {
                     format!(
                         "Feed path {} gives the Atom path {}, which gather '{}' already gives \
                          from its feed path {}. Rename one of the two paths.",
                         mine.path, mine.atom, other.query_id, theirs.path
                     )
-                } else if mine.path_key == theirs.atom_key || mine.atom_key == theirs.path_key {
+                } else if overlap(&mine.path_key, &theirs.atom_key)
+                    || overlap(&mine.atom_key, &theirs.path_key)
+                {
                     format!(
                         "Feed path {} collides with gather '{}''s feed path {}. Rename one of \
                          the two.",
@@ -515,6 +543,18 @@ pub fn feed_path_conflicts(
         }
     }
     messages
+}
+
+/// Whether two route keys can answer one URL: the same number of segments,
+/// each equal or an argument (`{}`) on either side. `/author/{}/feed.atom` and
+/// `/author/alice/feed.atom` overlap: axum sends Alice's address to the literal
+/// route, so the argument feed would advertise another gather's document there.
+fn overlap(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+    a.len() == b.len()
+        && a.iter()
+            .zip(&b)
+            .all(|(x, y)| x == y || *x == "{}" || *y == "{}")
 }
 
 /// Every feed declared by a gather query that takes no argument, for the
@@ -577,10 +617,12 @@ pub fn argument_feed_links(
     )
 }
 
-/// [`argument_feed_links`] against `plan`: a path the router skipped is not
-/// advertised, and a feed served as RSS only advertises no Atom URL. A path
-/// the plan does not know (a gather saved since startup, which the router
-/// will serve after the next restart) is settled as if `query` were alone.
+/// [`argument_feed_links`] against `plan`, the plan the router was built
+/// from: only what the router serves is advertised. A path the router skipped
+/// is not, a feed served as RSS only advertises no Atom URL, and a path a
+/// gather the plan knows has declared since startup (not served until the
+/// next restart) is not advertised either. A gather registered since startup,
+/// which the plan never saw, is settled on its own.
 pub fn argument_feed_links_in(
     plan: &FeedPlan,
     query: &GatherQuery,
@@ -589,16 +631,20 @@ pub fn argument_feed_links_in(
     let Some(feed) = query.display.feed.as_ref() else {
         return Vec::new();
     };
-    let alone = settle(std::slice::from_ref(query), false).0;
+    let alone;
+    let plan = if plan.knows(&query.query_id) {
+        plan
+    } else {
+        alone = settle(std::slice::from_ref(query), false).0;
+        &alone
+    };
     let title = feed_title(query);
     declared_paths(feed)
         .filter_map(|path| {
             let segment = path_argument(path).ok()??;
             let value = segments.get(&segment)?;
             binding_for(query, &segment)?;
-            let planned = plan
-                .get(&query.query_id, path)
-                .or_else(|| alone.get(&query.query_id, path))?;
+            let planned = plan.get(&query.query_id, path)?;
             if !planned.served {
                 return None;
             }
@@ -1919,6 +1965,33 @@ mod tests {
         assert!(
             feed_path_conflicts("blog", &display(feed("/blog/feed")), &others).is_empty(),
             "a gather never collides with its own stored copy"
+        );
+    }
+
+    /// A literal path inside another gather's argument pattern is the same
+    /// address for one value of the argument: refused either way round.
+    #[test]
+    fn a_literal_path_inside_an_argument_pattern_is_a_conflict() {
+        let mut authors = query("authors", "Authors", Some(feed("/author/{user}/feed.xml")));
+        authors.display.routes = serde_json::from_value(serde_json::json!([
+            {"path": "/author/{user}", "params": [{"segment": "user", "param": "author", "user": true}]},
+        ]))
+        .unwrap();
+        let alice = query("alice", "Alice", Some(feed("/author/alice/feed")));
+
+        let refused = feed_path_conflicts("alice", &alice.display, std::slice::from_ref(&authors));
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("'authors'") && refused[0].contains("/author/alice/feed.atom"));
+
+        let refused =
+            feed_path_conflicts("authors", &authors.display, std::slice::from_ref(&alice));
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("'alice'"));
+
+        let elsewhere = query("bob", "Bob", Some(feed("/author/alice/more/feed")));
+        assert!(
+            feed_path_conflicts("bob", &elsewhere.display, std::slice::from_ref(&authors))
+                .is_empty()
         );
     }
 

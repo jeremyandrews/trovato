@@ -365,7 +365,13 @@ outcome is the same on every start:
 Saving a gather through the admin form, or importing one with
 `trovato config import`, refuses a feed path that another gather's feed already
 declares, or whose derived Atom path another gather's already derives, naming
-that gather and the path. Rename one of the two paths.
+that gather and the path. A path that one value of another gather's argument
+would produce counts too: `/author/alice/feed` and `/author/{user}/feed.xml`
+both give `/author/alice/feed.atom` for Alice. Rename one of the two paths.
+
+A page reached with an argument advertises only the argument feeds the router
+serves since the last start: a feed path added or changed since then is
+advertised once a restart serves it.
 
 **The channel link.** RSS `<link>` and Atom `<link rel="alternate">` point at
 the page the feed is a feed of — the address a visitor actually uses, not the

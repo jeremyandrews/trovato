@@ -110,8 +110,10 @@ the other is served as RSS only.
 Who it affects: a site with such a pair across two gathers. Its next save of
 either gather, in the admin form or through `trovato config import`, is refused
 with an error naming the other gather and the path. To find out before you
-upgrade, look in the startup log for `serving feed as RSS only` or `skipping
-feed path already served`. The fix: rename one of the two paths, so that their
+upgrade, look in the current release's startup log for `skipping duplicate
+feed path`: each such line names a gather whose feed path collided, on its RSS
+path or its Atom path. After the upgrade the same pair logs `serving feed as RSS
+only` or `skipping feed path already served`, naming both gathers. The fix: rename one of the two paths, so that their
 Atom siblings differ (for example `/blog/feed.xml` to `/blog/rss.xml`), or move
 both paths into one gather's `feed.paths`.
 
