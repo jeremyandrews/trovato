@@ -407,6 +407,10 @@ pub const DELETE_REVISIONS: &str = "delete revisions";
 /// (`routes::helpers::read_stages`).
 pub const USE_STAGES: &str = "use stages";
 
+/// The permission that reviews what publishing a stage changes, publishes
+/// it, and discards entries from it (`stage::review`).
+pub const PUBLISH_STAGES: &str = "publish stages";
+
 /// The permission that lets an author read their own unpublished items, as
 /// Drupal's permission of the same name does. Granted by no migration; a
 /// site imported from Drupal keeps it on the roles that held it there.

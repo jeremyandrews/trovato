@@ -24,8 +24,8 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::plan::{
-    Deletion, ITEM, MENU_LINK, PublishPlan, PublishSnapshot, PublishStep, URL_ALIAS, item_of_path,
-    item_paths,
+    Deletion, ITEM, LiveAlias, LiveItem, LiveMenuLink, MENU_LINK, PublishPlan, PublishSnapshot,
+    PublishStep, StagedItem, URL_ALIAS, item_of_path, item_paths,
 };
 use super::{ConflictInfo, ConflictResolution, ConflictType, PublishResult, Resolution};
 
@@ -386,7 +386,8 @@ pub struct StagePublishRecord {
     pub stage_id: Uuid,
     /// Its label at the time.
     pub stage_label: String,
-    /// Who published; `None` for the command line.
+    /// Who published; `None` for the command line, or a publish no user
+    /// asked for.
     pub user_id: Option<Uuid>,
     /// When the publish started and finished (Unix seconds).
     pub started: i64,
@@ -402,6 +403,25 @@ pub struct StagePublishRecord {
     pub counts: PublishRecordCounts,
     /// Each item changed or deleted.
     pub items: Vec<PublishedItem>,
+}
+
+/// A publish record without its plan and items, for a list of them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagePublishSummary {
+    /// The record.
+    pub id: Uuid,
+    /// The stage published.
+    pub stage_id: Uuid,
+    /// Its label at the time.
+    pub stage_label: String,
+    /// Who published, as in [`StagePublishRecord::user_id`].
+    pub user_id: Option<Uuid>,
+    /// When the publish started (Unix seconds).
+    pub started: i64,
+    /// When it committed.
+    pub finished: i64,
+    /// What it wrote.
+    pub counts: PublishRecordCounts,
 }
 
 /// The counts a publish record keeps.
@@ -534,7 +554,7 @@ pub struct ItemDetail {
     pub title: String,
     /// Its current revision.
     pub revision: Option<Uuid>,
-    /// Who made that revision (the item's author when it has none).
+    /// Who made that revision; nobody when the item has none.
     pub author: Option<String>,
     /// When that revision was made.
     pub revised_at: Option<i64>,
@@ -562,17 +582,46 @@ pub struct ReviewDetails {
     pub deletions: HashMap<String, DeletionDetail>,
     /// Menu links (staged, Live and deleted): title and menu.
     pub menu_links: HashMap<Uuid, (String, String)>,
+    /// What each staged menu link takes to Live beyond what the snapshot
+    /// holds of it.
+    pub staged_links: BTreeMap<Uuid, StagedLinkFields>,
     /// Aliases the stage deletes by record: their path.
     pub alias_paths: HashMap<Uuid, String>,
     /// Other stages' labels.
     pub stage_labels: HashMap<Uuid, String>,
 }
 
+/// A staged menu link's own fields that the snapshot does not hold: they
+/// reach Live as they are when it moves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StagedLinkFields {
+    /// Its title.
+    pub title: String,
+    /// Its menu.
+    pub menu: String,
+    /// Its weight.
+    pub weight: i32,
+    /// Whether it is hidden.
+    pub hidden: bool,
+}
+
+/// The part of the details the fingerprint covers beside the snapshot and
+/// the plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Covered {
+    /// The current revision of every item the snapshot names.
+    pub revisions: BTreeMap<Uuid, Option<Uuid>>,
+    /// Every staged menu link's own fields.
+    pub menu_links: BTreeMap<Uuid, StagedLinkFields>,
+}
+
 impl ReviewDetails {
-    /// The current revision of every item the snapshot names, the part of
-    /// the details the fingerprint covers.
-    pub fn revisions(&self) -> BTreeMap<Uuid, Option<Uuid>> {
-        self.items.iter().map(|(id, d)| (*id, d.revision)).collect()
+    /// What the fingerprint covers of the details.
+    pub fn covered(&self) -> Covered {
+        Covered {
+            revisions: self.items.iter().map(|(id, d)| (*id, d.revision)).collect(),
+            menu_links: self.staged_links.clone(),
+        }
     }
 }
 
@@ -614,7 +663,7 @@ pub async fn load_details(
         "SELECT i.id, i.title, i.current_revision_id, r.created AS revised_at, u.name \
          FROM item i \
          LEFT JOIN item_revision r ON r.id = i.current_revision_id \
-         LEFT JOIN users u ON u.id = COALESCE(r.author_id, i.author_id) \
+         LEFT JOIN users u ON u.id = r.author_id \
          WHERE i.id = ANY($1) ORDER BY i.id",
     )
     .bind(&ids)
@@ -664,15 +713,29 @@ pub async fn load_details(
             _ => {}
         }
     }
-    let rows = sqlx::query("SELECT id, title, menu_name FROM menu_link WHERE id = ANY($1)")
-        .bind(&links)
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to load the menu links")?;
+    let staged: BTreeSet<Uuid> = snapshot.menu_links.iter().map(|l| l.id).collect();
+    let rows = sqlx::query(
+        "SELECT id, title, menu_name, weight, hidden FROM menu_link WHERE id = ANY($1)",
+    )
+    .bind(&links)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the menu links")?;
     for r in &rows {
-        details
-            .menu_links
-            .insert(r.get("id"), (r.get("title"), r.get("menu_name")));
+        let id: Uuid = r.get("id");
+        let (title, menu): (String, String) = (r.get("title"), r.get("menu_name"));
+        if staged.contains(&id) {
+            details.staged_links.insert(
+                id,
+                StagedLinkFields {
+                    title: title.clone(),
+                    menu: menu.clone(),
+                    weight: r.get("weight"),
+                    hidden: r.get("hidden"),
+                },
+            );
+        }
+        details.menu_links.insert(id, (title, menu));
     }
     let rows = sqlx::query("SELECT id, alias FROM url_alias WHERE id = ANY($1)")
         .bind(&aliases)
@@ -744,17 +807,15 @@ fn canonical_json(value: &serde_json::Value) -> String {
     sorted(value).to_string()
 }
 
-/// The fingerprint of a canonical snapshot, its plan and the current
-/// revision of every item it names: SHA-256 of their canonical JSON, hex.
-pub fn fingerprint(
-    snapshot: &PublishSnapshot,
-    plan: &PublishPlan,
-    revisions: &BTreeMap<Uuid, Option<Uuid>>,
-) -> String {
+/// The fingerprint of a canonical snapshot, its plan, the current revision
+/// of every item it names and every staged menu link's own fields: SHA-256
+/// of their canonical JSON, hex.
+pub fn fingerprint(snapshot: &PublishSnapshot, plan: &PublishPlan, covered: &Covered) -> String {
     let value = serde_json::json!({
         "snapshot": snapshot,
         "plan": plan,
-        "revisions": revisions,
+        "revisions": covered.revisions,
+        "menu_links": covered.menu_links,
     });
     let digest = Sha256::digest(canonical_json(&value).as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -780,6 +841,55 @@ fn spoken_date(ts: i64, now: i64) -> String {
 }
 
 /// The steps, as a set for lookups.
+/// A snapshot's rows by what a review and a publish look them up by, built
+/// once so neither scans a collection per entry.
+struct Lookup<'a> {
+    staged: HashMap<Uuid, &'a StagedItem>,
+    live: HashMap<Uuid, &'a LiveItem>,
+    live_by_group: HashMap<Uuid, Vec<&'a LiveItem>>,
+    live_aliases_by_item: HashMap<Uuid, Vec<&'a LiveAlias>>,
+    live_links_by_path: HashMap<&'a str, Vec<&'a LiveMenuLink>>,
+}
+
+impl<'a> Lookup<'a> {
+    fn of(snapshot: &'a PublishSnapshot) -> Self {
+        let mut lookup = Self {
+            staged: snapshot.items.iter().map(|i| (i.id, i)).collect(),
+            live: snapshot.live.items.iter().map(|l| (l.id, l)).collect(),
+            live_by_group: HashMap::new(),
+            live_aliases_by_item: HashMap::new(),
+            live_links_by_path: HashMap::new(),
+        };
+        for l in &snapshot.live.items {
+            lookup.live_by_group.entry(l.group).or_default().push(l);
+        }
+        for a in &snapshot.live.aliases {
+            if let Some(item) = item_of_path(&a.source) {
+                lookup.live_aliases_by_item.entry(item).or_default().push(a);
+            }
+        }
+        for l in &snapshot.live.menu_links {
+            lookup
+                .live_links_by_path
+                .entry(l.path.as_str())
+                .or_default()
+                .push(l);
+        }
+        lookup
+    }
+
+    /// The Live copy of a staged item of `group`: the newest Live row of the
+    /// group that is not the item itself.
+    fn live_copy(&self, group: Uuid, own: Uuid) -> Option<&'a LiveItem> {
+        self.live_by_group
+            .get(&group)?
+            .iter()
+            .copied()
+            .filter(|l| l.id != own)
+            .max_by_key(|l| (l.changed, l.id))
+    }
+}
+
 struct Steps<'a> {
     set: BTreeSet<&'a PublishStep>,
 }
@@ -810,15 +920,9 @@ pub fn build_review(
     now: i64,
 ) -> StageReview {
     let steps = Steps::of(plan);
+    let lookup = Lookup::of(snapshot);
     let cancelled = matches!(plan, PublishPlan::Cancelled { .. });
-    let live_copy = |group: Uuid, own: Uuid| {
-        snapshot
-            .live
-            .items
-            .iter()
-            .filter(|l| l.group == group && l.id != own)
-            .max_by_key(|l| (l.changed, l.id))
-    };
+    let live_copy = |group: Uuid, own: Uuid| lookup.live_copy(group, own);
     let item_detail = |id: Uuid| details.items.get(&id).cloned().unwrap_or_default();
     let outcome = |publishes: bool, removed: bool| {
         if publishes {
@@ -855,11 +959,9 @@ pub fn build_review(
     for d in &snapshot.deletions {
         let (entity_type, entity_id, label, applied) = match d {
             Deletion::Item { id, .. } => {
-                let title = snapshot
+                let title = lookup
                     .live
-                    .items
-                    .iter()
-                    .find(|l| l.id == *id)
+                    .get(id)
                     .map(|l| l.title.clone())
                     .unwrap_or_else(|| item_detail(*id).title);
                 (
@@ -905,7 +1007,7 @@ pub fn build_review(
         let key = deletion_key(&entity_type, &entity_id);
         let detail = details.deletions.get(&key).cloned().unwrap_or_default();
         let (takes_with_aliases, takes_with_menu_links) = match d {
-            Deletion::Item { id, .. } => takes_with(snapshot, &steps, *id, details),
+            Deletion::Item { id, .. } => takes_with(&lookup, &steps, *id, details),
             _ => (Vec::new(), Vec::new()),
         };
         if let Deletion::Item { id, deleted_at } = d {
@@ -916,12 +1018,7 @@ pub fn build_review(
                 title: label.clone(),
                 staged_by: detail.deleted_by.clone(),
                 staged_at: Some(*deleted_at),
-                live_item_id: snapshot
-                    .live
-                    .items
-                    .iter()
-                    .any(|l| l.id == *id)
-                    .then_some(*id),
+                live_item_id: lookup.live.contains_key(id).then_some(*id),
                 live_revision_id: item_detail(*id).revision,
                 outcome: outcome(applied, false),
             });
@@ -978,7 +1075,7 @@ pub fn build_review(
     let conflicts: Vec<ReviewConflict> = plan
         .conflicts()
         .iter()
-        .map(|c| describe_conflict(c, snapshot, resolution, details, sees_stages, now))
+        .map(|c| describe_conflict(c, &lookup, resolution, details, sees_stages, now))
         .collect();
 
     // Held back.
@@ -1030,7 +1127,7 @@ pub fn build_review(
         deletions,
         conflicts,
         held_back,
-        fingerprint: fingerprint(snapshot, plan, &details.revisions()),
+        fingerprint: fingerprint(snapshot, plan, &details.covered()),
     };
     review.items.sort_by(|a, b| a.key.cmp(&b.key));
     review
@@ -1048,17 +1145,17 @@ pub fn build_review(
 /// The Live aliases and menu links deleting item `id` removes, from the
 /// plan's dependent delete steps.
 fn takes_with(
-    snapshot: &PublishSnapshot,
+    lookup: &Lookup<'_>,
     steps: &Steps,
     id: Uuid,
     details: &ReviewDetails,
 ) -> (Vec<LiveDependent>, Vec<LiveDependent>) {
-    let points_at = |path: &str| item_of_path(path) == Some(id);
-    let aliases: Vec<LiveDependent> = snapshot
-        .live
-        .aliases
-        .iter()
-        .filter(|a| points_at(&a.source) && steps.has(&PublishStep::DeleteAlias { id: a.id }))
+    let aliases: Vec<LiveDependent> = lookup
+        .live_aliases_by_item
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .filter(|a| steps.has(&PublishStep::DeleteAlias { id: a.id }))
         .map(|a| LiveDependent {
             id: a.id,
             path: a.alias.clone(),
@@ -1067,11 +1164,16 @@ fn takes_with(
         .collect();
     let mut paths: BTreeSet<String> = item_paths(id).into_iter().collect();
     paths.extend(aliases.iter().map(|a| a.path.clone()));
-    let links = snapshot
-        .live
-        .menu_links
+    let mut found: Vec<&LiveMenuLink> = paths
         .iter()
-        .filter(|l| paths.contains(&l.path) && steps.has(&PublishStep::DeleteMenuLink { id: l.id }))
+        .filter_map(|p| lookup.live_links_by_path.get(p.as_str()))
+        .flatten()
+        .copied()
+        .filter(|l| steps.has(&PublishStep::DeleteMenuLink { id: l.id }))
+        .collect();
+    found.sort_by_key(|l| l.id);
+    let links = found
+        .into_iter()
         .map(|l| LiveDependent {
             id: l.id,
             path: l.path.clone(),
@@ -1088,7 +1190,7 @@ fn takes_with(
 /// One conflict in words, for `viewer`.
 fn describe_conflict(
     c: &ConflictInfo,
-    snapshot: &PublishSnapshot,
+    lookup: &Lookup<'_>,
     resolution: &ConflictResolution,
     details: &ReviewDetails,
     sees_stages: bool,
@@ -1098,7 +1200,7 @@ fn describe_conflict(
     let item_id = (c.entity_type == ITEM)
         .then(|| Uuid::parse_str(&c.entity_id).ok())
         .flatten();
-    let staged_item = item_id.and_then(|id| snapshot.items.iter().find(|i| i.id == id));
+    let staged_item = item_id.and_then(|id| lookup.staged.get(&id).copied());
     let label = c
         .label
         .clone()
@@ -1185,13 +1287,7 @@ fn describe_conflict(
             // The Live item that changed: the staged copy's Live copy, or
             // the deleted item itself.
             let live = match staged_item {
-                Some(s) => snapshot
-                    .live
-                    .items
-                    .iter()
-                    .filter(|l| l.group == s.group && l.id != s.id)
-                    .max_by_key(|l| (l.changed, l.id))
-                    .map(|l| l.id),
+                Some(s) => lookup.live_copy(s.group, s.id).map(|l| l.id),
                 None => item_id,
             };
             conflict.live_changed_by = live
@@ -1393,19 +1489,15 @@ pub fn published_items(
     details: &ReviewDetails,
 ) -> Vec<PublishedItem> {
     let revision = |id: Uuid| details.items.get(&id).and_then(|d| d.revision);
+    let lookup = Lookup::of(snapshot);
     let mut out = Vec::new();
     for step in plan.steps() {
         match step {
             PublishStep::MoveItem { id } => {
-                let Some(s) = snapshot.items.iter().find(|i| i.id == *id) else {
+                let Some(s) = lookup.staged.get(id) else {
                     continue;
                 };
-                let live = snapshot
-                    .live
-                    .items
-                    .iter()
-                    .filter(|l| l.group == s.group && l.id != s.id)
-                    .max_by_key(|l| (l.changed, l.id));
+                let live = lookup.live_copy(s.group, s.id);
                 out.push(PublishedItem {
                     item_id: *id,
                     title: s.title.clone(),
@@ -1637,7 +1729,7 @@ mod tests {
         let r = resolution_from(&[], false);
         let a = canonical_snapshot(&s);
         let b = canonical_snapshot(&reversed);
-        let none = BTreeMap::new();
+        let none = Covered::default();
         assert_eq!(
             fingerprint(&a, &plan_publish(&a, &r), &none),
             fingerprint(&b, &plan_publish(&b, &r), &none)
@@ -1647,6 +1739,34 @@ mod tests {
             fingerprint(&a, &plan_publish(&a, &r), &none),
             fingerprint(&a, &plan_publish(&a, &o), &none)
         );
+    }
+
+    #[test]
+    fn the_fingerprint_covers_each_staged_menu_links_own_fields() {
+        let s = canonical_snapshot(&snapshot());
+        let plan = plan_publish(&s, &resolution_from(&[], false));
+        let link = Uuid::from_u128(5);
+        let mut covered = Covered::default();
+        covered.menu_links.insert(
+            link,
+            StagedLinkFields {
+                title: "About".into(),
+                menu: "main".into(),
+                weight: 0,
+                hidden: false,
+            },
+        );
+        let before = fingerprint(&s, &plan, &covered);
+        for change in [
+            |f: &mut StagedLinkFields| f.title = "About us".into(),
+            |f: &mut StagedLinkFields| f.menu = "footer".into(),
+            |f: &mut StagedLinkFields| f.weight = 3,
+            |f: &mut StagedLinkFields| f.hidden = true,
+        ] {
+            let mut edited = covered.clone();
+            change(edited.menu_links.get_mut(&link).unwrap());
+            assert_ne!(fingerprint(&s, &plan, &edited), before);
+        }
     }
 
     #[test]

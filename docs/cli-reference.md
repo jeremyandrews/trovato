@@ -376,7 +376,7 @@ as the administrator, like every other command on this page
 (`docs/design/stage-workflow.md`, section 10).
 
 - `list` prints each stage's machine name, id, label and whether it has
-  changes.
+  changes (an item, config, a URL alias, a menu link or a deletion).
 - `review` prints what publishing the stage would change, grouped as items,
   URL aliases, menu links and deletions (each with the Live aliases and menu
   links it removes), then each conflict with what Skip keeps and what
@@ -385,16 +385,19 @@ as the administrator, like every other command on this page
   (`type:id`, as the review prints it); `--cancel-on-conflict` plans to
   publish nothing if there is any conflict. `--json` prints the
   `StageReview`.
-- `publish` publishes the stage exactly as the review with the same
-  `--overwrite` and `--cancel-on-conflict` showed it. When the stage or Live
+- `publish` publishes the stage exactly as the review with the same plan
+  showed it: give the `--overwrite` and `--cancel-on-conflict` the review
+  was given. When the stage or Live
   changed since that review, nothing is written: it prints the new review
   and exits nonzero. On success it prints the counts and the publish record
   id.
 - `discard` removes one entry from the stage: `item:<id>` (with the stage's
   aliases and menu links to it), `url_alias:<id>` or `url_alias:<path>`,
-  `menu_link:<id>`, or `deletion:<type>:<id>`. Live is never touched.
+  `menu_link:<id>`, or `deletion:<type>:<id>`. Live is never touched: a
+  staged menu link that a link not on the stage hangs under is refused.
 - `publishes` lists the stage's publish records, newest first; `--id` prints
-  one in full as JSON.
+  one in full as JSON. A record outlives its stage: name a deleted stage by
+  its UUID.
 
 Log lines from `trovato stage` go to stderr, so stdout is only the output
 above.

@@ -30,10 +30,10 @@ INSERT INTO item_revision (id, item_id, author_id, title, status, fields, create
  SELECT ('00000000-0000-7000-9000-' || right(replace(id::text,'-',''),12))::uuid, id, author, title, 1, '{}', at FROM seed_items;
 UPDATE item i SET current_revision_id = ('00000000-0000-7000-9000-' || right(replace(i.id::text,'-',''),12))::uuid
  FROM seed_items s WHERE s.id = i.id;
--- Anna edits About us on Live after spring staged its copy (1 December 12:00 UTC).
+-- Anna edits About us on Live two days ago, a day after spring staged its copy.
 INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) VALUES
- ('00000000-0000-7000-9000-0000000c1001','00000000-0000-7000-8000-0000000c0001','00000000-0000-7000-8000-00000000a001','About us',1,'{}',1796126400);
-UPDATE item SET current_revision_id='00000000-0000-7000-9000-0000000c1001', changed=1796126400
+ ('00000000-0000-7000-9000-0000000c1001','00000000-0000-7000-8000-0000000c0001','00000000-0000-7000-8000-00000000a001','About us',1,'{}',:now-86400*2);
+UPDATE item SET current_revision_id='00000000-0000-7000-9000-0000000c1001', changed=:now-86400*2
  WHERE id='00000000-0000-7000-8000-0000000c0001';
 -- spring aliases and menu link: one for the new page, one to an autumn only page (missing target)
 INSERT INTO url_alias (id, source, alias, language, stage_id, created) VALUES

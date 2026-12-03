@@ -10,14 +10,11 @@ use uuid::Uuid;
 use super::plan::{self, MENU_LINK, PublishPlan, URL_ALIAS, item_paths};
 use super::review::{
     self, DiscardOutcome, DiscardPreview, DiscardTarget, PublishOutcome, PublishRecordCounts,
-    StagePublishRecord, StageRequestError, StageReview, StaleReview,
+    StagePublishRecord, StagePublishSummary, StageRequestError, StageReview, StaleReview,
 };
 use super::{ConflictResolution, PublishResult, StageService, execute};
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
-
-/// The permission that reviews, publishes and discards from a stage.
-pub const PUBLISH_STAGES: &str = "publish stages";
 
 /// What a review needs read inside one transaction.
 struct Loaded {
@@ -33,7 +30,20 @@ async fn load(tx: &mut Transaction<'_, Postgres>, stage_id: Uuid, lock: bool) ->
     Ok(Loaded { snapshot, details })
 }
 
-/// The refusal for a stage that is Live, or a publish from a blog's host.
+/// The refusal of `what` (review, publishing, discard) on a blog's own host:
+/// a stage holds every blog's content, so it is worked on from the network
+/// host only.
+pub(super) fn refuse_blog_host(what: &str) -> Result<()> {
+    if crate::tenant_scope::on_blog_host() {
+        return Err(StageRequestError::Refused(format!(
+            "stage {what} runs from the network host only"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// The refusal for a stage that is Live.
 fn refuse_live(stage_id: Uuid) -> Result<()> {
     if stage_id == LIVE_STAGE_ID {
         return Err(StageRequestError::Refused(
@@ -63,7 +73,8 @@ impl StageService {
 
     /// What publishing `stage_id` with `resolution` would change, for
     /// `viewer`. Read only: the snapshot is loaded without locks, as
-    /// [`Self::detect_conflicts`] loads it, in a read-only transaction.
+    /// [`Self::detect_conflicts`] loads it, in a read-only repeatable read
+    /// transaction, so every row it shows is from one moment.
     /// Another stage is named only to a viewer who may use stages.
     pub async fn review(
         &self,
@@ -71,12 +82,13 @@ impl StageService {
         viewer: &UserContext,
         resolution: &ConflictResolution,
     ) -> Result<StageReview> {
+        refuse_blog_host("review")?;
         refuse_live(stage_id)?;
         if Stage::find_by_id(&self.pool, stage_id).await?.is_none() {
             return Err(StageRequestError::NotFound(format!("no stage '{stage_id}'")).into());
         }
         let mut tx = self.pool.begin().await.context("failed to start review")?;
-        sqlx::query("SET TRANSACTION READ ONLY")
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await
             .context("failed to make the review read only")?;
@@ -107,17 +119,31 @@ impl StageService {
         resolution: &ConflictResolution,
         expected_fingerprint: &str,
     ) -> Result<PublishOutcome> {
-        // As `publish_with_resolution`: a publish moves every blog's content.
-        if crate::tenant_scope::on_blog_host() {
-            return Err(StageRequestError::Refused(
-                "stage publishing runs from the network host only".to_string(),
-            )
-            .into());
-        }
+        self.run_publish(stage_id, resolution, Some(user), Some(expected_fingerprint))
+            .await
+    }
+
+    /// The one publish every entry point runs: load the locked snapshot, plan
+    /// it, check the fingerprint when one is `expected`, carry out the steps
+    /// and record the publish, all in one transaction. `actor` is who asked,
+    /// none for a publish with no user behind it.
+    pub(super) async fn run_publish(
+        &self,
+        stage_id: Uuid,
+        resolution: &ConflictResolution,
+        actor: Option<&UserContext>,
+        expected: Option<&str>,
+    ) -> Result<PublishOutcome> {
+        refuse_blog_host("publishing")?;
         refuse_live(stage_id)?;
-        let stage = Stage::find_by_id(&self.pool, stage_id)
-            .await?
-            .ok_or_else(|| StageRequestError::NotFound(format!("no stage '{stage_id}'")))?;
+        let stage = Stage::find_by_id(&self.pool, stage_id).await?;
+        let stage_label = match (stage, expected) {
+            (Some(stage), _) => stage.label,
+            (None, Some(_)) => {
+                return Err(StageRequestError::NotFound(format!("no stage '{stage_id}'")).into());
+            }
+            (None, None) => String::new(),
+        };
         let started = chrono::Utc::now().timestamp();
 
         let mut tx = self
@@ -127,23 +153,26 @@ impl StageService {
             .context("failed to start transaction")?;
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
-        let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.revisions());
-        if fingerprint != expected_fingerprint {
+        let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.covered());
+        if let Some(expected) = expected
+            && fingerprint != expected
+        {
+            // Release the locks before describing the stage as it is now.
+            tx.rollback()
+                .await
+                .context("failed to roll back a stale publish")?;
+            info!(stage_id = %stage_id, "publish refused: the review is stale");
             let fresh = review::build_review(
                 stage_id,
                 &loaded.snapshot,
                 &plan,
                 resolution,
                 &loaded.details,
-                user.can(crate::content::USE_STAGES),
+                actor.is_some_and(|u| u.can(crate::content::USE_STAGES)),
                 chrono::Utc::now().timestamp(),
             );
-            tx.rollback()
-                .await
-                .context("failed to roll back a stale publish")?;
-            info!(stage_id = %stage_id, "publish refused: the review is stale");
             return Err(StaleReview {
-                expected: expected_fingerprint.to_string(),
+                expected: expected.to_string(),
                 review: Box::new(fresh),
             }
             .into());
@@ -154,6 +183,11 @@ impl StageService {
                 tx.rollback()
                     .await
                     .context("failed to roll back a cancelled publish")?;
+                info!(
+                    stage_id = %stage_id,
+                    conflict_count = %conflicts.len(),
+                    "publish cancelled on conflicts"
+                );
                 return Ok(PublishOutcome {
                     publish_id: None,
                     fingerprint,
@@ -161,40 +195,54 @@ impl StageService {
                     items: Vec::new(),
                 });
             }
-            PublishPlan::Writes { steps, .. } => steps.clone(),
+            PublishPlan::Writes { steps, .. } => steps,
         };
-        let items = review::published_items(&loaded.snapshot, &plan, &loaded.details);
-        let conflicts = plan.conflicts().to_vec();
+        info!(
+            stage_id = %stage_id,
+            conflicts = %plan.conflicts().len(),
+            steps = %steps.len(),
+            "starting stage publish"
+        );
 
         let counts = match execute::execute_steps(
             &mut tx,
             &loaded.snapshot,
             stage_id,
             LIVE_STAGE_ID,
-            &steps,
+            steps,
         )
         .await
         {
             Ok(counts) => counts,
             Err((phase, e)) => {
-                warn!(error = %e, phase = %phase, "publish phase failed, rolling back");
+                // The cause is the database's: it stays in this log, and the
+                // caller (possibly remote) is told which phase failed.
+                warn!(error = %format!("{e:#}"), phase = %phase, "publish phase failed, rolling back");
                 tx.rollback()
                     .await
                     .context("failed to rollback after a publish phase failure")?;
                 return Ok(PublishOutcome {
                     publish_id: None,
                     fingerprint,
-                    result: PublishResult::failure(stage_id, phase, format!("{e:#}")),
+                    result: PublishResult::failure(
+                        stage_id,
+                        phase,
+                        format!(
+                            "the {phase} phase of the publish failed and was rolled back; \
+                             nothing was published. The server log has the cause."
+                        ),
+                    ),
                     items: Vec::new(),
                 });
             }
         };
 
+        let items = review::published_items(&loaded.snapshot, &plan, &loaded.details);
         let mut result = PublishResult::success_with_conflicts(
             stage_id,
             counts.items_published,
             counts.items_deleted,
-            conflicts,
+            plan.conflicts().to_vec(),
         );
         result.dependents_published = counts.dependents_published;
         let record_counts = PublishRecordCounts {
@@ -212,8 +260,8 @@ impl StageService {
         )
         .bind(publish_id)
         .bind(stage_id)
-        .bind(&stage.label)
-        .bind(Some(user.id).filter(|id| !id.is_nil()))
+        .bind(&stage_label)
+        .bind(actor.map(|u| u.id).filter(|id| !id.is_nil()))
         .bind(started)
         .bind(chrono::Utc::now().timestamp())
         .bind(&fingerprint)
@@ -232,10 +280,10 @@ impl StageService {
             items_published = %counts.items_published,
             items_deleted = %counts.items_deleted,
             dependents_published = %counts.dependents_published,
-            "reviewed stage publish completed"
+            "stage publish completed"
         );
         self.after_publish_commit(stage_id).await;
-        self.audit_publish(&result, resolution, Some(user.id), Some(publish_id))
+        self.audit_publish(&result, resolution, actor.map(|u| u.id), Some(publish_id))
             .await;
 
         Ok(PublishOutcome {
@@ -246,16 +294,31 @@ impl StageService {
         })
     }
 
-    /// Every publish record of `stage_id`, newest first.
-    pub async fn publishes(&self, stage_id: Uuid) -> Result<Vec<StagePublishRecord>> {
+    /// Every publish record of `stage_id`, newest first, without the plan
+    /// and items each holds (read one whole with [`Self::publish_record`]).
+    pub async fn publishes(&self, stage_id: Uuid) -> Result<Vec<StagePublishSummary>> {
         let rows = sqlx::query(
-            "SELECT * FROM stage_publish WHERE stage_id = $1 ORDER BY started DESC, id DESC",
+            "SELECT id, stage_id, stage_label, user_id, started, finished, counts \
+             FROM stage_publish WHERE stage_id = $1 ORDER BY started DESC, id DESC",
         )
         .bind(stage_id)
         .fetch_all(&self.pool)
         .await
         .context("failed to list publish records")?;
-        rows.iter().map(record_of).collect()
+        rows.iter()
+            .map(|row| {
+                Ok(StagePublishSummary {
+                    id: row.get("id"),
+                    stage_id: row.get("stage_id"),
+                    stage_label: row.get("stage_label"),
+                    user_id: row.get("user_id"),
+                    started: row.get("started"),
+                    finished: row.get("finished"),
+                    counts: serde_json::from_value(row.get("counts"))
+                        .context("bad publish record counts")?,
+                })
+            })
+            .collect()
     }
 
     /// One publish record.
@@ -275,6 +338,7 @@ impl StageService {
         stage_id: Uuid,
         entity_key: &str,
     ) -> Result<DiscardPreview> {
+        refuse_blog_host("discard")?;
         refuse_live(stage_id)?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self.pool.begin().await.context("failed to start")?;
@@ -292,6 +356,7 @@ impl StageService {
         user: &UserContext,
         entity_key: &str,
     ) -> Result<DiscardOutcome> {
+        refuse_blog_host("discard")?;
         refuse_live(stage_id)?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self
@@ -543,6 +608,28 @@ async fn discard_set(
     }
     if preview == DiscardPreview::default() {
         return Err(not_found());
+    }
+    // Deleting a menu link hands its children to its own parent. A child
+    // that is not on this stage (on Live, or another stage) would change,
+    // and discard never touches anything but the stage.
+    if !preview.menu_links.is_empty() {
+        let outside: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM menu_link WHERE parent_id = ANY($1) AND stage_id <> $2 ORDER BY id",
+        )
+        .bind(&preview.menu_links)
+        .bind(stage_id)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to find the menu links under the discarded ones")?;
+        if !outside.is_empty() {
+            let ids: Vec<String> = outside.iter().map(Uuid::to_string).collect();
+            return Err(StageRequestError::Refused(format!(
+                "'{key}' would take menu links that are not on this stage with it, as their \
+                 parent: {}. Move them off it first",
+                ids.join(", ")
+            ))
+            .into());
+        }
     }
     Ok(preview)
 }
