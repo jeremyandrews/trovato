@@ -52,9 +52,10 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     };
     let stored: Option<StoredAlias> = sqlx::query_as(
         "SELECT source, alias, language, created, changed FROM url_alias \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the alias")?;
@@ -189,9 +190,10 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     };
     let stored: Option<StoredRedirect> = sqlx::query_as(
         "SELECT source, destination, status_code, language, created FROM redirect \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the redirect")?;

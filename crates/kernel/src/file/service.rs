@@ -385,12 +385,15 @@ impl FileService {
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         Self::validate_file(file.filename, file.mime_type, file.data)?;
 
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1")
-                .bind(file.id)
-                .fetch_optional(&self.pool)
-                .await
-                .context("failed to look up file")?;
+        // Only this blog's own row counts: an id held by another blog's file
+        // is neither read nor overwritten.
+        let existing: Option<String> = sqlx::query_scalar(AssertSqlSafe(tenant_scoped(
+            "SELECT uri FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(file.id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to look up file")?;
 
         let is_new = existing.is_none();
         let (uri, bytes_changed) = match existing {
@@ -416,6 +419,8 @@ impl FileService {
 
         let now = chrono::Utc::now().timestamp();
         let alt_text = file.alt_text.map(|t| t.trim().to_string());
+        // An id another blog's file holds updates nothing (the tenant guard in
+        // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
             INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id)
@@ -427,11 +432,12 @@ impl FileService {
                 status = EXCLUDED.status,
                 alt_text = EXCLUDED.alt_text,
                 changed = EXCLUDED.changed
-            WHERE $10
+            WHERE file_managed.tenant_id = EXCLUDED.tenant_id
+              AND ($10
                OR file_managed.filename IS DISTINCT FROM EXCLUDED.filename
                OR file_managed.filemime IS DISTINCT FROM EXCLUDED.filemime
                OR file_managed.status IS DISTINCT FROM EXCLUDED.status
-               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text
+               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text)
             "#,
         )
         .bind(file.id)
@@ -447,6 +453,15 @@ impl FileService {
         .bind(file.tenant_id.unwrap_or_else(crate::tenant_scope::write_tenant))
         .execute(&self.pool)
         .await;
+        let written = match written {
+            Ok(done) if done.rows_affected() == 0 && is_new => {
+                if let Err(cleanup) = self.storage.delete(&uri).await {
+                    warn!(error = %format!("{cleanup:#}"), uri = %uri, "failed to remove the bytes of a refused file");
+                }
+                bail!("file id {} is already in use", file.id);
+            }
+            other => other,
+        };
         if let Err(e) = written {
             // New bytes with no row would be served to anyone as an unmanaged
             // file: take them back out. (A failure here leaves an object under
@@ -483,19 +498,10 @@ impl FileService {
         // Determine tenant prefix for URI. Default tenant uses no prefix
         // (backward compatible with existing files).
         let tenant_prefix = match tenant_id {
+            // The blog's id, not its name: no lookup per upload, and a blog
+            // named like a reserved route (`styles`) cannot capture the path.
             Some(t) if t != crate::models::tenant::DEFAULT_TENANT_ID => {
-                // Look up tenant machine_name for a human-readable path.
-                // Fall back to UUID if lookup fails (e.g., during initial setup).
-                let machine_name = sqlx::query_scalar::<_, String>(
-                    "SELECT machine_name FROM tenant WHERE id = $1",
-                )
-                .bind(t)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| t.simple().to_string());
-                format!("{machine_name}/")
+                format!("{}/", t.simple())
             }
             _ => String::new(),
         };

@@ -2564,7 +2564,7 @@ fn files_never_cross_blogs() {
         }
 
         // Listings and the service reads never name B's file on A.
-        let (listed, got, count_by_status) = tenant_scope::scope(scope_of(tenant_a), async {
+        let (listed, got, in_admin_page) = tenant_scope::scope(scope_of(tenant_a), async {
             let files = app.state.files();
             (
                 files
@@ -2584,8 +2584,8 @@ fn files_never_cross_blogs() {
             )
         })
         .await;
-        if listed || got || count_by_status {
-            failures.push(format!("B's file on A: listed {listed}, read by id {got}, in the admin page {count_by_status}"));
+        if listed || got || in_admin_page {
+            failures.push(format!("B's file on A: listed {listed}, read by id {got}, in the admin page {in_admin_page}"));
         }
         let deleted = tenant_scope::scope(scope_of(tenant_a), app.state.files().delete(file_b.id))
             .await
@@ -3038,6 +3038,153 @@ fn every_part_three_write_on_blog_a_stores_blog_a() {
                 ));
             }
         }
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// A page's alias on A that names B's item shows nothing of B's item, and an
+/// import or a file store from outside B never rewrites a row B owns.
+#[test]
+fn a_blog_cannot_reach_another_blogs_rows_by_id() {
+    use trovato_kernel::file::{FileStatus, StoreFile};
+    use trovato_kernel::import::import;
+
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        enable_redirects(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_a) = seed_blog(app, "bg4e-id-a", admin).await;
+        let (_, tenant_b) = seed_blog(app, "bg4e-id-b", admin).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let mut failures = Vec::new();
+
+        // A parent alias owned by A, pointing at B's item.
+        let title_b = format!("SECRETTITLE{m}");
+        let item_b = item_on(app, tenant_b, &title_b, admin, json!({}))
+            .await
+            .expect("B's item");
+        let alias_a = format!("/parent-{m}");
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item_b}"),
+                    alias: alias_a.clone(),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("A's alias");
+        let pages = tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::pages_at_aliases(
+                &app.db,
+                std::slice::from_ref(&alias_a),
+                &[LIVE_STAGE_ID],
+                "en",
+                None,
+            ),
+        )
+        .await
+        .expect("pages");
+        if pages.iter().any(|p| p.item.is_some()) {
+            failures.push("A's alias to B's item returned B's item".to_string());
+        }
+
+        // An import from outside B, naming B's alias and redirect ids.
+        let alias_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item_b}"),
+                    alias: format!("/b-own-{m}"),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("B's alias");
+        let redirect_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            Redirect::create(&app.db, &format!("/b-old-{m}"), "/b-new", 301, "en"),
+        )
+        .await
+        .expect("B's redirect");
+        let lines = [
+            json!({"type": "alias", "id": alias_b.id, "source": format!("/item/{item_b}"),
+                   "alias": format!("/hijacked-{m}"), "created": 1_388_534_400, "changed": 1_388_534_400}),
+            json!({"type": "redirect", "id": redirect_b.id, "source": format!("/b-old-{m}"),
+                   "destination": "/hijacked", "created": 1_388_534_400}),
+        ];
+        for line in lines {
+            let _ = import(&app.state, format!("{line}\n").as_bytes(), false).await;
+        }
+        let alias_now: String = sqlx::query_scalar("SELECT alias FROM url_alias WHERE id = $1")
+            .bind(alias_b.id)
+            .fetch_one(&app.db)
+            .await
+            .expect("alias row");
+        let destination_now: String =
+            sqlx::query_scalar("SELECT destination FROM redirect WHERE id = $1")
+                .bind(redirect_b.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("redirect row");
+        if alias_now != format!("/b-own-{m}") || destination_now != "/b-new" {
+            failures.push(format!(
+                "an import rewrote B's rows: alias {alias_now}, destination {destination_now}"
+            ));
+        }
+
+        // A store under A's id for B's file leaves B's bytes and row alone.
+        let file_b = file_on(app, tenant_b, admin, &format!("b-{m}.txt")).await;
+        let refused = tenant_scope::scope(
+            scope_of(tenant_a),
+            app.state.files().store(StoreFile {
+                id: file_b.id,
+                owner_id: admin,
+                filename: &format!("a-{m}.txt"),
+                mime_type: "text/plain",
+                data: b"overwritten by A",
+                status: FileStatus::Permanent,
+                alt_text: None,
+                tenant_id: None,
+            }),
+        )
+        .await;
+        let bytes = app
+            .state
+            .files()
+            .storage()
+            .read(&file_b.uri)
+            .await
+            .expect("B's bytes");
+        let name_now: String =
+            sqlx::query_scalar("SELECT filename FROM file_managed WHERE id = $1")
+                .bind(file_b.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("file row");
+        if refused.is_ok() || bytes != b"tenant isolation test" || name_now != format!("b-{m}.txt")
+        {
+            failures.push(format!(
+                "a store on A touched B's file: refused {}, name {name_now}",
+                refused.is_err()
+            ));
+        }
+
         assert!(
             failures.is_empty(),
             "{} row(s) failed:\n{}",

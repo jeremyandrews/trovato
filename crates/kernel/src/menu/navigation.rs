@@ -7,7 +7,7 @@
 //! Every `menu_link` row of a stage is read in one query, every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
-//! with a TTL, keyed by stage and language, so a warm render costs no menu,
+//! with a TTL, keyed by blog (in `host` mode), stage and language, so a warm render costs no menu,
 //! alias or translation query at all. What varies per viewer (which links they
 //! may follow, and which one is active) is decided in memory on every render.
 //!

@@ -12,12 +12,16 @@ ALTER TABLE redirect
     ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL
     DEFAULT '0193a5a0-0001-7000-8000-000000000001';
 
-DELETE FROM redirect r
- USING redirect newer
- WHERE newer.tenant_id = r.tenant_id
-   AND newer.source = r.source
-   AND newer.language = r.language
-   AND (newer.created, newer.id) > (r.created, r.id);
+DELETE FROM redirect
+ WHERE id IN (
+    SELECT id FROM (
+        SELECT id, row_number() OVER (
+                   PARTITION BY tenant_id, source, language
+                   ORDER BY created DESC, id DESC) AS rank
+          FROM redirect
+    ) ranked
+    WHERE rank > 1
+ );
 
 ALTER TABLE redirect
     ADD CONSTRAINT uq_redirect_tenant_source_language

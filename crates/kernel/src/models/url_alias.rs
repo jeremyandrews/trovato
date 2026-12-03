@@ -514,9 +514,11 @@ impl UrlAlias {
             LEFT JOIN item i
                    ON i.id = CASE WHEN a.source ~ '^/item/[0-9a-fA-F]{{8}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{4}}-[0-9a-fA-F]{{12}}$'
                                   THEN substring(a.source FROM 7)::uuid END
+                  {item_tenant}
             {translation}
             "#,
             tenant = crate::tenant_scope::sql_filter("tenant_id"),
+            item_tenant = crate::tenant_scope::sql_filter("i.tenant_id"),
         );
         let mut query = sqlx::query(AssertSqlSafe(sql))
             .bind(aliases)
