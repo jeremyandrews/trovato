@@ -71,7 +71,7 @@ use tower_http::cors::CorsLayer;
 use tower_sessions::Session;
 use tower_sessions::cookie::SameSite;
 use tracing::{info, warn};
-use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
@@ -1008,6 +1008,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::user_delete::router())
         .merge(routes::admin::router())
         .merge(routes::password_reset::router())
+        .merge(routes::mail_webhook::router())
         .merge(routes::webauthn::router())
         .merge(routes::sessions::router())
         .merge(routes::recovery::router())
@@ -2480,8 +2481,7 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
 const EXPORT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn init_tracing() -> Result<system_log::SystemLogReceiver> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(telemetry::DEFAULT_LOG_FILTER));
+    let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
     // Trace export, off by default: then no layer wants a Gander span and

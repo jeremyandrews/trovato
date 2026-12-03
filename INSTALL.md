@@ -56,7 +56,8 @@ PORT=3000
 DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato
 REDIS_URL=redis://127.0.0.1:6379
 DATABASE_MAX_CONNECTIONS=10
-RUST_LOG=info,tower_http=debug,sqlx=warn
+# To log every request at DEBUG again: RUST_LOG=info,tower_http=debug,sqlx=warn
+RUST_LOG=info,sqlx=warn
 ```
 
 ### Optional Settings
@@ -66,7 +67,7 @@ RUST_LOG=info,tower_http=debug,sqlx=warn
 | `PORT` | `3000` | HTTP server port |
 | `SITE_URL` | `http://localhost:<PORT>` | The site's public base URL. Every absolute address the kernel emits is built from it: `sitemap.xml`, the `Sitemap:` line in `robots.txt`, the RSS feeds, `<link rel="canonical">`, the Open Graph tags and the links in outgoing mail. Set it to the scheme and host visitors actually use, or a crawler is handed addresses that resolve to a developer's laptop. A trailing slash is ignored. |
 | `DATABASE_MAX_CONNECTIONS` | `10` | PostgreSQL connection pool size |
-| `RUST_LOG` | `info` | Log filter, in `RUST_LOG` format |
+| `RUST_LOG` | `info,sqlx=warn` | Log filter, in `RUST_LOG` format; `info,tower_http=debug,sqlx=warn` also logs every request at DEBUG |
 | `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`; later ones win a name collision. |
 | `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. |
 | `FILES_URL` | `/files` | Base URL that uploaded files are served under |
