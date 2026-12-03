@@ -92,6 +92,29 @@ async fn serve_stub() -> (String, Arc<Stub>) {
     (base_url, stub)
 }
 
+/// Put the site in the state every route test here starts from: one test at a
+/// time in this file, the stub provider configured, the search stages at their
+/// defaults and the anonymous budget unlimited. Other test binaries share the
+/// database and switch search stages on and off, so a test that only checks
+/// request validation must not rely on whatever they left behind.
+async fn ready(app: &'static TestApp) -> Arc<Stub> {
+    common::hold_until_cleanup(LOCK.lock().await);
+    let (base_url, stub) = serve_stub().await;
+    configure(app, &base_url, SearchSettings::default()).await;
+    SiteConfig::set(
+        &app.db,
+        "ai_token_budgets",
+        serde_json::json!({
+            "period": "monthly",
+            "action_on_limit": "deny",
+            "defaults": {PROVIDER: {"anonymous user": 0}},
+        }),
+    )
+    .await
+    .unwrap();
+    stub
+}
+
 /// Point Chat at the stub, save every site-wide key this touches, and put them
 /// all back when the test ends. Deletes `ai_token_budgets` by default, so a
 /// test that wants the site's default anonymous cap enforced does not have to
@@ -256,6 +279,7 @@ fn anon_with_access() -> UserContext {
 fn summarize_refuses_the_old_free_text_shape() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let (status, body) = post_json(
             app,
             "/api/v1/search/summarize",
@@ -279,6 +303,7 @@ fn summarize_refuses_the_old_free_text_shape() {
 fn followup_refuses_the_old_query_and_history_shape() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let (status, body) = post_json(
             app,
             "/api/v1/search/followup",
@@ -542,6 +567,7 @@ fn followup_accepts_roles_regardless_of_case() {
 fn followup_rejects_a_fifth_user_turn_under_the_default_cap() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let turn =
             |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
 
@@ -577,6 +603,7 @@ fn followup_rejects_a_fifth_user_turn_under_the_default_cap() {
 fn an_oversized_body_is_refused_with_413() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let padding = "a".repeat(100 * 1024);
         let (status, body) = post_json(
             app,
@@ -648,6 +675,7 @@ fn an_anonymous_caller_is_capped_once_the_default_budget_is_spent() {
 fn summarize_refuses_a_query_over_the_length_limit() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let long_query = "a".repeat(1001);
         let (status, body) = post_json(
             app,
@@ -663,6 +691,7 @@ fn summarize_refuses_a_query_over_the_length_limit() {
 fn expand_refuses_a_query_over_the_length_limit() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let long_query = "a".repeat(1001);
         let (status, body) = post_json(
             app,
@@ -678,6 +707,7 @@ fn expand_refuses_a_query_over_the_length_limit() {
 fn followup_refuses_a_query_over_the_length_limit() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let long_query = "a".repeat(1001);
         let (status, body) = post_json(
             app,
@@ -699,6 +729,7 @@ fn followup_refuses_a_query_over_the_length_limit() {
 fn expand_oversized_body_is_refused_with_413() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let padding = "a".repeat(100 * 1024);
         let (status, body) = post_json(
             app,
@@ -714,6 +745,7 @@ fn expand_oversized_body_is_refused_with_413() {
 fn followup_oversized_body_is_refused_with_413() {
     run_test(async {
         let app = shared_app().await;
+        let _stub = ready(app).await;
         let padding = "a".repeat(100 * 1024);
         let (status, body) = post_json(
             app,
