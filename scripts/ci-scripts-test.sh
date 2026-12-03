@@ -10,7 +10,8 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
-# (scripts/ci-coverage-shard.sh) and the Test job's step conditions. Fed
+# (scripts/ci-coverage-shard.sh), the Test job's step conditions and the
+# test pyramid census (scripts/test-pyramid-report.sh). Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -1103,6 +1104,119 @@ if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.
   default_condition_steps "$WORK/main-ci.yml" > "$WORK/unguarded-main"
   if [ -s "$WORK/unguarded-main" ]; then pass "test job: the check finds the unguarded steps of the old workflow"; else fail "test job: the check finds the unguarded steps of the old workflow"; fi
 fi
+
+# ── test-pyramid-report.sh (B439) ───────────────────────────────────────────
+# A made up workspace: one library unit test (in a module file, with a
+# helper that reads a production function's env var, which must not count),
+# a doc test and a text block that is not one, a binary that declares the
+# same module (counted again, as cargo runs it again), an integration target
+# with no database, and a TestApp target with an end to end test, a test
+# that reaches the app through a helper, and a unit test beside them.
+PYR="$WORK/pyr"
+mkdir -p "$PYR/crates/a/src" "$PYR/crates/a/tests/common" "$PYR/.config"
+cat > "$PYR/Cargo.toml" <<'EOF'
+[workspace]
+members = [
+    "crates/a", # the only one
+]
+EOF
+cat > "$PYR/crates/a/Cargo.toml" <<'EOF'
+[package]
+name = "made-up"
+
+[[bin]]
+name = "made"
+path = "src/main.rs"
+EOF
+cat > "$PYR/crates/a/src/lib.rs" <<'EOF'
+//! A crate.
+//!
+//! ```
+//! assert_eq!(made_up::two(), 2);
+//! ```
+//!
+//! ```text
+//! not a test
+//! ```
+pub mod sum;
+pub fn two() -> u32 { 2 }
+EOF
+cat > "$PYR/crates/a/src/sum.rs" <<'EOF'
+pub fn from_env() -> String {
+    std::env::var("DATABASE_URL").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    // "a string with { a brace" and app.request( in a comment
+    #[test]
+    fn adds() {
+        let s = "}";
+        assert_eq!(super::from_env().len() + s.len(), 1);
+    }
+}
+EOF
+cat > "$PYR/crates/a/src/main.rs" <<'EOF'
+mod sum;
+fn main() {}
+EOF
+cat > "$PYR/crates/a/tests/plain_test.rs" <<'EOF'
+#[test]
+fn reads_a_file() {
+    let _ = std::fs::read_to_string("Cargo.toml");
+}
+EOF
+cat > "$PYR/crates/a/tests/common/mod.rs" <<'EOF'
+pub use made_up::*;
+EOF
+cat > "$PYR/crates/a/tests/app_test.rs" <<'EOF'
+mod common;
+use common::*;
+
+async fn app() -> &'static TestApp {
+    shared_app().await
+}
+
+#[test]
+fn the_page_answers() {
+    run_test(async {
+        let response = app()
+            .await
+            .request(get("/"))
+            .await;
+        assert_eq!(response.status(), 200);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_saved() {
+    let _ = app().await;
+}
+
+#[test]
+fn a_pure_helper() {
+    assert_eq!(made_up::two(), 2);
+}
+EOF
+cat > "$PYR/.config/ci-test-weights.txt" <<'EOF'
+# made up
+@default 10
+made-up::app_test 12.5
+EOF
+pyramid() { ROOT="$PYR" WEIGHTS="$PYR/.config/ci-test-weights.txt" "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr.csv"; }
+expect "pyramid: the report runs on a made up tree" 0 pyramid
+pyramid > "$WORK/pyr.out" 2>&1 || true
+has "pyramid: a library unit test" "$WORK/pyr.csv" "made-up,made_up,lib,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
+has "pyramid: the binary runs the same module again" "$WORK/pyr.csv" "made-up,made,bin,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
+has "pyramid: a doc test" "$WORK/pyr.csv" "made-up,made_up,doc,crates/a/src/lib.rs:3,none,unit,,,,crates/a/src/lib.rs:3"
+has "pyramid: a target with no database" "$WORK/pyr.csv" "made-up,plain_test,integration,reads_a_file,none,unit,fs,no,,crates/a/tests/plain_test.rs:2"
+has "pyramid: an end to end test, with its target's weight" "$WORK/pyr.csv" "made-up,app_test,integration,the_page_answers,http,e2e,,yes,12.5,crates/a/tests/app_test.rs:9"
+has "pyramid: a TestApp reached through a helper" "$WORK/pyr.csv" "made-up,app_test,integration,a_row_is_saved,services,integration,,yes,12.5,crates/a/tests/app_test.rs:20"
+has "pyramid: a unit test in a TestApp target" "$WORK/pyr.csv" "made-up,app_test,integration,a_pure_helper,none,unit,,yes,12.5,crates/a/tests/app_test.rs:25"
+if [ "$(wc -l < "$WORK/pyr.csv")" -eq 8 ]; then pass "pyramid: seven tests and a header, the text block left out"; else fail "pyramid: seven tests and a header, the text block left out"; sed 's/^/     /' "$WORK/pyr.csv"; fi
+has "pyramid: the summary counts each scope" "$WORK/pyr.out" "unit (none)                              5   71.4"
+has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "end to end (http)                        1   14.3"
+expect "pyramid: no CSV path is an error" 1 env ROOT="$PYR" "$ROOT/scripts/test-pyramid-report.sh"
 
 echo
 if [ "$FAILS" -ne 0 ]; then

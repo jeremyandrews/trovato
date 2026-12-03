@@ -1,0 +1,1 @@
+`scripts/test-pyramid-report.sh` counts every test in the workspace by kind and by what it uses (unit, integration, end to end), and `docs/testing-pyramid.md` records the census, the integration tests whose real scope is a unit, and the seams that would let them move down.
