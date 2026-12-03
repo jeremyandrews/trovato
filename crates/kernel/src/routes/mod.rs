@@ -48,6 +48,7 @@ pub mod api_chat;
 pub mod api_search;
 pub mod api_stage;
 pub mod api_token;
+pub mod api_tools;
 pub mod api_v1;
 pub mod assistant;
 pub mod auth;

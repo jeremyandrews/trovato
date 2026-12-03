@@ -1,15 +1,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The stage tools (B429): `list_stages`, `review_stage`, `publish_stage` and
-//! `discard_from_stage` refuse a client without the permission, and answer
-//! one with it, through the kernel's `StageService`.
+//! The stage tools (B429): `stage_list`, `stage_review`, `stage_publish` and
+//! `stage_discard` refuse a client without the permission, and answer one
+//! with it, through the kernel's `StageService`. They are registry tools, so
+//! each call here goes through the MCP server's `tools/call`.
 
 mod common;
 
 use common::{run_test, shared_app};
+use serde_json::json;
 use uuid::Uuid;
 
 use trovato_kernel::models::stage::{CreateStage, Stage};
-use trovato_mcp::server::{DiscardFromStageParams, PublishStageParams, ReviewStageParams};
 
 async fn scratch_stage(ctx: &common::TestContext) -> Stage {
     let id = Uuid::now_v7().simple().to_string();
@@ -53,50 +54,36 @@ fn stage_tools_refuse_a_client_without_the_permission() {
     run_test(async {
         let ctx = shared_app().await;
         let stage = scratch_stage(ctx).await;
-        let user = &ctx.unprivileged_user_ctx;
+        let server = ctx.unprivileged_mcp_server();
 
-        let err = trovato_mcp::tools::stages::list_stages(&ctx.state, user)
+        let err = server
+            .call_named("stage_list", json!({}))
             .await
             .expect_err("list needs use stages");
         assert!(err.message.contains("permission denied"), "{}", err.message);
 
-        let err = trovato_mcp::tools::stages::review_stage(
-            &ctx.state,
-            user,
-            ReviewStageParams {
-                stage: stage.machine_name.clone(),
-                overwrite: None,
-                cancel_on_conflict: None,
-            },
-        )
-        .await
-        .expect_err("review needs publish stages");
+        let err = server
+            .call_named("stage_review", json!({"stage": stage.machine_name}))
+            .await
+            .expect_err("review needs publish stages");
         assert!(err.message.contains("publish stages"), "{}", err.message);
 
-        let err = trovato_mcp::tools::stages::publish_stage(
-            &ctx.state,
-            user,
-            PublishStageParams {
-                stage: stage.machine_name.clone(),
-                fingerprint: "0".repeat(64),
-                overwrite: None,
-                cancel_on_conflict: None,
-            },
-        )
-        .await
-        .expect_err("publish needs publish stages");
+        let err = server
+            .call_named(
+                "stage_publish",
+                json!({"stage": stage.machine_name, "fingerprint": "0".repeat(64)}),
+            )
+            .await
+            .expect_err("publish needs publish stages");
         assert!(err.message.contains("publish stages"), "{}", err.message);
 
-        let err = trovato_mcp::tools::stages::discard_from_stage(
-            &ctx.state,
-            user,
-            DiscardFromStageParams {
-                stage: stage.machine_name.clone(),
-                entity: format!("item:{}", Uuid::now_v7()),
-            },
-        )
-        .await
-        .expect_err("discard needs publish stages");
+        let err = server
+            .call_named(
+                "stage_discard",
+                json!({"stage": stage.machine_name, "entity": format!("item:{}", Uuid::now_v7())}),
+            )
+            .await
+            .expect_err("discard needs publish stages");
         assert!(err.message.contains("publish stages"), "{}", err.message);
 
         drop_stage(ctx, &stage).await;
@@ -110,39 +97,28 @@ fn stage_tools_review_and_publish_for_a_publisher() {
     run_test(async {
         let ctx = shared_app().await;
         let stage = scratch_stage(ctx).await;
-        let admin = &ctx.admin_user_ctx;
+        let server = ctx.mcp_server();
 
-        let listed = trovato_mcp::tools::stages::list_stages(&ctx.state, admin)
+        let listed = server
+            .call_named("stage_list", json!({}))
             .await
             .expect("list");
         assert!(text_of(&listed).contains(&stage.machine_name));
 
-        let reviewed = trovato_mcp::tools::stages::review_stage(
-            &ctx.state,
-            admin,
-            ReviewStageParams {
-                stage: stage.id.to_string(),
-                overwrite: None,
-                cancel_on_conflict: None,
-            },
-        )
-        .await
-        .expect("review");
+        let reviewed = server
+            .call_named("stage_review", json!({"stage": stage.id.to_string()}))
+            .await
+            .expect("review");
         let review: serde_json::Value = serde_json::from_str(&text_of(&reviewed)).unwrap();
         let fingerprint = review["fingerprint"].as_str().unwrap().to_string();
 
-        let published = trovato_mcp::tools::stages::publish_stage(
-            &ctx.state,
-            admin,
-            PublishStageParams {
-                stage: stage.machine_name.clone(),
-                fingerprint,
-                overwrite: None,
-                cancel_on_conflict: None,
-            },
-        )
-        .await
-        .expect("publish");
+        let published = server
+            .call_named(
+                "stage_publish",
+                json!({"stage": stage.machine_name, "fingerprint": fingerprint}),
+            )
+            .await
+            .expect("publish");
         let outcome: serde_json::Value = serde_json::from_str(&text_of(&published)).unwrap();
         assert_eq!(outcome["result"]["success"], true, "{outcome}");
 
@@ -151,6 +127,30 @@ fn stage_tools_review_and_publish_for_a_publisher() {
             .execute(ctx.state.db())
             .await
             .ok();
+        drop_stage(ctx, &stage).await;
+    });
+}
+
+/// A publish whose fingerprint no longer matches writes nothing and answers
+/// with the fresh review as the error's data.
+#[test]
+fn a_stale_publish_carries_the_fresh_review() {
+    run_test(async {
+        let ctx = shared_app().await;
+        let stage = scratch_stage(ctx).await;
+        let server = ctx.mcp_server();
+
+        let err = server
+            .call_named(
+                "stage_publish",
+                json!({"stage": stage.machine_name, "fingerprint": "0".repeat(64)}),
+            )
+            .await
+            .expect_err("a stale fingerprint is refused");
+        let data = err.data.expect("the error carries the fresh review");
+        assert_eq!(data["stage_id"], json!(stage.id), "{data}");
+        assert!(data["fingerprint"].as_str().is_some_and(|f| f.len() == 64));
+
         drop_stage(ctx, &stage).await;
     });
 }
