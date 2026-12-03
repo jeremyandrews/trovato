@@ -165,6 +165,13 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/reports/cron/scheduler` | POST | Reports | `save_scheduler_settings` (crates/kernel/src/routes/admin_reports.rs:336) | redirect | require_permission("administer site") |
 | `/admin/reports/cron/queue-runner` | POST | Reports | `save_queue_runner_settings` (crates/kernel/src/routes/admin_reports.rs:417) | redirect | require_permission("administer site") |
 | `/admin/reports/log` | GET | Reports | `log_report` (crates/kernel/src/routes/admin_reports.rs:517) | admin/reports/log.html | require_permission("administer site") |
+| `/admin/mail` | GET | Reports | `owner_list` (crates/kernel/src/routes/admin_mail.rs) | admin/reports/mail.html | require_permission("view own blog mail"); an active `user_tenant` membership of the request's blog (administrators see every blog's) |
+| `/admin/reports/mail` | GET | Reports | `network_list` (crates/kernel/src/routes/admin_mail.rs) | admin/reports/mail.html | require_permission("administer site") |
+| `/admin/reports/mail/suppressions` | GET,POST | Reports | `GET: suppression_list \| POST: suppress_address` (crates/kernel/src/routes/admin_mail.rs) | GET: admin/reports/mail-suppressions.html \| POST: redirect | require_permission("administer site"); CSRF on POST |
+| `/admin/reports/mail/suppressions/remove` | POST | Reports | `remove_suppression` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
+| `/admin/reports/mail/{id}` | GET | Reports | `message_detail` (crates/kernel/src/routes/admin_mail.rs) | admin/reports/mail-detail.html | require_permission("administer site") |
+| `/admin/reports/mail/{id}/cancel` | POST | Reports | `cancel_message` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
+| `/admin/reports/mail/{id}/retry` | POST | Reports | `retry_message` (crates/kernel/src/routes/admin_mail.rs) | redirect | require_permission("administer site"); CSRF |
 | `/admin/reports/overview` | GET | Reports | `landing` (crates/kernel/src/routes/admin_shell.rs) | admin/landing.html | require_permission("access administration pages"); lists only pages whose own gate admits the viewer; 404 when none |
 | `/admin/reports/search` | GET | Reports | `report` (crates/kernel/src/routes/admin_search_report.rs:64) | admin/reports/search.html | require_permission("administer site") |
 | `/admin/reports/status` | GET | Reports | `status_report` (crates/kernel/src/routes/admin_reports.rs) | admin/reports/status.html | require_permission("administer site") |

@@ -1,0 +1,81 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{#- One message of the mail log (routes::admin_mail::message_detail):
+    `message` its row, `state` its status, `message_id` the Message-ID it
+    was sent with, `actions` its Retry and Cancel forms (pipeline forms,
+    only those that apply). Dates are UTC as stored. The shell renders
+    `flash`. -#}
+
+{% block page_title %}{{ t(s="Message {id}", id=message.id) }}{% endblock page_title %}
+
+{% block page_intro %}<p class="page-intro"><a href="/admin/reports/mail">{{ t(s="Back to the mail log") }}</a></p>{% endblock page_intro %}
+
+{% block content %}
+
+<section class="admin-card" aria-labelledby="mail-status-heading">
+    <h2 id="mail-status-heading" class="report-heading">{{ t(s="Status") }}</h2>
+    <table class="table report-facts">
+        <caption class="visually-hidden">{{ t(s="Status") }}</caption>
+        <tbody>
+            <tr><th scope="row">{{ t(s="Status") }}</th><td>{{ list::status(label=t(s=state.label), kind=state.kind) }}
+                {% if message.bounced_at %} {{ t(s="bounced {at} UTC", at=message.bounced_at) }}{% endif %}
+                {% if message.complained_at %} {{ t(s="reported as spam {at} UTC", at=message.complained_at) }}{% endif %}</td></tr>
+            <tr><th scope="row">{{ t(s="Attempts") }}</th><td>{{ t(s="{attempts} of {max}", attempts=message.attempts, max=message.max_attempts) }}</td></tr>
+            {% if message.last_error %}<tr><th scope="row">{{ t(s="Last error") }}</th><td>{{ message.last_error }}</td></tr>{% endif %}
+            {% if message.held_reason %}<tr><th scope="row">{{ t(s="Held") }}</th><td>{{ message.held_reason }}</td></tr>{% endif %}
+            <tr><th scope="row">{{ t(s="Queued") }}</th><td>{{ t(s="{at} UTC", at=message.created_at) }}</td></tr>
+            {% if message.status == "queued" or message.status == "sending" %}
+            <tr><th scope="row">{{ t(s="Next attempt") }}</th><td>{{ t(s="{at} UTC", at=message.next_attempt_at) }}</td></tr>
+            {% endif %}
+            {% if message.locked_by %}<tr><th scope="row">{{ t(s="Claimed by") }}</th><td>{{ message.locked_by }}{% if message.locked_until %} {{ t(s="until {at} UTC", at=message.locked_until) }}{% endif %}</td></tr>{% endif %}
+            {% if message.sent_at %}<tr><th scope="row">{{ t(s="Sent") }}</th><td>{{ t(s="{at} UTC", at=message.sent_at) }}</td></tr>{% endif %}
+            {% if message.finished_at %}<tr><th scope="row">{{ t(s="Finished") }}</th><td>{{ t(s="{at} UTC", at=message.finished_at) }}</td></tr>{% endif %}
+        </tbody>
+    </table>
+
+    {% if actions %}
+    <div class="mail-actions">
+        {{ actions | safe }} {# SAFE: rendered by the theme engine from kernel-built Forms (routes::admin_mail::message_detail); every value is escaped by the form templates #}
+    </div>
+    {% endif %}
+</section>
+
+<section class="admin-card" aria-labelledby="mail-headers-heading">
+    <h2 id="mail-headers-heading" class="report-heading">{{ t(s="Headers") }}</h2>
+    <table class="table report-facts">
+        <caption class="visually-hidden">{{ t(s="Headers") }}</caption>
+        <tbody>
+            <tr><th scope="row">{{ t(s="To") }}</th><td>{{ message.recipient }}</td></tr>
+            <tr><th scope="row">{{ t(s="Subject") }}</th><td>{{ message.subject }}</td></tr>
+            <tr><th scope="row">{{ t(s="Blog") }}</th><td>{{ message.blog }}</td></tr>
+            {% if message_id %}<tr><th scope="row">{{ t(s="Message-ID") }}</th><td><code>&lt;{{ message_id }}&gt;</code></td></tr>{% endif %}
+            <tr><th scope="row">{{ t(s="Kind") }}</th><td>{% if message.kind == "bulk" %}{{ t(s="Bulk (priority {priority})", priority=message.priority) }}{% else %}{{ t(s="Transactional (priority {priority})", priority=message.priority) }}{% endif %}</td></tr>
+            <tr><th scope="row">{{ t(s="Category") }}</th><td>{{ message.category }}</td></tr>
+            {% if message.dedupe_key %}<tr><th scope="row">{{ t(s="Dedupe key") }}</th><td><code>{{ message.dedupe_key }}</code></td></tr>{% endif %}
+            <tr><th scope="row">{{ t(s="One time secret") }}</th><td>{% if message.has_secret %}{{ t(s="minted when sent, never stored") }}{% else %}{{ t(s="none") }}{% endif %}</td></tr>
+            <tr><th scope="row">{{ t(s="List-Unsubscribe") }}</th><td>{% if message.has_unsubscribe %}{{ t(s="yes") }}{% else %}{{ t(s="no") }}{% endif %}</td></tr>
+            {% if message.attachments %}
+            <tr><th scope="row">{{ t(s="Attachments") }}</th><td><ul class="report-list">{% for a in message.attachments %}<li>{{ t(s="{filename} ({type})", filename=a.filename, type=a.content_type) }}</li>{% endfor %}</ul></td></tr>
+            {% endif %}
+        </tbody>
+    </table>
+</section>
+
+<section class="admin-card" aria-labelledby="mail-body-heading">
+    <h2 class="report-heading" id="mail-body-heading">{{ t(s="Body") }}</h2>
+    {% if message.text_body %}
+    <pre class="mail-body" tabindex="0" aria-labelledby="mail-body-heading">{{ message.text_body }}</pre>
+    {% if message.html_body %}
+    <details>
+        <summary>{{ t(s="HTML part (source)") }}</summary>
+        <pre class="mail-body" tabindex="0" aria-label="{{ t(s="HTML part source") }}">{{ message.html_body }}</pre>
+    </details>
+    {% endif %}
+    {% elif message.body_purged_at %}
+    <p>{{ t(s="Cleared by retention on {at} UTC.", at=message.body_purged_at) }}</p>
+    {% else %}
+    <p>{{ t(s="Cleared by retention.") }}</p>
+    {% endif %}
+</section>
+{% endblock content %}
