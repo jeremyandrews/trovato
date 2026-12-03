@@ -10,7 +10,8 @@
 # access_agreement_test (B401) is the median of 46896557247, 46902163328
 # and 46902336599, where the drift gate (scripts/ci-time-budgets.sh) found
 # it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
-# drift gate found it unlisted.
+# drift gate found it unlisted. theme_choice_test (BG27b) is from 47198164112,
+# where the drift gate found it unlisted.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -304,6 +305,7 @@ trovato-kernel::tenant_host_resolution_test 3.9
 trovato-kernel::term_autocomplete_test 4.3
 trovato-kernel::text_format_config_test 3.2
 trovato-kernel::text_formats_test 3.7
+trovato-kernel::theme_choice_test 23.8
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.4
 trovato-kernel::tile_search_form_test 4.2
