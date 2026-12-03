@@ -465,6 +465,9 @@ async fn translation_save(
     }
     let fields = serde_json::Value::Object(fields);
 
+    if let Some(refusal) = refuse_in_stage(&state, &session, &user_ctx, id).await {
+        return refusal;
+    }
     // Through the service's translation write, the one `item-api` uses: it
     // decides the write again, drops the item from the cache and fires
     // `tap_item_update`, so a translation is an edit wherever it comes from.
@@ -486,6 +489,39 @@ async fn translation_save(
             render_server_error("Failed to save the translation.")
         }
     }
+}
+
+/// A translation write in a stage to an item that is not the stage's own:
+/// refused, with a message, because translations are not revisioned and the
+/// write would change Live at once (B441: a stage never changes Live).
+async fn refuse_in_stage(
+    state: &AppState,
+    session: &Session,
+    user_ctx: &crate::tap::UserContext,
+    id: Uuid,
+) -> Option<Response> {
+    // What cannot be read refuses, as a save meant for a stage must never
+    // land on Live because a lookup failed.
+    let message = match super::helpers::write_stage(state, user_ctx, session).await {
+        Ok(None) => return None,
+        Ok(Some(stage)) => match state.items().load(id).await {
+            Ok(Some(item)) if item.stage_id == stage => return None,
+            Ok(None) => return None,
+            Ok(Some(_)) => {
+                "Translations are not saved in a stage: switch to Live to change this item's translations."
+            }
+            Err(e) => {
+                tracing::error!(error = %e, item_id = %id, "loading the item to translate failed");
+                "The item could not be read; nothing was saved."
+            }
+        },
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "the stage of a save could not be read");
+            "The stage you are working in could not be read; nothing was saved."
+        }
+    };
+    flash::set(session, flash::Level::Warning, message.to_string()).await;
+    Some(Redirect::to(&format!("/admin/content/{id}/translate")).into_response())
 }
 
 /// Remove a translation.
@@ -527,6 +563,9 @@ async fn translation_delete(
         Err(Err(response)) => return response,
     };
 
+    if let Some(refusal) = refuse_in_stage(&state, &session, &user_ctx, id).await {
+        return refusal;
+    }
     match state
         .items()
         .withdraw_translation(id, &lang, &user_ctx)

@@ -1,13 +1,15 @@
 #!/bin/bash
-# Produce the B429 transcript. Runs from the demo work dir.
+# Produce the stage review transcript (B429, rerun for B441). Runs from the
+# demo work dir, with DATABASE_URL set and `trovato serve` on port 34441.
 set -u
-T=/Users/jandrews/jesse-runs/runs/B429/target/debug/trovato
+T=${TROVATO:-/Users/jandrews/jesse-runs/runs/B441/target/debug/trovato}
+URL=http://127.0.0.1:34441
 PSQL=/opt/homebrew/opt/libpq/bin/psql
 run() { echo "\$ trovato $*"; "$T" "$@" 2>/dev/null; echo "[exit $?]"; echo; }
 note() { echo "# $*"; echo; }
-note "B429 transcript: a running kernel (trovato serve on 127.0.0.1:34429, pid $(cat serve.pid)) over a database seeded with stage 'spring' holding a new page with an alias and menu link, a copy of 'About us' that Anna edited on Live after it was staged (live_modified), a copy of 'Pricing' that stage 'autumn' also has (cross_stage), an alias to a page only on 'autumn' (missing_target), and a deletion of 'Old offer', which has a Live alias and menu link."
-echo "\$ curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:34429/health/live"; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:34429/health/live; echo; echo
-echo "\$ curl -s -w ' %{http_code}' http://127.0.0.1:34429/api/v1/stages/spring/review   (no session: refused)"; curl -s -w ' %{http_code}' http://127.0.0.1:34429/api/v1/stages/spring/review; echo; echo
+note "Stage review transcript (B429, rerun for B441): a running kernel (trovato serve on 127.0.0.1:34441, pid $(cat serve.pid)) over a database seeded with stage 'spring' holding a new page with an alias and menu link, a pending revision of 'About us' (at /about-us on Live) that Anna edited on Live after spring did (live_modified), a pending revision of 'Pricing' that stage 'autumn' also has one of (cross_stage), an alias to a page only on 'autumn' (missing_target), and a deletion of 'Old offer', which has a Live alias and menu link. Spring's edits are revisions of the Live items, not copies."
+echo "\$ curl -s -o /dev/null -w '%{http_code}' $URL/health/live"; curl -s -o /dev/null -w '%{http_code}' $URL/health/live; echo; echo
+echo "\$ curl -s -w ' %{http_code}' $URL/api/v1/stages/spring/review   (no session: refused)"; curl -s -w ' %{http_code}' $URL/api/v1/stages/spring/review; echo; echo
 run stage list
 run stage review spring
 echo "\$ trovato stage review spring --json"
@@ -19,15 +21,22 @@ echo "\$ psql -c \"$SQL\""; $PSQL "$DATABASE_URL" -qc "$SQL"; echo
 note "Publishing with the fingerprint of the review before that edit is refused as stale: nothing is written, the new review is printed, exit nonzero."
 echo "\$ trovato stage publish spring --fingerprint $F1"
 "$T" stage publish spring --fingerprint "$F1" 2>&1 | grep -v 'trovato::'; echo "[exit ${PIPESTATUS[0]}]"; echo
-echo "\$ psql -c \"SELECT stage_id, title FROM item WHERE title LIKE '%spring%' OR title = 'Spring sale' ORDER BY title\"   (still on spring)"
-$PSQL "$DATABASE_URL" -c "SELECT stage_id, title FROM item WHERE title LIKE '%spring%' OR title = 'Spring sale' ORDER BY title"; echo
-note "Review again choosing Overwrite for the 'About us' copy; every other conflict is skipped."
-echo "\$ trovato stage review spring --overwrite item:00000000-0000-7000-8000-0000000d0002"
-"$T" stage review spring --overwrite item:00000000-0000-7000-8000-0000000d0002 2>/dev/null; echo "[exit $?]"; echo
-F2=$("$T" stage review spring --json --overwrite item:00000000-0000-7000-8000-0000000d0002 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["fingerprint"])')
-run stage publish spring --fingerprint "$F2" --overwrite item:00000000-0000-7000-8000-0000000d0002
-echo "\$ psql -c \"SELECT s.machine_name AS stage, i.title FROM item i JOIN stage_config s ON s.tag_id = i.stage_id ORDER BY 1, 2\""
-$PSQL "$DATABASE_URL" -c "SELECT s.machine_name AS stage, i.title FROM item i JOIN stage_config s ON s.tag_id = i.stage_id ORDER BY 1, 2"; echo
+Q="SELECT s.machine_name AS stage, i.title, 'pending revision' AS what FROM stage_item_revision p JOIN stage_config s ON s.tag_id = p.stage_id JOIN item i ON i.id = p.item_id UNION ALL SELECT s.machine_name, i.title, 'item on the stage' FROM item i JOIN stage_config s ON s.tag_id = i.stage_id WHERE s.machine_name <> 'live' ORDER BY 1, 2"
+echo "\$ psql -c \"$Q\"   (spring still holds its new page and its two pending revisions)"
+$PSQL "$DATABASE_URL" -c "$Q"; echo
+note "Review again choosing Overwrite for 'About us'; every other conflict is skipped."
+echo "\$ trovato stage review spring --overwrite item:00000000-0000-7000-8000-0000000c0001"
+"$T" stage review spring --overwrite item:00000000-0000-7000-8000-0000000c0001 2>/dev/null; echo "[exit $?]"; echo
+F2=$("$T" stage review spring --json --overwrite item:00000000-0000-7000-8000-0000000c0001 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["fingerprint"])')
+run stage publish spring --fingerprint "$F2" --overwrite item:00000000-0000-7000-8000-0000000c0001
+Q="SELECT s.machine_name AS stage, i.id, i.title, i.fields->'body'->>'value' AS body FROM item i JOIN stage_config s ON s.tag_id = i.stage_id ORDER BY 1, 3"
+echo "\$ psql -c \"$Q\"   (one About us, on Live, same id, spring's text)"
+$PSQL "$DATABASE_URL" -c "$Q"; echo
+Q="SELECT s.machine_name AS stage, i.title, p.revision_id AS pending_revision FROM stage_item_revision p JOIN stage_config s ON s.tag_id = p.stage_id JOIN item i ON i.id = p.item_id ORDER BY 1, 2"
+echo "\$ psql -c \"$Q\"   (spring's About us revision is current now; both Pricing revisions are still pending)"
+$PSQL "$DATABASE_URL" -c "$Q"; echo
+echo "\$ curl -s $URL/about-us | grep -o 'About us: [^<\"]*' | sort -u   (the original address shows spring's text)"
+curl -s "$URL/about-us" | grep -o 'About us: [^<"]*' | sort -u; echo
 echo "\$ psql -c \"SELECT alias, stage_id FROM url_alias ORDER BY alias\"   (/old-offer went with its item; /lookbook held on spring)"
 $PSQL "$DATABASE_URL" -c "SELECT alias, stage_id FROM url_alias ORDER BY alias"; echo
 note "The publish record, read back."
