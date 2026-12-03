@@ -447,9 +447,8 @@ rows for one page; the copy had its own id, so the alias, menu links, comments
 and files of the original stayed with the original, and the page's address
 showed the old content.
 
-**Decision.** A stage never holds a copy of an item. The model is Drupal
-Workspaces': an edit in a stage is a revision of the same item that only the
-stage sees.
+**Decision.** A stage never holds a copy of an item. An edit in a stage is a
+revision of the same item that only the stage sees.
 
 - `item_revision.stage_id` (nullable) names the stage a revision was written
   in; Live revisions have none.
