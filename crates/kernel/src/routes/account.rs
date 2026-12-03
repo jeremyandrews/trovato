@@ -2,7 +2,7 @@
 //!
 //! Each route module that serves a page under `/user` declares those routes
 //! in one `ACCOUNT_ROUTES` table and builds its router from it with
-//! [`serve`]. [`account_routes`] walks every such table, so the same
+//! `serve`. [`account_routes`] walks every such table, so the same
 //! definition answers two questions with no second list to keep in step:
 //!
 //! - what the router serves under `/user`, and
@@ -17,7 +17,7 @@
 //! and a 404 for a number, so a Drupal `/user/1` redirect is not a kernel
 //! page and is served, while `/user/<uuid>` is never redirected away.
 //!
-//! [`serve`] refuses, at router build time, a route that is not in a table
+//! `serve` refuses, at router build time, a route that is not in a table
 //! [`account_routes`] walks, so a module cannot serve account routes the
 //! protection does not know about. A route registered under `/user` some
 //! other way is still never redirected away from: the middleware also skips
@@ -82,7 +82,7 @@ impl AccountRoute {
 }
 
 /// Every module's account route table. A module that serves a route under
-/// `/user` adds its table here once; [`serve`] refuses one that is missing.
+/// `/user` adds its table here once; `serve` refuses one that is missing.
 const TABLES: &[&[AccountRoute]] = &[
     super::user_profile::ACCOUNT_ROUTES,
     super::auth::ACCOUNT_ROUTES,
