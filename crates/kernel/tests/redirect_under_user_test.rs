@@ -435,7 +435,10 @@ fn a_percent_encoded_profile_address_is_not_taken_over() {
 
 /// A Drupal `/?q=` link to a language-prefixed login page goes to that page,
 /// whatever a stored row for the prefixed path says: language negotiation,
-/// which protects a direct `/it/user/login`, has not seen this path yet.
+/// which protects a direct `/it/user/login` by stripping the prefix before
+/// the redirect check runs (`main.rs` layers it outside), has not seen this
+/// path yet. This harness layers the redirect check outside the whole app,
+/// so it can judge only the `/?q=` form.
 #[test]
 fn drupal_q_to_a_language_prefixed_login_is_not_redirected_away() {
     run_test(async {
@@ -443,8 +446,6 @@ fn drupal_q_to_a_language_prefixed_login_is_not_redirected_away() {
         let (status, location) = get("/?q=it/user/login").await;
         assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
         assert_eq!(location.as_deref(), Some("/it/user/login"));
-        let (status, location) = get("/it/user/login").await;
-        assert_eq!(status, StatusCode::OK, "{location:?}");
     });
 }
 
@@ -457,11 +458,21 @@ fn an_alias_under_user_is_still_refused() {
     run_test(async {
         let app = app();
         for alias in ["/user/1", "/user/1/track", "/it/user/1"] {
+            // Removed even if the refusal fails and the alias is written.
+            let source = format!("/item/{}", Uuid::now_v7());
+            let pool = app.db.clone();
+            let cleanup_source = source.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                    .bind(cleanup_source)
+                    .execute(&pool)
+                    .await;
+            });
             let error = app
                 .state
                 .aliases()
                 .create(CreateUrlAlias {
-                    source: format!("/item/{}", Uuid::now_v7()),
+                    source,
                     alias: alias.to_string(),
                     language: None,
                     stage_id: None,
