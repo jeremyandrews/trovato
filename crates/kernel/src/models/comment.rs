@@ -296,6 +296,41 @@ pub fn normalize_subject(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A comment with neither a subject nor a body: nothing to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoSubjectOrBody;
+
+impl NoSubjectOrBody {
+    /// The refusal as a form or an API client shows it.
+    pub const MESSAGE: &'static str = "A comment needs a subject or a body.";
+}
+
+impl std::fmt::Display for NoSubjectOrBody {
+    /// The refusal as an import report lists it, beside the other record
+    /// errors, which start in lower case.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a comment needs a subject or a body")
+    }
+}
+
+impl std::error::Error for NoSubjectOrBody {}
+
+/// The one rule for what a comment must hold: a subject or a body, either
+/// will do. `subject` is the [`normalize_subject`]d one; a subject or a body
+/// of nothing but whitespace counts as none.
+///
+/// Import, the comment forms (new comment and edit), the moderation form and
+/// the JSON API all ask this, so the rule cannot drift between them. Older
+/// sites (Drupal 4 and 5) stored comments with a subject and no body, and a
+/// migrated site keeps them.
+pub fn require_subject_or_body(subject: Option<&str>, body: &str) -> Result<(), NoSubjectOrBody> {
+    if subject.is_some_and(|s| !s.trim().is_empty()) || !body.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(NoSubjectOrBody)
+    }
+}
+
 /// Whether an already-[`normalize_subject`]d subject is within the stored
 /// length limit. Counts characters, not bytes, so the limit means the same
 /// thing to the person typing as it does to the column.
@@ -919,6 +954,24 @@ mod tests {
         assert_eq!(
             normalize_subject(Some("  Breaking   News  ")),
             Some("Breaking   News".to_string())
+        );
+    }
+
+    /// A subject or a body, either will do; neither is refused, and whitespace
+    /// is nothing.
+    #[test]
+    fn a_comment_needs_a_subject_or_a_body() {
+        assert_eq!(require_subject_or_body(Some("Subject"), ""), Ok(()));
+        assert_eq!(require_subject_or_body(None, "Body"), Ok(()));
+        assert_eq!(require_subject_or_body(Some("Subject"), "Body"), Ok(()));
+        assert_eq!(require_subject_or_body(None, ""), Err(NoSubjectOrBody));
+        assert_eq!(
+            require_subject_or_body(Some("  "), " \n\t "),
+            Err(NoSubjectOrBody)
+        );
+        assert_eq!(
+            NoSubjectOrBody.to_string(),
+            "a comment needs a subject or a body"
         );
     }
 

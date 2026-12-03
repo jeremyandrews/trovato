@@ -39,14 +39,22 @@
             return;
         }
         var body = form.querySelector('[name="body"]');
+        var subject = form.querySelector('[name="subject"]');
         var parent = form.querySelector('[name="parent_id"]');
-        if (!body || !body.value.trim()) {
-            return; // Let the browser's own required-field handling run.
+        // A comment needs a subject or a body. With neither, post the form
+        // normally, so the page comes back saying so.
+        var bodyText = body ? body.value : '';
+        var subjectText = subject ? subject.value : '';
+        if (!bodyText.trim() && !subjectText.trim()) {
+            return;
         }
 
         event.preventDefault();
 
-        var payload = { body: body.value };
+        var payload = { body: bodyText };
+        if (subjectText.trim()) {
+            payload.subject = subjectText;
+        }
         if (parent && parent.value) {
             payload.parent_id = parent.value;
         }

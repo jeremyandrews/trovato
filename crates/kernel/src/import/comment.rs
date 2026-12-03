@@ -1,9 +1,9 @@
 //! Comments, with the ids and dates the file gives.
 //!
-//! The values are checked as the comment forms check them (a body, a subject
-//! within its limit, a parent on the same item); the text format as for an
-//! administrator: any the site has. Whether the item's type takes new
-//! comments is not asked: that setting decides what visitors may post, and a
+//! The values are checked as the comment forms check them (a subject or a
+//! body, a subject within its limit, a parent on the same item); the text
+//! format as for an administrator: any the site has. Whether the item's type
+//! takes new comments is not asked: that setting decides what visitors may post, and a
 //! closed thread keeps the comments it already has. The database triggers set
 //! the depth, the item's comment count and its search vector, as they do for
 //! a comment posted through the site.
@@ -14,7 +14,9 @@ use uuid::Uuid;
 use super::record::CommentRecord;
 use super::{Outcome, Run, require_id, require_order, require_user};
 use crate::models::Comment;
-use crate::models::comment::{CommentStatus, normalize_subject, subject_too_long};
+use crate::models::comment::{
+    CommentStatus, normalize_subject, require_subject_or_body, subject_too_long,
+};
 
 /// A stored comment, as a record would describe it.
 #[derive(Debug, PartialEq, sqlx::FromRow)]
@@ -34,10 +36,8 @@ struct StoredComment {
 pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
     require_order(r.created, r.changed)?;
-    if r.body.trim().is_empty() {
-        anyhow::bail!("body is required");
-    }
     let subject = normalize_subject(r.subject.as_deref());
+    require_subject_or_body(subject.as_deref(), &r.body)?;
     if subject.as_deref().is_some_and(subject_too_long) {
         anyhow::bail!(
             "subject is longer than {} characters",
