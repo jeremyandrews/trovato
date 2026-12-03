@@ -12,13 +12,15 @@
 #   package,target,kind,test,uses,scope,touches,common,weight_s,file
 #
 # Where the tests are. The packages are the `members` of the root
-# Cargo.toml's [workspace] (or the root package alone). For each package:
+# Cargo.toml's [workspace], a glob such as `crates/*` expanded to the
+# directories holding a Cargo.toml (or the root package alone). For each package:
 #   lib          src/lib.rs (or `[lib] path`), unless `[lib] test = false`
 #   doc          the same tree, unless `[lib] doctest = false` or the
 #                `crate-type` has no lib, rlib or proc-macro (a cdylib
 #                plugin has no doc tests)
 #   bin          src/main.rs, src/bin/*.rs and src/bin/*/main.rs
-#   integration  tests/*.rs and tests/*/main.rs, one target each
+#   integration  tests/*.rs and tests/*/main.rs, one target each, and each
+#                `[[test]]` that names a path elsewhere
 # From each target's root file the script follows every `mod <name>;`
 # (to <dir>/<name>.rs or <dir>/<name>/mod.rs, or `#[path = "..."]`), as
 # rustc does, so a module that both lib.rs and main.rs declare is counted in
@@ -33,7 +35,11 @@
 # edition*; it is named <file>:<line>.
 #
 # What a test uses (the `uses` column), from the text of the test function
-# and of every function in the same target it calls, by name, to any depth.
+# and of every test-only function it calls, by name, to any depth: in a
+# test target any function of the target (a helper in a sibling module
+# too; two helpers of one name are merged), in a library or binary only a
+# `#[cfg(test)]` function of the same file. A method call (`.name(`) is not
+# followed.
 # Comments are dropped first; string literals are kept, so an env var name
 # in quotes counts. The first that matches wins:
 #   http      `.request(`, `request_with_cookies(`, `.login(`,
@@ -53,9 +59,9 @@
 #             `connect_lazy(` alone is not one: a lazy pool never connects.
 #   none      neither
 # The scope follows from it: http is end to end, services is integration,
-# none is unit. Doc tests are unit. A test that matches none of the
-# patterns but reads files or starts a process is still `none`; the
-# `touches` column marks those: fs (`fs::`, `tempfile`, `TempDir`,
+# none is unit, except that a `none` test that touches the filesystem, a
+# process or a socket is integration. Doc tests are unit. The `touches`
+# column marks what it touches: fs (`fs::`, `tempfile`, `TempDir`,
 # `tempdir`, `project_root(`, `repo_root(`), process (`Command::new`) and
 # net (`TcpListener`, `TcpStream`).
 #
@@ -102,6 +108,18 @@ main_bin_name() {
     END { if (!done && inbin && path == "src/main.rs" && name != "") print name }' "$1"
 }
 
+# test_targets <file>: <name> TAB <path> for each `[[test]]` that names a
+# path.
+test_targets() {
+  awk '
+    function flush() { if (intest && name != "" && path != "") print name "\t" path; intest = 0 }
+    /^[ \t]*\[\[test\]\]/ { flush(); intest = 1; name = ""; path = ""; next }
+    /^[ \t]*\[/ { flush(); next }
+    intest && /^[ \t]*name[ \t]*=/ { v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*#.*$/, "", v); gsub(/"/, "", v); name = v }
+    intest && /^[ \t]*path[ \t]*=/ { v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*#.*$/, "", v); gsub(/"/, "", v); path = v }
+    END { flush() }' "$1"
+}
+
 # The packages: the workspace members, or the root package.
 {
   if grep -q '^\[workspace\]' "$ROOT/Cargo.toml"; then
@@ -116,7 +134,19 @@ main_bin_name() {
       }' "$ROOT/Cargo.toml"
   fi
   if grep -q '^\[package\]' "$ROOT/Cargo.toml"; then echo .; fi
-} > "$TMP/members"
+} > "$TMP/members.listed"
+# A member may be a glob (`crates/*`): each directory it names that holds a
+# Cargo.toml.
+: > "$TMP/members"
+while IFS= read -r member; do
+  case "$member" in
+    *[*?[]*)
+      for d in "$ROOT"/$member; do
+        if [ -f "$d/Cargo.toml" ]; then echo "${d#"$ROOT"/}" >> "$TMP/members"; fi
+      done ;;
+    *) echo "$member" >> "$TMP/members" ;;
+  esac
+done < "$TMP/members.listed"
 
 # The targets: <package> <target> <kind> <root file>, tab separated, the
 # root file relative to $ROOT.
@@ -161,6 +191,13 @@ while IFS= read -r member; do
     case "$f" in */main.rs) t=$(basename "$(dirname "$f")") ;; *) t=$(basename "$f" .rs) ;; esac
     printf '%s\t%s\tintegration\t%s\n' "$pkg" "$t" "${f#"$ROOT"/}" >> "$TMP/roots"
   done
+  # a `[[test]]` at a path of its own
+  test_targets "$manifest" | while IFS="$TAB" read -r t p; do
+    f=$(rel "$p")
+    if [ -f "$ROOT/$f" ] && ! grep -q "$TAB$f\$" "$TMP/roots"; then
+      printf '%s\t%s\tintegration\t%s\n' "$pkg" "$t" "$f" >> "$TMP/roots"
+    fi
+  done
 done < "$TMP/members"
 [ -s "$TMP/roots" ] || { echo "no test targets under $ROOT" >&2; exit 1; }
 
@@ -171,6 +208,7 @@ else
   : > "$TMP/weights"
 fi
 
+: > "$TMP/rows"
 awk -v root="$ROOT" -v weights="$TMP/weights" -v out="$TMP/rows" '
 function dirname(p) { if (p !~ /\//) return "."; sub(/\/[^\/]*$/, "", p); return p }
 function stem(p) { sub(/^.*\//, "", p); sub(/\.rs$/, "", p); return p }
@@ -246,7 +284,11 @@ function calls_of(text,   s, out, name) {
 function end_fn() {
   if (fn_name == "") return
   fn_count++
-  FN_NAME[fn_count] = CUR_REL SUBSEP fn_name; FN_FILE[fn_count] = CUR_REL
+  # the helpers of a test target are found across its files, those of a
+  # library only in the file of the caller, where a common name (`new`)
+  # would otherwise match
+  FN_FILE[fn_count] = (kind == "integration" ? "*" : CUR_REL)
+  FN_NAME[fn_count] = FN_FILE[fn_count] SUBSEP fn_name
   FN_USES[fn_count] = uses_of(fn_text)
   FN_TOUCH[fn_count] = touches_of(fn_text)
   FN_CALLS[fn_count] = calls_of(fn_bare)
@@ -313,7 +355,8 @@ function walk(f, mp, modrs, tc, lvl,   cfgtest, n, i, line, dir, childdir, nchil
       ims_n++; IMS_NAME[lvl, ims_n] = name; IMS_DEPTH[lvl, ims_n] = depth
       pathattr = ""
     }
-    if (fn_name == "" && " " BARE ~ /[^A-Za-z0-9_]fn[ \t]+[A-Za-z_][A-Za-z0-9_]*/) {
+    # a doc root needs no call graph: only its fences are read
+    if (kind != "doc" && fn_name == "" && " " BARE ~ /[^A-Za-z0-9_]fn[ \t]+[A-Za-z_][A-Za-z0-9_]*/) {
       m = " " BARE; sub(/^.*[^A-Za-z0-9_]fn[ \t]+/, "", m); match(m, /^[A-Za-z_][A-Za-z0-9_]*/); name = substr(m, 1, RLENGTH)
       fn_name = name; fn_depth = depth; fn_in = 0; fn_text = ""; fn_bare = ""; fn_test = ""
       fn_tc = cfgtest || (ims_n ? IMS_TEST[lvl, ims_n] : tc)
@@ -345,7 +388,7 @@ function emit(name, u, t, loc) {
 function has_letter(s, l) { return index(s, l) > 0 }
 function merge(a, b,   k, c) { for (k = 1; k <= length(b); k++) { c = substr(b, k, 1); if (!index(a, c)) a = a c } return a }
 
-function finish_target(   key, i, j, k, nc, changed, round, u, t, name, csvname, scope, w, uses, touch, parts) {
+function finish_target(   key, i, j, k, nc, changed, u, t, name, csvname, scope, w, uses, touch, parts) {
   # one name may be several fns: merge them
   split("", BYNAME_U); split("", BYNAME_T)
   for (i = 1; i <= fn_count; i++) {
@@ -353,7 +396,8 @@ function finish_target(   key, i, j, k, nc, changed, round, u, t, name, csvname,
     BYNAME_U[FN_NAME[i]] = merge(BYNAME_U[FN_NAME[i]], FN_USES[i])
     BYNAME_T[FN_NAME[i]] = merge(BYNAME_T[FN_NAME[i]], FN_TOUCH[i])
   }
-  for (round = 1; round <= 20; round++) {
+  # the flags only grow, so this ends
+  for (;;) {
     changed = 0
     for (i = 1; i <= fn_count; i++) {
       if (!(FN_NAME[i] in BYNAME_U)) continue
@@ -379,7 +423,7 @@ function finish_target(   key, i, j, k, nc, changed, round, u, t, name, csvname,
     if (kind == "doc") { uses = "none"; scope = "unit" }
     else if (has_letter(u, "H")) { uses = "http"; scope = "e2e" }
     else if (has_letter(u, "S")) { uses = "services"; scope = "integration" }
-    else { uses = "none"; scope = "unit" }
+    else { uses = "none"; scope = (ROW_TOUCH[i] == "" ? "unit" : "integration") }
     touch = ""
     if (has_letter(ROW_TOUCH[i], "f")) touch = touch (touch == "" ? "" : " ") "fs"
     if (has_letter(ROW_TOUCH[i], "p")) touch = touch (touch == "" ? "" : " ") "process"

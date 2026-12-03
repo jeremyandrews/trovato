@@ -1106,18 +1106,21 @@ if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.
 fi
 
 # ── test-pyramid-report.sh (B439) ───────────────────────────────────────────
-# A made up workspace: one library unit test (in a module file, with a
-# helper that reads a production function's env var, which must not count),
-# a doc test and a text block that is not one, a binary that declares the
-# same module (counted again, as cargo runs it again), an integration target
-# with no database, and a TestApp target with an end to end test, a test
-# that reaches the app through a helper, and a unit test beside them.
+# A made up workspace, its member a glob: one library unit test (in a module
+# file, with a helper that reads a production function's env var, which
+# must not count), a doc test and a text block that is not one, a binary
+# that declares the same module (counted again, as cargo runs it again), an
+# integration target that reads a file, a `[[test]]` at a path of its own,
+# and a TestApp target with an end to end test, a test that reaches the app
+# through a helper, one that reaches it through a chain of helpers in a
+# sibling module, and a unit test beside them.
 PYR="$WORK/pyr"
-mkdir -p "$PYR/crates/a/src" "$PYR/crates/a/tests/common" "$PYR/.config"
+mkdir -p "$PYR/crates/a/src" "$PYR/crates/a/tests/common" "$PYR/crates/a/tests/helpers" \
+  "$PYR/crates/a/checks" "$PYR/.config"
 cat > "$PYR/Cargo.toml" <<'EOF'
 [workspace]
 members = [
-    "crates/a", # the only one
+    "crates/*", # every crate
 ]
 EOF
 cat > "$PYR/crates/a/Cargo.toml" <<'EOF'
@@ -1127,6 +1130,10 @@ name = "made-up"
 [[bin]]
 name = "made"
 path = "src/main.rs"
+
+[[test]]
+name = "custom"
+path = "checks/custom.rs"
 EOF
 cat > "$PYR/crates/a/src/lib.rs" <<'EOF'
 //! A crate.
@@ -1160,6 +1167,12 @@ cat > "$PYR/crates/a/src/main.rs" <<'EOF'
 mod sum;
 fn main() {}
 EOF
+cat > "$PYR/crates/a/checks/custom.rs" <<'EOF'
+#[test]
+fn counts() {
+    assert_eq!(made_up::two(), 2);
+}
+EOF
 cat > "$PYR/crates/a/tests/plain_test.rs" <<'EOF'
 #[test]
 fn reads_a_file() {
@@ -1169,8 +1182,20 @@ EOF
 cat > "$PYR/crates/a/tests/common/mod.rs" <<'EOF'
 pub use made_up::*;
 EOF
+cat > "$PYR/crates/a/tests/helpers/mod.rs" <<'EOF'
+use crate::common::*;
+
+pub async fn booted() {
+    inner().await;
+}
+
+async fn inner() {
+    let _ = shared_app().await;
+}
+EOF
 cat > "$PYR/crates/a/tests/app_test.rs" <<'EOF'
 mod common;
+mod helpers;
 use common::*;
 
 async fn app() -> &'static TestApp {
@@ -1193,6 +1218,11 @@ async fn a_row_is_saved() {
     let _ = app().await;
 }
 
+#[tokio::test]
+async fn a_helper_in_a_sibling_module_boots_the_app() {
+    helpers::booted().await;
+}
+
 #[test]
 fn a_pure_helper() {
     assert_eq!(made_up::two(), 2);
@@ -1205,18 +1235,29 @@ made-up::app_test 12.5
 EOF
 pyramid() { ROOT="$PYR" WEIGHTS="$PYR/.config/ci-test-weights.txt" "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr.csv"; }
 expect "pyramid: the report runs on a made up tree" 0 pyramid
-pyramid > "$WORK/pyr.out" 2>&1 || true
+cp "$WORK/out" "$WORK/pyr.out"
 has "pyramid: a library unit test" "$WORK/pyr.csv" "made-up,made_up,lib,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
 has "pyramid: the binary runs the same module again" "$WORK/pyr.csv" "made-up,made,bin,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
 has "pyramid: a doc test" "$WORK/pyr.csv" "made-up,made_up,doc,crates/a/src/lib.rs:3,none,unit,,,,crates/a/src/lib.rs:3"
-has "pyramid: a target with no database" "$WORK/pyr.csv" "made-up,plain_test,integration,reads_a_file,none,unit,fs,no,,crates/a/tests/plain_test.rs:2"
-has "pyramid: an end to end test, with its target's weight" "$WORK/pyr.csv" "made-up,app_test,integration,the_page_answers,http,e2e,,yes,12.5,crates/a/tests/app_test.rs:9"
-has "pyramid: a TestApp reached through a helper" "$WORK/pyr.csv" "made-up,app_test,integration,a_row_is_saved,services,integration,,yes,12.5,crates/a/tests/app_test.rs:20"
-has "pyramid: a unit test in a TestApp target" "$WORK/pyr.csv" "made-up,app_test,integration,a_pure_helper,none,unit,,yes,12.5,crates/a/tests/app_test.rs:25"
-if [ "$(wc -l < "$WORK/pyr.csv")" -eq 8 ]; then pass "pyramid: seven tests and a header, the text block left out"; else fail "pyramid: seven tests and a header, the text block left out"; sed 's/^/     /' "$WORK/pyr.csv"; fi
-has "pyramid: the summary counts each scope" "$WORK/pyr.out" "unit (none)                              5   71.4"
-has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "end to end (http)                        1   14.3"
+has "pyramid: a test that reads a file is integration" "$WORK/pyr.csv" "made-up,plain_test,integration,reads_a_file,none,integration,fs,no,,crates/a/tests/plain_test.rs:2"
+has "pyramid: a [[test]] at a path of its own" "$WORK/pyr.csv" "made-up,custom,integration,counts,none,unit,,no,,crates/a/checks/custom.rs:2"
+has "pyramid: an end to end test, with its target's weight" "$WORK/pyr.csv" "made-up,app_test,integration,the_page_answers,http,e2e,,yes,12.5,crates/a/tests/app_test.rs:10"
+has "pyramid: a TestApp reached through a helper" "$WORK/pyr.csv" "made-up,app_test,integration,a_row_is_saved,services,integration,,yes,12.5,crates/a/tests/app_test.rs:21"
+has "pyramid: a TestApp reached through helpers in a sibling module" "$WORK/pyr.csv" "made-up,app_test,integration,a_helper_in_a_sibling_module_boots_the_app,services,integration,,yes,12.5,crates/a/tests/app_test.rs:26"
+has "pyramid: a unit test in a TestApp target" "$WORK/pyr.csv" "made-up,app_test,integration,a_pure_helper,none,unit,,yes,12.5,crates/a/tests/app_test.rs:31"
+if [ "$(wc -l < "$WORK/pyr.csv")" -eq 10 ]; then pass "pyramid: nine tests and a header, the text block left out"; else fail "pyramid: nine tests and a header, the text block left out"; sed 's/^/     /' "$WORK/pyr.csv"; fi
+has "pyramid: the summary counts each scope" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'unit (none)' 5 ' 55.6')"
+has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'end to end (http)' 1 ' 11.1')"
 expect "pyramid: no CSV path is an error" 1 env ROOT="$PYR" "$ROOT/scripts/test-pyramid-report.sh"
+
+# A package with targets and no tests: zero counts and a header only CSV.
+mkdir -p "$WORK/pyr0/src"
+printf '[package]\nname = "empty"\n' > "$WORK/pyr0/Cargo.toml"
+: > "$WORK/pyr0/src/lib.rs"
+pyramid0() { ROOT="$WORK/pyr0" WEIGHTS=/dev/null "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr0.csv"; }
+expect "pyramid: a tree with no tests runs" 0 pyramid0
+has "pyramid: no tests are counted" "$WORK/out" "Test pyramid census: 0 tests"
+if [ "$(wc -l < "$WORK/pyr0.csv")" -eq 1 ]; then pass "pyramid: the CSV of no tests is its header"; else fail "pyramid: the CSV of no tests is its header"; fi
 
 echo
 if [ "$FAILS" -ne 0 ]; then
