@@ -33,6 +33,7 @@ fn query_definition_with_filters() {
         item_type: Some("blog".to_string()),
         filters: vec![
             QueryFilter {
+                table_alias: None,
                 field: "status".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Integer(1),
@@ -41,6 +42,7 @@ fn query_definition_with_filters() {
                 widget: Default::default(),
             },
             QueryFilter {
+                table_alias: None,
                 field: "title".to_string(),
                 operator: FilterOperator::Contains,
                 value: FilterValue::String("rust".to_string()),
@@ -63,11 +65,13 @@ fn query_definition_with_sorts() {
         base_table: "item".to_string(),
         sorts: vec![
             QuerySort {
+                table_alias: None,
                 field: "sticky".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
             },
             QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: Some(NullsOrder::Last),
@@ -96,6 +100,7 @@ fn query_definition_serialization() {
             label: Some("Title".to_string()),
         }],
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "status".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Integer(1),
@@ -104,6 +109,7 @@ fn query_definition_serialization() {
             widget: Default::default(),
         }],
         sorts: vec![QuerySort {
+            table_alias: None,
             field: "created".to_string(),
             direction: SortDirection::Desc,
             nulls: None,
@@ -392,6 +398,7 @@ fn gather_query_creation() {
             base_table: "item".to_string(),
             item_type: Some("blog".to_string()),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -442,6 +449,9 @@ fn query_relationship() {
     use trovato_kernel::gather::JoinType;
 
     let rel = QueryRelationship {
+        mode: Default::default(),
+        conditions: Vec::new(),
+        local_table: None,
         name: "author".to_string(),
         target_table: "users".to_string(),
         join_type: JoinType::Left,
@@ -502,6 +512,7 @@ fn gate_test_recent_articles_query_definition() {
             filters: vec![
                 // Published only
                 QueryFilter {
+                    table_alias: None,
                     field: "status".to_string(),
                     operator: FilterOperator::Equals,
                     value: FilterValue::Integer(1),
@@ -511,6 +522,7 @@ fn gate_test_recent_articles_query_definition() {
                 },
                 // Category filter with hierarchy support
                 QueryFilter {
+                    table_alias: None,
                     field: "fields.category".to_string(),
                     operator: FilterOperator::HasTagOrDescendants,
                     value: FilterValue::Uuid(tech_tag_id),
@@ -522,11 +534,13 @@ fn gate_test_recent_articles_query_definition() {
             sorts: vec![
                 // Sticky first, then by date
                 QuerySort {
+                    table_alias: None,
                     field: "sticky".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
                 },
                 QuerySort {
+                    table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
@@ -620,6 +634,7 @@ fn jsonb_field_in_query_definition() {
             },
         ],
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "fields.featured".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Boolean(true),

@@ -245,6 +245,7 @@ fn feed_query(query_id: &str, path: &str) -> GatherQuery {
             base_table: "item".to_string(),
             item_type: Some(ITEM_TYPE.to_string()),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,

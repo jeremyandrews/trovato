@@ -1664,6 +1664,7 @@ mod widget_tests {
 
     fn make_filter(field: &str, widget: ExposedWidget, label: &str) -> QueryFilter {
         QueryFilter {
+            table_alias: None,
             field: field.to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Null(()),
