@@ -226,9 +226,11 @@ fn filter_conditions(
 
 /// The revisions of an item's Live history, as a predicate over
 /// `item_revision`: made on Live, or a stage revision a publish made current
-/// (B441). The rest are a stage's own.
-const LIVE_HISTORY: &str =
-    "(stage_id IS NULL OR id IN (SELECT revision_id FROM stage_published_revision))";
+/// (B441). The rest are a stage's own. A correlated `EXISTS`, probing the
+/// record's primary key per revision read: an `IN` list here plans as a hash
+/// of every revision ever published, on each read.
+const LIVE_HISTORY: &str = "(item_revision.stage_id IS NULL OR EXISTS (SELECT 1 FROM \
+     stage_published_revision sp WHERE sp.revision_id = item_revision.id))";
 
 impl Item {
     /// Check if this item is published.
