@@ -2095,3 +2095,168 @@ fn an_alias_written_after_startup_reaches_the_feed_and_changes_the_etag() {
         unregister(app, &query).await;
     });
 }
+
+/// Every `<link rel="alternate">` in `html`: (type, title, href), with Tera's
+/// attribute escaping undone.
+fn alternate_links(html: &str) -> Vec<(String, String, String)> {
+    let attr = |tag: &str, name: &str| -> String {
+        let marker = format!("{name}=\"");
+        tag.find(&marker)
+            .map(|at| {
+                let rest = &tag[at + marker.len()..];
+                rest[..rest.find('"').unwrap_or(rest.len())].to_string()
+            })
+            .unwrap_or_default()
+            .replace("&#x2F;", "/")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+    };
+    html.match_indices("<link rel=\"alternate\"")
+        .map(|(at, _)| {
+            let tag = &html[at..at + html[at..].find('>').unwrap_or(html.len() - at)];
+            (attr(tag, "type"), attr(tag, "title"), attr(tag, "href"))
+        })
+        .collect()
+}
+
+/// A gather with a feed at `paths[0]` (and `paths[1..]`), titled `title`.
+fn titled_feed_query(query_id: &str, title: &str, paths: &[String]) -> GatherQuery {
+    let mut query = feed_query(query_id, &paths[0]);
+    let feed = query.display.feed.as_mut().unwrap();
+    feed.title = Some(title.to_string());
+    feed.paths = paths[1..].to_vec();
+    query
+}
+
+/// What a rendered page advertises is served, by the feed the tag names: a
+/// pair of gathers sharing an Atom path, and an argument feed on its own page,
+/// read from the head of a page built by an app started with those gathers in
+/// place. A feed path declared after startup, which no route serves until the
+/// next restart, is not advertised.
+#[test]
+fn a_rendered_page_advertises_only_feeds_it_serves() {
+    run_test(async {
+        let shared = shared_app().await;
+        ensure_item_type(shared).await;
+        let stamp = Uuid::now_v7().simple().to_string();
+        let s = &stamp[stamp.len() - 12..];
+        let base = format!("/b427p{s}");
+        let name = format!("dora{s}");
+        let user = create_user(shared, &name).await;
+
+        let a = titled_feed_query(
+            &format!("b427p.a_{s}"),
+            &format!("Page A {s}"),
+            &[format!("{base}/blog/feed")],
+        );
+        let b = titled_feed_query(
+            &format!("b427p.b_{s}"),
+            &format!("Page B {s}"),
+            &[format!("{base}/blog/feed.xml")],
+        );
+        let mut arg = titled_feed_query(
+            &format!("b427p.arg_{s}"),
+            &format!("Page Arg {s}"),
+            &[
+                format!("{base}/arg/feed.xml"),
+                format!("{base}/author/{{user}}/feed.xml"),
+            ],
+        );
+        arg.display.routes = serde_json::from_value(serde_json::json!([
+            {"path": format!("{base}/author/{{user}}"), "params": [{"segment": "user", "param": "author", "user": true}]},
+        ]))
+        .unwrap();
+        let ids: Vec<String> = [&a, &b, &arg].iter().map(|q| q.query_id.clone()).collect();
+        common::defer_cleanup(move || async move {
+            for id in &ids {
+                shared.state.gather().delete_query(id).await.ok();
+            }
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(user)
+                .execute(&shared.db)
+                .await
+                .ok();
+        });
+        for query in [&a, &b, &arg] {
+            register(shared, query).await;
+        }
+
+        // Started with the gathers in place, as `main` starts.
+        let app = TestApp::for_site(|_| {}).await;
+        let page = format!("{base}/author/{name}");
+        let fetch = |path: String| {
+            let app = &app;
+            async move {
+                let response = app
+                    .request(Request::get(&path).body(Body::empty()).unwrap())
+                    .await;
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        let (status, html) = fetch(page.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let links: Vec<_> = alternate_links(&html)
+            .into_iter()
+            .filter(|(_, _, href)| href.starts_with(&base))
+            .collect();
+        for path in [
+            format!("{base}/blog/feed"),
+            format!("{base}/blog/feed.xml"),
+            format!("{base}/author/{name}/feed.xml"),
+        ] {
+            assert!(
+                links.iter().any(|(_, _, href)| *href == path),
+                "{path} is advertised: {links:?}"
+            );
+        }
+        let atoms: Vec<_> = links
+            .iter()
+            .filter(|(kind, _, href)| kind.contains("atom") && href.ends_with("/blog/feed.atom"))
+            .collect();
+        assert_eq!(
+            atoms.len(),
+            1,
+            "the shared Atom path is advertised once: {links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|(_, _, href)| *href == format!("{base}/author/{name}/feed.atom")),
+            "the argument feed's Atom document is advertised: {links:?}"
+        );
+        for (kind, title, href) in &links {
+            assert!(!href.is_empty(), "no empty href: {links:?}");
+            let (status, body) = fetch(href.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{kind} {href}: {body}");
+            let served = feed_rs::parser::parse(body.as_bytes())
+                .unwrap_or_else(|e| panic!("{href} parses ({e}): {body}"))
+                .title
+                .map(|t| t.content)
+                .unwrap_or_default();
+            assert_eq!(&served, title, "{href} is the feed its tag names");
+        }
+
+        // A path declared after startup is not served yet, so not advertised.
+        let mut moved = arg.clone();
+        moved.display.feed.as_mut().unwrap().paths =
+            vec![format!("{base}/author/{{user}}/rss.xml")];
+        app.state
+            .gather()
+            .register_query(moved)
+            .await
+            .expect("re-register");
+        let (status, html) = fetch(page).await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        let after = alternate_links(&html);
+        assert!(
+            !after.iter().any(|(_, _, href)| href.contains("/rss.")),
+            "a path no route serves is not advertised: {after:?}"
+        );
+    });
+}
