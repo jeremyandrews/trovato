@@ -265,6 +265,7 @@ trovato-kernel::revision_history_test 3.9
 trovato-kernel::ritrovo_paired_consumer_test 0.7
 trovato-kernel::roles_admin_test 4.0
 trovato-kernel::search_access_test 4.0
+trovato-kernel::search_ai_lockdown_test 4.0
 trovato-kernel::search_analytics_test 4.0
 trovato-kernel::search_coverage_test 3.8
 trovato-kernel::search_endpoints_test 4.0
