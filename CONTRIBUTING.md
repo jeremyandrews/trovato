@@ -55,6 +55,10 @@ Or the steps by hand:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --all --lib` (unit tests; no database or Redis needed)
 
+`AGENTS.md` and the skills in `.agents/skills/` guide coding agents. Their
+facts block is generated from the source and CI fails when it drifts; refresh it
+with `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test`.
+
 Before writing a test, decide its scope and pick the lightest tool that
 covers it: [docs/testing-pyramid.md](docs/testing-pyramid.md).
 
