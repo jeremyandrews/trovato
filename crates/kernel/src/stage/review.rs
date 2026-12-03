@@ -506,7 +506,10 @@ impl DiscardTarget {
 /// The key of a deletion record: its id in canonical form when the kind is
 /// one the publish applies by UUID.
 pub fn deletion_key(entity_type: &str, entity_id: &str) -> String {
-    format!("deletion:{entity_type}:{}", canonical_entity_id(entity_type, entity_id))
+    format!(
+        "deletion:{entity_type}:{}",
+        canonical_entity_id(entity_type, entity_id)
+    )
 }
 
 /// A deletion record's id as the review shows it: a UUID hyphenated and
@@ -1068,9 +1071,7 @@ fn takes_with(
         .live
         .menu_links
         .iter()
-        .filter(|l| {
-            paths.contains(&l.path) && steps.has(&PublishStep::DeleteMenuLink { id: l.id })
-        })
+        .filter(|l| paths.contains(&l.path) && steps.has(&PublishStep::DeleteMenuLink { id: l.id }))
         .map(|l| LiveDependent {
             id: l.id,
             path: l.path.clone(),
@@ -1098,15 +1099,18 @@ fn describe_conflict(
         .then(|| Uuid::parse_str(&c.entity_id).ok())
         .flatten();
     let staged_item = item_id.and_then(|id| snapshot.items.iter().find(|i| i.id == id));
-    let label = c.label.clone().unwrap_or_else(|| match c.entity_type.as_str() {
-        MENU_LINK => Uuid::parse_str(&c.entity_id)
-            .ok()
-            .and_then(|id| details.menu_links.get(&id))
-            .map(|(t, _)| format!("Menu link: {t}"))
-            .unwrap_or_else(|| format!("Menu link {}", c.entity_id)),
-        URL_ALIAS => format!("URL alias: {}", c.entity_id),
-        _ => entity_key.clone(),
-    });
+    let label = c
+        .label
+        .clone()
+        .unwrap_or_else(|| match c.entity_type.as_str() {
+            MENU_LINK => Uuid::parse_str(&c.entity_id)
+                .ok()
+                .and_then(|id| details.menu_links.get(&id))
+                .map(|(t, _)| format!("Menu link: {t}"))
+                .unwrap_or_else(|| format!("Menu link {}", c.entity_id)),
+            URL_ALIAS => format!("URL alias: {}", c.entity_id),
+            _ => entity_key.clone(),
+        });
     let quoted = format!("\u{201c}{label}\u{201d}");
     let mut conflict = ReviewConflict {
         code: ConflictCode::CrossStage,
@@ -1166,9 +1170,7 @@ fn describe_conflict(
                 ),
                 _ => (
                     format!("Skip keeps the Live {quoted} as it is."),
-                    format!(
-                        "Overwrite publishes this stage's {quoted}; {other} also changes it."
-                    ),
+                    format!("Overwrite publishes this stage's {quoted}; {other} also changes it."),
                 ),
             };
             conflict.other_stage = Some(other);
@@ -1243,10 +1245,7 @@ fn held_back(
 ) -> Vec<HeldBack> {
     let cancelled_detail = "The resolution is Cancel and there are conflicts: nothing publishes.";
     let mut held = Vec::new();
-    for i in items
-        .iter()
-        .filter(|i| i.outcome == EntryOutcome::HeldBack)
-    {
+    for i in items.iter().filter(|i| i.outcome == EntryOutcome::HeldBack) {
         let own_key = format!("{ITEM}:{}", i.id);
         let (reason, detail) = if cancelled {
             (HeldReason::Cancelled, cancelled_detail.to_string())
@@ -1342,7 +1341,9 @@ fn held_back(
         } else if skipped.contains(&own_key) {
             (
                 HeldReason::Skipped,
-                format!("The menu link \u{201c}{label}\u{201d} is skipped: it stays on this stage."),
+                format!(
+                    "The menu link \u{201c}{label}\u{201d} is skipped: it stays on this stage."
+                ),
             )
         } else {
             (
@@ -1528,7 +1529,11 @@ pub fn render_text(review: &StageReview) -> String {
                 outcome(d.outcome)
             );
             for a in &d.takes_with_aliases {
-                let _ = writeln!(out, "    also removes Live alias {} -> {}", a.path, a.detail);
+                let _ = writeln!(
+                    out,
+                    "    also removes Live alias {} -> {}",
+                    a.path, a.detail
+                );
             }
             for l in &d.takes_with_menu_links {
                 let _ = writeln!(
@@ -1672,7 +1677,11 @@ mod tests {
         assert!(!json.contains("Secret launch"), "{json}");
         assert!(json.contains(ANOTHER_STAGE));
         let shown = build_review(Uuid::from_u128(99), &s, &plan, &r, &details, true, 200);
-        assert!(serde_json::to_string(&shown).unwrap().contains("Secret launch"));
+        assert!(
+            serde_json::to_string(&shown)
+                .unwrap()
+                .contains("Secret launch")
+        );
         let live_modified = shown
             .conflicts
             .iter()

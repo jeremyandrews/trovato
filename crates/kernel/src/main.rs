@@ -628,9 +628,12 @@ async fn main() -> Result<()> {
 
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
-    let log_receiver = init_tracing()?;
-
     let cli = Cli::parse();
+    // `trovato stage` prints reviews and outcomes (`--json` among them) on
+    // stdout for a script to read, so its log lines go to stderr. Every
+    // other command logs where it always has.
+    let log_to_stderr = matches!(cli.command, Some(Commands::Stage { .. }));
+    let log_receiver = init_tracing(log_to_stderr)?;
 
     let result = match cli.command {
         None | Some(Commands::Serve) => run_server(log_receiver).await,
@@ -2726,7 +2729,7 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
 /// How long shutdown waits for the last exported spans to be sent.
 const EXPORT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn init_tracing() -> Result<system_log::SystemLogReceiver> {
+fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
     let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
@@ -2739,7 +2742,12 @@ fn init_tracing() -> Result<system_log::SystemLogReceiver> {
     } else {
         None
     };
-    telemetry::subscriber(std::io::stdout, filter, log_layer, provider).init();
+    let writer = if to_stderr {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
+    telemetry::subscriber(writer, filter, log_layer, provider).init();
     if export.otlp {
         info!(
             service = %export.service_name,

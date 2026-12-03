@@ -127,8 +127,7 @@ impl StageService {
             .context("failed to start transaction")?;
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
-        let fingerprint =
-            review::fingerprint(&loaded.snapshot, &plan, &loaded.details.revisions());
+        let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.revisions());
         if fingerprint != expected_fingerprint {
             let fresh = review::build_review(
                 stage_id,
@@ -271,7 +270,11 @@ impl StageService {
 
     /// What [`Self::discard`] would remove for `entity_key`, for a confirm
     /// step. Nothing on Live, ever.
-    pub async fn discard_preview(&self, stage_id: Uuid, entity_key: &str) -> Result<DiscardPreview> {
+    pub async fn discard_preview(
+        &self,
+        stage_id: Uuid,
+        entity_key: &str,
+    ) -> Result<DiscardPreview> {
         refuse_live(stage_id)?;
         let target = DiscardTarget::parse(entity_key)?;
         let mut tx = self.pool.begin().await.context("failed to start")?;
@@ -445,7 +448,9 @@ async fn discard_set(
     match target {
         DiscardTarget::Item(id) => {
             let found = stage_ids(
-                format!("SELECT id FROM item WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"),
+                format!(
+                    "SELECT id FROM item WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"
+                ),
                 vec![id.to_string()],
             )
             .fetch_all(&mut **tx)

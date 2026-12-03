@@ -8,6 +8,7 @@ pub mod content_types;
 pub mod gather;
 pub mod items;
 pub mod search;
+pub mod stages;
 
 use rmcp::ErrorData as McpError;
 use trovato_kernel::pagination::{PageParams, Window};

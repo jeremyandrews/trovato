@@ -285,19 +285,17 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     .await;
 
     // A deletion of a Live item that has a Live alias and menu link.
-    let (doomed, r) = insert_item(
-        pool,
-        LIVE_STAGE_ID,
-        author,
-        "B429 doomed",
-        None,
-        now - 1000,
-    )
-    .await;
+    let (doomed, r) =
+        insert_item(pool, LIVE_STAGE_ID, author, "B429 doomed", None, now - 1000).await;
     revisions.insert(doomed, r);
     let doomed_path = format!("/b429-doomed-{tag}");
-    let doomed_alias =
-        insert_alias(pool, LIVE_STAGE_ID, &format!("/item/{doomed}"), &doomed_path).await;
+    let doomed_alias = insert_alias(
+        pool,
+        LIVE_STAGE_ID,
+        &format!("/item/{doomed}"),
+        &doomed_path,
+    )
+    .await;
     let doomed_link = insert_link(pool, LIVE_STAGE_ID, &doomed_path).await;
     sqlx::query(
         "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at, deleted_by) \
@@ -403,11 +401,12 @@ async fn rows_of(pool: &PgPool, seed: &Seed) -> String {
     .fetch_all(pool)
     .await
     .unwrap();
-    let publishes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish WHERE stage_id = $1")
-        .bind(seed.stage)
-        .fetch_one(pool)
-        .await
-        .unwrap();
+    let publishes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish WHERE stage_id = $1")
+            .bind(seed.stage)
+            .fetch_one(pool)
+            .await
+            .unwrap();
     format!("{items:?}\n{aliases:?}\n{links:?}\n{deletions:?}\npublishes {publishes}")
 }
 
@@ -416,10 +415,10 @@ async fn stage_of(pool: &PgPool, table: &str, id: Uuid) -> Option<Uuid> {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT stage_id FROM {table} WHERE id = $1"
     )))
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 fn operator() -> UserContext {
@@ -604,7 +603,8 @@ fn review_lists_every_change_and_conflict_and_writes_nothing() {
             .unwrap();
         assert_eq!(cross.other_stage.as_deref(), Some("another stage"));
         assert!(!hidden.conflicts.iter().any(|c| {
-            c.skip_keeps.contains(&seed.other_label) || c.overwrite_loses.contains(&seed.other_label)
+            c.skip_keeps.contains(&seed.other_label)
+                || c.overwrite_loses.contains(&seed.other_label)
         }));
 
         cleanup(&app.db, &seed).await;
@@ -630,12 +630,24 @@ fn a_publish_after_a_live_edit_is_refused_as_stale_and_writes_nothing() {
 
         // Another Live edit of the live modified item.
         let later = chrono::Utc::now().timestamp() + 5;
-        add_revision(&app.db, seed.live1, seed.author, "B429 live one again", later).await;
+        add_revision(
+            &app.db,
+            seed.live1,
+            seed.author,
+            "B429 live one again",
+            later,
+        )
+        .await;
         let before = rows_of(&app.db, &seed).await;
 
         let err = app
             .stage()
-            .publish_reviewed(seed.stage, &operator(), &skip_default(), &review.fingerprint)
+            .publish_reviewed(
+                seed.stage,
+                &operator(),
+                &skip_default(),
+                &review.fingerprint,
+            )
             .await
             .expect_err("a stale fingerprint is refused");
         let stale = err
@@ -720,11 +732,22 @@ fn a_conflict_with_no_explicit_choice_is_skipped() {
             .await
             .expect("review");
         app.stage()
-            .publish_reviewed(seed2.stage, &operator(), &skip_default(), &review.fingerprint)
+            .publish_reviewed(
+                seed2.stage,
+                &operator(),
+                &skip_default(),
+                &review.fingerprint,
+            )
             .await
             .expect("publish");
-        assert_eq!(stage_of(&app.db, "item", seed2.copy1).await, Some(seed2.stage));
-        assert_eq!(stage_of(&app.db, "item", seed2.copy2).await, Some(seed2.stage));
+        assert_eq!(
+            stage_of(&app.db, "item", seed2.copy1).await,
+            Some(seed2.stage)
+        );
+        assert_eq!(
+            stage_of(&app.db, "item", seed2.copy2).await,
+            Some(seed2.stage)
+        );
         assert_eq!(
             stage_of(&app.db, "item", seed2.new_item).await,
             Some(LIVE_STAGE_ID)
@@ -754,7 +777,9 @@ fn a_publish_writes_one_record_with_each_items_live_revisions() {
             .await
             .expect("publish");
         assert!(outcome.result.success, "{:?}", outcome.result.error_message);
-        let publish_id = outcome.publish_id.expect("a published outcome names its record");
+        let publish_id = outcome
+            .publish_id
+            .expect("a published outcome names its record");
 
         let records = app.stage().publishes(seed.stage).await.expect("publishes");
         assert_eq!(records.len(), 1, "one record per publish");
@@ -885,7 +910,10 @@ fn discarding_a_staged_deletion_removes_only_the_deletion() {
                 .await
                 .unwrap();
         assert_eq!(recorded, 0, "the deletion is gone");
-        assert_eq!(stage_of(&app.db, "item", seed.doomed).await, Some(LIVE_STAGE_ID));
+        assert_eq!(
+            stage_of(&app.db, "item", seed.doomed).await,
+            Some(LIVE_STAGE_ID)
+        );
         assert_eq!(
             stage_of(&app.db, "url_alias", seed.doomed_alias).await,
             Some(LIVE_STAGE_ID)
@@ -912,7 +940,11 @@ async fn live_counts(pool: &PgPool) -> (i64, i64, i64) {
         .await
         .unwrap()
     };
-    (count("item").await, count("url_alias").await, count("menu_link").await)
+    (
+        count("item").await,
+        count("url_alias").await,
+        count("menu_link").await,
+    )
 }
 
 // =============================================================================
@@ -989,8 +1021,7 @@ fn the_api_needs_publish_stages_for_review_publish_and_discard() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         // With `publish stages`, the review answers.
-        let (_, publisher) =
-            common::user_holding(app, "b429_publisher", &["publish stages"]).await;
+        let (_, publisher) = common::user_holding(app, "b429_publisher", &["publish stages"]).await;
         let response = app
             .request_with_cookies(
                 get(format!("/api/v1/stages/{}/review", seed.stage)),
@@ -1002,11 +1033,15 @@ fn the_api_needs_publish_stages_for_review_publish_and_discard() {
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["fingerprint"].as_str().map(str::len), Some(64), "{body}");
         assert_eq!(
-            body["conflicts"]
-                .as_array()
-                .map(|c| c.iter().any(|c| c["code"] == "cross_stage" && c["other_stage"] == "another stage")),
+            body["fingerprint"].as_str().map(str::len),
+            Some(64),
+            "{body}"
+        );
+        assert_eq!(
+            body["conflicts"].as_array().map(|c| c
+                .iter()
+                .any(|c| c["code"] == "cross_stage" && c["other_stage"] == "another stage")),
             Some(true),
             "a publisher without use stages is not told the other stage's name: {body}"
         );
@@ -1111,17 +1146,38 @@ fn the_cli_reviews_publishes_and_discards() {
 
         // A Live edit makes it stale: refused, non zero, the new review shown.
         let later = chrono::Utc::now().timestamp() + 5;
-        add_revision(db.pool(), seed.live1, seed.author, "B429 live one again", later).await;
-        let ran = trovato(&url, &["stage", "publish", &machine, "--fingerprint", &first]).await;
+        add_revision(
+            db.pool(),
+            seed.live1,
+            seed.author,
+            "B429 live one again",
+            later,
+        )
+        .await;
+        let ran = trovato(
+            &url,
+            &["stage", "publish", &machine, "--fingerprint", &first],
+        )
+        .await;
         assert_ne!(ran.code, Some(0), "{}", ran.all());
-        assert!(ran.all().contains("B429 new"), "the new review is printed: {}", ran.all());
-        assert_eq!(stage_of(db.pool(), "item", seed.new_item).await, Some(seed.stage));
+        assert!(
+            ran.all().contains("B429 new"),
+            "the new review is printed: {}",
+            ran.all()
+        );
+        assert_eq!(
+            stage_of(db.pool(), "item", seed.new_item).await,
+            Some(seed.stage)
+        );
 
         // Discard the missing target alias.
         let key = format!("url_alias:{}", seed.held_alias);
         let ran = trovato(&url, &["stage", "discard", &machine, &key]).await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
-        assert_eq!(stage_of(db.pool(), "url_alias", seed.held_alias).await, None);
+        assert_eq!(
+            stage_of(db.pool(), "url_alias", seed.held_alias).await,
+            None
+        );
 
         // Publish with one Overwrite.
         let copy1 = format!("item:{}", seed.copy1);
@@ -1147,8 +1203,14 @@ fn the_cli_reviews_publishes_and_discards() {
         )
         .await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
-        assert_eq!(stage_of(db.pool(), "item", seed.copy1).await, Some(LIVE_STAGE_ID));
-        assert_eq!(stage_of(db.pool(), "item", seed.new_item).await, Some(LIVE_STAGE_ID));
+        assert_eq!(
+            stage_of(db.pool(), "item", seed.copy1).await,
+            Some(LIVE_STAGE_ID)
+        );
+        assert_eq!(
+            stage_of(db.pool(), "item", seed.new_item).await,
+            Some(LIVE_STAGE_ID)
+        );
         assert_eq!(
             stage_of(db.pool(), "item", seed.copy2).await,
             Some(seed.stage),
