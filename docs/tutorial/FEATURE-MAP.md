@@ -331,7 +331,7 @@ it.
 | Provider tool calling (OpenAI and Anthropic) | developer | `crates/kernel/src/services/ai_tools.rs` | yes: ritrovo_cfp assistant tools | P9.4 |
 | `ai-api` host interface and `ai_background` capability | developer | `crates/kernel/src/host/ai.rs` | yes: ritrovo_translate.info.toml (ai_background) | not taught: plugin authors' reference, in plugin-development.md |
 | `use ai` and `use ai assistant` permissions | admin | `crates/kernel/src/models/role.rs` | maybe: role.*.yml | P9.4; P10 |
-| trovato_ai field rules, form assist, content intelligence | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: demo/config/variable.trovato_ai.field_rules.yml | P9.4 |
+| trovato_ai field rules, form assist, content intelligence | admin | `plugins/trovato_ai/trovato_ai.info.toml` | yes: demo/config/variable.plugin.trovato_ai.field_rules.yml | P9.4 |
 | AI spam moderation of comments | admin | `plugins/trovato_spam/trovato_spam.info.toml` | no | not taught: trovato_spam stays off in Ritrovo |
 | AI provider Test button (URL-encoded post, the provider's answer shown) | admin | `static/js/ai-admin.js` | no | P9.2 |
 
