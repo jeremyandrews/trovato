@@ -116,7 +116,11 @@ fn no_stored_redirect_takes_over_a_kernel_account_route() {
         for (n, route) in routes.iter().enumerate() {
             let path = example(route.path, route.param, &token);
             let before = get(&path).await;
-            if route.param == Param::Any {
+            // The unsubscribe link with a token no one holds is still served
+            // by the kernel: `confirm` in routes/mail_preference.rs renders
+            // its "invalid link" page with a 404 on purpose. Every
+            // protection check below still runs for it.
+            if route.param == Param::Any && route.path != "/user/mail/unsubscribe/{token}" {
                 assert_ne!(
                     before.0,
                     StatusCode::NOT_FOUND,
