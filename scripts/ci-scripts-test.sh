@@ -10,8 +10,9 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
-# (scripts/ci-coverage-shard.sh), the Test job's step conditions and the
-# test pyramid census (scripts/test-pyramid-report.sh). Fed
+# (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
+# test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
+# docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh). Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -1258,6 +1259,36 @@ pyramid0() { ROOT="$WORK/pyr0" WEIGHTS=/dev/null "$ROOT/scripts/test-pyramid-rep
 expect "pyramid: a tree with no tests runs" 0 pyramid0
 has "pyramid: no tests are counted" "$WORK/out" "Test pyramid census: 0 tests"
 if [ "$(wc -l < "$WORK/pyr0.csv")" -eq 1 ]; then pass "pyramid: the CSV of no tests is its header"; else fail "pyramid: the CSV of no tests is its header"; fi
+
+
+# ── .agents/skills/writing-trovato-plugins/scripts/docs-path.sh (B438) ───────
+
+# Run against a cargo whose `metadata` prints a file, as cargo prints it: one
+# line. The plugin's own dependency entry names trovato-sdk too, before the
+# package itself, and the script must not take that for the package.
+DOCS_PATH="$ROOT/.agents/skills/writing-trovato-plugins/scripts/docs-path.sh"
+mkdir -p "$WORK/dp/checkout/crates/plugin-sdk" "$WORK/dp/checkout/docs" "$WORK/dp/nodocs/crates/plugin-sdk"
+cat > "$WORK/dp/cargo" <<'EOF'
+#!/bin/sh
+[ "$1" = metadata ] || exit 99
+[ -n "$FAKE_DP_METADATA" ] || exit 101
+cat "$FAKE_DP_METADATA"
+EOF
+chmod +x "$WORK/dp/cargo"
+dp_metadata() { # dp_metadata <file> <checkout>
+  printf '{"packages":[{"name":"my_plugin","version":"0.1.0","id":"path+file:///p#my_plugin@0.1.0","dependencies":[{"name":"trovato-sdk","source":null,"req":"*","path":"%s/crates/plugin-sdk"}],"targets":[{"kind":["cdylib"],"name":"my_plugin","src_path":"/p/src/lib.rs"}],"manifest_path":"/p/Cargo.toml"},{"name":"trovato-sdk","version":"0.106.0","id":"git+https://example.invalid/trovato?rev=abc#trovato-sdk@0.106.0","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1"}],"targets":[{"kind":["lib"],"name":"trovato_sdk","src_path":"%s/crates/plugin-sdk/src/lib.rs"}],"manifest_path":"%s/crates/plugin-sdk/Cargo.toml"}],"workspace_members":[]}' "$2" "$2" "$2" > "$1"
+}
+dp_metadata "$WORK/dp/sdk.json" "$WORK/dp/checkout"
+dp_metadata "$WORK/dp/nodocs.json" "$WORK/dp/nodocs"
+printf '{"packages":[{"name":"my_plugin","version":"0.1.0","dependencies":[],"manifest_path":"/p/Cargo.toml"}]}' > "$WORK/dp/none.json"
+docs_path() { FAKE_DP_METADATA="$1" CARGO="$WORK/dp/cargo" sh "$DOCS_PATH"; }
+
+expect "docs path: a crate depending on trovato-sdk gets its checkout's docs" 0 docs_path "$WORK/dp/sdk.json"
+has "docs path: the docs two levels above the SDK crate" "$WORK/out" "$WORK/dp/checkout/docs"
+expect "docs path: a crate without trovato-sdk fails" 1 docs_path "$WORK/dp/none.json"
+has "docs path: and says why" "$WORK/out" "docs-path: trovato-sdk is not a dependency of this crate, so there are no matching docs to find"
+expect "docs path: a checkout without docs/ fails" 1 docs_path "$WORK/dp/nodocs.json"
+expect "docs path: a failing cargo metadata fails" 1 docs_path ""
 
 echo
 if [ "$FAILS" -ne 0 ]; then

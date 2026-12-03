@@ -14,13 +14,16 @@
 *~
 .DS_Store
 
-# Local coding-agent configuration and worktrees (per developer, never shared)
+# Local coding-agent configuration and worktrees (per developer, never shared).
+# The shared agent guide is tracked (B438): AGENTS.md, CLAUDE.md, which only
+# imports it, and the skills under .agents/skills/. Personal instructions go
+# in CLAUDE.local.md.
 .claude/
-.agents/
+.agents/*
+!.agents/skills/
 .codex/
 .cursor/
-AGENTS.md
-CLAUDE.md
+CLAUDE.local.md
 
 # SQLx offline cache (regenerated with cargo sqlx prepare)
 # Uncomment if not using offline mode in CI

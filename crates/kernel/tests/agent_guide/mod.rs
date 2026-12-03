@@ -1,0 +1,573 @@
+//! The agent guide's generator and its name check.
+//!
+//! [`generate`] writes the facts block of `AGENTS.md` from the source of truth
+//! for each fact, never from the prose docs:
+//!
+//! | Fact | Read from |
+//! | --- | --- |
+//! | kernel version | `[workspace.package] version` in `Cargo.toml` |
+//! | plugin API | `trovato_kernel::plugin::KERNEL_API_VERSION` |
+//! | host interfaces and their functions, taps | `crates/wit/kernel.wit` |
+//! | manifest capability keys | `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs` |
+//! | plugin error codes | the `ERR_*` constants in `crates/plugin-sdk/src/host_errors.rs` |
+//! | CLI subcommands | the clap `Commands` enum in `crates/kernel/src/main.rs` |
+//!
+//! [`check`] reads a guide file and reports every path, script, `trovato`
+//! subcommand, host function, tap or error constant it names that does not
+//! exist. Both are line scans, like the WIT guard in `plugin_test.rs`: the
+//! sources are regular enough, and a parser for each would be most of the
+//! code for nothing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// Everything the guide may name, read from the source.
+struct Facts {
+    version: String,
+    /// WIT interface name to the functions it declares.
+    interfaces: BTreeMap<String, BTreeSet<String>>,
+    /// Tap exports, kebab case as the WIT writes them.
+    taps: BTreeSet<String>,
+    /// Top level subcommand to its own subcommands (empty when it has none).
+    cli: BTreeMap<String, BTreeSet<String>>,
+    capabilities: BTreeSet<String>,
+    /// `(code, constant)`.
+    errors: Vec<(i32, String)>,
+    /// Cargo package names under `crates/` and `plugins/`, and the skills
+    /// under `.agents/skills/`: the other kebab case names a guide may use.
+    packages: BTreeSet<String>,
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn facts(root: &Path) -> Facts {
+    let (interfaces, taps) = wit(&read(&root.join("crates/wit/kernel.wit")));
+    let main_rs = read(&root.join("crates/kernel/src/main.rs"));
+    let mut cli = BTreeMap::new();
+    for (command, nested) in enum_variants(&main_rs, "Commands") {
+        let subs = nested
+            .map(|e| {
+                enum_variants(&main_rs, &e)
+                    .into_iter()
+                    .map(|(v, _)| v)
+                    .collect()
+            })
+            .unwrap_or_default();
+        cli.insert(command, subs);
+    }
+    assert!(
+        !cli.is_empty(),
+        "no subcommands found in crates/kernel/src/main.rs"
+    );
+
+    Facts {
+        version: workspace_version(&read(&root.join("Cargo.toml"))),
+        interfaces,
+        taps,
+        cli,
+        capabilities: capabilities(&read(&root.join("crates/kernel/src/plugin/info_parser.rs"))),
+        errors: error_codes(&read(&root.join("crates/plugin-sdk/src/host_errors.rs"))),
+        packages: packages(root),
+    }
+}
+
+fn workspace_version(cargo_toml: &str) -> String {
+    let mut in_package = false;
+    for line in cargo_toml.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[workspace.package]";
+        } else if in_package && let Some(rest) = line.strip_prefix("version = \"") {
+            return rest.trim_end_matches('"').to_string();
+        }
+    }
+    panic!("no [workspace.package] version in Cargo.toml");
+}
+
+/// The interfaces with their functions, and the tap exports.
+fn wit(src: &str) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
+    let mut interfaces: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut taps = BTreeSet::new();
+    let mut current: Option<String> = None;
+    for raw in src.lines() {
+        if raw.starts_with('}') {
+            current = None;
+            continue;
+        }
+        let line = raw.trim();
+        if line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("interface ") {
+            let name = rest.trim_end_matches('{').trim().to_string();
+            interfaces.entry(name.clone()).or_default();
+            current = Some(name);
+        } else if let Some(rest) = line.strip_prefix("export tap-") {
+            if let Some((name, _)) = rest.split_once(':') {
+                taps.insert(format!("tap-{}", name.trim()));
+            }
+        } else if let Some(interface) = &current
+            && let Some((name, rest)) = line.split_once(':')
+            && rest.trim_start().starts_with("func")
+            && is_kebab_word(name)
+        {
+            interfaces
+                .get_mut(interface)
+                .expect("the interface was inserted when it opened")
+                .insert(name.to_string());
+        }
+    }
+    assert!(
+        !interfaces.is_empty() && !taps.is_empty(),
+        "no interfaces or taps found in crates/wit/kernel.wit"
+    );
+    (interfaces, taps)
+}
+
+fn is_kebab_word(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The variants of a clap `Subcommand` enum, kebab case as clap names them,
+/// each with the enum of its own subcommands when it has one.
+fn enum_variants(src: &str, name: &str) -> Vec<(String, Option<String>)> {
+    let header = format!("enum {name} {{");
+    let mut lines = src
+        .lines()
+        .skip_while(|l| l.trim_start_matches("pub ").trim() != header);
+    assert!(lines.next().is_some(), "no `{header}` in main.rs");
+
+    let mut variants: Vec<(String, Option<String>)> = Vec::new();
+    let mut renamed: Option<String> = None;
+    let mut subcommand_next = false;
+    for line in lines {
+        if line.starts_with('}') {
+            break;
+        }
+        let trimmed = line.trim();
+        let top = line.starts_with("    ") && !line.starts_with("     ");
+        if top && let Some(rest) = trimmed.strip_prefix("#[command(name = \"") {
+            renamed = rest.split('"').next().map(str::to_string);
+        } else if top && trimmed.starts_with(|c: char| c.is_ascii_uppercase()) {
+            let ident: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let cli_name = renamed.take().unwrap_or_else(|| kebab(&ident));
+            variants.push((cli_name, None));
+        } else if trimmed == "#[command(subcommand)]" {
+            subcommand_next = true;
+        } else if subcommand_next && !trimmed.is_empty() {
+            subcommand_next = false;
+            let ty = trimmed
+                .split_once(':')
+                .map(|(_, t)| t.trim().trim_end_matches(',').to_string());
+            if let Some(last) = variants.last_mut() {
+                last.1 = ty;
+            }
+        }
+    }
+    assert!(!variants.is_empty(), "no variants in `enum {name}`");
+    variants
+}
+
+fn kebab(ident: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in ident.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('-');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The field names of `PluginCapabilities`, the `[capabilities]` table.
+fn capabilities(src: &str) -> BTreeSet<String> {
+    let keys: BTreeSet<String> = src
+        .lines()
+        .skip_while(|l| !l.starts_with("pub struct PluginCapabilities {"))
+        .skip(1)
+        .take_while(|l| !l.starts_with('}'))
+        .filter_map(|l| l.strip_prefix("    pub "))
+        .filter_map(|l| l.split_once(':').map(|(k, _)| k.trim().to_string()))
+        .collect();
+    assert!(
+        !keys.is_empty(),
+        "no PluginCapabilities fields in info_parser.rs"
+    );
+    keys
+}
+
+fn error_codes(src: &str) -> Vec<(i32, String)> {
+    let mut codes: Vec<(i32, String)> = src
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("pub const "))
+        .filter(|l| l.starts_with("ERR_"))
+        .filter_map(|l| {
+            let (name, rest) = l.split_once(": i32 = ")?;
+            let value = rest.trim_end_matches(';').trim().parse().ok()?;
+            Some((value, name.to_string()))
+        })
+        .collect();
+    assert!(!codes.is_empty(), "no ERR_ constants in host_errors.rs");
+    codes.sort_by_key(|(code, name)| (std::cmp::Reverse(*code), name.clone()));
+    codes
+}
+
+fn packages(root: &Path) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = fs::read_dir(root.join(".agents/skills"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    for dir in ["crates", "plugins"] {
+        let Ok(entries) = fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(toml) = fs::read_to_string(entry.path().join("Cargo.toml")) else {
+                continue;
+            };
+            if let Some(name) = toml
+                .lines()
+                .find_map(|l| l.strip_prefix("name = \""))
+                .map(|n| n.trim_end_matches('"').to_string())
+            {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+fn ticked<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
+    items
+        .into_iter()
+        .map(|i| format!("`{i}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The facts block of `AGENTS.md`, without its markers.
+pub fn generate(root: &Path) -> String {
+    let f = facts(root);
+    let (major, minor) = trovato_kernel::plugin::KERNEL_API_VERSION;
+    let mut out = String::new();
+    out.push_str(
+        "<!-- Generated from the source by crates/kernel/tests/agent_guide/mod.rs. \
+         Do not edit by hand: refresh with \
+         UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test -->\n\n",
+    );
+    let _ = writeln!(
+        out,
+        "- Kernel version, `[workspace.package]` in `Cargo.toml`: `{}`",
+        f.version
+    );
+    let _ = writeln!(
+        out,
+        "- Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: \
+         `({major}, {minor})`, declared in a manifest as `api_version = \"{major}.{minor}\"`"
+    );
+    out.push_str("- CLI subcommands, from `crates/kernel/src/main.rs`:\n");
+    for (command, subs) in &f.cli {
+        if subs.is_empty() {
+            let _ = writeln!(out, "  - `trovato {command}`");
+        } else {
+            let _ = writeln!(out, "  - `trovato {command}`: {}", ticked(subs));
+        }
+    }
+    out.push_str(
+        "- Host interfaces a manifest may list in `host_interfaces`, \
+         with their functions, from `crates/wit/kernel.wit`:\n",
+    );
+    for (interface, functions) in &f.interfaces {
+        let _ = writeln!(out, "  - `{interface}`: {}", ticked(functions));
+    }
+    let _ = writeln!(
+        out,
+        "- Taps a plugin may export, from `crates/wit/kernel.wit` \
+         (the exported symbol is the snake case name): {}",
+        ticked(&f.taps)
+    );
+    let _ = writeln!(
+        out,
+        "- Manifest `[capabilities]` keys, from `PluginCapabilities` in \
+         `crates/kernel/src/plugin/info_parser.rs`: {}",
+        ticked(&f.capabilities)
+    );
+    out.push_str(
+        "- Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` \
+         (meanings in `docs/plugin-error-codes.md`):\n",
+    );
+    let mut decades: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+    for (code, name) in &f.errors {
+        decades
+            .entry(code.abs() / 10)
+            .or_default()
+            .push(format!("`{name} = {code}`"));
+    }
+    for codes in decades.values() {
+        let _ = writeln!(out, "  - {}", codes.join(", "));
+    }
+    out
+}
+
+/// Every name in a guide file that does not exist, as `file:line: message`.
+///
+/// `label` is the file's path relative to the repository root. A path the
+/// guide names may be relative to the file or to the root, and may exist
+/// under `root` or any of `extra_roots` (a scaffolded plugin's guide lives in
+/// a workspace of its own).
+pub fn check(root: &Path, label: &str, text: &str, extra_roots: &[&Path]) -> Vec<String> {
+    let f = facts(root);
+    let roots: Vec<&Path> = std::iter::once(root)
+        .chain(extra_roots.iter().copied())
+        .collect();
+    let file_dir = Path::new(label).parent().unwrap_or(Path::new(""));
+    let mut problems = Vec::new();
+    let mut in_fence = false;
+
+    for (n, line) in text.lines().enumerate() {
+        let at = |token: &str, why: &str| format!("{label}:{}: `{token}` {why}", n + 1);
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        let (spans, prose) = if in_fence {
+            (vec![line.trim().to_string()], String::new())
+        } else {
+            split_code(line)
+        };
+
+        for span in &spans {
+            check_span(&f, &roots, file_dir, span, &mut |t, w| {
+                problems.push(at(t, w));
+            });
+        }
+
+        // Link targets and scripts named outside code.
+        for target in link_targets(&prose) {
+            if !path_exists(&roots, file_dir, &target) {
+                problems.push(at(&target, "is linked but does not exist"));
+            }
+        }
+        for word in prose.split(|c: char| c.is_whitespace() || "()[],;".contains(c)) {
+            let word = word.trim_end_matches(['.', ':']);
+            if word.contains("scripts/")
+                && is_path_word(word)
+                && !path_exists(&roots, file_dir, word)
+            {
+                problems.push(at(word, "is not a script in the repository"));
+            }
+        }
+    }
+    problems
+}
+
+/// The code spans of a line, and the line with them removed.
+fn split_code(line: &str) -> (Vec<String>, String) {
+    let mut spans = Vec::new();
+    let mut prose = String::new();
+    for (i, part) in line.split('`').enumerate() {
+        if i % 2 == 1 {
+            spans.push(part.to_string());
+            prose.push(' ');
+        } else {
+            prose.push_str(part);
+        }
+    }
+    (spans, prose)
+}
+
+fn link_targets(prose: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut rest = prose;
+    while let Some(i) = rest.find("](") {
+        rest = &rest[i + 2..];
+        let Some(end) = rest.find(')') else { break };
+        let target = rest[..end].split('#').next().unwrap_or("").trim();
+        if !target.is_empty() && !target.contains("://") && !target.starts_with("mailto:") {
+            targets.push(target.to_string());
+        }
+        rest = &rest[end..];
+    }
+    targets
+}
+
+const PATH_EXTENSIONS: &[&str] = &[
+    ".md", ".rs", ".toml", ".sh", ".wit", ".yml", ".yaml", ".json", ".txt", ".lock",
+];
+
+/// A word that names a file or directory in the repository, as opposed to a
+/// placeholder (`<name>`, `{name}`, `*`), a flag, a URL or an absolute path.
+fn is_path_word(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c))
+        && !word.starts_with('-')
+        && !word.starts_with('/')
+        && !word.contains("//")
+        && word.chars().any(|c| c.is_ascii_alphabetic())
+        && !PATH_EXTENSIONS.contains(&word)
+        && (word.contains('/') || PATH_EXTENSIONS.iter().any(|e| word.ends_with(e)))
+}
+
+/// Whether a path exists relative to the file or to the root, under any root.
+fn path_exists(roots: &[&Path], file_dir: &Path, path: &str) -> bool {
+    let path = path.trim_start_matches("./");
+    [normalize(&file_dir.join(path)), normalize(Path::new(path))]
+        .into_iter()
+        .flatten()
+        .any(|p| roots.iter().any(|r| r.join(&p).exists()))
+}
+
+/// Resolve `.` and `..` lexically; `None` if the path climbs out of the root.
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn check_span(
+    f: &Facts,
+    roots: &[&Path],
+    file_dir: &Path,
+    span: &str,
+    problem: &mut dyn FnMut(&str, &str),
+) {
+    let words: Vec<&str> = span.split_whitespace().collect();
+    let Some(&first) = words.first() else { return };
+
+    // `trovato <subcommand> [<subcommand>]`
+    if first == "trovato" && words.len() > 1 {
+        let command = words[1];
+        match f.cli.get(command) {
+            None if command.starts_with('-') => {}
+            None => problem(span, "is not a trovato subcommand"),
+            Some(subs) => {
+                if let Some(&sub) = words.get(2)
+                    && !subs.is_empty()
+                    && sub.starts_with(|c: char| c.is_ascii_lowercase())
+                    && sub.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    && !subs.contains(sub)
+                {
+                    problem(span, "is not a trovato subcommand");
+                }
+            }
+        }
+    }
+
+    for word in &words {
+        if word.starts_with("ERR_")
+            && word
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && !f.errors.iter().any(|(_, name)| name == word)
+        {
+            problem(
+                word,
+                "is not an error constant in crates/plugin-sdk/src/host_errors.rs",
+            );
+        }
+        if is_path_word(word) && !path_exists(roots, file_dir, word) {
+            problem(word, "is not a path in the repository");
+        }
+    }
+
+    if words.len() != 1 {
+        return;
+    }
+    let token = first.trim_end_matches("()");
+    if is_path_word(token) {
+        return;
+    }
+    let wit_names = || {
+        f.interfaces
+            .iter()
+            .flat_map(|(i, fns)| std::iter::once(i).chain(fns))
+            .chain(&f.taps)
+    };
+
+    // A tap, kebab or snake case.
+    if let Some(rest) = token
+        .strip_prefix("tap_")
+        .or_else(|| token.strip_prefix("tap-"))
+        && !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        if !f.taps.contains(&format!("tap-{}", rest.replace('_', "-"))) {
+            problem(first, "is not a tap in crates/wit/kernel.wit");
+        }
+        return;
+    }
+
+    // A host function, `interface.function` or `interface::function`.
+    let qualified = token
+        .split_once("::")
+        .or_else(|| token.split_once('.'))
+        .filter(|(i, func)| {
+            !func.is_empty()
+                && func
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+                && i.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        });
+    if let Some((interface, function)) = qualified {
+        let interface_kebab = interface.replace('_', "-");
+        match f.interfaces.get(&interface_kebab) {
+            Some(functions) => {
+                if !functions.contains(&function.replace('_', "-")) {
+                    problem(first, "is not a host function in crates/wit/kernel.wit");
+                }
+            }
+            None if interface.contains('-') => {
+                problem(first, "names no interface in crates/wit/kernel.wit");
+            }
+            None => {}
+        }
+        return;
+    }
+
+    // A bare kebab case name: a WIT interface, function or tap, or a crate.
+    if token.contains('-')
+        && is_kebab_word(token)
+        && !token.ends_with('-')
+        && !token.contains("--")
+        && !wit_names().any(|n| n == token)
+        && !f.packages.contains(token)
+        && !f.cli.contains_key(token)
+        && !f.cli.values().any(|subs| subs.contains(token))
+    {
+        problem(
+            first,
+            "is not a name in crates/wit/kernel.wit, a crate, a skill or a trovato subcommand",
+        );
+    }
+}

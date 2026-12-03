@@ -80,6 +80,7 @@ Run after a bump; takes no arguments, because there is nothing to tell it that
 | `docs/RELEASING.md` | the worked `git tag` example |
 | `SECURITY.md` | the supported-versions table |
 | `.github/ISSUE_TEMPLATE/config.yml` | the line naming the current release |
+| `AGENTS.md` | the kernel version and plugin API lines of the generated facts block |
 
 In the Markdown files the generated text sits between a `version:begin` and a
 `version:end` HTML comment, and only what is between the markers is rewritten.

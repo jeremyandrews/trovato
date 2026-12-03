@@ -20,6 +20,9 @@ on:
       - '!**/*.md'
       - 'KNOWN-ISSUES.md'
       - 'docs/admin/inventory.md'
+      - 'AGENTS.md'
+      - '.agents/skills/contributing-to-the-kernel/SKILL.md'
+      - '.agents/skills/writing-trovato-plugins/SKILL.md'
   pull_request:
     branches: [main]
     # The same filter as `push`, for the same reasons.
@@ -28,6 +31,9 @@ on:
       - '!**/*.md'
       - 'KNOWN-ISSUES.md'
       - 'docs/admin/inventory.md'
+      - 'AGENTS.md'
+      - '.agents/skills/contributing-to-the-kernel/SKILL.md'
+      - '.agents/skills/writing-trovato-plugins/SKILL.md'
   # Runs the whole workflow by hand, on any branch.
   workflow_dispatch:
 
