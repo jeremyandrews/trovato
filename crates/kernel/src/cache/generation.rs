@@ -4,17 +4,30 @@
 //! write clears its own server's cache at once and then calls [`bump`], which
 //! adds one to that kind's counter in the Redis hash `cache:gen`. Every server
 //! (one or many) polls the hash every 250 ms and clears a kind whose counter
-//! differs from the value it last saw. A difference, not only an increase: a
-//! restarted Redis starts the hash again from nothing.
+//! differs from the value it last saw.
+//!
+//! Counters alone miss a Redis that went backwards: restarted without
+//! persistence, failed over to a replica that lagged, or lost the hash. A few
+//! bumps later a counter can be back at exactly the value a server saw, and
+//! that server would keep what it has. So each poll also reads the hash's
+//! epoch (a random number in the field `_epoch`, written with `HSETNX` when it
+//! is missing, in the same transaction as the read) and Redis's `run_id`
+//! (`INFO server`), which every Redis process has its own of. A different
+//! epoch or run id than last time clears every kind (B405).
+//!
+//! A bump that fails, Redis being unreachable, is owed: the writing server
+//! remembers the kind and its poller sends the bump before its next successful
+//! read. `verification/tla/CacheGenerations.tla` models all of this, and
+//! `docs/design/cache-invalidation.md` states the bound it gives.
 //!
 //! No messages, no payload, no origin: a bump clears the whole kind, including
 //! on the server that wrote. When Redis cannot be reached the poller logs once
 //! and keeps trying, and the caches' own TTLs bound how stale they get.
 
 use crate::redis_conn::BoundedRedis;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use redis::AsyncCommands;
@@ -22,6 +35,10 @@ use tracing::{info, warn};
 
 /// The Redis hash holding one counter per kind.
 const GENERATION_KEY: &str = "cache:gen";
+
+/// The field of the hash holding its epoch. Not a kind's name: those have no
+/// leading underscore.
+const EPOCH_FIELD: &str = "_epoch";
 
 /// How often each server reads the counters.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -32,11 +49,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// poller is stalled (Redis unreachable from it) still falls back to its TTLs.
 pub const SETTLE: Duration = POLL_INTERVAL.saturating_mul(4);
 
-/// The Redis this process bumps, set once when the server's state is built.
-static REDIS: OnceLock<redis::Client> = OnceLock::new();
+/// The generations this process bumps, set once when the server's state is
+/// built.
+static GLOBAL: OnceLock<Arc<Generations>> = OnceLock::new();
 
 /// One in-process cache another server's write can make stale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheKind {
     /// Each user's permissions and role names (`PermissionService`).
     Permissions,
@@ -150,38 +168,32 @@ impl CacheKind {
 /// Use `redis` for bumps from this process. The first call wins; a test
 /// process that builds several states keeps the first one's Redis.
 pub fn init(redis: &redis::Client) {
-    let _ = REDIS.set(redis.clone());
+    let _ = GLOBAL.set(Generations::new(redis.clone(), GENERATION_KEY));
 }
 
 /// Tell every server, this one included, to clear `kind`.
 ///
 /// Call it after the write has committed. It does not wait: the increment is
 /// sent from a background task, so it may be called from synchronous code. A
-/// process that never called [`init`] (a unit test) bumps nothing.
+/// bump that cannot reach Redis is owed and sent by this server's poller once
+/// Redis answers. A process that never called [`init`] (a unit test) bumps
+/// nothing.
 pub fn bump(kind: CacheKind) {
     bump_all(&[kind]);
 }
 
 /// [`bump`] for several kinds at once.
 pub fn bump_all(kinds: &[CacheKind]) {
-    let Some(redis) = REDIS.get().cloned() else {
-        return;
-    };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let kinds = kinds.to_vec();
-    handle.spawn(async move {
-        if let Err(e) = increment(&redis, &kinds).await {
-            warn!(error = %e, "failed to bump cache generations; other servers rely on TTLs");
-        }
-    });
+    if let Some(generations) = GLOBAL.get() {
+        generations.bump_all(kinds);
+    }
 }
 
 /// Bump `kinds` and wait for Redis to answer: for a command line process,
-/// which exits as soon as it is done.
+/// which exits as soon as it is done, and so reports a failure rather than
+/// owing the bump.
 pub async fn bump_now(redis: &redis::Client, kinds: &[CacheKind]) -> anyhow::Result<()> {
-    increment(redis, kinds).await
+    increment(redis, GENERATION_KEY, kinds).await
 }
 
 /// `kind`'s current counter, for a caller that wants a cheap stand-in for "has
@@ -195,73 +207,245 @@ pub async fn current(redis: &redis::Client, kind: CacheKind) -> Option<i64> {
     conn.hget(GENERATION_KEY, kind.as_str()).await.ok()
 }
 
-async fn increment(redis: &redis::Client, kinds: &[CacheKind]) -> anyhow::Result<()> {
+async fn increment(redis: &redis::Client, key: &str, kinds: &[CacheKind]) -> anyhow::Result<()> {
     let mut conn = redis.bounded_connection().await?;
+    let mut pipe = redis::pipe();
+    pipe.atomic();
     for kind in kinds {
-        conn.hincr::<_, _, _, i64>(GENERATION_KEY, kind.as_str(), 1)
-            .await?;
+        pipe.hincr(key, kind.as_str(), 1).ignore();
     }
+    pipe.query_async::<()>(&mut conn).await?;
     Ok(())
 }
 
-/// Poll the counters forever, calling `clear` for each kind that changed.
+/// Poll the counters forever, calling `clear` for each kind that changed, and
+/// for every kind when Redis restarted, failed over or lost the hash.
 ///
-/// The first successful read only records what it saw.
+/// The first successful read only records what it saw. A watcher on the Redis
+/// [`init`] was given also sends the bumps this process owes.
 pub fn spawn_watcher<F, Fut>(redis: redis::Client, clear: F)
 where
     F: Fn(CacheKind) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send,
 {
-    tokio::spawn(async move {
-        let mut seen: Option<HashMap<String, i64>> = None;
-        let mut conn = None;
-        let mut failing = false;
-        let mut tick = tokio::time::interval(POLL_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let read = match conn.as_mut() {
-                Some(c) => read(c).await,
-                None => match redis.bounded_connection().await {
-                    Ok(mut c) => {
-                        let r = read(&mut c).await;
-                        conn = Some(c);
-                        r
-                    }
-                    Err(e) => Err(e),
-                },
-            };
-            let current = match read {
-                Ok(current) => current,
-                Err(e) => {
-                    conn = None;
-                    if !failing {
-                        warn!(error = %e, "cannot read cache generations; caches fall back to their TTLs");
-                        failing = true;
-                    }
-                    continue;
-                }
-            };
-            if failing {
-                info!("cache generations readable again");
-                failing = false;
-            }
-            if let Some(previous) = &seen {
-                for kind in CacheKind::ALL {
-                    if current.get(kind.as_str()) != previous.get(kind.as_str()) {
-                        clear(kind).await;
-                    }
-                }
-            }
-            seen = Some(current);
-        }
-    });
+    match GLOBAL.get() {
+        Some(global) if same_redis(&global.redis, &redis) => global.spawn_watcher(clear),
+        _ => Generations::new(redis, GENERATION_KEY).spawn_watcher(clear),
+    }
 }
 
-async fn read(
-    conn: &mut redis::aio::MultiplexedConnection,
-) -> redis::RedisResult<HashMap<String, i64>> {
-    conn.hgetall(GENERATION_KEY).await
+/// Whether `a` and `b` reach the same Redis database.
+fn same_redis(a: &redis::Client, b: &redis::Client) -> bool {
+    let (a, b) = (a.get_connection_info(), b.get_connection_info());
+    a.addr == b.addr && a.redis.db == b.redis.db
+}
+
+/// One generations hash and the bumps this process owes it. The process's
+/// own is `cache:gen` on the site's Redis, behind [`init`], [`bump`] and
+/// [`spawn_watcher`]; a test makes one of its own to run two servers in one
+/// process.
+pub struct Generations {
+    redis: redis::Client,
+    key: String,
+    /// Kinds a bump from this process failed to reach Redis for.
+    owed: Mutex<HashSet<CacheKind>>,
+}
+
+/// What one poll read.
+struct Snapshot {
+    /// Redis's `run_id`, or `None` when this Redis refuses `INFO`.
+    run_id: Option<String>,
+    epoch: Option<i64>,
+    counters: HashMap<String, i64>,
+}
+
+impl Generations {
+    /// The generations in the hash `key` on `redis`.
+    pub fn new(redis: redis::Client, key: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            redis,
+            key: key.into(),
+            owed: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// [`bump_all`](crate::cache::generation::bump_all) against this hash.
+    pub fn bump(self: &Arc<Self>, kind: CacheKind) {
+        self.bump_all(&[kind]);
+    }
+
+    /// [`bump_all`](crate::cache::generation::bump_all) against this hash:
+    /// sent from a background task, owed when it fails.
+    pub fn bump_all(self: &Arc<Self>, kinds: &[CacheKind]) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // No runtime to send it from: owe it, for a poller to send.
+            self.owe(kinds);
+            return;
+        };
+        let this = Arc::clone(self);
+        let kinds = kinds.to_vec();
+        handle.spawn(async move {
+            if let Err(e) = increment(&this.redis, &this.key, &kinds).await {
+                this.owe(&kinds);
+                warn!(
+                    error = %e,
+                    "failed to bump cache generations; this server sends the bump when Redis \
+                     answers again, and other servers rely on their TTLs until then"
+                );
+            }
+        });
+    }
+
+    /// Whether this process owes a bump of `kind`: one failed and no poll has
+    /// sent it since.
+    pub fn owes(&self, kind: CacheKind) -> bool {
+        self.owed_set().contains(&kind)
+    }
+
+    fn owed_set(&self) -> std::sync::MutexGuard<'_, HashSet<CacheKind>> {
+        self.owed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn owe(&self, kinds: &[CacheKind]) {
+        self.owed_set().extend(kinds.iter().copied());
+    }
+
+    /// [`spawn_watcher`](crate::cache::generation::spawn_watcher) on this hash.
+    pub fn spawn_watcher<F, Fut>(self: &Arc<Self>, clear: F)
+    where
+        F: Fn(CacheKind) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut seen: Option<Snapshot> = None;
+            let mut conn = None;
+            let mut failing = false;
+            let mut warned_no_run_id = false;
+            let mut tick = tokio::time::interval(POLL_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let read = match conn.as_mut() {
+                    Some(c) => this.poll(c).await,
+                    None => match this.redis.bounded_connection().await {
+                        Ok(mut c) => {
+                            let r = this.poll(&mut c).await;
+                            conn = Some(c);
+                            r
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                let current = match read {
+                    Ok(current) => current,
+                    Err(e) => {
+                        conn = None;
+                        if !failing {
+                            warn!(error = %e, "cannot read cache generations; caches fall back to their TTLs");
+                            failing = true;
+                        }
+                        continue;
+                    }
+                };
+                if failing {
+                    info!("cache generations readable again");
+                    failing = false;
+                }
+                if current.run_id.is_none() && !warned_no_run_id {
+                    warn!(
+                        "Redis refuses INFO, so a failover to a replica that lagged is not \
+                         noticed; caches may serve what such a failover lost until their TTLs"
+                    );
+                    warned_no_run_id = true;
+                }
+                if let Some(previous) = &seen {
+                    let reset =
+                        current.epoch != previous.epoch || current.run_id != previous.run_id;
+                    if reset {
+                        info!(
+                            "Redis restarted, failed over or lost the cache generations; \
+                             clearing every cache"
+                        );
+                    }
+                    for kind in CacheKind::ALL {
+                        if reset
+                            || current.counters.get(kind.as_str())
+                                != previous.counters.get(kind.as_str())
+                        {
+                            clear(kind).await;
+                        }
+                    }
+                }
+                seen = Some(current);
+            }
+        });
+    }
+
+    /// One poll: send what this process owes, then read the run id, and set
+    /// the epoch if it is missing and read the hash in one transaction.
+    async fn poll(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+    ) -> redis::RedisResult<Snapshot> {
+        let owed: Vec<CacheKind> = std::mem::take(&mut *self.owed_set()).into_iter().collect();
+        if !owed.is_empty() {
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            for kind in &owed {
+                pipe.hincr(&self.key, kind.as_str(), 1).ignore();
+            }
+            if let Err(e) = pipe.query_async::<()>(conn).await {
+                self.owe(&owed);
+                return Err(e);
+            }
+            info!(
+                kinds = ?owed.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                "sent the cache generation bumps owed since Redis was unreachable"
+            );
+        }
+
+        let run_id = match redis::cmd("INFO")
+            .arg("server")
+            .query_async::<String>(conn)
+            .await
+        {
+            Ok(info) => parse_run_id(&info),
+            Err(e)
+                if e.is_io_error()
+                    || e.is_timeout()
+                    || e.is_connection_dropped()
+                    || e.is_connection_refusal() =>
+            {
+                return Err(e);
+            }
+            // Refused (an ACL, a managed Redis): go on without it.
+            Err(_) => None,
+        };
+
+        // Positive and never zero.
+        let fresh_epoch = (rand::random::<i64>() & i64::MAX) | 1;
+        let (counters,): (HashMap<String, i64>,) = redis::pipe()
+            .atomic()
+            .hset_nx(&self.key, EPOCH_FIELD, fresh_epoch)
+            .ignore()
+            .hgetall(&self.key)
+            .query_async(conn)
+            .await?;
+        Ok(Snapshot {
+            run_id,
+            epoch: counters.get(EPOCH_FIELD).copied(),
+            counters,
+        })
+    }
+}
+
+/// The `run_id:` line of `INFO server`.
+fn parse_run_id(info: &str) -> Option<String> {
+    info.lines()
+        .find_map(|line| line.trim().strip_prefix("run_id:"))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
 }
 
 #[cfg(test)]
@@ -282,6 +466,19 @@ mod tests {
         }
         assert_eq!(CacheKind::from_name("Items"), None);
         assert_eq!(CacheKind::from_name(""), None);
+    }
+
+    #[test]
+    fn the_epoch_field_is_no_kinds_name() {
+        assert_eq!(CacheKind::from_name(EPOCH_FIELD), None);
+    }
+
+    #[test]
+    fn the_run_id_is_read_from_info_server() {
+        let info = "# Server\r\nredis_version:7.2.4\r\nrun_id:5d1c0e6f2a\r\ntcp_port:6379\r\n";
+        assert_eq!(parse_run_id(info).as_deref(), Some("5d1c0e6f2a"));
+        assert_eq!(parse_run_id("# Server\r\nredis_version:7.2.4\r\n"), None);
+        assert_eq!(parse_run_id("run_id:\r\n"), None);
     }
 
     #[test]

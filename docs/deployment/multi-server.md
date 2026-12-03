@@ -114,10 +114,15 @@ has had time to clear (one second) ([command line reference](../cli-reference.md
 clear.
 
 If Redis cannot be read, each server logs one warning and its caches fall back
-to their own time limits until Redis answers again. When Redis restarts the
-hash starts again from nothing, which every server reads as a change and
-clears everything once. Sessions live in Redis too, so a Redis that loses its
-data logs everyone out.
+to their own time limits until Redis answers again. A write whose bump could
+not reach Redis is remembered by its server and sent as soon as Redis answers.
+When Redis restarts, fails over to a replica, or loses the hash, every server
+clears everything once on its next poll: the hash carries a random epoch and
+each poll also reads Redis's `run_id`, so a counter that went backwards and
+came back to a value a server had seen is not mistaken for no change. The
+bound, and the model and tests that check it, are in
+[cache invalidation](../design/cache-invalidation.md). Sessions live in Redis
+too, so a Redis that loses its data logs everyone out.
 
 Rate limits are counted in Redis: logins, the API, chat, the assistant, and
 each AI provider's requests per minute. A limit applies to the site, not to

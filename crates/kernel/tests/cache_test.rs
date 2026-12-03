@@ -266,3 +266,129 @@ fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
         );
     });
 }
+
+/// A TCP proxy in front of the test Redis that can be cut: while it is down
+/// it closes every connection it holds and every new one at once, which is
+/// what a server cut off from Redis sees.
+struct RedisCut {
+    addr: std::net::SocketAddr,
+    down: tokio::sync::watch::Sender<bool>,
+}
+
+impl RedisCut {
+    async fn start() -> Self {
+        let target = {
+            let client = generation_test_redis();
+            match &client.get_connection_info().addr {
+                redis::ConnectionAddr::Tcp(host, port) => format!("{host}:{port}"),
+                other => panic!("the generation tests need a TCP Redis, not {other:?}"),
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (down, _) = tokio::sync::watch::channel(false);
+        let watch = down.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut cut = watch.subscribe();
+                if *cut.borrow() {
+                    drop(inbound);
+                    continue;
+                }
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = cut.wait_for(|down| *down) => {}
+                    }
+                });
+            }
+        });
+        Self { addr, down }
+    }
+
+    fn client(&self) -> redis::Client {
+        redis::Client::open(redis_url_for(
+            Some(&self.addr.to_string()),
+            GENERATION_TEST_REDIS_DB,
+        ))
+        .unwrap()
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.send_replace(down);
+    }
+}
+
+/// A write whose bump cannot reach Redis is not lost: the writing server owes
+/// the bump and its poller sends it once Redis answers, and the other server
+/// then clears. Before B405 the failed bump was logged and dropped, and the
+/// other server served the old value until its TTL.
+#[test]
+fn a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect() {
+    use trovato_kernel::cache::generation::Generations;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    with_own_runtime_then_delete(&[key.as_str()], async {
+        let cut = RedisCut::start().await;
+
+        // The writer reaches Redis through the proxy; the other server
+        // directly, so cutting the proxy cuts only the writer.
+        let writer = Generations::new(cut.client(), key.clone());
+        writer.spawn_watcher(|_| async {});
+        let other = Generations::new(generation_test_redis(), key.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        other.spawn_watcher(move |kind| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(kind);
+            }
+        });
+
+        // Bump until the other server clears items: from then on it has a
+        // value it saw.
+        let mut synced = false;
+        for _ in 0..10 {
+            writer.bump(CacheKind::Items);
+            if cleared_within_deadline(&mut rx, CacheKind::Items).await {
+                synced = true;
+                break;
+            }
+        }
+        assert!(synced, "the other server never cleared items after a bump");
+        drain_after_settle(&mut rx).await;
+
+        // Cut the writer off, and write.
+        cut.set_down(true);
+        writer.bump(CacheKind::Items);
+        let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
+        while !writer.owes(CacheKind::Items) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the bump sent while Redis was cut off did not fail into an owed bump"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "the other server cleared something while the writer was cut off"
+        );
+
+        // Redis answers the writer again: the owed bump goes out.
+        cut.set_down(false);
+        assert!(
+            cleared_within_deadline(&mut rx, CacheKind::Items).await,
+            "the owed bump did not reach the other server within {CLEAR_DEADLINE:?} of Redis answering"
+        );
+        assert!(
+            !writer.owes(CacheKind::Items),
+            "the bump was sent, so nothing is owed"
+        );
+    });
+}

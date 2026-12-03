@@ -139,6 +139,27 @@ and returns. Delivery, retry and backoff are the plugin queue's job:
 non-2xx answer from the CDN is retried with the queue's usual backoff and
 dead-letter handling.
 
+### Invalidation guarantee
+
+A tag a committed write recorded is dispatched to the purge plugin at least
+once after that write. If the dispatch fails (the plugin traps, runs out of
+time, or returns an error, such as a queue push that failed), the drain logs a
+warning and puts the tags back into the pending set, so the next drain, a
+second later, sends them again; a plugin that keeps failing keeps them pending,
+and more than 500 collapse into one "everything" purge, so the set stays small.
+Once the plugin has queued a purge, the plugin queue owns delivery to the CDN.
+A tag written again while a dispatch naming it is in flight is purged again by
+a later drain. What is not covered: no purge plugin enabled (nothing to purge),
+and a process that exits with tags pending (the set lives in memory; the CDN
+then serves those pages until `s-maxage`).
+
+`verification/tla/EdgeCacheDrain.tla` models this (writes, the pending set and
+its cap, overlapping drains, plugin failures) and TLC checks that a written tag
+is never dropped (`NeverDropped`) and is eventually purged
+(`EventuallyPurged`); the design before B405, which dropped a failed dispatch,
+fails `NeverDropped`. See [cache invalidation](../design/cache-invalidation.md)
+for the in-process caches' side and how the specs are run.
+
 ## The two shipped plugins
 
 Both ship disabled (`default_enabled = false`); enable the one for your CDN
