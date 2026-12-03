@@ -229,7 +229,9 @@ pub fn discover(themes_dirs: &[PathBuf]) -> Vec<ThemeInfo> {
 /// is unknown, refused, part of a cycle or more than [`MAX_DEPTH`] deep.
 /// Each is logged once at `warn`. A directory whose `theme.toml` does not
 /// parse at all is skipped with a warning, as it always was.
-pub fn discover_with_refusals(themes_dirs: &[PathBuf]) -> (Vec<ThemeInfo>, Vec<(ThemeInfo, String)>) {
+pub fn discover_with_refusals(
+    themes_dirs: &[PathBuf],
+) -> (Vec<ThemeInfo>, Vec<(ThemeInfo, String)>) {
     let mut found: Vec<(ThemeInfo, Manifest)> = Vec::new();
     for root in themes_dirs {
         let Ok(entries) = std::fs::read_dir(root) else {
@@ -520,9 +522,15 @@ light = { page = "oklch(0.98 0.01 230)" }
         assert_eq!(bolina.schema.font_budget_kb, 240);
         assert_eq!(bolina.schema.options.post_list.len(), 3);
         assert_eq!(bolina.schema.defaults.post_list, Some(PostList::Cards));
-        assert_eq!(bolina.schema.defaults.header_style, Some(HeaderStyle::Plain));
+        assert_eq!(
+            bolina.schema.defaults.header_style,
+            Some(HeaderStyle::Plain)
+        );
         assert_eq!(bolina.schema.defaults.palette.as_deref(), Some("bonaccia"));
-        assert!(bolina.schema.options.fonts.contains(&FontId::SystemSerif), "always offered");
+        assert!(
+            bolina.schema.options.fonts.contains(&FontId::SystemSerif),
+            "always offered"
+        );
 
         let plain = themes.iter().find(|t| t.machine_name == "plain").unwrap();
         assert_eq!(plain.base, STOCK);
@@ -537,7 +545,11 @@ light = { page = "oklch(0.98 0.01 230)" }
     #[test]
     fn a_manifest_the_schema_refuses_is_refused_with_its_reason() {
         let root = scratch("bg27b_refuse");
-        theme(&root, "carousel", "name = \"C\"\n[options]\npost_list = [\"carousel\"]\n");
+        theme(
+            &root,
+            "carousel",
+            "name = \"C\"\n[options]\npost_list = [\"carousel\"]\n",
+        );
         theme(
             &root,
             "four",
@@ -548,7 +560,11 @@ light = { page = "oklch(0.98 0.01 230)" }
             "outside",
             "name = \"O\"\n[options]\npost_list = [\"log\"]\n[defaults]\npost_list = \"grid\"\n",
         );
-        theme(&root, "invented", "name = \"I\"\n[options]\nlogo = [\"x\"]\n");
+        theme(
+            &root,
+            "invented",
+            "name = \"I\"\n[options]\nlogo = [\"x\"]\n",
+        );
         theme(&root, "fine", "name = \"Fine\"\n");
         let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
         let names: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
@@ -565,7 +581,10 @@ light = { page = "oklch(0.98 0.01 230)" }
         assert!(reason("carousel").is_none() && !names.contains(&"carousel"));
         assert!(reason("invented").is_none() && !names.contains(&"invented"));
         assert!(reason("four").unwrap().contains("at most 3"), "{refused:?}");
-        assert!(reason("outside").unwrap().starts_with("[defaults]"), "{refused:?}");
+        assert!(
+            reason("outside").unwrap().starts_with("[defaults]"),
+            "{refused:?}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -595,7 +614,11 @@ light = { page = "oklch(0.98 0.01 230)" }
             "adds",
             "name = \"Adds\"\nbase = \"parent\"\n[options]\nsidebar = [\"left\"]\n",
         );
-        theme(&root, "under_orphan", "name = \"Under\"\nbase = \"orphan\"\n");
+        theme(
+            &root,
+            "under_orphan",
+            "name = \"Under\"\nbase = \"orphan\"\n",
+        );
         let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
         let names: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
         assert_eq!(names, vec!["stock", "child", "parent"]);
@@ -616,12 +639,24 @@ light = { page = "oklch(0.98 0.01 230)" }
                 .map(|(_, r)| r.clone())
                 .unwrap_or_else(|| panic!("{name} refused: {refused:?}"))
         };
-        assert!(reason("grandchild").contains("4 deep"), "{}", reason("grandchild"));
+        assert!(
+            reason("grandchild").contains("4 deep"),
+            "{}",
+            reason("grandchild")
+        );
         assert!(reason("ping").contains("cycle"), "{}", reason("ping"));
         assert!(reason("pong").contains("cycle"), "{}", reason("pong"));
         assert_eq!(reason("orphan"), "its base missing is not installed");
-        assert!(reason("escape").contains("not a theme machine name"), "{}", reason("escape"));
-        assert!(reason("adds").contains("adds the option sidebar"), "{}", reason("adds"));
+        assert!(
+            reason("escape").contains("not a theme machine name"),
+            "{}",
+            reason("escape")
+        );
+        assert!(
+            reason("adds").contains("adds the option sidebar"),
+            "{}",
+            reason("adds")
+        );
         assert_eq!(reason("under_orphan"), "its base orphan is refused");
         std::fs::remove_dir_all(&root).ok();
     }

@@ -100,7 +100,10 @@ pub fn current_blog_scope() -> Option<RenderScope> {
 /// Run `f` in `scope`, or in no render scope for `None`: how a task spawned
 /// off a request (a mail sent after the response) names the blog it
 /// renders for, since a spawned task does not inherit the request's.
-pub async fn in_render_scope<F: std::future::Future>(scope: Option<RenderScope>, f: F) -> F::Output {
+pub async fn in_render_scope<F: std::future::Future>(
+    scope: Option<RenderScope>,
+    f: F,
+) -> F::Output {
     match scope {
         Some(scope) => RENDER_SCOPE.scope(scope, f).await,
         None => f.await,
@@ -1256,10 +1259,7 @@ impl ThemeEngine {
 
     fn stock_defaults() -> std::collections::HashMap<String, Arc<super::settings::ThemeSettings>> {
         let stock = super::registry::ThemeInfo::stock();
-        std::collections::HashMap::from([(
-            stock.machine_name,
-            Arc::new(stock.schema.defaults),
-        )])
+        std::collections::HashMap::from([(stock.machine_name, Arc::new(stock.schema.defaults))])
     }
 
     /// Every theme: the stock theme first, then the deployment's.

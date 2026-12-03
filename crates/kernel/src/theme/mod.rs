@@ -6,14 +6,13 @@
 pub mod choice;
 mod engine;
 pub mod registry;
-pub mod settings;
 mod render;
+pub mod settings;
 mod viewer;
 
 pub use engine::{
     ActiveThemes, BrokenTemplate, RenderScope, TemplateParseError, ThemeEngine, current_blog_scope,
-    current_render_scope,
-    in_render_scope, render_markdown, scope_request, scope_request_for,
+    current_render_scope, in_render_scope, render_markdown, scope_request, scope_request_for,
 };
 pub(crate) use engine::{is_allowed_markdown_class, is_allowed_markdown_id, tera_error_text};
 pub use render::RenderTreeConsumer;

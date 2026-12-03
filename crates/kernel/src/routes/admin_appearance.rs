@@ -18,9 +18,9 @@ use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
+use crate::models::SiteConfig;
 use crate::state::AppState;
 use crate::theme::ActiveThemes;
-use crate::models::SiteConfig;
 use crate::theme::choice;
 use crate::theme::registry::{self, STOCK};
 
@@ -213,12 +213,9 @@ async fn appearance_submit(
             .flatten()
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
             .unwrap_or_default();
-            if let Err(message) = choice::check_blog_choice(
-                &state.theme().themes(),
-                offered.as_deref(),
-                &extra,
-                name,
-            ) {
+            if let Err(message) =
+                choice::check_blog_choice(&state.theme().themes(), offered.as_deref(), &extra, name)
+            {
                 errors.push(ValidationError::field(field, message));
             }
         }

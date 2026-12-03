@@ -539,7 +539,10 @@ fn check_font(schema: &ThemeSchema, field: &str, font: FontId) -> Result<FontId,
     if font.face().monospace {
         return Err(SettingsError::field(
             field,
-            format!("{} is a code font, not a heading or body font.", font.as_str()),
+            format!(
+                "{} is a code font, not a heading or body font.",
+                font.as_str()
+            ),
         ));
     }
     offered(field, font, &schema.options.fonts, FontId::as_str)
@@ -650,17 +653,14 @@ impl ThemeSettings {
     pub fn read(schema: &ThemeSchema, stored: &Value) -> (Self, Vec<ReadIssue>) {
         let mut out = schema.defaults.clone();
         let mut issues = Vec::new();
-        let values = match stored.get("values").and_then(Value::as_object) {
-            Some(values) => values,
-            None => {
-                issues.push(ReadIssue {
-                    field: String::new(),
-                    message: "the stored settings have no values object; the theme's defaults \
-                              are used"
-                        .to_string(),
-                });
-                return (out, issues);
-            }
+        let Some(values) = stored.get("values").and_then(Value::as_object) else {
+            issues.push(ReadIssue {
+                field: String::new(),
+                message: "the stored settings have no values object; the theme's defaults \
+                          are used"
+                    .to_string(),
+            });
+            return (out, issues);
         };
         for (key, value) in values {
             if !FIELDS.contains(&key.as_str()) {
@@ -723,12 +723,18 @@ impl ThemeSettings {
 /// Every structural list in `options`, by name, for the checks shared by
 /// manifests: at most three values, none twice.
 fn structural_lists(options: &ManifestOptions) -> Vec<(&'static str, Vec<&'static str>)> {
-    fn names<T: Copy>(list: &Option<Vec<T>>, text: fn(T) -> &'static str) -> Option<Vec<&'static str>> {
+    fn names<T: Copy>(
+        list: &Option<Vec<T>>,
+        text: fn(T) -> &'static str,
+    ) -> Option<Vec<&'static str>> {
         list.as_ref().map(|l| l.iter().map(|v| text(*v)).collect())
     }
     [
         ("sidebar", names(&options.sidebar, Sidebar::as_str)),
-        ("header_style", names(&options.header_style, HeaderStyle::as_str)),
+        (
+            "header_style",
+            names(&options.header_style, HeaderStyle::as_str),
+        ),
         ("post_list", names(&options.post_list, PostList::as_str)),
         (
             "featured_images",
@@ -855,7 +861,13 @@ impl ManifestSettings {
             }
         }
         let options = ThemeOptions {
-            sidebar: narrow("sidebar", &b.sidebar, &o.sidebar, base_is_stock, Sidebar::as_str)?,
+            sidebar: narrow(
+                "sidebar",
+                &b.sidebar,
+                &o.sidebar,
+                base_is_stock,
+                Sidebar::as_str,
+            )?,
             fonts,
             header_style: narrow(
                 "header_style",
@@ -1068,7 +1080,10 @@ mod tests {
         // The stock theme offers no structural option at all.
         let stock = ThemeSchema::default();
         let e = ThemeSettings::validate(&stock, &json!({ "header_style": "plain" })).unwrap_err();
-        assert!(e.message.contains("does not offer the header_style option"), "{e}");
+        assert!(
+            e.message.contains("does not offer the header_style option"),
+            "{e}"
+        );
         assert!(ThemeSettings::validate(&stock, &json!({ "scheme": "light" })).is_ok());
     }
 
@@ -1138,7 +1153,11 @@ mod tests {
         });
         let (settings, issues) = ThemeSettings::read(&schema, &stored);
         assert_eq!(settings.scheme, Scheme::Dark, "a good field is kept");
-        assert_eq!(settings.sidebar, Some(Sidebar::Right), "a good field is kept");
+        assert_eq!(
+            settings.sidebar,
+            Some(Sidebar::Right),
+            "a good field is kept"
+        );
         assert_eq!(settings.accent.as_deref(), Some("#00ff00"));
         assert_eq!(
             settings.palette.as_deref(),
@@ -1220,13 +1239,19 @@ mod tests {
             font_budget_kb: Some(180),
             ..Default::default()
         };
-        assert!(budget.apply(&ThemeSchema::default(), true).is_err(), "no reason");
+        assert!(
+            budget.apply(&ThemeSchema::default(), true).is_err(),
+            "no reason"
+        );
         let budget = ManifestSettings {
             font_budget_kb: Some(300),
             font_budget_reason: "big".into(),
             ..Default::default()
         };
-        assert!(budget.apply(&ThemeSchema::default(), true).is_err(), "over 250");
+        assert!(
+            budget.apply(&ThemeSchema::default(), true).is_err(),
+            "over 250"
+        );
     }
 
     #[test]
@@ -1250,7 +1275,10 @@ mod tests {
         };
         let schema = child.apply(&base, false).unwrap();
         assert_eq!(schema.options.sidebar, vec![Sidebar::Right]);
-        assert_eq!(schema.options.header_style, base.options.header_style, "inherited");
+        assert_eq!(
+            schema.options.header_style, base.options.header_style,
+            "inherited"
+        );
         assert_eq!(schema.palettes.len(), 3, "added to the base's");
         assert_eq!(schema.defaults.palette.as_deref(), Some("masthead"));
         assert_eq!(

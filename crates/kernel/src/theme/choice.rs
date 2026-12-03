@@ -157,7 +157,10 @@ pub fn check_blog_choice(
     } else {
         format!("The theme {name} is not offered to this blog.")
     };
-    Err(format!("{why} The themes offered are: {}.", available.join(", ")))
+    Err(format!(
+        "{why} The themes offered are: {}.",
+        available.join(", ")
+    ))
 }
 
 /// The theme a blog with no valid choice renders with: the network default
@@ -266,7 +269,11 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
                 }
                 _ => fallback_name.clone(),
             };
-            let settings = read_settings(tenant, &info(&theme), own.settings.get(theme.as_str()).copied());
+            let settings = read_settings(
+                tenant,
+                &info(&theme),
+                own.settings.get(theme.as_str()).copied(),
+            );
             (tenant, BlogTheme { theme, settings })
         })
         .collect();
@@ -308,7 +315,9 @@ pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
 pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEngine) {
     match read_rows(pool).await {
         Ok(rows) => engine.set_map(build_map(&engine.themes(), &rows)),
-        Err(e) => tracing::warn!(error = %e, "failed to read the theme settings; keeping the themes in use"),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the theme settings; keeping the themes in use");
+        }
     }
 }
 
@@ -344,7 +353,8 @@ fn string(value: &Value, key: &str) -> Result<String, WriteError> {
 }
 
 fn list(value: &Value, key: &str) -> Result<Vec<String>, WriteError> {
-    names(value).ok_or_else(|| WriteError::Refused(format!("{key} must be a list of theme machine names.")))
+    names(value)
+        .ok_or_else(|| WriteError::Refused(format!("{key} must be a list of theme machine names.")))
 }
 
 async fn stored_offered(pool: &sqlx::PgPool) -> anyhow::Result<Option<Vec<String>>> {
@@ -384,9 +394,8 @@ pub async fn write(
     value: Value,
 ) -> Result<Value, WriteError> {
     let network_only = [THEMES_OFFERED_KEY, NETWORK_DEFAULT_KEY, ADMIN_THEME_KEY].contains(&key);
-    let per_blog = key == DEFAULT_THEME_KEY
-        || key == THEMES_EXTRA_KEY
-        || key.starts_with(SETTINGS_PREFIX);
+    let per_blog =
+        key == DEFAULT_THEME_KEY || key == THEMES_EXTRA_KEY || key.starts_with(SETTINGS_PREFIX);
     if key.starts_with(CSS_PREFIX) {
         return Err(WriteError::NotAllowed(format!(
             "{key} is written by the kernel only."
@@ -487,7 +496,9 @@ pub async fn write(
             let extra = stored_extra(pool, tenant).await?;
             check_blog_choice(&themes, offered.as_deref(), &extra, name)
                 .map_err(WriteError::Refused)?;
-            let theme = loaded(&themes, name).cloned().unwrap_or_else(ThemeInfo::stock);
+            let theme = loaded(&themes, name)
+                .cloned()
+                .unwrap_or_else(ThemeInfo::stock);
             ThemeSettings::validate(&theme.schema, &value)
                 .map_err(|e| WriteError::Refused(e.message))?
                 .to_stored()
@@ -554,7 +565,11 @@ mod tests {
             "an extra_only or uninstalled name in a stored list is never offered"
         );
         assert_eq!(
-            available_to_blog(&themes, Some(&offered), &["kernelnews".into(), "gone".into()]),
+            available_to_blog(
+                &themes,
+                Some(&offered),
+                &["kernelnews".into(), "gone".into()]
+            ),
             vec!["cronaca", "kernelnews"]
         );
         let e = check_blog_choice(&themes, Some(&offered), &[], "bolina").unwrap_err();
@@ -577,7 +592,15 @@ mod tests {
         let c = Uuid::now_v7();
         let d = Uuid::now_v7();
         let rows = vec![
-            row(DEFAULT_TENANT_ID, THEMES_OFFERED_KEY, json!(["stock", "cronaca"])),
+            // A blog row for a network key changes nothing. Listed first, so
+            // a read that ignored the tenant would find these.
+            row(d, NETWORK_DEFAULT_KEY, json!("bolina")),
+            row(d, THEMES_OFFERED_KEY, json!(["bolina"])),
+            row(
+                DEFAULT_TENANT_ID,
+                THEMES_OFFERED_KEY,
+                json!(["stock", "cronaca"]),
+            ),
             row(DEFAULT_TENANT_ID, NETWORK_DEFAULT_KEY, json!("cronaca")),
             // Offered: its own.
             row(a, DEFAULT_THEME_KEY, json!("stock")),
@@ -588,9 +611,6 @@ mod tests {
             row(c, THEMES_EXTRA_KEY, json!(["kernelnews"])),
             // Not installed: the network default.
             row(d, DEFAULT_THEME_KEY, json!("removed")),
-            // A blog row for a network key changes nothing.
-            row(d, NETWORK_DEFAULT_KEY, json!("bolina")),
-            row(d, THEMES_OFFERED_KEY, json!(["bolina"])),
         ];
         let map = build_map(&themes, &rows);
         assert_eq!(map.blog(a).theme, "stock");
@@ -602,7 +622,11 @@ mod tests {
         // The network default withdrawn from themes_offered: stock for every
         // blog relying on it.
         let mut withdrawn = rows.clone();
-        withdrawn[0] = row(DEFAULT_TENANT_ID, THEMES_OFFERED_KEY, json!(["stock", "bolina"]));
+        withdrawn[2] = row(
+            DEFAULT_TENANT_ID,
+            THEMES_OFFERED_KEY,
+            json!(["stock", "bolina"]),
+        );
         let map = build_map(&themes, &withdrawn);
         assert_eq!(map.blog(b).theme, "bolina", "now offered");
         assert_eq!(map.blog(d).theme, "stock");
@@ -611,7 +635,11 @@ mod tests {
         // An extra_only network default is never used.
         let map = build_map(
             &themes,
-            &[row(DEFAULT_TENANT_ID, NETWORK_DEFAULT_KEY, json!("kernelnews"))],
+            &[row(
+                DEFAULT_TENANT_ID,
+                NETWORK_DEFAULT_KEY,
+                json!("kernelnews"),
+            )],
         );
         assert_eq!(map.fallback.theme, "stock");
 

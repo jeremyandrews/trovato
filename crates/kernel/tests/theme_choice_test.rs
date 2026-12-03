@@ -244,7 +244,10 @@ fn a_render_with_no_blog_in_scope_is_stock() {
                 .replace("&#x2F;", "/")
         };
         let inside = trovato_kernel::theme::scope_request("/", async { render() }).await;
-        assert!(inside.contains(LAKESIDE_CSS), "a request on the default tenant");
+        assert!(
+            inside.contains(LAKESIDE_CSS),
+            "a request on the default tenant"
+        );
         let outside = render();
         assert!(
             !outside.contains(LAKESIDE_CSS),
@@ -291,11 +294,20 @@ fn a_child_theme_falls_back_along_its_base_and_a_cycle_is_refused() {
         assert!(css.contains(".theme-harbour"));
         let (status, _) = page(app, NETWORK_HOST, "/static/themes/cove/css/base.css").await;
         assert_eq!(status, StatusCode::OK, "stock's, at the end of the chain");
-        let (status, _) = page(app, NETWORK_HOST, "/static/themes/cove/../harbour/theme.toml").await;
+        let (status, _) = page(
+            app,
+            NETWORK_HOST,
+            "/static/themes/cove/../harbour/theme.toml",
+        )
+        .await;
         assert_ne!(status, StatusCode::OK);
 
         assert!(app.state.theme().theme("loopy").is_none(), "never loaded");
-        let reason = app.state.theme().refusal("loopy").expect("listed as refused");
+        let reason = app
+            .state
+            .theme()
+            .refusal("loopy")
+            .expect("listed as refused");
         assert!(reason.contains("cycle"), "{reason}");
     });
 }
@@ -317,14 +329,20 @@ fn get_own_for_tenant_never_falls_back_and_never_resolves() {
         take_turn(app).await;
         let (_, blog) = seed_blog(app, "bg27b-own").await;
         let key = "theme_default";
-        SiteConfig::set(&app.db, key, "env:HOME".into()).await.unwrap();
+        SiteConfig::set(&app.db, key, "env:HOME".into())
+            .await
+            .unwrap();
         assert_eq!(
-            SiteConfig::get_own_for_tenant(&app.db, key, blog).await.unwrap(),
+            SiteConfig::get_own_for_tenant(&app.db, key, blog)
+                .await
+                .unwrap(),
             None,
             "the blog has no row: none, not the default tenant's"
         );
         assert_eq!(
-            SiteConfig::get_for_tenant(&app.db, key, blog).await.unwrap(),
+            SiteConfig::get_for_tenant(&app.db, key, blog)
+                .await
+                .unwrap(),
             Some("env:HOME".into()),
             "unlike get_for_tenant, which falls back"
         );
@@ -339,7 +357,9 @@ fn get_own_for_tenant_never_falls_back_and_never_resolves() {
             .await
             .unwrap();
         assert_eq!(
-            SiteConfig::get_own_for_tenant(&app.db, key, blog).await.unwrap(),
+            SiteConfig::get_own_for_tenant(&app.db, key, blog)
+                .await
+                .unwrap(),
             Some("literal:x".into())
         );
     });
@@ -386,16 +406,26 @@ fn theme_writes_are_checked_and_applied() {
         assert_eq!(engine.blog_theme(DEFAULT_TENANT_ID).theme, "stock");
 
         // Network only and kernel keys are not a blog role's.
-        for key in ["themes_extra", "themes_offered", "theme_network_default", "theme_css.harbour"] {
+        for key in [
+            "themes_extra",
+            "themes_offered",
+            "theme_network_default",
+            "theme_css.harbour",
+        ] {
             let e = write(blog, Writer::BlogRole, key, serde_json::json!(["cove"]))
                 .await
                 .unwrap_err();
             assert!(matches!(e, WriteError::NotAllowed(_)), "{key}: {e}");
         }
         // A network key is never a blog's, whoever writes it.
-        let e = write(blog, Writer::NetworkAdmin, "themes_offered", serde_json::json!(["stock"]))
-            .await
-            .unwrap_err();
+        let e = write(
+            blog,
+            Writer::NetworkAdmin,
+            "themes_offered",
+            serde_json::json!(["stock"]),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, WriteError::NotAllowed(_)), "{e}");
 
         // An extra_only theme is not offered, nor installable network wide.
@@ -421,9 +451,14 @@ fn theme_writes_are_checked_and_applied() {
         assert!(e.to_string().contains("not installed"), "{e}");
 
         // Once in the blog's extras, the blog may choose it.
-        write(blog, Writer::NetworkAdmin, "themes_extra", serde_json::json!(["cove"]))
-            .await
-            .unwrap();
+        write(
+            blog,
+            Writer::NetworkAdmin,
+            "themes_extra",
+            serde_json::json!(["cove"]),
+        )
+        .await
+        .unwrap();
         write(blog, Writer::BlogRole, "theme_default", "cove".into())
             .await
             .unwrap();
@@ -431,9 +466,14 @@ fn theme_writes_are_checked_and_applied() {
 
         // Offering only lakeside: harbour is refused, naming what is offered;
         // a network default outside it is refused.
-        write(DEFAULT_TENANT_ID, Writer::NetworkAdmin, "themes_offered", serde_json::json!(["lakeside"]))
-            .await
-            .unwrap();
+        write(
+            DEFAULT_TENANT_ID,
+            Writer::NetworkAdmin,
+            "themes_offered",
+            serde_json::json!(["lakeside"]),
+        )
+        .await
+        .unwrap();
         let e = write(blog, Writer::BlogRole, "theme_default", "harbour".into())
             .await
             .unwrap_err();
@@ -441,13 +481,23 @@ fn theme_writes_are_checked_and_applied() {
             e.to_string(),
             "The theme harbour is not offered to this blog. The themes offered are: lakeside, cove."
         );
-        let e = write(DEFAULT_TENANT_ID, Writer::NetworkAdmin, "theme_network_default", "harbour".into())
-            .await
-            .unwrap_err();
+        let e = write(
+            DEFAULT_TENANT_ID,
+            Writer::NetworkAdmin,
+            "theme_network_default",
+            "harbour".into(),
+        )
+        .await
+        .unwrap_err();
         assert!(e.to_string().contains("not offered"), "{e}");
-        write(DEFAULT_TENANT_ID, Writer::NetworkAdmin, "theme_network_default", "lakeside".into())
-            .await
-            .unwrap();
+        write(
+            DEFAULT_TENANT_ID,
+            Writer::NetworkAdmin,
+            "theme_network_default",
+            "lakeside".into(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             engine.blog_theme(uuid::Uuid::now_v7()).theme,
             "lakeside",
@@ -470,10 +520,16 @@ fn theme_writes_are_checked_and_applied() {
         assert_eq!(settings.scheme, Scheme::Dark);
         assert_eq!(settings.post_list, Some(PostList::Full));
         for (key, value) in [
-            ("theme_settings.cove", serde_json::json!({ "post_list": "log" })),
+            (
+                "theme_settings.cove",
+                serde_json::json!({ "post_list": "log" }),
+            ),
             ("theme_settings.cove", serde_json::json!({ "logo": "x" })),
             ("theme_settings.cove", serde_json::json!({ "text_size": 2 })),
-            ("theme_settings.harbour", serde_json::json!({ "scheme": "dark" })),
+            (
+                "theme_settings.harbour",
+                serde_json::json!({ "scheme": "dark" }),
+            ),
         ] {
             let e = write(blog, Writer::BlogRole, key, value.clone())
                 .await
@@ -529,14 +585,23 @@ fn stored_settings_are_read_per_field_and_never_another_blogs() {
         assert_eq!(mine.palette.as_deref(), Some("bonaccia"));
         let theirs = engine.blog_theme(other).settings;
         assert_eq!(theirs.scheme, Scheme::Device, "harbour's defaults");
-        assert_eq!(theirs.post_list, Some(PostList::Log), "not the default tenant's cards");
+        assert_eq!(
+            theirs.post_list,
+            Some(PostList::Log),
+            "not the default tenant's cards"
+        );
 
         // No scope: stock defaults, none of the default tenant's settings.
         let outside = engine.current_settings();
         assert_eq!(outside.post_list, None);
         assert_eq!(outside.scheme, Scheme::Device);
-        let inside = trovato_kernel::theme::scope_request("/", async { engine.current_settings() }).await;
-        assert_eq!(inside.post_list, Some(PostList::Cards), "the default tenant's own");
+        let inside =
+            trovato_kernel::theme::scope_request("/", async { engine.current_settings() }).await;
+        assert_eq!(
+            inside.post_list,
+            Some(PostList::Cards),
+            "the default tenant's own"
+        );
     });
 }
 
@@ -554,13 +619,27 @@ fn a_theme_write_bumps_the_generation_and_other_servers_pick_it_up() {
         let (_, blog) = seed_blog(app, "bg27b-bump").await;
         common::settle_cache_generations().await;
 
-        let before = current(app.state.redis(), CacheKind::Themes).await.unwrap_or(0);
-        choice::write(&app.db, engine, blog, Writer::BlogRole, "theme_default", "lakeside".into())
+        let before = current(app.state.redis(), CacheKind::Themes)
             .await
-            .unwrap();
+            .unwrap_or(0);
+        choice::write(
+            &app.db,
+            engine,
+            blog,
+            Writer::BlogRole,
+            "theme_default",
+            "lakeside".into(),
+        )
+        .await
+        .unwrap();
         common::settle_cache_generations().await;
-        let after = current(app.state.redis(), CacheKind::Themes).await.unwrap_or(0);
-        assert!(after > before, "the write bumped Themes: {before} then {after}");
+        let after = current(app.state.redis(), CacheKind::Themes)
+            .await
+            .unwrap_or(0);
+        assert!(
+            after > before,
+            "the write bumped Themes: {before} then {after}"
+        );
 
         // Another server's write: the row changes, then the bump.
         sqlx::query(

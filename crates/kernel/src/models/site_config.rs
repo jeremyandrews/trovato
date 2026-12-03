@@ -184,9 +184,10 @@ impl SiteConfig {
     /// Whether a blog role may write `key` for its own blog.
     pub fn blog_role_may_write(key: &str) -> bool {
         BLOG_ROLE_KEYS.contains(&key)
-            || BLOG_ROLE_KEY_PREFIXES
-                .iter()
-                .any(|prefix| key.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+            || BLOG_ROLE_KEY_PREFIXES.iter().any(|prefix| {
+                key.strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
     }
 
     /// A tenant's own value for `key`, exactly as stored: never the default
