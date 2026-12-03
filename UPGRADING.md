@@ -100,7 +100,7 @@ applied, so `trovato migrate` finds nothing to do.
 
 ### MCP tools come from the kernel's tool registry: new names, strict input, structured results
 
-The ten MCP tools are now registered kernel tools, run by the kernel's invoker,
+The ten content MCP tools are now registered kernel tools, run by the kernel's invoker,
 and `GET /api/v1/tools` serves the same registry. This affects every MCP client
 and any script that reads the MCP tool list. Run `tools/list` against your
 current server to see what you call today.
@@ -110,7 +110,9 @@ current server to see what you call today.
   is `item_delete`, `search` is `search_query`, `list_content_types` is
   `content_type_list`, `list_categories` is `category_list`, `list_tags` is
   `category_list_tags`, and `run_gather` is `gather_run`. Update any client
-  configuration or allow list that names a tool.
+  configuration or allow list that names a tool. The stage tools new in this
+  release are `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`.
 - **Input is validated against the full schema.** An unknown property, a wrong
   type or a malformed UUID is refused, naming the offending value by JSON
   Pointer (`/id`), before the tool runs. Optional parameters are published as a
@@ -133,6 +135,67 @@ current server to see what you call today.
   and filters the record.
 - **Calls are rate limited per user and surface**: 600 reads and 120 writes per
   minute.
+
+### Feeds that share an Atom path are all served; saving a second one is refused
+
+Two feed paths whose Atom sibling is the same (`/blog/feed` and
+`/blog/feed.xml` both give `/blog/feed.atom`) are now both served as RSS. Before,
+the second was dropped entirely, and which one survived changed from start to
+start. Within one gather the two paths share one Atom document. Across two
+gathers, the gather whose query id sorts first serves the Atom document and
+the other is served as RSS only.
+
+Who it affects: a site with such a pair across two gathers. Its next save of
+either gather, in the admin form or through `trovato config import`, is refused
+with an error naming the other gather and the path. To find out before you
+upgrade, look in the current release's startup log for `skipping duplicate
+feed path`: each such line names a gather whose feed path collided, on its RSS
+path or its Atom path. After the upgrade the same pair logs `serving feed as RSS
+only` or `skipping feed path already served`, naming both gathers. The fix: rename one of the two paths, so that their
+Atom siblings differ (for example `/blog/feed.xml` to `/blog/rss.xml`), or move
+both paths into one gather's `feed.paths`.
+
+### Stored redirects under `/user/` are served again, except over kernel account routes
+
+Who: a site with redirects whose source is under `/user/`, such as the
+`/user/1`, `/user/1/track` and `/user/1/track/feed` profile paths a Drupal
+import brings. What changed: the previous release skipped every stored
+redirect under `/user` and refused writing a new one there, so those rows sat
+in the `redirect` table and the request answered 404. Now a redirect under
+`/user/` is served and can be written through the admin form, the API and
+`trovato import`, unless its source is a route the kernel itself serves there
+(`/user/login`, `/user/logout`, `/user/register`, `/user/password-reset`,
+`/user/verify/<token>`, `/user/profile` and every other account page, and a
+real account's `/user/<uuid>`). Those are never redirected away, whatever the
+row's status code, and a write of one is refused as a kernel path, now by the
+importer too. A URL alias under `/user` stays refused, `/user/1` included:
+alias resolution never serves that prefix. A site that imported Drupal
+`/user/N` redirects needs no action: they work as soon as the new release
+serves.
+
+### The default log no longer writes each request at DEBUG
+
+Who: a site that runs the kernel with no `RUST_LOG`. What changed: the
+default filter is `info,sqlx=warn`, where it was
+`info,tower_http=debug,sqlx=warn`, so the kernel no longer writes two DEBUG
+lines (request started, request finished) for every request. INFO and above,
+the startup lines among them, are logged as before. A site that sets
+`RUST_LOG` itself sees no change. To log every request again, set
+`RUST_LOG=info,tower_http=debug,sqlx=warn`.
+
+### trovato_ai field rules now live under `plugin.trovato_ai.field_rules`
+
+Who: sites that enable `trovato_ai` and use its AI field rules. What changed:
+the plugin read its rules with raw SQL on `site_config`, which a plugin may not
+read, so no rule was ever applied. It now reads the plugin variable
+`field_rules`, stored under the site config key `plugin.trovato_ai.field_rules`
+(a config set file `variable.plugin.trovato_ai.field_rules.yml`). Migration
+`20261221000101_copy_trovato_ai_field_rules_to_plugin_variable` copies a row
+keyed `trovato_ai.field_rules`, if one exists, to the new key when the new key is
+unset, and leaves the old row in place. To check whether it affects you:
+`SELECT key FROM site_config WHERE key = 'trovato_ai.field_rules'`. A rule that
+was stored but never ran will start running on the next item save, so read the
+value before you upgrade. Rolling back leaves the copied row unused.
 
 ### Groups: four new tables, two triggers, and `bypass group access`
 

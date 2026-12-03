@@ -87,9 +87,10 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
                             base_table: "item".to_string(),
                             record_type: None,
                             access: None,
+                            network_wide: false,
                             item_type: Some("conference".to_string()),
                             fields: vec![],
-                            filters: vec![QueryFilter {
+                            filters: vec![QueryFilter { table_alias: None,
                                 field: "status".to_string(),
                                 operator: FilterOperator::Equals,
                                 value: FilterValue::Integer(1),
@@ -97,7 +98,7 @@ async fn seed_tutorial_data(app: &'static common::TestApp) {
                                 exposed_label: None,
                                 widget: Default::default(),
                             }],
-                            sorts: vec![QuerySort {
+                            sorts: vec![QuerySort { table_alias: None,
                                 field: "fields.field_start_date".to_string(),
                                 direction: SortDirection::Asc,
                                 nulls: None,

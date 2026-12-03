@@ -37,6 +37,10 @@ const FILTER_SUBMIT: &str = "op";
 /// Rows per page on a paged admin listing.
 pub const PER_PAGE: i64 = 50;
 
+/// The highest page an address may ask for. Far past any listing's last
+/// page, and low enough that its row offset cannot overflow.
+const MAX_PAGE: i64 = 1_000_000;
+
 /// A listing's query: the text filter, the sort and the page.
 #[derive(Debug, Clone)]
 pub struct ListQuery {
@@ -68,7 +72,7 @@ impl ListQuery {
             .get("page")
             .and_then(|p| p.parse::<i64>().ok())
             .filter(|p| *p >= 1)
-            .unwrap_or(1);
+            .map_or(1, |p| p.min(MAX_PAGE));
         // The filter form's own button (`op`, see `render_forms`) is not a
         // filter: pressing it with nothing set is an unfiltered listing, and
         // links need not carry it on.
@@ -143,7 +147,7 @@ impl ListQuery {
 
     /// The row offset of the page.
     pub fn offset(&self) -> i64 {
-        (self.page - 1) * PER_PAGE
+        (self.page - 1).saturating_mul(PER_PAGE)
     }
 
     /// The view the template draws, for `total` matching rows of which
@@ -660,6 +664,15 @@ mod tests {
             s.sort(COLUMNS, ("changed", true)).order_by(),
             "changed DESC"
         );
+    }
+
+    #[test]
+    fn a_huge_page_number_gives_a_finite_offset() {
+        let s = q(&[("page", &i64::MAX.to_string())]);
+        assert_eq!(s.page, MAX_PAGE);
+        assert_eq!(s.offset(), (MAX_PAGE - 1) * PER_PAGE);
+        assert!(s.offset() > 0);
+        assert_eq!(s.view(3, 0, None).page, 1);
     }
 
     #[test]

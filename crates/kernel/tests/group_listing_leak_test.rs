@@ -263,6 +263,7 @@ async fn gather_ids(app: &common::TestApp, viewer: &UserContext, marker: &str) -
         base_table: "item".to_string(),
         item_type: None,
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),

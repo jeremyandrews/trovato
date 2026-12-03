@@ -25,7 +25,7 @@ fn mcp_tools_list_matches_the_api_catalog_for_the_same_user() {
         let names: Vec<String> = listed.iter().map(|t| t.name.to_string()).collect();
         let expected_names: Vec<String> = expected.iter().map(|t| t.name.clone()).collect();
         assert_eq!(names, expected_names);
-        assert_eq!(names.len(), 10, "{names:?}");
+        assert_eq!(names.len(), 14, "{names:?}");
 
         for (tool, descriptor) in listed.iter().zip(expected.iter()) {
             assert_eq!(

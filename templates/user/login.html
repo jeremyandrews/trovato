@@ -20,15 +20,15 @@
         {# The passkey path is the SSR entry point onto the same JSON ceremony
            endpoints an API client drives. Hidden unless the browser supports
            WebAuthn, so password login is never obstructed. #}
-        <div id="passkey-login" style="display: none; margin-top: 1rem;">
+        <div id="passkey-login" class="login-card__passkey" hidden>
             <button type="button" id="passkey-login-button" class="login-form__submit">
                 {{ t(s="Sign in with a passkey") }}
             </button>
-            <div id="passkey-login-message" role="status" style="display: none; margin-top: 0.75rem;"></div>
+            <div id="passkey-login-message" class="login-card__passkey-message" role="status" hidden></div>
         </div>
         <script src="/static/js/passkey-login.js" defer></script>
         {% else %}
-        <p class="login-card__passkey-note" style="margin-top: 1rem; color: #777; font-size: 0.9em;">
+        <p class="login-card__passkey-note">
             {{ t(s="Passkey sign-in isn't available on this site — it needs a secure address (HTTPS or a hostname), not a bare IP address.") }}
             {{ t(s="Sign in with your password above.") }}
         </p>

@@ -880,6 +880,33 @@ pub const LINKS: &[Link] = &[
             "Images that lack a text alternative, and how this administration is checked.",
         )
     },
+    Link {
+        synonyms: &[
+            "email",
+            "outbox",
+            "bounces",
+            "complaints",
+            "suppressions",
+            "undelivered",
+        ],
+        ..page(
+            Reports,
+            "Mail log",
+            "/admin/reports/mail",
+            Permission("administer site"),
+            "Every message the site queued, whether it was sent, bounced or stopped, and the addresses it no longer mails.",
+        )
+    },
+    Link {
+        synonyms: &["email", "my blog mail", "bounces", "undelivered"],
+        ..page(
+            Reports,
+            "Blog mail",
+            "/admin/mail",
+            Permission("view own blog mail"),
+            "The mail this blog sent: whether each message was sent, bounced or stopped.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what
@@ -974,11 +1001,15 @@ pub async fn status_line_at(
             if !viewer.can(super::admin_content::EDIT_ANY_CONTENT) {
                 return None;
             }
-            let n = count("SELECT COUNT(*) FROM item WHERE status = 0")
-                .fetch_one(state.db())
-                .await
-                .map_err(failed)
-                .ok()?;
+            // This request's blog's items (hosted tenancy part 2).
+            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM item WHERE status = 0{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .fetch_one(state.db())
+            .await
+            .map_err(failed)
+            .ok()?;
             Some(StatusLine {
                 message: UiMessage::new("{count} unpublished item")
                     .plural("{count} unpublished items", n),
@@ -986,12 +1017,15 @@ pub async fn status_line_at(
             })
         }
         Status::CommentsWaiting => {
-            let n = count("SELECT COUNT(*) FROM comment WHERE status = $1")
-                .bind(crate::models::comment::CommentStatus::Pending.as_i16())
-                .fetch_one(state.db())
-                .await
-                .map_err(failed)
-                .ok()?;
+            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM comment WHERE status = $1{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .bind(crate::models::comment::CommentStatus::Pending.as_i16())
+            .fetch_one(state.db())
+            .await
+            .map_err(failed)
+            .ok()?;
             Some(StatusLine {
                 message: UiMessage::new("{count} comment waiting for moderation")
                     .plural("{count} comments waiting for moderation", n),

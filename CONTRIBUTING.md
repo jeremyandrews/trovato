@@ -55,6 +55,9 @@ Or the steps by hand:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --all --lib` (unit tests; no database or Redis needed)
 
+Before writing a test, decide its scope and pick the lightest tool that
+covers it: [docs/testing-pyramid.md](docs/testing-pyramid.md).
+
 ### The local gate is stronger than CI
 
 CI splits the integration tests across four shards with four separate

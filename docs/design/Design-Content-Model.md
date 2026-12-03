@@ -4,11 +4,11 @@
 
 ---
 
-## 6. Items and the Content Type System (CCK)
+## 6. Items and the Content Type System
 
 ### The Core Problem
 
-In Drupal 6, each CCK field created a separate database table, and loading an item meant joining all those tables together. An item type with 15 fields meant 15 JOINs. This was the single biggest performance bottleneck.
+A content system that lets you add custom fields to any item type needs somewhere to store those fields. Storing each field in its own table means loading an item requires joining every table that holds one of its fields. An item type with 15 fields would mean 15 JOINs just to load one item, and that join cost grows with every field the item type gains.
 
 ### The Solution: JSONB
 
@@ -573,6 +573,11 @@ pub async fn item_load(
 
 Publishing a stage atomically applies all changes to Live.
 
+> As built, a publish is one pure plan carried out in one transaction, with
+> item conflicts reported and Skip, Overwrite and Cancel honoured per entity;
+> see [stage-workflow.md section 9](stage-workflow.md#9-publishing-a-stage-b400e).
+> The sketch below is the original design and is kept for its history.
+
 ```rust
 pub async fn stage_publish(
     db: &PgPool, cache: &CacheLayer, stage_id: &str,
@@ -730,7 +735,7 @@ The `@>` containment operator uses GIN indexes efficiently, unlike the path-base
 
 ### Hierarchical Queries
 
-Drupal 6's categories hierarchy is a DAG because terms can have multiple parents. For "all items tagged with term X or any children," use a recursive CTE:
+Trovato's category hierarchy is a DAG because terms can have multiple parents. For "all items tagged with term X or any children," use a recursive CTE:
 
 ```sql
 WITH RECURSIVE term_tree AS (

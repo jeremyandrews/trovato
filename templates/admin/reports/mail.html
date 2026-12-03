@@ -1,0 +1,81 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{#- The mail log (routes::admin_mail): the network's under
+    /admin/reports/mail, or with `owner` a blog owner's own under
+    /admin/mail, which has no blog filter, no message pages and no
+    suppression list. `list` is the filter and page (the text filter is the
+    recipient address); `counts` a count per status, each a link that keeps
+    the other filters (`filter_qs`); `rows` the messages and `states` each
+    one's status. Dates are UTC as stored. The shell renders `flash`. -#}
+
+{% block page_title %}{% if owner %}{{ t(s="Blog mail") }}{% else %}{{ t(s="Mail log") }}{% endif %}{% endblock page_title %}
+
+{% block page_intro %}{% if owner %}<p class="page-intro">{{ t(s="The mail this blog sent and is sending, kept for {days} days.", days=retention_days) }}</p>{% else %}<p class="page-intro">{{ t(s="Every message the network sent and is sending, kept for {days} days.", days=retention_days) }} <a href="/admin/reports/mail/suppressions">{{ t(s="Suppressed addresses") }}</a></p>{% endif %}{% endblock page_intro %}
+
+{% block content %}
+
+<div class="admin-card">
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+</div>
+{{ sort_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+
+<div class="admin-card">
+    <nav aria-label="{{ t(s="Messages by status") }}">
+        <ul class="mail-counts">
+            <li><a href="{{ path }}{% if filter_qs %}?{{ filter_qs }}{% endif %}"{% if not status_filter %} aria-current="page"{% endif %}>{{ t(s="All ({count})", count=all_count) }}</a></li>
+            {% for c in counts %}
+            <li><a href="{{ path }}?status={{ c.status }}{% if filter_qs %}&amp;{{ filter_qs }}{% endif %}"{% if status_filter == c.status %} aria-current="page"{% endif %}>{{ t(s="{status} ({count})", status=t(s=c.label), count=c.count) }}</a></li>
+            {% endfor %}
+        </ul>
+    </nav>
+
+    {% if rows %}
+    {{ list::count(list=list) }}
+    <div class="table-scroll" role="region" aria-labelledby="mail-caption" tabindex="0">
+        <table class="table table--stack">
+            <caption id="mail-caption">{{ t(s="Messages, newest first") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Queued (UTC)") }}</th>
+                    {% if not owner %}<th scope="col">{{ t(s="Blog") }}</th>{% endif %}
+                    <th scope="col">{{ t(s="To") }}</th>
+                    <th scope="col">{{ t(s="Subject") }}</th>
+                    <th scope="col">{{ t(s="Kind") }}</th>
+                    <th scope="col">{{ t(s="Status") }}</th>
+                    <th scope="col">{{ t(s="Attempts") }}</th>
+                    <th scope="col">{{ t(s="Detail") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for m in rows %}
+                {% set row_key = m.id ~ "" %}{% set state = states[row_key] %}
+                <tr>
+                    <th scope="row" class="log-time">{{ m.created_at }}</th>
+                    {% if not owner %}<td>{{ m.blog }}</td>{% endif %}
+                    <td>{{ m.recipient }}</td>
+                    <td>{% if owner %}{{ m.subject }}{% else %}<a href="/admin/reports/mail/{{ m.id }}">{{ m.subject }}</a>{% endif %}
+                        <span class="mail-note">{{ m.category }}</span></td>
+                    <td>{% if m.kind == "bulk" %}{{ t(s="Bulk") }}{% else %}{{ t(s="Transactional") }}{% endif %}</td>
+                    <td>{{ list::status(label=t(s=state.label), kind=state.kind) }}
+                        {% if m.bounced %}<span class="mail-note">{{ t(s="bounced") }}</span>{% endif %}
+                        {% if m.complained %}<span class="mail-note">{{ t(s="reported as spam") }}</span>{% endif %}</td>
+                    <td>{{ m.attempts }}</td>
+                    <td>
+                        {% if m.sent_at %}<span class="mail-note">{{ t(s="sent {at}", at=m.sent_at) }}</span>{% endif %}
+                        {% if m.held_reason %}<span class="mail-note">{{ t(s="held: {reason}", reason=m.held_reason) }}</span>{% endif %}
+                        {% if m.last_error %}<span class="mail-note">{{ m.last_error }}</span>{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {{ list::pager(list=list, action=path, label=t(s="Pages of the mail log")) }}
+    {% elif list.filtered %}
+    {{ list::empty(message=t(s="No message matches this filter."), add_url=path, add_label=t(s="Clear filter")) }}
+    {% else %}
+    {{ list::empty(message=t(s="No mail has been queued yet.")) }}
+    {% endif %}
+</div>
+{% endblock content %}

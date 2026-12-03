@@ -1,5 +1,5 @@
-//! The kernel's own tools: the ten operations the MCP server has always
-//! offered, declared once, on the existing services. A handler here calls a
+//! The kernel's own tools: the operations the MCP server offers, declared
+//! once, on the existing services. A handler here calls a
 //! service and nothing else; object level checks stay in the services.
 
 use std::borrow::Cow;
@@ -14,6 +14,7 @@ use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use crate::content::MAX_TITLE_LENGTH;
+use crate::content::PUBLISH_STAGES;
 use crate::content::WriteDenied;
 use crate::content::owned_vocabulary;
 use crate::gather::types::{FilterValue, QueryContext};
@@ -22,6 +23,7 @@ use crate::models::item::{CreateItem, UpdateItem};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::pagination::{Page, PageParams, Window};
 use crate::search::MAX_QUERY_LENGTH;
+use crate::stage::review::{StageRequestError, StaleReview, resolution_from};
 
 /// The permission every read here takes.
 const ACCESS_CONTENT: &str = "access content";
@@ -38,6 +40,10 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     registry.register(category_list())?;
     registry.register(category_list_tags())?;
     registry.register(gather_run())?;
+    registry.register(stage_list())?;
+    registry.register(stage_review())?;
+    registry.register(stage_publish())?;
+    registry.register(stage_discard())?;
     Ok(())
 }
 
@@ -797,6 +803,272 @@ fn gather_run() -> Tool {
             })
         },
     )
+}
+
+// =============================================================================
+// stage_list, stage_review, stage_publish, stage_discard (B429)
+// =============================================================================
+
+/// The permission listing the stages takes.
+const USE_STAGES: &str = "use stages";
+
+/// A stage service error as a tool error: a stale review is a conflict that
+/// carries the fresh review, a missing stage or entry is not found, a refusal
+/// is invalid input, anything else is internal.
+fn stage_error(e: anyhow::Error) -> ToolError {
+    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+        return ToolError::conflict(stale.to_string(), serde_json::to_value(&stale.review).ok());
+    }
+    match e.downcast_ref::<StageRequestError>() {
+        Some(StageRequestError::NotFound(m)) => ToolError::not_found(m.clone()),
+        Some(StageRequestError::Refused(m)) => ToolError::invalid("", m.clone()),
+        None => internal(e),
+    }
+}
+
+/// A value a service returned, as the object a tool answers with.
+fn obj(value: &impl Serialize) -> Result<Obj, ToolError> {
+    serde_json::to_value(value)
+        .map(Obj)
+        .map_err(ToolError::internal)
+}
+
+/// A stage in the list.
+#[derive(Debug, Serialize, JsonSchema)]
+struct StageSummary {
+    id: Uuid,
+    machine_name: String,
+    label: String,
+    /// Whether this is Live.
+    is_live: bool,
+    /// Whether a publish would carry anything.
+    has_changes: bool,
+}
+
+fn stage_list() -> Tool {
+    Tool::new(
+        "stage_list",
+        "List the stages",
+        "List the content stages with their machine name, label, and whether each has changes \
+         to publish.",
+        Effect::Read,
+        USE_STAGES,
+        |ctx: ToolContext, _input: NoInput| async move {
+            let stages = ctx.state.stage().list_stages().await.map_err(stage_error)?;
+            let ids: Vec<Uuid> = stages.iter().map(|s| s.id).collect();
+            let with_changes = ctx
+                .state
+                .stage()
+                .stages_with_changes(&ids)
+                .await
+                .map_err(stage_error)?;
+            let data = stages
+                .into_iter()
+                .map(|stage| StageSummary {
+                    is_live: stage.id == LIVE_STAGE_ID,
+                    has_changes: with_changes.contains(&stage.id),
+                    id: stage.id,
+                    machine_name: stage.machine_name,
+                    label: stage.label,
+                })
+                .collect::<Vec<_>>();
+            let total = u64::try_from(data.len()).unwrap_or(0);
+            let per_page = i64::try_from(data.len()).unwrap_or(0);
+            Ok::<_, ToolError>(PageOut {
+                data,
+                total,
+                page: 1,
+                per_page,
+            })
+        },
+    )
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StageReviewInput {
+    /// The stage, by machine name or UUID.
+    stage: String,
+    /// Conflicts to plan with Overwrite, as `type:id` (the review's
+    /// `entity_key`). Every other conflict is skipped.
+    overwrite: Option<Vec<String>>,
+    /// Plan to publish nothing if there is any conflict.
+    cancel_on_conflict: Option<bool>,
+}
+
+fn stage_review() -> Tool {
+    Tool::new(
+        "stage_review",
+        "Review a stage",
+        "Review what publishing a stage would change: new, changed and deleted items, aliases, \
+         menu links, deletions with what they remove from Live, each conflict with what Skip \
+         keeps and what Overwrite loses, what is held back, and the fingerprint stage_publish \
+         needs. Writes nothing.",
+        Effect::Read,
+        PUBLISH_STAGES,
+        |ctx: ToolContext, input: StageReviewInput| async move {
+            let stage = ctx
+                .state
+                .stage()
+                .require_stage(&input.stage)
+                .await
+                .map_err(stage_error)?;
+            let resolution = resolution_from(
+                &input.overwrite.unwrap_or_default(),
+                input.cancel_on_conflict.unwrap_or(false),
+            );
+            let review = ctx
+                .state
+                .stage()
+                .review(stage.id, &ctx.user, &resolution)
+                .await
+                .map_err(stage_error)?;
+            obj(&review)
+        },
+    )
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StagePublishInput {
+    /// The stage, by machine name or UUID.
+    stage: String,
+    /// The `fingerprint` of the review being published.
+    fingerprint: String,
+    /// The same `overwrite` list the review was asked with.
+    overwrite: Option<Vec<String>>,
+    /// The same `cancel_on_conflict` the review was asked with.
+    cancel_on_conflict: Option<bool>,
+}
+
+fn stage_publish() -> Tool {
+    Tool::new(
+        "stage_publish",
+        "Publish a stage as reviewed",
+        "Publish a stage exactly as reviewed: give the review's fingerprint and the same \
+         overwrite list. Unnamed conflicts are skipped. If the stage or Live changed since the \
+         review, nothing is published and the error carries the fresh review.",
+        Effect::Write,
+        PUBLISH_STAGES,
+        |ctx: ToolContext, input: StagePublishInput| async move {
+            let stage = ctx
+                .state
+                .stage()
+                .require_stage(&input.stage)
+                .await
+                .map_err(stage_error)?;
+            let resolution = resolution_from(
+                &input.overwrite.unwrap_or_default(),
+                input.cancel_on_conflict.unwrap_or(false),
+            );
+            let outcome = ctx
+                .state
+                .stage()
+                .publish_reviewed(stage.id, &ctx.user, &resolution, &input.fingerprint)
+                .await
+                .map_err(stage_error)?;
+            obj(&outcome)
+        },
+    )
+    .with_describe(|ctx: ToolContext, input: StagePublishInput| async move {
+        let stage = ctx
+            .state
+            .stage()
+            .require_stage(&input.stage)
+            .await
+            .map_err(stage_error)?;
+        let resolution = resolution_from(
+            &input.overwrite.unwrap_or_default(),
+            input.cancel_on_conflict.unwrap_or(false),
+        );
+        let review = ctx
+            .state
+            .stage()
+            .review(stage.id, &ctx.user, &resolution)
+            .await
+            .map_err(stage_error)?;
+        let c = &review.counts;
+        let current = if review.fingerprint == input.fingerprint {
+            "as reviewed"
+        } else {
+            "but the stage or Live changed since that review, so nothing would be published"
+        };
+        Ok(Description {
+            summary: format!(
+                "Publish the stage \"{}\" to Live, {current}: {} new, {} changed and {} deleted \
+                 items, {} aliases, {} menu links, {} conflicts, {} held back.",
+                review.stage_label,
+                c.items_new,
+                c.items_changed,
+                c.items_deleted,
+                c.aliases,
+                c.menu_links,
+                c.conflicts,
+                c.held_back
+            ),
+            details: serde_json::to_value(&review).map_err(ToolError::internal)?,
+        })
+    })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct StageDiscardInput {
+    /// The stage, by machine name or UUID.
+    stage: String,
+    /// The entry's key: `item:<id>`, `url_alias:<id or path>`,
+    /// `menu_link:<id>` or `deletion:<type>:<id>`.
+    entity: String,
+}
+
+fn stage_discard() -> Tool {
+    Tool::new(
+        "stage_discard",
+        "Discard an entry from a stage",
+        "Remove one entry from a stage, never touching Live: a staged item (with the stage's \
+         aliases and menu links to it), alias, menu link, or deletion.",
+        Effect::Destructive,
+        PUBLISH_STAGES,
+        |ctx: ToolContext, input: StageDiscardInput| async move {
+            let stage = ctx
+                .state
+                .stage()
+                .require_stage(&input.stage)
+                .await
+                .map_err(stage_error)?;
+            let outcome = ctx
+                .state
+                .stage()
+                .discard(stage.id, &ctx.user, &input.entity)
+                .await
+                .map_err(stage_error)?;
+            obj(&outcome)
+        },
+    )
+    .with_describe(|ctx: ToolContext, input: StageDiscardInput| async move {
+        let stage = ctx
+            .state
+            .stage()
+            .require_stage(&input.stage)
+            .await
+            .map_err(stage_error)?;
+        let preview = ctx
+            .state
+            .stage()
+            .discard_preview(stage.id, &input.entity)
+            .await
+            .map_err(stage_error)?;
+        Ok(Description {
+            summary: format!(
+                "Remove {} from the stage \"{}\": {} items, {} aliases, {} menu links and {} \
+                 deletions. Live is not touched.",
+                input.entity,
+                stage.label,
+                preview.items.len(),
+                preview.aliases.len(),
+                preview.menu_links.len(),
+                preview.deletions.len()
+            ),
+            details: serde_json::to_value(&preview).map_err(ToolError::internal)?,
+        })
+    })
 }
 
 #[cfg(test)]

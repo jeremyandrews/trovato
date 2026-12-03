@@ -9,29 +9,61 @@
 //! 3. **Items**: Content items (depend on types and categories)
 //! 4. **Dependents**: Menus, aliases, etc. (reference content)
 //!
-//! All phases execute within a single database transaction. If any phase fails,
-//! the entire transaction rolls back.
+//! A publish is decided by one pure function, [`plan::plan_publish`], from a
+//! snapshot of what the stage and Live hold ([`plan::PublishSnapshot`]) to an
+//! ordered list of writes or a cancel ([`plan::PublishPlan`]). `execute.rs`
+//! loads the snapshot inside the publish transaction and carries the steps out
+//! in that same transaction; it writes nothing the plan does not name. If any
+//! step fails, the entire transaction rolls back.
 //!
 //! ## Conflict Detection
 //!
-//! Before publishing, the system detects potential conflicts:
-//! - **Cross-stage conflicts**: Multiple stages have changes to the same entity
-//! - **Live-modified conflicts**: Live version was changed after staging began
+//! The plan reports, before any write:
+//! - **Cross-stage conflicts**: another stage has the same config entity, the
+//!   same alias path and language, or a copy (or deletion) of the same logical
+//!   item (`item_group_id`).
+//! - **Live-modified conflicts**: the Live config revision, or the Live copy of
+//!   an item, changed after the stage's version was made (or after the stage
+//!   recorded its deletion).
+//! - **Missing targets**: a staged alias or menu link whose item will not be
+//!   on Live; it stays on the stage whatever the resolution.
 //!
-//! Conflicts are reported but don't block publish (warn-only mode).
-//! Users can choose to Skip, Overwrite, or Cancel per conflict.
+//! The publisher resolves them with Skip (the entity and what depends on it
+//! stay where they are), Overwrite (publish it; the last publish wins) or
+//! Cancel (publish nothing if there is any conflict). A resolution that names
+//! some conflicts skips every one it does not name.
+//!
+//! ## Review, then publish what was reviewed
+//!
+//! [`StageService::review`] reads, without locks, what a publish with a given
+//! resolution would change ([`review::StageReview`]), with a fingerprint of
+//! the snapshot and plan. [`StageService::publish_reviewed`] recomputes that
+//! fingerprint from the locked snapshot inside the publish transaction and
+//! publishes only when it matches ([`review::StaleReview`] otherwise), then
+//! writes a `stage_publish` record in the same transaction.
+//! [`StageService::discard`] removes one entry from the stage, never touching
+//! Live.
 
 use anyhow::{Context, Result};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::HashMap;
-use tracing::{debug, info, warn};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::cache::CacheLayer;
 use crate::models::stage::{CreateStage, LIVE_STAGE_ID, Stage, UpdateStage};
 
-/// Identifies which publish phase is executing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+mod execute;
+pub mod plan;
+pub mod review;
+mod service;
+
+/// Identifies which publish phase is executing. Phases run in declaration
+/// order, which is also their `Ord` order.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum PublishPhase {
     /// Phase 1: Content types and field definitions.
     ConfigTypes,
@@ -55,7 +87,8 @@ impl std::fmt::Display for PublishPhase {
 }
 
 /// Type of conflict detected during publish preparation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConflictType {
     /// Another stage has changes to the same entity.
     CrossStage {
@@ -68,6 +101,14 @@ pub enum ConflictType {
         staged_at: i64,
         /// When the live version was last modified (Unix timestamp).
         live_changed: i64,
+    },
+    /// A staged alias or menu link points at something that will not be on
+    /// Live after the publish (an item on another stage, or nowhere, or an
+    /// alias held back itself). It stays on its stage, whatever the
+    /// resolution, so Live never gets a reference to nothing.
+    MissingTarget {
+        /// The path it points at.
+        target: String,
     },
 }
 
@@ -87,12 +128,18 @@ impl std::fmt::Display for ConflictType {
                     "live was modified (at {live_changed}) after staging (at {staged_at})"
                 )
             }
+            ConflictType::MissingTarget { target } => {
+                write!(
+                    f,
+                    "points at {target}, which will not be on live; held on the stage"
+                )
+            }
         }
     }
 }
 
 /// Information about a single conflict.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConflictInfo {
     /// Entity type (e.g., "item", "item_type", "category").
     pub entity_type: String,
@@ -127,7 +174,8 @@ impl ConflictInfo {
 }
 
 /// Resolution choice for a single conflicted entity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Resolution {
     /// Overwrite - publish anyway (Last Publish Wins).
     Overwrite,
@@ -136,7 +184,15 @@ pub enum Resolution {
 }
 
 /// How to resolve conflicts during publish.
-#[derive(Debug, Clone, Default)]
+///
+/// Skip leaves a conflicted entity, and everything that depends on it, where
+/// it is; Overwrite publishes it (the last publish wins); Cancel publishes
+/// nothing when there is any conflict. A `PerEntity` map that does not name a
+/// conflicted entity skips it: Skip is the default wherever a resolution
+/// names some conflicts, so nothing on Live is overwritten without an
+/// explicit choice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConflictResolution {
     /// Abort entire publish operation.
     #[default]
@@ -158,14 +214,14 @@ impl ConflictResolution {
             ConflictResolution::OverwriteAll => Some(Resolution::Overwrite),
             ConflictResolution::PerEntity(map) => {
                 let key = format!("{entity_type}:{entity_id}");
-                map.get(&key).copied()
+                Some(map.get(&key).copied().unwrap_or(Resolution::Skip))
             }
         }
     }
 }
 
 /// Result of a stage publish operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PublishResult {
     /// Whether the publish succeeded.
     pub success: bool,
@@ -454,248 +510,84 @@ impl StageService {
         Stage::list_all(&self.pool).await
     }
 
-    /// Check if a stage has any pending changes.
+    /// Check if a stage has any pending changes: anything a publish would
+    /// carry (an item, config, a URL alias, a menu link, or a deletion).
     pub async fn has_changes(&self, stage_id: Uuid) -> Result<bool> {
-        if stage_id == LIVE_STAGE_ID {
-            return Ok(false);
+        Ok(self
+            .stages_with_changes(&[stage_id])
+            .await?
+            .contains(&stage_id))
+    }
+
+    /// Which of `stage_ids` have pending changes, as [`Self::has_changes`]
+    /// says, in one query whatever the number of stages. Live never has.
+    pub async fn stages_with_changes(
+        &self,
+        stage_ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        let ids: Vec<Uuid> = stage_ids
+            .iter()
+            .copied()
+            .filter(|id| *id != LIVE_STAGE_ID)
+            .collect();
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
         }
-
-        // Check for staged items
-        let item_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE stage_id = $1")
-            .bind(stage_id)
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count staged items")?;
-
-        if item_count > 0 {
-            return Ok(true);
-        }
-
-        // Check for staged config
-        let config_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM config_stage_association WHERE stage_id = $1")
-                .bind(stage_id)
-                .fetch_one(&self.pool)
-                .await
-                .context("failed to count staged config")?;
-
-        if config_count > 0 {
-            return Ok(true);
-        }
-
-        // Check for pending deletions
-        let deletion_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM stage_deletion WHERE stage_id = $1")
-                .bind(stage_id)
-                .fetch_one(&self.pool)
-                .await
-                .context("failed to count deletions")?;
-
-        Ok(deletion_count > 0)
+        let with: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.id FROM unnest($1::uuid[]) AS s(id) \
+             WHERE EXISTS (SELECT 1 FROM item WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM config_stage_association WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM url_alias WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM menu_link WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to find the stages with changes")?;
+        Ok(with.into_iter().collect())
     }
 
     /// Detect conflicts before publishing a stage.
     ///
-    /// Returns a list of conflicts found. Empty list means no conflicts.
+    /// Returns a list of conflicts found. Empty list means no conflicts. They
+    /// are the conflicts [`plan::plan_publish`] reports for the stage as it is
+    /// now, read by the same loader and decided by the same function a publish
+    /// uses. A publish loads its own snapshot later, so a change in between
+    /// (a Live edit, another stage) shows in the publish's own conflicts.
     pub async fn detect_conflicts(&self, stage_id: Uuid) -> Result<Vec<ConflictInfo>> {
         if stage_id == LIVE_STAGE_ID {
             return Ok(Vec::new());
         }
-
-        let mut conflicts = Vec::new();
-
-        // Detect cross-stage config conflicts
-        let cross_stage_config = self.detect_cross_stage_config_conflicts(stage_id).await?;
-        conflicts.extend(cross_stage_config);
-
-        // Detect live-modified config conflicts
-        let live_modified_config = self.detect_live_modified_config_conflicts(stage_id).await?;
-        conflicts.extend(live_modified_config);
-
-        // Detect cross-stage alias conflicts
-        let alias_conflicts = self.detect_cross_stage_alias_conflicts(stage_id).await?;
-        conflicts.extend(alias_conflicts);
-
-        Ok(conflicts)
-    }
-
-    /// Detect config entities modified in multiple stages.
-    async fn detect_cross_stage_config_conflicts(
-        &self,
-        stage_id: Uuid,
-    ) -> Result<Vec<ConflictInfo>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                a.entity_type,
-                a.entity_id,
-                array_agg(DISTINCT b.stage_id) as other_stages
-            FROM config_stage_association a
-            JOIN config_stage_association b
-                ON a.entity_type = b.entity_type
-                AND a.entity_id = b.entity_id
-                AND b.stage_id != $1
-                AND b.stage_id != $2
-            WHERE a.stage_id = $1
-            GROUP BY a.entity_type, a.entity_id
-            "#,
-        )
-        .bind(stage_id)
-        .bind(LIVE_STAGE_ID)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to detect cross-stage config conflicts")?;
-
-        let mut conflicts = Vec::new();
-        for row in rows {
-            let entity_type: String = row.get("entity_type");
-            let entity_id: String = row.get("entity_id");
-            let other_stages: Vec<Uuid> = row.get("other_stages");
-
-            conflicts.push(ConflictInfo::new(
-                &entity_type,
-                &entity_id,
-                ConflictType::CrossStage { other_stages },
-            ));
-        }
-
-        Ok(conflicts)
-    }
-
-    /// Detect config entities where live was modified after staging.
-    async fn detect_live_modified_config_conflicts(
-        &self,
-        stage_id: Uuid,
-    ) -> Result<Vec<ConflictInfo>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                staged.entity_type,
-                staged.entity_id,
-                staged_rev.created as staged_at,
-                live_rev.created as live_changed
-            FROM config_stage_association staged
-            JOIN config_revision staged_rev ON staged.target_revision_id = staged_rev.id
-            JOIN LATERAL (
-                -- Find most recent live revision for this entity
-                SELECT cr.created
-                FROM config_revision cr
-                JOIN config_stage_association live_assoc
-                    ON live_assoc.target_revision_id = cr.id
-                    AND live_assoc.stage_id = $2
-                WHERE cr.entity_type = staged.entity_type
-                    AND cr.entity_id = staged.entity_id
-                ORDER BY cr.created DESC
-                LIMIT 1
-            ) live_rev ON true
-            WHERE staged.stage_id = $1
-                AND live_rev.created > staged_rev.created
-            "#,
-        )
-        .bind(stage_id)
-        .bind(LIVE_STAGE_ID)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to detect live-modified config conflicts")?;
-
-        let mut conflicts = Vec::new();
-        for row in rows {
-            let entity_type: String = row.get("entity_type");
-            let entity_id: String = row.get("entity_id");
-            let staged_at: i64 = row.get("staged_at");
-            let live_changed: i64 = row.get("live_changed");
-
-            conflicts.push(ConflictInfo::new(
-                &entity_type,
-                &entity_id,
-                ConflictType::LiveModified {
-                    staged_at,
-                    live_changed,
-                },
-            ));
-        }
-
-        Ok(conflicts)
-    }
-
-    /// Detect URL aliases in this stage that conflict with aliases in other stages.
-    async fn detect_cross_stage_alias_conflicts(
-        &self,
-        stage_id: Uuid,
-    ) -> Result<Vec<ConflictInfo>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                a.alias,
-                a.language,
-                array_agg(DISTINCT b.stage_id) as other_stages
-            FROM url_alias a
-            JOIN url_alias b
-                ON a.alias = b.alias
-                AND a.language = b.language
-                AND b.stage_id != $1
-                AND b.stage_id != $2
-            WHERE a.stage_id = $1
-            GROUP BY a.alias, a.language
-            "#,
-        )
-        .bind(stage_id)
-        .bind(LIVE_STAGE_ID)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to detect cross-stage alias conflicts")?;
-
-        let mut conflicts = Vec::new();
-        for row in rows {
-            let alias: String = row.get("alias");
-            let other_stages: Vec<Uuid> = row.get("other_stages");
-
-            conflicts.push(
-                ConflictInfo::new(
-                    "url_alias",
-                    &alias,
-                    ConflictType::CrossStage { other_stages },
-                )
-                .with_label(format!("URL alias: {alias}")),
-            );
-        }
-
-        Ok(conflicts)
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start conflict detection")?;
+        let snapshot = execute::load_snapshot(&mut tx, stage_id, LIVE_STAGE_ID, false).await?;
+        tx.rollback()
+            .await
+            .context("failed to end conflict detection")?;
+        let plan = plan::plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+        Ok(plan.conflicts().to_vec())
     }
 
     /// Publish a stage with explicit conflict resolution.
     ///
     /// If conflicts are detected and resolution is Cancel, the publish is aborted.
     /// Otherwise, entities are published according to the resolution strategy.
+    /// It runs as [`Self::publish_reviewed`] does, recorded in `stage_publish`
+    /// the same way, only without a fingerprint to check and with no user.
     pub async fn publish_with_resolution(
         &self,
         stage_id: Uuid,
         resolution: ConflictResolution,
     ) -> Result<PublishResult> {
-        let result = self.publish_resolved(stage_id, resolution).await?;
-        if result.success {
-            self.audit
-                .record(
-                    "publish",
-                    "stage",
-                    stage_id,
-                    None,
-                    serde_json::json!({
-                        "items_published": result.items_published,
-                        "items_deleted": result.items_deleted,
-                    }),
-                )
-                .await;
-        }
-        Ok(result)
-    }
-
-    /// [`Self::publish_with_resolution`] without the audit row.
-    async fn publish_resolved(
-        &self,
-        stage_id: Uuid,
-        resolution: ConflictResolution,
-    ) -> Result<PublishResult> {
+        // A publish moves every blog's content on the stage at once, so in
+        // `host` mode it runs from the network host only, never from one
+        // blog's host (hosted tenancy part 2: fail closed until publishing
+        // is scoped per blog).
+        service::refuse_blog_host("publishing")?;
         if stage_id == LIVE_STAGE_ID {
             return Ok(PublishResult::failure(
                 stage_id,
@@ -703,112 +595,18 @@ impl StageService {
                 "Cannot publish 'live' stage to itself".to_string(),
             ));
         }
+        Ok(self
+            .run_publish(stage_id, &resolution, None, None)
+            .await?
+            .result)
+    }
+}
 
-        // Detect conflicts first
-        let conflicts = self.detect_conflicts(stage_id).await?;
-
-        if !conflicts.is_empty() {
-            info!(
-                stage_id = %stage_id,
-                conflict_count = %conflicts.len(),
-                "detected conflicts during publish"
-            );
-
-            // If resolution is Cancel and there are conflicts, abort
-            if matches!(resolution, ConflictResolution::Cancel) {
-                return Ok(PublishResult::cancelled(stage_id, conflicts));
-            }
-        }
-
-        // POST-MVP: Collect entity IDs to skip based on resolution.
-        let _skip_entities: Vec<(String, String)> = conflicts
-            .iter()
-            .filter(|c| {
-                resolution.resolution_for(&c.entity_type, &c.entity_id) == Some(Resolution::Skip)
-            })
-            .map(|c| (c.entity_type.clone(), c.entity_id.clone()))
-            .collect();
-
-        info!(
-            stage_id = %stage_id,
-            conflicts = %conflicts.len(),
-            "starting stage publish with conflict resolution"
-        );
-
-        // Start transaction
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("failed to start transaction")?;
-
-        // Count items BEFORE publishing
-        let items_to_publish: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE stage_id = $1")
-                .bind(stage_id)
-                .fetch_one(&mut *tx)
-                .await
-                .context("failed to count staged items")?;
-
-        let items_to_delete: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM stage_deletion WHERE stage_id = $1 AND entity_type = 'item'",
-        )
-        .bind(stage_id)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to count staged deletions")?;
-
-        // Phase 1: Config types (no-op in v1.0)
-        debug!("executing phase 1: config_types (no-op)");
-
-        // Phase 2: Categories (no-op in v1.0)
-        debug!("executing phase 2: categories (no-op)");
-
-        // Phase 3: Items
-        debug!("executing phase 3: items");
-        if let Err(e) = publish_items_default(&mut tx, stage_id).await {
-            warn!(error = %e, "items phase failed, rolling back");
-            tx.rollback()
-                .await
-                .context("failed to rollback after items phase failure")?;
-            return Ok(PublishResult::failure(
-                stage_id,
-                PublishPhase::Items,
-                e.to_string(),
-            ));
-        }
-
-        // Phase 4: Dependents (aliases, menu links)
-        debug!("executing phase 4: dependents");
-        let dependents_published = match publish_dependents_default(&mut tx, stage_id).await {
-            Ok(count) => count,
-            Err(e) => {
-                warn!(error = %e, "dependents phase failed, rolling back");
-                tx.rollback()
-                    .await
-                    .context("failed to rollback after dependents phase failure")?;
-                return Ok(PublishResult::failure(
-                    stage_id,
-                    PublishPhase::Dependents,
-                    e.to_string(),
-                ));
-            }
-        };
-
-        // Commit transaction
-        tx.commit().await.context("failed to commit transaction")?;
-
-        info!(
-            stage_id = %stage_id,
-            items_published = %items_to_publish,
-            items_deleted = %items_to_delete,
-            dependents_published = %dependents_published,
-            conflicts = %conflicts.len(),
-            "stage publish completed"
-        );
-
-        // Cache invalidation AFTER transaction commits
-        self.cache.invalidate_stage(stage_id).await;
+impl StageService {
+    /// What every committed publish must do after its commit: drop what the
+    /// caches hold of the stage and of Live.
+    async fn after_publish_commit(&self, source: Uuid) {
+        self.cache.invalidate_stage(source).await;
         // The publish moved aliases and menu links onto Live.
         crate::menu::invalidate_config_menus();
         // ... and items: every server's item cache holds them on the old stage.
@@ -816,125 +614,43 @@ impl StageService {
         // Items, aliases and menus all moved onto Live at once: tell the CDN
         // everything changed rather than naming each one.
         crate::edge_cache::purge_everything();
-
-        let mut result = PublishResult::success_with_conflicts(
-            stage_id,
-            items_to_publish,
-            items_to_delete,
-            conflicts,
-        );
-        result.dependents_published = dependents_published;
-        Ok(result)
     }
-}
 
-/// Default items publish phase: moves staged items to live and processes deletions.
-///
-/// **Known gap (S2-5):** This phase does not consider `item_group_id` for
-/// cross-stage conflict detection. When the same logical item exists in multiple
-/// stages, all copies are moved independently. Story S2-5 will add
-/// `tap_item_save` with `other_stage_revisions` payload for conflict awareness.
-async fn publish_items_default(tx: &mut Transaction<'_, Postgres>, stage_id: Uuid) -> Result<()> {
-    // The static search index: what this publish changes there, queued in its
-    // own transaction before anything leaves the stage.
-    crate::search::index_queue::enqueue_stage_publish(tx, stage_id).await?;
-
-    // Move staged items to live
-    let updated = sqlx::query("UPDATE item SET stage_id = $1, changed = $2 WHERE stage_id = $3")
-        .bind(LIVE_STAGE_ID)
-        .bind(chrono::Utc::now().timestamp())
-        .bind(stage_id)
-        .execute(&mut **tx)
-        .await
-        .context("failed to move staged items to live")?;
-
-    debug!(rows = %updated.rows_affected(), "moved items to live");
-
-    // Process deletions: delete items that were marked for deletion in this stage
-    let deleted = sqlx::query(
-        r#"
-        DELETE FROM item
-        WHERE id IN (
-            SELECT entity_id::uuid FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'item'
-        )
-        "#,
-    )
-    .bind(stage_id)
-    .execute(&mut **tx)
-    .await
-    .context("failed to delete staged items")?;
-
-    debug!(rows = %deleted.rows_affected(), "deleted items from deletion records");
-
-    // Clean up deletion records for this stage
-    sqlx::query("DELETE FROM stage_deletion WHERE stage_id = $1")
-        .bind(stage_id)
-        .execute(&mut **tx)
-        .await
-        .context("failed to clean up deletion records")?;
-
-    Ok(())
-}
-
-/// Default dependents publish phase: moves staged aliases and menu links to live,
-/// processes dependent deletions.
-async fn publish_dependents_default(
-    tx: &mut Transaction<'_, Postgres>,
-    stage_id: Uuid,
-) -> Result<i64> {
-    // Move staged url_alias and menu_link records to live
-    let total = move_dependents(tx, stage_id, LIVE_STAGE_ID, None).await?;
-
-    // Process dependent deletions (url_alias, menu_link)
-    let alias_deletions = sqlx::query(
-        r#"
-        DELETE FROM url_alias
-        WHERE id IN (
-            SELECT entity_id::uuid FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'url_alias'
-        )
-        "#,
-    )
-    .bind(stage_id)
-    .execute(&mut **tx)
-    .await
-    .context("failed to delete staged url_alias deletions")?;
-    debug!(rows = %alias_deletions.rows_affected(), "deleted url_alias from deletion records");
-
-    let menu_deletions = sqlx::query(
-        r#"
-        DELETE FROM menu_link
-        WHERE id IN (
-            SELECT entity_id::uuid FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'menu_link'
-        )
-        "#,
-    )
-    .bind(stage_id)
-    .execute(&mut **tx)
-    .await
-    .context("failed to delete staged menu_link deletions")?;
-    debug!(rows = %menu_deletions.rows_affected(), "deleted menu_link from deletion records");
-
-    // Clean up dependent deletion records
-    sqlx::query(
-        "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type IN ('url_alias', 'menu_link')",
-    )
-    .bind(stage_id)
-    .execute(&mut **tx)
-    .await
-    .context("failed to clean up dependent deletion records")?;
-
-    Ok(total)
+    /// The audit row of a successful publish: what it wrote, how many
+    /// conflicts it saw and how many the resolution skipped.
+    async fn audit_publish(
+        &self,
+        result: &PublishResult,
+        resolution: &ConflictResolution,
+        actor: Option<Uuid>,
+        publish_id: Option<Uuid>,
+    ) {
+        let skipped = plan::skipped_entities(&result.conflicts, resolution).len();
+        self.audit
+            .record(
+                "publish",
+                "stage",
+                result.stage_id,
+                actor,
+                serde_json::json!({
+                    "items_published": result.items_published,
+                    "items_deleted": result.items_deleted,
+                    "dependents_published": result.dependents_published,
+                    "conflicts": result.conflicts.len(),
+                    "skipped": skipped,
+                    "publish_id": publish_id,
+                }),
+            )
+            .await;
+    }
 }
 
 /// Move URL aliases and menu links from `source` to `target`: every one on the
 /// stage, or with `item`, only those that point at that item (`/item/{id}`).
 ///
-/// The one place a dependent changes stage. A whole-stage publish calls it with
-/// no item; a single item's stage move (`Item::update`) calls it with the item,
-/// in the same transaction as the item row. Returns the number of rows moved.
+/// A single item's stage move (`Item::update`) calls it with the item, in the
+/// same transaction as the item row; a whole-stage publish moves the rows its
+/// plan names instead (`execute.rs`). Returns the number of rows moved.
 /// A row the target already has (the same alias, or the same menu path) fails
 /// the statement on its unique constraint, which rolls back the transaction
 /// rather than overwriting the target's row.
@@ -969,107 +685,6 @@ pub async fn move_dependents(
     debug!(rows = %menus.rows_affected(), target = %target, "moved menu_link");
 
     Ok((aliases.rows_affected() + menus.rows_affected()) as i64)
-}
-
-/// Hierarchy-aware items publish: moves items from `source` to `target` stage.
-#[allow(dead_code)]
-async fn publish_items_to_target(
-    tx: &mut Transaction<'_, Postgres>,
-    source: Uuid,
-    target: Uuid,
-) -> Result<()> {
-    crate::search::index_queue::enqueue_stage_publish(tx, source).await?;
-    let now = chrono::Utc::now().timestamp();
-
-    // Move staged items to target stage
-    let updated = sqlx::query("UPDATE item SET stage_id = $1, changed = $2 WHERE stage_id = $3")
-        .bind(target)
-        .bind(now)
-        .bind(source)
-        .execute(&mut **tx)
-        .await
-        .context("failed to move staged items to target")?;
-
-    debug!(rows = %updated.rows_affected(), target = %target, "moved items to target stage");
-
-    // Process deletions: delete items marked for deletion in this stage
-    let deleted = sqlx::query(
-        r#"
-        DELETE FROM item
-        WHERE id IN (
-            SELECT entity_id::uuid FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'item'
-        )
-        "#,
-    )
-    .bind(source)
-    .execute(&mut **tx)
-    .await
-    .context("failed to delete staged items")?;
-
-    debug!(rows = %deleted.rows_affected(), "deleted items from deletion records");
-
-    // Clean up item deletion records for this stage only
-    sqlx::query("DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = 'item'")
-        .bind(source)
-        .execute(&mut **tx)
-        .await
-        .context("failed to clean up deletion records")?;
-
-    Ok(())
-}
-
-/// Hierarchy-aware dependents publish: moves aliases/menus from `source` to `target` stage.
-#[allow(dead_code)]
-async fn publish_dependents_to_target(
-    tx: &mut Transaction<'_, Postgres>,
-    source: Uuid,
-    target: Uuid,
-) -> Result<i64> {
-    // Move staged url_alias and menu_link records to the target stage
-    let total = move_dependents(tx, source, target, None).await?;
-
-    // Process dependent deletions
-    let alias_deletions = sqlx::query(
-        r#"
-        DELETE FROM url_alias
-        WHERE id IN (
-            SELECT entity_id::uuid FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'url_alias'
-        )
-        "#,
-    )
-    .bind(source)
-    .execute(&mut **tx)
-    .await
-    .context("failed to delete staged url_alias deletions")?;
-    debug!(rows = %alias_deletions.rows_affected(), "deleted url_alias from deletion records");
-
-    let menu_deletions = sqlx::query(
-        r#"
-        DELETE FROM menu_link
-        WHERE id IN (
-            SELECT entity_id::uuid FROM stage_deletion
-            WHERE stage_id = $1 AND entity_type = 'menu_link'
-        )
-        "#,
-    )
-    .bind(source)
-    .execute(&mut **tx)
-    .await
-    .context("failed to delete staged menu_link deletions")?;
-    debug!(rows = %menu_deletions.rows_affected(), "deleted menu_link from deletion records");
-
-    // Clean up dependent deletion records
-    sqlx::query(
-        "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type IN ('url_alias', 'menu_link')",
-    )
-    .bind(source)
-    .execute(&mut **tx)
-    .await
-    .context("failed to clean up dependent deletion records")?;
-
-    Ok(total)
 }
 
 impl std::fmt::Debug for StageService {
@@ -1195,7 +810,11 @@ mod tests {
             per_entity.resolution_for("config", "abc"),
             Some(Resolution::Overwrite)
         );
-        assert_eq!(per_entity.resolution_for("other", "xyz"), None);
+        // An entity the map does not name is skipped (B429).
+        assert_eq!(
+            per_entity.resolution_for("other", "xyz"),
+            Some(Resolution::Skip)
+        );
     }
 
     #[test]

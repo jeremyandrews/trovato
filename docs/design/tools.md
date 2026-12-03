@@ -137,3 +137,7 @@ Planned: every kernel JSON route becomes a thin adapter over the invoker
 | `category_list` | read | `access content` |
 | `category_list_tags` | read | `access content` |
 | `gather_run` | read | `access content` (and the query's own permission) |
+| `stage_list` | read | `use stages` |
+| `stage_review` | read | `publish stages` |
+| `stage_publish` | write | `publish stages` (a stale review is a conflict carrying the fresh review) |
+| `stage_discard` | destructive | `publish stages` |

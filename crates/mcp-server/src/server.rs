@@ -68,7 +68,9 @@ pub fn to_mcp_error(error: &ToolError) -> McpError {
         ToolError::OutOfScope => {
             McpError::invalid_request("outside the credential's scope".to_string(), None)
         }
-        ToolError::Conflict { message } => McpError::invalid_request(message.clone(), None),
+        ToolError::Conflict { message, detail } => {
+            McpError::invalid_request(message.clone(), detail.clone())
+        }
         ToolError::RateLimited { retry_after_secs } => McpError::invalid_request(
             format!("rate limit exceeded: retry after {retry_after_secs} seconds"),
             None,

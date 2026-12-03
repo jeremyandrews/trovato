@@ -7,8 +7,8 @@
 
 Every request, query, cache call, plugin call and queue job in Trovato can be
 traced. CI fails when a change adds a database query or a cache call to a page,
-using exact counts the way Drupal's Gander performance tests do. A data
-generator makes tests against large sites repeatable. An operator can send
+using exact counts. A data generator makes tests against large sites
+repeatable. An operator can send
 traces to any OpenTelemetry backend, and tracing costs nothing when it is off.
 
 Trovato is about to host many blogs and has to scale to installs holding
@@ -71,8 +71,8 @@ Each fact in the brief was checked against `99f7a68`:
    median and p99, and keeps no baseline.
 
 Also found: `TraceLayer::new_for_http()`'s span records `uri=` with the query
-string, and the default `RUST_LOG` (`tower_http=debug`) prints that span on
-every log line inside a request. A search for `jane@example.com` logs
+string, and the default `RUST_LOG` of the time (`tower_http=debug`) prints
+that span on every log line inside a request. A search for `jane@example.com` logs
 `uri=/search?q=jane%40example.com`. That is personal data in today's
 telemetry; see "No personal data" below.
 
@@ -115,17 +115,21 @@ sqlx does with every statement. sqlx builds its event when `log::log_enabled!`
 or `tracing::enabled!` says yes for `sqlx::query`. With per-layer filters the
 registry answers yes once the level passes, even when every filter then
 declines; that is a limit of `tracing-subscriber`, and no filter can veto it.
-Under the default `RUST_LOG`, whose `tower_http=debug` already puts the `log`
-bridge at DEBUG, sqlx builds the event for every statement on `main` too, so
-nothing changes. Under a `RUST_LOG` with no DEBUG directive (for example
-`docker-compose.cluster.yml`), the listener's DEBUG level hint raises the
-global `tracing` and `log` maximum level to DEBUG. sqlx then builds the event
-for every statement, inside a request or not: the first four words and a copy
-of the SQL, a few microseconds next to a round trip. Every `log::debug!` in a
-dependency also reaches the dispatcher before it is dropped. The log output is
-unchanged. The only alternative, a plain layer that vetoes the event globally,
-would also silence sqlx's slow statement warnings outside requests, which is a
-behaviour change. The cost is measured against `main` (see "Measurements" in
+The default `RUST_LOG`, `info,sqlx=warn` since B428, has no DEBUG directive,
+and neither has `docker-compose.cluster.yml`'s. Under such a filter the
+listener's DEBUG level hint raises the global `tracing` and `log` maximum
+level to DEBUG. sqlx then builds the event for every statement, inside a
+request or not: the first four words and a copy of the SQL, a few
+microseconds next to a round trip. Every `log::debug!` in a dependency also
+reaches the dispatcher before it is dropped. The log output is unchanged, and
+every statement run while a request's profile is in scope is counted (the
+front page lookup runs before the profile starts; see BL-169). Under a
+`RUST_LOG` with a DEBUG directive, such as `info,tower_http=debug,sqlx=warn`
+(the default before B428), the `log` bridge is at DEBUG already and sqlx
+builds the event for every statement without the listener, so the listener
+changes nothing there and counts the same statements. The only alternative,
+a plain layer that vetoes the event globally, would also silence sqlx's
+slow statement warnings outside requests, which is a behaviour change. The cost is measured against `main` (see "Measurements" in
 the report of each part).
 
 **Fingerprints.** A fingerprint names a statement without its values:

@@ -6,7 +6,7 @@
 //! - `POST /api/v1/tools/{name}` calls one: the body is the tool's input, and
 //!   `?describe=1` asks what the call would do instead of doing it.
 //!
-//! Every call goes through [`crate::tools::invoke`], which checks the input
+//! Every call goes through [`crate::tools::invoke()`], which checks the input
 //! against the tool's schema, the caller's permission and the rest, and writes
 //! the audit row.
 
@@ -16,7 +16,7 @@ use axum::{
     Extension, Json,
     body::Bytes,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
@@ -28,7 +28,7 @@ use crate::error::AppError;
 use crate::middleware::api_token::ApiTokenAuth;
 use crate::pagination::Page;
 use crate::state::AppState;
-use crate::tools::{Channel, Mode, Principal};
+use crate::tools::{Channel, Mode, Principal, ToolError};
 
 /// The routes, declared with their OpenAPI description.
 pub fn api() -> ApiRoutes {
@@ -112,8 +112,22 @@ async fn call_tool(
         Some("1" | "true") => Mode::Describe,
         _ => Mode::Execute,
     };
-    let invoked = crate::tools::invoke(&state, &principal, Channel::Api, &name, input, mode)
-        .await
-        .map_err(|e| e.to_app_error())?;
-    Ok(Json(invoked.into_value()).into_response())
+    match crate::tools::invoke(&state, &principal, Channel::Api, &name, input, mode).await {
+        Ok(invoked) => Ok(Json(invoked.into_value()).into_response()),
+        // A conflict that says how to try again answers with it (a stale
+        // stage review carries the fresh review).
+        Err(ToolError::Conflict {
+            message,
+            detail: Some(detail),
+        }) => Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "conflict",
+                "message": message,
+                "detail": detail,
+            })),
+        )
+            .into_response()),
+        Err(e) => Err(e.to_app_error()),
+    }
 }

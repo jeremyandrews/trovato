@@ -1,0 +1,1 @@
+Feeds whose paths derive the same Atom path (`/blog/feed` and `/blog/feed.xml`) are now all served as RSS, the shared Atom document is served by the same gather on every start, and saving or importing a gather whose feed path or derived Atom path is another gather's is refused.

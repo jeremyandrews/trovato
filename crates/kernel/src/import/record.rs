@@ -168,6 +168,9 @@ pub(crate) struct CommentRecord {
     pub author_id: Uuid,
     #[serde(default)]
     pub subject: Option<String>,
+    /// Left out, it is the empty string: a comment with a subject needs no
+    /// body.
+    #[serde(default)]
     pub body: String,
     #[serde(default)]
     pub body_format: Option<String>,

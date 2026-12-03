@@ -20,6 +20,18 @@
 # execute locally is a script that only gets debugged by pushing.
 set -euo pipefail
 
+# PASS_TIME_FILE, when set, gets this pass's seconds, from here to the end
+# however it ends: in the first pass that is building and linking the shard's
+# test binaries plus running them, in the second running them again. The
+# shard and suite budgets (scripts/ci-time-budgets.sh) read it. Written on a
+# failure too, so the artifact still holds it.
+PASS_TIME_FILE="${PASS_TIME_FILE:-}"
+# shellcheck disable=SC2034 # read by the trap below
+PASS_START=$(date +%s)
+if [ -n "$PASS_TIME_FILE" ]; then
+  trap 'echo $(( $(date +%s) - PASS_START )) > "$PASS_TIME_FILE"' EXIT
+fi
+
 SHARD="${SHARD:?SHARD must be set}"
 TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
 
@@ -137,6 +149,7 @@ printf '%s\n' "$MINE" | sed 's/^/  /'
 # Optional: unset, nothing is written.
 #   TIMINGS_FILE       one `<package>::<target> <seconds>` line per target
 #   TEST_TIMINGS_FILE  one `<package>::<target> <test> <seconds>` line per test
+#   PASS_TIME_FILE     this pass's seconds (see the top of this script)
 TIMINGS_FILE="${TIMINGS_FILE:-}"
 TEST_TIMINGS_FILE="${TEST_TIMINGS_FILE:-}"
 

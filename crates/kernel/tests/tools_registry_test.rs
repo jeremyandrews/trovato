@@ -131,7 +131,7 @@ fn schemas_are_objects_and_inputs_refuse_extra_properties() {
 }
 
 #[test]
-fn the_kernel_registers_the_ten_operations() {
+fn the_kernel_registers_every_operation() {
     let registry = trovato_kernel::tools::registry();
     let mut names: Vec<_> = registry.names().into_iter().map(str::to_string).collect();
     names.sort();
@@ -146,6 +146,10 @@ fn the_kernel_registers_the_ten_operations() {
         "item_list",
         "item_update",
         "search_query",
+        "stage_discard",
+        "stage_list",
+        "stage_publish",
+        "stage_review",
     ];
     expected.sort();
     assert_eq!(names, expected);

@@ -2,53 +2,21 @@
 
 **Status:** Design complete
 **Date:** 2026-02-22
-**Context:** Inspired by Drupal's AI module ecosystem, adapted to Trovato's WASM plugin architecture, tap system, and existing concepts.
+**Context:** Trovato's own design for AI integration, building on the WASM plugin architecture, tap system, and existing concepts.
 
 ---
 
-## What Drupal Does (and What We Can Learn)
+## Design Goals
 
-Drupal's [AI module](https://www.drupal.org/project/ai) (stable since October 2025, 3,200+ production sites) is built around a **provider abstraction layer** that normalizes access to 48+ AI services through a unified API. The key pieces:
+A Trovato AI plugin integrates directly with the pieces that already exist, rather than adding a parallel system of its own:
 
-1. **AI Core** -- Provider plugin system. Each provider (OpenAI, Anthropic, Ollama, etc.) implements a standard interface for one or more "operation types" (chat, embeddings, text-to-image, speech-to-text, text-to-speech, moderation). Site builders pick a default provider per operation type. Swapping providers doesn't break site logic.
+- **Taps are the automator system.** `tap_item_presave` already fires before save. An AI-powered tap that enriches content before save is the automator; no separate abstraction is needed.
+- **Host functions are the provider interface.** An `ai_request()` host function is the provider abstraction: one function, multiple backends, and the kernel routes to the right provider.
+- **Gather is already the query engine.** RAG context retrieval integrates with Gather rather than a parallel search system.
+- **The permission system already exists.** `tap_item_access` and role-based permissions handle who can use AI features.
+- **Rate limiting already exists.** Tower middleware for the REST API handles rate limiting, and AI endpoints get the same treatment.
 
-2. **Key module** -- Centralized, secure API key storage. Keys stored in files, env vars, or external vaults. Providers reference keys by name, never by value in config.
-
-3. **AI Automators** -- Field-level AI integration. An automator links a prompt + source field to a target field. On entity save, the automator runs the prompt through the configured provider and populates the target. Automators can be chained (output of one feeds the next). This is the workhorse -- content summarization, taxonomy suggestion, alt-text generation, translation, tone adjustment.
-
-4. **AI Assistant API + Chatbot** -- Conversational interface. An assistant has a system prompt and a set of "actions" (plugin-based). The LLM decides which actions to invoke based on user input. The chatbot is a thin frontend; the assistant API is the orchestration layer.
-
-5. **AI Search** -- Embeddings + vector database integration via Search API. Content chunked, embedded, stored in Milvus/Pinecone/Qdrant. Enables semantic search and RAG (Retrieval-Augmented Generation) for chatbot context.
-
-6. **AI CKEditor** -- Inline AI in the rich text editor. Rewrite, translate, summarize, expand, adjust tone -- all without leaving the editor.
-
-7. **AI Content** -- Assistive tools for content editing: taxonomy suggestions, moderation checks, automatic alt-text, tone adjustment.
-
-8. **AI Validations** -- LLM-powered field validation rules.
-
-### What's Good
-
-- Provider abstraction is the right core idea. Nobody wants vendor lock-in.
-- Automators on fields are clever. They make AI invisible -- content just gets better as you save it.
-- Chaining automators creates complex workflows from simple pieces.
-- Search API integration for embeddings/RAG is well-thought-out.
-- Key module as a separate dependency is clean separation of concerns.
-
-### What's Overengineered (for Trovato's Purposes)
-
-- The sheer number of sub-modules (AI Automators, AI Search, AI Assistants API, AI Chatbot, AI CKEditor, AI Content, AI Validations, AI External Moderation, AI Agents, AI Agents Explorer, AI Agents Modeler API...) is classic Drupal module sprawl. Many do one small thing.
-- The "AI Agents" layer on top of "AI Assistants" on top of "AI Core" is three levels of abstraction where Trovato can do it in one.
-- ECA (Event-Condition-Action) as the workflow engine is a Drupal-specific concept with no Trovato equivalent, and honestly, the tap system is cleaner.
-
-### The Trovato Opportunity
-
-Trovato's WASM plugin architecture, tap system, and host functions give us a natural integration surface that Drupal has to bolt on. A Trovato AI plugin can be simpler, more integrated, and more powerful because:
-
-- **Taps are the automator system.** `tap_item_presave` already fires before save. An AI-powered tap that enriches content before save IS the automator, without a separate "automator" abstraction.
-- **Host functions are the provider interface.** An `ai_request()` host function is the clean equivalent of Drupal's provider abstraction -- one function, multiple backends, the kernel routes to the right provider.
-- **Gather is already the query engine.** RAG context retrieval can integrate with Gather rather than requiring a parallel "AI Search" module.
-- **The permission system already exists.** `tap_item_access` and role-based permissions handle who can use AI features -- no separate "AI governance" layer needed.
-- **Rate limiting already exists.** Tower middleware for the REST API handles rate limiting. AI endpoints get the same treatment.
+The design favors a small number of coherent pieces over many single-purpose ones: a kernel-level AI Core for provider access and keys, and one WASM plugin for the user-facing features (content enrichment, editor assistance, chat).
 
 ---
 
@@ -86,7 +54,7 @@ The site administrator configures providers via admin UI or config file. Each op
 
 #### 1.2 Secure Key Store
 
-API keys stored outside the database, similar to Drupal's Key module:
+API keys stored outside the database:
 
 - **Environment variables** (recommended for production)
 - **Config file** (for development -- `trovato.toml` or similar, gitignored)
@@ -123,7 +91,7 @@ The kernel:
 5. Logs the request for observability (token count, latency, model, calling plugin)
 6. Returns a normalized response
 
-This is the equivalent of Drupal's `getDefaultProviderForOperationType()`, but as a host function that any WASM plugin can call.
+This resolution is a host function that any WASM plugin can call.
 
 #### 1.4 AI-Aware Permissions
 
@@ -143,7 +111,7 @@ These compose with existing role-based access. An editor with `use ai chat` can 
 
 ### Layer 2: AI Plugin (WASM)
 
-A `trovato_ai` plugin that uses the core AI subsystem to provide user-facing features. This is the equivalent of Drupal's AI Automators + AI Content + AI CKEditor + AI Assistants in one coherent plugin.
+A `trovato_ai` plugin that uses the core AI subsystem to provide user-facing features: content enrichment, editor assistance, and a conversational assistant, all in one coherent plugin.
 
 #### 2.1 Content Enrichment via Taps
 
@@ -159,29 +127,29 @@ The plugin implements taps that fire on standard content lifecycle events:
 
 Each of these is a **configurable rule** on a per-field or per-item-type basis. The admin configures which AI operations run on which fields, with what prompts, in what order. This is the "automator" concept, but expressed as tap configuration rather than a separate entity type.
 
-Configuration stored as site config:
+Configuration is stored as the `trovato_ai` plugin variable `field_rules`. The kernel keeps a plugin's variable under the namespaced site config key `plugin.trovato_ai.field_rules`, and the plugin reads it through the `variables` host interface (a plugin may not read `site_config` with raw SQL). The value is a JSON object with a `rules` list, or a bare list. An operator ships it in a config set as `variable.plugin.trovato_ai.field_rules.yml`, which `config import` reads (the importer splits a file name at its first dot, so everything after `variable.` is the key):
 
-```toml
-[[ai.field_rules]]
-item_type = "conference"
-field = "description"
-trigger = "on_change"      # only when field value changes
-operation = "chat"
-prompt = "Summarize this conference description in 2-3 sentences for a listing card."
-target_field = "summary"
-behavior = "fill_if_empty"  # or "always_update"
-weight = 10                 # ordering when multiple rules exist
-
-[[ai.field_rules]]
-item_type = "conference"
-field = "description"
-trigger = "on_change"
-operation = "chat"
-prompt = "Suggest up to 3 topic categories from this list: {categories}. Return only the category names, comma-separated."
-target_field = "topics"
-behavior = "suggest"        # presents suggestions in UI, doesn't auto-apply
-weight = 20
+```yaml
+key: plugin.trovato_ai.field_rules
+value:
+  rules:
+    - item_type: conference
+      source_field: field_description
+      target_field: field_summary
+      trigger: on_change         # reserved: not yet evaluated; rules run on every save
+      operation: chat
+      prompt: "Summarize this conference description in 2-3 sentences for a listing card: {field_description}"
+      behavior: fill_if_empty    # or "always_update"
+      weight: 10                 # ordering when multiple rules exist
+    - item_type: conference
+      source_field: field_description
+      target_field: field_topics
+      prompt: "Suggest up to 3 topic categories. Return only the category names, comma-separated: {field_description}"
+      behavior: suggest          # reserved: currently skipped, no suggestion is produced
+      weight: 20
 ```
+
+A prompt names fields as `{field_name}`. An unset or empty variable means no rules; a value that does not parse is logged at warn and ignored.
 
 **`tap_item_view`** -- Inject AI-powered elements into the render tree:
 
@@ -255,14 +223,14 @@ The chatbot can be configured with "actions" -- things it can do beyond answerin
 - **Subscribe/unsubscribe:** If `ritrovo_notify` is enabled, the chatbot can toggle subscriptions. "Subscribe me to RustConf" calls `invoke_plugin("ritrovo_notify", "subscribe", data)`.
 - **Navigate:** Returns links to relevant pages. "Where can I submit a conference?" returns the submission form URL.
 
-Actions are declared as an enum in the plugin and described to the LLM via function-calling / tool-use in the system prompt. The LLM decides which action to invoke; the plugin executes it with full access control checks. This is the equivalent of Drupal's AI Assistant Actions, but using the existing `invoke_plugin` mechanism rather than a separate action plugin system.
+Actions are declared as an enum in the plugin and described to the LLM via function-calling / tool-use in the system prompt. The LLM decides which action to invoke; the plugin executes it with full access control checks, using the existing `invoke_plugin` mechanism rather than a separate action plugin system.
 
 #### 2.4 Admin UI
 
 Under Configuration > AI:
 
 - **Providers:** Add/edit/remove AI providers. Select API key from key store. Set default models per operation type. Test connection.
-- **Field Rules:** Configure per-field AI operations (the automator equivalent). Visual list showing item_type > field > operation > prompt > target. Drag to reorder.
+- **Field Rules:** Configure per-field AI operations. Visual list showing item_type > field > operation > prompt > target. Drag to reorder.
 - **Chat Settings:** System prompt, RAG configuration (which Item types to include, which fields to embed), conversation depth, available actions.
 - **Usage & Logs:** Token usage over time, per-provider costs, request log with latency/model/plugin/user. Gander integration for profiling.
 - **Rate Limits:** Per-role AI rate limits (separate from REST API rate limits, though using the same Tower middleware).
@@ -292,24 +260,24 @@ Under Configuration > AI:
 
 ---
 
-## How This Maps to Existing Trovato Concepts
+## Trovato's AI Design at a Glance
 
-| Drupal AI Concept | Trovato Equivalent | Notes |
-|---|---|---|
-| AI Provider plugin | Provider config in site config | No separate module per provider. Config-driven. |
-| Key module | Secure key store (env vars / vault) | Built into core, not a dependency |
-| AI Automators | Field rules in `trovato_ai` plugin | Taps + config, not a separate entity type |
-| AI Automator Chains | Field rules with weights | Lower weight runs first, can reference prior fields |
-| AI Assistant API | `/api/v1/chat` endpoint | One endpoint, not three abstraction layers |
-| AI Assistant Actions | `invoke_plugin` calls from chat handler | Existing mechanism, not a separate plugin type |
-| AI Chatbot frontend | Chat Tile in a Slot | Standard Tile, standard Slot assignment |
-| AI Search (vector DB) | Pagefind + AI query expansion (default); pgvector + `SemanticSimilarity` Gather op (upgrade) | Client-side first. No vector DB for most sites. |
-| AI CKEditor | `tap_form_alter` + AI Assist buttons | Same UI, integrated via existing form system |
-| AI Content (taxonomy suggest, etc.) | Field rules on `tap_item_presave` | Same result, existing tap system |
-| AI Validations | Field rules with `behavior = "validate"` | Reuses existing Form API validation |
-| AI External Moderation | Field rule with `operation = "moderation"` | Just another operation type |
-| ECA workflows | Tap system | Taps ARE the event system |
-| AI Agents + Modeler | Not needed | The tap system + `invoke_plugin` + Gather already provide orchestration |
+| Piece | Notes |
+|---|---|
+| Provider config in site config | No separate module per provider. Config-driven. |
+| Secure key store (env vars / vault) | Built into core, not a dependency |
+| Field rules in `trovato_ai` plugin | Taps and config, not a separate entity type |
+| Field rules with weights | Lower weight runs first, can reference prior fields |
+| `/api/v1/chat` endpoint | One endpoint, not three abstraction layers |
+| `invoke_plugin` calls from chat handler | An existing mechanism, not a separate plugin type |
+| Chat Tile in a Slot | A standard Tile, standard Slot assignment |
+| Pagefind + AI query expansion (default); pgvector + `SemanticSimilarity` Gather op (upgrade) | Client-side first. No vector DB for most sites. |
+| `tap_form_alter` + AI Assist buttons | Same UI, integrated via the existing form system |
+| Field rules on `tap_item_presave` | Uses the existing tap system |
+| Field rules with `behavior = "validate"` | Reuses existing Form API validation |
+| Field rule with `operation = "moderation"` | Just another operation type |
+| Tap system | Taps are the event system; no separate workflow engine is needed |
+| `invoke_plugin` and Gather | Already provide the orchestration a separate agent layer would add |
 
 ---
 
@@ -497,6 +465,4 @@ target_stage = "incoming"  # body changes are high-risk, full editorial pass
 
 ## Related
 
-- [Drupal AI module](https://www.drupal.org/project/ai) -- The inspiration. Stable since October 2025.
-- [Drupal AI Roadmap 2026](https://www.drupal.org/blog/drupals-ai-roadmap-for-2026) -- Eight capabilities planned for 2026.
 - [Search Architecture](search-architecture.md) -- Pagefind + progressive enhancement search design

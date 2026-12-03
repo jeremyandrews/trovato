@@ -108,13 +108,92 @@ stops bulk mail only, so the member can still reset their password.
 `trovato mail suppressed <address>` says whether an address is on the
 suppression list, and why.
 
-The bounce webhook that fills it from the provider arrives in the second part
-of BG18; until then, suppress an address with the command line:
+The provider reports bounces and complaints to Trovato through a signed
+webhook. Mailgun is the one supported today (`docs/design/mail-queue.md` §3
+says why).
 
-```bash
-trovato mail suppress someone@example.com --detail "asked by support ticket 123"
-trovato mail unsuppress someone@example.com
-```
+### Mailgun webhook setup
+
+1. In the Mailgun dashboard, open **Settings → Webhooks** (on older dashboards
+   **Sending → Webhooks**), choose the sending domain, and copy the **HTTP
+   webhook signing key**. Set it on every web server and restart them:
+
+   ```sh
+   MAIL_WEBHOOK_SIGNING_KEY=<the HTTP webhook signing key>
+   ```
+
+   Without it, `POST /mail/webhook/mailgun` answers 404, as it does on a site
+   with no mail configured.
+2. On the same page, add `https://<your site>/mail/webhook/mailgun` to the
+   **Permanent Failure** and **Spam Complaints** events. Other events are
+   acknowledged and ignored, so adding them does no harm.
+3. Press **Test webhook** on the Permanent Failure event. Mailgun shows the
+   answer: 200 means the signature checked. A test event names a message
+   Trovato never sent, so it changes no message but does suppress the test
+   address; remove it afterwards on the suppression page (below).
+
+Every request must carry Mailgun's signature: the hex HMAC-SHA256 of its
+`timestamp` and `token` under the signing key, compared in constant time. A
+timestamp more than five minutes from the server's clock is refused, so keep
+the servers on NTP. A token is remembered in Redis for fifteen minutes, and a
+second request with it changes nothing once the first is recorded; while
+the first is still being recorded the second gets 503 and Mailgun retries.
+
+| Answer | Meaning | Mailgun |
+|---|---|---|
+| 200 | recorded, ignored (another event type), or already recorded | done |
+| 401 | bad signature, or a timestamp outside five minutes | retries; check the key and the clock |
+| 404 | no `MAIL_WEBHOOK_SIGNING_KEY`, or no mail configured | retries |
+| 406 | not a Mailgun event, or no usable recipient | does not retry |
+| 503 | Redis or the database failed, or the same event is still being recorded | retries |
+
+The webhook has its own rate limit bucket, `mail_webhook`, 600 requests a
+minute per client IP (`TROVATO_RATE_LIMIT_MAIL_WEBHOOK` changes it), so a
+burst of bounces after a large send is not refused as form spam.
+
+A permanent failure fails the message it names, by its `Message-ID`
+(`outbox-<id>@<sending domain>`) and only when it was sent to the reported
+address, with "hard bounce: <code> <reason>", and suppresses the address.
+When Mailgun's reason says it did not deliver for a reason of its own
+(`suppress-unsubscribe`, `suppress-complaint`, `old` when it gave up
+retrying, `espblock`), the message fails with "not delivered: <reason>" and
+the address is not suppressed as a bounce (`suppress-complaint` records a
+complaint). A complaint stamps the message, leaves it sent and suppresses
+bulk mail. A hard bounce replaces an earlier complaint on the list;
+nothing replaces a hard bounce or an address added by hand.
+
+## The mail log pages
+
+Under **Reports** in the admin menu:
+
+- **Mail log**, `/admin/reports/mail` (`administer site`): every message on
+  the network, newest first, filtered by status, kind, blog, category and
+  recipient address, with a count per status. A message's page shows its
+  headers, its body (the place of a reset link or code marked, never the
+  secret), its attempts and its last error. **Retry** puts a failed or
+  cancelled message back in the queue with its attempts reset; **Cancel**
+  takes a queued message out. A message whose body retention cleared cannot
+  be retried.
+- **Suppressed addresses**, `/admin/reports/mail/suppressions`
+  (`administer site`, linked from the mail log): the network list, with
+  **Remove** on each address and a form to suppress one by hand.
+- **Blog mail**, `/admin/mail`: a blog owner's view of their own blog's log,
+  without message bodies and without the suppression list. It takes the
+  `view own blog mail` permission and an active membership of the blog the
+  request is for: the blog its host name resolves to
+  (`TENANT_RESOLUTION_METHOD=host`, see
+  [`hosted-tenancy.md`](hosted-tenancy.md)), or the default blog on a single
+  site install. `trovato blog create <name> --owner <user>` makes the owner a
+  member.
+
+  An administrator passes both checks. No sender tags mail with its blog
+  yet, so every message is the default blog's: an owner of the default blog
+  sees the whole network's account mail (recipients, subjects, errors), and
+  every account that existed when the `user_tenant` table was created is
+  already an active member of the default blog. Grant `view own blog mail` to
+  network staff only.
+
+Screenshots: `docs/images/bg18/`.
 
 `suppress` stops all mail to the address from every blog, as a hard bounce
 does; an address already on the list for a complaint (bulk mail only) is

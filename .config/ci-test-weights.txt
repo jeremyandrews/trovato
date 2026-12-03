@@ -6,7 +6,11 @@
 # Source: the median of four warm CI runs at four shards, 46704884985,
 # 46713247133 and 46720291922 on main and 46748047179 on the B396 pull request
 # (2026-12-01), from their test-timings-shard-N artifacts. group_test and
-# group_access_agreement_test, added after them, are from run 46771296832.
+# group_access_agreement_test, added after them, are from run 46771296832;
+# access_agreement_test (B401) is the median of 46896557247, 46902163328
+# and 46902336599, where the drift gate (scripts/ci-time-budgets.sh) found
+# it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
+# drift gate found it unlisted.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -37,6 +41,7 @@
 @shard3 148
 @shard4 220
 
+trovato-kernel::access_agreement_test 33.1
 trovato-kernel::access_administration_pages_test 5.2
 trovato-kernel::access_denied_page_test 3.7
 trovato-kernel::access_rules_test 4.2
@@ -330,6 +335,7 @@ trovato-kernel::webauthn_registration_test 3.9
 trovato-kernel::zero_downtime_test 72.6
 trovato-kernel::zz_file_store_cli_test 11.2
 trovato-kernel::zz_operator_cli_test 76.1
+trovato-kernel::zz_stage_review_test 20.2
 trovato-mcp::mcp_test 2.2
 trovato-search-index::incremental 30.0
 trovato-search-index::name_clash 0.1

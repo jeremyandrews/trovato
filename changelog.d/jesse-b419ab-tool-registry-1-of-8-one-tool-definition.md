@@ -7,7 +7,8 @@ input against the schema (the new `jsonschema` dependency), loads the caller's
 permissions, checks the permission, applies the rate limit and, for an AI
 channel, the token budget, runs the handler, checks the output against its
 schema in debug builds and tests, writes the audit row and emits a tracing span.
-The ten operations the MCP server offered are now registered tools, the MCP
+The operations the MCP server offered (the ten content tools and the four
+stage tools) are now registered tools, the MCP
 server lists and calls them from the registry (with `annotations`,
 `outputSchema` and `structuredContent`), and `GET /api/v1/tools`,
 `GET /api/v1/tools/{name}` and `POST /api/v1/tools/{name}` serve the same

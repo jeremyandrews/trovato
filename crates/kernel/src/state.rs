@@ -161,6 +161,11 @@ struct AppStateInner {
     /// two strings out of a few of them.
     feed_links: Vec<crate::routes::feed::FeedLink>,
 
+    /// Which feed serves which path, settled once at startup from the same
+    /// query set the feed router is built from: what a page with an argument
+    /// may advertise ([`crate::routes::feed::argument_feed_links_in`]).
+    feed_plan: crate::routes::feed::FeedPlan,
+
     /// Search service for full-text search.
     search: Arc<SearchService>,
 
@@ -990,7 +995,9 @@ impl AppState {
 
         // Feed autodiscovery links, from the same query set `main` builds the
         // feed router from.
-        let feed_links = crate::routes::feed::feed_links(&gather.list_queries());
+        let startup_queries = gather.list_queries();
+        let feed_plan = crate::routes::feed::plan_feeds(&startup_queries);
+        let feed_links = crate::routes::feed::feed_links_in(&feed_plan, &startup_queries);
 
         // Load languages early so locale service can pre-load translations
         // and the trans filter is available when theme engine is created.
@@ -1519,6 +1526,7 @@ impl AppState {
                 categories,
                 gather,
                 feed_links,
+                feed_plan,
                 search,
                 sentiment,
                 ai_providers,
@@ -1871,6 +1879,11 @@ impl AppState {
     /// Frozen at startup, so it always matches the registered feed routes.
     pub fn feed_links(&self) -> &[crate::routes::feed::FeedLink] {
         &self.inner.feed_links
+    }
+
+    /// Which feed serves which path, settled at startup.
+    pub fn feed_plan(&self) -> &crate::routes::feed::FeedPlan {
+        &self.inner.feed_plan
     }
 
     /// Get the gather service.

@@ -25,6 +25,9 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato locale import --language <lang> <file.po>` | Import a `.po` file's interface translations into one language. |
 | `trovato cache clear [--kind <kind>]...` | Tell every running server to drop its in-memory caches (all kinds, or the ones named). |
 | `trovato item revision-delete <item> <revision>` | Delete a past revision of an item. |
+| `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
+| `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
+| `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
 | `trovato import <file> [--dry-run]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
@@ -357,6 +360,47 @@ not this item's, or one that does not exist.
 
 Bumps the `Items` cache generation, the same as any other write to an item or
 its revisions, so a running server's cached copy of the item drops.
+
+## `trovato stage`
+
+```
+trovato stage list
+trovato stage review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]
+trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]
+trovato stage discard <stage> <entity>
+trovato stage publishes <stage> [--id <record>]
+```
+
+`<stage>` is a machine name or UUID. Every subcommand calls `StageService`
+as the administrator, like every other command on this page
+(`docs/design/stage-workflow.md`, section 10).
+
+- `list` prints each stage's machine name, id, label and whether it has
+  changes (an item, config, a URL alias, a menu link or a deletion).
+- `review` prints what publishing the stage would change, grouped as items,
+  URL aliases, menu links and deletions (each with the Live aliases and menu
+  links it removes), then each conflict with what Skip keeps and what
+  Overwrite loses, what is held back and why, and the fingerprint. It writes
+  nothing. Every conflict is skipped unless named with `--overwrite`
+  (`type:id`, as the review prints it); `--cancel-on-conflict` plans to
+  publish nothing if there is any conflict. `--json` prints the
+  `StageReview`.
+- `publish` publishes the stage exactly as the review with the same plan
+  showed it: give the `--overwrite` and `--cancel-on-conflict` the review
+  was given. When the stage or Live
+  changed since that review, nothing is written: it prints the new review
+  and exits nonzero. On success it prints the counts and the publish record
+  id.
+- `discard` removes one entry from the stage: `item:<id>` (with the stage's
+  aliases and menu links to it), `url_alias:<id>` or `url_alias:<path>`,
+  `menu_link:<id>`, or `deletion:<type>:<id>`. Live is never touched: a
+  staged menu link that a link not on the stage hangs under is refused.
+- `publishes` lists the stage's publish records, newest first; `--id` prints
+  one in full as JSON. A record outlives its stage: name a deleted stage by
+  its UUID.
+
+Log lines from `trovato stage` go to stderr, so stdout is only the output
+above.
 
 ## `trovato import`
 

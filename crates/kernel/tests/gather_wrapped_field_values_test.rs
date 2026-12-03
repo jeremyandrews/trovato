@@ -81,6 +81,7 @@ fn test_display() -> QueryDisplay {
 
 fn unset_filter(field: &str, operator: FilterOperator) -> QueryFilter {
     QueryFilter {
+        table_alias: None,
         field: field.to_string(),
         operator,
         value: FilterValue::Null(()),
@@ -92,6 +93,7 @@ fn unset_filter(field: &str, operator: FilterOperator) -> QueryFilter {
 
 fn filter(field: &str, operator: FilterOperator, value: FilterValue) -> QueryFilter {
     QueryFilter {
+        table_alias: None,
         field: field.to_string(),
         operator,
         value,
@@ -502,6 +504,7 @@ fn sort_on_a_wrapped_integer_field_orders_numerically() {
                 FilterValue::Null(()),
             )],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "fields.field_weight".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,

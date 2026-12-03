@@ -29,9 +29,14 @@ pub enum ToolError {
     /// The credential's grant does not cover this tool (B419c).
     #[error("outside the credential's scope")]
     OutOfScope,
-    /// The call conflicts with the current state.
+    /// The call conflicts with the current state. `detail` is what the
+    /// caller needs to try again, if anything (a stale stage review carries
+    /// the fresh review).
     #[error("{message}")]
-    Conflict { message: String },
+    Conflict {
+        message: String,
+        detail: Option<serde_json::Value>,
+    },
     /// Too many calls, or the AI budget is spent.
     #[error("rate limit exceeded")]
     RateLimited { retry_after_secs: u64 },
@@ -70,6 +75,14 @@ impl ToolError {
     pub fn forbidden(permission: impl Into<String>) -> Self {
         Self::Forbidden {
             permission: permission.into(),
+        }
+    }
+
+    /// A `Conflict` with a message and what the caller needs to try again.
+    pub fn conflict(message: impl Into<String>, detail: Option<serde_json::Value>) -> Self {
+        Self::Conflict {
+            message: message.into(),
+            detail,
         }
     }
 

@@ -935,7 +935,6 @@ async fn comment_edit_form(
             FormElement::textarea(6)
                 .title("Comment Body")
                 .default_value(values.body.clone())
-                .required()
                 .weight(1),
         )
         .element(
@@ -1287,8 +1286,14 @@ async fn edit_comment_submit(
             None
         }
     };
-    if values.body.trim().is_empty() {
-        errors.push(ValidationError::field("body", "Comment Body is required."));
+    if errors.is_empty()
+        && crate::models::comment::require_subject_or_body(subject.as_deref(), &values.body)
+            .is_err()
+    {
+        errors.push(ValidationError::field(
+            "body",
+            crate::models::comment::NoSubjectOrBody::MESSAGE,
+        ));
     }
     // A status the model does not recognise is a malformed submission, not a new
     // state to store.
@@ -1769,6 +1774,7 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_reports::router())
         .merge(super::admin_timers::router())
         .merge(super::admin_who_can::router())
+        .merge(super::admin_mail::router())
         // Access rules (B108)
         .merge(super::admin_access_rules::router())
         // Text formats (B108)

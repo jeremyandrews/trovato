@@ -22,9 +22,11 @@
     {% endif %}
 
     {% if comments %}
+    {# The indent is the depth class (static/css/base.css, "Comment depth"),
+       capped at depth 6: comment--deep marks a reply deeper than that. #}
     <div class="comments__list">
         {% for comment in comments %}
-        <article class="comment comment--depth-{{ comment.depth }}" id="comment-{{ comment.id }}" style="margin-left: {{ comment.depth * 2 }}rem;">
+        <article class="comment comment--depth-{{ comment.depth }}{% if comment.depth > 6 %} comment--deep{% endif %}" id="comment-{{ comment.id }}">
             <header class="comment__header">
                 <span class="comment__author">{% if comment.author_url %}<a href="{{ comment.author_url }}">{{ comment.author_name }}</a>{% elif comment.author_name %}{{ comment.author_name }}{% else %}{{ t(s="Anonymous") }}{% endif %}</span>
                 <time class="comment__date" datetime="{{ comment.created }}">{{ comment.created | format_date(time=true) }}</time>
@@ -32,9 +34,11 @@
             {% if comment.subject %}
             <h3 class="comment__subject">{{ comment.subject }}</h3>
             {% endif %}
+            {% if comment.body_html %}
             <div class="comment__body">
                 {{ comment.body_html | safe }} {# SAFE: FilterPipeline::for_format_safe output — render_comment_body sanitizes by the comment's text format before it reaches here #}
             </div>
+            {% endif %}
             <footer class="comment__footer">
                 {# Each link is a page of its own, so it works without JavaScript;
                    comment-reply.js turns Reply into the form below instead. #}
@@ -78,7 +82,7 @@
     {% endif %}
 </section>
 
-{# Comment styles live in static/css/theme.css #}
+{# Comment styles live in static/css/base.css #}
 
 <script src="/static/js/comment-reply.js"></script>
 <script src="/static/js/comment-post.js"></script>

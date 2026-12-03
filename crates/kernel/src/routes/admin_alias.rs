@@ -317,7 +317,7 @@ async fn add_alias_submit(
         Err(refusal) => return refusal,
     };
     let (values, mut errors) = read_alias(&posted);
-    crate::services::reserved_path::check_form_field(
+    crate::services::reserved_path::check_alias_form_field(
         state.db(),
         "alias",
         &values.alias,
@@ -391,7 +391,7 @@ async fn edit_alias_submit(
         Err(refusal) => return refusal,
     };
     let (values, mut errors) = read_alias(&posted);
-    crate::services::reserved_path::check_form_field(
+    crate::services::reserved_path::check_alias_form_field(
         state.db(),
         "alias",
         &values.alias,

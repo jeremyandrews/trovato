@@ -135,16 +135,13 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     let comment_mode = check_comment_mode(r.comment_mode.as_deref())?;
 
     let stored = stored_item(run, r.id).await?;
-    if let Some(stored) = &stored
-        && stored.item_type != r.item_type
-    {
-        anyhow::bail!(
-            "item {} is stored as a '{}', not a '{}'",
-            r.id,
-            stored.item_type,
-            r.item_type
-        );
-    }
+    // A record of another type than the stored item's changes its type. The
+    // fields are the new type's: the stored ones belong to the old type, so
+    // none is `previous`, and every value is judged afresh.
+    let type_change = stored
+        .as_ref()
+        .map(|s| s.item_type.as_str())
+        .filter(|from| *from != r.item_type);
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
@@ -152,7 +149,10 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         run,
         &r.item_type,
         &mut fields,
-        stored.as_ref().map(|s| &s.fields),
+        stored
+            .as_ref()
+            .filter(|_| type_change.is_none())
+            .map(|s| &s.fields),
     )
     .await?;
 
@@ -167,6 +167,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         && stored.language == language
         && stored.fields == fields
         && stored.comment_mode == comment_mode
+        && type_change.is_none()
     {
         return Ok(Outcome::Unchanged);
     }
@@ -229,6 +230,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .context("failed to insert the item")?;
     }
 
+    let log_default;
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -240,14 +242,24 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .bind(status)
     .bind(&fields)
     .bind(r.changed)
-    .bind(
-        r.log
-            .as_deref()
-            .or(stored.is_none().then_some("Initial revision")),
-    )
+    .bind(match (&r.log, type_change) {
+        (Some(log), _) => Some(log.as_str()),
+        (None, Some(from)) => {
+            log_default = format!("Type changed from {from} to {}", r.item_type);
+            Some(log_default.as_str())
+        }
+        (None, None) => stored.is_none().then_some("Initial revision"),
+    })
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;
+
+    if let Some(from) = type_change {
+        run.state
+            .items()
+            .change_type_in(&mut run.tx, r.id, from, &r.item_type)
+            .await?;
+    }
 
     sqlx::query(
         "UPDATE item SET current_revision_id = $2, title = $3, author_id = $4, status = $5, \

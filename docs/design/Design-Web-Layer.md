@@ -8,7 +8,7 @@
 
 ### Why Axum
 
-Axum is built on Tokio and Tower. Tower's middleware model maps well to Drupal's request lifecycle (bootstrap → init → route → handler → response). Axum's extractors give us type-safe access to request data. It's the most actively maintained async web framework in Rust.
+Axum is built on Tokio and Tower. Tower's middleware model maps well to a request lifecycle of bootstrap, init, route, handler, then response. Axum's extractors give us type-safe access to request data. It's the most actively maintained async web framework in Rust.
 
 We wrap the entire application in a custom profiling middleware ("Gander") to catch bottlenecks early.
 
@@ -71,7 +71,7 @@ The profiler logs detailed JSON traces for slow requests, including breakdown of
 
 ### Route Setup
 
-Drupal 6 had two kinds of routes: system routes (login, admin pages) and content routes (anything handled by a plugin's `tap_menu`). We replicate this with static routes plus a fallback handler:
+Trovato has two kinds of routes: static routes registered directly in the router, and dynamic routes that a plugin registers through `tap_menu`. System pages (login, admin) and the kernel's own built-in item operations (view, add, edit, revisions) are static routes. A plugin that wants a path pattern outside those built-ins registers it through `tap_menu`, and the fallback handler matches those at request time:
 
 ```rust
 use axum::{Router, routing::{get, post}};
@@ -101,7 +101,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 ### The Dynamic Route Handler
 
-This is the equivalent of Drupal's menu system. When a request doesn't match any static route, we look it up in a registry populated by plugins:
+When a request doesn't match any static route, we look it up in a registry populated by plugins:
 
 ```rust
 use axum::extract::{Path, State};
@@ -148,7 +148,7 @@ async fn dynamic_route_handler(
 
 ### The Menu Registry
 
-In Drupal 6, `tap_menu` returned an array of path patterns mapped to callback functions and access arguments. We store this in memory, rebuilt on cache clear or plugin enable/disable:
+`tap_menu` returns an array of path patterns mapped to callback functions and access arguments. We store this in memory, rebuilt on cache clear or plugin enable/disable:
 
 ```rust
 use std::collections::HashMap;
@@ -244,7 +244,7 @@ Note: Category-aware breadcrumbs (item → term → vocabulary) are content-awar
 
 ### Session Architecture
 
-Drupal 6 stored sessions in a database table. We use Redis instead — sessions are ephemeral and Redis handles TTL expiration natively.
+We store sessions in Redis instead of a database table. Sessions are ephemeral, and Redis handles TTL expiration natively.
 
 ```rust
 use tower_sessions::{SessionManagerLayer, Expiry, cookie::SameSite};
@@ -264,7 +264,7 @@ pub async fn session_layer(redis_url: &str) -> SessionManagerLayer<RedisStore> {
 }
 ```
 
-The session cookie is HttpOnly (no JavaScript access), Secure (HTTPS only), and SameSite=Strict. This eliminates most session hijacking vectors that plagued Drupal 6.
+The session cookie is always HttpOnly, so JavaScript cannot read it. Secure and SameSite are configurable; by default the cookie is Secure (HTTPS only) and SameSite=Strict, which together eliminate most session hijacking vectors, but an operator who relaxes either setting gives up that protection.
 
 ### Stage Awareness
 
@@ -324,7 +324,7 @@ impl User {
 }
 ```
 
-In Drupal 6, User 1 bypasses all permission checks. We replace this magic number with an explicit `is_admin` boolean column. The anonymous (not-logged-in) user is represented by `Uuid::nil()`. The `is_admin` flag is set during initial installation and is useful for setup and disaster recovery.
+Rather than a magic user id that bypasses all permission checks, Trovato uses an explicit `is_admin` boolean column. The anonymous (not-logged-in) user is represented by `Uuid::nil()`. The `is_admin` flag is set during initial installation and is useful for setup and disaster recovery.
 
 ### Authentication Flow
 

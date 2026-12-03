@@ -139,6 +139,7 @@ async fn gather_rows(
         item_type: Some(ITEM_TYPE.to_string()),
         fields,
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),

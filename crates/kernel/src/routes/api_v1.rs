@@ -91,6 +91,7 @@ pub fn kernel_api() -> ApiRoutes {
         .merge(super::admin_queue::api())
         .merge(super::search::api())
         .merge(super::api_search::api())
+        .merge(super::api_stage::api())
         .merge(super::gather::api())
         .merge(super::batch::api())
         .merge(super::api_token::api())

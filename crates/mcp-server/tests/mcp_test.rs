@@ -59,6 +59,10 @@ fn tool_list_includes_all_expected_tools() {
             "category_list",
             "category_list_tags",
             "gather_run",
+            "stage_list",
+            "stage_review",
+            "stage_publish",
+            "stage_discard",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),
@@ -534,6 +538,10 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
                 "item_list",
                 "item_update",
                 "search_query",
+                "stage_discard",
+                "stage_list",
+                "stage_publish",
+                "stage_review",
             ]
         );
         for tool in tools {

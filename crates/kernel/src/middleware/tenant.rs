@@ -205,14 +205,23 @@ pub async fn resolve_tenant(
         TenantResolution::Header => resolve_from_header(&request),
         TenantResolution::Default => TenantContext::default_tenant(),
         TenantResolution::Host => {
-            if is_exempt(request.method(), request.uri().path()) {
-                TenantContext::default_tenant()
+            let (context, network_host) = if is_exempt(request.method(), request.uri().path()) {
+                (TenantContext::default_tenant(), true)
             } else {
                 match resolve_from_host(&state, &request) {
-                    Some(context) => context,
+                    Some(resolved) => resolved,
                     None => return unknown_host(),
                 }
-            }
+            };
+            // Everything the request does from here on reads and writes
+            // this blog's content only (hosted tenancy part 2): the models
+            // read the scope, see `crate::tenant_scope`.
+            let scope = crate::tenant_scope::Scope {
+                tenant: context.id,
+                network_host,
+            };
+            request.extensions_mut().insert(context);
+            return crate::tenant_scope::scope(scope, next.run(request)).await;
         }
     };
 
@@ -237,7 +246,9 @@ fn unknown_host() -> Response {
 /// (always the default tenant, whatever `tenant_domain` says), then the
 /// in-memory directory. `None` means refuse the request, an unresolved host
 /// never falls back to the default tenant.
-fn resolve_from_host(state: &AppState, request: &Request<Body>) -> Option<TenantContext> {
+/// The tenant `request`'s `Host` routes to, and whether that host is the
+/// configured network host.
+fn resolve_from_host(state: &AppState, request: &Request<Body>) -> Option<(TenantContext, bool)> {
     let host = request.headers().get(header::HOST)?.to_str().ok()?;
     // The common case, a `Host` already in normalised form, is looked up as
     // the borrowed header value with no allocation. Anything else (upper
@@ -252,10 +263,13 @@ fn resolve_from_host(state: &AppState, request: &Request<Body>) -> Option<Tenant
     };
 
     if state.runtime().network_host.as_deref() == Some(hostname) {
-        return Some(TenantContext::default_tenant());
+        return Some((TenantContext::default_tenant(), true));
     }
 
-    state.tenant_domains().lookup(hostname)
+    state
+        .tenant_domains()
+        .lookup(hostname)
+        .map(|context| (context, false))
 }
 
 /// `host` with an optional `:port` and one trailing dot removed, when what is

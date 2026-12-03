@@ -714,12 +714,13 @@ async fn content_missing_alt(
                 0
             });
 
-    let rows: Vec<(uuid::Uuid, i32)> = sqlx::query_as(
+    let rows: Vec<(uuid::Uuid, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT item_accessibility.item_id, item_accessibility.images_missing_alt \
          FROM item_accessibility JOIN item ON item.id = item_accessibility.item_id \
-         WHERE item_accessibility.images_missing_alt > 0 \
+         WHERE item_accessibility.images_missing_alt > 0{} \
          ORDER BY item.changed DESC, item.id DESC LIMIT $1",
-    )
+        crate::tenant_scope::sql_filter("item.tenant_id")
+    )))
     .bind(MISSING_ALT_ITEM_ROWS)
     .fetch_all(state.db())
     .await

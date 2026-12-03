@@ -767,20 +767,10 @@ fn truncate_str(s: &str, max_len: usize) -> &str {
 
 /// Load items by a list of IDs in a single query.
 async fn load_items_by_ids(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Item>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let items = sqlx::query_as::<_, Item>(
-        "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
-         promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode \
-         FROM item WHERE id = ANY($1)",
-    )
-    .bind(ids)
-    .fetch_all(pool)
-    .await
-    .context("failed to load items for RAG context")?;
-
-    Ok(items)
+    // The model's batch read, with its blog filter in `host` mode.
+    Item::find_by_ids(pool, ids)
+        .await
+        .context("failed to load items for RAG context")
 }
 
 /// Format an item's JSONB fields as human-readable text for AI context.

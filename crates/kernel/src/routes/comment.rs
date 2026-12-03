@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::content::FilterPipeline;
 use crate::error::AppError;
-use crate::models::comment::{SUBJECT_MAX_CHARS, normalize_subject, subject_too_long};
+use crate::models::comment::{
+    NoSubjectOrBody, SUBJECT_MAX_CHARS, normalize_subject, require_subject_or_body,
+    subject_too_long,
+};
 use crate::models::{Comment, CommentStatus, CreateComment, UpdateComment};
 use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{require_csrf_header, require_login_json, user_context_for};
@@ -25,7 +28,23 @@ const NEW_COMMENT_FORMAT: &str = "filtered_html";
 
 /// Render a comment body to HTML with safe format whitelisting.
 fn render_comment_body(comment: &Comment) -> String {
-    FilterPipeline::for_format(&comment.body_format).process(&comment.body)
+    render_body(&comment.body_format, &comment.body)
+}
+
+/// `body` through `format`, or nothing at all for a blank body: a comment
+/// with only a subject renders no empty paragraph, and the templates leave
+/// out the body's wrapper when this is empty.
+fn render_body(format: &str, body: &str) -> String {
+    if body.trim().is_empty() {
+        String::new()
+    } else {
+        FilterPipeline::for_format(format).process(body)
+    }
+}
+
+/// The 400 a comment with neither a subject nor a body earns on the JSON API.
+fn no_subject_or_body(_: NoSubjectOrBody) -> AppError {
+    AppError::with_status(StatusCode::BAD_REQUEST, NoSubjectOrBody::MESSAGE)
 }
 
 /// Normalize and length-check a submitted subject, or the 400 it earns.
@@ -82,6 +101,9 @@ pub struct AuthorInfo {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCommentRequest {
+    /// Left out, it is the empty string: a comment with a subject needs no
+    /// body ([`require_subject_or_body`]).
+    #[serde(default)]
     pub body: String,
     pub parent_id: Option<Uuid>,
     #[serde(default)]
@@ -224,8 +246,9 @@ fn build_comment_form(
                 .default_value(values.subject)
                 .weight(0),
         );
+    // Not required: a subject alone is a comment too
+    // ([`require_subject_or_body`], checked on submit).
     let body = FormElement::textarea(if inline { 4 } else { 8 })
-        .required()
         .default_value(values.body)
         .weight(1);
     // Preview posts the form like the other button; `create_comment` sees
@@ -412,10 +435,24 @@ async fn create_comment(
     let checked = match &posted {
         Some(posted) => {
             let viewer = crate::routes::item::get_user_context(&session, &state).await;
+            // The comment needs a subject or a body; said on the form, beside
+            // whatever else the pipeline finds. A subject over its limit is
+            // reported by `create_comment_inner`, as before.
+            let rule = match validate_subject(submission.subject.as_deref()) {
+                Ok(subject)
+                    if require_subject_or_body(subject.as_deref(), &submission.body).is_err() =>
+                {
+                    vec![crate::form::ValidationError::field(
+                        "body",
+                        NoSubjectOrBody::MESSAGE,
+                    )]
+                }
+                _ => Vec::new(),
+            };
             let checked = match legacy_csrf_token(posted) {
                 // A pre-B83 form: no build id, so no saved state to recall.
                 Some(token) if posted.get(FORM_BUILD_ID_FIELD).is_none() => {
-                    check_legacy_form(&state, &session, &viewer, posted, token).await
+                    check_legacy_form(&state, &session, &viewer, posted, token, rule).await
                 }
                 // `_csrf` beside a build id: the pipeline's own check, the
                 // token renamed, so the saved state (its form id, its owner,
@@ -432,7 +469,7 @@ async fn create_comment(
                         &viewer,
                         &aliased,
                         "comment_form",
-                        Vec::new(),
+                        rule,
                     )
                     .await
                 }
@@ -443,7 +480,7 @@ async fn create_comment(
                         &viewer,
                         posted,
                         "comment_form",
-                        Vec::new(),
+                        rule,
                     )
                     .await
                 }
@@ -586,6 +623,7 @@ async fn check_legacy_form(
     viewer: &crate::tap::UserContext,
     posted: &crate::content::submission::PostedForm,
     token: &str,
+    mut errors: Vec<crate::form::ValidationError>,
 ) -> Result<
     crate::form::FormState,
     Result<Vec<crate::form::ValidationError>, axum::response::Response>,
@@ -604,14 +642,16 @@ async fn check_legacy_form(
     let mut form_state = crate::form::FormState::new(form.form_id.clone(), "");
     form_state.user_id = Some(viewer.id);
     form_state.rendered_fields = form.rendered_inputs();
-    let errors = state
-        .forms()
-        .validate_values(
-            &form_state,
-            crate::form::posted_values(posted, &form_state.rendered_fields),
-            &super::item_form::tap_state(state, viewer),
-        )
-        .await;
+    errors.extend(
+        state
+            .forms()
+            .validate_values(
+                &form_state,
+                crate::form::posted_values(posted, &form_state.rendered_fields),
+                &super::item_form::tap_state(state, viewer),
+            )
+            .await,
+    );
     if errors.is_empty() {
         Ok(form_state)
     } else {
@@ -641,7 +681,7 @@ async fn preview_page(
                 "author_name": viewer.name(),
                 "created": chrono::Utc::now().timestamp(),
                 "subject": subject,
-                "body_html": FilterPipeline::for_format(NEW_COMMENT_FORMAT).process(&submission.body),
+                "body_html": render_body(NEW_COMMENT_FORMAT, &submission.body),
             })),
             Vec::new(),
         ),
@@ -753,15 +793,8 @@ async fn create_comment_inner(
         }
     }
 
-    // Validate body
-    if request.body.trim().is_empty() {
-        return Err(AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Comment body cannot be empty",
-        ));
-    }
-
     let subject = validate_subject(request.subject.as_deref())?;
+    require_subject_or_body(subject.as_deref(), &request.body).map_err(no_subject_or_body)?;
 
     // Build UserContext with real permissions for access check
     // One loader, one context shape: the same one every read handler in this
@@ -1003,16 +1036,6 @@ async fn update_comment(
         ));
     }
 
-    // Validate body if provided
-    if let Some(ref body) = request.body
-        && body.trim().is_empty()
-    {
-        return Err(AppError::with_status(
-            StatusCode::BAD_REQUEST,
-            "Comment body cannot be empty",
-        ));
-    }
-
     // `request.subject` is `None` when the JSON carried no `subject` key at
     // all (leave it alone); `Some(raw)` is validated and becomes the new
     // value, including `Some(None)` when `raw` was empty (clear it).
@@ -1020,6 +1043,16 @@ async fn update_comment(
         None => None,
         Some(raw) => Some(validate_subject(Some(raw))?),
     };
+
+    // The comment as it would be saved, the stored value standing in for a
+    // key the request left out, still needs a subject or a body.
+    require_subject_or_body(
+        subject
+            .as_ref()
+            .map_or(existing.subject.as_deref(), Option::as_deref),
+        request.body.as_deref().unwrap_or(&existing.body),
+    )
+    .map_err(no_subject_or_body)?;
 
     let input = UpdateComment {
         body: request.body,
@@ -1033,6 +1066,11 @@ async fn update_comment(
         .update(id, input, &user_ctx)
         .await
         .map_err(|e| {
+            // Another edit, saved since the check above, emptied the field
+            // this one leaves out: the model refuses what would be stored.
+            if let Some(refusal) = e.downcast_ref::<NoSubjectOrBody>() {
+                return no_subject_or_body(*refusal);
+            }
             tracing::error!(error = %e, "failed to update comment");
             AppError::with_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1698,7 +1736,6 @@ fn build_edit_form(
             "body",
             FormElement::textarea(8)
                 .title("Comment")
-                .required()
                 .default_value(body)
                 .weight(1),
         )
@@ -1828,16 +1865,19 @@ async fn edit_submit(
     // partial change, so an empty subject clears it.
     let subject_field = posted.get("subject").unwrap_or_default().to_string();
     let mut errors = Vec::new();
-    if body.trim().is_empty() {
-        errors.push(crate::form::ValidationError::form(
-            "Comment body cannot be empty.",
-        ));
-    }
     let subject = validate_subject(Some(&subject_field));
-    if subject.is_err() {
-        errors.push(crate::form::ValidationError::form(format!(
+    match &subject {
+        Ok(subject) => {
+            if require_subject_or_body(subject.as_deref(), &body).is_err() {
+                errors.push(crate::form::ValidationError::field(
+                    "body",
+                    NoSubjectOrBody::MESSAGE,
+                ));
+            }
+        }
+        Err(_) => errors.push(crate::form::ValidationError::form(format!(
             "Subject cannot exceed {SUBJECT_MAX_CHARS} characters."
-        )));
+        ))),
     }
     let form_state = match super::admin_form::check_as(
         &state,
@@ -2148,6 +2188,26 @@ pub(crate) async fn comment_mail_context(
     })
 }
 
+/// What the notification quotes of `comment`: its body, at most 500 bytes,
+/// or its subject when it has no body, so a subject only comment is not
+/// quoted as an empty block. Walks back to a char boundary: a multi-byte
+/// character straddling byte 500 would panic a bare slice.
+fn mail_preview(comment: &Comment) -> &str {
+    let text = if comment.body.trim().is_empty() {
+        comment.subject.as_deref().unwrap_or_default()
+    } else {
+        comment.body.as_str()
+    };
+    if text.len() <= 500 {
+        return text;
+    }
+    let mut end = 500;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The notification mailing the content author that `comment` has just become
 /// visible, or `None` when [`should_notify_on_publish`] says it has not.
 /// `previous` is the status before the change, `None` for a new comment.
@@ -2178,18 +2238,7 @@ pub(crate) fn comment_notification(
         .map(str::to_string)
         .unwrap_or_else(|| format!("New comment on \"{}\" at {}", ctx.item_title, ctx.site_name));
 
-    // Truncate comment preview for email. Walks back to a char boundary: a
-    // multi-byte character straddling byte 500 would panic a bare slice.
-    let comment_text = comment.body.as_str();
-    let preview: &str = if comment_text.len() > 500 {
-        let mut end = 500;
-        while end > 0 && !comment_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &comment_text[..end]
-    } else {
-        comment_text
-    };
+    let preview = mail_preview(comment);
 
     let mut context = tera::Context::new();
     context.insert("site_name", &ctx.site_name);
@@ -2458,6 +2507,46 @@ mod tests {
             submission.posted.as_ref().and_then(|p| p.get("_token")),
             None
         );
+    }
+
+    fn mailed(subject: Option<&str>, body: &str) -> Comment {
+        Comment {
+            id: Uuid::nil(),
+            item_id: Uuid::nil(),
+            parent_id: None,
+            author_id: commenter(),
+            subject: subject.map(str::to_string),
+            body: body.to_string(),
+            body_format: NEW_COMMENT_FORMAT.to_string(),
+            status: PUBLISHED,
+            created: 0,
+            changed: 0,
+            depth: 0,
+        }
+    }
+
+    /// The notice quotes the body, or the subject of a comment that has only
+    /// a subject, never an empty block.
+    #[test]
+    fn the_notice_quotes_the_body_or_else_the_subject() {
+        assert_eq!(
+            mail_preview(&mailed(Some("Hello"), "<p>Body</p>")),
+            "<p>Body</p>"
+        );
+        assert_eq!(mail_preview(&mailed(Some("Hello"), "")), "Hello");
+        assert_eq!(mail_preview(&mailed(Some("Hello"), "  ")), "Hello");
+        assert_eq!(mail_preview(&mailed(None, "Body")), "Body");
+        let long = "é".repeat(300);
+        assert_eq!(mail_preview(&mailed(None, &long)).len(), 500);
+    }
+
+    /// A blank body renders as nothing, so the templates print no empty
+    /// body wrapper for a comment with only a subject.
+    #[test]
+    fn a_blank_body_renders_as_nothing() {
+        assert_eq!(render_body(NEW_COMMENT_FORMAT, ""), "");
+        assert_eq!(render_body(NEW_COMMENT_FORMAT, " \n "), "");
+        assert!(render_body(NEW_COMMENT_FORMAT, "Text").contains("Text"));
     }
 
     /// The behaviour the defect was about: a comment created into the review

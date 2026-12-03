@@ -1,0 +1,536 @@
+# B429 transcript: a running kernel (trovato serve on 127.0.0.1:34429, pid 21361) over a database seeded with stage 'spring' holding a new page with an alias and menu link, a copy of 'About us' that Anna edited on Live after it was staged (live_modified), a copy of 'Pricing' that stage 'autumn' also has (cross_stage), an alias to a page only on 'autumn' (missing_target), and a deletion of 'Old offer', which has a Live alias and menu link.
+
+$ curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:34429/health/live
+200
+
+$ curl -s -w ' %{http_code}' http://127.0.0.1:34429/api/v1/stages/spring/review   (no session: refused)
+{"code":"unauthorized","message":"Authentication required","request_id":"01a23a01-78b8-7261-bdb9-610d63d5b959"} 401
+
+$ trovato stage list
+live  0193a5a0-0000-7000-8000-000000000001  (Live, live)
+spring  00000000-0000-7000-8000-00000000b001  (Spring launch, has changes)
+autumn  00000000-0000-7000-8000-00000000b002  (Autumn refresh, has changes)
+[exit 0]
+
+$ trovato stage review spring
+Stage Spring launch (spring)
+1 new, 2 changed, 1 deleted items; 2 aliases; 1 menu links; 3 conflicts; 3 held back; 6 writes.
+
+Items:
+  Deleted  “Old offer”  deletion:item:00000000-0000-7000-8000-0000000c0003  by ben at 2026-12-02 03:45 UTC
+  New      “Spring sale”  item:00000000-0000-7000-8000-0000000d0001  by ben at 2026-11-30 03:45 UTC
+  Changed  “About us (spring)”  item:00000000-0000-7000-8000-0000000d0002  by ben at 2026-11-30 03:45 UTC (held back)
+  Changed  “Pricing (spring)”  item:00000000-0000-7000-8000-0000000d0003  by ben at 2026-11-30 03:45 UTC (held back)
+
+URL aliases:
+  /lookbook (en) -> /item/00000000-0000-7000-8000-0000000e0002  url_alias:00000000-0000-7000-8000-0000000f0002 (held back)
+  /spring-sale (en) -> /item/00000000-0000-7000-8000-0000000d0001  url_alias:00000000-0000-7000-8000-0000000f0001
+
+Menu links:
+  “Spring sale” in main -> /spring-sale  menu_link:00000000-0000-7000-8000-0000000f1001
+
+Deletions:
+  item Old offer  deletion:item:00000000-0000-7000-8000-0000000c0003  by ben at 2026-12-02 03:45 UTC
+    also removes Live alias /old-offer -> /item/00000000-0000-7000-8000-0000000c0003
+    also removes Live menu link “Old offer” -> /old-offer
+
+Conflicts:
+  [live_modified] About us (spring)  item:00000000-0000-7000-8000-0000000d0002  (chosen: skip)
+    Skip keeps the Live version of “About us (spring)” and leaves the staged copy on this stage.
+    Overwrite replaces the Live edit anna made on 1 December.
+  [cross_stage] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    also changed in Autumn refresh
+    Skip leaves “Pricing (spring)” on Live as it is and keeps this copy on this stage.
+    Overwrite publishes this copy; Autumn refresh also has a copy, and if it publishes later, its copy replaces this one.
+  [missing_target] URL alias: /lookbook  url_alias:/lookbook  (chosen: skip)
+    It stays on this stage either way: /item/00000000-0000-7000-8000-0000000e0002 will not be on Live after this publish.
+    Overwrite cannot publish it either: Live would get a link to /item/00000000-0000-7000-8000-0000000e0002, which is not there.
+
+Held back:
+  item:00000000-0000-7000-8000-0000000d0002  “About us (spring)” is skipped: it stays on this stage.
+  item:00000000-0000-7000-8000-0000000d0003  “Pricing (spring)” is skipped: it stays on this stage.
+  url_alias:00000000-0000-7000-8000-0000000f0002  /lookbook points at /item/00000000-0000-7000-8000-0000000e0002, which will not be on Live.
+
+Fingerprint: 719bcda5d96c863c5f95da1286c0aa048a6d452a7269976c49a4c16b8d0c4f99
+[exit 0]
+
+$ trovato stage review spring --json
+{
+  "stage_id": "00000000-0000-7000-8000-00000000b001",
+  "stage_label": "Spring launch",
+  "stage_machine_name": "spring",
+  "resolution": {
+    "per_entity": {}
+  },
+  "items": [
+    {
+      "key": "deletion:item:00000000-0000-7000-8000-0000000c0003",
+      "id": "00000000-0000-7000-8000-0000000c0003",
+      "change": "deleted",
+      "title": "Old offer",
+      "staged_by": "ben",
+      "staged_at": 1796183101,
+      "live_item_id": "00000000-0000-7000-8000-0000000c0003",
+      "live_revision_id": "00000000-0000-7000-9000-0000000c0003",
+      "outcome": "publishes"
+    },
+    {
+      "key": "item:00000000-0000-7000-8000-0000000d0001",
+      "id": "00000000-0000-7000-8000-0000000d0001",
+      "change": "new",
+      "title": "Spring sale",
+      "staged_by": "ben",
+      "staged_at": 1796010301,
+      "live_item_id": null,
+      "live_revision_id": null,
+      "outcome": "publishes"
+    },
+    {
+      "key": "item:00000000-0000-7000-8000-0000000d0002",
+      "id": "00000000-0000-7000-8000-0000000d0002",
+      "change": "changed",
+      "title": "About us (spring)",
+      "staged_by": "ben",
+      "staged_at": 1796010301,
+      "live_item_id": "00000000-0000-7000-8000-0000000c0001",
+      "live_revision_id": "00000000-0000-7000-9000-0000000c1001",
+      "outcome": "held_back"
+    },
+    {
+      "key": "item:00000000-0000-7000-8000-0000000d0003",
+      "id": "00000000-0000-7000-8000-0000000d0003",
+      "change": "changed",
+      "title": "Pricing (spring)",
+      "staged_by": "ben",
+      "staged_at": 1796010301,
+      "live_item_id": "00000000-0000-7000-8000-0000000c0002",
+      "live_revision_id": "00000000-0000-7000-9000-0000000c0002",
+      "outcome": "held_back"
+    }
+  ],
+  "aliases": [
+    {
+      "key": "url_alias:00000000-0000-7000-8000-0000000f0002",
+      "id": "00000000-0000-7000-8000-0000000f0002",
+      "alias": "/lookbook",
+      "language": "en",
+      "source": "/item/00000000-0000-7000-8000-0000000e0002",
+      "outcome": "held_back"
+    },
+    {
+      "key": "url_alias:00000000-0000-7000-8000-0000000f0001",
+      "id": "00000000-0000-7000-8000-0000000f0001",
+      "alias": "/spring-sale",
+      "language": "en",
+      "source": "/item/00000000-0000-7000-8000-0000000d0001",
+      "outcome": "publishes"
+    }
+  ],
+  "menu_links": [
+    {
+      "key": "menu_link:00000000-0000-7000-8000-0000000f1001",
+      "id": "00000000-0000-7000-8000-0000000f1001",
+      "title": "Spring sale",
+      "menu": "main",
+      "path": "/spring-sale",
+      "outcome": "publishes"
+    }
+  ],
+  "deletions": [
+    {
+      "key": "deletion:item:00000000-0000-7000-8000-0000000c0003",
+      "entity_type": "item",
+      "entity_id": "00000000-0000-7000-8000-0000000c0003",
+      "label": "Old offer",
+      "deleted_at": 1796183101,
+      "deleted_by": "ben",
+      "takes_with_aliases": [
+        {
+          "id": "00000000-0000-7000-8000-0000000f0003",
+          "path": "/old-offer",
+          "detail": "/item/00000000-0000-7000-8000-0000000c0003"
+        }
+      ],
+      "takes_with_menu_links": [
+        {
+          "id": "00000000-0000-7000-8000-0000000f1002",
+          "path": "/old-offer",
+          "detail": "Old offer"
+        }
+      ],
+      "outcome": "publishes"
+    }
+  ],
+  "conflicts": [
+    {
+      "code": "live_modified",
+      "entity_key": "item:00000000-0000-7000-8000-0000000d0002",
+      "entity_type": "item",
+      "entity_id": "00000000-0000-7000-8000-0000000d0002",
+      "label": "About us (spring)",
+      "other_stage": null,
+      "live_changed_at": 1796126400,
+      "live_changed_by": "anna",
+      "staged_at": 1796010301,
+      "target": null,
+      "choice": "skip",
+      "skip_keeps": "Skip keeps the Live version of “About us (spring)” and leaves the staged copy on this stage.",
+      "overwrite_loses": "Overwrite replaces the Live edit anna made on 1 December."
+    },
+    {
+      "code": "cross_stage",
+      "entity_key": "item:00000000-0000-7000-8000-0000000d0003",
+      "entity_type": "item",
+      "entity_id": "00000000-0000-7000-8000-0000000d0003",
+      "label": "Pricing (spring)",
+      "other_stage": "Autumn refresh",
+      "live_changed_at": null,
+      "live_changed_by": null,
+      "staged_at": null,
+      "target": null,
+      "choice": "skip",
+      "skip_keeps": "Skip leaves “Pricing (spring)” on Live as it is and keeps this copy on this stage.",
+      "overwrite_loses": "Overwrite publishes this copy; Autumn refresh also has a copy, and if it publishes later, its copy replaces this one."
+    },
+    {
+      "code": "missing_target",
+      "entity_key": "url_alias:/lookbook",
+      "entity_type": "url_alias",
+      "entity_id": "/lookbook",
+      "label": "URL alias: /lookbook",
+      "other_stage": null,
+      "live_changed_at": null,
+      "live_changed_by": null,
+      "staged_at": null,
+      "target": "/item/00000000-0000-7000-8000-0000000e0002",
+      "choice": "skip",
+      "skip_keeps": "It stays on this stage either way: /item/00000000-0000-7000-8000-0000000e0002 will not be on Live after this publish.",
+      "overwrite_loses": "Overwrite cannot publish it either: Live would get a link to /item/00000000-0000-7000-8000-0000000e0002, which is not there."
+    }
+  ],
+  "held_back": [
+    {
+      "key": "item:00000000-0000-7000-8000-0000000d0002",
+      "kind": "item",
+      "label": "About us (spring)",
+      "reason": "skipped",
+      "detail": "“About us (spring)” is skipped: it stays on this stage."
+    },
+    {
+      "key": "item:00000000-0000-7000-8000-0000000d0003",
+      "kind": "item",
+      "label": "Pricing (spring)",
+      "reason": "skipped",
+      "detail": "“Pricing (spring)” is skipped: it stays on this stage."
+    },
+    {
+      "key": "url_alias:00000000-0000-7000-8000-0000000f0002",
+      "kind": "url_alias",
+      "label": "/lookbook",
+      "reason": "missing_target",
+      "detail": "/lookbook points at /item/00000000-0000-7000-8000-0000000e0002, which will not be on Live."
+    }
+  ],
+  "counts": {
+    "items_new": 1,
+    "items_changed": 2,
+    "items_deleted": 1,
+    "aliases": 2,
+    "menu_links": 1,
+    "deletions": 1,
+    "conflicts": 3,
+    "held_back": 3,
+    "steps": 6
+  },
+  "fingerprint": "719bcda5d96c863c5f95da1286c0aa048a6d452a7269976c49a4c16b8d0c4f99"
+}
+[exit 0]
+
+# An editor changes Live after that review: Ben saves a new revision of 'Pricing'.
+
+$ psql -c "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) VALUES ('00000000-0000-7000-9000-0000000c2002','00000000-0000-7000-8000-0000000c0002','00000000-0000-7000-8000-00000000a002','Pricing',1,'{}',extract(epoch from now())::bigint); UPDATE item SET current_revision_id='00000000-0000-7000-9000-0000000c2002', changed=extract(epoch from now())::bigint WHERE id='00000000-0000-7000-8000-0000000c0002';"
+
+# Publishing with the fingerprint of the review before that edit is refused as stale: nothing is written, the new review is printed, exit nonzero.
+
+$ trovato stage publish spring --fingerprint 719bcda5d96c863c5f95da1286c0aa048a6d452a7269976c49a4c16b8d0c4f99
+Stage Spring launch (spring)
+1 new, 2 changed, 1 deleted items; 2 aliases; 1 menu links; 4 conflicts; 3 held back; 6 writes.
+
+Items:
+  Deleted  “Old offer”  deletion:item:00000000-0000-7000-8000-0000000c0003  by ben at 2026-12-02 03:45 UTC
+  New      “Spring sale”  item:00000000-0000-7000-8000-0000000d0001  by ben at 2026-11-30 03:45 UTC
+  Changed  “About us (spring)”  item:00000000-0000-7000-8000-0000000d0002  by ben at 2026-11-30 03:45 UTC (held back)
+  Changed  “Pricing (spring)”  item:00000000-0000-7000-8000-0000000d0003  by ben at 2026-11-30 03:45 UTC (held back)
+
+URL aliases:
+  /lookbook (en) -> /item/00000000-0000-7000-8000-0000000e0002  url_alias:00000000-0000-7000-8000-0000000f0002 (held back)
+  /spring-sale (en) -> /item/00000000-0000-7000-8000-0000000d0001  url_alias:00000000-0000-7000-8000-0000000f0001
+
+Menu links:
+  “Spring sale” in main -> /spring-sale  menu_link:00000000-0000-7000-8000-0000000f1001
+
+Deletions:
+  item Old offer  deletion:item:00000000-0000-7000-8000-0000000c0003  by ben at 2026-12-02 03:45 UTC
+    also removes Live alias /old-offer -> /item/00000000-0000-7000-8000-0000000c0003
+    also removes Live menu link “Old offer” -> /old-offer
+
+Conflicts:
+  [live_modified] About us (spring)  item:00000000-0000-7000-8000-0000000d0002  (chosen: skip)
+    Skip keeps the Live version of “About us (spring)” and leaves the staged copy on this stage.
+    Overwrite replaces the Live edit anna made on 1 December.
+  [cross_stage] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    also changed in Autumn refresh
+    Skip leaves “Pricing (spring)” on Live as it is and keeps this copy on this stage.
+    Overwrite publishes this copy; Autumn refresh also has a copy, and if it publishes later, its copy replaces this one.
+  [live_modified] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    Skip keeps the Live version of “Pricing (spring)” and leaves the staged copy on this stage.
+    Overwrite replaces the Live edit ben made on 3 December.
+  [missing_target] URL alias: /lookbook  url_alias:/lookbook  (chosen: skip)
+    It stays on this stage either way: /item/00000000-0000-7000-8000-0000000e0002 will not be on Live after this publish.
+    Overwrite cannot publish it either: Live would get a link to /item/00000000-0000-7000-8000-0000000e0002, which is not there.
+
+Held back:
+  item:00000000-0000-7000-8000-0000000d0002  “About us (spring)” is skipped: it stays on this stage.
+  item:00000000-0000-7000-8000-0000000d0003  “Pricing (spring)” is skipped: it stays on this stage.
+  url_alias:00000000-0000-7000-8000-0000000f0002  /lookbook points at /item/00000000-0000-7000-8000-0000000e0002, which will not be on Live.
+
+Fingerprint: ff069ae1ea6ef837ef72ec8c0f7c0f3ba5ac445ef6e8bc029505a52a46bc7a2c
+Error: the stage or Live changed since that review; nothing was published. Read the review above and publish with --fingerprint ff069ae1ea6ef837ef72ec8c0f7c0f3ba5ac445ef6e8bc029505a52a46bc7a2c
+[exit 1]
+
+$ psql -c "SELECT stage_id, title FROM item WHERE title LIKE '%spring%' OR title = 'Spring sale' ORDER BY title"   (still on spring)
+               stage_id               |       title       
+--------------------------------------+-------------------
+ 00000000-0000-7000-8000-00000000b001 | About us (spring)
+ 00000000-0000-7000-8000-00000000b001 | Pricing (spring)
+ 00000000-0000-7000-8000-00000000b001 | Spring sale
+(3 rows)
+
+
+# Review again choosing Overwrite for the 'About us' copy; every other conflict is skipped.
+
+$ trovato stage review spring --overwrite item:00000000-0000-7000-8000-0000000d0002
+Stage Spring launch (spring)
+1 new, 2 changed, 1 deleted items; 2 aliases; 1 menu links; 4 conflicts; 2 held back; 7 writes.
+
+Items:
+  Deleted  “Old offer”  deletion:item:00000000-0000-7000-8000-0000000c0003  by ben at 2026-12-02 03:45 UTC
+  New      “Spring sale”  item:00000000-0000-7000-8000-0000000d0001  by ben at 2026-11-30 03:45 UTC
+  Changed  “About us (spring)”  item:00000000-0000-7000-8000-0000000d0002  by ben at 2026-11-30 03:45 UTC
+  Changed  “Pricing (spring)”  item:00000000-0000-7000-8000-0000000d0003  by ben at 2026-11-30 03:45 UTC (held back)
+
+URL aliases:
+  /lookbook (en) -> /item/00000000-0000-7000-8000-0000000e0002  url_alias:00000000-0000-7000-8000-0000000f0002 (held back)
+  /spring-sale (en) -> /item/00000000-0000-7000-8000-0000000d0001  url_alias:00000000-0000-7000-8000-0000000f0001
+
+Menu links:
+  “Spring sale” in main -> /spring-sale  menu_link:00000000-0000-7000-8000-0000000f1001
+
+Deletions:
+  item Old offer  deletion:item:00000000-0000-7000-8000-0000000c0003  by ben at 2026-12-02 03:45 UTC
+    also removes Live alias /old-offer -> /item/00000000-0000-7000-8000-0000000c0003
+    also removes Live menu link “Old offer” -> /old-offer
+
+Conflicts:
+  [live_modified] About us (spring)  item:00000000-0000-7000-8000-0000000d0002  (chosen: overwrite)
+    Skip keeps the Live version of “About us (spring)” and leaves the staged copy on this stage.
+    Overwrite replaces the Live edit anna made on 1 December.
+  [cross_stage] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    also changed in Autumn refresh
+    Skip leaves “Pricing (spring)” on Live as it is and keeps this copy on this stage.
+    Overwrite publishes this copy; Autumn refresh also has a copy, and if it publishes later, its copy replaces this one.
+  [live_modified] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    Skip keeps the Live version of “Pricing (spring)” and leaves the staged copy on this stage.
+    Overwrite replaces the Live edit ben made on 3 December.
+  [missing_target] URL alias: /lookbook  url_alias:/lookbook  (chosen: skip)
+    It stays on this stage either way: /item/00000000-0000-7000-8000-0000000e0002 will not be on Live after this publish.
+    Overwrite cannot publish it either: Live would get a link to /item/00000000-0000-7000-8000-0000000e0002, which is not there.
+
+Held back:
+  item:00000000-0000-7000-8000-0000000d0003  “Pricing (spring)” is skipped: it stays on this stage.
+  url_alias:00000000-0000-7000-8000-0000000f0002  /lookbook points at /item/00000000-0000-7000-8000-0000000e0002, which will not be on Live.
+
+Fingerprint: 1da073ff4837f09f1ad5f3ea2c0d6d2d98a3f44be411a48986f60a2516a584e6
+[exit 0]
+
+$ trovato stage publish spring --fingerprint 1da073ff4837f09f1ad5f3ea2c0d6d2d98a3f44be411a48986f60a2516a584e6 --overwrite item:00000000-0000-7000-8000-0000000d0002
+Published 'spring': 2 items published, 1 deleted, 2 aliases and menu links. Record 01a23a01-8824-7611-b822-e599d4a94497.
+[exit 0]
+
+$ psql -c "SELECT s.machine_name AS stage, i.title FROM item i JOIN stage_config s ON s.tag_id = i.stage_id ORDER BY 1, 2"
+ stage  |       title       
+--------+-------------------
+ autumn | Autumn lookbook
+ autumn | Pricing (autumn)
+ live   | About us
+ live   | About us (spring)
+ live   | Pricing
+ live   | Spring sale
+ spring | Pricing (spring)
+(7 rows)
+
+
+$ psql -c "SELECT alias, stage_id FROM url_alias ORDER BY alias"   (/old-offer went with its item; /lookbook held on spring)
+    alias     |               stage_id               
+--------------+--------------------------------------
+ /lookbook    | 00000000-0000-7000-8000-00000000b001
+ /spring-sale | 0193a5a0-0000-7000-8000-000000000001
+(2 rows)
+
+
+# The publish record, read back.
+
+$ trovato stage publishes spring
+01a23a01-8824-7611-b822-e599d4a94497  started 1796269508  2 published, 1 deleted, 2 dependents, 4 conflicts (2 skipped)
+[exit 0]
+
+$ trovato stage publishes spring --id 01a23a01-8824-7611-b822-e599d4a94497
+{
+  "id": "01a23a01-8824-7611-b822-e599d4a94497",
+  "stage_id": "00000000-0000-7000-8000-00000000b001",
+  "stage_label": "Spring launch",
+  "user_id": null,
+  "started": 1796269508,
+  "finished": 1796269508,
+  "fingerprint": "1da073ff4837f09f1ad5f3ea2c0d6d2d98a3f44be411a48986f60a2516a584e6",
+  "resolution": {
+    "per_entity": {
+      "item:00000000-0000-7000-8000-0000000d0002": "overwrite"
+    }
+  },
+  "plan": {
+    "conflicts": [
+      {
+        "conflict_type": {
+          "kind": "cross_stage",
+          "other_stages": [
+            "00000000-0000-7000-8000-00000000b002"
+          ]
+        },
+        "entity_id": "00000000-0000-7000-8000-0000000d0003",
+        "entity_type": "item",
+        "label": "Pricing (spring)"
+      },
+      {
+        "conflict_type": {
+          "kind": "live_modified",
+          "live_changed": 1796126400,
+          "staged_at": 1796010301
+        },
+        "entity_id": "00000000-0000-7000-8000-0000000d0002",
+        "entity_type": "item",
+        "label": "About us (spring)"
+      },
+      {
+        "conflict_type": {
+          "kind": "live_modified",
+          "live_changed": 1796269506,
+          "staged_at": 1796010301
+        },
+        "entity_id": "00000000-0000-7000-8000-0000000d0003",
+        "entity_type": "item",
+        "label": "Pricing (spring)"
+      },
+      {
+        "conflict_type": {
+          "kind": "missing_target",
+          "target": "/item/00000000-0000-7000-8000-0000000e0002"
+        },
+        "entity_id": "/lookbook",
+        "entity_type": "url_alias",
+        "label": null
+      }
+    ],
+    "outcome": "writes",
+    "steps": [
+      {
+        "id": "00000000-0000-7000-8000-0000000d0001",
+        "step": "move_item"
+      },
+      {
+        "id": "00000000-0000-7000-8000-0000000d0002",
+        "step": "move_item"
+      },
+      {
+        "id": "00000000-0000-7000-8000-0000000c0003",
+        "step": "delete_item"
+      },
+      {
+        "id": "00000000-0000-7000-8000-0000000f0003",
+        "step": "delete_alias"
+      },
+      {
+        "id": "00000000-0000-7000-8000-0000000f1002",
+        "step": "delete_menu_link"
+      },
+      {
+        "id": "00000000-0000-7000-8000-0000000f0001",
+        "step": "move_alias"
+      },
+      {
+        "id": "00000000-0000-7000-8000-0000000f1001",
+        "step": "move_menu_link"
+      }
+    ]
+  },
+  "counts": {
+    "items_published": 2,
+    "items_deleted": 1,
+    "dependents_published": 2,
+    "conflicts": 4,
+    "skipped": 2
+  },
+  "items": [
+    {
+      "item_id": "00000000-0000-7000-8000-0000000d0001",
+      "title": "Spring sale",
+      "change": "new",
+      "live_revision_before": null,
+      "live_revision_after": "00000000-0000-7000-9000-0000000d0001"
+    },
+    {
+      "item_id": "00000000-0000-7000-8000-0000000d0002",
+      "title": "About us (spring)",
+      "change": "changed",
+      "live_revision_before": "00000000-0000-7000-9000-0000000c1001",
+      "live_revision_after": "00000000-0000-7000-9000-0000000d0002"
+    },
+    {
+      "item_id": "00000000-0000-7000-8000-0000000c0003",
+      "title": "Old offer",
+      "change": "deleted",
+      "live_revision_before": "00000000-0000-7000-9000-0000000c0003",
+      "live_revision_after": null
+    }
+  ]
+}
+[exit 0]
+
+# What is left on spring can be discarded without touching Live: the held alias.
+
+$ trovato stage discard spring url_alias:00000000-0000-7000-8000-0000000f0002
+Discarded 'url_alias:00000000-0000-7000-8000-0000000f0002' from 'spring': 0 items, 1 aliases, 0 menu links, 0 deletions. Live is unchanged.
+[exit 0]
+
+$ trovato stage review spring
+Stage Spring launch (spring)
+0 new, 1 changed, 0 deleted items; 0 aliases; 0 menu links; 2 conflicts; 1 held back; 0 writes.
+
+Items:
+  Changed  “Pricing (spring)”  item:00000000-0000-7000-8000-0000000d0003  by ben at 2026-11-30 03:45 UTC (held back)
+
+Conflicts:
+  [cross_stage] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    also changed in Autumn refresh
+    Skip leaves “Pricing (spring)” on Live as it is and keeps this copy on this stage.
+    Overwrite publishes this copy; Autumn refresh also has a copy, and if it publishes later, its copy replaces this one.
+  [live_modified] Pricing (spring)  item:00000000-0000-7000-8000-0000000d0003  (chosen: skip)
+    Skip keeps the Live version of “Pricing (spring)” and leaves the staged copy on this stage.
+    Overwrite replaces the Live edit ben made on 3 December.
+
+Held back:
+  item:00000000-0000-7000-8000-0000000d0003  “Pricing (spring)” is skipped: it stays on this stage.
+
+Fingerprint: 92c807249307ac21378900db7e65aa3bcdcbc1ea32d1fcaaae0f378b42f7f818
+[exit 0]
+
