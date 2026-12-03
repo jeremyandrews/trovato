@@ -625,46 +625,13 @@ impl GatherQueryBuilder {
             ))
             .equals((Alias::new(&rel.name), Alias::new(&rel.foreign_field)));
 
-<<<<<<< HEAD
-            // A joined per blog table is the request's blog's rows only, as
-            // the base table is (hosted tenancy part 2), plus what a blog
-            // shares: the network's vocabularies and the workflow stages, as
-            // the category models read them. Without a tenant the join is
-            // what it was.
-            match self.join_tenant_id {
-                Some(tid) if crate::tenant_scope::is_per_blog_table(&rel.target_table) => {
-                    let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
-                    let visible = match rel.target_table.as_str() {
-                        "category" => sea_query::Condition::any()
-                            .add(tenant_col.clone().eq(tid))
-                            .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
-                        "category_tag" => sea_query::Condition::any().add(tenant_col.eq(tid)).add(
-                            Expr::col((Alias::new(&rel.name), Alias::new("category_id")))
-                                .eq("stages"),
-                        ),
-                        _ => sea_query::Condition::all().add(tenant_col.eq(tid)),
-                    };
-                    let on = sea_query::Condition::all().add(on_condition).add(visible);
-                    query.join_as(
-                        join_type,
-                        Alias::new(&rel.target_table),
-                        Alias::new(&rel.name),
-                        on,
-                    );
-                }
-                _ => {
-                    query.join_as(
-                        join_type,
-                        Alias::new(&rel.target_table),
-                        Alias::new(&rel.name),
-                        on_condition,
-                    );
-                }
-=======
-            // The row scope and conditions belong in the ON clause, so a LEFT
-            // join keeps its base rows and an INNER join drops them alike.
+            // The row scope, conditions and the blog's visibility belong in
+            // the ON clause, so a LEFT join keeps its base rows and an INNER
+            // join drops them alike. With none of them the join is what it
+            // always was.
             let extras = self.relationship_predicates(rel);
-            if extras.is_empty() {
+            let visible = self.tenant_visibility(rel);
+            if extras.is_empty() && visible.is_none() {
                 query.join_as(
                     join_type,
                     Alias::new(&rel.target_table),
@@ -676,15 +643,39 @@ impl GatherQueryBuilder {
                 for extra in extras {
                     on = on.add(extra);
                 }
+                if let Some(visible) = visible {
+                    on = on.add(visible);
+                }
                 query.join_as(
                     join_type,
                     Alias::new(&rel.target_table),
                     Alias::new(&rel.name),
                     on,
                 );
->>>>>>> 6f165b34 ([B379a] WIP: relationship modes, conditions, joinable registry (tests next))
             }
         }
+    }
+
+    /// What a blog sees of a per blog table a relationship reaches: its own
+    /// rows, plus what a blog shares (the network's vocabularies and the
+    /// workflow stages, as the category models read them). `None` without a
+    /// tenant, or for a table that is not per blog. Applied to joins and to
+    /// `exists` subqueries alike.
+    fn tenant_visibility(&self, rel: &QueryRelationship) -> Option<Cond> {
+        let tid = self.join_tenant_id?;
+        if !crate::tenant_scope::is_per_blog_table(&rel.target_table) {
+            return None;
+        }
+        let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+        Some(match rel.target_table.as_str() {
+            "category" => Cond::any()
+                .add(tenant_col.clone().eq(tid))
+                .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
+            "category_tag" => Cond::any()
+                .add(tenant_col.eq(tid))
+                .add(Expr::col((Alias::new(&rel.name), Alias::new("category_id"))).eq("stages")),
+            _ => Cond::all().add(tenant_col.eq(tid)),
+        })
     }
 
     /// The id the viewer's private rows are matched against; the nil uuid
@@ -753,6 +744,9 @@ impl GatherQueryBuilder {
         );
         for predicate in self.relationship_predicates(rel) {
             sub.and_where(predicate);
+        }
+        if let Some(visible) = self.tenant_visibility(rel) {
+            sub.cond_where(visible);
         }
         for child in &self.definition.relationships {
             if child.mode == RelationshipMode::Exists
