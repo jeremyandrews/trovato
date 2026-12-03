@@ -198,7 +198,7 @@ impl UrlAlias {
             SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
                    (a.alias = ANY($1)) AS exact,
                    (SELECT o.alias FROM url_alias o
-                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $3 AND o.tenant_id = a.tenant_id
+                     WHERE o.source = a.source AND o.stage_id = a.stage_id AND o.language = $3 /*TENANT_O*/
                      ORDER BY o.created DESC, o.id DESC LIMIT 1) AS own_alias
             FROM url_alias a
             WHERE (a.alias = ANY($1) OR lower(a.alias) = lower($2)) AND a.stage_id = $4 /*TENANT_A*/
@@ -210,6 +210,10 @@ impl UrlAlias {
             .replace(
                 "/*TENANT_A*/",
                 &crate::tenant_scope::sql_filter("a.tenant_id"),
+            )
+            .replace(
+                "/*TENANT_O*/",
+                &crate::tenant_scope::sql_filter("o.tenant_id"),
             ),
         ))
         .bind(candidates)
