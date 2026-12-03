@@ -205,7 +205,10 @@ fn two_blogs_on_two_hosts_render_their_own_themes() {
         let (_, c) = page(app, &host_c, "/user/login").await;
         assert!(!c.contains(HARBOUR_CSS), "no default tenant fallback");
         assert!(!c.contains(LAKESIDE_CSS));
-        assert!(c.contains("/static/css/theme.css"), "stock");
+        assert!(
+            !c.contains("theme-harbour") && !c.contains("theme-lakeside"),
+            "stock's base.html"
+        );
 
         // The network host is the default tenant.
         let (_, network) = page(app, NETWORK_HOST, "/user/login").await;
@@ -276,8 +279,8 @@ fn a_child_theme_falls_back_along_its_base_and_a_cycle_is_refused() {
             "Cove has no base.html: Harbour's draws it"
         );
         assert!(
-            !html.contains("/static/css/theme.css"),
-            "not the stock look"
+            html.contains(r#"<body class="theme-harbour">"#),
+            "Harbour's base.html, not stock's"
         );
 
         let (status, css) = page(app, NETWORK_HOST, "/static/themes/cove/css/cove.css").await;

@@ -490,7 +490,7 @@ description = "A logbook."
 for = "Sailing logs"
 base = "stock"
 extra_only = true
-font_budget_kb = 200
+font_budget_kb = 240
 font_budget_reason = "Literata roman and italic"
 
 [options]
@@ -517,7 +517,7 @@ light = { page = "oklch(0.98 0.01 230)" }
         let bolina = themes.iter().find(|t| t.machine_name == "bolina").unwrap();
         assert!(bolina.extra_only);
         assert_eq!(bolina.for_line, "Sailing logs");
-        assert_eq!(bolina.schema.font_budget_kb, 200);
+        assert_eq!(bolina.schema.font_budget_kb, 240);
         assert_eq!(bolina.schema.options.post_list.len(), 3);
         assert_eq!(bolina.schema.defaults.post_list, Some(PostList::Cards));
         assert_eq!(bolina.schema.defaults.header_style, Some(HeaderStyle::Plain));
@@ -616,7 +616,7 @@ light = { page = "oklch(0.98 0.01 230)" }
                 .map(|(_, r)| r.clone())
                 .unwrap_or_else(|| panic!("{name} refused: {refused:?}"))
         };
-        assert!(reason("grandchild").contains("3 deep") || reason("grandchild").contains("4 deep"), "{}", reason("grandchild"));
+        assert!(reason("grandchild").contains("4 deep"), "{}", reason("grandchild"));
         assert!(reason("ping").contains("cycle"), "{}", reason("ping"));
         assert!(reason("pong").contains("cycle"), "{}", reason("pong"));
         assert_eq!(reason("orphan"), "its base missing is not installed");
