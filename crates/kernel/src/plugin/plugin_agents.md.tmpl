@@ -21,12 +21,10 @@ Below, `docs/` means that directory.
 
 Once this plugin lives in a repository of its own, depending on `trovato-sdk`
 by git, cargo keeps a whole Trovato checkout at the pinned revision, the
-script included. Any copy of the script gives the same answer, because it
-asks `cargo metadata` where this plugin's `trovato-sdk` is:
-
-```sh
-find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/writing-trovato-plugins/scripts/docs-path.sh'
-```
+script included. Find that checkout through this plugin's own metadata, never
+by searching for the script: in the output of `cargo metadata --format-version 1`,
+the `trovato-sdk` package's `manifest_path` names its crate directory, and
+the checkout is two directories above it. Run the script from there.
 
 ## What is here
 

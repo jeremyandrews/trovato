@@ -1263,32 +1263,72 @@ if [ "$(wc -l < "$WORK/pyr0.csv")" -eq 1 ]; then pass "pyramid: the CSV of no te
 
 # ── .agents/skills/writing-trovato-plugins/scripts/docs-path.sh (B438) ───────
 
-# Run against a cargo whose `metadata` prints a file, as cargo prints it: one
-# line. The plugin's own dependency entry names trovato-sdk too, before the
-# package itself, and the script must not take that for the package.
+# Run against a cargo whose `pkgid` and `metadata` print files, as cargo
+# prints them: one line. A workspace of three members: two pin trovato-sdk at
+# different checkouts, the third does not depend on it. Each member's own
+# dependency entry names trovato-sdk too, before the package itself.
 DOCS_PATH="$ROOT/.agents/skills/writing-trovato-plugins/scripts/docs-path.sh"
-mkdir -p "$WORK/dp/checkout/crates/plugin-sdk" "$WORK/dp/checkout/docs" "$WORK/dp/nodocs/crates/plugin-sdk"
+QUOTED="$WORK/dp/we\"ird"
+for d in one two nodocs; do mkdir -p "$WORK/dp/$d/crates/plugin-sdk"; done
+mkdir -p "$WORK/dp/one/docs" "$WORK/dp/two/docs" "$QUOTED/crates/plugin-sdk" "$QUOTED/docs"
 cat > "$WORK/dp/cargo" <<'EOF'
 #!/bin/sh
-[ "$1" = metadata ] || exit 99
-[ -n "$FAKE_DP_METADATA" ] || exit 101
-cat "$FAKE_DP_METADATA"
+case "$1" in
+  pkgid) [ -n "$FAKE_DP_PKGID" ] || exit 101; printf '%s\n' "$FAKE_DP_PKGID" ;;
+  metadata) [ -n "$FAKE_DP_METADATA" ] || exit 101; cat "$FAKE_DP_METADATA" ;;
+  *) exit 99 ;;
+esac
 EOF
 chmod +x "$WORK/dp/cargo"
-dp_metadata() { # dp_metadata <file> <checkout>
-  printf '{"packages":[{"name":"my_plugin","version":"0.1.0","id":"path+file:///p#my_plugin@0.1.0","dependencies":[{"name":"trovato-sdk","source":null,"req":"*","path":"%s/crates/plugin-sdk"}],"targets":[{"kind":["cdylib"],"name":"my_plugin","src_path":"/p/src/lib.rs"}],"manifest_path":"/p/Cargo.toml"},{"name":"trovato-sdk","version":"0.106.0","id":"git+https://example.invalid/trovato?rev=abc#trovato-sdk@0.106.0","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1"}],"targets":[{"kind":["lib"],"name":"trovato_sdk","src_path":"%s/crates/plugin-sdk/src/lib.rs"}],"manifest_path":"%s/crates/plugin-sdk/Cargo.toml"}],"workspace_members":[]}' "$2" "$2" "$2" > "$1"
+# dp_member <name> <sdk id or empty> <sdk checkout, JSON escaped>: a package
+dp_member() {
+  if [ -n "$2" ]; then
+    printf '{"name":"%s","version":"0.1.0","id":"path+file:///w/%s#0.1.0","dependencies":[{"name":"trovato-sdk","source":"git+https://example.invalid/trovato","req":"*"}],"targets":[{"kind":["cdylib"],"name":"%s","src_path":"/w/%s/src/lib.rs"}],"manifest_path":"/w/%s/Cargo.toml"}' "$1" "$1" "$1" "$1" "$1"
+  else
+    printf '{"name":"%s","version":"0.1.0","id":"path+file:///w/%s#0.1.0","dependencies":[],"targets":[],"manifest_path":"/w/%s/Cargo.toml"}' "$1" "$1" "$1"
+  fi
 }
-dp_metadata "$WORK/dp/sdk.json" "$WORK/dp/checkout"
-dp_metadata "$WORK/dp/nodocs.json" "$WORK/dp/nodocs"
-printf '{"packages":[{"name":"my_plugin","version":"0.1.0","dependencies":[],"manifest_path":"/p/Cargo.toml"}]}' > "$WORK/dp/none.json"
-docs_path() { FAKE_DP_METADATA="$1" CARGO="$WORK/dp/cargo" sh "$DOCS_PATH"; }
+dp_sdk() { # dp_sdk <sdk id> <checkout, JSON escaped>
+  printf '{"name":"trovato-sdk","version":"0.106.0","id":"%s","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1"}],"targets":[{"kind":["lib"],"name":"trovato_sdk","src_path":"%s/crates/plugin-sdk/src/lib.rs"}],"manifest_path":"%s/crates/plugin-sdk/Cargo.toml"}' "$1" "$2" "$2"
+}
+dp_node() { # dp_node <member> <dependency ids, JSON>
+  printf '{"id":"path+file:///w/%s#0.1.0","dependencies":[%s],"deps":[]}' "$1" "$2"
+}
+SDK1='git+https://example.invalid/trovato?rev=1111#trovato-sdk@0.106.0'
+SDK2='git+https://example.invalid/trovato?rev=2222#trovato-sdk@0.106.0'
+SDK3='path+file:///elsewhere/trovato-sdk#0.106.0'
+SDK4='git+https://example.invalid/trovato?rev=4444#trovato-sdk@0.106.0'
+QUOTED_JSON="$WORK/dp/we\\\"ird"
+{
+  printf '{"packages":['
+  dp_member a x; printf ','; dp_member b x; printf ','; dp_member c ''; printf ','
+  dp_member d x; printf ','; dp_member e x; printf ','
+  dp_sdk "$SDK1" "$WORK/dp/one"; printf ','; dp_sdk "$SDK2" "$WORK/dp/two"; printf ','
+  dp_sdk "$SDK3" "$WORK/dp/nodocs"; printf ','; dp_sdk "$SDK4" "$QUOTED_JSON"
+  printf '],"workspace_members":[],"resolve":{"nodes":['
+  dp_node a "\"$SDK1\""; printf ','
+  dp_node b "\"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0\",\"$SDK2\""; printf ','
+  dp_node c '"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"'; printf ','
+  dp_node d "\"$SDK3\""; printf ','
+  dp_node e "\"$SDK4\""
+  printf ']}}'
+} > "$WORK/dp/workspace.json"
+docs_path() { # docs_path <member> [metadata file]
+  FAKE_DP_PKGID="${1:+path+file:///w/$1#0.1.0}" FAKE_DP_METADATA="${2-$WORK/dp/workspace.json}" \
+    CARGO="$WORK/dp/cargo" sh "$DOCS_PATH"
+}
 
-expect "docs path: a crate depending on trovato-sdk gets its checkout's docs" 0 docs_path "$WORK/dp/sdk.json"
-has "docs path: the docs two levels above the SDK crate" "$WORK/out" "$WORK/dp/checkout/docs"
-expect "docs path: a crate without trovato-sdk fails" 1 docs_path "$WORK/dp/none.json"
-has "docs path: and says why" "$WORK/out" "docs-path: trovato-sdk is not a dependency of this crate, so there are no matching docs to find"
-expect "docs path: a checkout without docs/ fails" 1 docs_path "$WORK/dp/nodocs.json"
-expect "docs path: a failing cargo metadata fails" 1 docs_path ""
+expect "docs path: a member gets the docs of the SDK it depends on" 0 docs_path a
+has "docs path: the docs two levels above that SDK crate" "$WORK/out" "$WORK/dp/one/docs"
+expect "docs path: a member pinning another revision" 0 docs_path b
+has "docs path: gets that revision's docs" "$WORK/out" "$WORK/dp/two/docs"
+expect "docs path: a member without trovato-sdk fails, in the same workspace" 1 docs_path c
+has "docs path: and says why" "$WORK/out" "docs-path: trovato-sdk is not a dependency of path+file:///w/c#0.1.0, so there are no matching docs to find"
+expect "docs path: a checkout without docs/ fails" 1 docs_path d
+expect "docs path: a checkout path holding a quote" 0 docs_path e
+has "docs path: is decoded from the JSON" "$WORK/out" "$QUOTED/docs"
+expect "docs path: outside a crate it fails" 1 docs_path ""
+expect "docs path: a failing cargo metadata fails" 1 docs_path a ""
 
 echo
 if [ "$FAILS" -ne 0 ]; then

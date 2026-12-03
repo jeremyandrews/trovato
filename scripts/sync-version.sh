@@ -197,11 +197,12 @@ rewrite "$root/.github/ISSUE_TEMPLATE/config.yml" \
 # --- AGENTS.md -----------------------------------------------------------
 #
 # The version lines of the agent guide's generated facts block, which
-# `agent_guide_test` compares with what it generates from the source.
+# `agent_guide_test` compares with what it generates from the source. Only
+# lines inside that block are rewritten.
 if [ -f "$root/AGENTS.md" ]; then
     rewrite "$root/AGENTS.md" \
-        -e "s/^\(- Kernel version, .*: \`\)[0-9][0-9.]*\`\$/\1${version}\`/" \
-        -e "s/^\(- Plugin API, .*: \`\)([0-9]*, [0-9]*)\(\`, declared in a manifest as \`api_version = \"\)[0-9.]*\"\`\$/\1(${major}, ${minor})\2${api}\"\`/"
+        -e "/<!-- BEGIN GENERATED: agent facts -->/,/<!-- END GENERATED: agent facts -->/s/^\(- Kernel version, .*: \`\)[0-9][0-9.]*\`\$/\1${version}\`/" \
+        -e "/<!-- BEGIN GENERATED: agent facts -->/,/<!-- END GENERATED: agent facts -->/s/^\(- Plugin API, .*: \`\)([0-9]*, [0-9]*)\(\`, declared in a manifest as \`api_version = \"\)[0-9.]*\"\`\$/\1(${major}, ${minor})\2${api}\"\`/"
 fi
 
 echo "done"

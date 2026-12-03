@@ -152,7 +152,10 @@ fn enum_variants(src: &str, name: &str) -> Vec<(String, Option<String>)> {
         }
         let trimmed = line.trim();
         let top = line.starts_with("    ") && !line.starts_with("     ");
-        if top && let Some(rest) = trimmed.strip_prefix("#[command(name = \"") {
+        if top
+            && trimmed.starts_with("#[command(")
+            && let Some((_, rest)) = trimmed.split_once("name = \"")
+        {
             renamed = rest.split('"').next().map(str::to_string);
         } else if top && trimmed.starts_with(|c: char| c.is_ascii_uppercase()) {
             let ident: String = trimmed
@@ -329,7 +332,9 @@ pub fn generate(root: &Path) -> String {
 /// `label` is the file's path relative to the repository root. A path the
 /// guide names may be relative to the file or to the root, and may exist
 /// under `root` or any of `extra_roots` (a scaffolded plugin's guide lives in
-/// a workspace of its own).
+/// a workspace of its own). A Markdown link resolves from the file alone,
+/// as Markdown resolves it. The generated block is skipped: the block test
+/// holds it to the source.
 pub fn check(root: &Path, label: &str, text: &str, extra_roots: &[&Path]) -> Vec<String> {
     let f = facts(root);
     let roots: Vec<&Path> = std::iter::once(root)
@@ -338,8 +343,19 @@ pub fn check(root: &Path, label: &str, text: &str, extra_roots: &[&Path]) -> Vec
     let file_dir = Path::new(label).parent().unwrap_or(Path::new(""));
     let mut problems = Vec::new();
     let mut in_fence = false;
+    let mut in_generated = false;
 
     for (n, line) in text.lines().enumerate() {
+        // The generated block is the source, written out: the block test
+        // holds it to the source, and it is skipped here so that refreshing
+        // a block that names something removed is not also a failure here.
+        if line.starts_with("<!-- BEGIN GENERATED: agent facts -->") {
+            in_generated = true;
+        }
+        if in_generated {
+            in_generated = !line.starts_with("<!-- END GENERATED: agent facts -->");
+            continue;
+        }
         let at = |token: &str, why: &str| format!("{label}:{}: `{token}` {why}", n + 1);
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
@@ -357,9 +373,11 @@ pub fn check(root: &Path, label: &str, text: &str, extra_roots: &[&Path]) -> Vec
             });
         }
 
-        // Link targets and scripts named outside code.
+        // Link targets, which Markdown resolves from the file alone, and
+        // scripts named outside code.
         for target in link_targets(&prose) {
-            if !path_exists(&roots, file_dir, &target) {
+            let linked = normalize(&file_dir.join(&target));
+            if !linked.is_some_and(|p| roots.iter().any(|r| r.join(&p).exists())) {
                 problems.push(at(&target, "is linked but does not exist"));
             }
         }
@@ -532,7 +550,8 @@ fn check_span(
         .split_once("::")
         .or_else(|| token.split_once('.'))
         .filter(|(i, func)| {
-            !func.is_empty()
+            i.starts_with(|c: char| c.is_ascii_lowercase())
+                && !func.is_empty()
                 && func
                     .chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
@@ -540,6 +559,10 @@ fn check_span(
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
         });
     if let Some((interface, function)) = qualified {
+        // The dot form is how the docs write a WIT function, so an unknown
+        // interface there is a misspelling; `::` is also a Rust path
+        // (`serde_json::json`), so only a kebab case one is held to the WIT.
+        let dotted = !token.contains("::");
         let interface_kebab = interface.replace('_', "-");
         match f.interfaces.get(&interface_kebab) {
             Some(functions) => {
@@ -547,7 +570,7 @@ fn check_span(
                     problem(first, "is not a host function in crates/wit/kernel.wit");
                 }
             }
-            None if interface.contains('-') => {
+            None if dotted || interface.contains('-') => {
                 problem(first, "names no interface in crates/wit/kernel.wit");
             }
             None => {}
@@ -569,5 +592,102 @@ fn check_span(
             first,
             "is not a name in crates/wit/kernel.wit, a crate, a skill or a trovato subcommand",
         );
+    }
+}
+
+/// The checker and the parsers on inputs of their own.
+mod tests {
+    use super::*;
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    const SKILL: &str = ".agents/skills/writing-trovato-plugins/SKILL.md";
+
+    #[test]
+    fn a_misspelled_host_function_is_named_with_its_file_and_line() {
+        let text =
+            "Intro.\nQueue it with `quue.enqueue`, or `queue.enqueu`; `queue.enqueue` is right.\n";
+        let problems = check(&root(), SKILL, text, &[]);
+        assert_eq!(
+            problems,
+            vec![
+                format!("{SKILL}:2: `quue.enqueue` names no interface in crates/wit/kernel.wit"),
+                format!(
+                    "{SKILL}:2: `queue.enqueu` is not a host function in crates/wit/kernel.wit"
+                ),
+            ]
+        );
+        // A Rust path is not held to the WIT.
+        assert!(check(&root(), SKILL, "Use `serde_json::json`.\n", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_link_resolves_from_the_file_alone() {
+        let text = "[broken](docs/plugin-queue.md) and [right](../../../docs/plugin-queue.md)\n";
+        assert_eq!(
+            check(&root(), SKILL, text, &[]),
+            vec![format!(
+                "{SKILL}:1: `docs/plugin-queue.md` is linked but does not exist"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_generated_block_is_held_to_the_source_not_checked_again() {
+        let text = "<!-- BEGIN GENERATED: agent facts -->\n- `trovato gone`\n\
+                    <!-- END GENERATED: agent facts -->\nRun `trovato gone`.\n";
+        assert_eq!(
+            check(&root(), "AGENTS.md", text, &[]),
+            vec!["AGENTS.md:4: `trovato gone` is not a trovato subcommand".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_rename_anywhere_in_a_command_attribute_is_followed() {
+        let src = "enum Commands {\n    /// Doc.\n    #[command(about = \"x\", name = \"other\")]\n    \
+                   Renamed,\n    PlainOne,\n}\n";
+        let names: Vec<String> = enum_variants(src, "Commands")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["other", "plain-one"]);
+    }
+
+    /// The subcommands `trovato --help` lists, without clap's own `help`.
+    fn clap_commands(args: &[&str]) -> BTreeSet<String> {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_trovato"))
+            .args(args)
+            .arg("--help")
+            .output()
+            .expect("run trovato --help");
+        assert!(out.status.success(), "trovato {args:?} --help failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .skip_while(|l| l.trim() != "Commands:")
+            .skip(1)
+            .take_while(|l| !l.trim().is_empty())
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|c| *c != "help")
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The source scan agrees with the command tree clap actually builds, so
+    /// an attribute the scan does not understand cannot leave a stale name in
+    /// both the generated block and the check.
+    #[test]
+    fn the_scanned_cli_is_the_cli_clap_builds() {
+        let scanned = facts(&root()).cli;
+        let top: BTreeSet<String> = scanned.keys().cloned().collect();
+        assert_eq!(top, clap_commands(&[]), "top level subcommands");
+        for (command, subs) in &scanned {
+            assert_eq!(
+                *subs,
+                clap_commands(&[command]),
+                "subcommands of `trovato {command}`"
+            );
+        }
     }
 }

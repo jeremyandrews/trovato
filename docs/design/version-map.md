@@ -89,6 +89,10 @@ current release in passing, it now describes the rule instead, and a comment
 that records what was true when it was written needs no bump and is not on this
 list.
 
+`AGENTS.md` is the exception to the markers: its two lines sit in the agent
+facts block, between `BEGIN GENERATED: agent facts` and `END GENERATED: agent
+facts`, and only those lines inside that block are rewritten.
+
 The plugin manifests are the reason the script exists. The loader reads them at
 run time, so they hold literal strings rather than anything derived, and there
 are dozens of them.
