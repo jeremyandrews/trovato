@@ -10,6 +10,7 @@ use super::access::ACCESS_COLUMNS;
 use super::extension::{FilterContext, GatherExtensionRegistry};
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::joinable::sql_false;
 use super::types::{
     AggregateFunction, Conjunction, FilterGroup, FilterOperator, FilterValue, JoinType, NullsOrder,
     QueryAggregate, QueryDefinition, QueryFilter, QueryRelationship, RelationshipMode,
@@ -707,7 +708,7 @@ impl GatherQueryBuilder {
             // the join and could multiply rows.
             out.push(
                 self.build_scoped_condition(condition, Some(&rel.name))
-                    .unwrap_or_else(|| Expr::cust("FALSE")),
+                    .unwrap_or_else(sql_false),
             );
         }
         out
@@ -723,7 +724,7 @@ impl GatherQueryBuilder {
             .find(|r| r.name == name && r.mode == RelationshipMode::Exists)
         else {
             tracing::error!(relationship = name, "filter names no exists relationship");
-            return Expr::cust("FALSE");
+            return sql_false();
         };
         let expr = self.exists_subquery(rel, 1);
         if negate { expr.not() } else { expr }
@@ -735,7 +736,7 @@ impl GatherQueryBuilder {
         // Validation caps nesting at 3; a definition that never passed it
         // (or a cycle) restricts.
         if depth > 3 {
-            return Expr::cust("FALSE");
+            return sql_false();
         }
         let mut sub = Query::select();
         sub.expr(Expr::val(1));
@@ -985,7 +986,7 @@ impl GatherQueryBuilder {
         let alias = filter.table_alias.as_deref().or(scope);
         if alias.is_some() && !filter.operator.is_column_comparison() {
             // Tag, search and plugin operators read the base table.
-            return Some(Expr::cust("FALSE"));
+            return Some(sql_false());
         }
         if alias.is_none()
             && let Some(handled) = self.typed_field_condition(filter)
@@ -1086,7 +1087,7 @@ impl GatherQueryBuilder {
                             &self.definition.base_table[..self.definition.base_table.len().min(64)],
                         "unsafe base table in FTS expression; restricting results"
                     );
-                    return Some(Expr::cust("FALSE"));
+                    return Some(sql_false());
                 }
                 // Sanitize: keep only alphanumeric + spaces, then join with &
                 let sanitized: String = value
@@ -1152,7 +1153,7 @@ impl GatherQueryBuilder {
                 tracing::warn!(
                     "SemanticSimilarity filter reached query builder; pgvector may not be available"
                 );
-                Some(Expr::cust("FALSE"))
+                Some(sql_false())
             }
             FilterOperator::Exists | FilterOperator::NotExists => None,
             FilterOperator::Custom(name) => {
@@ -1172,7 +1173,7 @@ impl GatherQueryBuilder {
                                 "custom filter handler failed; restricting results"
                             );
                             // Return FALSE to restrict rather than widen query results
-                            return Some(Expr::cust("FALSE"));
+                            return Some(sql_false());
                         }
                     }
                 }
@@ -1181,7 +1182,7 @@ impl GatherQueryBuilder {
                     "custom filter operator has no registered extension; restricting results"
                 );
                 // Return FALSE to restrict rather than widen query results
-                Some(Expr::cust("FALSE"))
+                Some(sql_false())
             }
         }
     }
@@ -1611,7 +1612,7 @@ impl GatherQueryBuilder {
                 table = &table[..table.len().min(64)],
                 "unsafe base_table in category filter; restricting results"
             );
-            return Some(Expr::cust("FALSE"));
+            return Some(sql_false());
         }
         for part in jsonb_path.split('.') {
             if !is_safe_identifier(part) {
@@ -1619,7 +1620,7 @@ impl GatherQueryBuilder {
                     path = &jsonb_path[..jsonb_path.len().min(64)],
                     "unsafe JSONB path in category filter; restricting results"
                 );
-                return Some(Expr::cust("FALSE"));
+                return Some(sql_false());
             }
         }
 
@@ -1912,7 +1913,7 @@ impl CategoryHierarchyQuery {
                 field_path = &field_path[..field_path.len().min(64)],
                 "unsafe field path in descendants expression"
             );
-            return Expr::cust("FALSE");
+            return sql_false();
         }
         Expr::cust(format!(
             "(fields->>'{field_path}')::uuid IN (SELECT id FROM tag_descendants)"

@@ -46,7 +46,7 @@ impl RowScope {
             RowScope::Any(scopes) => {
                 // An empty `Any` allows nothing.
                 if scopes.is_empty() {
-                    return Expr::cust("FALSE");
+                    return sql_false();
                 }
                 let mut cond = Cond::any();
                 for scope in scopes {
@@ -111,6 +111,12 @@ const BUILT_IN: &[&str] = &[
     "url_alias",
     "file_managed",
 ];
+
+/// The constant `FALSE`: a predicate that restricts. Value free, so it is
+/// the one bare custom expression the builder needs for it.
+pub(crate) fn sql_false() -> SimpleExpr {
+    Expr::cust("FALSE")
+}
 
 static REGISTRY: LazyLock<RwLock<HashMap<String, Arc<JoinableTable>>>> = LazyLock::new(|| {
     RwLock::new(
