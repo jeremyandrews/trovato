@@ -121,6 +121,15 @@ impl TestContext {
         }
     }
 
+    /// Build an MCP server instance for the unprivileged user.
+    pub fn unprivileged_mcp_server(&self) -> TrovatoMcpServer {
+        TrovatoMcpServer::new(
+            self.state.clone(),
+            "test_token_for_mcp".to_string(),
+            self.unprivileged_user_ctx.clone(),
+        )
+    }
+
     /// Build an MCP server instance for the admin user.
     pub fn mcp_server(&self) -> TrovatoMcpServer {
         TrovatoMcpServer::new(
@@ -178,4 +187,68 @@ async fn create_test_user(pool: &sqlx::PgPool, username: &str, is_admin: bool) -
         .await
         .expect("find user")
         .expect("user should exist")
+}
+
+/// A user created for one test, holding exactly the permissions it asked for
+/// through a role of its own, and the MCP server acting as them. The invoker
+/// loads permissions from the database on every call, so a caller has to be
+/// real. Call [`Caller::cleanup`] at the end of the test.
+pub struct Caller {
+    pub server: TrovatoMcpServer,
+    pub user_id: Uuid,
+    role_id: Uuid,
+}
+
+impl TestContext {
+    /// Create a user holding `permissions`, and the server acting as them.
+    pub async fn caller_holding(&self, permissions: &[&str]) -> Caller {
+        use trovato_kernel::models::Role;
+
+        let name = format!("mcp_t_{}", Uuid::now_v7().simple());
+        let user = create_test_user(self.state.db(), &name, false).await;
+        let role = Role::create(
+            self.state.db(),
+            &format!("mcp-role-{}", Uuid::now_v7().simple()),
+        )
+        .await
+        .expect("create role");
+        for permission in permissions {
+            Role::add_permission(self.state.db(), role.id, permission)
+                .await
+                .expect("add permission");
+        }
+        Role::assign_to_user(self.state.db(), user.id, role.id)
+            .await
+            .expect("assign role");
+        self.state.permissions().invalidate_user(user.id);
+        let user_ctx = trovato_mcp::auth::build_user_context(&self.state, &user)
+            .await
+            .expect("build user context");
+        Caller {
+            server: TrovatoMcpServer::new(
+                self.state.clone(),
+                "test_token_for_mcp".to_string(),
+                user_ctx,
+            ),
+            user_id: user.id,
+            role_id: role.id,
+        }
+    }
+}
+
+impl Caller {
+    /// Delete the user, their role and their audit rows.
+    pub async fn cleanup(self, ctx: &TestContext) {
+        let pool = ctx.state.db();
+        let _ = sqlx::query("DELETE FROM tool_invocation WHERE user_id = $1")
+            .bind(self.user_id)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(self.user_id)
+            .execute(pool)
+            .await;
+        let _ = trovato_kernel::models::Role::delete(pool, self.role_id).await;
+        ctx.state.permissions().invalidate_user(self.user_id);
+    }
 }
