@@ -10,9 +10,11 @@ use super::access::ACCESS_COLUMNS;
 use super::extension::{FilterContext, GatherExtensionRegistry};
 use super::field_sql::{self, FieldKind};
 use super::handlers::is_safe_identifier;
+use super::joinable::sql_false;
 use super::types::{
     AggregateFunction, Conjunction, FilterGroup, FilterOperator, FilterValue, JoinType, NullsOrder,
-    QueryAggregate, QueryDefinition, QueryFilter, SortDirection,
+    QueryAggregate, QueryDefinition, QueryFilter, QueryRelationship, RelationshipMode,
+    SortDirection,
 };
 use crate::tap::UserContext;
 use sea_query::{
@@ -273,6 +275,8 @@ impl GatherQueryBuilder {
             );
         }
 
+        self.add_unreferenced_exists(&mut query);
+
         // GROUP BY / HAVING / DISTINCT
         self.add_aggregation(&mut query);
 
@@ -330,6 +334,8 @@ impl GatherQueryBuilder {
                     .eq(item_type),
             );
         }
+
+        self.add_unreferenced_exists(&mut query);
 
         query.to_string(PostgresQueryBuilder)
     }
@@ -599,6 +605,10 @@ impl GatherQueryBuilder {
     /// Add JOIN clauses.
     fn add_joins(&self, query: &mut SelectStatement) {
         for rel in &self.definition.relationships {
+            // A semi join never joins: it is a predicate (`exists_subquery`).
+            if rel.mode == RelationshipMode::Exists {
+                continue;
+            }
             let join_type = match rel.join_type {
                 JoinType::Inner => sea_query::JoinType::InnerJoin,
                 JoinType::Left => sea_query::JoinType::LeftJoin,
@@ -606,47 +616,208 @@ impl GatherQueryBuilder {
             };
 
             let on_condition = Expr::col((
-                Alias::new(&self.definition.base_table),
+                Alias::new(
+                    rel.local_table
+                        .as_deref()
+                        .unwrap_or(&self.definition.base_table),
+                ),
                 Alias::new(&rel.local_field),
             ))
             .equals((Alias::new(&rel.name), Alias::new(&rel.foreign_field)));
 
-            // A joined per blog table is the request's blog's rows only, as
-            // the base table is (hosted tenancy part 2), plus what a blog
-            // shares: the network's vocabularies and the workflow stages, as
-            // the category models read them. Without a tenant the join is
-            // what it was.
-            match self.join_tenant_id {
-                Some(tid) if crate::tenant_scope::is_per_blog_table(&rel.target_table) => {
-                    let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
-                    let visible = match rel.target_table.as_str() {
-                        "category" => sea_query::Condition::any()
-                            .add(tenant_col.clone().eq(tid))
-                            .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
-                        "category_tag" => sea_query::Condition::any().add(tenant_col.eq(tid)).add(
-                            Expr::col((Alias::new(&rel.name), Alias::new("category_id")))
-                                .eq("stages"),
-                        ),
-                        _ => sea_query::Condition::all().add(tenant_col.eq(tid)),
-                    };
-                    let on = sea_query::Condition::all().add(on_condition).add(visible);
-                    query.join_as(
-                        join_type,
-                        Alias::new(&rel.target_table),
-                        Alias::new(&rel.name),
-                        on,
-                    );
+            // The row scope, conditions and the blog's visibility belong in
+            // the ON clause, so a LEFT join keeps its base rows and an INNER
+            // join drops them alike. With none of them the join is what it
+            // always was.
+            let extras = self.relationship_predicates(rel);
+            let visible = self.tenant_visibility(rel);
+            if extras.is_empty() && visible.is_none() {
+                query.join_as(
+                    join_type,
+                    Alias::new(&rel.target_table),
+                    Alias::new(&rel.name),
+                    on_condition,
+                );
+            } else {
+                let mut on = Cond::all().add(on_condition);
+                for extra in extras {
+                    on = on.add(extra);
                 }
-                _ => {
-                    query.join_as(
-                        join_type,
-                        Alias::new(&rel.target_table),
-                        Alias::new(&rel.name),
-                        on_condition,
-                    );
+                if let Some(visible) = visible {
+                    on = on.add(visible);
                 }
+                query.join_as(
+                    join_type,
+                    Alias::new(&rel.target_table),
+                    Alias::new(&rel.name),
+                    on,
+                );
             }
         }
+    }
+
+    /// What a blog sees of a per blog table a relationship reaches: its own
+    /// rows, plus what a blog shares (the network's vocabularies and the
+    /// workflow stages, as the category models read them). `None` without a
+    /// tenant, or for a table that is not per blog. Applied to joins and to
+    /// `exists` subqueries alike.
+    fn tenant_visibility(&self, rel: &QueryRelationship) -> Option<Cond> {
+        let tid = self.join_tenant_id?;
+        if !crate::tenant_scope::is_per_blog_table(&rel.target_table) {
+            return None;
+        }
+        let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+        Some(match rel.target_table.as_str() {
+            "category" => Cond::any()
+                .add(tenant_col.clone().eq(tid))
+                .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
+            "category_tag" => Cond::any()
+                .add(tenant_col.eq(tid))
+                .add(Expr::col((Alias::new(&rel.name), Alias::new("category_id"))).eq("stages")),
+            _ => Cond::all().add(tenant_col.eq(tid)),
+        })
+    }
+
+    /// The id the viewer's private rows are matched against; the nil uuid
+    /// (matching nothing) for an anonymous or absent viewer.
+    fn viewer_id(&self) -> Uuid {
+        self.viewer.as_ref().map_or(Uuid::nil(), |v| v.id)
+    }
+
+    /// The registered row scope and the `conditions` of `rel`, as predicates
+    /// on its alias.
+    fn relationship_predicates(&self, rel: &QueryRelationship) -> Vec<SimpleExpr> {
+        let mut out = Vec::new();
+        if let Some(table) = super::joinable::joinable_table(&rel.target_table)
+            && let Some(scope) = &table.row_scope
+        {
+            out.push(scope.predicate(&rel.name, self.viewer_id()));
+        }
+        for condition in &rel.conditions {
+            // A condition that resolves to nothing (a list, an absent URL
+            // argument) restricts the relationship; dropping it would widen
+            // the join and could multiply rows.
+            out.push(
+                self.build_scoped_condition(condition, Some(&rel.name))
+                    .unwrap_or_else(sql_false),
+            );
+        }
+        out
+    }
+
+    /// `[NOT] EXISTS (...)` for the `exists` relationship `name`. An unknown
+    /// name restricts (FALSE) rather than widens.
+    fn exists_filter(&self, name: &str, negate: bool) -> SimpleExpr {
+        let Some(rel) = self
+            .definition
+            .relationships
+            .iter()
+            .find(|r| r.name == name && r.mode == RelationshipMode::Exists)
+        else {
+            tracing::error!(relationship = name, "filter names no exists relationship");
+            return sql_false();
+        };
+        let expr = self.exists_subquery(rel, 1);
+        if negate { expr.not() } else { expr }
+    }
+
+    /// `EXISTS (SELECT 1 FROM target AS alias WHERE on AND scope AND
+    /// conditions AND <nested exists>)`.
+    fn exists_subquery(&self, rel: &QueryRelationship, depth: usize) -> SimpleExpr {
+        // Validation caps nesting at 3; a definition that never passed it
+        // (or a cycle) restricts.
+        if depth > 3 {
+            return sql_false();
+        }
+        let mut sub = Query::select();
+        sub.expr(Expr::val(1));
+        sub.from_as(Alias::new(&rel.target_table), Alias::new(&rel.name));
+        sub.and_where(
+            Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))).equals((
+                Alias::new(
+                    rel.local_table
+                        .as_deref()
+                        .unwrap_or(&self.definition.base_table),
+                ),
+                Alias::new(&rel.local_field),
+            )),
+        );
+        for predicate in self.relationship_predicates(rel) {
+            sub.and_where(predicate);
+        }
+        if let Some(visible) = self.tenant_visibility(rel) {
+            sub.cond_where(visible);
+        }
+        for child in &self.definition.relationships {
+            if child.mode == RelationshipMode::Exists
+                && child.local_table.as_deref() == Some(rel.name.as_str())
+            {
+                sub.and_where(self.exists_subquery(child, depth + 1));
+            }
+        }
+        Expr::exists(sub)
+    }
+
+    /// Whether a nested `exists` relationship is applied inside its parent.
+    fn is_nested_exists(&self, rel: &QueryRelationship) -> bool {
+        rel.local_table.as_deref().is_some_and(|local| {
+            self.definition
+                .relationships
+                .iter()
+                .any(|r| r.name == local && r.mode == RelationshipMode::Exists)
+        })
+    }
+
+    /// AND every `exists` relationship no filter names into the query.
+    fn add_unreferenced_exists(&self, query: &mut SelectStatement) {
+        if !self
+            .definition
+            .relationships
+            .iter()
+            .any(|r| r.mode == RelationshipMode::Exists)
+        {
+            return;
+        }
+        let referenced: HashSet<&str> = self
+            .definition
+            .all_filters()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.operator,
+                    FilterOperator::Exists | FilterOperator::NotExists
+                )
+            })
+            .map(|f| f.field.as_str())
+            .collect();
+        for rel in &self.definition.relationships {
+            if rel.mode == RelationshipMode::Exists
+                && !self.is_nested_exists(rel)
+                && !referenced.contains(rel.name.as_str())
+            {
+                query.and_where(self.exists_subquery(rel, 1));
+            }
+        }
+    }
+
+    /// Whether the definition uses relationship modes, conditions or sorts on
+    /// a related table: the gathers that get a stable tie breaker.
+    fn uses_related_tables(&self) -> bool {
+        self.definition
+            .sorts
+            .iter()
+            .any(|s| s.table_alias.is_some())
+            || (!self.definition.relationships.is_empty()
+                && self
+                    .definition
+                    .all_filters()
+                    .iter()
+                    .any(|f| f.table_alias.is_some()))
+            || self.definition.relationships.iter().any(|r| {
+                r.mode == RelationshipMode::Exists
+                    || !r.conditions.is_empty()
+                    || r.local_table.is_some()
+            })
     }
 
     /// Add WHERE conditions from filters.
@@ -673,7 +844,7 @@ impl GatherQueryBuilder {
     /// `(field, value)` when `filter` is an equality on a served text field:
     /// the comparison [`Self::combined_containment`] can repeat.
     fn served_text_equality(&self, filter: &QueryFilter) -> Option<(String, String)> {
-        if filter.operator != FilterOperator::Equals {
+        if filter.operator != FilterOperator::Equals || filter.table_alias.is_some() {
             return None;
         }
         let key = self.top_level_key(&filter.field)?;
@@ -790,10 +961,33 @@ impl GatherQueryBuilder {
 
     /// Build a single filter condition.
     fn build_filter_condition(&self, filter: &QueryFilter) -> Option<SimpleExpr> {
-        if let Some(handled) = self.typed_field_condition(filter) {
+        self.build_scoped_condition(filter, None)
+    }
+
+    /// [`Self::build_filter_condition`] for a filter that may read a related
+    /// table: its own `table_alias`, else `scope` (the relationship a
+    /// condition belongs to), else the base table.
+    fn build_scoped_condition(
+        &self,
+        filter: &QueryFilter,
+        scope: Option<&str>,
+    ) -> Option<SimpleExpr> {
+        match filter.operator {
+            FilterOperator::Exists => return Some(self.exists_filter(&filter.field, false)),
+            FilterOperator::NotExists => return Some(self.exists_filter(&filter.field, true)),
+            _ => {}
+        }
+        let alias = filter.table_alias.as_deref().or(scope);
+        if alias.is_some() && !filter.operator.is_column_comparison() {
+            // Tag, search and plugin operators read the base table.
+            return Some(sql_false());
+        }
+        if alias.is_none()
+            && let Some(handled) = self.typed_field_condition(filter)
+        {
             return handled;
         }
-        let field_expr = self.field_expr(&filter.field);
+        let field_expr = self.field_expr_in(&filter.field, alias);
 
         match &filter.operator {
             FilterOperator::Equals => {
@@ -887,7 +1081,7 @@ impl GatherQueryBuilder {
                             &self.definition.base_table[..self.definition.base_table.len().min(64)],
                         "unsafe base table in FTS expression; restricting results"
                     );
-                    return Some(Expr::cust("FALSE"));
+                    return Some(sql_false());
                 }
                 // Sanitize: keep only alphanumeric + spaces, then join with &
                 let sanitized: String = value
@@ -953,8 +1147,9 @@ impl GatherQueryBuilder {
                 tracing::warn!(
                     "SemanticSimilarity filter reached query builder; pgvector may not be available"
                 );
-                Some(Expr::cust("FALSE"))
+                Some(sql_false())
             }
+            FilterOperator::Exists | FilterOperator::NotExists => None,
             FilterOperator::Custom(name) => {
                 if let Some(ref extensions) = self.extensions
                     && let Some((handler, config)) = extensions.get_filter(name)
@@ -972,7 +1167,7 @@ impl GatherQueryBuilder {
                                 "custom filter handler failed; restricting results"
                             );
                             // Return FALSE to restrict rather than widen query results
-                            return Some(Expr::cust("FALSE"));
+                            return Some(sql_false());
                         }
                     }
                 }
@@ -981,7 +1176,7 @@ impl GatherQueryBuilder {
                     "custom filter operator has no registered extension; restricting results"
                 );
                 // Return FALSE to restrict rather than widen query results
-                Some(Expr::cust("FALSE"))
+                Some(sql_false())
             }
         }
     }
@@ -1185,11 +1380,12 @@ impl GatherQueryBuilder {
     }
 
     /// Build expression for a field (handles JSONB paths).
-    fn field_expr(&self, field: &str) -> SimpleExpr {
+    fn field_expr_in(&self, field: &str, alias: Option<&str>) -> SimpleExpr {
+        let table = alias.unwrap_or(&self.definition.base_table);
         if let Some(jsonb_path) = field.strip_prefix("fields.") {
-            self.jsonb_extract_expr(&self.definition.base_table, jsonb_path)
+            self.jsonb_extract_expr(table, jsonb_path)
         } else {
-            Expr::col((Alias::new(&self.definition.base_table), Alias::new(field))).into()
+            Expr::col((Alias::new(table), Alias::new(field))).into()
         }
     }
 
@@ -1410,7 +1606,7 @@ impl GatherQueryBuilder {
                 table = &table[..table.len().min(64)],
                 "unsafe base_table in category filter; restricting results"
             );
-            return Some(Expr::cust("FALSE"));
+            return Some(sql_false());
         }
         for part in jsonb_path.split('.') {
             if !is_safe_identifier(part) {
@@ -1418,7 +1614,7 @@ impl GatherQueryBuilder {
                     path = &jsonb_path[..jsonb_path.len().min(64)],
                     "unsafe JSONB path in category filter; restricting results"
                 );
-                return Some(Expr::cust("FALSE"));
+                return Some(sql_false());
             }
         }
 
@@ -1518,6 +1714,10 @@ impl GatherQueryBuilder {
         }
 
         for sort in &self.definition.sorts {
+            let table = sort
+                .table_alias
+                .as_deref()
+                .unwrap_or(&self.definition.base_table);
             let order = match sort.direction {
                 SortDirection::Asc => Order::Asc,
                 SortDirection::Desc => Order::Desc,
@@ -1538,9 +1738,12 @@ impl GatherQueryBuilder {
                 }
             } else if sort.field.starts_with("fields.") {
                 let jsonb_path = &sort.field[7..];
-                let expr = self.typed_sort_expr(&sort.field).unwrap_or_else(|| {
-                    self.jsonb_sort_expr(&self.definition.base_table, jsonb_path)
-                });
+                let typed = if sort.table_alias.is_none() {
+                    self.typed_sort_expr(&sort.field)
+                } else {
+                    None
+                };
+                let expr = typed.unwrap_or_else(|| self.jsonb_sort_expr(table, jsonb_path));
                 if let Some(nulls) = null_order {
                     query.order_by_expr_with_nulls(expr, order, nulls);
                 } else {
@@ -1548,22 +1751,30 @@ impl GatherQueryBuilder {
                 }
             } else if let Some(nulls) = null_order {
                 query.order_by_with_nulls(
-                    (
-                        Alias::new(&self.definition.base_table),
-                        Alias::new(&sort.field),
-                    ),
+                    (Alias::new(table), Alias::new(&sort.field)),
                     order,
                     nulls,
                 );
             } else {
-                query.order_by(
-                    (
-                        Alias::new(&self.definition.base_table),
-                        Alias::new(&sort.field),
-                    ),
-                    order,
-                );
+                query.order_by((Alias::new(table), Alias::new(&sort.field)), order);
             }
+        }
+
+        // A sort on ties is not a page: where related tables are in play,
+        // end on the base id so paging never repeats or skips a row.
+        if self.uses_related_tables()
+            && !self.definition.aggregation.is_set()
+            && let Some(last) = self.definition.sorts.last()
+            && !(last.field == "id" && last.table_alias.is_none())
+        {
+            let order = match last.direction {
+                SortDirection::Asc => Order::Asc,
+                SortDirection::Desc => Order::Desc,
+            };
+            query.order_by(
+                (Alias::new(&self.definition.base_table), Alias::new("id")),
+                order,
+            );
         }
     }
 
@@ -1696,7 +1907,7 @@ impl CategoryHierarchyQuery {
                 field_path = &field_path[..field_path.len().min(64)],
                 "unsafe field path in descendants expression"
             );
-            return Expr::cust("FALSE");
+            return sql_false();
         }
         Expr::cust(format!(
             "(fields->>'{field_path}')::uuid IN (SELECT id FROM tag_descendants)"
@@ -1731,6 +1942,7 @@ mod tests {
             base_table: "item".to_string(),
             item_type: Some("blog".to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.city".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::String("Barga".to_string()),
@@ -1739,6 +1951,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -1816,6 +2029,7 @@ mod tests {
             stage_aware: false,
             record_type: Some("conference".to_string()),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created_at".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -1882,6 +2096,7 @@ mod tests {
             base_table: "item".to_string(),
             item_type: Some("blog".to_string()),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "status".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Integer(1),
@@ -1890,6 +2105,7 @@ mod tests {
                 widget: Default::default(),
             }],
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,
@@ -1969,6 +2185,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "title".to_string(),
                 operator: FilterOperator::Contains,
                 value: FilterValue::String("rust".to_string()),
@@ -1995,6 +2212,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::SemanticSimilarity,
                 value: FilterValue::String("a query that was never embedded".to_string()),
@@ -2024,6 +2242,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "id".to_string(),
                 operator: FilterOperator::In,
                 value: FilterValue::List(vec![FilterValue::Uuid(a), FilterValue::Uuid(b)]),
@@ -2187,6 +2406,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "search_vector".to_string(),
                 operator: FilterOperator::FullTextSearch,
                 value: FilterValue::String("rust programming".to_string()),
@@ -2216,6 +2436,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "search_vector".to_string(),
                 operator: FilterOperator::FullTextSearch,
                 value: FilterValue::String("".to_string()),
@@ -2240,6 +2461,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "search_vector".to_string(),
                 operator: FilterOperator::FullTextSearch,
                 value: FilterValue::String("rust's | ! & (test)".to_string()),
@@ -2277,6 +2499,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "title".to_string(),
                 operator: FilterOperator::Contains,
                 value: FilterValue::String("100%_done".to_string()),
@@ -2421,6 +2644,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.category".to_string(),
                 operator: FilterOperator::HasTag,
                 value: FilterValue::Uuid(tag_id),
@@ -2452,6 +2676,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.cat' OR '1'='1".to_string(),
                 operator: FilterOperator::HasTag,
                 value: FilterValue::Uuid(uuid::Uuid::nil()),
@@ -2485,6 +2710,7 @@ mod tests {
             base_table: "item; DROP TABLE users".to_string(),
             stage_aware: false,
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "search_vector".to_string(),
                 operator: FilterOperator::FullTextSearch,
                 value: FilterValue::String("test".to_string()),
@@ -2516,6 +2742,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "fields.weight".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -2541,6 +2768,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "fields.meta.order".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -2565,6 +2793,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.city".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::String("Milano".to_string()),
@@ -2592,6 +2821,7 @@ mod tests {
             let def = QueryDefinition {
                 base_table: "item".to_string(),
                 sorts: vec![QuerySort {
+                    table_alias: None,
                     field: "fields.weight".to_string(),
                     direction: SortDirection::Asc,
                     nulls: Some(nulls),
@@ -2610,6 +2840,7 @@ mod tests {
         let def = QueryDefinition {
             base_table: "item".to_string(),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "fields.x'; DROP TABLE item;--".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -2661,6 +2892,7 @@ mod tests {
             base_table: "item".to_string(),
             relevance_order: Some(vec![a]),
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "created".to_string(),
                 direction: SortDirection::Desc,
                 nulls: None,

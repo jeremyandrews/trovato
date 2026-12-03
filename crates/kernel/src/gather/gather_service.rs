@@ -194,6 +194,17 @@ const PLUGIN_STATEMENT_TIMEOUT: &str = "5s";
 /// comes back with (see `resolve_url_filters`).
 const URL_FIELD: &str = "url";
 
+/// Whether `filter` is the item URL filter: the base item's `url`, not a
+/// column or `exists` relationship of a joined table that is called `url`.
+fn is_url_filter(filter: &QueryFilter) -> bool {
+    filter.field == URL_FIELD
+        && filter.table_alias.is_none()
+        && !matches!(
+            filter.operator,
+            FilterOperator::Exists | FilterOperator::NotExists
+        )
+}
+
 /// What a plugin-submitted definition may reach, decided by the `query` host
 /// from the plugin's allowlist before the definition gets here.
 #[derive(Debug, Clone, Default)]
@@ -1913,10 +1924,7 @@ impl GatherService {
     ) -> Result<QueryDefinition> {
         if definition.base_table != "item"
             || definition.record_type.is_some()
-            || !definition
-                .all_filters()
-                .iter()
-                .any(|f| f.field == URL_FIELD)
+            || !definition.all_filters().iter().any(|f| is_url_filter(f))
         {
             return Ok(definition);
         }
@@ -1925,7 +1933,7 @@ impl GatherService {
         for filter in definition
             .all_filters()
             .into_iter()
-            .filter(|f| f.field == URL_FIELD)
+            .filter(|f| is_url_filter(f))
         {
             paths.extend(url_filter_paths(filter)?);
         }
@@ -1942,7 +1950,7 @@ impl GatherService {
         for filter in definition
             .all_filters_mut()
             .into_iter()
-            .filter(|f| f.field == URL_FIELD)
+            .filter(|f| is_url_filter(f))
         {
             let mut ids: Vec<FilterValue> = url_filter_paths(filter)?
                 .iter()
@@ -2253,12 +2261,20 @@ impl GatherService {
         definition.item_type = None;
         definition.stage_aware = false;
 
-        for filter in definition.all_filters_mut() {
+        for filter in definition
+            .all_filters_mut()
+            .into_iter()
+            .filter(|f| f.table_alias.is_none())
+        {
             if let Some(target) = def.resolve_field(&filter.field) {
                 filter.field = target.to_string();
             }
         }
-        for sort in &mut definition.sorts {
+        for sort in &mut definition
+            .sorts
+            .iter_mut()
+            .filter(|s| s.table_alias.is_none())
+        {
             if let Some(target) = def.resolve_field(&sort.field) {
                 sort.field = target.to_string();
             }
@@ -2425,6 +2441,7 @@ impl GatherService {
 
                 // Replace with HasAnyTag using expanded list
                 resolved_filters.push(QueryFilter {
+                    table_alias: None,
                     field: filter.field,
                     operator: FilterOperator::HasAnyTag,
                     value: FilterValue::List(
@@ -2507,6 +2524,7 @@ impl GatherService {
                         relevance_order = Some(ids.clone());
                     }
                     resolved_filters.push(QueryFilter {
+                        table_alias: None,
                         field: "id".to_string(),
                         operator: FilterOperator::In,
                         value: FilterValue::List(ids.into_iter().map(FilterValue::Uuid).collect()),
@@ -2638,7 +2656,7 @@ impl GatherService {
         context: &QueryContext,
     ) -> (QueryDefinition, bool) {
         let mut missing_current_item = false;
-        for filter in definition.all_filters_mut() {
+        for filter in definition.filters_and_conditions_mut() {
             if let FilterValue::Contextual(ref ctx_val) = filter.value {
                 filter.value = match ctx_val {
                     ContextualValue::CurrentUser => {
@@ -2767,6 +2785,7 @@ impl GatherService {
                     .collect();
 
                 child_def.filters.push(QueryFilter {
+                    table_alias: None,
                     field: include_def.child_field.clone(),
                     operator: FilterOperator::In,
                     value: FilterValue::List(filter_values),
@@ -2924,9 +2943,24 @@ impl GatherService {
     /// These provide standard queries that can replace hardcoded SQL
     /// throughout the admin interface and front-end.
     pub async fn register_default_views(&self) -> Result<()> {
+        for query in Self::default_views() {
+            let query_id = query.query_id.clone();
+            // Only register if not already in the database (don't overwrite customizations)
+            if self.get_query(&query_id).is_none() {
+                self.register_query(query)
+                    .await
+                    .context(format!("failed to register default view '{query_id}'"))?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The stock views [`Self::register_default_views`] registers.
+    pub fn default_views() -> Vec<GatherQuery> {
         use super::types::{DisplayFormat, PagerConfig, PagerStyle, QuerySort, SortDirection};
 
-        let defaults = vec![
+        vec![
             // ── 23.7: Core Content Gather Views ──
             GatherQuery {
                 query_id: "core.published_items".to_string(),
@@ -2935,6 +2969,7 @@ impl GatherService {
                 definition: QueryDefinition {
                     base_table: "item".to_string(),
                     filters: vec![QueryFilter {
+                        table_alias: None,
                         field: "status".to_string(),
                         operator: FilterOperator::Equals,
                         value: FilterValue::Integer(1),
@@ -2943,6 +2978,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -2972,6 +3008,7 @@ impl GatherService {
                     base_table: "item".to_string(),
                     filters: vec![
                         QueryFilter {
+                            table_alias: None,
                             field: "status".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::Integer(1),
@@ -2980,6 +3017,7 @@ impl GatherService {
                             widget: Default::default(),
                         },
                         QueryFilter {
+                            table_alias: None,
                             field: "type".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::String(String::new()),
@@ -2989,6 +3027,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -3018,6 +3057,7 @@ impl GatherService {
                     base_table: "item".to_string(),
                     filters: vec![
                         QueryFilter {
+                            table_alias: None,
                             field: "status".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::Integer(1),
@@ -3026,6 +3066,7 @@ impl GatherService {
                             widget: Default::default(),
                         },
                         QueryFilter {
+                            table_alias: None,
                             field: "author_id".to_string(),
                             operator: FilterOperator::Equals,
                             value: FilterValue::Contextual(ContextualValue::CurrentUser),
@@ -3035,6 +3076,7 @@ impl GatherService {
                         },
                     ],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -3057,6 +3099,7 @@ impl GatherService {
                 definition: QueryDefinition {
                     base_table: "item".to_string(),
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "changed".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -3087,6 +3130,7 @@ impl GatherService {
                     base_table: "comment".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "created".to_string(),
                         direction: SortDirection::Desc,
                         nulls: None,
@@ -3110,6 +3154,7 @@ impl GatherService {
                     base_table: "url_alias".to_string(),
                     stage_aware: false,
                     filters: vec![QueryFilter {
+                        table_alias: None,
                         field: "alias".to_string(),
                         operator: FilterOperator::Contains,
                         value: FilterValue::String(String::new()),
@@ -3118,6 +3163,7 @@ impl GatherService {
                         widget: Default::default(),
                     }],
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "alias".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -3141,6 +3187,7 @@ impl GatherService {
                     base_table: "role".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "weight".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -3164,6 +3211,7 @@ impl GatherService {
                     base_table: "content_type".to_string(),
                     stage_aware: false,
                     sorts: vec![QuerySort {
+                        table_alias: None,
                         field: "label".to_string(),
                         direction: SortDirection::Asc,
                         nulls: None,
@@ -3179,19 +3227,7 @@ impl GatherService {
                 plugin: "core".to_string(),
                 ..Default::default()
             },
-        ];
-
-        for query in defaults {
-            let query_id = query.query_id.clone();
-            // Only register if not already in the database (don't overwrite customizations)
-            if self.get_query(&query_id).is_none() {
-                self.register_query(query)
-                    .await
-                    .context(format!("failed to register default view '{query_id}'"))?;
-            }
-        }
-
-        Ok(())
+        ]
     }
 
     /// Validate a query definition for safety and correctness.
@@ -3210,15 +3246,7 @@ impl GatherService {
     ) -> Vec<String> {
         let mut errors = Vec::new();
 
-        // Max join depth
-        const MAX_JOIN_DEPTH: usize = 3;
-        if definition.relationships.len() > MAX_JOIN_DEPTH {
-            errors.push(format!(
-                "Too many relationships: {} (maximum {})",
-                definition.relationships.len(),
-                MAX_JOIN_DEPTH
-            ));
-        }
+        // Relationship counts, per mode (`Self::validate_relationships`).
 
         // Base table must be non-empty
         if definition.base_table.is_empty() {
@@ -3244,41 +3272,7 @@ impl GatherService {
             ));
         }
 
-        // Validate relationship table names, aliases, and field names
-        for rel in &definition.relationships {
-            if !is_safe_table_name(&rel.target_table) {
-                errors.push(format!(
-                    "Relationship target table '{}' contains invalid characters",
-                    rel.target_table
-                ));
-            } else if is_denied_gather_table(&rel.target_table)
-                || !(GATHER_JOIN_TABLES.contains(&rel.target_table.as_str())
-                    || own_tables.contains(&rel.target_table))
-            {
-                errors.push(format!(
-                    "Relationship target table '{}' may not be joined by a gather",
-                    rel.target_table
-                ));
-            }
-            if !is_safe_table_name(&rel.name) {
-                errors.push(format!(
-                    "Relationship alias '{}' contains invalid characters",
-                    rel.name
-                ));
-            }
-            if !is_valid_field_name(&rel.local_field) {
-                errors.push(format!(
-                    "Relationship local field '{}' contains invalid characters",
-                    rel.local_field
-                ));
-            }
-            if !is_valid_field_name(&rel.foreign_field) {
-                errors.push(format!(
-                    "Relationship foreign field '{}' contains invalid characters",
-                    rel.foreign_field
-                ));
-            }
-        }
+        errors.extend(Self::validate_relationships(definition, own_tables));
 
         // Validate select field names and table aliases
         for field in &definition.fields {
@@ -3368,6 +3362,316 @@ impl GatherService {
             }
         }
 
+        errors
+    }
+
+    /// The rules for relationships, and for every filter, sort and select
+    /// field that reads one: tables, aliases, modes, columns and limits.
+    /// Each message names the offending relationship.
+    fn validate_relationships(definition: &QueryDefinition, own_tables: &[String]) -> Vec<String> {
+        use super::types::RelationshipMode;
+        // Joins are capped as before; semi joins are cheap and capped apart.
+        const MAX_JOIN_DEPTH: usize = 3;
+        const MAX_EXISTS_RELATIONSHIPS: usize = 8;
+        const MAX_EXISTS_NESTING: usize = 3;
+
+        let mut errors = Vec::new();
+        let rels = &definition.relationships;
+        let joins = rels
+            .iter()
+            .filter(|r| r.mode == RelationshipMode::Join)
+            .count();
+        let exists = rels.len() - joins;
+        if joins > MAX_JOIN_DEPTH {
+            errors.push(format!(
+                "Too many relationships: {joins} (maximum {MAX_JOIN_DEPTH})"
+            ));
+        }
+        if exists > MAX_EXISTS_RELATIONSHIPS {
+            errors.push(format!(
+                "Too many exists relationships: {exists} (maximum {MAX_EXISTS_RELATIONSHIPS})"
+            ));
+        }
+        // An oversized definition is refused as it is; checking each of its
+        // relationships further would only repeat work on a rejected input.
+        if !errors.is_empty() {
+            return errors;
+        }
+
+        let find = |name: &str| rels.iter().position(|r| r.name == name);
+        let simple_operator = |op: &FilterOperator| op.is_column_comparison();
+
+        for (index, rel) in rels.iter().enumerate() {
+            let who = format!("Relationship '{}'", rel.name);
+            if !is_safe_table_name(&rel.target_table) {
+                errors.push(format!(
+                    "Relationship target table '{}' contains invalid characters",
+                    rel.target_table
+                ));
+            } else if is_denied_gather_table(&rel.target_table)
+                || !(super::joinable::is_joinable_table(&rel.target_table)
+                    || own_tables.contains(&rel.target_table))
+            {
+                errors.push(format!(
+                    "Relationship target table '{}' may not be joined by a gather",
+                    rel.target_table
+                ));
+            }
+            if !is_safe_table_name(&rel.name) {
+                errors.push(format!(
+                    "Relationship alias '{}' contains invalid characters",
+                    rel.name
+                ));
+            } else if rel.name == definition.base_table || find(&rel.name) != Some(index) {
+                errors.push(format!("{who}: the alias is already used"));
+            }
+            if !is_valid_field_name(&rel.local_field) {
+                errors.push(format!(
+                    "Relationship local field '{}' contains invalid characters",
+                    rel.local_field
+                ));
+            }
+            if !is_valid_field_name(&rel.foreign_field) {
+                errors.push(format!(
+                    "Relationship foreign field '{}' contains invalid characters",
+                    rel.foreign_field
+                ));
+            }
+
+            // Where local_field lives.
+            if let Some(local) = rel.local_table.as_deref()
+                && local != definition.base_table
+            {
+                match find(local) {
+                    None => errors.push(format!(
+                        "{who}: local_table '{local}' is not the base table or a relationship"
+                    )),
+                    Some(i) if i == index => {
+                        errors.push(format!("{who}: local_table cannot be itself"));
+                    }
+                    Some(i) => {
+                        let local_exists = rels[i].mode == RelationshipMode::Exists;
+                        if rel.mode == RelationshipMode::Join && (local_exists || i > index) {
+                            errors.push(format!(
+                                "{who}: a join can only start from the base table or an \
+                                 earlier join, not '{local}'"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Nesting depth (and cycles) of an exists chain.
+            if rel.mode == RelationshipMode::Exists {
+                let mut depth = 1;
+                let mut at = rel;
+                while let Some(local) = at.local_table.as_deref() {
+                    match find(local) {
+                        Some(i) if rels[i].mode == RelationshipMode::Exists => {
+                            depth += 1;
+                            at = &rels[i];
+                            if depth > MAX_EXISTS_NESTING + 1 {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if depth > MAX_EXISTS_NESTING {
+                    errors.push(format!(
+                        "{who}: exists relationships nest too deep (maximum {MAX_EXISTS_NESTING})"
+                    ));
+                }
+            }
+
+            let registered = super::joinable::joinable_table(&rel.target_table);
+            if let Some(table) = &registered {
+                // A right join keeps every right hand row, so a row scope in ON
+                // would not hide another viewer's rows.
+                if rel.join_type == crate::gather::types::JoinType::Right
+                    && rel.mode == RelationshipMode::Join
+                    && table.row_scope.is_some()
+                {
+                    errors.push(format!(
+                        "{who}: a right join to the scoped table '{}' could expose rows \
+                         outside its scope; use an inner or left join",
+                        rel.target_table
+                    ));
+                }
+                if !table.allows_column(&rel.foreign_field) {
+                    errors.push(format!(
+                        "{who}: column '{}' of '{}' may not be read by a gather",
+                        rel.foreign_field, rel.target_table
+                    ));
+                }
+                // A join to a table with unique keys must bind one fully, so
+                // it cannot multiply rows.
+                if rel.mode == RelationshipMode::Join && !table.unique_keys.is_empty() {
+                    let bound = |column: &String| {
+                        *column == rel.foreign_field
+                            || rel.conditions.iter().any(|c| {
+                                c.field == *column
+                                    && c.table_alias.is_none()
+                                    && c.operator == FilterOperator::Equals
+                                    && !matches!(
+                                        c.value,
+                                        FilterValue::Null(()) | FilterValue::List(_)
+                                    )
+                            })
+                    };
+                    if !table.unique_keys.iter().any(|key| key.iter().all(bound)) {
+                        errors.push(format!(
+                            "{who}: a join to '{}' must bind one of its unique keys {:?} \
+                             (foreign_field plus equality conditions), or it can multiply rows",
+                            rel.target_table, table.unique_keys
+                        ));
+                    }
+                }
+            }
+            if let Some(local) = rel.local_table.as_deref()
+                && let Some(i) = find(local)
+                && let Some(table) = super::joinable::joinable_table(&rels[i].target_table)
+                && !table.allows_column(&rel.local_field)
+            {
+                errors.push(format!(
+                    "{who}: column '{}' of '{}' may not be read by a gather",
+                    rel.local_field, rels[i].target_table
+                ));
+            }
+
+            for cond in &rel.conditions {
+                if !is_valid_field_name(&cond.field) {
+                    errors.push(format!(
+                        "{who}: condition field '{}' contains invalid characters",
+                        cond.field
+                    ));
+                    continue;
+                }
+                if is_secret_column(&cond.field) {
+                    errors.push(format!(
+                        "{who}: condition field '{}' may not be read by a gather",
+                        cond.field
+                    ));
+                }
+                if !simple_operator(&cond.operator) {
+                    errors.push(format!(
+                        "{who}: condition on '{}' uses an operator conditions do not support",
+                        cond.field
+                    ));
+                }
+                if cond.exposed {
+                    errors.push(format!(
+                        "{who}: condition on '{}' cannot be exposed",
+                        cond.field
+                    ));
+                }
+                if cond.table_alias.is_some() {
+                    errors.push(format!(
+                        "{who}: a condition reads the relationship's own table, so it \
+                         cannot set table_alias"
+                    ));
+                }
+                if let Some(table) = &registered
+                    && !table.allows_column(&cond.field)
+                {
+                    errors.push(format!(
+                        "{who}: column '{}' of '{}' may not be read by a gather",
+                        cond.field, rel.target_table
+                    ));
+                }
+            }
+        }
+
+        // The alias a filter, sort or select field reads, checked.
+        let alias_ok = |alias: &str, column: &str, what: &str, errors: &mut Vec<String>| {
+            let Some(i) = find(alias) else {
+                errors.push(format!("{what} names unknown relationship '{alias}'"));
+                return;
+            };
+            if rels[i].mode != RelationshipMode::Join {
+                errors.push(format!(
+                    "Relationship '{alias}': an exists relationship is only a predicate, \
+                     so {what} cannot read it"
+                ));
+            }
+            if let Some(table) = super::joinable::joinable_table(&rels[i].target_table)
+                && !table.allows_column(column)
+            {
+                errors.push(format!(
+                    "Relationship '{alias}': column '{column}' of '{}' may not be read by a gather",
+                    rels[i].target_table
+                ));
+            }
+        };
+        for filter in definition.all_filters() {
+            match filter.operator {
+                FilterOperator::Exists | FilterOperator::NotExists => {
+                    match find(&filter.field) {
+                        Some(i) if rels[i].mode == RelationshipMode::Exists => {
+                            if rels[i].local_table.as_deref().is_some_and(|l| {
+                                find(l).is_some_and(|j| rels[j].mode == RelationshipMode::Exists)
+                            }) {
+                                errors.push(format!(
+                                    "Relationship '{}': a nested exists relationship applies \
+                                     inside its parent and cannot be filtered on its own",
+                                    filter.field
+                                ));
+                            }
+                        }
+                        _ => errors.push(format!(
+                            "Filter '{}' with operator exists must name a relationship in \
+                             exists mode",
+                            filter.field
+                        )),
+                    }
+                    if filter.table_alias.is_some() {
+                        errors.push(format!(
+                            "Filter '{}' with operator exists cannot set table_alias",
+                            filter.field
+                        ));
+                    }
+                }
+                _ => {
+                    if let Some(alias) = filter.table_alias.as_deref() {
+                        alias_ok(
+                            alias,
+                            &filter.field,
+                            &format!("a filter on '{}'", filter.field),
+                            &mut errors,
+                        );
+                        if !simple_operator(&filter.operator) {
+                            errors.push(format!(
+                                "Filter '{}' on relationship '{alias}' uses an operator a \
+                                 related table does not support",
+                                filter.field
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for sort in &definition.sorts {
+            if let Some(alias) = sort.table_alias.as_deref() {
+                alias_ok(
+                    alias,
+                    &sort.field,
+                    &format!("a sort on '{}'", sort.field),
+                    &mut errors,
+                );
+            }
+        }
+        for field in &definition.fields {
+            if let Some(alias) = field.table_alias.as_deref()
+                && find(alias).is_some()
+            {
+                alias_ok(
+                    alias,
+                    &field.field_name,
+                    &format!("select field '{}'", field.field_name),
+                    &mut errors,
+                );
+            }
+        }
         errors
     }
 
@@ -3541,7 +3845,7 @@ impl GatherService {
 /// Tables no gather definition may read, from any source, as a base or a join.
 ///
 /// Accounts, credentials, tokens, permissions, secrets and logs that record
-/// them. It always wins over [`GATHER_JOIN_TABLES`] and over a registered
+/// them. It always wins over the joinable table registry and over a registered
 /// record type's table. Any table whose name begins with `_sqlx` or `pg_` is
 /// refused as well (see [`is_denied_gather_table`]).
 pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
@@ -3572,17 +3876,6 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "webhook_delivery",
     // Job payloads, which carry whatever a plugin queued.
     "plugin_queue",
-];
-
-/// The only tables a gather relationship may join.
-pub(crate) const GATHER_JOIN_TABLES: &[&str] = &[
-    "item",
-    "item_translation",
-    "category",
-    "category_tag",
-    "category_tag_hierarchy",
-    "url_alias",
-    "file_managed",
 ];
 
 /// Whether a gather route pattern (`/topics/{slug}`) matches `path`.
@@ -3938,6 +4231,7 @@ mod tests {
                 base_table: "item".to_string(),
                 item_type: Some("blog".to_string()),
                 sorts: vec![QuerySort {
+                    table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,
@@ -4037,6 +4331,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.user_id".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Contextual(ContextualValue::CurrentUser),
@@ -4060,6 +4355,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.user_id".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Contextual(ContextualValue::CurrentUser),
@@ -4084,6 +4380,7 @@ mod tests {
 
     fn filter(field: &str, op: FilterOperator, value: FilterValue, exposed: bool) -> QueryFilter {
         QueryFilter {
+            table_alias: None,
             field: field.to_string(),
             operator: op,
             value,
@@ -4205,6 +4502,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "created".to_string(),
                 operator: FilterOperator::LessThan,
                 value: FilterValue::Contextual(ContextualValue::CurrentTime),
@@ -4240,6 +4538,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.category".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Contextual(ContextualValue::UrlArg("category".to_string())),
@@ -4264,6 +4563,7 @@ mod tests {
 
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "fields.field_start_date".to_string(),
                 operator: FilterOperator::GreaterOrEqual,
                 value: FilterValue::Contextual(ContextualValue::CurrentDate),
@@ -4503,6 +4803,9 @@ mod tests {
         let def = QueryDefinition {
             relationships: (0..4)
                 .map(|i| QueryRelationship {
+                    mode: Default::default(),
+                    conditions: Vec::new(),
+                    local_table: None,
                     name: format!("rel_{i}"),
                     target_table: format!("table_{i}"),
                     join_type: JoinType::Inner,
@@ -4522,6 +4825,9 @@ mod tests {
         use crate::gather::types::{JoinType, QueryRelationship};
         let def = QueryDefinition {
             relationships: vec![QueryRelationship {
+                mode: Default::default(),
+                conditions: Vec::new(),
+                local_table: None,
                 name: "bad_rel".to_string(),
                 target_table: "bad table!".to_string(),
                 join_type: JoinType::Inner,
@@ -4563,6 +4869,7 @@ mod tests {
     fn validate_definition_invalid_filter_field() {
         let def = QueryDefinition {
             filters: vec![QueryFilter {
+                table_alias: None,
                 field: "status; DROP TABLE".to_string(),
                 operator: FilterOperator::Equals,
                 value: FilterValue::Integer(1),
@@ -4584,6 +4891,7 @@ mod tests {
     fn validate_definition_invalid_sort_field() {
         let def = QueryDefinition {
             sorts: vec![QuerySort {
+                table_alias: None,
                 field: "bad field!".to_string(),
                 direction: SortDirection::Asc,
                 nulls: None,
@@ -4674,6 +4982,9 @@ mod tests {
         use crate::gather::types::QueryRelationship;
         let def = QueryDefinition {
             relationships: vec![QueryRelationship {
+                mode: Default::default(),
+                conditions: Vec::new(),
+                local_table: None,
                 name: "bad alias!".to_string(),
                 target_table: "users".to_string(),
                 join_type: crate::gather::types::JoinType::Inner,
@@ -4840,6 +5151,7 @@ mod tests {
                     label: None,
                 }],
                 filters: vec![QueryFilter {
+                    table_alias: None,
                     field: name.to_string(),
                     operator: FilterOperator::Equals,
                     value: FilterValue::String(String::new()),
@@ -4848,6 +5160,7 @@ mod tests {
                     widget: Default::default(),
                 }],
                 sorts: vec![QuerySort {
+                    table_alias: None,
                     field: name.to_string(),
                     direction: SortDirection::Asc,
                     nulls: None,
@@ -4899,6 +5212,9 @@ mod tests {
 
     fn join(alias: &str, table: &str) -> crate::gather::types::QueryRelationship {
         crate::gather::types::QueryRelationship {
+            mode: Default::default(),
+            conditions: Vec::new(),
+            local_table: None,
             name: alias.to_string(),
             target_table: table.to_string(),
             join_type: crate::gather::types::JoinType::Left,

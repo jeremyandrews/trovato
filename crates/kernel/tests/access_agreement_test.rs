@@ -972,6 +972,7 @@ fn every_sql_visibility_predicate_agrees_with_the_access_rule() {
                 base_table: "item".to_string(),
                 item_type: None,
                 filters: vec![QueryFilter {
+                    table_alias: None,
                     field: "title".to_string(),
                     operator: FilterOperator::Contains,
                     value: FilterValue::String(marker.clone()),

@@ -131,6 +131,7 @@ fn single_choice_definition(item_type: &str) -> QueryDefinition {
         base_table: "item".to_string(),
         item_type: Some(item_type.to_string()),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "fields.field_choice".to_string(),
             operator: FilterOperator::Equals,
             value: FilterValue::Null(()),
@@ -147,6 +148,7 @@ fn multi_choices_definition(item_type: &str) -> QueryDefinition {
         base_table: "item".to_string(),
         item_type: Some(item_type.to_string()),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "fields.field_choices".to_string(),
             operator: FilterOperator::Custom("jsonb_array_contains".to_string()),
             value: FilterValue::Null(()),

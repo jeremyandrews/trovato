@@ -281,6 +281,7 @@ fn a_feed_built_under_it_carries_the_ip_absolute_link() {
                 base_table: "item".to_string(),
                 item_type: Some(ITEM_TYPE.to_string()),
                 sorts: vec![QuerySort {
+                    table_alias: None,
                     field: "created".to_string(),
                     direction: SortDirection::Desc,
                     nulls: None,

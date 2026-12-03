@@ -99,6 +99,7 @@ async fn first_row_fields(
         base_table: "item".to_string(),
         item_type: Some(ITEM_TYPE.to_string()),
         filters: vec![QueryFilter {
+            table_alias: None,
             field: "title".to_string(),
             operator: FilterOperator::Contains,
             value: FilterValue::String(marker.to_string()),
