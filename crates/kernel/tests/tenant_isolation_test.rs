@@ -2556,7 +2556,7 @@ fn files_never_cross_blogs() {
         ] {
             let (foreign_status, _) = raw_get(app, &host_a, &cookies_a, &foreign).await;
             let (missing_status, _) = raw_get(app, &host_a, &cookies_a, &missing).await;
-            if foreign_status != missing_status || foreign_status.is_success() {
+            if foreign_status != missing_status || foreign_status != StatusCode::NOT_FOUND {
                 failures.push(format!(
                     "B's file {route} on A: {foreign_status}, a missing file is {missing_status}"
                 ));
