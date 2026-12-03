@@ -311,12 +311,17 @@ pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
 }
 
 /// Rebuild `engine`'s map from `site_config`. On a read failure the map in
-/// use is kept. The caller holds `engine.lock_applying()`.
-pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEngine) {
+/// use is kept and `false` returned, so a generation watcher retries. The
+/// caller holds `engine.lock_applying()`.
+pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEngine) -> bool {
     match read_rows(pool).await {
-        Ok(rows) => engine.set_map(build_map(&engine.themes(), &rows)),
+        Ok(rows) => {
+            engine.set_map(build_map(&engine.themes(), &rows));
+            true
+        }
         Err(e) => {
             tracing::warn!(error = %e, "failed to read the theme settings; keeping the themes in use");
+            false
         }
     }
 }

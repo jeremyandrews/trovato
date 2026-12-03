@@ -379,14 +379,15 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
 /// Read every blog's stored theme choice and settings and apply them to
 /// `engine` (`theme::choice::build_map`). A missing or unreadable choice, or
 /// a theme that is no longer installed or offered, resolves as
-/// `theme::choice` says, down to the stock theme.
-pub async fn load_active(pool: &sqlx::PgPool, engine: &super::ThemeEngine) {
+/// `theme::choice` says, down to the stock theme. `false` when the rows
+/// could not be read: the themes in use are kept.
+pub async fn load_active(pool: &sqlx::PgPool, engine: &super::ThemeEngine) -> bool {
     let _applying = engine.lock_applying().await;
     // One read of every theme row: a save on another server commits its
     // keys in one transaction and bumps `Themes` after it commits, so a
     // rebuild that read across that commit is replaced on this server's
     // next poll.
-    super::choice::rebuild_locked(pool, engine).await;
+    super::choice::rebuild_locked(pool, engine).await
 }
 
 /// Store the theme choice, apply it here, and tell every other server.

@@ -1683,7 +1683,10 @@ impl AppState {
                 self.items().view_counter().clear();
             }
             CacheKind::Themes => {
-                crate::theme::registry::load_active(self.db(), self.theme()).await;
+                // A failed read keeps the map in use; retried next poll.
+                if !crate::theme::registry::load_active(self.db(), self.theme()).await {
+                    return false;
+                }
             }
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
