@@ -168,6 +168,9 @@ in, and which targets share its database, change whenever the weights do. If it
 needs a plugin's tables, call `common::ensure_plugin_tables`; if it needs a
 plugin enabled, enable it; never rely on a target that sorts before it.
 
+Which scope a new test should have, and the lightest tool that covers it, is
+in [the test pyramid](testing-pyramid.md).
+
 ## The budgets
 
 | What | Budget | Where |
