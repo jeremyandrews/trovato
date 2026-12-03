@@ -8,12 +8,29 @@
 # time and fails the second, and until the second run existed nothing in CI
 # could see it.
 #
-#   SHARD=1 TOTAL_SHARDS=3 ./scripts/ci-test-shard.sh
+#   SHARD=1 TOTAL_SHARDS=4 ./scripts/ci-test-shard.sh
+#
+# CARGO_TEST is the command that builds and runs them, `cargo test` unless
+# set: the Coverage job runs the same partition under `cargo llvm-cov
+# --no-report`, so each of its shards links only its own share of the
+# instrumented test binaries.
 #
 # Deliberately free of bash-4isms (no mapfile, no associative arrays) so it runs
 # on a developer machine, including macOS's bash 3.2. A CI script nobody can
 # execute locally is a script that only gets debugged by pushing.
 set -euo pipefail
+
+# PASS_TIME_FILE, when set, gets this pass's seconds, from here to the end
+# however it ends: in the first pass that is building and linking the shard's
+# test binaries plus running them, in the second running them again. The
+# shard and suite budgets (scripts/ci-time-budgets.sh) read it. Written on a
+# failure too, so the artifact still holds it.
+PASS_TIME_FILE="${PASS_TIME_FILE:-}"
+# shellcheck disable=SC2034 # read by the trap below
+PASS_START=$(date +%s)
+if [ -n "$PASS_TIME_FILE" ]; then
+  trap 'echo $(( $(date +%s) - PASS_START )) > "$PASS_TIME_FILE"' EXIT
+fi
 
 SHARD="${SHARD:?SHARD must be set}"
 TOTAL_SHARDS="${TOTAL_SHARDS:?TOTAL_SHARDS must be set}"
@@ -55,7 +72,7 @@ fi
 echo "Discovered $TOTAL integration test targets across the workspace."
 
 # One cargo invocation runs the shard (below), and `--test <name>` selects that
-# name in every package passed with `-p`. Two packages with a target of the
+# name in every package of the workspace. Two packages with a target of the
 # same name would therefore both run on a shard that was assigned only one of
 # them, and the timings could not tell the two apart. Refused, rather than
 # handled, until a second package with a clashing name exists.
@@ -132,14 +149,24 @@ printf '%s\n' "$MINE" | sed 's/^/  /'
 # Optional: unset, nothing is written.
 #   TIMINGS_FILE       one `<package>::<target> <seconds>` line per target
 #   TEST_TIMINGS_FILE  one `<package>::<target> <test> <seconds>` line per test
+#   PASS_TIME_FILE     this pass's seconds (see the top of this script)
 TIMINGS_FILE="${TIMINGS_FILE:-}"
 TEST_TIMINGS_FILE="${TEST_TIMINGS_FILE:-}"
 
-# ONE cargo invocation for the whole shard, every package and every selected
-# target. One per package, which this was, built the kernel a second time for
-# `trovato-mcp`'s single target, because each `-p` selection resolves the
-# kernel's features on its own: two minutes of the shard for one test file
-# (run 45397439767). cargo still runs the targets one after another, so no two
+# ONE cargo invocation for the whole shard, every selected target. One per
+# package, which this was, built the kernel a second time for `trovato-mcp`'s
+# single target, because each `-p` selection resolves the kernel's features on
+# its own: two minutes of the shard for one test file (run 45397439767).
+#
+# `--workspace`, not `-p` for each package with a target here, for the same
+# reason: features are resolved over the packages selected, and trovato-mcp
+# turns on clap's `env`, which the kernel's own selection does not. The unit
+# and doc steps before this build the whole workspace, so a shard without
+# trovato-mcp's target compiled trovato-kernel, trovato-sdk and
+# trovato-test-utils a second time with other hashes: 95 and 108 s of shards 1
+# and 2 in run 46748047179 (B396). With `--workspace` and `--test` filters,
+# cargo still builds only the named test binaries and what they need, with the
+# features the unit and doc steps used. cargo still runs the targets one after another, so no two
 # of them touch the database at the same time; the tests INSIDE a target run
 # in parallel (four threads, below), as they do in a local `cargo test`, which
 # is what the targets' own locks are written for.
@@ -165,16 +192,24 @@ export RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}"
 # It is set through a runner, so the test process gets it and the compiler does
 # not: build scripts read RUSTC_BOOTSTRAP to switch on nightly-only code, and
 # setting it for the build would change what is built and rebuild everything.
-RUNNER="target.'cfg(all())'.runner = ['env', 'RUSTC_BOOTSTRAP=1']"
+# The runner is given as the host target's CARGO_TARGET_<TRIPLE>_RUNNER rather
+# than `--config`, which `cargo llvm-cov` refuses.
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+if [ -z "$HOST" ]; then
+  echo "::error::could not read the host target from rustc -vV"
+  exit 1
+fi
+RUNNER_VAR="CARGO_TARGET_$(printf '%s' "$HOST" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
+export "$RUNNER_VAR=env RUSTC_BOOTSTRAP=1"
 
-PKGS=$(printf '%s\n' "$MINE" | awk '{print $1}' | sort -u | awk '{printf " -p %s", $1}')
+CARGO_TEST="${CARGO_TEST:-cargo test}"
 FLAGS=$(printf '%s\n' "$MINE" | awk '{printf " --test %s", $2}')
-echo "::group::cargo test$PKGS$FLAGS"
-# Unquoted on purpose: PKGS and FLAGS are built-up argument lists.
+echo "::group::$CARGO_TEST --workspace$FLAGS"
+# Unquoted on purpose: CARGO_TEST and FLAGS are built-up argument lists.
 # shellcheck disable=SC2086
 # MINE goes in through the environment: BSD awk refuses a newline in `-v`.
 # --no-fail-fast: one failing target must not hide the targets after it.
-cargo test --no-fail-fast --config "$RUNNER" $PKGS $FLAGS -- -Z unstable-options --report-time 2>&1 \
+$CARGO_TEST --no-fail-fast --workspace $FLAGS -- -Z unstable-options --report-time 2>&1 \
   | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk"
 echo "::endgroup::"
 

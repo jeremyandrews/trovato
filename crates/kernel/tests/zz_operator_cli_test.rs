@@ -929,9 +929,11 @@ async fn cache_clear_makes_a_running_server_serve_a_direct_write() {
     let _serial = CLEARING.lock().await;
     let db = migrated("cli_cache_clear").await;
     sqlx::query(
-        "INSERT INTO site_config (key, value) VALUES ('installed', 'true'::jsonb) \
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        "INSERT INTO site_config (tenant_id, key, value) \
+         VALUES ($1, 'installed', 'true'::jsonb) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
     )
+    .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
     .execute(db.pool())
     .await
     .unwrap();
@@ -1003,9 +1005,10 @@ async fn cache_clear_drops_the_shared_search_settings() {
                 ..Default::default()
             };
             sqlx::query(
-                "INSERT INTO site_config (key, value) VALUES ('search', $1) \
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                "INSERT INTO site_config (tenant_id, key, value) VALUES ($1, 'search', $2) \
+                 ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value",
             )
+            .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
             .bind(serde_json::to_value(&settings).unwrap())
             .execute(&pool)
             .await

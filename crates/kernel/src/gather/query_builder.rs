@@ -52,6 +52,11 @@ pub struct GatherQueryBuilder {
     /// When set, adds `WHERE tenant_id = $id` to all queries.
     /// `None` means no tenant filtering (backward compatible).
     tenant_id: Option<Uuid>,
+    /// The tenant whose rows a join onto a per blog table may reach
+    /// (hosted tenancy part 2). Set by [`Self::with_tenant`], and on its own
+    /// by [`Self::with_join_tenant`] for a gather whose base table is shared:
+    /// a shared base row must not lead to another blog's tag or item.
+    join_tenant_id: Option<Uuid>,
     /// The viewer whose SQL-expressible access is pushed into the query as a
     /// mandatory predicate (Story 3.4). `None` disables the SQL predicate
     /// (item-access is then enforced entirely by the post-fetch pass); a viewer
@@ -75,6 +80,11 @@ pub struct GatherQueryBuilder {
     /// Whether the item type's GIN over the whole copy is ready, so several
     /// equalities can be asked of it at once.
     type_gin: bool,
+    /// The group access predicate for the viewer (B298a), built by
+    /// [`crate::group::GroupRules::predicate`]: grouped rows the viewer may
+    /// not see are never fetched. `None` when no group type governs the
+    /// queried item types, which leaves the emitted SQL as it was.
+    group_predicate: Option<crate::group::GroupPredicate>,
 }
 
 impl GatherQueryBuilder {
@@ -86,11 +96,13 @@ impl GatherQueryBuilder {
             extensions: None,
             language: None,
             tenant_id: None,
+            join_tenant_id: None,
             viewer: None,
             record_published_column: None,
             field_kinds: HashMap::new(),
             served: HashSet::new(),
             type_gin: false,
+            group_predicate: None,
         }
     }
 
@@ -105,11 +117,13 @@ impl GatherQueryBuilder {
             extensions: None,
             language: None,
             tenant_id: None,
+            join_tenant_id: None,
             viewer: None,
             record_published_column: None,
             field_kinds: HashMap::new(),
             served: HashSet::new(),
             type_gin: false,
+            group_predicate: None,
         }
     }
 
@@ -126,6 +140,15 @@ impl GatherQueryBuilder {
     /// Set the tenant ID for multi-tenant query filtering.
     pub fn with_tenant(mut self, tenant_id: Uuid) -> Self {
         self.tenant_id = Some(tenant_id);
+        self.join_tenant_id = Some(tenant_id);
+        self
+    }
+
+    /// Restrict joins onto per blog tables to `tenant_id`'s rows (and the
+    /// shared ones a blog sees: the network's vocabularies, the workflow
+    /// stages) without filtering the base table.
+    pub fn with_join_tenant(mut self, tenant_id: Uuid) -> Self {
+        self.join_tenant_id = Some(tenant_id);
         self
     }
 
@@ -133,6 +156,13 @@ impl GatherQueryBuilder {
     /// mandatory predicate (Story 3.4). Applied by `build`/`build_count`.
     pub fn with_viewer(mut self, viewer: Option<UserContext>) -> Self {
         self.viewer = viewer;
+        self
+    }
+
+    /// Set the group access predicate (B298a), applied with the other
+    /// mandatory access predicates of an item gather.
+    pub fn with_group_predicate(mut self, predicate: Option<crate::group::GroupPredicate>) -> Self {
+        self.group_predicate = predicate;
         self
     }
 
@@ -314,15 +344,23 @@ impl GatherQueryBuilder {
     /// that post-fetch pass — this predicate only cheaply narrows the candidate
     /// scan so the over-fetch loop is not scanning the corpus.
     ///
-    /// Scope (deliberately conservative — flagged for review): the predicate is
-    /// applied only for an **anonymous** viewer whose permission set carries no
-    /// `any`/`own` grant marker (the standard anonymous role), as `status = 1`.
-    /// For authenticated / richly-permissioned viewers, encoding the full role
-    /// tier in SQL risks diverging from `check_access` and over-excluding
-    /// `view any`-granted unpublished content, so their item access is enforced
-    /// entirely by the post-fetch pass (bounded by the over-fetch scan cap).
+    /// Scope (deliberately conservative): the predicate is applied only for
+    /// an **anonymous** viewer whose role permissions grant nothing beyond
+    /// the published fast path (the standard anonymous role), as `status =
+    /// 1`. Whether they do is read from the item rule's own table of role
+    /// grants ([`crate::access::sql::roles_may_grant`]), so a type grant
+    /// under its older name (`view article content`) counts as much as
+    /// `view any article` (B401). For authenticated viewers their item
+    /// access is enforced entirely by the post-fetch pass (bounded by the
+    /// over-fetch scan cap). A plugin's Grant on an unpublished item to the
+    /// anonymous visitor is not seen here: no in-tree plugin gives one.
     fn add_access_predicate(&self, query: &mut SelectStatement) {
         if self.is_item_table() {
+            // Group rules (B298a): exact, not a superset. The post fetch
+            // `check_access` pass applies the same rule source again.
+            if let Some(predicate) = &self.group_predicate {
+                query.and_where(predicate.expr());
+            }
             let Some(viewer) = &self.viewer else {
                 return;
             };
@@ -332,10 +370,15 @@ impl GatherQueryBuilder {
             // Only push down for an anonymous viewer with no unpublished-granting
             // permission — the case that is provably sound without replicating the
             // role-permission logic in SQL.
-            let unpublished_grant_possible = viewer
-                .permissions
-                .iter()
-                .any(|p| p.contains("any") || p.contains("own"));
+            // A group role can grant an anonymous viewer unpublished items
+            // too (B298a); the group predicate says whether one does.
+            let unpublished_grant_possible = crate::access::sql::roles_may_grant(
+                &crate::access::ViewerFacts::of(viewer),
+                "view",
+            ) || self
+                .group_predicate
+                .as_ref()
+                .is_some_and(crate::group::GroupPredicate::may_allow_unpublished);
             if !viewer.authenticated && !unpublished_grant_possible {
                 query.and_where(
                     Expr::col((
@@ -568,12 +611,41 @@ impl GatherQueryBuilder {
             ))
             .equals((Alias::new(&rel.name), Alias::new(&rel.foreign_field)));
 
-            query.join_as(
-                join_type,
-                Alias::new(&rel.target_table),
-                Alias::new(&rel.name),
-                on_condition,
-            );
+            // A joined per blog table is the request's blog's rows only, as
+            // the base table is (hosted tenancy part 2), plus what a blog
+            // shares: the network's vocabularies and the workflow stages, as
+            // the category models read them. Without a tenant the join is
+            // what it was.
+            match self.join_tenant_id {
+                Some(tid) if crate::tenant_scope::is_per_blog_table(&rel.target_table) => {
+                    let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+                    let visible = match rel.target_table.as_str() {
+                        "category" => sea_query::Condition::any()
+                            .add(tenant_col.clone().eq(tid))
+                            .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
+                        "category_tag" => sea_query::Condition::any().add(tenant_col.eq(tid)).add(
+                            Expr::col((Alias::new(&rel.name), Alias::new("category_id")))
+                                .eq("stages"),
+                        ),
+                        _ => sea_query::Condition::all().add(tenant_col.eq(tid)),
+                    };
+                    let on = sea_query::Condition::all().add(on_condition).add(visible);
+                    query.join_as(
+                        join_type,
+                        Alias::new(&rel.target_table),
+                        Alias::new(&rel.name),
+                        on,
+                    );
+                }
+                _ => {
+                    query.join_as(
+                        join_type,
+                        Alias::new(&rel.target_table),
+                        Alias::new(&rel.name),
+                        on_condition,
+                    );
+                }
+            }
         }
     }
 
@@ -1703,6 +1775,35 @@ mod tests {
              AND \"item\".\"stage_id\" = '0193a5a0-0000-7000-8000-000000000001' \
              AND \"item\".\"type\" = 'blog'"
         );
+    }
+
+    /// A type grant under its older name lets the item check show the
+    /// anonymous visitor an unpublished item of the type, so Gather does
+    /// not narrow them to published rows; `access content` alone does.
+    #[test]
+    fn a_legacy_type_grant_keeps_unpublished_candidates_for_the_anonymous() {
+        use crate::tap::UserContext;
+        let def = QueryDefinition {
+            base_table: "item".to_string(),
+            item_type: Some("article".to_string()),
+            ..Default::default()
+        };
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec![
+            "access content".to_string(),
+            "view article content".to_string(),
+        ];
+        let sql = GatherQueryBuilder::new(def.clone(), LIVE_STAGE_ID)
+            .with_viewer(Some(anonymous))
+            .build_count();
+        assert!(!sql.contains("\"status\""), "{sql}");
+
+        let mut plain = UserContext::anonymous();
+        plain.permissions = vec!["access content".to_string()];
+        let sql = GatherQueryBuilder::new(def, LIVE_STAGE_ID)
+            .with_viewer(Some(plain))
+            .build_count();
+        assert!(sql.contains("\"item\".\"status\" = 1"), "{sql}");
     }
 
     #[test]

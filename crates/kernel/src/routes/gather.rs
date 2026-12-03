@@ -27,19 +27,28 @@ use uuid::Uuid;
 use super::helpers::{html_escape as escape_html, require_permission_json};
 use crate::error::AppError;
 
-/// Determine the language for `QueryContext` from a resolved language extension.
+/// The language a gather runs in for a page in `language`: `Some` when the
+/// translation overlay applies, `None` when it does not.
 ///
-/// Returns `Some(lang)` when the active language differs from the site default,
-/// signalling that translation overlay should be applied.
-fn language_for_context(lang: &ResolvedLanguage, default: &str) -> Option<String> {
-    query_language(&lang.0, default)
+/// The overlay reads `item_translation`, which belongs to the content
+/// translation plugin, so it applies only where that plugin is on, and only
+/// in a language other than the site default. A site with two languages and
+/// no content translation used to JOIN the missing table on every gather page
+/// outside the default language and answer 500 (B371).
+pub fn query_language(state: &AppState, language: &str) -> Option<String> {
+    overlay_language(
+        language,
+        &state.default_language(),
+        state.is_plugin_enabled(TRANSLATION_PLUGIN),
+    )
 }
 
-/// The language a gather runs in for a page in `language`: `Some` when it
-/// differs from the site default, so the translation overlay applies, and
-/// `None` for the default language, which needs none.
-pub fn query_language(language: &str, default: &str) -> Option<String> {
-    (language != default).then(|| language.to_string())
+/// The plugin that owns `item_translation`.
+const TRANSLATION_PLUGIN: &str = "trovato_content_translation";
+
+/// [`query_language`] without the state it reads.
+fn overlay_language(language: &str, default: &str, translation_enabled: bool) -> Option<String> {
+    (translation_enabled && language != default).then(|| language.to_string())
 }
 
 /// Create the gather router.
@@ -373,13 +382,17 @@ async fn execute_query(
     Query(params): Query<ExecuteParams>,
 ) -> Result<Response, AppError> {
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
-    if let Some(query) = state.gather().get_query(&query_id)
-        && let Err(denied) = authorize_gather(&viewer, &query)
-    {
+    // An unknown gather, or one not served on this host (a network wide one
+    // on a blog host), is a 404, as `GET /query/{id}` answers.
+    let query = state
+        .gather()
+        .get_query(&query_id)
+        .ok_or_else(|| AppError::not_found_id("query", &query_id))?;
+    if let Err(denied) = authorize_gather(&viewer, &query) {
         return Ok(gather_denied_json(&denied));
     }
     let user_id = viewer.authenticated.then_some(viewer.id);
-    let language = language_for_context(&resolved_lang, &state.default_language());
+    let language = query_language(&state, &resolved_lang.0);
     let context = QueryContext {
         current_user_id: user_id,
         viewer: Some(viewer),
@@ -428,7 +441,7 @@ async fn execute_adhoc_query(
 
     let viewer = crate::routes::item::get_user_context(&session, &state).await;
     let user_id = viewer.authenticated.then_some(viewer.id);
-    let language = language_for_context(&resolved_lang, &state.default_language());
+    let language = query_language(&state, &resolved_lang.0);
     let context = QueryContext {
         current_user_id: user_id,
         viewer: Some(viewer),
@@ -495,7 +508,7 @@ async fn render_query_html(
         params = params.with_link_base(requested_path.clone());
     }
     let base_path = canonical.unwrap_or_else(|| format!("/gather/{query_id}"));
-    let language = language_for_context(&resolved_lang, &state.default_language());
+    let language = query_language(&state, &resolved_lang.0);
     match execute_and_render(
         &state,
         &session,
@@ -1596,19 +1609,22 @@ mod pager_tests {
 
 #[cfg(test)]
 mod language_context_tests {
-    use super::language_for_context;
-    use crate::middleware::language::ResolvedLanguage;
+    use super::overlay_language;
 
     #[test]
-    fn none_when_resolved_matches_default() {
-        let lang = ResolvedLanguage("en".to_string());
-        assert_eq!(language_for_context(&lang, "en"), None);
+    fn none_in_the_default_language() {
+        assert_eq!(overlay_language("en", "en", true), None);
     }
 
     #[test]
-    fn some_when_resolved_differs_from_default() {
-        let lang = ResolvedLanguage("fr".to_string());
-        assert_eq!(language_for_context(&lang, "en"), Some("fr".to_string()));
+    fn some_in_another_language_with_translation_on() {
+        assert_eq!(overlay_language("fr", "en", true), Some("fr".to_string()));
+    }
+
+    /// Without the plugin there is no `item_translation` to read.
+    #[test]
+    fn none_in_another_language_with_translation_off() {
+        assert_eq!(overlay_language("fr", "en", false), None);
     }
 }
 

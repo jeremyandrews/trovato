@@ -588,7 +588,10 @@ fn failing_job_retries_with_backoff_then_dead_letters() {
         assert_eq!(status, "ready");
         assert_eq!(attempts, 1);
         assert!(next_at > now(), "rescheduled into the future (backoff)");
-        assert!(last_error.is_some(), "error preserved across retry");
+        assert!(
+            last_error.as_deref().unwrap().contains("wasm trap"),
+            "{last_error:?}"
+        );
 
         // Simulate the backoff window elapsing.
         sqlx::query("UPDATE plugin_queue SET next_attempt_at = 0 WHERE id = $1")
@@ -1351,6 +1354,77 @@ fn a_job_that_burns_its_cpu_budget_is_dead_lettered_not_retried() {
     });
 }
 
+/// A claim of one takes one row, whatever plan Postgres picks for it.
+///
+/// The claim was `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP
+/// LOCKED)`. Once the table's statistics say it is nearly empty, which is how
+/// CI's second pass over the same database finds it, Postgres plans that as a
+/// nested loop semi join and reruns the subquery for every outer row. Each
+/// rerun skips the row the statement has just updated, so `LIMIT 1` yields
+/// the next one, and the claim took all eight. A width-1 queue then ran its
+/// whole backlog at once: this is why `a_drain_pass_stops_at_its_time_budget`
+/// sometimes found two or four jobs dead, or none left (B371).
+///
+/// The statistics are set up inside a transaction that is rolled back, so the
+/// queue rows of other plugins are untouched when it ends, and analyzed again
+/// afterward.
+#[test]
+fn a_claim_of_one_takes_one_row_on_a_table_analyzed_empty() {
+    serial(async {
+        let pool = fresh_pool().await;
+        clean_queue(&pool).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM plugin_queue")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("ANALYZE plugin_queue")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            sqlx::query(
+                "INSERT INTO plugin_queue \
+                   (plugin_name, queue_name, payload, created_at, priority, max_attempts, \
+                    next_attempt_at, status, attempts, locked_until) \
+                 VALUES ($1, 'test_queue', '{}'::jsonb, 1, 0, 3, 0, 'ready', 0, 0)",
+            )
+            .bind(FIXTURE)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+
+        let now = now();
+        let claimed = sqlx::query(trovato_kernel::cron::QUEUE_CLAIM_SQL)
+            .bind(FIXTURE)
+            .bind(now + 60)
+            .bind(now)
+            .bind(1_i64)
+            .bind("test_queue")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let still_ready: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM plugin_queue WHERE plugin_name = $1 AND status = 'ready'",
+        )
+        .bind(FIXTURE)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        // The row estimate ANALYZE wrote is not rolled back with the rest, so
+        // take a true one again before anything else plans against the table.
+        sqlx::query("ANALYZE plugin_queue")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(claimed.len(), 1, "a claim of one took {}", claimed.len());
+        assert_eq!(still_ready, 7, "the other seven must still be waiting");
+    });
+}
+
 /// One drain pass gives the cron lock back on a bound of its own.
 ///
 /// `MAX_QUEUE_ITEMS_PER_CYCLE` bounded a pass in *items*, never in time, and a
@@ -1714,5 +1788,72 @@ fn every_job_outcome_is_logged_with_its_duration() {
         );
 
         clean_queue(&pool).await;
+    });
+}
+
+#[test]
+fn worker_reasons_retry() {
+    check_worker_reason("upstream said 503", "upstream said 503", false);
+}
+
+#[test]
+fn worker_reasons_permanent() {
+    check_worker_reason(r#"{"permanent":true,"reason":"gone"}"#, "gone", true);
+    let quoted = "gone: \"endpoint\"\npermanently";
+    check_worker_reason(&trovato_sdk::QueueError::permanent(quoted), quoted, true);
+}
+
+#[test]
+fn worker_reasons_other_json_retries_verbatim() {
+    let message = r#"{"permanent":false,"reason":"gone"}"#;
+    check_worker_reason(&trovato_sdk::QueueError::retry(message), message, false);
+    let reserved = r#"{"permanent":true,"reason":"gone"}"#;
+    check_worker_reason(
+        &trovato_sdk::QueueError::retry(reserved),
+        &format!("retry: {reserved}"),
+        false,
+    );
+}
+
+#[test]
+fn worker_reasons_bound_and_clean_text() {
+    let message = format!("ab\x01\t\n{}x", "é".repeat(511));
+    check_worker_reason(&message, &format!("ab�\t\n{}", "é".repeat(508)), false);
+}
+
+fn check_worker_reason(reason: &str, expected: &str, permanent: bool) {
+    serial(async {
+        let logs = captured_logs();
+        let before = logs.contents().len();
+        let pool = fresh_pool().await;
+        let plugin = "test_queue_result";
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+        runtime.load_plugin(&plugins_dir().join(plugin)).unwrap();
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+        let cron = cron_with(
+            pool.clone(),
+            Arc::new(TapDispatcher::new(runtime, registry)),
+        );
+        let id = insert_job_for(
+            &pool,
+            plugin,
+            serde_json::json!({"reason": reason, "private": "payload sentinel"}),
+        )
+        .await;
+        cron.drain_plugin_queues().await.unwrap();
+        let (status, attempts, _, last, dead) = row_state(&pool, id).await;
+        sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(status, if permanent { "dead" } else { "ready" });
+        assert_eq!(last.as_deref(), Some(expected));
+        assert_eq!(dead.as_deref(), permanent.then_some(expected));
+        let text = logs.contents();
+        assert!(!text[before..].contains("payload sentinel"));
+        assert!(!text[before..].contains(reason));
     });
 }

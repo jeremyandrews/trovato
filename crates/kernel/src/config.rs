@@ -346,6 +346,23 @@ pub struct RuntimeConfig {
     /// Tenant resolution strategy for each request.
     pub tenant_resolution: crate::middleware::TenantResolution,
 
+    /// A hostname that always carries the default tenant, exempt from
+    /// host-mode resolution: network administration, signup, incoming
+    /// webhooks (`NETWORK_HOST`). Only meaningful once
+    /// `TENANT_RESOLUTION_METHOD=host`.
+    pub network_host: Option<String>,
+
+    /// The base domain host-mode subdomains are created under (`BASE_DOMAIN`,
+    /// e.g. `trovato.blog`). A custom domain may not equal it or be a
+    /// subdomain of it. Only meaningful once `TENANT_RESOLUTION_METHOD=host`.
+    pub base_domain: Option<String>,
+
+    /// Bearer token gating `GET /_tenant/domain-allowed`
+    /// (`DOMAIN_CHECK_SECRET`), the reverse-proxy on-demand-TLS authorization
+    /// endpoint. Unset: only a loopback caller sees it, the same rule
+    /// `/metrics` uses (see `crate::routes::health::is_operator`).
+    pub domain_check_secret: Option<String>,
+
     /// Request duration above which a request is logged as slow, and above five
     /// times which it is logged as an error.
     pub slow_request_threshold_ms: u128,
@@ -650,6 +667,19 @@ pub struct MailConfig {
     /// Bulk messages for the whole network per hour
     /// (`MAIL_NETWORK_HOURLY_LIMIT`, 20000).
     pub network_hourly_limit: i64,
+    /// The mail provider's webhook signing key (`MAIL_WEBHOOK_SIGNING_KEY`).
+    /// Unset, the bounce webhook answers 404.
+    pub webhook_signing_key: Option<WebhookKey>,
+}
+
+/// A webhook signing key: a secret, so its `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WebhookKey(pub String);
+
+impl std::fmt::Debug for WebhookKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebhookKey(..)")
+    }
 }
 
 impl Default for MailConfig {
@@ -676,6 +706,10 @@ impl MailConfig {
             blog_daily_limit: count("MAIL_BLOG_DAILY_LIMIT", 5000),
             blog_transactional_hourly_limit: count("MAIL_BLOG_TRANSACTIONAL_HOURLY_LIMIT", 500),
             network_hourly_limit: count("MAIL_NETWORK_HOURLY_LIMIT", 20000),
+            webhook_signing_key: lookup("MAIL_WEBHOOK_SIGNING_KEY")
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .map(WebhookKey),
         }
     }
 }
@@ -982,6 +1016,13 @@ impl Config {
             cron_key: get("CRON_KEY").unwrap_or_else(|| "default-cron-key".to_string()),
             security_headers: crate::middleware::SecurityHeaders::from_lookup(get),
             tenant_resolution: crate::middleware::TenantResolution::from_lookup(get),
+            // Normalised exactly as a request's `Host` is, so the two compare
+            // equal; a value that is not a hostname at all (an IP literal,
+            // say) never matches a request and is treated as unset.
+            network_host: get("NETWORK_HOST")
+                .and_then(|h| crate::models::tenant::normalize_host(&h)),
+            base_domain: get("BASE_DOMAIN").and_then(|h| crate::models::tenant::normalize_host(&h)),
+            domain_check_secret: get("DOMAIN_CHECK_SECRET").filter(|t| !t.trim().is_empty()),
             slow_request_threshold_ms: parse_or(get, "QUERY_SLOW_THRESHOLD_MS", 100),
             server_timing: crate::middleware::ServerTimingDetail::from_setting(
                 get("SERVER_TIMING").as_deref(),
@@ -1227,6 +1268,34 @@ mod config_tests {
         .expect_err("a non-number fails")
         .to_string();
         assert!(err.contains("CRON_INTERVAL_SECS"), "{err}");
+    }
+
+    /// A blank signing key is no key: the webhook stays off (404) rather than
+    /// accepting HMACs under "", which anyone can compute. The key is trimmed,
+    /// and `Debug` never prints it.
+    #[test]
+    fn the_webhook_signing_key_is_trimmed_and_a_blank_one_is_unset() {
+        assert_eq!(with_db(&[]).mail.webhook_signing_key, None);
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(
+                with_db(&[("MAIL_WEBHOOK_SIGNING_KEY", blank)])
+                    .mail
+                    .webhook_signing_key,
+                None,
+                "a blank key {blank:?} must leave the webhook off"
+            );
+        }
+        let config = with_db(&[("MAIL_WEBHOOK_SIGNING_KEY", "  key-abc-123 \n")]);
+        assert_eq!(
+            config.mail.webhook_signing_key,
+            Some(WebhookKey("key-abc-123".to_string()))
+        );
+        let debug = format!("{:?}", config.mail);
+        assert!(
+            !debug.contains("key-abc-123"),
+            "Debug printed the key: {debug}"
+        );
+        assert!(debug.contains("WebhookKey(..)"), "{debug}");
     }
 
     /// The drain defaults to a Kubernetes endpoint update only under Kubernetes;

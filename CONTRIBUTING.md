@@ -55,16 +55,19 @@ Or the steps by hand:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --all --lib` (unit tests; no database or Redis needed)
 
+Before writing a test, decide its scope and pick the lightest tool that
+covers it: [docs/testing-pyramid.md](docs/testing-pyramid.md).
+
 ### The local gate is stronger than CI
 
-CI splits the integration tests across three shards with three separate
+CI splits the integration tests across four shards with four separate
 databases, to keep any one runner from exhausting its disk. A local
 `cargo test --all` runs every target against **one** database, so interference
 between test files through shared fixtures is visible locally and can be
 invisible in CI when two files land in different shards.
 
 **CI passing does not imply `cargo test --all` passes.** If you touch anything in
-`crates/kernel/tests/common/mod.rs`, the shared `TestApp`, or any other shared
+`crates/kernel-test-common` (the shared `TestApp`, which `mod common;` re-exports), or any other shared
 fixture, run the full suite locally against a single database before opening the
 pull request.
 

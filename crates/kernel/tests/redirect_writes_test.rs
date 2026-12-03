@@ -153,6 +153,51 @@ fn an_update_that_would_complete_a_loop_is_refused() {
 }
 
 // ---------------------------------------------------------------------------
+// Reserved paths (BG4 part a): a blog owner cannot redirect away a kernel
+// path, even behind a language prefix, and the real path still answers.
+// ---------------------------------------------------------------------------
+
+/// `/user/login` (and the same path behind a language prefix) and `/search`
+/// are kernel paths: a redirect away from either is refused at write time,
+/// nothing is written, and `/user/login` itself still serves its login page
+/// rather than ever being shadowed.
+#[test]
+fn a_reserved_path_cannot_be_redirected_away_from() {
+    run_test(async {
+        let app = app().await;
+        let redirects = app.state.redirects();
+
+        let error = redirects
+            .create("/it/user/login", "https://evil.example/phish", 301, "")
+            .await
+            .expect_err("a language-prefixed /user/login must still be refused");
+        // `RedirectService::create` wraps `Redirect::create`'s own error in an
+        // extra `.context`, so the top-level `Display` (what `{error}` or
+        // `to_string()` shows) is just "failed to create redirect", the
+        // reserved-path reason is still in the chain, found with `{:#}`.
+        assert!(format!("{error:#}").contains("kernel path"), "{error:#}");
+        assert_eq!(count_with_source(app, "/it/user/login").await, 0);
+
+        let error = redirects
+            .create("/search", "/elsewhere", 301, "")
+            .await
+            .expect_err("/search is a kernel path");
+        assert!(format!("{error:#}").contains("kernel path"), "{error:#}");
+        assert_eq!(count_with_source(app, "/search").await, 0);
+
+        let response = app
+            .request(Request::get("/user/login").body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body_text(response).await;
+        assert!(
+            html.contains("name=\"_token\""),
+            "the real login form should still render: {html}"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Cache bump
 // ---------------------------------------------------------------------------
 
@@ -483,5 +528,45 @@ fn the_redirects_listing_uses_the_shared_pager() {
             "{second}"
         );
         assert!(second.contains("rel=\"prev\""), "{second}");
+    });
+}
+
+/// The admin form refuses a reserved source as a form error on the source
+/// field, not a server error, and writes nothing.
+#[test]
+fn the_admin_form_shows_a_reserved_source_as_a_form_error() {
+    run_test(async {
+        let app = app().await;
+        let (_, cookies) = user_holding(
+            app,
+            "bg4c-form",
+            &[
+                "access administration pages",
+                "view redirects",
+                "administer redirects",
+            ],
+        )
+        .await;
+        let fields = common::form_fields(&add_form(app, &cookies).await, "redirect_form");
+        let body = format!(
+            "{fields}&source=%2Fit%2Fuser%2Flogin&destination=https%3A%2F%2Fevil.example%2F&status_code=301&language="
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/config/redirects/add")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        assert!(
+            status != StatusCode::SEE_OTHER && !status.is_server_error(),
+            "{status}"
+        );
+        let html = body_text(response).await;
+        assert!(html.contains("is a kernel path"), "{html}");
+        assert_eq!(count_with_source(app, "/it/user/login").await, 0);
     });
 }

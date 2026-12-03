@@ -737,3 +737,82 @@ fn the_alias_forms_go_through_the_pipeline() {
         assert_eq!(count().await, 0, "deleted");
     });
 }
+
+/// `/user/login` (even behind a language prefix) and `/search` are kernel
+/// paths: aliasing either away is refused at write time, nothing is written,
+/// and the real `/user/login` route still answers rather than being shadowed
+/// (BG4 part a, `services::reserved_path`).
+#[test]
+fn test_e2e_reserved_path_cannot_be_aliased() {
+    run_test(async {
+        let app = shared_app().await;
+        let aliases = app.state.aliases();
+
+        let error = aliases
+            .create(CreateUrlAlias {
+                source: "/item/some-item".to_string(),
+                alias: "/it/user/login".to_string(),
+                language: None,
+                stage_id: None,
+            })
+            .await
+            .expect_err("a language-prefixed /user/login must still be refused");
+        assert!(error.to_string().contains("kernel path"), "{error}");
+        assert!(
+            UrlAlias::find_by_alias(&app.db, "/it/user/login")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let error = aliases
+            .create(CreateUrlAlias {
+                source: "/item/some-other-item".to_string(),
+                alias: "/search".to_string(),
+                language: None,
+                stage_id: None,
+            })
+            .await
+            .expect_err("/search is a kernel path");
+        assert!(error.to_string().contains("kernel path"), "{error}");
+        assert!(
+            UrlAlias::find_by_alias(&app.db, "/search")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let response = app
+            .request(Request::get("/user/login").body(Body::empty()).unwrap())
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the real login page should still answer"
+        );
+    });
+}
+
+/// A first segment that is not a language of the site is not stripped:
+/// `/tv/search/...` is an ordinary path on a site with no `tv` language, and
+/// a single-site install can still alias it, as it always could.
+#[test]
+fn test_e2e_a_non_language_prefix_is_not_stripped() {
+    run_test(async {
+        let app = shared_app().await;
+        let alias = format!("/tv/search/{}", uuid::Uuid::now_v7().simple());
+        let made = app
+            .state
+            .aliases()
+            .create(CreateUrlAlias {
+                source: "/item/bg4c-not-a-language".to_string(),
+                alias: alias.clone(),
+                language: None,
+                stage_id: None,
+            })
+            .await
+            .expect("/tv/search/... is not a kernel path when tv is not a language");
+        app.state.aliases().delete(made.id).await.unwrap();
+        assert_eq!(made.alias, alias);
+    });
+}

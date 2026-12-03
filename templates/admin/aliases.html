@@ -32,14 +32,14 @@
                 {% for alias in aliases %}
                 <tr>
                     <th scope="row">
-                        <a href="{{ alias.alias }}">{{ alias.alias }}</a>
+                        <a id="row-{{ alias.id }}" href="{{ alias.alias }}">{{ alias.alias }}</a>
                     </th>
                     <td><code>{{ alias.source }}</code></td>
                     <td>{{ alias.language }}</td>
-                    <td>{{ alias.created_display }}</td>
+                    <td>{{ admin_time(ts=alias.created) }}</td>
                     <td class="operations">
-                        <a href="/admin/structure/aliases/{{ alias.id }}/edit">{{ t(s="Edit {name}", name=alias.alias) }}</a>
-                        <a class="link-button link-button--danger" href="/admin/structure/aliases/{{ alias.id }}/delete">{{ t(s="Delete {name}", name=alias.alias) }}</a>
+                        {{ list::row_action(href="/admin/structure/aliases/" ~ alias.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ alias.id, row_id="row-" ~ alias.id) }}
+                        {{ list::delete_link(href="/admin/structure/aliases/" ~ alias.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ alias.id, row_id="row-" ~ alias.id) }}
                     </td>
                 </tr>
                 {% endfor %}

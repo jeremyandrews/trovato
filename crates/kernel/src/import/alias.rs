@@ -3,7 +3,9 @@
 //! Both are checked as their admin forms check them: an alias's paths
 //! normalised as `UrlAliasService` stores them, a redirect's source
 //! canonicalised and its destination and status code refused as
-//! `Redirect::create` refuses them. Aliases are on the live stage, where
+//! `Redirect::create` refuses them. A redirect source may be any path but a
+//! kernel account route (`/user/login`, not `/user/1`; B426), which a stored
+//! redirect would never be served from. Aliases are on the live stage, where
 //! every alias the forms make on it is.
 
 use anyhow::{Context, Result};
@@ -155,6 +157,12 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
         anyhow::bail!("redirects need the trovato_redirects plugin, which is not installed");
     }
     let source = canonicalize_source(&r.source)?;
+    // Any source an operator likes, but never a page the kernel serves under
+    // `/user` (B426): a stored row there is never served anyway.
+    let source_path = source.split_once('?').map_or(source.as_str(), |(p, _)| p);
+    if crate::services::reserved_path::is_account_route(&mut *run.tx, source_path).await? {
+        anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
+    }
     if !validate_redirect_destination(&r.destination) {
         anyhow::bail!("invalid redirect destination: must be a relative path or http(s) URL");
     }

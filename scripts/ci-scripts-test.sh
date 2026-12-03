@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 #
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
-# and target took), scripts/ci-slow-tests.sh (the 30 s budget) and the target
-# checks in scripts/ci-test-shard.sh, and the plugin build parity guard
+# and target took), scripts/ci-slow-tests.sh (the 30 s budget), the target
+# checks in scripts/ci-test-shard.sh, scripts/ci-time-budgets.sh (the target,
+# shard, drift and suite budgets), and the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
-# scripts/ci-check-pinned-images.sh). Fed made-up cargo output, reports,
+# scripts/ci-check-pinned-images.sh), and the compose host port check
+# (scripts/ci-check-host-ports.sh), the Markdown inputs check
+# (scripts/ci-check-md-inputs.sh), the gha cache-to check
+# (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
+# (scripts/ci-coverage-shard.sh), the Test job's step conditions and the
+# test pyramid census (scripts/test-pyramid-report.sh). Fed
+# made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
 #
@@ -154,6 +161,204 @@ if grep -q "shared_test" "$WORK/out" && ! grep -q "fake cargo" "$WORK/out"; then
 else
   fail "shard: it is refused by name, before anything runs"; sed 's/^/     /' "$WORK/out"
 fi
+
+expect "budget: an @target line is the target budget's, not a malformed test entry" 0 env ALLOW="$ROOT/.config/slow-tests.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/many.tests"
+echo "trovato-kernel::field_index_test some_test 35.0" > "$WORK/target-line.tests"
+expect "budget: an @target line exempts no test from the 30 s budget" 1 env ALLOW="$ROOT/.config/slow-tests.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/target-line.tests"
+
+rm -f "$WORK/pass.time"
+expect "shard: a pass that stops early still fails" 1 env PASS_TIME_FILE="$WORK/pass.time" PATH="$WORK/bin:$PATH" FAKE_METADATA="$WORK/dupes.json" SHARD=1 TOTAL_SHARDS=3 "$ROOT/scripts/ci-test-shard.sh"
+if grep -qE '^[0-9]+$' "$WORK/pass.time" 2> /dev/null; then pass "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; else fail "shard: PASS_TIME_FILE holds the pass's seconds however it ends"; fi
+
+# ── ci-time-budgets.sh ───────────────────────────────────────────────────────
+
+cat > "$WORK/budgets.txt" <<'EOF'
+# made up
+target 60
+shard 1200
+suite_tolerance 5
+drift 2
+shard4 1400
+suite 5000 | an older baseline
+suite 4000 | the baseline: the last line wins
+EOF
+cat > "$WORK/tallow.txt" <<'EOF'
+trovato-kernel::slow_test one_slow_test | 40 | a test entry, which the target budget ignores
+@target trovato-kernel::big_test | 100 | made up
+EOF
+cat > "$WORK/tweights.txt" <<'EOF'
+@default 10
+@per_target 3
+@shard1 100
+trovato-kernel::a_test 40
+trovato-kernel::b_test 20
+trovato-kernel::small_test 2
+EOF
+tb() { BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+tb_has() { # tb_has <name> <text>: the last run's output contains the text
+  if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
+}
+
+# Per target: its tests' own times, both passes added together.
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
+cp "$WORK/p1.tests" "$WORK/p2.tests"
+expect "target: 50 s of tests over both passes, and an allowlisted 180 s, pass" 0 tb target "$WORK/p1.tests" "$WORK/p2.tests"
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test three 6.0\n' > "$WORK/p1-over.tests"
+expect "target: 31 s in one pass, 56 s with the other, passes" 0 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+# Three tests, none slow, that each run beside the others: the gate counts
+# all three, not the wall time they share.
+printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test new_1 4.0\ntrovato-kernel::a_test new_2 4.0\ntrovato-kernel::a_test new_3 3.0\n' > "$WORK/p1-over.tests"
+expect "target: 36 and 25 s, 61 s of tests over both passes, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
+tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 61.0 | <why it cannot be faster>"
+tb_has "target: the failure names the file" ".config/slow-tests.txt"
+printf 'trovato-kernel::big_test one 120.0\n' > "$WORK/p1-big.tests"
+expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
+tb_has "target: and says what to write" "@target trovato-kernel::big_test | 210.0 | <reason>"
+printf 'trovato-kernel::slow_test one_slow_test 70.0\n' > "$WORK/p1-test.tests"
+expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p2.tests"
+printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
+expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p2.tests"
+tb_has "target: and counted whole" "@target trovato-kernel::a_test | 95.0 |"
+printf 'trovato-kernel::a_test one 30.02\n' > "$WORK/p1-edge.tests"
+printf 'trovato-kernel::a_test one 30.00\n' > "$WORK/p2-edge.tests"
+expect "target: 60.02 s against 60 fails, though it prints as 60.0" 1 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+printf '\n\n' > "$WORK/blank.tests"
+expect "target: reports of blank lines fail" 1 tb target "$WORK/blank.tests" "$WORK/blank.tests"
+printf 'trovato-kernel::a_test one unavailable\n' > "$WORK/junk.tests"
+expect "target: a line whose time is not a number fails" 1 tb target "$WORK/p1.tests" "$WORK/junk.tests"
+printf 'trovato-kernel::a_test\n' > "$WORK/short.tests"
+expect "target: a line with no time fails" 1 tb target "$WORK/p1.tests" "$WORK/short.tests"
+printf '@target trovato-kernel::a_test | 200 |   \n' > "$WORK/noreason-allow.txt"
+printf 'trovato-kernel::a_test one 50.0\n' > "$WORK/a50.tests"
+expect "target: an @target line without a reason fails" 1 env ALLOW="$WORK/noreason-allow.txt" BUDGETS="$WORK/budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/a50.tests" "$WORK/a50.tests"
+tb_has "target: and says it is malformed" "malformed @target line"
+expect "target: a missing report fails" 1 tb target "$WORK/p1.tests" "$WORK/no-such-pass-2.tests"
+: > "$WORK/empty.tests"
+expect "target: an empty report fails" 1 tb target "$WORK/p1.tests" "$WORK/empty.tests"
+
+# A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
+mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
+  mkdir -p "$1"
+  echo "$2" > "$1/pass-1.time"; echo "$3" > "$1/pass-2.time"; echo "$4" > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test %s\ntrovato-kernel::small_test %s\n' "$5" "$6" "$7" > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+mkshard "$WORK/s/under" 700 300 true 20 10 1
+expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
+tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
+tb_has "shard: and the building" "of which 31 s running targets and 669 s building, linking and setting up"
+mkshard "$WORK/s/over" 900 400 true 20 10 1
+expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
+tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
+tb_has "shard: the failure lists the most expensive targets" "40.0 s  trovato-kernel::a_test"
+expect "shard: shard 4 is held to its own shard4 line" 0 tb shard "$WORK/s/over" 4
+tb_has "shard: and says so" "against shard 4's 1400 s budget"
+expect "shard: a shard number is required" 1 tb shard "$WORK/s/over"
+mkshard "$WORK/s/cold" 900 400 false 20 10 1
+expect "shard: 1300 s with no exact cache is reported, not failed" 0 tb shard "$WORK/s/cold" 1
+tb_has "shard: and says why" "restored no exact cache"
+mkdir -p "$WORK/s/nested/ci-timings"
+mkshard "$WORK/s/nested/ci-timings" 900 400 true 20 10 1
+expect "shard: an artifact that kept target/'s layout is read too" 1 tb shard "$WORK/s/nested" 1
+mkshard "$WORK/s/notime" 700 300 true 20 10 1; rm "$WORK/s/notime/pass-2.time"
+expect "shard: a missing pass time fails" 1 tb shard "$WORK/s/notime" 1
+mkshard "$WORK/s/emptytime" 700 300 true 20 10 1; : > "$WORK/s/emptytime/pass-1.time"
+expect "shard: an empty pass time fails" 1 tb shard "$WORK/s/emptytime" 1
+mkshard "$WORK/s/junk" 700 300 true 20 10 1; echo soon > "$WORK/s/junk/pass-1.time"
+expect "shard: a pass time that is not a number fails" 1 tb shard "$WORK/s/junk" 1
+mkshard "$WORK/s/nocache" 900 400 true 20 10 1; rm "$WORK/s/nocache/cache-hit.txt"
+expect "shard: over budget with no cache report fails" 1 tb shard "$WORK/s/nocache" 1
+mkshard "$WORK/s/unknown" 900 400 unknown 20 10 1
+expect "shard: over budget with a cache result that is neither true nor false fails" 1 tb shard "$WORK/s/unknown" 1
+mkshard "$WORK/s/nopass" 700 300 true 20 10 1; rm "$WORK/s/nopass/pass-2.txt"
+expect "shard: a missing pass report fails" 1 tb shard "$WORK/s/nopass" 1
+
+# Weights drift, over every shard.
+mkshard "$WORK/d/1" 700 300 true 20 10 1
+mkshard "$WORK/d/2" 700 300 true 20 10 1
+expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"
+mkshard "$WORK/d/far" 700 300 true 45 10 1
+expect "drift: 90 s against a weight of 40 fails" 1 tb drift "$WORK/d/far"
+tb_has "drift: the failure gives the line to write" "Change its line to: trovato-kernel::a_test 90.0"
+tb_has "drift: and the file" ".config/ci-test-weights.txt"
+mkshard "$WORK/d/fast" 700 300 true 8 10 1
+expect "drift: 16 s against a weight of 40 fails too" 1 tb drift "$WORK/d/fast"
+mkshard "$WORK/d/small" 700 300 true 20 10 6
+expect "drift: 12 s against a weight of 2 is within @default of it and passes" 0 tb drift "$WORK/d/small"
+mkshard "$WORK/d/new" 700 300 true 20 10 1
+echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-1.txt"; echo "trovato-kernel::new_test 11.0" >> "$WORK/d/new/pass-2.txt"
+expect "drift: an unlisted target over twice @default fails" 1 tb drift "$WORK/d/1" "$WORK/d/new"
+tb_has "drift: the failure gives the line to add" "Add the line: trovato-kernel::new_test 22.0"
+mkshard "$WORK/d/new2" 700 300 true 20 10 1
+echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-1.txt"; echo "trovato-kernel::new_test 9.0" >> "$WORK/d/new2/pass-2.txt"
+expect "drift: an unlisted target under twice @default passes" 0 tb drift "$WORK/d/new2"
+expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
+tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
+expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
+mkshard "$WORK/d/with space" 700 300 true 45 10 1
+expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
+tb_has "drift: and is read" "Change its line to: trovato-kernel::a_test 90.0"
+mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
+expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
+
+# The suite: every shard's passes against the last baseline line, 4000 s.
+for i in 1 2 3 4; do mkshard "$WORK/u/$i" 700 300 true 20 10 1; done
+expect "suite: 4000 s against a 4000 s baseline passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/4
+mkshard "$WORK/u/5" 890 300 true 20 10 1
+expect "suite: 4190 s, 4.8% over, passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/5
+mkshard "$WORK/u/6" 910 300 true 20 10 1
+expect "suite: 4210 s, 5.3% over, fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/6
+tb_has "suite: the failure gives the line to write" "suite 4210 | <date and run>: <why the added time is worth it>"
+tb_has "suite: and the file" ".config/ci-budgets.txt"
+mkshard "$WORK/u/7" 910 300 false 20 10 1
+expect "suite: over with a shard that restored no cache is reported, not failed" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
+mkshard "$WORK/u/big" 1100 400 true 20 10 1
+mkshard "$WORK/u/cold-small" 200 100 false 20 10 1
+expect "suite: the warm shards alone over the line fail, whatever a cold shard did" 1 tb suite "$WORK"/u/big "$WORK"/u/big "$WORK"/u/big "$WORK"/u/cold-small
+tb_has "suite: and say so" "::error::the suite's integration passes took 4800 s"
+expect "suite: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/6
+mkshard "$WORK/u/8" 500 300 true 20 10 1
+expect "suite: under the baseline passes" 0 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/8
+tb_has "suite: and says it may be lowered" "may lower it with a new line, suite 3800 |"
+expect "suite: a missing shard fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK/u/no-such-shard"
+mkshard "$WORK/u/9" 700 300 true 20 10 1; : > "$WORK/u/9/pass-2.time"
+expect "suite: an empty pass time fails" 1 tb suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK/u/9"
+printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
+expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
+expect "budgets: a tolerance that is not a number fails" 1 env BUDGETS="$WORK/badnum.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5\ndrift 2\n' > "$WORK/nobase.txt"
+expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'shard 1200\n' > "$WORK/notarget.txt"
+expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+
+expect "summary: a table of the shards and the suite" 0 tb summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/7
+tb_has "summary: a shard's row" "| 3 | 1000 s | 1200 s | 83% | yes |"
+tb_has "summary: shard 4's row, against its own line" "| 4 | 1210 s | 1400 s | 86% | no |"
+tb_has "summary: the suite's row" "| All | 4210 s | baseline 4000 s, fails over 4200 s | +5.2% against the baseline | |"
+expect "summary: a missing shard fails" 1 tb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
+
+# The repository's budgets file: every gate reads its own number from it.
+real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
+expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
+if grep -q "against shard 4's 1300 s budget" "$WORK/out"; then pass "budgets: shard 4's is its own line"; else fail "budgets: shard 4's is its own line"; sed 's/^/     /' "$WORK/out"; fi
+expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
+expect "budgets: the repository's file has a suite baseline and tolerance" 0 real suite "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/8
+expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/2 "$WORK"/u/3 "$WORK"/u/4
+for key in target shard shard4 drift suite_tolerance; do
+  grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
+done
+expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
+expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+
+# The Test time budgets job runs after failed shards too, for its summary;
+# its gates wait for every shard to pass.
+awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.github/workflows/ci.yml" > "$WORK/budgets-job"
+if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
+if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
 
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
@@ -746,6 +951,313 @@ has "init: and SET too" "$WORK/init/stored" "log: sent SET T1"
 expect "init: a key made by a run that never stored it" 0 init required "{\"token\":\"T1\",\"required\":true}" "STRAYKEY"
 init_state stray
 expect "init: is deleted before the new one is made" 0 before "$WORK/init/stray" "log: deleted STRAYKEY" "log: create key"
+
+# ── ci-check-host-ports.sh (B371) ───────────────────────────────────────────
+# A published host port in Linux's ephemeral range can be held by an outgoing
+# connection when Docker binds it; Postgres on 56432 failed the Cluster job so.
+
+ports() { printf 'services:\n  s:\n    ports:\n%s\n' "$1" > "$WORK/compose.yml"; "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/compose.yml"; }
+expect "ports: the repository's compose files pass" 0 "$ROOT/scripts/ci-check-host-ports.sh"
+expect "ports: a default in the ephemeral range fails" 1 ports '      - "${CLUSTER_PG_PORT:-56432}:5432"'
+expect "ports: a plain host port in the ephemeral range fails" 1 ports '      - "40000:80"'
+expect "ports: one bound to an address fails too" 1 ports '      - "127.0.0.1:33000:9000"'
+expect "ports: 32767 passes" 0 ports '      - "${P:-32767}:5432"'
+expect "ports: a plain low port passes" 0 ports '      - 8095:80'
+expect "ports: a single-quoted mapping in the range fails" 1 ports "      - '56432:5432'"
+expect "ports: an unquoted one with a protocol fails" 1 ports '      - 127.0.0.1:40000:80/tcp'
+expect "ports: 60999, the top of the range, fails" 1 ports '      - "60999:80"'
+expect "ports: 61000, above the range, passes" 0 ports '      - "61000:80"'
+long() { printf 'services:\n  s:\n    ports:\n      - target: 5432\n        published: %s\n' "$1" > "$WORK/compose.yml"; "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/compose.yml"; }
+expect "ports: a long-form published port in the range fails" 1 long '56432'
+expect "ports: a quoted long-form one fails" 1 long '"56432"'
+expect "ports: a long-form default in the range fails" 1 long '${P:-56432}'
+expect "ports: a long-form low port passes" 0 long '25432'
+expect "ports: a missing file fails" 1 "$ROOT/scripts/ci-check-host-ports.sh" "$WORK/no-such-compose.yml"
+
+# ── ci-check-md-inputs.sh (B371) ────────────────────────────────────────────
+# A Markdown file a test reads must trigger CI, in both filters.
+
+expect "md inputs: this repository's workflow lists what its tests read" 0 "$ROOT/scripts/ci-check-md-inputs.sh"
+mkdir -p "$WORK/md/crates/k/tests"
+printf 'fn t() { std::fs::read_to_string(project_root().join("NOTES.md")); }\n' > "$WORK/md/crates/k/tests/t.rs"
+trig() { # trig <push list> <pull_request list>
+  printf 'on:\n  push:\n    paths:\n      - '"'"'**'"'"'\n      - '"'"'!**/*.md'"'"'\n%s  pull_request:\n    paths:\n      - '"'"'**'"'"'\n%s\nenv:\n  A: 1\n' "$1" "$2" > "$WORK/md/ci.yml"
+  "$ROOT/scripts/ci-check-md-inputs.sh" "$WORK/md" "$WORK/md/ci.yml"
+}
+expect "md inputs: a read file in neither filter fails" 1 trig '' ''
+expect "md inputs: a read file in one filter only fails" 1 trig "      - 'NOTES.md'
+" ''
+expect "md inputs: a read file in both filters passes" 0 trig "      - 'NOTES.md'
+" "      - 'NOTES.md'"
+printf 'fn t() { tokio::fs::write(dir.join("README.md"), "x"); }\n' > "$WORK/md/crates/k/tests/t.rs"
+expect "md inputs: a file written to a temp dir is not an input" 0 trig '' ''
+
+# ── ci-check-no-gha-cache-to.sh (B421) ──────────────────────────────────────
+# A BuildKit cache exported to the Actions cache crowds CI's Rust caches out of
+# the shared 10 GB; Docker Publish's layer cache lives in GHCR.
+
+gha() { # gha <workflow text> [file name]: the check run on a directory holding it
+  rm -rf "$WORK/gha" && mkdir "$WORK/gha" && printf '%s\n' "$1" > "$WORK/gha/${2:-w.yml}"
+  "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha"
+}
+expect "gha cache: the repository's workflows pass" 0 "$ROOT/scripts/ci-check-no-gha-cache-to.sh"
+expect "gha cache: Docker Publish's old cache lines fail" 1 gha '        uses: docker/build-push-action@v6
+        with:
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,scope=${{ matrix.platform }},mode=max'
+expect "gha cache: Docker Publish's registry cache passes" 0 gha '        uses: docker/build-push-action@v6
+        with:
+          cache-from: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.CACHE_IMAGE }}:buildcache-${{ matrix.arch }},mode=max,image-manifest=true,oci-mediatypes=true'
+expect "gha cache: type=gha in cache-from alone passes" 0 gha '          cache-from: type=gha,scope=x'
+expect "gha cache: a quoted cache-to fails" 1 gha '          cache-to: "type=gha,mode=max"'
+expect "gha cache: a quoted key fails" 1 gha '          "cache-to": type=gha'
+expect "gha cache: a block cache-to fails" 1 gha '          cache-to: |
+            type=registry,ref=r:c
+            type=gha,scope=x,mode=max
+          push: true'
+expect "gha cache: a folded cache-to fails" 1 gha '          cache-to: >-
+            type=gha,mode=max'
+expect "gha cache: a line after the block is not part of it" 0 gha '          cache-to: |
+            type=registry,ref=r:c
+          cache-from: type=gha,scope=x'
+expect "gha cache: a commented-out cache-to passes" 0 gha '          # cache-to: type=gha,mode=max'
+expect "gha cache: the cluster-cook scope in ci.yml passes" 0 gha '          cache-to: type=gha,scope=cluster-cook,mode=max' ci.yml
+gha '          cache-to: type=gha,scope=cluster-cook,mode=max' ci.yml > "$WORK/gha.out" 2>&1 || true
+expect "gha cache: a passed exception is named in the output" 0 grep -q '^allowed: .*ci.yml:1:.*scope=cluster-cook' "$WORK/gha.out"
+expect "gha cache: the cluster-cook scope in any other workflow fails" 1 gha '          cache-to: type=gha,scope=cluster-cook,mode=max' docker-publish.yml
+expect "gha cache: a scope that only starts like an allowed one fails" 1 gha '          cache-to: type=gha,scope=cluster-cook-2,mode=max' ci.yml
+expect "gha cache: a flow mapping fails" 1 gha "        with: {context: ., cache-to: 'type=gha,mode=max'}"
+expect "gha cache: a flow mapping with gha in cache-from alone passes" 0 gha '        with: {cache-to: type=registry, cache-from: type=gha}'
+expect "gha cache: a local exporter whose path holds type=gha passes" 0 gha '          cache-to: type=local,dest=/tmp/type=gha'
+expect "gha cache: a registry tag ending in type=gha passes" 0 gha '          cache-to: type=registry,ref=ghcr.io/example/cache:type=gha'
+expect "gha cache: type=gha after another attribute fails" 1 gha '          cache-to: mode=max,type=gha'
+expect "gha cache: a .yaml file is checked too" 1 gha '      cache-to: type=gha' w.yaml
+expect "gha cache: a missing directory fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/no-such-directory"
+rm -rf "$WORK/gha-empty" && mkdir "$WORK/gha-empty"
+expect "gha cache: a directory with no workflow fails" 1 "$ROOT/scripts/ci-check-no-gha-cache-to.sh" "$WORK/gha-empty"
+
+# ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
+# A failing unit part must not keep the shard's integration targets from
+# running, and either part failing fails the shard.
+
+mkdir -p "$WORK/cov/bin"
+cat > "$WORK/cov/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$COV_LOG"
+case "$*" in
+  *nextest*) exit "${UNIT_EXIT:-0}" ;;
+esac
+exit 0
+STUB
+cat > "$WORK/cov/shard" <<'STUB'
+#!/usr/bin/env bash
+echo "integration with $CARGO_TEST" >> "$COV_LOG"
+exit "${INTEGRATION_EXIT:-0}"
+STUB
+chmod +x "$WORK/cov/bin/cargo" "$WORK/cov/shard"
+cov() { # cov <shard> <unit exit> <integration exit>
+  rm -f "$WORK/cov/log"
+  (cd "$WORK/cov" && COV_LOG="$WORK/cov/log" PATH="$WORK/cov/bin:$PATH" SHARD=$1 \
+    UNIT_EXIT=$2 INTEGRATION_EXIT=$3 CI_TEST_SHARD="$WORK/cov/shard" \
+    "$ROOT/scripts/ci-coverage-shard.sh")
+}
+expect "coverage: a failing unit part fails the shard" 1 cov 1 1 0
+has "coverage: and the integration targets still run" "$WORK/cov/log" "integration with cargo llvm-cov --no-report"
+if grep -q "llvm-cov report" "$WORK/cov/log"; then fail "coverage: no report after a failure"; else pass "coverage: no report after a failure"; fi
+expect "coverage: a failing integration part fails the shard" 1 cov 2 0 1
+expect "coverage: both passing writes the report" 0 cov 3 0 0
+has "coverage: the report is written" "$WORK/cov/log" "cargo llvm-cov report --lcov --output-path lcov.info"
+if grep -q nextest "$WORK/cov/log"; then fail "coverage: shard 3 runs no unit part"; else pass "coverage: shard 3 runs no unit part"; fi
+
+# ── the Test job's step conditions (B371) ───────────────────────────────────
+# From the plugin build on, no step of the Test job may take the default
+# `success()` condition, or a failing unit or doc step would skip the
+# integration passes. Each must say `!cancelled()` (or `always()`).
+
+default_condition_steps() {
+  awk '
+    /^  test:/ { job = 1; next }
+    job && /^  [a-z]/ { job = 0 }
+    !job { next }
+    /^      - (name|uses):/ {
+      if (open && !guarded) print step
+      step = $0; sub(/^      - (name|uses):[[:space:]]*/, "", step)
+      open = started; guarded = 0
+      if (step == "Build WASM plugins") started = 1
+      next
+    }
+    open && /^        if:/ && /(!cancelled\(\)|always\(\))/ { guarded = 1 }
+    END { if (open && !guarded) print step }
+  ' "$1"
+}
+default_condition_steps "$ROOT/.github/workflows/ci.yml" > "$WORK/unguarded"
+if [ -s "$WORK/unguarded" ]; then
+  fail "test job: every step after the plugin build has its own condition"
+  sed 's/^/     unguarded: /' "$WORK/unguarded"
+else
+  pass "test job: every step after the plugin build has its own condition"
+fi
+git -C "$ROOT" show origin/main:.github/workflows/ci.yml > "$WORK/main-ci.yml" 2> /dev/null || true
+if [ -s "$WORK/main-ci.yml" ] && grep -q "Run integration tests" "$WORK/main-ci.yml" \
+  && ! grep -q "id: pass1" "$WORK/main-ci.yml"; then
+  default_condition_steps "$WORK/main-ci.yml" > "$WORK/unguarded-main"
+  if [ -s "$WORK/unguarded-main" ]; then pass "test job: the check finds the unguarded steps of the old workflow"; else fail "test job: the check finds the unguarded steps of the old workflow"; fi
+fi
+
+# ── test-pyramid-report.sh (B439) ───────────────────────────────────────────
+# A made up workspace, its member a glob: one library unit test (in a module
+# file, with a helper that reads a production function's env var, which
+# must not count), a doc test and a text block that is not one, a binary
+# that declares the same module (counted again, as cargo runs it again), an
+# integration target that reads a file, a `[[test]]` at a path of its own,
+# and a TestApp target with an end to end test, a test that reaches the app
+# through a helper, one that reaches it through a chain of helpers in a
+# sibling module, and a unit test beside them.
+PYR="$WORK/pyr"
+mkdir -p "$PYR/crates/a/src" "$PYR/crates/a/tests/common" "$PYR/crates/a/tests/helpers" \
+  "$PYR/crates/a/checks" "$PYR/.config"
+cat > "$PYR/Cargo.toml" <<'EOF'
+[workspace]
+members = [
+    "crates/*", # every crate
+]
+EOF
+cat > "$PYR/crates/a/Cargo.toml" <<'EOF'
+[package]
+name = "made-up"
+
+[[bin]]
+name = "made"
+path = "src/main.rs"
+
+[[test]]
+name = "custom"
+path = "checks/custom.rs"
+EOF
+cat > "$PYR/crates/a/src/lib.rs" <<'EOF'
+//! A crate.
+//!
+//! ```
+//! assert_eq!(made_up::two(), 2);
+//! ```
+//!
+//! ```text
+//! not a test
+//! ```
+pub mod sum;
+pub fn two() -> u32 { 2 }
+EOF
+cat > "$PYR/crates/a/src/sum.rs" <<'EOF'
+pub fn from_env() -> String {
+    std::env::var("DATABASE_URL").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    // "a string with { a brace" and app.request( in a comment
+    #[test]
+    fn adds() {
+        let s = "}";
+        assert_eq!(super::from_env().len() + s.len(), 1);
+    }
+}
+EOF
+cat > "$PYR/crates/a/src/main.rs" <<'EOF'
+mod sum;
+fn main() {}
+EOF
+cat > "$PYR/crates/a/checks/custom.rs" <<'EOF'
+#[test]
+fn counts() {
+    assert_eq!(made_up::two(), 2);
+}
+EOF
+cat > "$PYR/crates/a/tests/plain_test.rs" <<'EOF'
+#[test]
+fn reads_a_file() {
+    let _ = std::fs::read_to_string("Cargo.toml");
+}
+EOF
+cat > "$PYR/crates/a/tests/common/mod.rs" <<'EOF'
+pub use made_up::*;
+EOF
+cat > "$PYR/crates/a/tests/helpers/mod.rs" <<'EOF'
+use crate::common::*;
+
+pub async fn booted() {
+    inner().await;
+}
+
+async fn inner() {
+    let _ = shared_app().await;
+}
+EOF
+cat > "$PYR/crates/a/tests/app_test.rs" <<'EOF'
+mod common;
+mod helpers;
+use common::*;
+
+async fn app() -> &'static TestApp {
+    shared_app().await
+}
+
+#[test]
+fn the_page_answers() {
+    run_test(async {
+        let response = app()
+            .await
+            .request(get("/"))
+            .await;
+        assert_eq!(response.status(), 200);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_saved() {
+    let _ = app().await;
+}
+
+#[tokio::test]
+async fn a_helper_in_a_sibling_module_boots_the_app() {
+    helpers::booted().await;
+}
+
+#[test]
+fn a_pure_helper() {
+    assert_eq!(made_up::two(), 2);
+}
+EOF
+cat > "$PYR/.config/ci-test-weights.txt" <<'EOF'
+# made up
+@default 10
+made-up::app_test 12.5
+EOF
+pyramid() { ROOT="$PYR" WEIGHTS="$PYR/.config/ci-test-weights.txt" "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr.csv"; }
+expect "pyramid: the report runs on a made up tree" 0 pyramid
+cp "$WORK/out" "$WORK/pyr.out"
+has "pyramid: a library unit test" "$WORK/pyr.csv" "made-up,made_up,lib,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
+has "pyramid: the binary runs the same module again" "$WORK/pyr.csv" "made-up,made,bin,sum::tests::adds,none,unit,,,,crates/a/src/sum.rs:9"
+has "pyramid: a doc test" "$WORK/pyr.csv" "made-up,made_up,doc,crates/a/src/lib.rs:3,none,unit,,,,crates/a/src/lib.rs:3"
+has "pyramid: a test that reads a file is integration" "$WORK/pyr.csv" "made-up,plain_test,integration,reads_a_file,none,integration,fs,no,,crates/a/tests/plain_test.rs:2"
+has "pyramid: a [[test]] at a path of its own" "$WORK/pyr.csv" "made-up,custom,integration,counts,none,unit,,no,,crates/a/checks/custom.rs:2"
+has "pyramid: an end to end test, with its target's weight" "$WORK/pyr.csv" "made-up,app_test,integration,the_page_answers,http,e2e,,yes,12.5,crates/a/tests/app_test.rs:10"
+has "pyramid: a TestApp reached through a helper" "$WORK/pyr.csv" "made-up,app_test,integration,a_row_is_saved,services,integration,,yes,12.5,crates/a/tests/app_test.rs:21"
+has "pyramid: a TestApp reached through helpers in a sibling module" "$WORK/pyr.csv" "made-up,app_test,integration,a_helper_in_a_sibling_module_boots_the_app,services,integration,,yes,12.5,crates/a/tests/app_test.rs:26"
+has "pyramid: a unit test in a TestApp target" "$WORK/pyr.csv" "made-up,app_test,integration,a_pure_helper,none,unit,,yes,12.5,crates/a/tests/app_test.rs:31"
+if [ "$(wc -l < "$WORK/pyr.csv")" -eq 10 ]; then pass "pyramid: nine tests and a header, the text block left out"; else fail "pyramid: nine tests and a header, the text block left out"; sed 's/^/     /' "$WORK/pyr.csv"; fi
+has "pyramid: the summary counts each scope" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'unit' 5 ' 55.6')"
+has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'end to end' 1 ' 11.1')"
+expect "pyramid: no CSV path is an error" 1 env ROOT="$PYR" "$ROOT/scripts/test-pyramid-report.sh"
+
+# A package with targets and no tests: zero counts and a header only CSV.
+mkdir -p "$WORK/pyr0/src"
+printf '[package]\nname = "empty"\n' > "$WORK/pyr0/Cargo.toml"
+: > "$WORK/pyr0/src/lib.rs"
+pyramid0() { ROOT="$WORK/pyr0" WEIGHTS=/dev/null "$ROOT/scripts/test-pyramid-report.sh" "$WORK/pyr0.csv"; }
+expect "pyramid: a tree with no tests runs" 0 pyramid0
+has "pyramid: no tests are counted" "$WORK/out" "Test pyramid census: 0 tests"
+if [ "$(wc -l < "$WORK/pyr0.csv")" -eq 1 ]; then pass "pyramid: the CSV of no tests is its header"; else fail "pyramid: the CSV of no tests is its header"; fi
 
 echo
 if [ "$FAILS" -ne 0 ]; then

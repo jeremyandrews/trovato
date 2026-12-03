@@ -817,7 +817,9 @@ async fn run_message(
         ..conversation
     };
 
-    let stream = run_turn(
+    // Polled by the server after the request's tenant scope has ended: the
+    // turn's tool calls keep the request's blog (hosted tenancy part 2).
+    let stream = crate::tenant_scope::scoped_stream(run_turn(
         state.clone(),
         TurnRequest {
             conversation,
@@ -826,7 +828,7 @@ async fn run_message(
             resolved,
             user,
         },
-    );
+    ));
 
     let sse = async_stream::stream! {
         use tokio_stream::StreamExt;

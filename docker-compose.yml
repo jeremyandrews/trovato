@@ -59,7 +59,8 @@ services:
       DATABASE_URL: postgres://trovato:trovato@postgres:5432/trovato
       REDIS_URL: redis://redis:6379
       DATABASE_MAX_CONNECTIONS: "10"
-      RUST_LOG: info,tower_http=debug,sqlx=warn
+      # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
+      RUST_LOG: info,sqlx=warn
       PORT: "3000"
     depends_on:
       postgres:
@@ -85,7 +86,8 @@ services:
     environment:
       DATABASE_URL: postgres://trovato:trovato@postgres:5432/trovato
       REDIS_URL: redis://redis:6379
-      RUST_LOG: info,tower_http=debug,sqlx=warn
+      # To log every request at DEBUG again: RUST_LOG: info,tower_http=debug,sqlx=warn
+      RUST_LOG: info,sqlx=warn
     depends_on:
       postgres:
         condition: service_healthy

@@ -98,6 +98,66 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Stored redirects under `/user/` are served again, except over kernel account routes
+
+Who: a site with redirects whose source is under `/user/`, such as the
+`/user/1`, `/user/1/track` and `/user/1/track/feed` profile paths a Drupal
+import brings. What changed: the previous release skipped every stored
+redirect under `/user` and refused writing a new one there, so those rows sat
+in the `redirect` table and the request answered 404. Now a redirect under
+`/user/` is served and can be written through the admin form, the API and
+`trovato import`, unless its source is a route the kernel itself serves there
+(`/user/login`, `/user/logout`, `/user/register`, `/user/password-reset`,
+`/user/verify/<token>`, `/user/profile` and every other account page, and a
+real account's `/user/<uuid>`). Those are never redirected away, whatever the
+row's status code, and a write of one is refused as a kernel path, now by the
+importer too. A URL alias under `/user` stays refused, `/user/1` included:
+alias resolution never serves that prefix. A site that imported Drupal
+`/user/N` redirects needs no action: they work as soon as the new release
+serves.
+
+### The default log no longer writes each request at DEBUG
+
+Who: a site that runs the kernel with no `RUST_LOG`. What changed: the
+default filter is `info,sqlx=warn`, where it was
+`info,tower_http=debug,sqlx=warn`, so the kernel no longer writes two DEBUG
+lines (request started, request finished) for every request. INFO and above,
+the startup lines among them, are logged as before. A site that sets
+`RUST_LOG` itself sees no change. To log every request again, set
+`RUST_LOG=info,tower_http=debug,sqlx=warn`.
+
+### trovato_ai field rules now live under `plugin.trovato_ai.field_rules`
+
+Who: sites that enable `trovato_ai` and use its AI field rules. What changed:
+the plugin read its rules with raw SQL on `site_config`, which a plugin may not
+read, so no rule was ever applied. It now reads the plugin variable
+`field_rules`, stored under the site config key `plugin.trovato_ai.field_rules`
+(a config set file `variable.plugin.trovato_ai.field_rules.yml`). Migration
+`20261221000101_copy_trovato_ai_field_rules_to_plugin_variable` copies a row
+keyed `trovato_ai.field_rules`, if one exists, to the new key when the new key is
+unset, and leaves the old row in place. To check whether it affects you:
+`SELECT key FROM site_config WHERE key = 'trovato_ai.field_rules'`. A rule that
+was stored but never ran will start running on the next item save, so read the
+value before you upgrade. Rolling back leaves the copied row unused.
+
+### Groups: four new tables, two triggers, and `bypass group access`
+
+Who: every site. What changed: migration `20261219000101_create_groups`
+adds the group tables (`group_type`, `group_relationship`,
+`group_membership_role`, `group_stats`) and two triggers that take a deleted
+item or user out of every group. It is additive: the previous release keeps
+working beside it, and a rollback leaves the tables unused.
+
+The migration grants the new site permission `bypass group access` to every
+role that holds `administer site`. A superuser holds it implicitly.
+
+Nothing else changes until a site defines a group type: with none, item
+access, Gather's SQL and its query counts are what they were. Once a group
+type exists, an item placed in one of its groups is decided by group
+permissions for every operation the type governs, whatever site permissions
+a user holds. One gap remains until B298b: `/sitemap.xml` still lists
+published items in private groups. See [docs/groups.md](docs/groups.md).
+
 ### A site's own comment template: `csrf_token` and `_csrf` are deprecated
 
 **Who is affected:** a site whose theme or `TEMPLATES_DIR` overrides
@@ -282,6 +342,39 @@ Cloudflare (or another CDN) to respect these headers and accept a purge.
 **How to find out.** Nothing to grep for; this is a runtime behavior change,
 not an API change. Set `EDGE_CACHE_S_MAXAGE=0` (the default) to keep every
 anonymous page exactly as it rendered before.
+
+### `site_config`'s primary key widens to `(tenant_id, key)`: planned downtime
+
+**Who is affected:** anyone running more than one server (see
+[docs/deployment/multi-server.md](docs/deployment/multi-server.md)) or who
+upgrades by rolling image replacement rather than planned downtime. Nobody
+running a single server with brief downtime at each release needs to act.
+
+**What changed.** `20261217000002_incompatible_site_config_tenant_pk.sql`
+drops `site_config`'s `key`-only primary key and replaces it with
+`(tenant_id, key)`, so a second tenant (host-based tenancy,
+[docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) can hold its
+own row for a key the default tenant already set. The previous release's
+`SiteConfig::set`/`config_storage::direct::save_variable` both write
+`ON CONFLICT (key)`, which needs a unique constraint on `key` alone; this
+migration removes it, so a previous-release server still running against the
+new schema would fail every settings write with a constraint-violation error
+until it is replaced. This could not be staged as an expand-then-contract
+pair across releases within one change, so the migration is named
+`_incompatible_`: older binaries refuse to start against the new schema
+(`MIGRATE_ON_START=false`, to become ready) rather than corrupt writes.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Do not roll this migration out as a rolling,
+zero-downtime deploy. Rolling back after this migration has run means
+redeploying the previous binary on the *new* schema, which it cannot write
+to; restore from backup instead, as with any `_incompatible_` migration.
+
+Your own SQL that writes `site_config` with `ON CONFLICT (key)` (a deploy
+script, a seed file) fails the same way after this migration; change it to
+`ON CONFLICT (tenant_id, key)`. A bare `WHERE key = ...` read still works on
+a single-site install, which has only the network's rows.
 
 ### A `custom_html` tile is sanitized by its text format; `full_html` keeps a plain search form
 

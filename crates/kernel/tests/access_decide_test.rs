@@ -1,0 +1,228 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! The pure item access rule (B401): hand written cases and the JSON shape
+//! of its facts.
+//!
+//! `tests/fixtures/access_cases.json` holds 20 cases, each a set of
+//! [`AccessFacts`] and the [`AccessDecision`] the rule must give, with a line
+//! saying why. A later model of the rule in a proof assistant reads the same
+//! file, so the facts' JSON is part of the contract: every fact round trips
+//! through JSON unchanged.
+//!
+//! Written before any fix to the SQL predicates, and not edited by the steps
+//! that make them agree.
+
+use serde::Deserialize;
+use trovato_kernel::access::{
+    AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding,
+    GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
+    Standing, ViewerFacts, decide_item_access,
+};
+use trovato_kernel::group::RoleScope;
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+struct Case {
+    name: String,
+    why: String,
+    facts: AccessFacts,
+    expected: AccessDecision,
+}
+
+fn cases() -> (serde_json::Value, Vec<Case>) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/access_cases.json"
+    );
+    let text = std::fs::read_to_string(path).expect("read the access cases");
+    let raw: serde_json::Value = serde_json::from_str(&text).expect("the cases are JSON");
+    let cases: Vec<Case> = serde_json::from_value(raw.clone()).expect("the cases parse");
+    (raw, cases)
+}
+
+#[test]
+fn every_hand_written_case_gets_its_expected_answer() {
+    let (_, cases) = cases();
+    assert_eq!(cases.len(), 20, "the fixture holds 20 cases");
+    let mut names = std::collections::BTreeSet::new();
+    let mut wrong = Vec::new();
+    for case in &cases {
+        assert!(
+            names.insert(case.name.clone()),
+            "case {} is listed twice",
+            case.name
+        );
+        assert!(!case.why.is_empty(), "case {} says why", case.name);
+        let got = decide_item_access(&case.facts);
+        if got != case.expected {
+            wrong.push(format!(
+                "{}: expected {:?}, got {:?} ({})",
+                case.name, case.expected, got, case.why
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "cases decided wrongly:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_cases_reach_every_step_but_none() {
+    let (_, cases) = cases();
+    let reached: std::collections::BTreeSet<String> = cases
+        .iter()
+        .map(|c| format!("{:?}", c.expected.step))
+        .collect();
+    for step in [
+        AccessStep::Bypass,
+        AccessStep::StageMissing,
+        AccessStep::InternalStageAnonymous,
+        AccessStep::GroupAllow,
+        AccessStep::GroupDeny,
+        AccessStep::PublishedFastPath,
+        AccessStep::PluginDeny,
+        AccessStep::PluginGrant,
+        AccessStep::RoleAny,
+        AccessStep::RoleOwn,
+        AccessStep::RoleOwnUnpublished,
+        AccessStep::NoGrant,
+    ] {
+        assert!(
+            reached.contains(&format!("{step:?}")),
+            "no case is decided by {step:?}"
+        );
+    }
+}
+
+#[test]
+fn every_case_round_trips_through_json_unchanged() {
+    let (raw, cases) = cases();
+    let raw_cases = raw.as_array().expect("an array");
+    for (case, raw_case) in cases.iter().zip(raw_cases) {
+        let value = serde_json::to_value(&case.facts).expect("facts serialize");
+        assert_eq!(
+            &value, &raw_case["facts"],
+            "case {}: the facts serialize to the JSON they were read from",
+            case.name
+        );
+        let back: AccessFacts = serde_json::from_value(value).expect("facts deserialize");
+        assert_eq!(back, case.facts, "case {}: facts round trip", case.name);
+
+        let decision = serde_json::to_value(case.expected).expect("decision serializes");
+        assert_eq!(
+            &decision, &raw_case["expected"],
+            "case {}: decision JSON",
+            case.name
+        );
+        let back: AccessDecision = serde_json::from_value(decision).expect("decision parses");
+        assert_eq!(back, case.expected);
+    }
+}
+
+/// Facts using every variant of every enum, so a renamed variant or field
+/// shows up here even when no fixture case uses it.
+#[test]
+fn every_variant_round_trips_through_json() {
+    let role = |scope| GroupRoleFacts {
+        name: "r".to_string(),
+        scope,
+        site_roles: vec!["authenticated user".to_string()],
+        admin: false,
+        permissions: vec!["view content".to_string()],
+    };
+    let group_type = GroupTypeFacts {
+        machine_name: "team".to_string(),
+        private: true,
+        governs: vec!["view".to_string()],
+        roles: vec![
+            role(RoleScope::Outsider),
+            role(RoleScope::Insider),
+            role(RoleScope::Individual),
+        ],
+    };
+    let standing = |membership| Standing {
+        membership,
+        roles: vec!["r".to_string()],
+    };
+    let mut all = Vec::new();
+    for (stage, groups) in [
+        (StageFacts::Missing, GroupAccessFacts::Unreadable),
+        (
+            StageFacts::Found {
+                machine_name: "draft".to_string(),
+                visibility: StageVisibilityFact::Internal,
+            },
+            GroupAccessFacts::Read {
+                own_type: Some(group_type.clone()),
+                own_standing: standing(Membership::Invited),
+                listed_as_content: false,
+                groups: Vec::new(),
+            },
+        ),
+        (
+            StageFacts::Found {
+                machine_name: "preview".to_string(),
+                visibility: StageVisibilityFact::Accessible,
+            },
+            GroupAccessFacts::Read {
+                own_type: None,
+                own_standing: standing(Membership::NotMember),
+                listed_as_content: true,
+                groups: vec![
+                    GroupStanding {
+                        group_type: group_type.clone(),
+                        standing: standing(Membership::Active),
+                    },
+                    GroupStanding {
+                        group_type: group_type.clone(),
+                        standing: standing(Membership::Pending),
+                    },
+                ],
+            },
+        ),
+        (StageFacts::live(), GroupAccessFacts::none()),
+    ] {
+        all.push(AccessFacts {
+            operation: "view".to_string(),
+            viewer: ViewerFacts {
+                id: Uuid::from_u128(7),
+                authenticated: true,
+                admin: false,
+                background: false,
+                permissions: vec!["access content".to_string()],
+                site_roles: vec!["editor".to_string()],
+            },
+            item: ItemFacts {
+                id: Uuid::from_u128(1),
+                item_type: "page".to_string(),
+                author_id: Uuid::from_u128(7),
+                published: false,
+            },
+            stage,
+            groups,
+            plugins: vec![
+                PluginVerdict::Grant,
+                PluginVerdict::Deny,
+                PluginVerdict::Neutral,
+            ],
+        });
+    }
+    for facts in all {
+        let text = serde_json::to_string(&facts).expect("serialize");
+        let back: AccessFacts = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, facts);
+        // The same facts decide the same way after the trip.
+        assert_eq!(decide_item_access(&back), decide_item_access(&facts));
+    }
+}
+
+/// Every fact is required: a fact file missing the stage does not parse
+/// into some default.
+#[test]
+fn a_fact_left_out_does_not_parse() {
+    let (raw, _) = cases();
+    let mut facts = raw[0]["facts"].clone();
+    facts.as_object_mut().unwrap().remove("stage");
+    assert!(serde_json::from_value::<AccessFacts>(facts).is_err());
+}

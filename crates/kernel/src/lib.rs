@@ -6,6 +6,7 @@
 // Items exposed for integration tests and plugin use; not all are consumed by the binary.
 #![allow(dead_code)]
 
+pub mod access;
 pub mod assistant;
 pub mod audit;
 pub mod batch;
@@ -23,6 +24,7 @@ pub mod file;
 pub mod form;
 pub mod gather;
 pub mod generate;
+pub mod group;
 pub mod host;
 pub mod i18n;
 pub mod import;
@@ -49,6 +51,7 @@ pub mod state;
 pub mod system_log;
 pub mod tap;
 pub mod telemetry;
+pub mod tenant_scope;
 pub mod theme;
 pub mod timer;
 pub mod update_status;

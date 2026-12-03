@@ -344,6 +344,93 @@ pub async fn item_save(
 }
 ```
 
+### Item Access: One Rule
+
+Whether a viewer may view, update or delete an item is decided in one place:
+`crate::access::decide_item_access` (`crates/kernel/src/access/decide.rs`), a
+pure function over plain facts (`AccessFacts`: the viewer, the item, its
+stage, its groups and the viewer's standing in them, and the plugins'
+`tap_item_access` answers). It reads nothing else, so a later proof model can
+mirror it step for step. `ItemService::check_access` gathers the facts and
+returns its answer; `GroupRules::decide` asks the same function and reports
+which group step, if any, it decided by. There is no second decision
+function.
+
+The decision order, each step a small named function; the first that decides
+is the answer:
+
+1. **Bypass.** The site administrator and the kernel's background principal
+   are allowed everything.
+2. **Stage.** An item whose stage cannot be found is denied. An item on an
+   Internal stage is denied to the anonymous visitor.
+3. **Groups.** An item a group type governs for the operation (it is in a
+   group of such a type, or is such a group) is decided by group rules alone:
+   an active member holds the type's insider roles and their individual
+   roles, anyone else (a pending or invited member included) its outsider
+   roles, and nothing in a private type. `bypass group access` skips this
+   step. Group facts that cannot be read deny.
+4. **Published fast path.** Viewing a published item on a stage that is not
+   Internal is allowed with `access content`. Plugins are not asked, so a
+   plugin cannot deny such an item: unpublish it instead.
+5. **Plugins.** A plugin's Deny denies; otherwise a plugin's Grant allows.
+6. **Roles.** `{op} any content`, `{op} any {type}` and `{op} {type} content`
+   allow on anyone's item; `{op} own content` and `{op} own {type}` on the
+   viewer's own; `view own unpublished content` lets a signed in author view
+   their own unpublished item. Nothing granting is a deny.
+
+`check_access` reads each fact only when the steps before the one that needs
+it have not decided: an administrator costs no read, the stage row is read off
+Live only, the group facts past step 2, and plugins are asked past step 4.
+
+#### The SQL predicates
+
+Listings pre select visible items in SQL. Each is either **exact** (it admits
+exactly what the rule allows, within the listing's own scope) or an **over
+approximation** that a `check_access` pass then narrows. The site rule's SQL
+(`crate::access::sql::site_rule_sql`) is generated from the same table of role
+grants (`ROLE_GRANTS`) step 6 reads; the group predicate
+(`GroupRules::predicate_expr`) from the same group clause table step 3 reads.
+
+| Listing | Predicate | Kind |
+|---|---|---|
+| Search pages, `/api/v1/search`, MCP search, AI chat retrieval | `ItemService::search_visibility` and `SearchVisibility` (`crates/kernel/src/search/mod.rs`) | exact over the requested stages, plugin answers included (below); `filter_search_results` checks each page |
+| MCP `trovato://recent-items` | `ItemService::recent_published_for` | exact over published Live items: the group predicate in the query, which is the whole answer for a caller holding `access content` (the resource requires it); any other caller's rows go through `check_access` |
+| Sitemap | `routes::sitemap::sitemap_item_rows` | exact over published Live items when the anonymous role holds `access content`; otherwise an over approximation, then `check_access` |
+| Pagefind static index | `cron::indexable_documents_for` | over approximation (published Live, group predicate), then `check_access` |
+| Gather | `GatherQueryBuilder::add_access_predicate`, `add_access_columns` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
+| `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
+| `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
+| `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
+| Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
+| Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
+| Dashboard "your content" panel | `routes::admin_dashboard::your_content` | not a visibility predicate: the viewer's own items (`author_id`), each checked for `edit` then `view` before it is linked; its two counts are of the viewer's own items |
+
+Administration listings (`/admin/content`, moderation, reports) are gated by
+administration permissions and are not in this table.
+
+**Plugins.** A plugin's `tap_item_access` answer cannot be written in SQL. The
+over approximations leave it to their `check_access` pass, except that Gather's
+anonymous `status = 1` does not foresee a plugin granting the anonymous
+visitor an unpublished item (no in-tree plugin does). Search asks the plugins
+itself: when a plugin answers the tap, it finds the matching rows a plugin may
+decide (`crate::access::sql::plugin_region_sql`: ungoverned, on a stage the
+viewer may read, not opened by the published fast path), runs the rule over
+each with and without the plugins' answers, and adds the rows a plugin grants
+to both statements and takes out the rows a plugin denies, so its total and
+pages match the check. A search matching more such rows than
+`crate::search::PLUGIN_REGION_LIMIT` leaves them to the per page check.
+
+`crates/kernel/tests/access_agreement_test.rs` holds every row of this table
+but the dashboard to the rule: 2,000 generated items and 30 viewers, the exact
+ones compared for equality and the over approximations for containing every
+item the rule allows. The sitemap and Pagefind are compared on what they
+finally list, which shows they never leave out an item the rule allows; the
+items are of types no plugin answers for.
+`crates/kernel/tests/search_plugin_access_test.rs` holds search's plugin
+answers, a Grant and a Deny, to the check. `crates/kernel/tests/access_properties_test.rs` checks properties of
+the rule itself, and `crates/kernel/tests/fixtures/access_cases.json` holds 20
+hand written cases with their answers.
+
 ---
 
 ## 7. Stages & Content Revisions
@@ -485,6 +572,11 @@ pub async fn item_load(
 ### Stage Publish
 
 Publishing a stage atomically applies all changes to Live.
+
+> As built, a publish is one pure plan carried out in one transaction, with
+> item conflicts reported and Skip, Overwrite and Cancel honoured per entity;
+> see [stage-workflow.md section 9](stage-workflow.md#9-publishing-a-stage-b400e).
+> The sketch below is the original design and is kept for its history.
 
 ```rust
 pub async fn stage_publish(

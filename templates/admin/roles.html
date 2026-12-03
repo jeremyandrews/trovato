@@ -24,7 +24,7 @@
             {% for role in roles %}
             <tr>
                 <th scope="row">
-                    <a href="/admin/people/roles/{{ role.id }}/edit">{{ role.name }}</a>
+                    <a id="row-{{ role.id }}" href="/admin/people/roles/{{ role.id }}/edit">{{ role.name }}</a>
                     {% if role.built_in %}
                     <span class="badge">{{ t(s="Built-in") }}</span>
                     {% endif %}
@@ -32,11 +32,11 @@
                 <td><a href="/admin/people/permissions">{{ role.permissions }}</a></td>
                 <td>{{ role.members }}</td>
                 <td class="operations">
-                    <a href="/admin/people/roles/{{ role.id }}/edit">{{ t(s="Edit {name}", name=role.name) }}</a>
+                    {{ list::row_action(href="/admin/people/roles/" ~ role.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ role.id, row_id="row-" ~ role.id) }}
                     {% if not role.built_in %}
-                    <a class="link-button link-button--danger" href="/admin/people/roles/{{ role.id }}/delete">{{ t(s="Delete {name}", name=role.name) }}</a>
+                    {{ list::delete_link(href="/admin/people/roles/" ~ role.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ role.id, row_id="row-" ~ role.id) }}
                     {% else %}
-                    <span>{{ t(s="Not deletable: the kernel refers to the anonymous and authenticated roles by id.") }}</span>
+                    <span class="operations__note">{{ t(s="Not deletable: the kernel refers to the anonymous and authenticated roles by id.") }}</span>
                     {% endif %}
                 </td>
             </tr>

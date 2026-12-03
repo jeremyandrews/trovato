@@ -1,5 +1,6 @@
 //! HTTP route handlers.
 
+pub mod account;
 pub mod admin;
 pub mod admin_access_rules;
 pub mod admin_ai_assistant;
@@ -20,6 +21,7 @@ pub mod admin_embed;
 pub mod admin_form;
 pub mod admin_language;
 pub mod admin_list;
+pub mod admin_mail;
 pub mod admin_menu;
 pub mod admin_nav;
 pub mod admin_pathauto;
@@ -44,6 +46,7 @@ pub mod api;
 pub mod api_ai_assist;
 pub mod api_chat;
 pub mod api_search;
+pub mod api_stage;
 pub mod api_token;
 pub mod api_v1;
 pub mod assistant;
@@ -67,6 +70,7 @@ pub mod item;
 pub mod item_form;
 pub mod lock;
 pub mod mail_preference;
+pub mod mail_webhook;
 pub mod metrics;
 pub mod oauth;
 pub mod owned_vocabulary;
@@ -81,6 +85,7 @@ pub mod sitemap;
 pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
+pub mod tenant_domain;
 pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;

@@ -870,6 +870,33 @@ pub const LINKS: &[Link] = &[
             "Images that lack a text alternative, and how this administration is checked.",
         )
     },
+    Link {
+        synonyms: &[
+            "email",
+            "outbox",
+            "bounces",
+            "complaints",
+            "suppressions",
+            "undelivered",
+        ],
+        ..page(
+            Reports,
+            "Mail log",
+            "/admin/reports/mail",
+            Permission("administer site"),
+            "Every message the site queued, whether it was sent, bounced or stopped, and the addresses it no longer mails.",
+        )
+    },
+    Link {
+        synonyms: &["email", "my blog mail", "bounces", "undelivered"],
+        ..page(
+            Reports,
+            "Blog mail",
+            "/admin/mail",
+            Permission("view own blog mail"),
+            "The mail this blog sent: whether each message was sent, bounced or stopped.",
+        )
+    },
 ];
 
 /// A state a landing tile or dashboard card shows in one sentence: what
@@ -964,11 +991,15 @@ pub async fn status_line_at(
             if !viewer.can(super::admin_content::EDIT_ANY_CONTENT) {
                 return None;
             }
-            let n = count("SELECT COUNT(*) FROM item WHERE status = 0")
-                .fetch_one(state.db())
-                .await
-                .map_err(failed)
-                .ok()?;
+            // This request's blog's items (hosted tenancy part 2).
+            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM item WHERE status = 0{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .fetch_one(state.db())
+            .await
+            .map_err(failed)
+            .ok()?;
             Some(StatusLine {
                 message: UiMessage::new("{count} unpublished item")
                     .plural("{count} unpublished items", n),
@@ -976,12 +1007,15 @@ pub async fn status_line_at(
             })
         }
         Status::CommentsWaiting => {
-            let n = count("SELECT COUNT(*) FROM comment WHERE status = $1")
-                .bind(crate::models::comment::CommentStatus::Pending.as_i16())
-                .fetch_one(state.db())
-                .await
-                .map_err(failed)
-                .ok()?;
+            let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM comment WHERE status = $1{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .bind(crate::models::comment::CommentStatus::Pending.as_i16())
+            .fetch_one(state.db())
+            .await
+            .map_err(failed)
+            .ok()?;
             Some(StatusLine {
                 message: UiMessage::new("{count} comment waiting for moderation")
                     .plural("{count} comments waiting for moderation", n),
@@ -1026,8 +1060,7 @@ pub async fn status_line_at(
                 waiting: true,
             }),
             Ok(Some(run)) => Some(StatusLine {
-                message: UiMessage::new("Last run {when} UTC")
-                    .arg("when", super::admin_dashboard::when(run.timestamp)),
+                message: UiMessage::new("Last run {when}").time("when", run.timestamp),
                 waiting: false,
             }),
         },
@@ -1801,17 +1834,36 @@ pub fn admin_language(state: &crate::state::AppState, prefs: &Preferences) -> St
 }
 
 /// What a render of the admin shell needs once the context is built.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AdminShell {
     /// The language `t` translates into for this render.
     pub lang: String,
+    /// The viewer's timezone (`users.timezone`, UTC when unset or unknown),
+    /// which every admin date is written in (`admin_time`).
+    pub tz: chrono_tz::Tz,
+    locale: Option<std::sync::Arc<crate::services::locale::LocaleService>>,
+}
+
+impl std::fmt::Debug for AdminShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminShell")
+            .field("lang", &self.lang)
+            .field("tz", &self.tz)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AdminShell {
-    /// Render with `f` in this shell's language, then finish the page: the
-    /// heading's text copied into the `<title>` and the breadcrumb.
+    /// Run `f` (a render) in this shell's language and timezone.
+    pub fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::i18n::scope_with_time(&self.lang, self.tz, self.locale.clone(), f)
+    }
+
+    /// Render with `f` in this shell's language and timezone, then finish
+    /// the page: the heading's text copied into the `<title>` and the
+    /// breadcrumb.
     pub fn render(&self, f: impl FnOnce() -> tera::Result<String>) -> tera::Result<String> {
-        crate::i18n::scope(&self.lang, f).map(|html| finish_page(&html))
+        self.scope(f).map(|html| finish_page(&html))
     }
 }
 
@@ -1852,6 +1904,15 @@ pub async fn insert_context(
     if let Some(locale) = state.locale() {
         locale.ensure_loaded(&lang).await;
     }
+    // The viewer's timezone, from the account `require_login` has already
+    // loaded through the user cache for this request: a cache read, no
+    // statement.
+    let tz = if viewer.authenticated {
+        let account = state.users().find_by_id(viewer.id).await.ok().flatten();
+        crate::i18n::timezone_named(account.as_ref().and_then(|u| u.timezone.as_deref()))
+    } else {
+        chrono_tz::Tz::UTC
+    };
 
     context.insert("admin_nav", &sections);
     context.insert("enabled_plugins", &enabled);
@@ -1888,7 +1949,11 @@ pub async fn insert_context(
             .unwrap_or_else(|_| "Trovato".to_string());
         context.insert("site_name", &site_name);
     }
-    AdminShell { lang }
+    AdminShell {
+        lang,
+        tz,
+        locale: state.locale().cloned(),
+    }
 }
 
 /// The id of the banner's search form on every admin page.

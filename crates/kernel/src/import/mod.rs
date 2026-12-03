@@ -379,6 +379,10 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         )
         .await;
 
+    // A page an edge cache holds may show an item as it was (its type
+    // included); the import does not say which, so drop them all.
+    crate::edge_cache::purge_everything();
+
     // The write has happened either way: a Redis that cannot be reached is
     // reported, not turned into a failure.
     report.cache_note = Some(

@@ -484,9 +484,8 @@ async fn serve(
         crate::routes::helpers::session_stage(&session).await,
     )
     .await;
-    let language = language.and_then(|Extension(lang)| {
-        crate::routes::gather::query_language(&lang.0, &state.default_language())
-    });
+    let language =
+        language.and_then(|Extension(lang)| crate::routes::gather::query_language(&state, &lang.0));
     let tap_state =
         RequestState::new(user, state.tap_services().clone()).with_read_context(stages, language);
 
@@ -1265,7 +1264,8 @@ async fn themed_response(
     let rendered = match &shell {
         // In the viewer's admin language, with the heading copied into the
         // title, as every kernel admin page is (`AdminShell::render`).
-        Some(shell) => crate::i18n::scope(&shell.lang, render)
+        Some(shell) => shell
+            .scope(render)
             .map(|html| crate::routes::admin_nav::finish_page(&html)),
         None => render(),
     };

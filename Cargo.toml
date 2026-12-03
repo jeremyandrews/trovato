@@ -6,6 +6,7 @@ members = [
     "crates/plugin-sdk",
     "crates/plugin-sdk-macros",
     "crates/test-utils",
+    "crates/kernel-test-common",
     "crates/search-index",
     "benchmarks/phase0",
     "benchmarks/load-test",
@@ -63,6 +64,7 @@ members = [
     # P11d (D-45..D-48) plugin-queue-v2 e2e fixture: tap_queue_worker that can
     # trap, tap_queue_info declaring concurrency, tap_cron exercising `enqueue`;
     # built with --target wasm32-wasip1 like the other plugin cdylibs.
+    "plugins/test_queue_result",
     "plugins/test_queue_worker",
     # B68 item-write fixture: records the item write taps it receives, rewrites
     # an item from tap_item_update (the re-entrancy bound) and drives the
@@ -182,6 +184,10 @@ tera = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
+# Admin dates in the viewer's timezone (B246); the version already in Cargo.lock.
+chrono-tz = "0.9"
+# Natural order for in-memory admin listings (B246); the version already in Cargo.lock.
+deunicode = "1.6"
 thiserror = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 anyhow = "1"

@@ -297,12 +297,8 @@ async fn handle_gather_route(
     // pager links and form actions stay on the pretty URL.
     let base_path = uri.path().to_string();
 
-    // Resolve language: skip the translation JOIN for the default language.
-    let language = if resolved_lang.0 != state.default_language() {
-        Some(resolved_lang.0)
-    } else {
-        None
-    };
+    // The translation overlay's language, if it applies here.
+    let language = crate::routes::gather::query_language(&state, &resolved_lang.0);
 
     if wants_json {
         // JSON response: execute query and return structured data. Enforce

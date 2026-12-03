@@ -1,9 +1,10 @@
 # Hosted Tenancy: One Install, Many Blogs by Host Name
 
-**Status:** Design, partially built (see "What this run built" at the end).
+**Status:** Design, parts 1 and 2 landed (see "What this run built" at the end).
 **Read against:** `origin/main` at `0833f5e`, re-verified fact by fact (see
-"Problem statement recheck" below); informed by
-[bottega-needs.md](bottega-needs.md) rows BL-129 to BL-134.
+"Problem statement recheck" below) and re-confirmed still current at
+`44458dcd` by this run; informed by [bottega-needs.md](bottega-needs.md)
+rows BL-129 to BL-134.
 
 ## Goal
 
@@ -33,7 +34,7 @@ addition the prompt did not call out:
   suggests, and the fix is the same either way: widen the primary key.
 - `redirect` (`plugins/trovato_redirects/migrations/001_create_redirect.sql`)
   still has no `tenant_id` and no query-string matching column — no other run
-  has landed changes there yet. If one lands before this design's part (b)
+  has landed changes there yet. If one lands before this design's part 3
   merges, its migration must add `tenant_id` the same way `20260330000007`
   did for kernel tables, and the scoping work below still applies unchanged.
 - `docs/design/bottega-needs.md` exists (an audit from an earlier docs-only
@@ -366,12 +367,28 @@ Tenant reaches plugin code through additive fields only:
   change — a blog-specific listing is expressed as a shared query's existing
   tenant-scoped *filter* (every gather already takes a `WHERE` set; adding
   "scope to the request's tenant" is one more implicit filter clause applied
-  by `GatherService` when a query is marked content-scoped, rather than a
-  second copy of every query definition per blog). A query flagged
-  `scope: "tenant"` in its definition gets the implicit filter; a query
-  meant to span every blog (the network front page) is simply not flagged.
-  This reuses `GatherQueryBuilder::with_tenant` (`query_builder.rs:100`,
-  previously dead code) as exactly this implicit filter's implementation.
+  by `GatherService`, rather than a second copy of every query definition per
+  blog). This reuses `GatherQueryBuilder::with_tenant` (previously dead code)
+  as exactly this implicit filter's implementation.
+
+  **Amended in part 2 (BG4d): the filter is the default, not an opt in.** In
+  `host` mode every gather over a per blog table (one that carries
+  `tenant_id`: `item`, `item_revision`, `comment`, `category`,
+  `category_tag`, `category_tag_hierarchy`, `url_alias`, `menu_link`, `tile`,
+  `file_managed`, listed once in `tenant_scope::PER_BLOG_TABLES`) is filtered
+  to the request's blog. A definition opts out only with an explicit
+  `"network_wide": true`, and such a gather is served on the configured
+  network host only: on a blog's own host `GatherService::get_query` and
+  every path lookup answer as if it did not exist, and if one is executed
+  there anyway it is filtered like any other. The earlier wording
+  (`scope: "tenant"` opts a query in) defaulted open: a definition someone
+  forgot to flag listed every blog's content on every blog, the exact leak
+  this design exists to prevent, and nothing would ever notice the missing
+  flag. Defaulting closed turns the same mistake into a listing that shows
+  only the blog's own rows, which is visible and harmless, and makes the
+  one deliberate cross blog listing (the network front page) say so in its
+  definition. In `default` mode nothing changes: no scope exists, so no
+  filter is added and `network_wide` is ignored.
 - Refusing a source path that collides with a kernel or plugin route: a new
   `is_reserved_path(path: &str) -> bool` function (one place, used by both
   `Redirect::create` and the alias-creation path) strips a leading language
@@ -481,33 +498,245 @@ proceeds to the size-check split below rather than stopping to report.
 
 ## Size check / parts
 
-- **(a) Resolution, domains and per-blog settings** — `TenantResolution::Host`,
-  `tenant_domain` table + service + CLI create, `site_config` composite key
-  migration, per-blog `SITE_URL`, the reserved-path check, `/user` added to
-  `check_redirect`'s skip list, the configured-network-host exemption, the
-  cert-authorization endpoint. No cache-key or role change yet, so it is
-  gated entirely behind `TENANT_RESOLUTION_METHOD=host` and a single-site
-  install's behaviour cannot change by construction — the smallest part that
-  stands alone.
-- **(b) Content, aliases, files and caches scoped** — `url_alias`
-  uniqueness, item/category/file/comment read-and-write scoping by the
-  request's tenant, the moka and `RedirectCache` key changes, plugin cache
-  key and variable tenant-qualification, queue job `tenant_id` field, gather
-  query implicit tenant filter, startup-router rebuild-on-generation-bump.
-- **(c) Roles and the blog-create admin path** — `user_tenant.role` column,
-  blog-role permission checks, the disable-a-blog 503 gate, the admin screen
-  for blog creation and domain management, the member-add-by-exact-identifier
-  flow.
+The work runs as eight parts. Part 1 is on `main`; the other seven follow it
+in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
+
+1. **Resolution, domains and per-blog settings** (landed, BG4c):
+   `TenantResolution::Host`, the `tenant_domain` table, service and CLI
+   create, the `site_config` composite key migration, the reserved-path
+   check, `/user` added to `check_redirect`'s skip list, the
+   configured-network-host exemption and the certificate-authorization
+   endpoint. No cache-key or role change. A single-site install's
+   behaviour changes in one place only, the reserved paths: a new redirect
+   or alias at a kernel path is refused, and a stored redirect from `/user`
+   or `/user/...` is no longer followed (narrowed by B426 to the kernel's
+   account routes). Per-blog `SITE_URL`, first planned
+   here, moved to part 5. Per-blog settings are stored and readable;
+   rendering a blog's own site name and slogan waits for part 5, which
+   makes page building read the request's blog.
+2. **Items, revisions, comments, categories and gathers scoped by blog, with
+   the isolation test suite** (landed, BG4d; see "What part 2 built").
+3. Aliases, redirects, files, menu links and tiles scoped by blog.
+4. In-process and Redis caches, plugin cache keys and variables, queue and
+   cron jobs scoped by blog.
+5. Per-blog site address, feeds, sitemap, canonical links and the
+   startup-built routers.
+6. Search and its tables scoped by blog.
+7. Blog roles and disabling a blog.
+8. The admin screen, the route coverage test, screenshots and the benchmark.
 
 ## What this run built
 
-This run (BG4-2, a time-boxed cloud job) produced this design doc and the
-inventory above. Given the size of parts (a) through (c) — each touches
-migrations, the hot request path, caching, and needs the full isolation test
-suite plus Playwright/axe screenshots and a benchmark comparison against
-`main` to verify — none could be completed, tested end to end, and verified
-green within this run's time budget alongside a from-scratch cold compile of
-the whole workspace. Rather than land a partial, unverified slice of the hot
-request path, this run stops at the design and leaves parts (a), (b) and (c)
-for follow-up runs, each scoped exactly as split above so a follow-up can
-take one part at a time without re-deriving this document.
+The BG4-2 run produced this design doc and the inventory, and built no code.
+BG4b built part 1 (resolution, domains and per-blog settings) against
+`origin/main` at `44458dcd`, after re-verifying every fact in "Problem
+statement recheck" (every tenancy-relevant path, `site_config.rs`,
+`middleware/tenant.rs`, `middleware/redirect.rs`, `tenant.rs` and
+`plugins/trovato_redirects/`, was unchanged since the recheck, so it held
+without amendment). BG4c merged that work onto current `main`, renamed its
+two migrations to sort after `main`'s newest, added the two tests part 1
+still owed (a blog's `env:NAME` setting is returned literally; a redirect or
+alias source of `/it/user/login` or `/search` is refused at write time) and
+landed it. Per-blog `SITE_URL`, first planned for part 1, moved to part 5.
+Part 2 has since landed (see "What part 2 built (BG4d)"); parts 3 to 8 are
+not started; see "Left for a follow-up part" at the end.
+
+**Built, tested and passing:**
+
+- `TenantResolution::Host`, wired into both `main.rs`'s and the integration
+  test harness's middleware stack (it was exported but never layered on
+  either before this run). Host normalisation (lowercase, port and trailing
+  dot stripped, IDNA-folded) reuses `url::Host::parse`, already a
+  transitive dependency via the `url` crate's own use of `idna`, rather
+  than adding a new crate for IDNA, which the design's wording ("the `idna`
+  crate, the one new dependency this design needs") assumed was necessary
+  without checking; it was not, so this run adds no new dependency at all.
+- The `tenant_domain` table, its model, and an in-memory
+  `TenantDirectory` (`middleware::tenant`) read by host-mode resolution and
+  rebuilt on a `CacheKind::TenantDomains` bump, the design's `ArcSwap`
+  became a `parking_lot::RwLock<Arc<HashMap<..>>>` instead, for the same
+  reason as the IDNA crate: `arc-swap` is not a workspace dependency today
+  (only a transitive one), and a `parking_lot` read lock's uncontended path
+  costs the same in practice. Noted here as a implementation substitution,
+  not a design change, the read path is still lock-light and allocation-free.
+- `NETWORK_HOST`, `BASE_DOMAIN` and `DOMAIN_CHECK_SECRET` settings; the
+  `GET /_tenant/domain-allowed` certificate-authorization endpoint, gated by
+  `routes::health::is_operator` (loopback-or-bearer-token), reusing the same
+  gate `/metrics` already uses rather than inventing a new header scheme.
+- `site_config`'s composite `(tenant_id, key)` primary key, `SiteConfig::
+  set_for_tenant`/`get_resolved_for_tenant` (the latter never resolving
+  `env:`/`literal:` for a non-default tenant), and every other call site that
+  used to read or write the table unscoped (`config_storage/direct.rs`'s
+  variable load/save/delete/list, `SiteConfig::delete`/`all`) pinned
+  explicitly to the default tenant, a correctness fix the composite key
+  requires, since an unfiltered `WHERE key = $1` now matches every tenant's
+  row for that key, not just the network's.
+- `services::reserved_path::is_reserved`: an explicit reserved-prefix list
+  (`/user`, `/admin`, `/api`, `/static`, `/files`, `/file`, `/install`,
+  `/oauth`, `/health`, `/search`, `/cron`, `/_tenant`), checked as written
+  and again with a leading language prefix stripped, but only when that
+  prefix names a language of the site (one `language` lookup on a write, as
+  the language middleware strips only known languages), so `/tv/search` on
+  a site with no `tv` language stays an ordinary path. Wired into
+  `Redirect::create`/`update` and `UrlAliasService::create`, `update` and
+  `set_for_item` (the item form's alias field); the admin redirect and alias
+  forms show a refusal as a form error. Operator-only writers (the Drupal
+  importer, config import, pathauto, gather's canonical redirects) do not
+  call it. This is a reduction from the design's "the full set of
+  registered route paths": there is no index a plain function can query
+  without a `Router` reference, and building one is exactly the
+  "Startup-only routers" work of part 5. `/user` is also added to
+  `check_redirect`'s skip list itself (as `/user` or `/user/...`), closing
+  the named phishing hole directly (a stored redirect source of
+  `/user/login` can no longer win over the real login route).
+  B426 narrowed both halves to the kernel's own account routes
+  (`routes::account`, the table the router serves them from): a stored
+  redirect from any other path under `/user/`, such as an imported Drupal
+  `/user/1`, is served again and may be written, and the importer refuses
+  an account route too.
+- `services::tenant_service::create_blog`, and `trovato blog create
+  <machine_name> --owner <user> [--domain <host>]` calling it, live without
+  a restart, by reusing the existing cache-generation-bump mechanism
+  (`bump_from_cli`, the same pattern `user role-add` already uses).
+  `tenant_domain` is added to `db_policy::PROTECTED_TABLES`, alongside
+  `site_config` and `user_tenant`, so no plugin reaches it through raw SQL.
+- Tests: `crates/kernel/src/middleware/tenant.rs`'s own unit tests (strategy
+  parsing, path exemption, an empty directory), `services::reserved_path`'s
+  unit tests, `services::tenant_service`'s machine-name validation, and a new
+  integration suite, `crates/kernel/tests/tenant_host_resolution_test.rs`:
+  unknown host → 404 before the route runs, a missing `Host` header → 404,
+  the configured network host passes with no `tenant_domain` row at all, a
+  seeded blog hostname resolves (and survives uppercasing, a trailing dot,
+  and an explicit port), and removing a domain plus bumping the generation
+  closes it again. `/metrics` is the probe throughout: not exempt from host
+  resolution (unlike `/health`), and a deterministic `200` for a loopback
+  caller once past it, so whether a request reaches the route handler at all
+  is exactly what each case tests. BG4c added: a browser on an unknown host
+  gets the same bare `404` (never the network's themed error page), only
+  `/_tenant/domain-allowed` is exempt (not all of `/_tenant/`), reserved
+  blog names and custom domains are refused, a blog's `env:` value comes
+  back literally, and a reserved redirect or alias source is refused at
+  write time (service, item form and admin form) while `/user/login` still
+  serves its login page.
+- Host resolution runs outside the session, authentication, rate-limit and
+  error-page layers, so an unknown host's `404` is bare whatever credentials
+  or method it brings; only a `GET` or `HEAD` of an exempt path skips the
+  lookup. A lookup allocates nothing (`TenantContext` holds `Arc<str>`), and
+  a `Host` already in normalised form is looked up as borrowed. Besides the
+  `CacheKind::TenantDomains` bump, the directory reloads every minute, so a
+  bump missed at startup or a failed reload cannot leave a removed domain
+  routed. The certificate check's bearer secret is an operator token the
+  API token middleware leaves alone, as for `/metrics`, and a Drupal
+  `/?q=user/...` link reaches the real route like `/user/...` does.
+  `NETWORK_HOST` and `BASE_DOMAIN` are normalised exactly as a request's
+  `Host` is.
+
+**Left for a follow-up part**, named explicitly rather than silently dropped:
+
+- **Parts 2 to 8**, listed in "Size check / parts" above. Part 2 has since
+  landed (below); until parts 3 to 8 land, the tables and caches they name
+  are still shared across every blog on one install. The operator guide
+  (`docs/deployment/hosted-tenancy.md`) says this plainly, so `host` mode is
+  not mistaken for a finished isolation guarantee. The CLI is the only way
+  to create a blog until part 8 adds the admin screen.
+- **`idna`/punycode round-trip edge cases** beyond `url::Host::parse`'s own
+  behaviour (deliberately not re-tested here: that crate's own test suite
+  covers IDNA normalisation; this run tests only that the kernel calls it and
+  acts on the result).
+
+## What part 2 built (BG4d)
+
+Re-verified against `main` first: `models/item.rs` never read `tenant_id`,
+every insert landed on the default blog through the column default, and
+`GatherQueryBuilder::with_tenant` still had no caller, as the run prompt
+said. One fact differed: `category_tag_hierarchy` had no `tenant_id`, and
+this part adds it (migration `20261220000201`, existing rows on the default
+tenant).
+
+**How the request's blog reaches the models.** `resolve_tenant` runs every
+`host` mode request inside a `tenant_scope::Scope` (a tokio task local
+holding the resolved tenant and whether the host is the network host), and
+the item, revision, comment and category models and the gather service read
+it from there. Threading a tenant argument through every one of the few
+hundred callers, and through the frozen plugin API, was the alternative; the
+task local reaches every caller inside the request with no signature change.
+Outside a `host` mode request there is no scope: nothing is filtered and a
+write stores the default tenant, so `default` and `header` mode installs run
+exactly the statements they ran before, and code with no request (CLI, cron,
+import, a task spawned off a request) keeps the default tenant until part 4
+gives jobs a tenant.
+
+- **Reads** filter by the scope inside the statement that already runs (an
+  extra `AND tenant_id = '...'` condition, the UUID written into the text
+  since it cannot carry request input), so no query is added. A point load
+  of another blog's item, revision, comment, vocabulary or tag answers "not
+  found", and so does every route built on it (page, JSON API, edit form and
+  save, revision list, preview and revert, comment list, post, edit and
+  permalink, tag and vocabulary API).
+- **Writes** store the request's blog: an item through its insert, a
+  revision, comment or hierarchy row through its parent's `tenant_id` in the
+  same statement, so a revision of a blog item made by cron still lands on
+  that blog. Updates and deletes carry the same filter, so even a caller
+  that skipped the load cannot touch another blog's row.
+- **Vocabularies and stages.** A vocabulary (`category`) of the default
+  tenant is shared by every blog, like an item type; one created on a blog
+  is that blog's alone, and only the owning blog can edit or delete it. Tags
+  are always per blog, except the workflow stages (tags of the `stages`
+  vocabulary), which every blog shares.
+- **Caches keyed by id alone** were the one place a filter in SQL was not
+  enough: the item cache now keeps each item's blog beside it and checks it
+  on every read, and the category service's vocabulary and tag list caches
+  key by blog in `host` mode (unchanged keys outside it).
+
+- **Gathers** over a per blog table add the request's blog to the base
+  table and to every join onto another per blog table (the join condition,
+  not the `WHERE`, so a left join to another blog's row comes back empty
+  rather than dropping the row). A gather over the network's `audit_log`,
+  which has no `tenant_id` yet and records every blog's titles, is not
+  served on a blog host at all, and nor is `/admin/reports/audit`.
+  `GET /api/v1/query/{id}/execute` now answers `404` for a gather it does
+  not know, or one not served on this host, as `GET /api/v1/query/{id}`
+  already did (it answered `500` before).
+- **Network wide writes refused on a blog host:** publishing a stage, and
+  creating, renaming or deleting a stage or a tag of the `stages`
+  vocabulary, run from the network host only, since they move or change
+  every blog's content at once. A new tag is checked against a vocabulary
+  the blog can see in the same insert, and a parent must be a tag of the
+  same blog.
+- **Joins from a shared base table** (a redirect, a record) onto a per blog
+  table reach the request's blog's rows only (and the network's
+  vocabularies and the workflow stages, which every blog sees). A
+  `network_wide` definition run directly on a blog host, not through the
+  registry, is refused as an unknown gather would be.
+- **Shared things a blog sees but does not own** (the network's
+  vocabularies, the workflow stages): an update from a blog host changes
+  nothing and reports nothing updated, a stage cannot be re-parented there,
+  and expanding a tag for a gather filter walks only the blog's own tree. A
+  parent that does not exist or is another blog's is refused and the
+  hierarchy left as it was (in every mode). A comment or forward revision is
+  written only on an item the request's blog can see.
+- **Plugin SQL** names no tenant, so on a blog host a plugin's raw or
+  structured statement over a per blog table is refused with the
+  `table-not-declared` code (the series navigation and book listings come
+  back empty there) until plugin storage is scoped per blog in part 4.
+  Default mode, cron, the CLI and the network host are unchanged.
+- **Caches:** a cached item of another blog answers "not found" without a
+  database read. A tag write still clears every blog's tag lists: the
+  cache generation bump that tells the other servers clears the whole kind
+  everywhere, the writing server included, so per blog invalidation needs
+  per blog generations (caches are part 4).
+- **Work that outlives the request handler** keeps the scope: the
+  assistant's streamed reply (`tenant_scope::scoped_stream`) re-enters it on
+  every poll, since the body is polled after the middleware returned.
+
+**Left for later parts, named:** URL aliases, redirects, files, menus and
+tiles (part 3); caches, plugin storage (`host/db.rs` raw SQL from plugins,
+including the in-tree `trovato_book`, `trovato_series` and
+`trovato_scheduled_publishing`, refused on a blog host until then) and jobs
+(part 4); feeds, the sitemap and
+the startup-built routers (part 5); search (part 6); roles (part 7). Record
+gathers over plugin tables (which carry no `tenant_id`) are not filtered,
+the audit log gains a `tenant_id` only in a later part, and stage publishing
+per blog is not built (it is refused on a blog host instead); all are listed
+in the pull request as open findings.
+

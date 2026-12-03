@@ -548,9 +548,8 @@ fn parse_queue_concurrency(output: &str) -> BTreeMap<String, usize> {
 /// concurrency actually executes in parallel.
 ///
 /// Success (`tap_queue_worker` returns) deletes the row. Failure (the worker
-/// traps or returns an error result, surfaced as `None` from
-/// `dispatch_to_plugin`) either reschedules with backoff or, at
-/// `max_attempts`, dead-letters the row with the last error preserved.
+/// traps or returns an error result) reschedules with backoff until
+/// `max_attempts`. A permanent error moves straight to the dead letter list.
 ///
 /// A guest the dispatcher reports was cut off at the epoch deadline is treated
 /// differently: it is dead-lettered at once, whatever `attempts` says. See
@@ -591,6 +590,35 @@ async fn run_queue_job(
         span.record("trovato.queue.outcome", o.as_str());
     }
     outcome
+}
+
+const WORKER_FAILURE: &str = "tap_queue_worker failed (trap or error result)";
+
+fn worker_failure(text: &str) -> (String, bool) {
+    let envelope = serde_json::from_str::<serde_json::Value>(text).ok();
+    let permanent_reason = envelope
+        .as_ref()
+        .filter(|value| value.get("permanent").and_then(|flag| flag.as_bool()) == Some(true))
+        .and_then(|value| value.get("reason")?.as_str());
+    let reason = permanent_reason.unwrap_or(text);
+    let reason = if reason.is_empty() {
+        WORKER_FAILURE
+    } else {
+        reason
+    };
+    let mut bounded = String::new();
+    for ch in reason.chars() {
+        let ch = if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            '�'
+        } else {
+            ch
+        };
+        if bounded.len() + ch.len_utf8() > 1024 {
+            break;
+        }
+        bounded.push(ch);
+    }
+    (bounded, permanent_reason.is_some())
 }
 
 async fn run_queue_job_inner(
@@ -643,9 +671,12 @@ async fn run_queue_job_inner(
         DispatchOutcome::WallClockExceeded => {
             mark_job_wallclock_exceeded(&pool, &job, &plugin_name).await
         }
-        DispatchOutcome::NoHandler | DispatchOutcome::Failed => {
-            let err = "tap_queue_worker failed (trap or error result)";
-            mark_job_failed(&pool, &job, &plugin_name, err).await
+        DispatchOutcome::NoHandler => {
+            mark_job_failed(&pool, &job, &plugin_name, WORKER_FAILURE).await
+        }
+        DispatchOutcome::Failed(text) => {
+            let (reason, permanent) = worker_failure(&text);
+            record_job_failure(&pool, &job, &plugin_name, &reason, permanent).await
         }
     };
 
@@ -776,8 +807,18 @@ async fn mark_job_failed(
     plugin_name: &str,
     err: &str,
 ) -> Result<JobOutcome> {
+    record_job_failure(pool, job, plugin_name, err, false).await
+}
+
+async fn record_job_failure(
+    pool: &PgPool,
+    job: &ClaimedJob,
+    plugin_name: &str,
+    err: &str,
+    permanent: bool,
+) -> Result<JobOutcome> {
     let now = chrono::Utc::now().timestamp();
-    if job.attempts >= job.max_attempts {
+    if permanent || job.attempts >= job.max_attempts {
         sqlx::query(
             r#"
             UPDATE plugin_queue
@@ -796,7 +837,8 @@ async fn mark_job_failed(
             plugin = %plugin_name,
             item_id = job.id,
             attempts = job.attempts,
-            "queue item dead-lettered at max attempts"
+            permanent,
+            "queue item dead-lettered"
         );
         Ok(JobOutcome::DeadLettered)
     } else {
@@ -969,6 +1011,38 @@ async fn run_embed_job(
 
 /// Redis key that holds the once-a-day claim on pruning search analytics.
 const SEARCH_ANALYTICS_PRUNE_KEY: &str = "cron:search_analytics_prune";
+
+/// The plugin queue claim (`$1` plugin, `$2` lease end, `$3` now, `$4` how
+/// many, `$5` queue). Public so a test can run exactly this statement.
+///
+/// The rows are picked in a CTE, which runs once. As `WHERE id IN (subquery)`
+/// they were not always: on a table whose statistics say it is nearly empty,
+/// Postgres plans a nested loop semi join that reruns the subquery for every
+/// outer row. Each rerun skips the row the statement has just updated, so
+/// `LIMIT $4` returned the next one, and a claim of one took every ready row.
+/// A width-1 queue then ran its whole backlog at once (B371).
+pub const QUEUE_CLAIM_SQL: &str = r#"
+WITH picked AS MATERIALIZED (
+    SELECT id FROM plugin_queue
+    WHERE plugin_name = $1
+      AND queue_name = $5
+      AND attempts < max_attempts
+      AND (
+            (status = 'ready' AND next_attempt_at <= $3)
+         OR (status = 'claimed' AND locked_until <= $3)
+      )
+    ORDER BY priority DESC, created_at ASC
+    LIMIT $4
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE plugin_queue q
+SET status = 'claimed',
+    locked_until = $2,
+    attempts = q.attempts + 1
+FROM picked
+WHERE q.id = picked.id
+RETURNING q.id, q.payload, q.attempts, q.max_attempts
+"#;
 
 /// Cron service for scheduled operations.
 pub struct CronService {
@@ -1950,7 +2024,8 @@ impl CronService {
     /// terminal outcome:
     ///
     /// - success (`tap_queue_worker` returns): the item is deleted;
-    /// - failure (worker traps or returns an error result) with
+    /// - permanent worker error: the item is dead lettered immediately;
+    /// - retryable failure (worker trap or ordinary error result) with
     ///   `attempts < max_attempts`: the item is rescheduled with exponential
     ///   backoff (`next_attempt_at = now + backoff`);
     /// - failure at `attempts >= max_attempts`: the item is dead-lettered
@@ -2406,36 +2481,15 @@ impl CronService {
         }
         let now = chrono::Utc::now().timestamp();
         let lease_until = now + QUEUE_CLAIM_LEASE_SECS;
-        let rows = sqlx::query(
-            r#"
-            UPDATE plugin_queue
-            SET status = 'claimed',
-                locked_until = $2,
-                attempts = attempts + 1
-            WHERE id IN (
-                SELECT id FROM plugin_queue
-                WHERE plugin_name = $1
-                  AND queue_name = $5
-                  AND attempts < max_attempts
-                  AND (
-                        (status = 'ready' AND next_attempt_at <= $3)
-                     OR (status = 'claimed' AND locked_until <= $3)
-                  )
-                ORDER BY priority DESC, created_at ASC
-                LIMIT $4
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING id, payload, attempts, max_attempts
-            "#,
-        )
-        .bind(plugin_name)
-        .bind(lease_until)
-        .bind(now)
-        .bind(limit as i64)
-        .bind(queue_name)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to claim plugin queue items")?;
+        let rows = sqlx::query(QUEUE_CLAIM_SQL)
+            .bind(plugin_name)
+            .bind(lease_until)
+            .bind(now)
+            .bind(limit as i64)
+            .bind(queue_name)
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to claim plugin queue items")?;
 
         use sqlx::Row;
         Ok(rows

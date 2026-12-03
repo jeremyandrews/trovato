@@ -90,7 +90,8 @@ struct RedirectDisplay {
     destination: String,
     status_code: i16,
     language: String,
-    created_display: String,
+    /// Unix seconds; the template writes it with `admin_time`.
+    created: i64,
 }
 
 // =============================================================================
@@ -135,9 +136,7 @@ async fn list_redirects(
             destination: r.destination,
             status_code: r.status_code,
             language: r.language,
-            created_display: chrono::DateTime::from_timestamp(r.created, 0)
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
+            created: r.created,
         })
         .collect();
 
@@ -367,7 +366,14 @@ async fn add_redirect_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, status_code, errors) = read_redirect(&posted);
+    let (values, status_code, mut errors) = read_redirect(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "source",
+        &values.source,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -440,7 +446,14 @@ async fn edit_redirect_submit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let (values, status_code, errors) = read_redirect(&posted);
+    let (values, status_code, mut errors) = read_redirect(&posted);
+    crate::services::reserved_path::check_form_field(
+        state.db(),
+        "source",
+        &values.source,
+        &mut errors,
+    )
+    .await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,

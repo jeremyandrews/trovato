@@ -183,12 +183,26 @@ fn hrefs_in<'a>(groups: &'a [(String, Vec<String>)], key: &str) -> &'a [String] 
         .unwrap_or(&[])
 }
 
+/// The shared app, with the comments plugin installed and enabled.
+///
+/// The test app reads no plugins directory, so `/admin/plugins` lists only the
+/// plugins the database knows, and on a fresh database that is none. These
+/// tests relied on a target that ran earlier in the same database having
+/// installed one (B371). Every test here enables it before its first request,
+/// so none sees it switch on between two of its own requests: the comment
+/// listing it adds is one of the "content" results.
+async fn app() -> &'static TestApp {
+    let app = shared_app().await;
+    app.ensure_plugin_enabled("trovato_comments").await;
+    app
+}
+
 /// The results are grouped under headings, and each kind of record is found:
 /// a content title, an account, a log message, a setting field and a page.
 #[test]
 fn search_groups_pages_settings_content_people_and_log_messages() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         let cookies = admin(app).await;
         let tag = tag();
         let id = item(app, &format!("Searchable {tag}")).await;
@@ -237,7 +251,8 @@ fn search_groups_pages_settings_content_people_and_log_messages() {
                 .any(|h| h == "/admin/reports/log"),
             "{groups:?}"
         );
-        // A plugin on disk, by name, linking to its row on the plugins page.
+        // A plugin, by name, linking to its row on the plugins page (one
+        // `app()` installed).
         let (_, plugins) = get(app, &cookies, "/admin/plugins").await;
         let needle = r#"<th scope="row" id="plugin-"#;
         let at = plugins
@@ -262,7 +277,7 @@ fn search_groups_pages_settings_content_people_and_log_messages() {
 #[test]
 fn search_never_shows_what_the_viewer_may_not_open() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         let tag = tag();
         let _ = item(app, &format!("Private {tag}")).await;
         let person = format!("asperson-{tag}");
@@ -311,7 +326,7 @@ fn search_never_shows_what_the_viewer_may_not_open() {
 #[test]
 fn the_content_overview_alone_finds_only_what_it_may_view() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         let tag = tag();
         let published = item(app, &format!("Open {tag}")).await;
         let hidden = item(app, &format!("Hidden {tag}")).await;
@@ -348,7 +363,7 @@ fn the_content_overview_alone_finds_only_what_it_may_view() {
 #[test]
 fn every_setting_the_search_links_to_is_a_field_on_its_page() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         let cookies = admin(app).await;
         let mut pages = std::collections::HashMap::new();
         let mut missing = Vec::new();
@@ -372,7 +387,7 @@ fn every_setting_the_search_links_to_is_a_field_on_its_page() {
 #[test]
 fn the_palette_suggests_the_same_results_as_the_search_page() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         let cookies = admin(app).await;
         let tag = tag();
         let _ = item(app, &format!("Palette {tag}")).await;
@@ -420,7 +435,7 @@ fn the_palette_suggests_the_same_results_as_the_search_page() {
 #[test]
 fn the_search_shortcuts_are_saved_and_reach_the_palette_button() {
     run_test(async {
-        let app = shared_app().await;
+        let app = app().await;
         let cookies = admin(app).await;
         let (_, html) = get(app, &cookies, "/admin").await;
         assert!(html.contains(r#"data-search-slash="on""#), "on by default");

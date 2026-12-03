@@ -2,7 +2,7 @@
 
 {#- The page names the comment by its subject, else the start of its body, as
     the moderation list's row actions do. -#}
-{% block page_title %}{% set name = comment.subject | default(value="") %}{% if not name %}{% set name = comment.body | striptags | truncate(length=30) %}{% endif %}{{ t(s="Delete {name}", name=name) }}{% endblock page_title %}
+{% block page_title %}{% set name = comment.subject | default(value="") %}{% if not name %}{% set name = comment.body | plain_text | truncate(length=30) %}{% endif %}{{ t(s="Delete {name}", name=name) }}{% endblock page_title %}
 
 {% block content %}
 <div class="admin-card">

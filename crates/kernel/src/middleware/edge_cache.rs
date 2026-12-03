@@ -3,7 +3,7 @@
 //!
 //! Added outside the session layer, so it sees the session layer's
 //! `Set-Cookie`, and inside the security headers layer, in both `main.rs`
-//! and `tests/common/mod.rs`. It opens a tag collector around `next.run`, so
+//! and `crates/kernel-test-common/src/lib.rs`. It opens a tag collector around `next.run`, so
 //! every item load ([`crate::edge_cache::tags::record_item`]) and gather run
 //! ([`crate::edge_cache::tags::record_items`]) on the request's own task
 //! records itself, then decides the headers on the finished response.

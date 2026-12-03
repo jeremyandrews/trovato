@@ -141,6 +141,9 @@ struct AppStateInner {
     /// Item service.
     items: Arc<ItemService>,
 
+    /// Groups (B298a): types, groups, content and members.
+    groups: Arc<crate::group::GroupService>,
+
     /// Category service.
     categories: Arc<CategoryService>,
 
@@ -281,8 +284,12 @@ struct AppStateInner {
     /// Locale service.
     locale: Option<Arc<services::locale::LocaleService>>,
 
-    /// Redirect lookup cache (available when redirects plugin is enabled).
-    redirect_cache: Option<Arc<services::redirect::RedirectCache>>,
+    /// Redirect lookup cache. Always made, and handed out only while the
+    /// redirects plugin is enabled (`redirect_cache()`), so enabling the
+    /// plugin on a running server turns redirects on without a restart. It
+    /// was made only when the plugin was enabled at startup, which left a
+    /// plugin enabled later with every redirect ignored (B371).
+    redirect_cache: Arc<services::redirect::RedirectCache>,
 
     /// The configured front page path, cached, and the application `/` is
     /// dispatched through (`routes::front`).
@@ -294,7 +301,17 @@ struct AppStateInner {
     /// late-initialized when the plugin is enabled after `AppState`
     /// construction (e.g. in test helpers via `init_comments_service()`).
     comments: OnceLock<Arc<services::comment::CommentService>>,
+
+    /// The hostname-to-tenant map `TenantResolution::Host` reads
+    /// (`middleware::tenant::TenantDirectory`). Loaded at startup and
+    /// rebuilt on a `CacheKind::TenantDomains` bump; empty and unused in
+    /// every other resolution mode.
+    tenant_domains: Arc<crate::middleware::TenantDirectory>,
 }
+
+/// How often host mode reloads its hostname map even without a bump
+/// (`middleware::tenant::TenantDirectory::spawn_refresh`).
+const TENANT_DOMAIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Read every stored `rate_limit.*` override (the bucket defaults,
 /// `rate_limit.<bucket>`, and the per-role counts, `rate_limit.<bucket>.<role>`)
@@ -1120,8 +1137,15 @@ impl AppState {
             Some(vector_store.clone()),
             metrics.clone(),
         ));
+        let groups = Arc::new(crate::group::GroupService::new(
+            db.clone(),
+            items.clone(),
+            content_types.clone(),
+        ));
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
+        // The viewers' group grants are cached in the shared tier (B298b).
+        items.group_rules().set_cache(cache.clone());
 
         // Late-bind the item-access seam into the tap services template, so
         // the `item-api` host functions can decide a request-scoped call as the
@@ -1225,15 +1249,11 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
-        let redirect_cache = if enabled_set.contains("trovato_redirects") {
-            Some(Arc::new(services::redirect::RedirectCache::new()))
-        } else {
-            None
-        };
+        let redirect_cache = Arc::new(services::redirect::RedirectCache::new());
         let redirects = Arc::new(services::redirect::RedirectService::new(
             db.clone(),
             audit_trail.clone(),
-            redirect_cache.clone(),
+            Some(redirect_cache.clone()),
         ));
         let menu_links = Arc::new(services::menu_link::MenuLinkService::new(
             db.clone(),
@@ -1367,6 +1387,8 @@ impl AppState {
             None
         };
 
+        let tenant_domains = Arc::new(crate::middleware::TenantDirectory::default());
+
         let comments = OnceLock::new();
         if enabled_set.contains("trovato_comments") {
             let _ = comments.set(Arc::new(services::comment::CommentService::new(
@@ -1425,6 +1447,26 @@ impl AppState {
             });
         }
         {
+            // Group types (B298a): loaded now, so no request asks for them,
+            // then reloaded with the content types, for a bump this server
+            // missed.
+            let rules = items.group_rules().clone();
+            if let Err(e) = rules.reload().await {
+                warn!(error = %e, "failed to load group types");
+            }
+            let interval = cache_config.ttl_content_types;
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(interval);
+                tick.tick().await; // skip immediate first tick
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = rules.reload().await {
+                        warn!(error = %e, "failed to reload group types from database");
+                    }
+                }
+            });
+        }
+        {
             let gq = gather.clone();
             let interval = gq.reload_interval();
             tokio::spawn(async move {
@@ -1469,6 +1511,7 @@ impl AppState {
                 content_types,
                 record_types,
                 items,
+                groups,
                 categories,
                 gather,
                 feed_links,
@@ -1509,8 +1552,29 @@ impl AppState {
                 redirect_cache,
                 front_page: crate::routes::front::FrontPageConfig::default(),
                 comments,
+                tenant_domains: tenant_domains.clone(),
             }),
         };
+
+        // The host-mode directory (`middleware::tenant::TenantDirectory`):
+        // loaded only when host resolution is configured, so a `Default` or
+        // `Header` install pays no startup query for a feature it does not use.
+        if matches!(
+            state.runtime().tenant_resolution,
+            crate::middleware::TenantResolution::Host
+        ) {
+            if let Err(e) = tenant_domains.reload_from_db(state.db()).await {
+                warn!(
+                    error = %e,
+                    "failed to load tenant domains; host-mode resolution will 404 every host \
+                     until the next reload"
+                );
+            }
+            // A bump reloads at once; this bounds how long a missed one lasts.
+            tenant_domains
+                .clone()
+                .spawn_refresh(state.db().clone(), TENANT_DOMAIN_REFRESH);
+        }
 
         // The themes in use (`theme::registry`), read once here.
         crate::theme::registry::load_active(state.db(), state.theme()).await;
@@ -1565,11 +1629,7 @@ impl AppState {
                 }
                 self.reconcile_field_indexes();
             }
-            CacheKind::Redirects => {
-                if let Some(redirects) = self.redirect_cache() {
-                    redirects.clear();
-                }
-            }
+            CacheKind::Redirects => self.inner.redirect_cache.clear(),
             CacheKind::Locale => {
                 if let Some(locale) = self.locale()
                     && let Err(e) = locale.reload().await
@@ -1597,6 +1657,24 @@ impl AppState {
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                }
+            }
+            CacheKind::TenantDomains => {
+                // As at startup: only host resolution reads the directory, so
+                // no other mode pays a query for a bump.
+                if matches!(
+                    self.runtime().tenant_resolution,
+                    crate::middleware::TenantResolution::Host
+                ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
+                {
+                    warn!(error = %e, "failed to reload tenant domains after a bump");
+                }
+            }
+            CacheKind::GroupTypes => {
+                let rules = self.inner.items.group_rules();
+                if let Err(e) = rules.reload().await {
+                    warn!(error = %e, "failed to reload group types after a bump");
+                    rules.clear();
                 }
             }
         }
@@ -1772,6 +1850,11 @@ impl AppState {
     /// Get the item service.
     pub fn items(&self) -> &Arc<ItemService> {
         &self.inner.items
+    }
+
+    /// Get the group service (B298a).
+    pub fn groups(&self) -> &Arc<crate::group::GroupService> {
+        &self.inner.groups
     }
 
     /// Get the category service.
@@ -2014,14 +2097,20 @@ impl AppState {
         self.inner.locale.as_ref()
     }
 
-    /// Get the redirect cache (if redirects plugin is enabled).
+    /// The redirect cache, while the redirects plugin is enabled.
     pub fn redirect_cache(&self) -> Option<&Arc<services::redirect::RedirectCache>> {
-        self.inner.redirect_cache.as_ref()
+        self.is_plugin_enabled("trovato_redirects")
+            .then_some(&self.inner.redirect_cache)
     }
 
     /// The configured front page path, cached (`routes::front`).
     pub fn front_page(&self) -> &crate::routes::front::FrontPageConfig {
         &self.inner.front_page
+    }
+
+    /// The hostname-to-tenant directory `TenantResolution::Host` reads.
+    pub fn tenant_domains(&self) -> &Arc<crate::middleware::TenantDirectory> {
+        &self.inner.tenant_domains
     }
 
     /// Get the comment service (if comments plugin is enabled).
@@ -2136,7 +2225,11 @@ impl AppState {
             ("locale".to_string(), opt_health(&self.inner.locale)),
             (
                 "redirects".to_string(),
-                opt_health(&self.inner.redirect_cache),
+                if self.redirect_cache().is_some() {
+                    ServiceHealth::Healthy
+                } else {
+                    ServiceHealth::Unavailable("not configured".to_string())
+                },
             ),
         ];
 

@@ -1699,6 +1699,9 @@ async fn create_item(
             .map_err(|e| write_error(e, "set item comment status"))?;
     }
 
+    if let Some(posted) = request.posted.as_ref() {
+        super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
+    }
     super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true).await;
 
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
@@ -2047,6 +2050,10 @@ async fn update_item(
                     .map_err(|e| write_error(e, "set item comment status"))?;
             }
 
+            if let Some(posted) = request.posted.as_ref() {
+                super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
+            }
+
             if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
                 state
                     .forms()
@@ -2365,18 +2372,39 @@ async fn revision_authors(
     names
 }
 
+/// Each revision's place among those saved in the same second, oldest first,
+/// and how many there are: `(1, 1)` for a revision alone in its second. The
+/// revision list names each revision's actions by its date to the second;
+/// two saved in one second would otherwise share every name, so the list
+/// adds "1 of 2" and "2 of 2". The list is newest first, so the last of a
+/// second is its oldest.
+fn same_second_places(revisions: &[crate::models::ItemRevision]) -> Vec<(usize, usize)> {
+    let mut totals: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for revision in revisions {
+        *totals.entry(revision.created).or_default() += 1;
+    }
+    let mut seen: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut places = vec![(1, 1); revisions.len()];
+    for (i, revision) in revisions.iter().enumerate().rev() {
+        let n = seen.entry(revision.created).or_default();
+        *n += 1;
+        places[i] = (*n, totals[&revision.created]);
+    }
+    places
+}
+
 /// A revision as the revision templates show it.
 fn revision_summary(
     revision: &crate::models::ItemRevision,
     authors: &std::collections::HashMap<Uuid, String>,
     current: Option<Uuid>,
 ) -> serde_json::Value {
-    let date = chrono::DateTime::from_timestamp(revision.created, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "Unknown".to_string());
     serde_json::json!({
         "id": revision.id,
-        "date": date,
+        // Unix seconds: the templates write it with `admin_time` (or
+        // `admin_time_text` inside a sentence), in the viewer's timezone,
+        // with seconds, since the revision actions are named by it.
+        "created": revision.created,
         "title": revision.title,
         "log": revision.log,
         "author": authors.get(&revision.author_id),
@@ -2406,10 +2434,15 @@ async fn list_revisions(
         };
 
     let authors = revision_authors(&state, &revisions).await;
-    let rev_data: Vec<serde_json::Value> = revisions
+    let mut rev_data: Vec<serde_json::Value> = revisions
         .iter()
         .map(|rev| revision_summary(rev, &authors, item.current_revision_id))
         .collect();
+    for (row, (n, of)) in rev_data.iter_mut().zip(same_second_places(&revisions)) {
+        if of > 1 {
+            row["same_second"] = serde_json::json!({ "n": n.to_string(), "of": of.to_string() });
+        }
+    }
 
     // What each row offers. A revert is an edit of the item; a delete needs
     // `delete revisions` and delete access. The submit decides both again.
@@ -2929,13 +2962,18 @@ async fn list_items_by_type(
 ) -> Result<Json<Page<ItemResponse>>, AppError> {
     let user = get_user_context(&session, &state).await;
     require_access_content(&user)?;
+    // Published only, unless the caller is a site administrator, as
+    // `list_items_api` and the MCP tools decide it; grouped items the caller
+    // may not see are left out by the query itself (B298b).
+    let group = state
+        .items()
+        .listing_group_predicate(&user, Some(std::slice::from_ref(&item_type)))
+        .await;
     let items = state
         .items()
-        .list_by_type(&item_type)
+        .list_of_type(&item_type, group.as_ref())
         .await
         .map_err(|e| AppError::internal_ctx(e, "list items by type"))?;
-    // Published only, unless the caller is a site administrator, as
-    // `list_items_api` and the MCP tools decide it.
     let items: Vec<_> = items
         .into_iter()
         .filter(|i| user.is_admin() || i.status >= 1)
@@ -3041,13 +3079,21 @@ async fn list_items_api(
         .map(|s| s.split(',').any(|part| part.trim() == "author"))
         .unwrap_or(false);
 
-    // Build query with filters
+    // Build query with filters. Group rules (B298b) are part of the query,
+    // so the page and `total` leave out the grouped items this caller may
+    // not see.
+    let queried_types = query.item_type.clone().map(|t| vec![t]);
+    let group = state
+        .items()
+        .listing_group_predicate(&user, queried_types.as_deref())
+        .await;
     let (items, total) = state
         .items()
         .list_filtered(
             query.item_type.as_deref(),
             status,
             query.author_id,
+            group.as_ref(),
             window.per_page,
             window.offset,
         )
@@ -3056,8 +3102,10 @@ async fn list_items_api(
 
     // Route the page through the shared access-aware seam (FR-8 Story 3.3):
     // drop items this viewer cannot see and fields they may not see. `total`
-    // remains the pre-filter count (accurate access-aware totals are the gather
-    // over-fetch layer's concern, Story 3.4).
+    // is the query's count: true for group rules, which the query applies,
+    // and a superset only where a plugin's `tap_item_access` denies a row
+    // (accurate access-aware totals for those are the gather over-fetch
+    // layer's concern, Story 3.4).
     let page_len = items.len();
     let items = state
         .items()

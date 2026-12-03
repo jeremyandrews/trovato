@@ -674,6 +674,14 @@ pub struct ThemeEngine {
     refused: Vec<(super::registry::ThemeInfo, String)>,
     /// The default and admin themes in use.
     active: std::sync::RwLock<ActiveThemes>,
+    /// Held while the stored theme choice is read and applied
+    /// (`registry::load_active`) and while it is stored and applied
+    /// (`registry::save_active`). Without it a reload started by a `Themes`
+    /// generation bump could read the stored choice, lose the race to a save
+    /// on this server, and then apply the older choice over the saved one.
+    applying: tokio::sync::Mutex<()>,
+    /// How many callers are waiting for `applying`.
+    applying_waiters: std::sync::atomic::AtomicUsize,
     /// Cache mapping suggestion lists to resolved template names.
     suggestion_cache: DashMap<String, String>,
     /// Counts `suggestion_cache` hits and misses.
@@ -766,6 +774,8 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             active: std::sync::RwLock::new(ActiveThemes::default()),
+            applying: tokio::sync::Mutex::new(()),
+            applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -824,6 +834,8 @@ impl ThemeEngine {
             themes: Vec::new(),
             refused: Vec::new(),
             active: std::sync::RwLock::new(ActiveThemes::default()),
+            applying: tokio::sync::Mutex::new(()),
+            applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
             metrics,
             render_consumer: RenderTreeConsumer::new(),
@@ -831,8 +843,24 @@ impl ThemeEngine {
         })
     }
 
+    /// Register `theme_name()` on `tera`, answering `name`.
+    fn register_theme_name(tera: &mut Tera, name: &str) {
+        let name = tera::Value::String(name.to_string());
+        tera.register_function(
+            "theme_name",
+            move |_: &std::collections::HashMap<String, tera::Value>| Ok(name.clone()),
+        );
+    }
+
     /// Register custom Tera filters.
     fn register_filters(tera: &mut Tera, locale: Option<Arc<LocaleService>>) {
+        // `theme_name()`: the machine name of the theme whose template set is
+        // rendering, `stock` here. [`Self::with_themes`] registers it again
+        // on each theme's set with that theme's name, so `base.html` links
+        // the stock look (`theme.css`) only for the stock theme
+        // (docs/design/themes.md, "Stock CSS split").
+        Self::register_theme_name(tera, super::registry::STOCK);
+
         // `asset_version()`: the string a template appends to a kernel
         // stylesheet's URL (`?v=...`), so a release that changes the file is
         // fetched afresh rather than served from a day-old cache. The kernel
@@ -1076,6 +1104,10 @@ impl ThemeEngine {
             "t_message",
             crate::i18n::TranslateMessageFunction::new(locale.clone()),
         );
+        // `admin_time(ts)` and `admin_time_text(ts)`: an admin date in the
+        // viewer's timezone and language (see `crate::i18n::admin_time_text_for`).
+        tera.register_function("admin_time", crate::i18n::AdminTimeFunction);
+        tera.register_function("admin_time_text", crate::i18n::AdminTimeTextFunction);
         // `admin_render()`: whether this render is an admin page's (inside the
         // admin shell's translation scope). For a template the front end
         // shares, to fix something on admin pages while leaving front end
@@ -1158,6 +1190,34 @@ impl ThemeEngine {
         }
     }
 
+    /// The lock that orders reading or storing the theme choice with applying
+    /// it; see the `applying` field.
+    pub(crate) async fn lock_applying(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::sync::atomic::Ordering;
+        if let Ok(guard) = self.applying.try_lock() {
+            return guard;
+        }
+        // Counted down on drop, so a caller dropped while it waits is not
+        // counted forever.
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.applying_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.applying_waiters);
+        self.applying.lock().await
+    }
+
+    /// How many reloads and saves are waiting to read or store the theme
+    /// choice while another one applies it: a test's signal that a save is
+    /// held behind a reload, which no timing can give.
+    pub fn waiting_to_apply(&self) -> usize {
+        self.applying_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Switch themes. A name that is not a loaded theme is the stock theme.
     pub fn set_active(&self, active: ActiveThemes) {
         let known = |name: &str| {
@@ -1204,7 +1264,10 @@ impl ThemeEngine {
             let mut dirs = base_dirs.to_vec();
             dirs.push(templates);
             match Self::build_tera(&dirs, locale.clone()) {
-                Ok(tera) => self.themes.push((info, tera)),
+                Ok(mut tera) => {
+                    Self::register_theme_name(&mut tera, &info.machine_name);
+                    self.themes.push((info, tera));
+                }
                 Err(e) => {
                     tracing::error!(
                         theme = %info.machine_name,
@@ -2701,6 +2764,93 @@ mod tests {
         );
     }
 
+    /// Every line under `dir` that names `striptags`, as `path:line`.
+    ///
+    /// Any directory or file that cannot be read fails the caller rather than
+    /// being skipped, and a file is searched as bytes (lossily decoded), so a
+    /// template the walk cannot read or decode is never passed unchecked.
+    fn striptags_uses(dir: &std::path::Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()))
+                .path();
+            if path.is_dir() {
+                found.extend(striptags_uses(&path));
+            } else {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+                for (n, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                    if line.contains("striptags") {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// B398: no stock template uses Tera's `striptags`. It drops tags but
+    /// keeps character references, and autoescape then escapes their `&`, so
+    /// a stored `Tom &amp; Jerry` printed as `Tom &amp;amp; Jerry`: the
+    /// comment admin list and delete page did exactly that. `plain_text`
+    /// decodes the references first and is escaped once. The kernel's
+    /// `templates/` and every plugin's `templates/` are walked.
+    #[test]
+    fn no_stock_template_uses_striptags() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let templates = root.join("templates");
+        assert!(
+            templates.join("admin").is_dir(),
+            "the stock templates are not where this test looks"
+        );
+        let mut dirs = vec![templates];
+        let plugins = std::fs::read_dir(root.join("plugins")).expect("read plugins/");
+        for plugin in plugins {
+            let dir = plugin
+                .expect("read a plugins/ entry")
+                .path()
+                .join("templates");
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+
+        let found: Vec<String> = dirs.iter().flat_map(|d| striptags_uses(d)).collect();
+        assert!(
+            found.is_empty(),
+            "`striptags` keeps character references, which autoescape then escapes \
+             again (`&amp;` prints as `&amp;amp;`); use `plain_text` for teasers and \
+             previews instead, e.g. `{{{{ body.value | plain_text | truncate(length=200) }}}}`:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The walk behind the guard finds `striptags` in a nested file that is
+    /// not valid UTF-8, and fails on a directory it cannot read rather than
+    /// passing it unchecked.
+    #[test]
+    fn the_striptags_walk_checks_what_it_cannot_decode_or_read() {
+        let dir =
+            std::env::temp_dir().join(format!("b398_striptags_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(
+            dir.join("nested/bad.html"),
+            b"\xff\xfe {{ x | striptags }}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("ok.html"), "{{ x | plain_text }}\n").unwrap();
+        let found = striptags_uses(&dir);
+        let missing = std::panic::catch_unwind(|| striptags_uses(&dir.join("absent")));
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("bad.html:1"), "{found:?}");
+        assert!(missing.is_err(), "an unreadable directory passed unchecked");
+    }
+
     /// Render `{{ v | render_blocks | safe }}` with `v` bound to `value`.
     fn render_blocks_filter(value: serde_json::Value) -> String {
         let mut tera = Tera::default();
@@ -2736,5 +2886,328 @@ mod tests {
             "data": { "text": "This is <b>bold</b> and <i>italic</i>." }
         }]));
         assert_eq!(html, "<p>This is <b>bold</b> and <i>italic</i>.</p>");
+    }
+
+    /// The stock templates directory.
+    fn stock_templates() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates")
+    }
+
+    /// Every inline style in `files`, as `path:line`: a `style` attribute
+    /// (any case, after whitespace, a quote or a closing brace, then optional
+    /// spaces and `=`) or a `<style>` block. A Tera comment or prose that only
+    /// mentions inline styles does not match. A file that cannot be read
+    /// fails the caller.
+    fn inline_style_attributes(files: &[std::path::PathBuf]) -> Vec<String> {
+        let attribute = regex::Regex::new(r#"(?i)(?:[\s"'}]style\s*=|<style\b)"#)
+            .expect("the pattern compiles");
+        let mut found = Vec::new();
+        for path in files {
+            let bytes = std::fs::read(path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            let text = String::from_utf8_lossy(&bytes);
+            // Matched across the whole file, so an attribute alone on a
+            // continuation line, or after a line break, is still found.
+            for m in attribute.find_iter(&text) {
+                // The line of the word itself: the match may start with a
+                // newline or a multibyte space, and `style` is ASCII, so its
+                // offset is always a character boundary.
+                let word = m.start()
+                    + m.as_str()
+                        .to_ascii_lowercase()
+                        .find("style")
+                        .expect("every match holds the word");
+                let line = text[..word].matches('\n').count() + 1;
+                found.push(format!("{}:{line}", path.display()));
+            }
+        }
+        found
+    }
+
+    /// The public user templates (every file under `templates/user/`) and
+    /// the comment thread.
+    fn public_user_templates() -> Vec<std::path::PathBuf> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let entries = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()));
+            for entry in entries {
+                let path = entry
+                    .unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()))
+                    .path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let templates = stock_templates();
+        let mut files = Vec::new();
+        walk(&templates.join("user"), &mut files);
+        files.push(templates.join("elements/comments.html"));
+        files
+    }
+
+    /// BG27a: no public user template and not the comment thread carries an
+    /// inline `style=`. Their look comes from classes in `static/css/base.css`
+    /// driven by custom properties, so a theme restyles them; an inline value
+    /// (`color: #777`, a computed indent) ignores every theme and failed
+    /// contrast. A script shows and hides with the `hidden` attribute.
+    #[test]
+    fn no_public_user_template_or_comment_thread_has_an_inline_style() {
+        let files = public_user_templates();
+        assert!(
+            files.iter().any(|f| f.ends_with("user/login.html")),
+            "the user templates are not where this test looks: {files:?}"
+        );
+        let found = inline_style_attributes(&files);
+        assert!(
+            found.is_empty(),
+            "an inline style= attribute in a public user template or the comment \
+             thread; use a class in static/css/base.css (docs/design/themes.md, \
+             \"Stock CSS split\"), and the hidden attribute for what a script \
+             shows:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The scan behind that guard finds an attribute in any case, on a line
+    /// of its own and with spaces around `=`, and skips prose about styles.
+    #[test]
+    fn the_inline_style_scan_finds_every_form_of_the_attribute() {
+        let dir =
+            std::env::temp_dir().join(format!("bg27a_style_{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("probe.html");
+        std::fs::write(
+            &file,
+            "{# no inline style here #}\n<p style=\"x\">\n<div\n    STYLE = \"y\">\n\
+             <a data-style=\"z\">\n<b class=\"q\"style=\"w\">\n<style>p{}</style>\n\
+             <i\u{a0}style=\"v\">\n<u\n style=\"t\">\n",
+        )
+        .unwrap();
+        let found = inline_style_attributes(std::slice::from_ref(&file));
+        std::fs::remove_dir_all(&dir).ok();
+        let lines: Vec<&str> = found
+            .iter()
+            .map(|f| f.rsplit(':').next().unwrap())
+            .collect();
+        assert_eq!(lines, vec!["2", "4", "6", "7", "8", "10"], "{found:?}");
+    }
+
+    /// The account and login scripts show and hide with `hidden` and style
+    /// with classes: none of them writes an inline style again.
+    #[test]
+    fn no_account_script_writes_an_inline_style() {
+        let js = stock_templates().join("../static/js");
+        let inline =
+            regex::Regex::new(r"\.style\b\s*[.\[=]|cssText|setAttribute\(\s*.style").unwrap();
+        let mut found = Vec::new();
+        for name in [
+            "account-recover.js",
+            "account-delete.js",
+            "passkeys.js",
+            "passkey-login.js",
+            "sessions.js",
+            "api-tokens.js",
+            "comment-reply.js",
+            "comment-post.js",
+        ] {
+            let path = js.join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+            for (n, line) in text.lines().enumerate() {
+                if inline.is_match(line) {
+                    found.push(format!("{}:{}", path.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a script writes an inline style; toggle `hidden` or a class in \
+             static/css/base.css instead:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The comment thread with one comment at each depth in `depths`.
+    fn render_comment_thread(depths: &[i16]) -> String {
+        let engine = ThemeEngine::new(&[stock_templates()], None, Default::default()).unwrap();
+        let comments: Vec<serde_json::Value> = depths
+            .iter()
+            .map(|depth| {
+                serde_json::json!({
+                    "id": format!("c{depth}"),
+                    "depth": depth,
+                    "created": 1_764_000_000,
+                    "author_name": "Ada",
+                    "author_url": "",
+                    "subject": "",
+                    "body_html": "<p>Hi</p>",
+                    "can_edit": false,
+                    "can_delete": false,
+                })
+            })
+            .collect();
+        let mut ctx = tera::Context::new();
+        ctx.insert("comments", &comments);
+        ctx.insert("total", &comments.len());
+        ctx.insert("comment_outcome", "");
+        ctx.insert("can_reply", &false);
+        ctx.insert("can_comment", &false);
+        ctx.insert("comments_open", &true);
+        ctx.insert("user_logged_in", &true);
+        ctx.insert("item_id", "i1");
+        ctx.insert("language_prefix", "");
+        ctx.insert("comment_page", &1);
+        ctx.insert("comment_pages", &1);
+        ctx.insert("current_path", "/item/i1");
+        ctx.insert("comment_form", "");
+        engine
+            .tera()
+            .render("elements/comments.html", &ctx)
+            .expect("the comment thread renders")
+    }
+
+    /// The `class` attribute of the comment with id `c{depth}`.
+    fn comment_class(html: &str, depth: i16) -> String {
+        let marker = format!("id=\"comment-c{depth}\"");
+        let at = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("no comment at depth {depth}: {html}"));
+        let open = html[..at].rfind("<article").expect("the comment's article");
+        let tag = &html[open..at];
+        let start = tag.find("class=\"").expect("a class attribute") + 7;
+        let end = start + tag[start..].find('"').expect("a closing quote");
+        tag[start..end].to_string()
+    }
+
+    /// BG27a: each comment carries its depth as a class
+    /// (`comment--depth-0` to `comment--depth-6`), which `base.css` indents,
+    /// not an inline margin. Beyond depth 6 the reply also carries
+    /// `comment--deep`, which holds the indent at depth 6.
+    #[test]
+    fn the_comment_depth_class_renders_for_depths_zero_to_six() {
+        let html = render_comment_thread(&[0, 1, 2, 3, 4, 5, 6, 7, 9]);
+        for depth in 0..=6 {
+            let class = comment_class(&html, depth);
+            assert_eq!(
+                class,
+                format!("comment comment--depth-{depth}"),
+                "depth {depth}"
+            );
+        }
+        for depth in [7, 9] {
+            assert_eq!(
+                comment_class(&html, depth),
+                format!("comment comment--depth-{depth} comment--deep"),
+                "depth {depth} is capped"
+            );
+        }
+        assert!(!html.contains("margin-left"), "no inline indent: {html}");
+
+        // Compared with runs of white space folded to one space, so a
+        // reformatted rule still matches.
+        let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let css = fold(
+            &std::fs::read_to_string(stock_templates().join("../static/css/base.css"))
+                .expect("read base.css"),
+        );
+        for depth in 1..=5 {
+            let rule = format!(
+                ".comment--depth-{depth} {{ margin-inline-start: {}rem; }}",
+                depth * 2
+            );
+            assert!(css.contains(&rule), "base.css has `{rule}`");
+        }
+        let cap = ".comment--depth-6, .comment--deep { margin-inline-start: 12rem; }";
+        assert!(css.contains(cap), "base.css has `{cap}`");
+        assert_eq!(
+            css.matches(".comment--depth-").count(),
+            7,
+            "only the depth 0 colour and the six indent rules name a depth class, so nothing\
+             later overrides an indent"
+        );
+    }
+
+    /// BG27a: rules a theme that keeps the stock `page.html` and `site-nav.js`
+    /// depends on are kernel rules: they sit in `base.css`, which every theme
+    /// links, and not only in the stock look, which only the stock theme links.
+    #[test]
+    fn page_layout_and_menu_state_rules_are_in_the_kernel_sheet() {
+        let fold = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let read = |name: &str| {
+            fold(
+                &std::fs::read_to_string(stock_templates().join(format!("../static/css/{name}")))
+                    .unwrap_or_else(|e| panic!("read {name}: {e}")),
+            )
+        };
+        let base = read("base.css");
+        let stock = read("theme.css");
+        for rule in [
+            ".page-layout { display: flex;",
+            ".page-layout__main { flex: 1;",
+            ".page-layout__sidebar { width: var(--sidebar-width);",
+            ".site-nav.site-nav--closed { display: none; }",
+            ".field-field_body .field__label, .field-field_content .field__label { display: none; }",
+            ".search-form.form { display: flex;",
+        ] {
+            assert!(base.contains(rule), "base.css has `{rule}`");
+        }
+        for selector in [".page-layout", ".field-field_body", ".search-form.form"] {
+            assert!(
+                !stock.contains(selector),
+                "`{selector}` is a kernel rule and lives only in base.css"
+            );
+        }
+    }
+
+    /// BG27a: `base.html` links the stock look (`theme.css`) only when the
+    /// stock theme renders; a theme that keeps the stock `base.html` gets
+    /// `base.css` without it.
+    #[test]
+    fn theme_css_is_linked_only_by_the_stock_theme() {
+        let themes_root =
+            std::env::temp_dir().join(format!("bg27a_themes_{}", uuid::Uuid::now_v7().simple()));
+        let dir = themes_root.join("plainer");
+        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let info = super::super::registry::ThemeInfo {
+            machine_name: "plainer".into(),
+            name: "Plainer".into(),
+            description: String::new(),
+            screenshot: None,
+            dir: Some(dir.clone()),
+        };
+        let stock = stock_templates();
+        let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
+            .unwrap()
+            .with_themes(vec![info], std::slice::from_ref(&stock), None);
+
+        let mut ctx = tera::Context::new();
+        ctx.insert("messages", &Vec::<String>::new());
+        ctx.insert("content", "");
+        let render = |engine: &ThemeEngine| engine.tera().render("base.html", &ctx).unwrap();
+
+        let stock_html = render(&engine);
+        assert!(
+            stock_html.contains("/static/css/base.css?v="),
+            "{stock_html}"
+        );
+        assert!(stock_html.contains("/static/css/theme.css"), "{stock_html}");
+
+        engine.set_active(ActiveThemes {
+            default: "plainer".into(),
+            admin: "stock".into(),
+        });
+        let theme_html = render(&engine);
+        std::fs::remove_dir_all(&themes_root).ok();
+        assert!(
+            theme_html.contains("/static/css/base.css?v="),
+            "{theme_html}"
+        );
+        assert!(
+            !theme_html.contains("/static/css/theme.css"),
+            "a non-stock theme does not get the stock look: {theme_html}"
+        );
     }
 }

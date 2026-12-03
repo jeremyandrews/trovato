@@ -50,6 +50,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // permission.
     "access administration pages",
     "access content",
+    // Skip group rules (B298a): see grouped content as site access alone
+    // would. A migration grants it to every role holding `administer site`;
+    // an administrator holds it implicitly.
+    "bypass group access",
     // `/search` and the JSON search (B160). Drupal's permission of the same
     // name, so a migrated site can withhold search from a role. A migration
     // grants it to every role that held `access content`, so an existing site
@@ -88,6 +92,11 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // (B160, `content::view_counter`). Drupal's statistics permission of the
     // same name. Granted by no migration.
     "view post access counter",
+    // A blog's own mail log, `/admin/mail` (BG18): what the outbox sent for
+    // the blog the request is for, to a member of that blog (`user_tenant`).
+    // The network's log and suppression list stay `administer site`. Granted
+    // by no migration.
+    "view own blog mail",
     // Content moderation (B158, `content::moderation`): one permission per
     // transition of the Editorial workflow, named as Drupal names them, and
     // the latest (draft) revision of an item ahead of its published one, with
@@ -112,6 +121,11 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // role by any migration; an administrator holds it implicitly. See
     // `routes::helpers::read_stages`.
     "use stages",
+    // Review what publishing a stage will change, publish it, and discard
+    // entries from it (B429; `stage::review`). Listing stages needs `use
+    // stages`; this one does not imply it. A migration grants it to every
+    // role holding `administer site`; an administrator holds it implicitly.
+    "publish stages",
     "access user profiles",
     "administer users",
     // `/admin/people/rules`: the username, email and address rules that

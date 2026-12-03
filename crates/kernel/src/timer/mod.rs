@@ -313,6 +313,7 @@ pub async fn save_settings_recorded(
         &mut *tx,
         TIMER_SETTINGS_KEY,
         serde_json::to_value(settings)?,
+        crate::models::tenant::DEFAULT_TENANT_ID,
     )
     .await?;
     audit.record_in(&mut tx, event).await?;
@@ -1212,7 +1213,7 @@ impl TimerService {
             Some(DispatchOutcome::WallClockExceeded) => {
                 Err("tap_timer ran past its wall clock ceiling and was cut off".to_string())
             }
-            Some(DispatchOutcome::Failed) => {
+            Some(DispatchOutcome::Failed(_)) => {
                 Err("tap_timer failed (trap or error result)".to_string())
             }
         }

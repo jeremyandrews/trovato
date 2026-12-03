@@ -263,7 +263,14 @@ async fn localize_menu_links(
         .collect();
 
     let ids: Vec<Uuid> = targets.iter().flatten().copied().collect();
-    let translations = state.items().translated_titles_for(&ids, language).await?;
+    // Translations live in the content translation plugin's table, which a
+    // site without that plugin does not have: reading it there failed the
+    // whole load, and every menu on the page came back empty (B371).
+    let translations = if state.is_plugin_enabled("trovato_content_translation") {
+        state.items().translated_titles_for(&ids, language).await?
+    } else {
+        std::collections::HashMap::new()
+    };
 
     Ok(links
         .into_iter()

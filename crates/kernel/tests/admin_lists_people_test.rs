@@ -73,6 +73,26 @@ fn at(html: &str, needle: &str) -> usize {
 
 /// The page's table body, so a header's or the filter's words are not taken
 /// for a row.
+/// Whether a row's Delete is named by the element holding `name`: its
+/// `aria-labelledby` is `act-delete-{key} row-{key}`, and `row-{key}` holds
+/// `name` alone.
+fn deletes_named(html: &str, name: &str) -> bool {
+    html.match_indices(r#"aria-labelledby="act-delete-"#)
+        .any(|(at, _)| {
+            let rest = &html[at + r#"aria-labelledby=""#.len()..];
+            let refs = &rest[..rest.find('"').unwrap_or(0)];
+            let Some(row) = refs.split(' ').nth(1) else {
+                return false;
+            };
+            html.match_indices(&format!(r#"id="{row}""#)).any(|(i, _)| {
+                let after = &html[i..];
+                after
+                    .find('>')
+                    .is_some_and(|gt| after[gt + 1..].starts_with(&format!("{name}<")))
+            })
+        })
+}
+
 fn tbody(html: &str) -> &str {
     let start = html.find("<tbody>").expect("a table body");
     let end = start + html[start..].find("</tbody>").unwrap();
@@ -162,7 +182,7 @@ fn people_filter_sort_page_and_empty_states() {
         assert!(html.contains("1 result"), "the count says how many matched");
         assert!(html.contains("table--stack"));
         assert!(
-            html.contains(&format!("Delete {alpha}")),
+            deletes_named(&html, &alpha),
             "a row action names its object"
         );
         let (_, html) = get(app, &cookies, &format!("/admin/people?q=aa-{tag}")).await;
@@ -319,7 +339,7 @@ fn comments_filter_sort_page_and_empty_states() {
         assert!(html.contains("1 result"));
         assert!(html.contains("table--stack"));
         assert!(
-            html.contains(&format!("Delete {older}")),
+            deletes_named(&html, &older),
             "a row action names its object"
         );
         let (_, html) = get(
@@ -476,7 +496,7 @@ fn files_filter_sort_page_and_empty_states() {
         assert!(html.contains("1 result"));
         assert!(html.contains("table--stack"));
         assert!(
-            html.contains(&format!("Delete {small}")),
+            deletes_named(&html, &small),
             "a row action names its object"
         );
         let (_, html) = get(

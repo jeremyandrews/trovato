@@ -7,6 +7,7 @@
 // for the binary target; the lib target (lib.rs) maintains stricter checking.
 #![allow(dead_code, unused_imports)]
 
+mod access;
 mod assistant;
 mod audit;
 mod batch;
@@ -24,6 +25,7 @@ mod file;
 mod form;
 mod gather;
 mod generate;
+mod group;
 mod host;
 mod i18n;
 mod import;
@@ -51,6 +53,7 @@ mod state;
 mod system_log;
 mod tap;
 mod telemetry;
+mod tenant_scope;
 mod theme;
 mod timer;
 mod update_status;
@@ -68,11 +71,12 @@ use tower_http::cors::CorsLayer;
 use tower_sessions::Session;
 use tower_sessions::cookie::SameSite;
 use tracing::{info, warn};
-use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
 use crate::config::Config;
+use crate::routes::health::WaitingServer;
 use crate::state::AppState;
 
 #[derive(Parser)]
@@ -165,6 +169,12 @@ enum Commands {
         #[command(subcommand)]
         action: ItemAction,
     },
+    /// Review, publish and discard stage content (B429): see what publishing a
+    /// stage will change, then publish exactly that.
+    Stage {
+        #[command(subcommand)]
+        action: StageAction,
+    },
     /// Import content from another site, keeping each record's id and dates.
     ///
     /// Reads newline delimited JSON, one record per line
@@ -232,6 +242,32 @@ enum Commands {
     Files {
         #[command(subcommand)]
         action: FilesAction,
+    },
+    /// Hosted-blog commands (BG4 part a).
+    Blog {
+        #[command(subcommand)]
+        action: BlogAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum BlogAction {
+    /// Create a blog: a tenant, its primary domain under `BASE_DOMAIN` (when
+    /// configured), and an owner membership, live without a restart.
+    Create {
+        /// URL-safe machine name (lowercase letters, digits, `-`, `_`); also
+        /// the label under `BASE_DOMAIN` (`{machine_name}.{BASE_DOMAIN}`).
+        machine_name: String,
+        /// Human-readable name shown in network administration.
+        #[arg(long)]
+        name: Option<String>,
+        /// Username of the account that owns this blog.
+        #[arg(long)]
+        owner: String,
+        /// An additional custom domain for this blog (added by a network
+        /// administrator only, see `docs/design/hosted-tenancy.md`).
+        #[arg(long)]
+        domain: Option<String>,
     },
 }
 
@@ -478,6 +514,67 @@ enum UserAction {
 }
 
 #[derive(Subcommand)]
+enum StageAction {
+    /// List the stages, with whether each has changes to publish.
+    List,
+    /// What publishing a stage would change, its conflicts with what Skip
+    /// keeps and what Overwrite loses, what is held back, and the
+    /// fingerprint `publish` needs. Writes nothing.
+    Review {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// Print the review as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Plan with Overwrite for this conflict (`type:id`, as the review
+        /// names it); every other conflict is skipped. Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Plan to publish nothing if there is any conflict.
+        #[arg(long)]
+        cancel_on_conflict: bool,
+    },
+    /// Publish a stage exactly as reviewed. Refused (exit nonzero, the new
+    /// review printed) when the stage or Live changed since the review the
+    /// fingerprint came from. Give the same --overwrite and
+    /// --cancel-on-conflict as the review.
+    Publish {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// The fingerprint `trovato stage review` printed.
+        #[arg(long)]
+        fingerprint: String,
+        /// Overwrite this conflict; every other conflict is skipped.
+        /// Repeatable.
+        #[arg(long, value_name = "ENTITY")]
+        overwrite: Vec<String>,
+        /// Publish nothing if there is any conflict.
+        #[arg(long)]
+        cancel_on_conflict: bool,
+        /// Print the outcome as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove one entry from a stage, never touching Live: `item:<id>` (with
+    /// the stage's aliases and menu links to it), `url_alias:<id or path>`,
+    /// `menu_link:<id>` or `deletion:<type>:<id>`.
+    Discard {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// The entry's key, as the review names it.
+        entity: String,
+    },
+    /// The publish records of a stage, newest first, or one record by id.
+    Publishes {
+        /// The stage, by machine name or UUID.
+        stage: String,
+        /// One record, in full, as JSON.
+        #[arg(long)]
+        id: Option<Uuid>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ItemAction {
     /// Delete a past revision of an item: what an operator reaches for a
     /// revision nothing in the UI should offer deleting through a browser (a
@@ -532,9 +629,12 @@ async fn main() -> Result<()> {
 
     // Initialize tracing. The site log's rows wait in a channel until the
     // server has a database pool to write them to.
-    let log_receiver = init_tracing()?;
-
     let cli = Cli::parse();
+    // `trovato stage` prints reviews and outcomes (`--json` among them) on
+    // stdout for a script to read, so its log lines go to stderr. Every
+    // other command logs where it always has.
+    let log_to_stderr = matches!(cli.command, Some(Commands::Stage { .. }));
+    let log_receiver = init_tracing(log_to_stderr)?;
 
     let result = match cli.command {
         None | Some(Commands::Serve) => run_server(log_receiver).await,
@@ -563,6 +663,7 @@ async fn main() -> Result<()> {
         Some(Commands::QueueRunner { action }) => run_queue_runner_command(action).await,
         Some(Commands::Search { action }) => run_search_command(action).await,
         Some(Commands::Item { action }) => run_item_command(action).await,
+        Some(Commands::Stage { action }) => run_stage_command(action).await,
         Some(Commands::Import { file, dry_run }) => run_import_command(&file, dry_run).await,
         Some(Commands::Migrate {
             status,
@@ -591,6 +692,7 @@ async fn main() -> Result<()> {
             run_generate_command(options, &admin_password).await
         }
         Some(Commands::Files { action }) => run_files_command(action).await,
+        Some(Commands::Blog { action }) => run_blog_command(action).await,
     };
     // The spans still waiting in the export batch are sent before the
     // process ends, for at most a few seconds: a collector that is down must
@@ -977,6 +1079,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::user_delete::router())
         .merge(routes::admin::router())
         .merge(routes::password_reset::router())
+        .merge(routes::mail_webhook::router())
         .merge(routes::webauthn::router())
         .merge(routes::sessions::router())
         .merge(routes::recovery::router())
@@ -997,6 +1100,8 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::tile_admin::router())
         .merge(routes::static_files::router())
         .merge(routes::sitemap::router())
+        // The reverse-proxy certificate-authorization endpoint (BG4 part a).
+        .merge(routes::tenant_domain::router())
         // Plugin-gated routes — runtime middleware returns 404 when disabled.
         .merge(routes::gated_plugin_routes(&state))
         // Dynamic gather route aliases from query display configs.
@@ -1036,9 +1141,9 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
             }
         })
         // Middleware layers (last added = first executed in request flow):
-        // TraceLayer → track_request_timing → security_headers → CORS → session → rate_limit(per-IP) →
-        // bearer_auth → api_token → rate_limit(per-user) → install_check →
-        // negotiate_language → redirect → routes
+        // TraceLayer → track_request_timing → security_headers → CORS → cache headers →
+        // resolve_tenant → session → rate_limit(per-IP) → bearer_auth → api_token →
+        // rate_limit(per-user) → install_check → negotiate_language → redirect → routes
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::check_redirect,
@@ -1114,6 +1219,16 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         // page is drawn in the request's theme too.
         .layer(axum::middleware::from_fn(crate::middleware::scope_theme))
         .layer(session_layer)
+        // Which blog this request is for: a no-op in `Default` mode (the only
+        // mode an install that never sets `TENANT_RESOLUTION_METHOD` ever
+        // sees). In `Host` mode an unrecognised hostname gets its bare 404
+        // here, outside the session, authentication, rate-limit and
+        // error-page layers, so it never loads a session, never answers a
+        // credential, and never draws the network's themed pages.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::resolve_tenant,
+        ))
         // Edge caching headers (B303): outside the session layer, so it sees
         // the session layer's `Set-Cookie`, and inside the security headers
         // layer below.
@@ -1145,7 +1260,10 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Start the server: on the socket the waiting server holds, if there is
     // one, handed over only now so the probes answer while the app is built.
     let listener = match early_listener {
-        Some(waiting) => waiting.hand_over().await?,
+        Some(waiting) => waiting
+            .hand_over()
+            .await
+            .context("failed to take over the listening socket")?,
         None => tokio::net::TcpListener::bind(addr)
             .await
             .context("failed to bind to address")?,
@@ -1281,34 +1399,6 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     Ok(())
 }
 
-/// The socket `serve` binds while it waits for its schema
-/// (`MIGRATE_ON_START=false`), and the probe-only server answering on it.
-struct WaitingServer {
-    listener: std::net::TcpListener,
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
-}
-
-impl WaitingServer {
-    /// Stop answering probes and give the socket to the full server.
-    /// Connections that arrive in between wait in the socket's backlog.
-    ///
-    /// Bounded: a client holding a half-sent request would otherwise keep the
-    /// probe server's graceful shutdown, and so the hand-over, waiting forever.
-    async fn hand_over(self) -> Result<tokio::net::TcpListener> {
-        let _ = self.stop.send(());
-        let mut task = self.task;
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-        }
-        tokio::net::TcpListener::from_std(self.listener)
-            .context("failed to take over the listening socket")
-    }
-}
-
 /// `serve` with `MIGRATE_ON_START=false`: bind the port and answer the probes
 /// (alive, not ready) until the schema has everything this binary needs,
 /// checking every two seconds, so a pod started before its migration Job has
@@ -1326,24 +1416,7 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
-    let probe_listener = tokio::net::TcpListener::from_std(
-        listener
-            .try_clone()
-            .context("failed to share the listening socket")?,
-    )?;
-    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        axum::serve(probe_listener, routes::health::waiting_router())
-            .with_graceful_shutdown(async {
-                let _ = stop_rx.await;
-            })
-            .await
-    });
-    let waiting = WaitingServer {
-        listener,
-        stop,
-        task,
-    };
+    let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
     info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
@@ -1840,6 +1913,54 @@ async fn run_user_command(action: UserAction) -> Result<()> {
     Ok(())
 }
 
+/// `trovato blog create`: one call into `services::tenant_service`, the same
+/// path the admin blog-creation screen a later part adds calls through.
+async fn run_blog_command(action: BlogAction) -> Result<()> {
+    let config = Config::from_env().context("failed to load configuration")?;
+    let pool = db::create_pool(&config)
+        .await
+        .context("failed to create database pool")?;
+    prepare_schema_for_cli(&pool, &config).await?;
+
+    match action {
+        BlogAction::Create {
+            machine_name,
+            name,
+            owner,
+            domain,
+        } => {
+            let owner_user = models::User::find_by_name(&pool, &owner)
+                .await?
+                .with_context(|| format!("no such user: {owner}"))?;
+            let blog = services::tenant_service::create_blog(
+                &pool,
+                name.as_deref().unwrap_or(&machine_name),
+                &machine_name,
+                owner_user.id,
+                config.runtime.base_domain.as_deref(),
+                config.runtime.network_host.as_deref(),
+                domain.as_deref(),
+            )
+            .await?;
+            println!(
+                "Created blog '{}' ({}), owned by '{}'.",
+                blog.tenant.name, blog.tenant.id, owner_user.name
+            );
+            if let Some(primary) = &blog.primary_domain {
+                println!("Primary domain: {primary}");
+            }
+            if let Some(domain) = &domain {
+                println!("Custom domain: {domain}");
+            }
+            println!(
+                "{}",
+                bump_from_cli(&config, &[CacheKind::TenantDomains]).await
+            );
+        }
+    }
+    Ok(())
+}
+
 /// What `trovato user create` was asked for, short of the password.
 struct NewAccount {
     username: String,
@@ -2046,6 +2167,143 @@ async fn run_item_command(action: ItemAction) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Run a `trovato stage` command through `StageService`, as the operator
+/// (the administrator bypass every CLI command runs with).
+async fn run_stage_command(action: StageAction) -> Result<()> {
+    use crate::stage::review::{StaleReview, render_text, resolution_from};
+    let config = Config::from_env().context("failed to load configuration")?;
+    let state = AppState::new(&config)
+        .await
+        .context("failed to initialize application state")?;
+    let operator = tap::UserContext::administrator(Uuid::nil(), Vec::new());
+    let stages = state.stage();
+
+    match action {
+        StageAction::List => {
+            for stage in stages.list_stages().await? {
+                let pending = if stage.id == models::stage::LIVE_STAGE_ID {
+                    "live"
+                } else if stages.has_changes(stage.id).await? {
+                    "has changes"
+                } else {
+                    "no changes"
+                };
+                println!(
+                    "{}  {}  ({}, {})",
+                    stage.machine_name, stage.id, stage.label, pending
+                );
+            }
+        }
+        StageAction::Review {
+            stage,
+            json,
+            overwrite,
+            cancel_on_conflict,
+        } => {
+            let stage = stages.require_stage(&stage).await?;
+            let resolution = resolution_from(&overwrite, cancel_on_conflict);
+            let review = stages.review(stage.id, &operator, &resolution).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&review)?);
+            } else {
+                print!("{}", render_text(&review));
+            }
+        }
+        StageAction::Publish {
+            stage,
+            fingerprint,
+            overwrite,
+            cancel_on_conflict,
+            json,
+        } => {
+            let stage = stages.require_stage(&stage).await?;
+            let resolution = resolution_from(&overwrite, cancel_on_conflict);
+            match stages
+                .publish_reviewed(stage.id, &operator, &resolution, &fingerprint)
+                .await
+            {
+                Ok(outcome) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&outcome)?);
+                    } else if outcome.result.success {
+                        println!(
+                            "Published '{}': {} items published, {} deleted, {} aliases and menu links. Record {}.",
+                            stage.machine_name,
+                            outcome.result.items_published,
+                            outcome.result.items_deleted,
+                            outcome.result.dependents_published,
+                            outcome
+                                .publish_id
+                                .map(|id| id.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                    if !outcome.result.success {
+                        anyhow::bail!(
+                            "nothing was published: {}",
+                            outcome.result.error_message.unwrap_or_default()
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(stale) = e.downcast_ref::<StaleReview>() {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&stale.review)?);
+                        } else {
+                            print!("{}", render_text(&stale.review));
+                        }
+                        anyhow::bail!(
+                            "the stage or Live changed since that review; nothing was published. \
+                             Read the review above and publish with --fingerprint {}",
+                            stale.review.fingerprint
+                        );
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        StageAction::Discard { stage, entity } => {
+            let stage = stages.require_stage(&stage).await?;
+            let outcome = stages.discard(stage.id, &operator, &entity).await?;
+            let r = &outcome.removed;
+            println!(
+                "Discarded '{}' from '{}': {} items, {} aliases, {} menu links, {} deletions. Live is unchanged.",
+                entity,
+                stage.machine_name,
+                r.items.len(),
+                r.aliases.len(),
+                r.menu_links.len(),
+                r.deletions.len()
+            );
+        }
+        StageAction::Publishes { stage, id } => {
+            let stage = stages.require_stage(&stage).await?;
+            if let Some(id) = id {
+                let record = stages
+                    .publish_record(id)
+                    .await?
+                    .filter(|r| r.stage_id == stage.id)
+                    .with_context(|| format!("no publish record {id} of this stage"))?;
+                println!("{}", serde_json::to_string_pretty(&record)?);
+            } else {
+                for r in stages.publishes(stage.id).await? {
+                    println!(
+                        "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
+                        r.id,
+                        r.started,
+                        r.counts.items_published,
+                        r.counts.items_deleted,
+                        r.counts.dependents_published,
+                        r.counts.conflicts,
+                        r.counts.skipped
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2430,9 +2688,8 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
 /// How long shutdown waits for the last exported spans to be sent.
 const EXPORT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn init_tracing() -> Result<system_log::SystemLogReceiver> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(telemetry::DEFAULT_LOG_FILTER));
+fn init_tracing(to_stderr: bool) -> Result<system_log::SystemLogReceiver> {
+    let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
     // Trace export, off by default: then no layer wants a Gander span and
@@ -2444,7 +2701,12 @@ fn init_tracing() -> Result<system_log::SystemLogReceiver> {
     } else {
         None
     };
-    telemetry::subscriber(std::io::stdout, filter, log_layer, provider).init();
+    let writer = if to_stderr {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
+    telemetry::subscriber(writer, filter, log_layer, provider).init();
     if export.otlp {
         info!(
             service = %export.service_name,

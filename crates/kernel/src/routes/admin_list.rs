@@ -19,11 +19,27 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
+/// A sort expression in natural order: `natural!("lower(title)")` is
+/// `lower(title) COLLATE trovato_natural`, so "Post 2" sorts before
+/// "Post 10" (the collation is migration `20261218000001`). Only in sort
+/// expressions, never a column's collation: the `q` filter's `ILIKE` and the
+/// name prefix index depend on the default.
+macro_rules! natural {
+    ($e:literal) => {
+        concat!($e, " COLLATE trovato_natural")
+    };
+}
+pub(crate) use natural;
+
 /// The name of a listing filter form's submit button.
 const FILTER_SUBMIT: &str = "op";
 
 /// Rows per page on a paged admin listing.
 pub const PER_PAGE: i64 = 50;
+
+/// The highest page an address may ask for. Far past any listing's last
+/// page, and low enough that its row offset cannot overflow.
+const MAX_PAGE: i64 = 1_000_000;
 
 /// A listing's query: the text filter, the sort and the page.
 #[derive(Debug, Clone)]
@@ -56,7 +72,7 @@ impl ListQuery {
             .get("page")
             .and_then(|p| p.parse::<i64>().ok())
             .filter(|p| *p >= 1)
-            .unwrap_or(1);
+            .map_or(1, |p| p.min(MAX_PAGE));
         // The filter form's own button (`op`, see `render_forms`) is not a
         // filter: pressing it with nothing set is an unfiltered listing, and
         // links need not carry it on.
@@ -131,7 +147,7 @@ impl ListQuery {
 
     /// The row offset of the page.
     pub fn offset(&self) -> i64 {
-        (self.page - 1) * PER_PAGE
+        (self.page - 1).saturating_mul(PER_PAGE)
     }
 
     /// The view the template draws, for `total` matching rows of which
@@ -218,14 +234,290 @@ pub struct ListView {
 }
 
 /// Sort `rows` in memory by the key `sort` names; `keys` gives each allowed
-/// column's sort text for a row. Text is compared without regard to case.
+/// column's sort text for a row. Text is compared in natural order, as the
+/// SQL listings sort through `natural!`: without regard to case or
+/// accents, with each run of digits compared as the number it spells
+/// ("Post 2" before "Post 10"). Rows whose natural keys are equal ("Éclair"
+/// and "eclair", "Post 02" and "Post 2") are ordered by the bytes of their
+/// lowercased text, as Postgres breaks a tie under a deterministic
+/// collation. Zero padded numbers (a weight, a count) order as before.
 pub fn sort_rows<T>(rows: &mut [T], sort: &Sort<'_>, keys: &[(&str, fn(&T) -> String)]) {
     if let Some((_, key)) = keys.iter().find(|(k, _)| *k == sort.key) {
-        rows.sort_by_cached_key(|row| key(row).to_lowercase());
+        rows.sort_by_cached_key(|row| {
+            let lower = key(row).to_lowercase();
+            (natural_key(&lower), lower)
+        });
         if sort.desc {
             rows.reverse();
         }
     }
+}
+
+/// `text`'s natural sort key, as a string whose byte order is the natural
+/// order: non-ASCII letters transliterated (`deunicode`) and lowercased, and
+/// each run of digits written as `0`, its length (after leading zeros) in
+/// five digits, then its digits, so numbers compare by length, then by
+/// digit. ASCII is kept as it is, so a separator such as `\0` between two
+/// numbers stays one.
+pub fn natural_key(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            plain.push(c);
+        } else if let Some(ascii) = deunicode::deunicode_char(c) {
+            plain.push_str(ascii);
+        }
+    }
+    let plain = plain.to_lowercase();
+    let mut out = String::with_capacity(plain.len() + 8);
+    let mut digits = String::new();
+    let flush = |digits: &mut String, out: &mut String| {
+        if digits.is_empty() {
+            return;
+        }
+        let trimmed = digits.trim_start_matches('0');
+        let number = if trimmed.is_empty() { "0" } else { trimmed };
+        out.push('0');
+        out.push_str(&format!("{:05}", number.len()));
+        out.push_str(number);
+        digits.clear();
+    };
+    for c in plain.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            flush(&mut digits, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut digits, &mut out);
+    out
+}
+
+/// How loudly a listing shows a row's state (docs/admin/design.md, "Icons
+/// and status"): only a state that needs someone's attention stands out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusKind {
+    /// Something failed or was refused: `--danger-surface`.
+    Problem,
+    /// Something waits for a person: `--warning-surface`.
+    Attention,
+    /// The ordinary state: a quiet neutral pill.
+    Done,
+}
+
+/// Every state an admin listing shows for a row, in one place, so the same
+/// state looks the same on every page and the common one (Published) is
+/// never as loud as the rare one (Blocked). [`ListState::kind`] is the one
+/// place a state's kind is set; `list::status(label, kind)` draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListState {
+    Published,
+    Unpublished,
+    PendingReview,
+    Spam,
+    Active,
+    Blocked,
+    Enabled,
+    Disabled,
+    NotInstalled,
+    Permanent,
+    Temporary,
+    Allow,
+    Deny,
+    LogError,
+    LogWarn,
+    LogInfo,
+    TimerScheduled,
+    TimerPaused,
+    TimerRunning,
+    TimerFailed,
+}
+
+impl ListState {
+    /// Every state, once.
+    pub const ALL: [ListState; 20] = [
+        ListState::Published,
+        ListState::Unpublished,
+        ListState::PendingReview,
+        ListState::Spam,
+        ListState::Active,
+        ListState::Blocked,
+        ListState::Enabled,
+        ListState::Disabled,
+        ListState::NotInstalled,
+        ListState::Permanent,
+        ListState::Temporary,
+        ListState::Allow,
+        ListState::Deny,
+        ListState::LogError,
+        ListState::LogWarn,
+        ListState::LogInfo,
+        ListState::TimerScheduled,
+        ListState::TimerPaused,
+        ListState::TimerRunning,
+        ListState::TimerFailed,
+    ];
+
+    /// The English word the listings show (the source a template passes to
+    /// `t`): the words they showed before, so existing translations match.
+    pub fn label(self) -> &'static str {
+        match self {
+            ListState::Published => "Published",
+            ListState::Unpublished => "Unpublished",
+            ListState::PendingReview => "Pending review",
+            ListState::Spam => "Spam",
+            ListState::Active => "Active",
+            ListState::Blocked => "Blocked",
+            ListState::Enabled => "Enabled",
+            ListState::Disabled => "Disabled",
+            ListState::NotInstalled => "Not installed",
+            ListState::Permanent => "Permanent",
+            ListState::Temporary => "Temporary",
+            ListState::Allow => "Allow",
+            ListState::Deny => "Deny",
+            // The site log has always shown the stored level.
+            ListState::LogError => "error",
+            ListState::LogWarn => "warn",
+            ListState::LogInfo => "info",
+            ListState::TimerScheduled => "Scheduled",
+            ListState::TimerPaused => "Paused",
+            ListState::TimerRunning => "Running",
+            ListState::TimerFailed => "Failed",
+        }
+    }
+
+    /// How loudly the state is shown.
+    pub fn kind(self) -> StatusKind {
+        match self {
+            ListState::Blocked => StatusKind::Problem,
+            ListState::Spam => StatusKind::Problem,
+            ListState::LogError => StatusKind::Problem,
+            ListState::TimerFailed => StatusKind::Problem,
+            ListState::TimerPaused => StatusKind::Attention,
+            ListState::Unpublished => StatusKind::Attention,
+            ListState::PendingReview => StatusKind::Attention,
+            ListState::Temporary => StatusKind::Attention,
+            ListState::LogWarn => StatusKind::Attention,
+            ListState::Published => StatusKind::Done,
+            ListState::Active => StatusKind::Done,
+            ListState::Enabled => StatusKind::Done,
+            ListState::Disabled => StatusKind::Done,
+            ListState::NotInstalled => StatusKind::Done,
+            ListState::Permanent => StatusKind::Done,
+            ListState::Allow => StatusKind::Done,
+            ListState::Deny => StatusKind::Done,
+            ListState::LogInfo => StatusKind::Done,
+            ListState::TimerScheduled => StatusKind::Done,
+            ListState::TimerRunning => StatusKind::Done,
+        }
+    }
+
+    /// An item's `status` (1 published, anything else not).
+    pub fn of_item(status: i16) -> Self {
+        if status == 1 {
+            ListState::Published
+        } else {
+            ListState::Unpublished
+        }
+    }
+
+    /// A comment's status.
+    pub fn of_comment(status: crate::models::comment::CommentStatus) -> Self {
+        use crate::models::comment::CommentStatus;
+        match status {
+            CommentStatus::Unpublished => ListState::Unpublished,
+            CommentStatus::Published => ListState::Published,
+            CommentStatus::Pending => ListState::PendingReview,
+            CommentStatus::Spam => ListState::Spam,
+        }
+    }
+
+    /// An account's `status` (1 active, anything else blocked).
+    pub fn of_account(status: i16) -> Self {
+        if status == 1 {
+            ListState::Active
+        } else {
+            ListState::Blocked
+        }
+    }
+
+    /// A managed file's status.
+    pub fn of_file(status: crate::file::service::FileStatus) -> Self {
+        use crate::file::service::FileStatus;
+        match status {
+            FileStatus::Permanent => ListState::Permanent,
+            FileStatus::Temporary => ListState::Temporary,
+        }
+    }
+
+    /// Something that is on or off (an AI provider).
+    pub fn of_enabled(enabled: bool) -> Self {
+        if enabled {
+            ListState::Enabled
+        } else {
+            ListState::Disabled
+        }
+    }
+
+    /// A plugin: installed and enabled, installed and disabled, or not
+    /// installed.
+    pub fn of_plugin(installed: bool, enabled: bool) -> Self {
+        match (installed, enabled) {
+            (true, true) => ListState::Enabled,
+            (true, false) => ListState::Disabled,
+            (false, _) => ListState::NotInstalled,
+        }
+    }
+
+    /// An access rule's effect.
+    pub fn of_rule(status: crate::services::access_rule::RuleStatus) -> Self {
+        use crate::services::access_rule::RuleStatus;
+        match status {
+            RuleStatus::Allow => ListState::Allow,
+            RuleStatus::Deny => ListState::Deny,
+        }
+    }
+
+    /// A site log entry's stored level: `error`, `warn` or `info` (anything
+    /// else is shown as `info`, as the log's level sort treats it).
+    pub fn of_log_level(level: &str) -> Self {
+        match level {
+            "error" => ListState::LogError,
+            "warn" => ListState::LogWarn,
+            _ => ListState::LogInfo,
+        }
+    }
+
+    /// A precise timer's status: a failed timer is a problem, and a paused
+    /// one waits for somebody to resume it.
+    pub fn of_timer(status: crate::timer::TimerStatus) -> Self {
+        use crate::timer::TimerStatus;
+        match status {
+            TimerStatus::Scheduled => ListState::TimerScheduled,
+            TimerStatus::Paused => ListState::TimerPaused,
+            TimerStatus::Running => ListState::TimerRunning,
+            TimerStatus::Failed => ListState::TimerFailed,
+        }
+    }
+
+    /// What a template draws: `{{ list::status(label=t(s=state.label), kind=state.kind) }}`.
+    pub fn view(self) -> StateView {
+        StateView {
+            label: self.label(),
+            kind: self.kind(),
+        }
+    }
+}
+
+/// A row's state as a template reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StateView {
+    /// The English word, for `t`.
+    pub label: &'static str,
+    /// `problem`, `attention` or `done`.
+    pub kind: StatusKind,
 }
 
 /// The rows of one page of an in-memory listing.
@@ -347,6 +639,7 @@ pub async fn render_forms(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -371,6 +664,15 @@ mod tests {
             s.sort(COLUMNS, ("changed", true)).order_by(),
             "changed DESC"
         );
+    }
+
+    #[test]
+    fn a_huge_page_number_gives_a_finite_offset() {
+        let s = q(&[("page", &i64::MAX.to_string())]);
+        assert_eq!(s.page, MAX_PAGE);
+        assert_eq!(s.offset(), (MAX_PAGE - 1) * PER_PAGE);
+        assert!(s.offset() > 0);
+        assert_eq!(s.view(3, 0, None).page, 1);
     }
 
     #[test]
@@ -405,6 +707,106 @@ mod tests {
         assert_eq!(view.pages, 3);
         assert_eq!(view.page, 3);
         assert!(view.filtered);
+    }
+
+    /// Every state has its word and its kind, and only failures and work
+    /// that waits stand out.
+    #[test]
+    fn every_list_state_maps_to_its_word_and_kind() {
+        for state in ListState::ALL {
+            assert!(!state.label().is_empty(), "{state:?}");
+            let expected = match state.label() {
+                "Blocked" | "Spam" | "error" | "Failed" => StatusKind::Problem,
+                "Unpublished" | "Pending review" | "Temporary" | "warn" | "Paused" => {
+                    StatusKind::Attention
+                }
+                _ => StatusKind::Done,
+            };
+            assert_eq!(state.kind(), expected, "{state:?}");
+            assert_eq!(state.view().label, state.label());
+            assert_eq!(state.view().kind, state.kind());
+        }
+        assert_eq!(
+            serde_json::to_value(ListState::Spam.view()).unwrap(),
+            serde_json::json!({ "label": "Spam", "kind": "problem" })
+        );
+        assert_eq!(ListState::of_log_level("warn"), ListState::LogWarn);
+        assert_eq!(ListState::of_item(1), ListState::Published);
+        assert_eq!(ListState::of_account(0), ListState::Blocked);
+        assert_eq!(ListState::of_plugin(false, true), ListState::NotInstalled);
+        assert_eq!(
+            ListState::of_timer(crate::timer::TimerStatus::Failed),
+            ListState::TimerFailed
+        );
+    }
+
+    /// `ListState::ALL` lists every variant exactly once: the match below
+    /// has no `_` arm, so a new variant fails to compile here until it is
+    /// added to `ALL` too.
+    #[test]
+    fn list_state_all_holds_every_variant_once() {
+        fn index(state: ListState) -> usize {
+            match state {
+                ListState::Published => 0,
+                ListState::Unpublished => 1,
+                ListState::PendingReview => 2,
+                ListState::Spam => 3,
+                ListState::Active => 4,
+                ListState::Blocked => 5,
+                ListState::Enabled => 6,
+                ListState::Disabled => 7,
+                ListState::NotInstalled => 8,
+                ListState::Permanent => 9,
+                ListState::Temporary => 10,
+                ListState::Allow => 11,
+                ListState::Deny => 12,
+                ListState::LogError => 13,
+                ListState::LogWarn => 14,
+                ListState::LogInfo => 15,
+                ListState::TimerScheduled => 16,
+                ListState::TimerPaused => 17,
+                ListState::TimerRunning => 18,
+                ListState::TimerFailed => 19,
+            }
+        }
+        let mut seen = [0usize; 20];
+        for state in ListState::ALL {
+            seen[index(state)] += 1;
+        }
+        assert_eq!(seen, [1; 20]);
+    }
+
+    /// Natural order: numbers by value, case and accents ignored, ties by
+    /// the lowercased bytes.
+    #[test]
+    fn rows_sort_in_natural_order() {
+        let mut rows: Vec<String> = [
+            "Post 10", "Zebra", "post 1", "Éclair", "Post 2", "eclair", "Post 02",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let sort = Sort {
+            key: "name",
+            desc: false,
+            sql: "name",
+        };
+        sort_rows(&mut rows, &sort, &[("name", |r: &String| r.clone())]);
+        assert_eq!(
+            rows,
+            [
+                "eclair", "Éclair", "post 1", "Post 02", "Post 2", "Post 10", "Zebra"
+            ]
+        );
+        // "Post 1: …" before "Post 10".
+        let mut titles = vec!["Post 10: b".to_string(), "Post 1: a".to_string()];
+        sort_rows(&mut titles, &sort, &[("name", |r: &String| r.clone())]);
+        assert_eq!(titles, ["Post 1: a", "Post 10: b"]);
+        // Zero padded numbers keep their order, and a separator between two
+        // numbers is kept.
+        assert!(natural_key("040001\u{0}9") > natural_key("040000\u{0}99"));
+        assert!(natural_key("000000\u{0}a") < natural_key("039999\u{0}a"));
+        assert_eq!(natural_key("Æble 007"), natural_key("aeble 7"));
     }
 
     #[test]

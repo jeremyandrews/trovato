@@ -68,11 +68,16 @@ pub enum CacheKind {
     /// The site's languages and the default language prefix
     /// (`AppState::languages`).
     Languages,
+    /// The hostname-to-tenant map host-mode resolution reads
+    /// (`middleware::tenant`), built from `tenant_domain`.
+    TenantDomains,
+    /// Group types (`group::GroupRules`, B298a).
+    GroupTypes,
 }
 
 impl CacheKind {
     /// Every kind, for a writer that may have touched any of them.
-    pub const ALL: [CacheKind; 14] = [
+    pub const ALL: [CacheKind; 16] = [
         CacheKind::Permissions,
         CacheKind::Users,
         CacheKind::Items,
@@ -87,6 +92,8 @@ impl CacheKind {
         CacheKind::Themes,
         CacheKind::SiteConfig,
         CacheKind::Languages,
+        CacheKind::TenantDomains,
+        CacheKind::GroupTypes,
     ];
 
     /// The field name in the Redis hash.
@@ -106,6 +113,8 @@ impl CacheKind {
             CacheKind::Themes => "themes",
             CacheKind::SiteConfig => "site_config",
             CacheKind::Languages => "languages",
+            CacheKind::TenantDomains => "tenant_domains",
+            CacheKind::GroupTypes => "group_types",
         }
     }
 
@@ -131,6 +140,8 @@ impl CacheKind {
             "text_format" => CacheKind::TextFormats,
             "site_config" => CacheKind::SiteConfig,
             "language" => CacheKind::Languages,
+            "tenant_domain" => CacheKind::TenantDomains,
+            "group_type" => CacheKind::GroupTypes,
             _ => return None,
         })
     }
