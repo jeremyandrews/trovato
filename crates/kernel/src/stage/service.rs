@@ -1,0 +1,548 @@
+//! Review, publish what was reviewed, the publish record, and discard: the
+//! `StageService` methods every surface (CLI, JSON API, MCP) calls. None of
+//! the surfaces decides anything of its own.
+
+use anyhow::{Context, Result};
+use sqlx::{Postgres, Row, Transaction};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use super::plan::{self, MENU_LINK, PublishPlan, URL_ALIAS, item_paths};
+use super::review::{
+    self, DiscardOutcome, DiscardPreview, DiscardTarget, PublishOutcome, PublishRecordCounts,
+    StagePublishRecord, StageRequestError, StageReview, StaleReview,
+};
+use super::{ConflictResolution, PublishResult, StageService, execute};
+use crate::models::stage::{LIVE_STAGE_ID, Stage};
+use crate::tap::UserContext;
+
+/// The permission that reviews, publishes and discards from a stage.
+pub const PUBLISH_STAGES: &str = "publish stages";
+
+/// What a review needs read inside one transaction.
+struct Loaded {
+    snapshot: plan::PublishSnapshot,
+    details: review::ReviewDetails,
+}
+
+/// Load the canonical snapshot and the review details of `stage_id`.
+async fn load(tx: &mut Transaction<'_, Postgres>, stage_id: Uuid, lock: bool) -> Result<Loaded> {
+    let snapshot = execute::load_snapshot(tx, stage_id, LIVE_STAGE_ID, lock).await?;
+    let snapshot = review::canonical_snapshot(&snapshot);
+    let details = review::load_details(tx, stage_id, &snapshot).await?;
+    Ok(Loaded { snapshot, details })
+}
+
+/// The refusal for a stage that is Live, or a publish from a blog's host.
+fn refuse_live(stage_id: Uuid) -> Result<()> {
+    if stage_id == LIVE_STAGE_ID {
+        return Err(StageRequestError::Refused(
+            "Live is what stages publish to; it has nothing of its own to review, publish or discard"
+                .to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+impl StageService {
+    /// A stage by UUID or machine name.
+    pub async fn find_stage(&self, ident: &str) -> Result<Option<Stage>> {
+        match Uuid::parse_str(ident) {
+            Ok(id) => Stage::find_by_id(&self.pool, id).await,
+            Err(_) => Stage::find_by_machine_name(&self.pool, ident).await,
+        }
+    }
+
+    /// [`Self::find_stage`], or a [`StageRequestError::NotFound`].
+    pub async fn require_stage(&self, ident: &str) -> Result<Stage> {
+        self.find_stage(ident)
+            .await?
+            .ok_or_else(|| StageRequestError::NotFound(format!("no stage '{ident}'")).into())
+    }
+
+    /// What publishing `stage_id` with `resolution` would change, for
+    /// `viewer`. Read only: the snapshot is loaded without locks, as
+    /// [`Self::detect_conflicts`] loads it, in a read-only transaction.
+    /// Another stage is named only to a viewer who may use stages.
+    pub async fn review(
+        &self,
+        stage_id: Uuid,
+        viewer: &UserContext,
+        resolution: &ConflictResolution,
+    ) -> Result<StageReview> {
+        refuse_live(stage_id)?;
+        if Stage::find_by_id(&self.pool, stage_id).await?.is_none() {
+            return Err(StageRequestError::NotFound(format!("no stage '{stage_id}'")).into());
+        }
+        let mut tx = self.pool.begin().await.context("failed to start review")?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .context("failed to make the review read only")?;
+        let loaded = load(&mut tx, stage_id, false).await?;
+        tx.rollback().await.context("failed to end review")?;
+        let plan = plan::plan_publish(&loaded.snapshot, resolution);
+        Ok(review::build_review(
+            stage_id,
+            &loaded.snapshot,
+            &plan,
+            resolution,
+            &loaded.details,
+            viewer.can(crate::content::USE_STAGES),
+            chrono::Utc::now().timestamp(),
+        ))
+    }
+
+    /// Publish `stage_id` with `resolution`, only if it is what was reviewed:
+    /// inside the publish transaction, load the locked snapshot, plan it and
+    /// recompute the fingerprint. A mismatch is a [`StaleReview`] error
+    /// carrying the fresh review, and nothing is written. Otherwise the plan
+    /// runs as every publish runs it, and a `stage_publish` record is written
+    /// in the same transaction.
+    pub async fn publish_reviewed(
+        &self,
+        stage_id: Uuid,
+        user: &UserContext,
+        resolution: &ConflictResolution,
+        expected_fingerprint: &str,
+    ) -> Result<PublishOutcome> {
+        // As `publish_with_resolution`: a publish moves every blog's content.
+        if crate::tenant_scope::on_blog_host() {
+            return Err(StageRequestError::Refused(
+                "stage publishing runs from the network host only".to_string(),
+            )
+            .into());
+        }
+        refuse_live(stage_id)?;
+        let stage = Stage::find_by_id(&self.pool, stage_id)
+            .await?
+            .ok_or_else(|| StageRequestError::NotFound(format!("no stage '{stage_id}'")))?;
+        let started = chrono::Utc::now().timestamp();
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start transaction")?;
+        let loaded = load(&mut tx, stage_id, true).await?;
+        let plan = plan::plan_publish(&loaded.snapshot, resolution);
+        let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.revisions());
+        if fingerprint != expected_fingerprint {
+            let fresh = review::build_review(
+                stage_id,
+                &loaded.snapshot,
+                &plan,
+                resolution,
+                &loaded.details,
+                user.can(crate::content::USE_STAGES),
+                chrono::Utc::now().timestamp(),
+            );
+            tx.rollback()
+                .await
+                .context("failed to roll back a stale publish")?;
+            info!(stage_id = %stage_id, "publish refused: the review is stale");
+            return Err(StaleReview {
+                expected: expected_fingerprint.to_string(),
+                review: Box::new(fresh),
+            }
+            .into());
+        }
+
+        let steps = match &plan {
+            PublishPlan::Cancelled { conflicts } => {
+                tx.rollback()
+                    .await
+                    .context("failed to roll back a cancelled publish")?;
+                return Ok(PublishOutcome {
+                    publish_id: None,
+                    fingerprint,
+                    result: PublishResult::cancelled(stage_id, conflicts.clone()),
+                    items: Vec::new(),
+                });
+            }
+            PublishPlan::Writes { steps, .. } => steps.clone(),
+        };
+        let items = review::published_items(&loaded.snapshot, &plan, &loaded.details);
+        let conflicts = plan.conflicts().to_vec();
+
+        let counts = match execute::execute_steps(
+            &mut tx,
+            &loaded.snapshot,
+            stage_id,
+            LIVE_STAGE_ID,
+            &steps,
+        )
+        .await
+        {
+            Ok(counts) => counts,
+            Err((phase, e)) => {
+                warn!(error = %e, phase = %phase, "publish phase failed, rolling back");
+                tx.rollback()
+                    .await
+                    .context("failed to rollback after a publish phase failure")?;
+                return Ok(PublishOutcome {
+                    publish_id: None,
+                    fingerprint,
+                    result: PublishResult::failure(stage_id, phase, format!("{e:#}")),
+                    items: Vec::new(),
+                });
+            }
+        };
+
+        let mut result = PublishResult::success_with_conflicts(
+            stage_id,
+            counts.items_published,
+            counts.items_deleted,
+            conflicts,
+        );
+        result.dependents_published = counts.dependents_published;
+        let record_counts = PublishRecordCounts {
+            items_published: counts.items_published,
+            items_deleted: counts.items_deleted,
+            dependents_published: counts.dependents_published,
+            conflicts: result.conflicts.len() as i64,
+            skipped: plan::skipped_entities(&result.conflicts, resolution).len() as i64,
+        };
+        let publish_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO stage_publish (id, stage_id, stage_label, user_id, started, finished, \
+             fingerprint, resolution, plan, counts, items) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(publish_id)
+        .bind(stage_id)
+        .bind(&stage.label)
+        .bind(Some(user.id).filter(|id| !id.is_nil()))
+        .bind(started)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(&fingerprint)
+        .bind(serde_json::to_value(resolution).context("serialize the resolution")?)
+        .bind(serde_json::to_value(&plan).context("serialize the plan")?)
+        .bind(serde_json::to_value(&record_counts).context("serialize the counts")?)
+        .bind(serde_json::to_value(&items).context("serialize the items")?)
+        .execute(&mut *tx)
+        .await
+        .context("failed to record the publish")?;
+
+        tx.commit().await.context("failed to commit transaction")?;
+        info!(
+            stage_id = %stage_id,
+            publish_id = %publish_id,
+            items_published = %counts.items_published,
+            items_deleted = %counts.items_deleted,
+            dependents_published = %counts.dependents_published,
+            "reviewed stage publish completed"
+        );
+        self.after_publish_commit(stage_id).await;
+        self.audit_publish(&result, resolution, Some(user.id), Some(publish_id))
+            .await;
+
+        Ok(PublishOutcome {
+            publish_id: Some(publish_id),
+            fingerprint,
+            result,
+            items,
+        })
+    }
+
+    /// Every publish record of `stage_id`, newest first.
+    pub async fn publishes(&self, stage_id: Uuid) -> Result<Vec<StagePublishRecord>> {
+        let rows = sqlx::query(
+            "SELECT * FROM stage_publish WHERE stage_id = $1 ORDER BY started DESC, id DESC",
+        )
+        .bind(stage_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list publish records")?;
+        rows.iter().map(record_of).collect()
+    }
+
+    /// One publish record.
+    pub async fn publish_record(&self, id: Uuid) -> Result<Option<StagePublishRecord>> {
+        let row = sqlx::query("SELECT * FROM stage_publish WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to load the publish record")?;
+        row.as_ref().map(record_of).transpose()
+    }
+
+    /// What [`Self::discard`] would remove for `entity_key`, for a confirm
+    /// step. Nothing on Live, ever.
+    pub async fn discard_preview(
+        &self,
+        stage_id: Uuid,
+        entity_key: &str,
+    ) -> Result<DiscardPreview> {
+        refuse_live(stage_id)?;
+        let target = DiscardTarget::parse(entity_key)?;
+        let mut tx = self.pool.begin().await.context("failed to start")?;
+        let preview = discard_set(&mut tx, stage_id, entity_key, &target, false).await?;
+        tx.rollback().await.context("failed to end")?;
+        Ok(preview)
+    }
+
+    /// Remove one entry from the stage: a staged item (with the stage's
+    /// aliases and menu links pointing at it), a staged alias, a staged menu
+    /// link, or a deletion record. Live is never touched. Audited.
+    pub async fn discard(
+        &self,
+        stage_id: Uuid,
+        user: &UserContext,
+        entity_key: &str,
+    ) -> Result<DiscardOutcome> {
+        refuse_live(stage_id)?;
+        let target = DiscardTarget::parse(entity_key)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start the discard")?;
+        let removed = discard_set(&mut tx, stage_id, entity_key, &target, true).await?;
+
+        for id in &removed.menu_links {
+            crate::models::MenuLink::delete_in(&mut tx, *id).await?;
+        }
+        sqlx::query("DELETE FROM url_alias WHERE id = ANY($1) AND stage_id = $2")
+            .bind(&removed.aliases)
+            .bind(stage_id)
+            .execute(&mut *tx)
+            .await
+            .context("failed to discard staged aliases")?;
+        if !removed.items.is_empty() {
+            let queued: Vec<crate::search::index_queue::Queued> = removed
+                .items
+                .iter()
+                .map(|id| crate::search::index_queue::Queued {
+                    item_id: *id,
+                    language: None,
+                    op: crate::search::index_queue::IndexOp::Delete,
+                })
+                .collect();
+            crate::search::index_queue::enqueue(&mut *tx, &queued, "stage_discard").await?;
+            sqlx::query("DELETE FROM item WHERE id = ANY($1) AND stage_id = $2")
+                .bind(&removed.items)
+                .bind(stage_id)
+                .execute(&mut *tx)
+                .await
+                .context("failed to discard staged items")?;
+            let ids: Vec<String> = removed.items.iter().map(Uuid::to_string).collect();
+            sqlx::query(
+                "DELETE FROM plugin_queue WHERE plugin_name = $1 AND payload->>'item_id' = ANY($2)",
+            )
+            .bind(crate::services::embed_index::KERNEL_EMBED_PLUGIN)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .context("failed to discard staged items' embed jobs")?;
+        }
+        if let DiscardTarget::Deletion {
+            entity_type,
+            entity_id,
+        } = &target
+        {
+            delete_deletion_records(&mut tx, stage_id, entity_type, entity_id).await?;
+        }
+        tx.commit().await.context("failed to commit the discard")?;
+
+        self.cache.invalidate_stage(stage_id).await;
+        crate::menu::invalidate_config_menus();
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        self.audit
+            .record(
+                "discard",
+                "stage",
+                stage_id,
+                Some(user.id),
+                serde_json::json!({ "entity_key": entity_key, "removed": &removed }),
+            )
+            .await;
+        Ok(DiscardOutcome {
+            stage_id,
+            entity_key: entity_key.to_string(),
+            removed,
+        })
+    }
+}
+
+/// A `stage_publish` row as a record.
+fn record_of(row: &sqlx::postgres::PgRow) -> Result<StagePublishRecord> {
+    Ok(StagePublishRecord {
+        id: row.get("id"),
+        stage_id: row.get("stage_id"),
+        stage_label: row.get("stage_label"),
+        user_id: row.get("user_id"),
+        started: row.get("started"),
+        finished: row.get("finished"),
+        fingerprint: row.get("fingerprint"),
+        resolution: row.get("resolution"),
+        plan: row.get("plan"),
+        counts: serde_json::from_value(row.get("counts")).context("bad publish record counts")?,
+        items: serde_json::from_value(row.get("items")).context("bad publish record items")?,
+    })
+}
+
+/// SQL matching a deletion record's `entity_id` to `$3`: by its last 32 hex
+/// digits for the kinds the publish reads as UUIDs (as `execute.rs` clears
+/// them), exactly otherwise.
+fn deletion_match(entity_type: &str) -> &'static str {
+    match entity_type {
+        plan::ITEM | URL_ALIAS | MENU_LINK => {
+            "right(regexp_replace(lower(entity_id), '[^0-9a-f]', '', 'g'), 32) = $3"
+        }
+        _ => "entity_id = $3",
+    }
+}
+
+/// The match value for [`deletion_match`].
+fn deletion_match_value(entity_type: &str, entity_id: &str) -> String {
+    match entity_type {
+        plan::ITEM | URL_ALIAS | MENU_LINK => Uuid::parse_str(entity_id)
+            .map(|id| id.simple().to_string())
+            .unwrap_or_else(|_| entity_id.to_string()),
+        _ => entity_id.to_string(),
+    }
+}
+
+async fn delete_deletion_records(
+    tx: &mut Transaction<'_, Postgres>,
+    stage_id: Uuid,
+    entity_type: &str,
+    entity_id: &str,
+) -> Result<()> {
+    // The only text spliced is one of two constant match clauses.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = $2 AND {}",
+        deletion_match(entity_type)
+    )))
+    .bind(stage_id)
+    .bind(entity_type)
+    .bind(deletion_match_value(entity_type, entity_id))
+    .execute(&mut **tx)
+    .await
+    .context("failed to discard the deletion record")?;
+    Ok(())
+}
+
+/// What discarding `target` from `stage_id` removes, every row on the stage
+/// (locked with `lock`). A target the stage does not hold is NotFound.
+async fn discard_set(
+    tx: &mut Transaction<'_, Postgres>,
+    stage_id: Uuid,
+    key: &str,
+    target: &DiscardTarget,
+    lock: bool,
+) -> Result<DiscardPreview> {
+    let lock_clause = if lock { " FOR UPDATE" } else { "" };
+    let not_found = || -> anyhow::Error {
+        StageRequestError::NotFound(format!("the stage holds no '{key}'")).into()
+    };
+    let mut preview = DiscardPreview::default();
+    let stage_ids = |sql: String, values: Vec<String>| {
+        // The only text spliced is the constant lock clause.
+        sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(sql))
+            .bind(stage_id)
+            .bind(values)
+    };
+    match target {
+        DiscardTarget::Item(id) => {
+            let found = stage_ids(
+                format!(
+                    "SELECT id FROM item WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"
+                ),
+                vec![id.to_string()],
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the staged item")?;
+            if found.is_empty() {
+                return Err(not_found());
+            }
+            preview.items = vec![*id];
+            let sources: Vec<String> = item_paths(*id).into_iter().collect();
+            let aliases: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT id, alias FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
+                 ORDER BY id{lock_clause}"
+            )))
+            .bind(stage_id)
+            .bind(&sources)
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the staged aliases")?;
+            preview.aliases = aliases.iter().map(|(id, _)| *id).collect();
+            let mut paths = sources;
+            paths.extend(aliases.into_iter().map(|(_, alias)| alias));
+            preview.menu_links = stage_ids(
+                format!(
+                    "SELECT id FROM menu_link WHERE stage_id = $1 AND path = ANY($2) \
+                     ORDER BY id{lock_clause}"
+                ),
+                paths,
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the staged menu links")?;
+        }
+        DiscardTarget::AliasId(id) => {
+            preview.aliases = stage_ids(
+                format!(
+                    "SELECT id FROM url_alias WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"
+                ),
+                vec![id.to_string()],
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the staged alias")?;
+        }
+        DiscardTarget::AliasPath(path) => {
+            preview.aliases = stage_ids(
+                format!(
+                    "SELECT id FROM url_alias WHERE stage_id = $1 AND alias = ANY($2) \
+                     ORDER BY id{lock_clause}"
+                ),
+                vec![path.clone()],
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the staged aliases")?;
+        }
+        DiscardTarget::MenuLink(id) => {
+            preview.menu_links = stage_ids(
+                format!(
+                    "SELECT id FROM menu_link WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"
+                ),
+                vec![id.to_string()],
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the staged menu link")?;
+        }
+        DiscardTarget::Deletion {
+            entity_type,
+            entity_id,
+        } => {
+            let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT entity_id FROM stage_deletion WHERE stage_id = $1 AND entity_type = $2 \
+                 AND {}{lock_clause}",
+                deletion_match(entity_type)
+            )))
+            .bind(stage_id)
+            .bind(entity_type)
+            .bind(deletion_match_value(entity_type, entity_id))
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the deletion record")?;
+            preview.deletions = found
+                .iter()
+                .map(|id| review::deletion_key(entity_type, id))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
+    }
+    if preview == DiscardPreview::default() {
+        return Err(not_found());
+    }
+    Ok(preview)
+}

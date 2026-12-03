@@ -49,6 +49,10 @@ fn tool_list_includes_all_expected_tools() {
             "list_categories",
             "list_tags",
             "run_gather",
+            "list_stages",
+            "review_stage",
+            "publish_stage",
+            "discard_from_stage",
         ];
 
         for name in &expected_tools {
@@ -613,11 +617,15 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
             [
                 "create_item",
                 "delete_item",
+                "discard_from_stage",
                 "get_item",
                 "list_categories",
                 "list_content_types",
                 "list_items",
+                "list_stages",
                 "list_tags",
+                "publish_stage",
+                "review_stage",
                 "run_gather",
                 "search",
                 "update_item",

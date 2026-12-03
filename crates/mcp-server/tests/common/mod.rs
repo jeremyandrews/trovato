@@ -1,4 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// Not every target that says `mod common;` uses every helper.
+#![allow(dead_code)]
 //! Shared test infrastructure for MCP server integration tests.
 //!
 //! Uses the same shared-runtime pattern as kernel integration tests

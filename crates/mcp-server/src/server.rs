@@ -118,6 +118,41 @@ pub struct RunGatherParams {
     pub filters: Option<HashMap<String, serde_json::Value>>,
 }
 
+/// Parameters for reviewing a stage.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReviewStageParams {
+    /// The stage, by machine name or UUID.
+    pub stage: String,
+    /// Conflicts to plan with Overwrite, as `type:id` (the review's
+    /// `entity_key`). Every other conflict is skipped.
+    pub overwrite: Option<Vec<String>>,
+    /// Plan to publish nothing if there is any conflict.
+    pub cancel_on_conflict: Option<bool>,
+}
+
+/// Parameters for publishing a stage as reviewed.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PublishStageParams {
+    /// The stage, by machine name or UUID.
+    pub stage: String,
+    /// The `fingerprint` of the review being published.
+    pub fingerprint: String,
+    /// The same `overwrite` list the review was asked with.
+    pub overwrite: Option<Vec<String>>,
+    /// The same `cancel_on_conflict` the review was asked with.
+    pub cancel_on_conflict: Option<bool>,
+}
+
+/// Parameters for discarding one entry from a stage.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DiscardFromStageParams {
+    /// The stage, by machine name or UUID.
+    pub stage: String,
+    /// The entry's key: `item:<id>`, `url_alias:<id or path>`,
+    /// `menu_link:<id>` or `deletion:<type>:<id>`.
+    pub entity: String,
+}
+
 // =============================================================================
 // MCP Server
 // =============================================================================
@@ -364,6 +399,58 @@ impl TrovatoMcpServer {
     ) -> Result<CallToolResult, McpError> {
         self.revalidate_session().await?;
         tools::gather::run_gather(&self.state, &self.user_ctx, params).await
+    }
+
+    // =========================================================================
+    // Stage tools (B429)
+    // =========================================================================
+
+    /// List the stages.
+    #[tool(
+        description = "List the content stages with their machine name, label, and whether each has changes to publish. Needs `use stages`."
+    )]
+    async fn list_stages(&self) -> Result<CallToolResult, McpError> {
+        self.revalidate_session().await?;
+        tools::stages::list_stages(&self.state, &self.user_ctx).await
+    }
+
+    /// Review what publishing a stage would change.
+    #[tool(
+        description = "Review what publishing a stage would change: new, changed and deleted items, aliases, menu links, deletions with what they remove from Live, each conflict with what Skip keeps and what Overwrite loses, what is held back, and the fingerprint publish_stage needs. Writes nothing. Needs `publish stages`.",
+        input_schema = published_input_schema::<ReviewStageParams>(),
+    )]
+    async fn review_stage(
+        &self,
+        Parameters(params): Parameters<ReviewStageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.revalidate_session().await?;
+        tools::stages::review_stage(&self.state, &self.user_ctx, params).await
+    }
+
+    /// Publish a stage exactly as reviewed.
+    #[tool(
+        description = "Publish a stage exactly as reviewed: give the review's fingerprint and the same overwrite list. Unnamed conflicts are skipped. If the stage or Live changed since the review, nothing is published and the error carries the fresh review. Needs `publish stages`.",
+        input_schema = published_input_schema::<PublishStageParams>(),
+    )]
+    async fn publish_stage(
+        &self,
+        Parameters(params): Parameters<PublishStageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.revalidate_session().await?;
+        tools::stages::publish_stage(&self.state, &self.user_ctx, params).await
+    }
+
+    /// Discard one entry from a stage.
+    #[tool(
+        description = "Remove one entry from a stage, never touching Live: a staged item (with the stage's aliases and menu links to it), alias, menu link, or deletion. Needs `publish stages`.",
+        input_schema = published_input_schema::<DiscardFromStageParams>(),
+    )]
+    async fn discard_from_stage(
+        &self,
+        Parameters(params): Parameters<DiscardFromStageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        self.revalidate_session().await?;
+        tools::stages::discard_from_stage(&self.state, &self.user_ctx, params).await
     }
 }
 
