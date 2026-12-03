@@ -179,7 +179,6 @@ fn an_import_changes_an_items_type_as_a_new_revision() {
         // The change.
         let mut second = vec![item_line(item, writer, &type_b, json!({ "field_b": 7 }))];
         second[0]["changed"] = json!(Y2017);
-        second.extend(rest.clone());
         let report = run(app, &second).await.expect("type change");
         assert_eq!(report.of("item").updated, 1, "{:?}", report.counts);
 
@@ -220,24 +219,31 @@ fn an_import_changes_an_items_type_as_a_new_revision() {
             Some(format!("Type changed from {type_a} to {type_b}").as_str())
         );
 
-        let comments: i64 = sqlx::query_scalar("SELECT count(*) FROM comment WHERE item_id = $1")
-            .bind(item)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(comments, 1, "comments kept");
-        let aliases: i64 = sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE id = $1")
+        // Only the item record was imported: the others are as they were.
+        let comments: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT id, body FROM comment WHERE item_id = $1")
+                .bind(item)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(comments, vec![(comment, "<p>B347 comment</p>".to_string())]);
+        let aliased: String = sqlx::query_scalar("SELECT source FROM url_alias WHERE id = $1")
             .bind(alias)
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(aliases, 1, "alias kept");
-        let redirects: i64 = sqlx::query_scalar("SELECT count(*) FROM redirect WHERE id = $1")
-            .bind(redirect)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(redirects, 1, "redirect kept");
+        assert_eq!(aliased, format!("/item/{item}"), "alias kept");
+        let redirected: String =
+            sqlx::query_scalar("SELECT destination FROM redirect WHERE id = $1")
+                .bind(redirect)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            redirected,
+            format!("/b347/{}", item.simple()),
+            "redirect kept"
+        );
 
         let again = run(app, &second).await.expect("rerun");
         assert_eq!(again.changes(), 0, "{:?}", again.counts);
@@ -284,5 +290,49 @@ fn a_type_change_alone_is_a_change() {
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[1].as_deref(), Some("Reclassified by the migration"));
         assert_eq!(run(app, &second).await.unwrap().changes(), 0);
+    });
+}
+
+/// The stored fields belong to the old type: a value the new type refuses is
+/// refused even though the item already holds it.
+#[test]
+fn a_value_stored_under_the_old_type_is_judged_by_the_new_one() {
+    run_test(async {
+        let app = shared_app().await;
+        let writer = author(app).await;
+        let type_a = content_type(
+            app,
+            json!([{ "field_name": "field_n", "field_type": { "Text": { "max_length": null } },
+                     "label": "N", "required": false }]),
+        )
+        .await;
+        let type_b = content_type(
+            app,
+            json!([{ "field_name": "field_n", "field_type": "Integer",
+                     "label": "Count", "required": false }]),
+        )
+        .await;
+        let item = Uuid::now_v7();
+        forget(app, "item", vec![item], "id");
+        run(
+            app,
+            &[item_line(
+                item,
+                writer,
+                &type_a,
+                json!({ "field_n": "abc" }),
+            )],
+        )
+        .await
+        .expect("first import");
+        let same = [item_line(
+            item,
+            writer,
+            &type_b,
+            json!({ "field_n": "abc" }),
+        )];
+        let error = run(app, &same).await.expect_err("not grandfathered");
+        let failed = error.downcast_ref::<ImportFailed>().unwrap();
+        assert!(failed.message.contains("Count"), "{failed}");
     });
 }

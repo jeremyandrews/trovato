@@ -89,11 +89,11 @@ and are never consulted, so a value the new type refuses fails the import
 naming the field, and a type that does not exist fails it too. A type change
 counts as a change even when every other value matches. The revision `log`
 defaults to `Type changed from A to B`. The old revisions stay as they were,
-under the item. The item keeps its id, author, dates, comments,
-URL aliases and redirects: an alias is never rewritten by a type change, so
+under the item. The item keeps its id, comments, translations,
+URL aliases and redirects (author and dates are the record's, as for any change): an alias is never rewritten by a type change, so
 old URLs keep working. File references are synced to the new fields as for
 any change. A change that involves a group type, or moves content of a group, is refused. The change is written by `ItemService::change_type_in`, inside the
-import's transaction.
+import's transaction. Revisions do not record the type they were written under, so a `revision` record is checked against the item's current type.
 
 `comment_mode` is the item's own override of its content type's comment
 setting (`crates/kernel/src/content/comment_settings.rs`): `inherit` defers to

@@ -140,8 +140,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     // none is `previous`, and every value is judged afresh.
     let type_change = stored
         .as_ref()
-        .filter(|s| s.item_type != r.item_type)
-        .map(|s| s.item_type.clone());
+        .map(|s| s.item_type.as_str())
+        .filter(|from| *from != r.item_type);
     // `check_fields` also puts the values in their canonical shape (a
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
@@ -230,6 +230,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
         .context("failed to insert the item")?;
     }
 
+    let log_default;
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -241,21 +242,19 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     .bind(status)
     .bind(&fields)
     .bind(r.changed)
-    .bind(
-        r.log
-            .clone()
-            .or_else(|| stored.is_none().then(|| "Initial revision".to_string()))
-            .or_else(|| {
-                type_change
-                    .as_ref()
-                    .map(|from| format!("Type changed from {from} to {}", r.item_type))
-            }),
-    )
+    .bind(match (&r.log, type_change) {
+        (Some(log), _) => Some(log.as_str()),
+        (None, Some(from)) => {
+            log_default = format!("Type changed from {from} to {}", r.item_type);
+            Some(log_default.as_str())
+        }
+        (None, None) => stored.is_none().then_some("Initial revision"),
+    })
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the revision")?;
 
-    if let Some(from) = &type_change {
+    if let Some(from) = type_change {
         run.state
             .items()
             .change_type_in(&mut run.tx, r.id, from, &r.item_type)

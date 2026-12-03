@@ -1123,7 +1123,15 @@ impl ItemService {
         from: &str,
         to: &str,
     ) -> Result<()> {
-        if !crate::models::ItemType::exists(&self.inner.pool, to).await? {
+        // On the transaction's own connection: the item row is locked, and a
+        // second connection from the pool could wait on a saturated one.
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1)")
+                .bind(to)
+                .fetch_one(&mut **tx)
+                .await
+                .context("failed to check item type existence")?;
+        if !known {
             anyhow::bail!("content type '{to}' does not exist");
         }
         // Groups key on the type: a group is an item of a group type, and a
