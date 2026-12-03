@@ -307,23 +307,51 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
         .collect();
     let mut done: HashMap<String, Result<ThemeInfo, String>> = HashMap::new();
 
+    /// Walk `index`'s base names, without resolving any of them, at most
+    /// one step past the deepest chain allowed: a cycle or a chain too deep
+    /// is refused here, so the resolution below never recurses more than
+    /// [`MAX_DEPTH`] themes deep, however the manifests are written. A base
+    /// that is not a machine name or not installed ends the walk; resolving
+    /// says why.
+    fn check_chain(
+        index: usize,
+        found: &[(ThemeInfo, Manifest)],
+        by_name: &HashMap<String, usize>,
+    ) -> Result<(), String> {
+        let mut names = vec![found[index].0.machine_name.as_str()];
+        let mut base = found[index].0.base.as_str();
+        while base != STOCK {
+            if names.contains(&base) {
+                names.push(base);
+                return Err(format!("its base chain is a cycle: {}", names.join(" -> ")));
+            }
+            let Some(&next) = by_name.get(base) else {
+                return Ok(());
+            };
+            // The themes so far, this base and stock.
+            if names.len() + 2 > MAX_DEPTH {
+                return Err(format!(
+                    "its base chain is deeper than {MAX_DEPTH} (theme, base, stock)"
+                ));
+            }
+            names.push(base);
+            base = found[next].0.base.as_str();
+        }
+        Ok(())
+    }
+
     fn resolve(
         index: usize,
         found: &[(ThemeInfo, Manifest)],
         by_name: &HashMap<String, usize>,
         done: &mut HashMap<String, Result<ThemeInfo, String>>,
-        path: &mut Vec<String>,
     ) -> Result<ThemeInfo, String> {
         let (info, manifest) = &found[index];
         if let Some(result) = done.get(&info.machine_name) {
             return result.clone();
         }
         let result = (|| {
-            if path.contains(&info.machine_name) {
-                path.push(info.machine_name.clone());
-                return Err(format!("its base chain is a cycle: {}", path.join(" -> ")));
-            }
-            path.push(info.machine_name.clone());
+            check_chain(index, found, by_name)?;
             let base = info.base.as_str();
             let (base_schema, base_chain, base_is_stock) = if base == STOCK {
                 (super::settings::ThemeSchema::default(), Vec::new(), true)
@@ -334,22 +362,10 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
                 let Some(&base_index) = by_name.get(base) else {
                     return Err(format!("its base {base} is not installed"));
                 };
-                let parent = resolve(base_index, found, by_name, done, path).map_err(|reason| {
-                    if reason.starts_with("its base chain is a cycle") {
-                        reason
-                    } else {
-                        format!("its base {base} is refused")
-                    }
-                })?;
+                let parent = resolve(base_index, found, by_name, done)
+                    .map_err(|_| format!("its base {base} is refused"))?;
                 (parent.schema.clone(), parent.chain_dirs(), false)
             };
-            // The theme, its non-stock bases and stock.
-            if base_chain.len() + 2 > MAX_DEPTH {
-                return Err(format!(
-                    "its base chain is {} deep; at most {MAX_DEPTH} (theme, base, stock)",
-                    base_chain.len() + 2
-                ));
-            }
             let schema = manifest.settings().apply(&base_schema, base_is_stock)?;
             let mut chain = base_chain;
             chain.extend(info.dir.clone());
@@ -359,7 +375,6 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
                 ..info.clone()
             })
         })();
-        path.pop();
         done.insert(info.machine_name.clone(), result.clone());
         result
     }
@@ -367,8 +382,7 @@ fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(The
     let mut themes = Vec::new();
     let mut refused = Vec::new();
     for index in 0..found.len() {
-        let mut path = Vec::new();
-        match resolve(index, &found, &by_name, &mut done, &mut path) {
+        match resolve(index, &found, &by_name, &mut done) {
             Ok(info) => themes.push(info),
             Err(reason) => refused.push((found[index].0.clone(), reason)),
         }
@@ -420,7 +434,13 @@ pub async fn save_active(
         )
         .await?;
         tx.commit().await?;
-        engine.set_active(active.clone());
+        // Rebuild from what is stored, so the default tenant keeps the
+        // settings it saved for the theme it now uses. If the read fails,
+        // apply the choice with that theme's defaults; the `Themes` bump below
+        // has the generation watcher rebuild once the store answers again.
+        if !super::choice::rebuild_locked(pool, engine).await {
+            engine.set_active(active.clone());
+        }
     }
     // What `SiteConfig::set` tells the other servers, once for the pair.
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
@@ -641,7 +661,7 @@ light = { page = "oklch(0.98 0.01 230)" }
                 .unwrap_or_else(|| panic!("{name} refused: {refused:?}"))
         };
         assert!(
-            reason("grandchild").contains("4 deep"),
+            reason("grandchild").contains("deeper than 3"),
             "{}",
             reason("grandchild")
         );
@@ -660,6 +680,39 @@ light = { page = "oklch(0.98 0.01 230)" }
         );
         assert_eq!(reason("under_orphan"), "its base orphan is refused");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A base chain far longer than allowed is refused by walking at most
+    /// a few names of it per theme: resolving never recurses down it, so
+    /// it cannot exhaust the stack, and every theme gets its reason.
+    #[test]
+    fn a_very_long_base_chain_is_refused_without_recursing_down_it() {
+        const LENGTH: usize = 200_000;
+        let found: Vec<(ThemeInfo, Manifest)> = (0..LENGTH)
+            .map(|i| {
+                let info = ThemeInfo {
+                    machine_name: format!("t{i}"),
+                    base: if i + 1 == LENGTH {
+                        STOCK.to_string()
+                    } else {
+                        format!("t{}", i + 1)
+                    },
+                    dir: None,
+                    ..ThemeInfo::default()
+                };
+                let manifest: Manifest = toml::from_str("name = \"T\"\n").unwrap();
+                (info, manifest)
+            })
+            .collect();
+        let (themes, refused) = resolve_bases(found);
+        let loaded: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
+        let last = format!("t{}", LENGTH - 1);
+        let second = format!("t{}", LENGTH - 2);
+        assert_eq!(loaded, vec![second.as_str(), last.as_str()]);
+        assert_eq!(refused.len(), LENGTH - 2);
+        let (first, reason) = &refused[0];
+        assert_eq!(first.machine_name, "t0");
+        assert!(reason.contains("deeper than 3"), "{reason}");
     }
 
     #[test]

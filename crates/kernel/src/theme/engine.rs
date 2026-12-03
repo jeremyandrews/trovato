@@ -1271,9 +1271,28 @@ impl ThemeEngine {
 
     /// One theme by machine name.
     pub fn theme(&self, machine_name: &str) -> Option<super::registry::ThemeInfo> {
-        self.themes()
-            .into_iter()
-            .find(|t| t.machine_name == machine_name)
+        if machine_name == super::registry::STOCK {
+            return Some(super::registry::ThemeInfo::stock());
+        }
+        self.loaded(machine_name).cloned()
+    }
+
+    /// A deployment theme by machine name, borrowed.
+    fn loaded(&self, machine_name: &str) -> Option<&super::registry::ThemeInfo> {
+        self.themes
+            .iter()
+            .map(|(info, _)| info)
+            .find(|info| info.machine_name == machine_name)
+    }
+
+    /// The `static/` directories a deployment theme's files are served from,
+    /// along its `base` chain, lowest precedence first; `None` for the stock
+    /// theme and for a theme that is not loaded. Looked up without copying
+    /// any theme, as every theme static file request asks.
+    pub fn theme_static_dirs(&self, machine_name: &str) -> Option<Vec<std::path::PathBuf>> {
+        self.loaded(machine_name)
+            .filter(|info| info.dir.is_some())
+            .map(super::registry::ThemeInfo::chain_static_dirs)
     }
 
     /// The default tenant's theme and the admin theme in use.

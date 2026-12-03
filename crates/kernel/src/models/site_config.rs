@@ -161,6 +161,16 @@ impl RegistrationMode {
 /// own transaction (one that must purge only after its own commit, as
 /// [`crate::timer::save_settings_recorded`] does) can call this directly
 /// rather than duplicate the same exclusion rule.
+/// Tell every server a `site_config` row changed: each drops its in-memory
+/// site config (the front page path), and for a key the theme map is built
+/// from, rebuilds that map too (`theme::choice::is_theme_key`).
+pub(crate) fn bump_for_key(key: &str) {
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+    if crate::theme::choice::is_theme_key(key) {
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
+    }
+}
+
 pub(crate) fn purge_for_key(key: &str) {
     if key.starts_with("plugin.") || crate::config_storage::RUNTIME_STATE_KEYS.contains(&key) {
         return;
@@ -192,8 +202,10 @@ impl SiteConfig {
 
     /// A tenant's own value for `key`, exactly as stored: never the default
     /// tenant's value when the tenant has none, and never an `env:` or
-    /// `literal:` reference resolved, for the default tenant too. Every per
-    /// blog theme key is read through this.
+    /// `literal:` reference resolved, for the default tenant too. A single
+    /// per blog theme key is read through this (the theme map reads every
+    /// theme row in one query, `theme::choice::read_rows`, with the same
+    /// rule).
     pub async fn get_own_for_tenant(
         pool: &PgPool,
         key: &str,
@@ -267,8 +279,7 @@ impl SiteConfig {
         tenant_id: uuid::Uuid,
     ) -> Result<()> {
         Self::set_in(pool, key, value, tenant_id).await?;
-        // Every server drops its in-memory site config (the front page path).
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        bump_for_key(key);
         purge_for_key(key);
 
         Ok(())
@@ -391,7 +402,7 @@ impl SiteConfig {
             .execute(pool)
             .await
             .context("failed to delete site config")?;
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        bump_for_key(key);
         purge_for_key(key);
 
         Ok(result.rows_affected() > 0)

@@ -433,8 +433,12 @@ field never unstyles a blog.
 `SiteConfig::get_own_for_tenant(pool, key, tenant_id)`, which reads only that
 tenant's row and never falls back, and returns the stored value exactly as
 stored, never resolving `env:` or `literal:` references, for the default
-tenant too (so `env:DATABASE_URL` typed as alt text stays that text). Every theme key above that is per blog is
-read only through it; the network only keys only through `SiteConfig::get`.
+tenant too (so `env:DATABASE_URL` typed as alt text stays that text). A single
+per blog key is read through it (`choice::write`'s offered check reads a
+blog's `themes_extra` so); the theme map is built from one query over every
+theme row (`choice::read_rows`), which takes the network only keys from the
+default tenant's rows only and each blog's keys from that blog's rows only,
+with the same no fallback rule.
 A missing per blog key means the theme's default (settings) or
 `theme_network_default` (choice), never the network blog's own value.
 
@@ -457,9 +461,9 @@ on the network, not per request. The query has no index on `key` alone, so
 it scans `site_config` (every key of every blog); at 10,000 blogs with ten
 keys each, 100,000 rows scanned. If theme writes ever became frequent, the
 answer is an index on `key` or a narrower rebuild, not per blog
-generations. The request's
-`TenantContext` selects the entry inside the existing `scope_request` task
-local, so `ThemeEngine::tera()` picks the blog's theme. A render outside that
+generations. The blog the request's content is scoped to
+(`tenant_scope`, `host` mode only; the default tenant otherwise) selects the
+entry inside the existing `scope_request` task local, so `ThemeEngine::tera()` picks the blog's theme. A render outside that
 scope (a spawned task such as the password reset and welcome mails, which
 lose the task local) names its blog explicitly; with no blog in scope the
 engine renders `stock` with stock defaults, no per blog sheet and no upload,
@@ -1511,8 +1515,10 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
 from the list above except: hosted tenancy part 2 (BG4d, PR 429) landed, so
 `crate::tenant_scope` now scopes every `host` mode request to its blog, and
 the theme scope layer (`middleware::scope_theme`) runs inside
-`resolve_tenant`, so it reads the request's `TenantContext` in every
-resolution mode. Blog roles (BG4i) are still not merged, so no route lets a
+`resolve_tenant`, so it reads the request's content scope (`tenant_scope`)
+there: the blog in `host` mode, the default tenant otherwise. It does not
+read `TenantContext`, which `header` mode fills from a request header the
+edge cache does not vary on. Blog roles (BG4i) are still not merged, so no route lets a
 blog role write a key; `SiteConfig::get_for_tenant` still falls back to the
 default tenant; `CacheKind::Themes` already existed and is the one bumped.
 
@@ -1547,12 +1553,18 @@ default tenant; `CacheKind::Themes` already existed and is the one bumped.
   the default tenant, `theme_css.*` refused, offered and installed themes,
   `extra_only`, settings validation). `SiteConfig::get_own_for_tenant` and
   the allowlist constants `BLOG_ROLE_KEYS` and `BLOG_ROLE_KEY_PREFIXES`.
-- The engine's render scope carries the request's tenant; outside any scope
-  the stock theme renders with stock defaults. The password reset and admin
+- The engine's render scope carries the blog the request's content is
+  scoped to (`tenant_scope`, set in `host` mode), or the default tenant; it
+  is never taken from the `header` mode tenant header, which the edge cache
+  does not vary on. Outside any scope the stock theme renders with stock
+  defaults. Every `site_config` write to a theme key, through any path (the
+  site config model, a config import), bumps `Themes` as well as
+  `SiteConfig`. The password reset and admin
   welcome mails, which are spawned after the response, carry the request's
   blog into their task.
-- **Not built here:** the edge cache `Vary` on the tenant header in `header`
-  mode (no in-process page or render cache exists for a themed page to pass
-  through, so none needed a tenant in its key); no route or screen writes a
+- **Not built here:** a per blog theme in `header` mode (a `header` mode
+  page renders the default tenant's theme, as its content is the default
+  tenant's; no in-process page or render cache exists for a themed page to
+  pass through, so none needed a tenant in its key); no route or screen writes a
   blog's theme keys yet (the customise screen is part (k), blog roles BG4i).
 

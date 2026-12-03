@@ -18,7 +18,6 @@ use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
-use crate::models::SiteConfig;
 use crate::state::AppState;
 use crate::theme::ActiveThemes;
 use crate::theme::choice;
@@ -198,25 +197,29 @@ async fn appearance_submit(
             // so its theme must be offered to it (`themes_offered`, or its
             // own `themes_extra`). With neither stored, every theme but an
             // `extra_only` one is, as before.
-            let offered = SiteConfig::get(state.db(), choice::THEMES_OFFERED_KEY)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
-            let extra = SiteConfig::get_own_for_tenant(
+            match choice::check_stored_choice(
                 state.db(),
-                choice::THEMES_EXTRA_KEY,
+                &state.theme().themes(),
                 crate::models::tenant::DEFAULT_TENANT_ID,
+                name,
             )
             .await
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-            .unwrap_or_default();
-            if let Err(message) =
-                choice::check_blog_choice(&state.theme().themes(), offered.as_deref(), &extra, name)
             {
-                errors.push(ValidationError::field(field, message));
+                Ok(()) => {}
+                Err(choice::WriteError::Storage(e)) => {
+                    // Never saved unchecked: a store that cannot be read is
+                    // not a list that offers every theme.
+                    tracing::error!(error = %e, "failed to read the themes offered");
+                    errors.push(ValidationError::field(
+                        field,
+                        "The themes offered could not be read, so the theme was not saved. \
+                         Try again.",
+                    ));
+                }
+                Err(e) => {
+                    let message = e.to_string();
+                    errors.push(ValidationError::field(field, message));
+                }
             }
         }
     }

@@ -228,9 +228,9 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
         network(NETWORK_DEFAULT_KEY).and_then(Value::as_str),
     );
     let stock = ThemeInfo::stock();
-    let info = |name: &str| loaded(themes, name).unwrap_or(&stock).clone();
+    let info = |name: &str| loaded(themes, name).unwrap_or(&stock);
     let fallback = BlogTheme {
-        settings: Arc::new(info(&fallback_name).schema.defaults),
+        settings: Arc::new(info(&fallback_name).schema.defaults.clone()),
         theme: fallback_name.clone(),
     };
     let admin = network(ADMIN_THEME_KEY)
@@ -260,18 +260,23 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
         }
     }
 
+    // What `check_blog_choice` allows, with the offered list worked out once
+    // for every blog rather than once per blog.
+    let offered_to_all = offered_names(themes, offered);
+    let may_choose = |extra: &[String], name: &str| {
+        offered_to_all.iter().any(|n| n == name)
+            || (extra.iter().any(|n| n == name) && loaded(themes, name).is_some())
+    };
     let blogs = own
         .into_iter()
         .map(|(tenant, own)| {
             let theme = match own.default {
-                Some(name) if check_blog_choice(themes, offered, &own.extra, name).is_ok() => {
-                    name.to_string()
-                }
+                Some(name) if may_choose(&own.extra, name) => name.to_string(),
                 _ => fallback_name.clone(),
             };
             let settings = read_settings(
                 tenant,
-                &info(&theme),
+                info(&theme),
                 own.settings.get(theme.as_str()).copied(),
             );
             (tenant, BlogTheme { theme, settings })
@@ -282,6 +287,20 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
         fallback,
         blogs,
     }
+}
+
+/// Whether `key` is one the theme map is built from ([`read_rows`]), so a
+/// write to it, through any path, must rebuild the map on every server.
+pub fn is_theme_key(key: &str) -> bool {
+    [
+        THEMES_OFFERED_KEY,
+        NETWORK_DEFAULT_KEY,
+        ADMIN_THEME_KEY,
+        DEFAULT_THEME_KEY,
+        THEMES_EXTRA_KEY,
+    ]
+    .contains(&key)
+        || key.starts_with(SETTINGS_PREFIX)
 }
 
 /// Every theme row: the network keys from the default tenant, each blog's
@@ -379,6 +398,20 @@ async fn stored_extra(pool: &sqlx::PgPool, tenant: Uuid) -> anyhow::Result<Vec<S
     )
 }
 
+/// Whether `tenant` may choose `name`, by the stored `themes_offered` and
+/// its own `themes_extra` ([`check_blog_choice`]). A store that cannot be
+/// read is an error, never an unrestricted list.
+pub async fn check_stored_choice(
+    pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
+    tenant: Uuid,
+    name: &str,
+) -> Result<(), WriteError> {
+    let offered = stored_offered(pool).await?;
+    let extra = stored_extra(pool, tenant).await?;
+    check_blog_choice(themes, offered.as_deref(), &extra, name).map_err(WriteError::Refused)
+}
+
 /// Check, store and apply one theme key for `tenant`, then tell every other
 /// server through the `Themes` generation. Returns the value stored (for
 /// `theme_settings.*`, every option resolved).
@@ -424,10 +457,7 @@ pub async fn write(
     let stored = match key {
         DEFAULT_THEME_KEY => {
             let name = string(&value, key)?;
-            let offered = stored_offered(pool).await?;
-            let extra = stored_extra(pool, tenant).await?;
-            check_blog_choice(&themes, offered.as_deref(), &extra, &name)
-                .map_err(WriteError::Refused)?;
+            check_stored_choice(pool, &themes, tenant, &name).await?;
             Value::String(name)
         }
         THEMES_EXTRA_KEY => {
@@ -497,10 +527,7 @@ pub async fn write(
         _ => {
             // theme_settings.<machine name>
             let name = key.strip_prefix(SETTINGS_PREFIX).unwrap_or_default();
-            let offered = stored_offered(pool).await?;
-            let extra = stored_extra(pool, tenant).await?;
-            check_blog_choice(&themes, offered.as_deref(), &extra, name)
-                .map_err(WriteError::Refused)?;
+            check_stored_choice(pool, &themes, tenant, name).await?;
             let theme = loaded(&themes, name)
                 .cloned()
                 .unwrap_or_else(ThemeInfo::stock);

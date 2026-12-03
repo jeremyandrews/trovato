@@ -22,14 +22,7 @@ use axum::response::Response;
 /// that spent a header CSRF token with the next one (`form::csrf`).
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
-    // The blog `resolve_tenant` (an outer layer) resolved this request to:
-    // the default tenant on a single site install, the header's in `header`
-    // mode, the host's in `host` mode.
-    let tenant = request
-        .extensions()
-        .get::<crate::models::tenant::TenantContext>()
-        .map(|t| t.id)
-        .unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    let tenant = request_blog();
     let session = request
         .extensions()
         .get::<tower_sessions::Session>()
@@ -46,4 +39,82 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
         ),
     )
     .await
+}
+
+/// The blog whose theme a request renders with: the blog its content is
+/// scoped to (`tenant_scope`, set by `resolve_tenant` in `host` mode only), or
+/// the default tenant. Never the `TenantContext`, which `header` mode fills
+/// from a request header: the edge cache varies on the cookie alone, so a
+/// theme chosen by a header would be cached and served to every visitor of
+/// that path.
+fn request_blog() -> uuid::Uuid {
+    crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::get;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use crate::models::tenant::{DEFAULT_TENANT_ID, TenantContext};
+
+    /// A router that answers with the blog the theme scope chose, behind an
+    /// outer layer that marks every request as `blog`'s the way `header`
+    /// mode does.
+    fn app(blog: Uuid) -> Router {
+        Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    crate::theme::current_render_scope()
+                        .map(|scope| scope.tenant.to_string())
+                        .unwrap_or_default()
+                }),
+            )
+            .layer(axum::middleware::from_fn(super::scope_theme))
+            .layer(axum::middleware::from_fn(
+                move |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    request.extensions_mut().insert(TenantContext {
+                        id: blog,
+                        name: "Blog".into(),
+                        machine_name: "blog".into(),
+                    });
+                    next.run(request).await
+                },
+            ))
+    }
+
+    async fn themed_for(app: Router) -> String {
+        let response = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_theme_follows_the_content_scope_not_the_tenant_header() {
+        let blog = Uuid::now_v7();
+        // Outside a `host` mode scope (`header` mode, say) the request
+        // renders the default tenant's theme whatever its header named.
+        assert_eq!(themed_for(app(blog)).await, DEFAULT_TENANT_ID.to_string());
+        // Inside one it renders the scoped blog's.
+        let scoped = crate::tenant_scope::scope(
+            crate::tenant_scope::Scope {
+                tenant: blog,
+                network_host: false,
+            },
+            themed_for(app(DEFAULT_TENANT_ID)),
+        )
+        .await;
+        assert_eq!(scoped, blog.to_string());
+    }
 }

@@ -332,7 +332,9 @@ pub struct ThemeSettings {
     pub scheme: Scheme,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub palette: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `None` is the palette's own accent, stored as `""` so that choosing it
+    /// survives a theme whose default names an accent.
+    #[serde(serialize_with = "accent_or_empty")]
     pub accent: Option<String>,
     pub font_heading: FontId,
     pub font_body: FontId,
@@ -347,6 +349,13 @@ pub struct ThemeSettings {
     pub post_list: Option<PostList>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub featured_images: Option<FeaturedImages>,
+}
+
+fn accent_or_empty<S: serde::Serializer>(
+    accent: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(accent.as_deref().unwrap_or(""))
 }
 
 /// Why a write, or a manifest, was refused.
@@ -574,8 +583,14 @@ impl ThemeSettings {
     /// malformed accent, a code font as a heading or body font, and a font
     /// pair over two web families or over the theme's budget.
     pub fn validate(schema: &ThemeSchema, raw: &Value) -> Result<Self, SettingsError> {
-        if !raw.is_object() {
+        let Some(object) = raw.as_object() else {
             return Err(SettingsError::whole("Theme settings must be an object."));
+        };
+        if let Some((key, _)) = object.iter().find(|(_, value)| value.is_null()) {
+            return Err(SettingsError::field(
+                key,
+                format!("{key} may not be null; leave it out for the theme's default."),
+            ));
         }
         let input: SettingsInput = serde_json::from_value(raw.clone())
             .map_err(|e| SettingsError::whole(format!("The theme settings are not valid: {e}")))?;
@@ -584,6 +599,18 @@ impl ThemeSettings {
 
     /// `input` over `base`, every value checked against `schema`.
     pub(crate) fn from_input(
+        schema: &ThemeSchema,
+        input: &SettingsInput,
+        base: &ThemeSettings,
+    ) -> Result<Self, SettingsError> {
+        let out = Self::from_input_fields(schema, input, base)?;
+        check_fonts(schema, out.font_heading, out.font_body)?;
+        Ok(out)
+    }
+
+    /// [`Self::from_input`] without the font pair check, which a read makes
+    /// once every field is in.
+    fn from_input_fields(
         schema: &ThemeSchema,
         input: &SettingsInput,
         base: &ThemeSettings,
@@ -636,7 +663,6 @@ impl ThemeSettings {
                 FeaturedImages::as_str,
             )?);
         }
-        check_fonts(schema, out.font_heading, out.font_body)?;
         Ok(out)
     }
 
@@ -670,6 +696,13 @@ impl ThemeSettings {
                 });
                 continue;
             }
+            if value.is_null() {
+                issues.push(ReadIssue {
+                    field: key.clone(),
+                    message: format!("stored {key} is null; the theme's default is used"),
+                });
+                continue;
+            }
             let one = serde_json::json!({ key.clone(): value.clone() });
             let result = serde_json::from_value::<SettingsInput>(one)
                 .map_err(|e| SettingsError::field(key, e.to_string()))
@@ -694,21 +727,6 @@ impl ThemeSettings {
             });
         }
         (out, issues)
-    }
-
-    /// [`Self::from_input`] without the pair check, which a read makes once
-    /// every field is in.
-    fn from_input_fields(
-        schema: &ThemeSchema,
-        input: &SettingsInput,
-        base: &ThemeSettings,
-    ) -> Result<Self, SettingsError> {
-        let relaxed = ThemeSchema {
-            font_budget_kb: u32::MAX,
-            font_code: None,
-            ..schema.clone()
-        };
-        Self::from_input(&relaxed, input, base)
     }
 
     /// The stored values as a map, for display and tests.
@@ -950,19 +968,48 @@ impl ManifestSettings {
     }
 }
 
+/// The most distinct messages [`first_time`] remembers.
+const LOGGED_CAP: usize = 10_000;
+
 /// Every message logged once already: a read of the same bad field on every
 /// map rebuild says so the first time only.
-static LOGGED: std::sync::LazyLock<parking_lot::Mutex<HashSet<String>>> =
+static LOGGED: std::sync::LazyLock<parking_lot::Mutex<Logged>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Whether `message` is new, remembering it. A bounded set: past 10,000
-/// messages it starts again rather than grow.
-pub(crate) fn first_time(message: &str) -> bool {
-    let mut logged = LOGGED.lock();
-    if logged.len() >= 10_000 {
-        logged.clear();
+/// The messages logged, and whether the cap has been reached.
+#[derive(Debug, Default)]
+struct Logged {
+    seen: HashSet<String>,
+    full: bool,
+}
+
+impl Logged {
+    /// Whether `message` is new, remembering it while fewer than `cap` are
+    /// remembered. Past the cap a new message is not logged (it would be
+    /// logged again on every rebuild, there being no room to remember it);
+    /// the first one past it logs that further ones are dropped.
+    fn first_time(&mut self, message: &str, cap: usize) -> bool {
+        if self.seen.contains(message) {
+            return false;
+        }
+        if self.seen.len() >= cap {
+            if !self.full {
+                self.full = true;
+                tracing::warn!(
+                    cap,
+                    "more distinct theme settings issues than are remembered; further ones \
+                     are not logged"
+                );
+            }
+            return false;
+        }
+        self.seen.insert(message.to_string())
     }
-    logged.insert(message.to_string())
+}
+
+/// Whether `message` is new, remembering it (at most [`LOGGED_CAP`]).
+pub(crate) fn first_time(message: &str) -> bool {
+    LOGGED.lock().first_time(message, LOGGED_CAP)
 }
 
 #[cfg(test)]
@@ -1329,5 +1376,48 @@ mod tests {
             ..Default::default()
         };
         assert!(reuses_palette.apply(&base, false).is_err());
+    }
+
+    #[test]
+    fn the_palettes_own_accent_survives_a_store_and_read() {
+        let mut schema = bolina();
+        schema.defaults.accent = Some("#112233".into());
+        let chosen = ThemeSettings::validate(&schema, &json!({ "accent": "" })).unwrap();
+        assert_eq!(chosen.accent, None, "empty is the palette's own");
+        let (read, issues) = ThemeSettings::read(&schema, &chosen.to_stored());
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(read.accent, None, "not the theme's default #112233");
+        assert_eq!(read, chosen);
+    }
+
+    #[test]
+    fn a_null_is_refused_on_write_and_reported_on_read() {
+        let schema = bolina();
+        let e = ThemeSettings::validate(&schema, &json!({ "scheme": "dark", "post_list": null }))
+            .unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("post_list"));
+        assert!(e.message.contains("may not be null"), "{}", e.message);
+
+        let (read, issues) = ThemeSettings::read(
+            &schema,
+            &json!({ "v": 1, "values": { "scheme": "dark", "post_list": null } }),
+        );
+        assert_eq!(read.scheme, Scheme::Dark);
+        assert_eq!(read.post_list, schema.defaults.post_list);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].field, "post_list");
+    }
+
+    #[test]
+    fn past_the_cap_new_messages_are_dropped_and_old_ones_stay_quiet() {
+        let mut logged = Logged::default();
+        assert!(logged.first_time("a", 2));
+        assert!(logged.first_time("b", 2));
+        assert!(!logged.first_time("a", 2), "a repeat");
+        assert!(!logged.first_time("c", 2), "past the cap");
+        assert!(logged.full);
+        assert!(!logged.first_time("a", 2), "still remembered, not cleared");
+        assert!(!logged.first_time("b", 2));
+        assert_eq!(logged.seen.len(), 2);
     }
 }

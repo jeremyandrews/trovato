@@ -45,14 +45,10 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
         // A theme's own files, from its `static/` directory (B108), falling
         // back along its `base` chain to the stock static files (themes
         // part (b)).
-        match state.theme().theme(theme).filter(|t| t.dir.is_some()) {
-            Some(info) => {
-                let dirs: Vec<std::path::PathBuf> = runtime
-                    .static_dirs
-                    .iter()
-                    .cloned()
-                    .chain(info.chain_static_dirs())
-                    .collect();
+        match state.theme().theme_static_dirs(theme) {
+            Some(chain) => {
+                let dirs: Vec<std::path::PathBuf> =
+                    runtime.static_dirs.iter().cloned().chain(chain).collect();
                 resolve_static_file(&dirs, rest).await
             }
             None => None,

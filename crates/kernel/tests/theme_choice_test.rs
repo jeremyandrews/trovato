@@ -661,3 +661,119 @@ fn a_theme_write_bumps_the_generation_and_other_servers_pick_it_up() {
         }
     });
 }
+
+/// Wait until `blog` renders with `theme` on this server.
+async fn wait_for_blog_theme(app: &TestApp, blog: uuid::Uuid, theme: &str, what: &str) {
+    let engine = app.state.theme();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while engine.blog_theme(blog).theme != theme {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} did not rebuild the theme map within 10 s: {} is not {theme}",
+            engine.blog_theme(blog).theme
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A theme key written outside `choice::write` (the site config model, a
+/// config import) still rebuilds every server's theme map: the write bumps
+/// `Themes`, not only the site config generation.
+#[test]
+fn a_theme_key_written_through_site_config_or_config_storage_rebuilds_the_map() {
+    run_test(async {
+        use trovato_kernel::config_storage::ConfigEntity;
+        let app = app();
+        take_turn(app).await;
+        let (_, chooser) = seed_blog(app, "bg27b-direct").await;
+        let (_, bystander) = seed_blog(app, "bg27b-direct-none").await;
+        common::settle_cache_generations().await;
+        assert_eq!(app.state.theme().blog_theme(chooser).theme, registry::STOCK);
+
+        SiteConfig::set_for_tenant(&app.db, "theme_default", "harbour".into(), chooser)
+            .await
+            .unwrap();
+        wait_for_blog_theme(app, chooser, "harbour", "SiteConfig::set_for_tenant").await;
+
+        let storage = app.state.config_storage();
+        storage
+            .save(&ConfigEntity::Variable {
+                key: "theme_network_default".to_string(),
+                value: "harbour".into(),
+            })
+            .await
+            .unwrap();
+        wait_for_blog_theme(app, bystander, "harbour", "a config storage save").await;
+
+        storage
+            .delete("variable", "theme_network_default")
+            .await
+            .unwrap();
+        wait_for_blog_theme(app, bystander, registry::STOCK, "a config storage delete").await;
+
+        SiteConfig::set(&app.db, "theme_network_default", "harbour".into())
+            .await
+            .unwrap();
+        wait_for_blog_theme(app, bystander, "harbour", "SiteConfig::set").await;
+        SiteConfig::delete(&app.db, "theme_network_default")
+            .await
+            .unwrap();
+        wait_for_blog_theme(app, bystander, registry::STOCK, "SiteConfig::delete").await;
+    });
+}
+
+/// Choosing the site's theme on the appearance screen applies the settings
+/// the site saved for that theme at once, not that theme's defaults until
+/// the next rebuild.
+#[test]
+fn saving_the_active_theme_applies_its_saved_settings_at_once() {
+    run_test(async {
+        let app = app();
+        take_turn(app).await;
+        let engine = app.state.theme();
+        SiteConfig::set(
+            &app.db,
+            "theme_settings.harbour",
+            serde_json::json!({ "v": 1, "values": { "post_list": "cards" } }),
+        )
+        .await
+        .unwrap();
+        registry::save_active(
+            &app.db,
+            engine,
+            &trovato_kernel::theme::ActiveThemes {
+                default: "harbour".to_string(),
+                admin: registry::STOCK.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let site = engine.blog_theme(DEFAULT_TENANT_ID);
+        assert_eq!(site.theme, "harbour");
+        assert_eq!(
+            site.settings.post_list,
+            Some(PostList::Cards),
+            "the saved settings, not harbour's default log"
+        );
+    });
+}
+
+/// The offered check the appearance screen and every theme write make: a
+/// store that cannot be read refuses the choice, never offers every theme.
+#[test]
+fn the_offered_check_refuses_when_the_store_cannot_be_read() {
+    run_test(async {
+        let unreachable = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect_lazy("postgres://trovato:trovato@127.0.0.1:1/trovato")
+            .expect("lazy pool");
+        let themes = vec![registry::ThemeInfo::stock()];
+        let result =
+            choice::check_stored_choice(&unreachable, &themes, DEFAULT_TENANT_ID, registry::STOCK)
+                .await;
+        assert!(
+            matches!(result, Err(WriteError::Storage(_))),
+            "an unreadable store is an error: {result:?}"
+        );
+    });
+}
