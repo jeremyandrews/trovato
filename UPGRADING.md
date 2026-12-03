@@ -117,6 +117,16 @@ unserved, list the sources under `/user` with
 `SELECT source FROM redirect WHERE source = '/user' OR source LIKE '/user/%';`
 and compare them with the kernel's account pages.
 
+### The default log no longer writes each request at DEBUG
+
+Who: a site that runs the kernel with no `RUST_LOG`. What changed: the
+default filter is `info,sqlx=warn`, where it was
+`info,tower_http=debug,sqlx=warn`, so the kernel no longer writes two DEBUG
+lines (request started, request finished) for every request. INFO and above,
+the startup lines among them, are logged as before. A site that sets
+`RUST_LOG` itself sees no change. To log every request again, set
+`RUST_LOG=info,tower_http=debug,sqlx=warn`.
+
 ### Groups: four new tables, two triggers, and `bypass group access`
 
 Who: every site. What changed: migration `20261219000101_create_groups`

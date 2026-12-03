@@ -1,0 +1,65 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{#- The network's suppression list (routes::admin_mail::suppression_list):
+    `list` is the address filter and page; `entries` the addresses, each
+    with its reason's words in `reasons`; each Remove button belongs to
+    `remove_form` (one pipeline form for the table) and names its address;
+    `suppress_form` adds one by hand. Dates are UTC as stored. The shell
+    renders `flash`. -#}
+
+{% block page_title %}{{ t(s="Suppressed addresses") }}{% endblock page_title %}
+
+{% block page_intro %}<p class="page-intro">{{ t(s="No blog on the network mails these addresses. A hard bounce or an address added here stops all mail; a spam complaint stops bulk mail only.") }} <a href="/admin/reports/mail">{{ t(s="Back to the mail log") }}</a></p>{% endblock page_intro %}
+
+{% block content %}
+
+<div class="admin-card">
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+</div>
+{{ sort_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+
+<div class="admin-card">
+    {% if entries %}
+    {{ list::count(list=list) }}
+    <div class="table-scroll" role="region" aria-labelledby="suppressions-caption" tabindex="0">
+        <table class="table table--stack">
+            <caption id="suppressions-caption">{{ t(s="Suppressed addresses, newest first") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Address") }}</th>
+                    <th scope="col">{{ t(s="Reason") }}</th>
+                    <th scope="col">{{ t(s="Detail") }}</th>
+                    <th scope="col">{{ t(s="Message") }}</th>
+                    <th scope="col">{{ t(s="Since (UTC)") }}</th>
+                    <th scope="col" class="operations">{{ t(s="Operations") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for s in entries %}
+                <tr>
+                    <th scope="row" id="row-{{ loop.index }}">{{ s.address }}</th>
+                    <td>{{ t(s=reasons[s.address]) }}</td>
+                    <td>{% if s.detail %}{{ s.detail }}{% endif %}</td>
+                    <td>{% if s.outbox_id %}<a href="/admin/reports/mail/{{ s.outbox_id }}">{{ s.outbox_id }}</a>{% endif %}</td>
+                    <td class="log-time">{{ s.created_at }}</td>
+                    <td class="operations">{{ list::row_button(form=remove_form_id, name="address", value=s.address, text=t(s="Remove", ctx="row action"), id="act-remove-" ~ loop.index, row_id="row-" ~ loop.index, btn_class="link-button link-button--danger") }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {{ list::pager(list=list, action=path, label=t(s="Pages of suppressed addresses")) }}
+    {{ remove_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {% elif list.filtered %}
+    {{ list::empty(message=t(s="No suppressed address matches this filter."), add_url=path, add_label=t(s="Clear filter")) }}
+    {% else %}
+    {{ list::empty(message=t(s="No address is suppressed.")) }}
+    {% endif %}
+</div>
+
+<section class="admin-card" aria-labelledby="suppress-heading">
+    <h2 id="suppress-heading" class="report-heading">{{ t(s="Stop mail to an address") }}</h2>
+    {{ suppress_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</section>
+{% endblock content %}

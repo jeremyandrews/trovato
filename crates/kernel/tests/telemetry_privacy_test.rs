@@ -5,7 +5,9 @@
 //! search term, makes requests that carry each of them (in a body, a query
 //! string, a path and a header), and fails if any of them appears in:
 //!
-//! - a log line, under the production `RUST_LOG` default;
+//! - a log line, under `RUST_LOG=info,tower_http=debug,sqlx=warn`, the filter
+//!   that prints each request's span and request lines (the default before
+//!   B428; the default now prints less);
 //! - any Gander span or event, captured at `TRACE`, fields and all;
 //! - every span exported with trace export on (into an in-memory exporter
 //!   instead of OTLP), its attributes and events, including the `db.query`
@@ -38,6 +40,10 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{EnvFilter, Targets};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use trovato_kernel::telemetry::RequestProfileSnapshot;
+
+/// The filter an operator sets to log every request at DEBUG: the default
+/// before B428. It prints the most a request puts in the log.
+const REQUEST_LOG_FILTER: &str = "info,tower_http=debug,sqlx=warn";
 
 /// Everything captured, as text.
 #[derive(Clone, Default)]
@@ -141,9 +147,9 @@ fn no_secret_reaches_any_telemetry() {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
-                .with_filter(EnvFilter::new(
-                    trovato_kernel::telemetry::DEFAULT_LOG_FILTER,
-                )),
+                // Set explicitly: the default no longer prints the request
+                // span, and this test checks what that span carries.
+                .with_filter(EnvFilter::new(REQUEST_LOG_FILTER)),
         )
         .with(
             CaptureAll(captured.clone())

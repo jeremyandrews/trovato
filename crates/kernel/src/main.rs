@@ -71,11 +71,12 @@ use tower_http::cors::CorsLayer;
 use tower_sessions::Session;
 use tower_sessions::cookie::SameSite;
 use tracing::{info, warn};
-use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
 
 use crate::cache::generation::CacheKind;
 use crate::config::Config;
+use crate::routes::health::WaitingServer;
 use crate::state::AppState;
 
 #[derive(Parser)]
@@ -1007,6 +1008,7 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
         .merge(routes::user_delete::router())
         .merge(routes::admin::router())
         .merge(routes::password_reset::router())
+        .merge(routes::mail_webhook::router())
         .merge(routes::webauthn::router())
         .merge(routes::sessions::router())
         .merge(routes::recovery::router())
@@ -1187,7 +1189,10 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     // Start the server: on the socket the waiting server holds, if there is
     // one, handed over only now so the probes answer while the app is built.
     let listener = match early_listener {
-        Some(waiting) => waiting.hand_over().await?,
+        Some(waiting) => waiting
+            .hand_over()
+            .await
+            .context("failed to take over the listening socket")?,
         None => tokio::net::TcpListener::bind(addr)
             .await
             .context("failed to bind to address")?,
@@ -1323,34 +1328,6 @@ async fn run_server(log_receiver: system_log::SystemLogReceiver) -> Result<()> {
     Ok(())
 }
 
-/// The socket `serve` binds while it waits for its schema
-/// (`MIGRATE_ON_START=false`), and the probe-only server answering on it.
-struct WaitingServer {
-    listener: std::net::TcpListener,
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<std::io::Result<()>>,
-}
-
-impl WaitingServer {
-    /// Stop answering probes and give the socket to the full server.
-    /// Connections that arrive in between wait in the socket's backlog.
-    ///
-    /// Bounded: a client holding a half-sent request would otherwise keep the
-    /// probe server's graceful shutdown, and so the hand-over, waiting forever.
-    async fn hand_over(self) -> Result<tokio::net::TcpListener> {
-        let _ = self.stop.send(());
-        let mut task = self.task;
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
-            .await
-            .is_err()
-        {
-            task.abort();
-        }
-        tokio::net::TcpListener::from_std(self.listener)
-            .context("failed to take over the listening socket")
-    }
-}
-
 /// `serve` with `MIGRATE_ON_START=false`: bind the port and answer the probes
 /// (alive, not ready) until the schema has everything this binary needs,
 /// checking every two seconds, so a pod started before its migration Job has
@@ -1368,24 +1345,7 @@ async fn wait_for_schema(
     listener
         .set_nonblocking(true)
         .context("failed to configure the listening socket")?;
-    let probe_listener = tokio::net::TcpListener::from_std(
-        listener
-            .try_clone()
-            .context("failed to share the listening socket")?,
-    )?;
-    let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        axum::serve(probe_listener, routes::health::waiting_router())
-            .with_graceful_shutdown(async {
-                let _ = stop_rx.await;
-            })
-            .await
-    });
-    let waiting = WaitingServer {
-        listener,
-        stop,
-        task,
-    };
+    let waiting = WaitingServer::start(listener).context("failed to share the listening socket")?;
     info!(%addr, "MIGRATE_ON_START=false: checking the schema; answering probes only until it is ready");
 
     let signal = signalled(stop_signal);
@@ -2521,8 +2481,7 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
 const EXPORT_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn init_tracing() -> Result<system_log::SystemLogReceiver> {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(telemetry::DEFAULT_LOG_FILTER));
+    let filter = telemetry::log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let (log_layer, log_receiver) = system_log::SystemLogLayer::new();
 
     // Trace export, off by default: then no layer wants a Gander span and
