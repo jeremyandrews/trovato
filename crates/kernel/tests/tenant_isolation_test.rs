@@ -2329,6 +2329,17 @@ fn aliases_and_redirects_resolve_per_blog() {
                 "B's item has a canonical alias on A: {canonical:?}"
             ));
         }
+        let own_canonical = tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::get_canonical_alias(&app.db, &format!("/item/{item_a}")),
+        )
+        .await
+        .expect("A's canonical on A");
+        if own_canonical.as_deref() != Some(shared.as_str()) {
+            failures.push(format!(
+                "positive control: A's own item's canonical alias is {own_canonical:?}"
+            ));
+        }
         let (_, listed) = tenant_scope::scope(
             scope_of(tenant_a),
             UrlAlias::admin_page(&app.db, None, "created DESC", 100, 0),
@@ -2341,6 +2352,12 @@ fn aliases_and_redirects_resolve_per_blog() {
             .any(|a| a.source.contains(&item_b.to_string()))
         {
             failures.push("the alias admin on A lists B's alias".to_string());
+        }
+        if !listed
+            .iter()
+            .any(|a| a.source.contains(&item_a.to_string()))
+        {
+            failures.push("positive control: the alias admin on A lacks A's own alias".to_string());
         }
 
         // The same redirect source on both blogs, each to its own target.
@@ -2439,6 +2456,26 @@ fn aliases_and_redirects_resolve_per_blog() {
                 "A reached B's redirect: found {found}, deleted {deleted}, listed {listed}"
             ));
         }
+        // The same calls on B's own blog do reach it.
+        let (found_b, listed_b) = tenant_scope::scope(scope_of(tenant_b), async {
+            (
+                Redirect::find_by_id(&app.db, b_redirect)
+                    .await
+                    .expect("find on B")
+                    .is_some(),
+                Redirect::list_all(&app.db, 100, 0)
+                    .await
+                    .expect("list on B")
+                    .iter()
+                    .any(|r| r.id == b_redirect),
+            )
+        })
+        .await;
+        if !found_b || !listed_b {
+            failures.push(format!(
+                "positive control: B's own redirect: found {found_b}, listed {listed_b}"
+            ));
+        }
 
         assert!(
             failures.is_empty(),
@@ -2482,7 +2519,10 @@ fn files_never_cross_blogs() {
             }
         }
 
-        // Every serving route: by URL, by id, and as an image derivative.
+        // The serving routes that run in this app: by URL and by id. (The image
+        // derivative route is gated on the image styles plugin being enabled
+        // when the app is built, which this app is not, and it runs the same
+        // `file_access` check as the by URL route.)
         let path_a = file_a.uri.trim_start_matches("local://").to_string();
         let path_b = file_b.uri.trim_start_matches("local://").to_string();
         let (control, _) = raw_get(app, &host_a, &cookies_a, &format!("/files/{path_a}")).await;
@@ -2512,11 +2552,6 @@ fn files_never_cross_blogs() {
                 "by id",
                 format!("/file/{}", file_b.id),
                 format!("/file/{}", Uuid::now_v7()),
-            ),
-            (
-                "as a derivative",
-                format!("/files/styles/w100/{path_b}"),
-                format!("/files/styles/w100/{missing_name}"),
             ),
         ] {
             let (foreign_status, _) = raw_get(app, &host_a, &cookies_a, &foreign).await;
@@ -2590,39 +2625,51 @@ fn files_never_cross_blogs() {
             }
             Err(e) => failures.push(format!("A's item could not reference A's file: {e}")),
         }
-        let foreign = item_on(
-            app,
-            tenant_a,
-            &format!("with-foreign-{m}"),
-            admin,
-            json!({ "note": file_b.url }),
-        )
-        .await;
-        if let Ok(item) = foreign {
-            let refs: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM file_reference WHERE item_id = $1")
+        // B's file is, to A, a file that does not exist: an item naming it
+        // (by its URL or by its path) is saved exactly as one naming a file
+        // that exists nowhere, and holds no reference to it. A refusal would
+        // tell A that B has such a file.
+        let missing_url = format!("/files/2099/01/{}_missing.txt", Uuid::now_v7());
+        for (what, note) in [
+            ("B's file by URL", file_b.url.clone()),
+            ("B's file by path", format!("/files/{path_b}")),
+            ("a missing file", missing_url),
+        ] {
+            match item_on(
+                app,
+                tenant_a,
+                &format!("with-{}-{m}", what.replace(' ', "-").replace('\'', "")),
+                admin,
+                json!({ "note": note }),
+            )
+            .await
+            {
+                Ok(item) => {
+                    let refs: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM file_reference WHERE item_id = $1",
+                    )
                     .bind(item)
                     .fetch_one(&app.db)
                     .await
                     .expect("count refs");
-            failures.push(format!(
-                "A's item {item} attached B's file ({refs} reference row(s))"
-            ));
+                    if refs != 0 {
+                        failures.push(format!(
+                            "A's item naming {what} holds {refs} file reference(s)"
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("A's item naming {what} was refused: {e}")),
+            }
         }
-        let by_id_foreign = {
-            // A File field names its file by id; the id is a strong ask, so
-            // exercise the same gate through the uri scan with the id's uri.
-            item_on(
-                app,
-                tenant_a,
-                &format!("with-foreign-uri-{m}"),
-                admin,
-                json!({ "note": format!("/files/{path_b}") }),
-            )
-            .await
-        };
-        if by_id_foreign.is_ok() {
-            failures.push("A's item attached B's file by its path".to_string());
+        // B's file is still B's, and still not referenced by anything on A.
+        let b_refs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM file_reference WHERE file_id = $1")
+                .bind(file_b.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("count B's refs");
+        if b_refs != 0 {
+            failures.push(format!("B's file holds {b_refs} reference(s) from A"));
         }
         let db = app.db.clone();
         defer_cleanup(move || async move {
@@ -2822,6 +2869,36 @@ fn menu_links_and_tiles_render_per_blog() {
         {
             failures.push(format!(
                 "A reached B's rows: link found {link_found}, listed {links_listed}, deleted {link_deleted}; tile found {tile_found}, listed {tiles_listed}, deleted {tile_deleted}"
+            ));
+        }
+        // The same calls on B's own blog do reach them.
+        let (b_link_found, b_links_listed, b_tile_found, b_tiles_listed) =
+            tenant_scope::scope(scope_of(tenant_b), async {
+                (
+                    MenuLink::find_by_id(&app.db, b_link)
+                        .await
+                        .expect("link on B")
+                        .is_some(),
+                    MenuLink::find_by_menu_and_stage(&app.db, "user", LIVE_STAGE_ID)
+                        .await
+                        .expect("links on B")
+                        .iter()
+                        .any(|l| l.id == b_link),
+                    Tile::find_by_id(&app.db, b_tile)
+                        .await
+                        .expect("tile on B")
+                        .is_some(),
+                    Tile::list_all(&app.db)
+                        .await
+                        .expect("tiles on B")
+                        .iter()
+                        .any(|t| t.id == b_tile),
+                )
+            })
+            .await;
+        if !(b_link_found && b_links_listed && b_tile_found && b_tiles_listed) {
+            failures.push(format!(
+                "positive control: B's own rows: link {b_link_found}/{b_links_listed}, tile {b_tile_found}/{b_tiles_listed}"
             ));
         }
 

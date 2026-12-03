@@ -25,8 +25,9 @@ path, and a request on one blog never resolves, redirects through, lists,
 serves or attaches the other's. Aliases, redirects, uploaded files (and the
 references from items to them), menu links and tiles are stored with the
 writing blog's id. A file of another blog answers `404` by URL, by id and as
-an image derivative, exactly as a missing file does, and an item cannot
-reference it. The redirect lookup cache and the navigation menu cache are
+an image derivative, exactly as a missing file does, and an item that
+names it saves as if it named a file that does not exist: it holds no
+reference to it. The redirect lookup cache and the navigation menu cache are
 keyed by blog (the redirect cache keeps its one shared 10,000 entry cap).
 Existing rows stay on the default blog. The menus plugins declare at startup
 (the registry of built in and plugin menu routes) are the network's own and

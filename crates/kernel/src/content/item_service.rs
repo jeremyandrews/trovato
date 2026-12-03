@@ -2269,25 +2269,19 @@ impl ItemService {
         refs: &FileReferences,
         user: &UserContext,
     ) -> Result<()> {
-        if refs.uris.is_empty() && refs.ids.is_empty() {
+        if user.is_admin() || user.is_background() || (refs.uris.is_empty() && refs.ids.is_empty())
+        {
             return Ok(());
         }
-        // In `host` mode no write, an administrator's included, attaches a file
-        // of another blog.
-        if crate::tenant_scope::tenant().is_some() {
-            let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
-            if files
-                .iter()
-                .any(|f| !crate::tenant_scope::admits(f.tenant_id))
-            {
-                warn!(user_id = %user.id, "write refused: it attaches a file of another blog");
-                return Err(WriteDenied::Files.into());
-            }
-        }
-        if user.is_admin() || user.is_background() {
-            return Ok(());
-        }
-        let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
+        // A file of another blog is a file that does not exist here: it is
+        // neither refused nor attached (`sync_item_file_references` skips it),
+        // so a write answers the same whichever blog owns the file.
+        let files: Vec<ManagedFileRefs> = self
+            .managed_file_refs(&refs.uris, &refs.ids)
+            .await?
+            .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         let new: Vec<ManagedFileRefs> = files
             .into_iter()
             .filter(|f| item_id.is_none_or(|id| !f.item_ids.contains(&id)))

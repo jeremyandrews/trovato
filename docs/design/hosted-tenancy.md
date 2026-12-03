@@ -769,20 +769,27 @@ Re-verified against `main` first. The recheck matched the design for
   in `models/url_alias.rs` carries the request's blog in the statement that
   already ran (no statement added), a create stores it, and `pathauto`'s
   "is this alias taken" check looks at the blog's own aliases. Config
-  import's `ON CONFLICT` names the new key.
+  import's `ON CONFLICT` names the new key, and so do the two plugin seeds
+  (`trovato_media`, `trovato_blog`) that named the old one.
 - `redirect` (the `trovato_redirects` plugin): its migration `004` adds
   `tenant_id` (existing rows on the default tenant), deletes only the older
   of any two rows that already shared a source and language (the lookup
   never returned them: it takes the newest) and makes
-  `(tenant_id, source, language)` unique. `RedirectCache` is keyed
+  `(tenant_id, source, language)` unique (a constraint, so config import
+  re-keys a colliding row; a redirect written twice with one source and
+  language is refused now, where it was stored behind the newer one).
+  `RedirectCache` is keyed
   `(tenant_id, source, language)`; the 10,000 entry cap is still one cap
   for every blog.
 - Files: migration `20261223000002` adds `file_reference.tenant_id`
   (backfilled from the item). Reads, listings, counts, updates and deletes of
   `file_managed` filter by blog; a file of another blog is never servable,
-  not even to an administrator, and a write that names one (by path or by a
-  File field id) is refused, an administrator's included. The reference
-  insert also skips any file of another blog.
+  not even to an administrator. A write that names one (by path or by a
+  File field id) is not refused, since a refusal would tell the writer the
+  file exists: the reference insert skips it, as it skips a file that does
+  not exist, and the write's permission check treats it as absent. The
+  accessibility report and the menu list counts read the blog's own rows
+  only.
 - Menu links and tiles: reads and writes filter by blog; migration
   `20261223000003` makes the menu link key `(tenant_id, path, menu_name,
   stage_id)`; the config menu cache is keyed by blog.
