@@ -558,7 +558,7 @@ pointer and the revision.
 copy; so is one of two staged items sharing a logical item no Live row has,
 unless its id names that logical item (it is then the original). `plan_publish` reports it as `StagedCopy`, held whatever the resolution
 (Cancel cancels), and never moves it. The migration
-`20261223000102_retire_item_copies.sql` converts every existing copy into a
+`20261224000102_retire_item_copies.sql` converts every existing copy into a
 pending revision of its original through `stage_retire_item_copies(stage)`:
 the copy's content becomes a revision of the original on the copy's stage,
 based on what Live showed when the copy was made (the original's current
