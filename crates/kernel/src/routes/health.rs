@@ -362,7 +362,7 @@ impl WaitingServer {
     /// idle when the hand-over started, as with any server closing an idle
     /// connection.
     ///
-    /// Bounded: the waiting server's connections get [`HAND_OVER_BOUND`] to
+    /// Bounded: the waiting server's connections get 2 seconds to
     /// finish, after which whatever is left (a client holding a half-sent
     /// request, or one that never sends) is closed and the hand-over goes on,
     /// so it never hangs.
