@@ -839,44 +839,52 @@ fn a_publish_writes_one_record_with_each_items_live_revisions() {
 fn discarding_a_staged_item_removes_it_and_its_staged_references_only() {
     run_test(async {
         let app = shared_app().await;
-        let seed = seed(&app.db, "b429di").await;
-        let live_before: (i64, i64, i64) = live_counts(&app.db).await;
+        let seed = std::sync::Arc::new(seed(&app.db, "b429di").await);
+        let live_before = seeded_live_rows(&app.db, &seed).await;
+        let s = seed.clone();
+        let body = tokio::spawn(async move {
+            let seed = s;
 
-        let key = format!("item:{}", seed.new_item);
-        let preview = app
-            .stage()
-            .discard_preview(seed.stage, &key)
-            .await
-            .expect("preview");
-        assert_eq!(preview.items, vec![seed.new_item]);
-        assert_eq!(preview.aliases, vec![seed.new_alias]);
-        assert_eq!(preview.menu_links, vec![seed.new_link]);
+            let key = format!("item:{}", seed.new_item);
+            let preview = app
+                .stage()
+                .discard_preview(seed.stage, &key)
+                .await
+                .expect("preview");
+            assert_eq!(preview.items, vec![seed.new_item]);
+            assert_eq!(preview.aliases, vec![seed.new_alias]);
+            assert_eq!(preview.menu_links, vec![seed.new_link]);
 
-        let outcome = app
-            .stage()
-            .discard(seed.stage, &operator(), &key)
-            .await
-            .expect("discard");
-        assert_eq!(outcome.removed, preview);
+            let outcome = app
+                .stage()
+                .discard(seed.stage, &operator(), &key)
+                .await
+                .expect("discard");
+            assert_eq!(outcome.removed, preview);
 
-        assert_eq!(stage_of(&app.db, "item", seed.new_item).await, None);
-        assert_eq!(stage_of(&app.db, "url_alias", seed.new_alias).await, None);
-        assert_eq!(stage_of(&app.db, "menu_link", seed.new_link).await, None);
-        assert_eq!(live_counts(&app.db).await, live_before, "Live is unchanged");
+            assert_eq!(stage_of(&app.db, "item", seed.new_item).await, None);
+            assert_eq!(stage_of(&app.db, "url_alias", seed.new_alias).await, None);
+            assert_eq!(stage_of(&app.db, "menu_link", seed.new_link).await, None);
+            assert_eq!(
+                seeded_live_rows(&app.db, &seed).await,
+                live_before,
+                "Live is unchanged"
+            );
 
-        // The rest of the stage is untouched.
-        assert_eq!(
-            stage_of(&app.db, "item", seed.copy1).await,
-            Some(seed.stage)
-        );
-        let review = app
-            .stage()
-            .review(seed.stage, &operator(), &skip_default())
-            .await
-            .expect("review");
-        assert!(!review.items.iter().any(|i| i.id == seed.new_item));
-
-        cleanup(&app.db, &seed).await;
+            // The rest of the stage is untouched.
+            assert_eq!(
+                stage_of(&app.db, "item", seed.copy1).await,
+                Some(seed.stage)
+            );
+            let review = app
+                .stage()
+                .review(seed.stage, &operator(), &skip_default())
+                .await
+                .expect("review");
+            assert!(!review.items.iter().any(|i| i.id == seed.new_item));
+        })
+        .await;
+        cleanup_then_rethrow(&app.db, &seed, body).await;
     });
 }
 
@@ -886,65 +894,97 @@ fn discarding_a_staged_item_removes_it_and_its_staged_references_only() {
 fn discarding_a_staged_deletion_removes_only_the_deletion() {
     run_test(async {
         let app = shared_app().await;
-        let seed = seed(&app.db, "b429dd").await;
-        let live_before = live_counts(&app.db).await;
+        let seed = std::sync::Arc::new(seed(&app.db, "b429dd").await);
+        let live_before = seeded_live_rows(&app.db, &seed).await;
+        let s = seed.clone();
+        let body = tokio::spawn(async move {
+            let seed = s;
 
-        let key = format!("deletion:item:{}", seed.doomed);
-        let preview = app
-            .stage()
-            .discard_preview(seed.stage, &key)
-            .await
-            .expect("preview");
-        assert_eq!(preview.deletions, vec![key.clone()]);
-        assert!(preview.items.is_empty());
-
-        app.stage()
-            .discard(seed.stage, &operator(), &key)
-            .await
-            .expect("discard");
-
-        let recorded: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM stage_deletion WHERE stage_id = $1")
-                .bind(seed.stage)
-                .fetch_one(&app.db)
+            let key = format!("deletion:item:{}", seed.doomed);
+            let preview = app
+                .stage()
+                .discard_preview(seed.stage, &key)
                 .await
-                .unwrap();
-        assert_eq!(recorded, 0, "the deletion is gone");
-        assert_eq!(
-            stage_of(&app.db, "item", seed.doomed).await,
-            Some(LIVE_STAGE_ID)
-        );
-        assert_eq!(
-            stage_of(&app.db, "url_alias", seed.doomed_alias).await,
-            Some(LIVE_STAGE_ID)
-        );
-        assert_eq!(
-            stage_of(&app.db, "menu_link", seed.doomed_link).await,
-            Some(LIVE_STAGE_ID)
-        );
-        assert_eq!(live_counts(&app.db).await, live_before, "Live is unchanged");
+                .expect("preview");
+            assert_eq!(preview.deletions, vec![key.clone()]);
+            assert!(preview.items.is_empty());
 
-        cleanup(&app.db, &seed).await;
+            app.stage()
+                .discard(seed.stage, &operator(), &key)
+                .await
+                .expect("discard");
+
+            let recorded: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM stage_deletion WHERE stage_id = $1")
+                    .bind(seed.stage)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(recorded, 0, "the deletion is gone");
+            assert_eq!(
+                stage_of(&app.db, "item", seed.doomed).await,
+                Some(LIVE_STAGE_ID)
+            );
+            assert_eq!(
+                stage_of(&app.db, "url_alias", seed.doomed_alias).await,
+                Some(LIVE_STAGE_ID)
+            );
+            assert_eq!(
+                stage_of(&app.db, "menu_link", seed.doomed_link).await,
+                Some(LIVE_STAGE_ID)
+            );
+            assert_eq!(
+                seeded_live_rows(&app.db, &seed).await,
+                live_before,
+                "Live is unchanged"
+            );
+        })
+        .await;
+        cleanup_then_rethrow(&app.db, &seed, body).await;
     });
 }
 
-/// Live's item, alias and menu link counts.
-async fn live_counts(pool: &PgPool) -> (i64, i64, i64) {
-    let count = |table: &'static str| async move {
-        // `table` is one of three constant table names, never a value.
-        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {table} WHERE stage_id = $1"
-        )))
-        .bind(LIVE_STAGE_ID)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    };
-    (
-        count("item").await,
-        count("url_alias").await,
-        count("menu_link").await,
+/// The Live rows the seed made (its Live items, the deleted item's Live
+/// alias and menu link), by id, as text. Rows other tests write to Live at
+/// the same time are not read.
+async fn seeded_live_rows(pool: &PgPool, seed: &Seed) -> String {
+    let items: Vec<(Uuid, Uuid, i64, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT id, stage_id, changed, current_revision_id, title FROM item \
+         WHERE id = ANY($1) ORDER BY id",
     )
+    .bind(vec![seed.live1, seed.live2, seed.doomed])
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let aliases: Vec<(Uuid, Uuid, String, String)> =
+        sqlx::query_as("SELECT id, stage_id, alias, source FROM url_alias WHERE id = $1")
+            .bind(seed.doomed_alias)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let links: Vec<(Uuid, Uuid, String, Option<Uuid>)> =
+        sqlx::query_as("SELECT id, stage_id, path, parent_id FROM menu_link WHERE id = $1")
+            .bind(seed.doomed_link)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    format!("{items:?}\n{aliases:?}\n{links:?}")
+}
+
+/// Remove what the seed made whether or not the test body passed, then fail
+/// as the body failed, so a failing assertion leaves no rows behind.
+async fn cleanup_then_rethrow(
+    pool: &PgPool,
+    seed: &Seed,
+    body: Result<(), tokio::task::JoinError>,
+) {
+    cleanup(pool, seed).await;
+    if let Err(e) = body {
+        match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => panic!("test body did not finish: {e}"),
+        }
+    }
 }
 
 // =============================================================================
