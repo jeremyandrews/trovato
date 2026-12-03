@@ -1,25 +1,8 @@
-//! MCP tool implementations for Trovato CMS.
-//!
-//! Each submodule implements one or more MCP tools that are registered
-//! via the `#[tool_router]` macro on [`crate::server::TrovatoMcpServer`].
-
-pub mod categories;
-pub mod content_types;
-pub mod gather;
-pub mod items;
-pub mod search;
-pub mod stages;
+//! Helpers the resources share: JSON output, error mapping and the permission
+//! check against the session's user context.
 
 use rmcp::ErrorData as McpError;
-use trovato_kernel::pagination::{PageParams, Window};
 use trovato_kernel::tap::UserContext;
-
-/// Error substring used by `ItemService` for access denied.
-///
-/// **Coupling:** must match the `bail!("access denied")` string in
-/// `crates/kernel/src/content/item_service.rs`. The kernel routes
-/// (`routes/item.rs`) use the same pattern.
-pub const ACCESS_DENIED_MSG: &str = "access denied";
 
 /// Serialize a value to pretty-printed JSON, returning an MCP error on failure.
 pub fn to_json(value: &impl serde::Serialize) -> Result<String, McpError> {
@@ -27,23 +10,6 @@ pub fn to_json(value: &impl serde::Serialize) -> Result<String, McpError> {
         tracing::error!(error = %e, "JSON serialization failed");
         McpError::internal_error("serialization error".to_string(), None)
     })
-}
-
-/// The page a tool's `page`/`per_page` (or `limit`/`offset`) asks for, by
-/// the kernel's one rule ([`PageParams::window`]).
-pub fn window(
-    page: Option<u32>,
-    per_page: Option<u32>,
-    limit: Option<u32>,
-    offset: Option<u32>,
-) -> Window {
-    PageParams {
-        page: page.map(i64::from),
-        per_page: per_page.map(i64::from),
-        limit: limit.map(i64::from),
-        offset: offset.map(i64::from),
-    }
-    .window(20, 100)
 }
 
 /// Convert an anyhow error into an MCP internal error.
@@ -258,14 +224,5 @@ mod tests {
             err.message.contains("category_id"),
             "error should reference the parameter name"
         );
-    }
-
-    // =========================================================================
-    // ACCESS_DENIED_MSG constant
-    // =========================================================================
-
-    #[test]
-    fn access_denied_msg_matches_expected_value() {
-        assert_eq!(ACCESS_DENIED_MSG, "access denied");
     }
 }

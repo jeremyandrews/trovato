@@ -3810,7 +3810,7 @@ impl ItemService {
     /// `operation`, using one batched [`Self::field_access_decisions`] call for
     /// the item's type. Item-level access is the caller's responsibility (the
     /// seams below enforce it first).
-    async fn filter_item_fields(&self, item: &mut Item, user: &UserContext, operation: &str) {
+    pub async fn filter_item_fields(&self, item: &mut Item, user: &UserContext, operation: &str) {
         let field_names: Vec<String> = match item.fields.as_object() {
             Some(obj) if !obj.is_empty() => obj.keys().cloned().collect(),
             _ => return,

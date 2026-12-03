@@ -198,6 +198,12 @@ impl CronTasks {
             .context("failed to prune the system log")
     }
 
+    /// Prune the tool invocation record to its retention (site config,
+    /// default 90 days).
+    pub async fn cleanup_tool_invocations(&self) -> Result<u64> {
+        crate::tools::audit::prune(&self.pool).await
+    }
+
     /// Cleanup temporary files older than 6 hours.
     ///
     /// Temporary files (status=0) are uploaded but not yet attached

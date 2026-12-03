@@ -1,0 +1,58 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{#- The tool invocation record. `list` is its filter and page
+    (routes::admin_list): the user text filter and the tool, effect, channel
+    and outcome selects, newest first. -#}
+
+{% block page_title %}{{ t(s="Tool invocations") }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+</div>
+
+{% if entries %}
+<div class="admin-card">
+    {{ list::count(list=list) }}
+    <div class="table-scroll" role="region" aria-labelledby="tools-caption" tabindex="0">
+        <table class="table table--stack">
+            <caption id="tools-caption">{{ t(s="Tool invocations") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Time") }}</th>
+                    <th scope="col">{{ t(s="Tool") }}</th>
+                    <th scope="col">{{ t(s="Effect") }}</th>
+                    <th scope="col">{{ t(s="Channel") }}</th>
+                    <th scope="col">{{ t(s="User") }}</th>
+                    <th scope="col">{{ t(s="Credential") }}</th>
+                    <th scope="col">{{ t(s="Outcome") }}</th>
+                    <th scope="col">{{ t(s="Duration (ms)") }}</th>
+                    <th scope="col">{{ t(s="Input") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for entry in entries %}
+                <tr>
+                    <th scope="row">{{ admin_time(ts=entry.created, seconds=true) }}</th>
+                    <td>{{ entry.tool }}</td>
+                    <td>{{ entry.effect }}</td>
+                    <td>{{ entry.channel }}</td>
+                    <td>{% if entry.user_name %}{{ entry.user_name }}{% endif %}</td>
+                    <td>{{ entry.credential_kind }}</td>
+                    <td>{{ entry.outcome }}</td>
+                    <td>{{ entry.duration_ms }}</td>
+                    <td class="log-context">{{ entry.input | json_encode }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {{ list::pager(list=list, action="/admin/reports/tools", label=t(s="Pages of tool invocations")) }}
+</div>
+{% elif list.filtered %}
+{{ list::empty(message=t(s="No tool invocation matches this filter."), add_url="/admin/reports/tools", add_label=t(s="Clear filter")) }}
+{% else %}
+{{ list::empty(message=t(s="No tool has been invoked yet.")) }}
+{% endif %}
+{% endblock content %}

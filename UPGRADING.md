@@ -98,6 +98,44 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### MCP tools come from the kernel's tool registry: new names, strict input, structured results
+
+The ten content MCP tools are now registered kernel tools, run by the kernel's invoker,
+and `GET /api/v1/tools` serves the same registry. This affects every MCP client
+and any script that reads the MCP tool list. Run `tools/list` against your
+current server to see what you call today.
+
+- **Names changed.** `list_items` is `item_list`, `get_item` is `item_get`,
+  `create_item` is `item_create`, `update_item` is `item_update`, `delete_item`
+  is `item_delete`, `search` is `search_query`, `list_content_types` is
+  `content_type_list`, `list_categories` is `category_list`, `list_tags` is
+  `category_list_tags`, and `run_gather` is `gather_run`. Update any client
+  configuration or allow list that names a tool. The stage tools new in this
+  release are `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`.
+- **Input is validated against the full schema.** An unknown property, a wrong
+  type or a malformed UUID is refused, naming the offending value by JSON
+  Pointer (`/id`), before the tool runs. Optional parameters are published as a
+  type union with `null` (`["integer", "null"]`) rather than `nullable: true`.
+- **Results are structured.** A call answers with `structuredContent` (the
+  JSON the tool returns, described by the tool's `outputSchema`); the text block
+  carries the same JSON, compact rather than pretty printed. `item_delete`
+  answers `{"id": ..., "deleted": true}` instead of a sentence. Item content
+  fields are unchanged.
+- **Permissions are read on every call.** A role change takes effect on the next
+  call rather than at the next session, and a tool the caller may not call is
+  not listed. `item_get`, `item_update` and `item_delete` now take
+  `access content`, as the item JSON API does; `item_create` takes
+  `create content`.
+- **A new table, `tool_invocation`, records every call.** The migration adds the
+  table and nothing reads it in the previous release, so a rollback is safe.
+  Retention is the site config key `tools.audit_retention_days` (default 90);
+  cron prunes older rows. Reads by an interactive browser session are not
+  recorded; everything else is. `/admin/reports/tools` (`administer site`) lists
+  and filters the record.
+- **Calls are rate limited per user and surface**: 600 reads and 120 writes per
+  minute.
+
 ### Feeds that share an Atom path are all served; saving a second one is refused
 
 Two feed paths whose Atom sibling is the same (`/blog/feed` and

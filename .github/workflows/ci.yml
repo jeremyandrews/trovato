@@ -57,6 +57,24 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  tla:
+    name: TLA+ model check
+    runs-on: ubuntu-latest
+    # The specs under verification/tla/ (B405): cache generations across Redis
+    # restarts and failovers, and the edge cache purge drain. The script pins
+    # tla2tools.jar by version and SHA-256, checks the configuration each spec's
+    # code implements, and checks that each earlier design's configuration
+    # still fails, so the spec has not stopped seeing the bug it was written
+    # for. A few minutes of TLC on a four core runner.
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Model check
+        run: ./scripts/tla-check.sh
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
