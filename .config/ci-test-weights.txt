@@ -88,7 +88,7 @@ trovato-kernel::blog_listing_test 3.5
 trovato-kernel::book_tree_test 8.6
 trovato-kernel::breadcrumb_trail_test 4.2
 trovato-kernel::cache_metrics_test 5.1
-trovato-kernel::cache_test 4.8
+trovato-kernel::cache_test 15.6
 trovato-kernel::category_reference_import_test 1.7
 trovato-kernel::category_reference_test 5.2
 trovato-kernel::category_test 0.0
