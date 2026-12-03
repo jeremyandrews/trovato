@@ -47,7 +47,7 @@
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::HashMap;
-use tracing::{debug, info, warn};
+use tracing::debug;
 use uuid::Uuid;
 
 use crate::cache::CacheLayer;
@@ -510,44 +510,42 @@ impl StageService {
         Stage::list_all(&self.pool).await
     }
 
-    /// Check if a stage has any pending changes.
+    /// Check if a stage has any pending changes: anything a publish would
+    /// carry (an item, config, a URL alias, a menu link, or a deletion).
     pub async fn has_changes(&self, stage_id: Uuid) -> Result<bool> {
-        if stage_id == LIVE_STAGE_ID {
-            return Ok(false);
+        Ok(self
+            .stages_with_changes(&[stage_id])
+            .await?
+            .contains(&stage_id))
+    }
+
+    /// Which of `stage_ids` have pending changes, as [`Self::has_changes`]
+    /// says, in one query whatever the number of stages. Live never has.
+    pub async fn stages_with_changes(
+        &self,
+        stage_ids: &[Uuid],
+    ) -> Result<std::collections::HashSet<Uuid>> {
+        let ids: Vec<Uuid> = stage_ids
+            .iter()
+            .copied()
+            .filter(|id| *id != LIVE_STAGE_ID)
+            .collect();
+        if ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
         }
-
-        // Check for staged items
-        let item_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE stage_id = $1")
-            .bind(stage_id)
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count staged items")?;
-
-        if item_count > 0 {
-            return Ok(true);
-        }
-
-        // Check for staged config
-        let config_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM config_stage_association WHERE stage_id = $1")
-                .bind(stage_id)
-                .fetch_one(&self.pool)
-                .await
-                .context("failed to count staged config")?;
-
-        if config_count > 0 {
-            return Ok(true);
-        }
-
-        // Check for pending deletions
-        let deletion_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM stage_deletion WHERE stage_id = $1")
-                .bind(stage_id)
-                .fetch_one(&self.pool)
-                .await
-                .context("failed to count deletions")?;
-
-        Ok(deletion_count > 0)
+        let with: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.id FROM unnest($1::uuid[]) AS s(id) \
+             WHERE EXISTS (SELECT 1 FROM item WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM config_stage_association WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM url_alias WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM menu_link WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to find the stages with changes")?;
+        Ok(with.into_iter().collect())
     }
 
     /// Detect conflicts before publishing a stage.
@@ -578,6 +576,8 @@ impl StageService {
     ///
     /// If conflicts are detected and resolution is Cancel, the publish is aborted.
     /// Otherwise, entities are published according to the resolution strategy.
+    /// It runs as [`Self::publish_reviewed`] does, recorded in `stage_publish`
+    /// the same way, only without a fingerprint to check and with no user.
     pub async fn publish_with_resolution(
         &self,
         stage_id: Uuid,
@@ -587,22 +587,7 @@ impl StageService {
         // `host` mode it runs from the network host only, never from one
         // blog's host (hosted tenancy part 2: fail closed until publishing
         // is scoped per blog).
-        if crate::tenant_scope::on_blog_host() {
-            anyhow::bail!("stage publishing runs from the network host only");
-        }
-        let result = self.publish_resolved(stage_id, resolution.clone()).await?;
-        if result.success {
-            self.audit_publish(&result, &resolution, None, None).await;
-        }
-        Ok(result)
-    }
-
-    /// [`Self::publish_with_resolution`] without the audit row.
-    async fn publish_resolved(
-        &self,
-        stage_id: Uuid,
-        resolution: ConflictResolution,
-    ) -> Result<PublishResult> {
+        service::refuse_blog_host("publishing")?;
         if stage_id == LIVE_STAGE_ID {
             return Ok(PublishResult::failure(
                 stage_id,
@@ -610,82 +595,10 @@ impl StageService {
                 "Cannot publish 'live' stage to itself".to_string(),
             ));
         }
-        self.publish_to_target(stage_id, LIVE_STAGE_ID, resolution)
-            .await
-    }
-
-    /// Publish stage `source` onto stage `target` (Live, for a stage publish):
-    /// load the snapshot inside one transaction, with the rows the publish
-    /// writes locked, ask [`plan::plan_publish`] for the plan, and carry out
-    /// its steps in order. Nothing is written that the plan does not name.
-    async fn publish_to_target(
-        &self,
-        source: Uuid,
-        target: Uuid,
-        resolution: ConflictResolution,
-    ) -> Result<PublishResult> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("failed to start transaction")?;
-
-        let snapshot = execute::load_snapshot(&mut tx, source, target, true).await?;
-        let (conflicts, steps) = match plan::plan_publish(&snapshot, &resolution) {
-            plan::PublishPlan::Cancelled { conflicts } => {
-                tx.rollback()
-                    .await
-                    .context("failed to roll back a cancelled publish")?;
-                info!(
-                    stage_id = %source,
-                    conflict_count = %conflicts.len(),
-                    "publish cancelled on conflicts"
-                );
-                return Ok(PublishResult::cancelled(source, conflicts));
-            }
-            plan::PublishPlan::Writes { conflicts, steps } => (conflicts, steps),
-        };
-
-        info!(
-            stage_id = %source,
-            conflicts = %conflicts.len(),
-            steps = %steps.len(),
-            "starting stage publish"
-        );
-
-        let counts = match execute::execute_steps(&mut tx, &snapshot, source, target, &steps).await
-        {
-            Ok(counts) => counts,
-            Err((phase, e)) => {
-                warn!(error = %e, phase = %phase, "publish phase failed, rolling back");
-                tx.rollback()
-                    .await
-                    .context("failed to rollback after a publish phase failure")?;
-                return Ok(PublishResult::failure(source, phase, format!("{e:#}")));
-            }
-        };
-
-        tx.commit().await.context("failed to commit transaction")?;
-
-        info!(
-            stage_id = %source,
-            items_published = %counts.items_published,
-            items_deleted = %counts.items_deleted,
-            dependents_published = %counts.dependents_published,
-            conflicts = %conflicts.len(),
-            "stage publish completed"
-        );
-
-        self.after_publish_commit(source).await;
-
-        let mut result = PublishResult::success_with_conflicts(
-            source,
-            counts.items_published,
-            counts.items_deleted,
-            conflicts,
-        );
-        result.dependents_published = counts.dependents_published;
-        Ok(result)
+        Ok(self
+            .run_publish(stage_id, &resolution, None, None)
+            .await?
+            .result)
     }
 }
 

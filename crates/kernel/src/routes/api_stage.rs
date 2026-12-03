@@ -18,12 +18,10 @@ use uuid::Uuid;
 
 use super::api::{ApiRoutes, doc};
 use super::helpers::{require_csrf_header, require_permission_json, user_context_for};
+use crate::content::PUBLISH_STAGES;
 use crate::error::AppError;
 use crate::stage::review::{StageRequestError, StaleReview, resolution_from};
 use crate::state::AppState;
-
-/// The permission that reviews, publishes and discards.
-const PUBLISH_STAGES: &str = "publish stages";
 
 /// The stage JSON API, under `/api/v1`.
 pub fn api() -> ApiRoutes {
@@ -50,7 +48,7 @@ pub fn api() -> ApiRoutes {
             "/stages/{id}/publish",
             publish_stage,
             doc("Publish the stage exactly as reviewed (`publish stages`; `X-CSRF-Token`). Body: `{fingerprint, overwrite: [..], cancel_on_conflict}`. 409 with the fresh `review` when the stage or Live changed since")
-                .describe("The resolution must be the one the review was asked for: the fingerprint covers the plan for it."),
+                .describe("Ask for the plan the review was asked for: the fingerprint covers the plan, so an `overwrite` or `cancel_on_conflict` that changes it does not match, while a key that names no conflict changes nothing."),
         )
         .post(
             "/stages/{id}/discard",
@@ -102,20 +100,21 @@ async fn list_stages(State(state): State<AppState>, session: Session) -> Respons
         Ok(stages) => stages,
         Err(e) => return answer_error(e),
     };
-    let mut out = Vec::with_capacity(stages.len());
-    for stage in stages {
-        let has_changes = match state.stage().has_changes(stage.id).await {
-            Ok(has) => has,
-            Err(e) => return answer_error(e),
-        };
-        out.push(StageSummary {
+    let ids: Vec<Uuid> = stages.iter().map(|s| s.id).collect();
+    let with_changes = match state.stage().stages_with_changes(&ids).await {
+        Ok(with) => with,
+        Err(e) => return answer_error(e),
+    };
+    let out: Vec<StageSummary> = stages
+        .into_iter()
+        .map(|stage| StageSummary {
             id: stage.id,
             is_live: stage.id == crate::models::stage::LIVE_STAGE_ID,
+            has_changes: with_changes.contains(&stage.id),
             machine_name: stage.machine_name,
             label: stage.label,
-            has_changes,
-        });
-    }
+        })
+        .collect();
     Json(out).into_response()
 }
 

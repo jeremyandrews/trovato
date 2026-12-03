@@ -332,8 +332,9 @@ looked at: between reading the conflicts and publishing, the stage or Live
 could change and the publish would carry the change through unseen.
 
 **Review.** `StageService::review(stage, viewer, &resolution) -> StageReview`
-loads the snapshot without locks, in a read only transaction, the way
-`detect_conflicts` does, asks `plan_publish` for the plan under the given
+loads the snapshot without locks, the way `detect_conflicts` does, in one
+read only repeatable read transaction, so every row it shows is from the same
+moment, asks `plan_publish` for the plan under the given
 resolution, and describes it (`stage/review.rs`, all of it serde):
 
 - changes grouped by kind: items (`new`, `changed` or `deleted`, with title,
@@ -356,23 +357,36 @@ Every entry carries a `key` (`item:{id}`, `url_alias:{id}`,
 `menu_link:{id}`, `deletion:{type}:{id}`), the key discard takes.
 
 **Fingerprint.** SHA-256, hex, of the canonical JSON (object keys sorted) of
-three things: the snapshot with every collection sorted, the plan for the
-resolution reviewed, and the current revision id of every item the snapshot
-names. The snapshot is sorted before it is planned, so the same rows give the
-same plan and the same fingerprint whether they were read locked or not. The
-revisions are there because a staged copy edited again keeps its `created`,
-which is all the snapshot holds of it.
+four things: the snapshot with every collection sorted, the plan for the
+resolution reviewed, the current revision id of every item the snapshot
+names, and each staged menu link's title, menu, weight and hidden flag. The
+snapshot is sorted before it is planned, so the same rows give the same plan
+and the same fingerprint whether they were read locked or not. The revisions
+are there because a staged copy edited again keeps its `created`, which is
+all the snapshot holds of it; the menu link fields because the snapshot holds
+only a link's path and parent, and the rest reaches Live as it is when the
+link moves.
 
 **Publish what was reviewed.**
 `StageService::publish_reviewed(stage, user, &resolution, fingerprint)` loads
 the locked snapshot inside the publish transaction, plans it and recomputes
 the fingerprint. A mismatch returns a `StaleReview` error carrying a fresh
-review and writes nothing; otherwise the steps run exactly as every publish
-runs them (`execute.rs`, unchanged), and the outcome (`PublishOutcome`) holds
-the record id, the fingerprint, the `PublishResult` (now serde) and each item
-changed. The resolution must be the one the review was asked for: the
-fingerprint covers the plan for it, so a review without an Overwrite and a
-publish with one do not match.
+review (built after the transaction rolls back, so no lock waits on it) and
+writes nothing; otherwise the steps run exactly as every publish runs them
+(`execute.rs`), and the outcome (`PublishOutcome`) holds the record id, the
+fingerprint, the `PublishResult` (now serde) and each item changed. The
+publish must ask for the plan the review was asked for: the fingerprint covers
+the plan, not the words of the request, so a review without an Overwrite and
+a publish with one that changes the plan do not match, while an `overwrite`
+key that names no conflict changes nothing.
+
+`publish_with_resolution` (and `publish`) run the same code without a
+fingerprint to check. The loader holds a `FOR SHARE` lock on the Live copy of
+every staged item until the commit, so a Live edit cannot land between the
+plan and the commit: one in flight is waited for, then read, and for a
+reviewed publish makes the fingerprint stale. A phase that fails rolls back
+and says which phase failed; the database's own error stays in the server
+log, since the result may go to a remote caller.
 
 **Skip by default.** Wherever a resolution names some conflicts, an unnamed
 conflict is Skip (`ConflictResolution::resolution_for`). The surfaces build
@@ -381,13 +395,14 @@ for every other conflict) or `cancel_on_conflict` (Cancel). So nothing on
 Live is overwritten without someone naming it. `plan_publish` itself did not
 change.
 
-**Publish record.** Each publish that writes adds one `stage_publish` row in
-the same transaction: id, stage id and label, the user (none for the command
+**Publish record.** Each publish that writes, through any entry point, adds
+one `stage_publish` row in the same transaction: id, stage id and label, the user (none for the command
 line), started and finished times, fingerprint, the resolution, the plan,
 the counts (published, deleted, dependents, conflicts, skipped) and, per item
 moved or deleted, Live's revision before and after. The row has no foreign
 keys, so it outlives the stage and the user. `StageService::publishes(stage)`
-and `publish_record(id)` read them. The audit row of a publish now also
+lists them without their plan and items; `publish_record(id)` reads one
+whole. `trovato stage publishes` takes a deleted stage's UUID. The audit row of a publish now also
 records the dependents, conflicts and skipped counts and the record id.
 
 **Discard.** `StageService::discard(stage, user, key)` removes one entry from
@@ -395,7 +410,18 @@ the stage and never touches Live: a staged item with the stage's aliases and
 menu links pointing at it, a staged alias (by row id, or every staged alias
 of a path), a staged menu link, or a deletion record (Live keeps the item,
 which it never lost). It is audited. `discard_preview` returns the same set
-without removing it, for a confirm step.
+without removing it, for a confirm step. Deleting a menu link hands its
+children to its own parent, so a staged menu link with a child that is not on
+the stage (on Live, or another stage) is refused rather than changing that
+child.
+
+**A blog's host.** Review, publish and discard are refused on a blog's own
+host in `host` mode, as every stage write is: a stage holds every blog's
+content.
+
+**Has changes.** A stage has changes when it holds anything a publish would
+carry: an item, config, a URL alias, a menu link or a deletion. The stage
+lists ask for every stage in one query (`stages_with_changes`).
 
 **Permission.** `publish stages` covers review, publish and discard. A
 migration grants it to every role holding `administer site`. Listing stages

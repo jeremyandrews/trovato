@@ -2183,10 +2183,13 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
 
     match action {
         StageAction::List => {
-            for stage in stages.list_stages().await? {
+            let list = stages.list_stages().await?;
+            let ids: Vec<Uuid> = list.iter().map(|s| s.id).collect();
+            let with_changes = stages.stages_with_changes(&ids).await?;
+            for stage in list {
                 let pending = if stage.id == models::stage::LIVE_STAGE_ID {
                     "live"
-                } else if stages.has_changes(stage.id).await? {
+                } else if with_changes.contains(&stage.id) {
                     "has changes"
                 } else {
                     "no changes"
@@ -2280,16 +2283,25 @@ async fn run_stage_command(action: StageAction) -> Result<()> {
             );
         }
         StageAction::Publishes { stage, id } => {
-            let stage = stages.require_stage(&stage).await?;
+            // A record outlives its stage: a deleted stage is still named by
+            // its UUID.
+            let stage_id = match stages.find_stage(&stage).await? {
+                Some(found) => found.id,
+                None => Uuid::parse_str(&stage).map_err(|_| {
+                    crate::stage::review::StageRequestError::NotFound(format!(
+                        "no stage '{stage}' (a deleted stage's records are read by its UUID)"
+                    ))
+                })?,
+            };
             if let Some(id) = id {
                 let record = stages
                     .publish_record(id)
                     .await?
-                    .filter(|r| r.stage_id == stage.id)
+                    .filter(|r| r.stage_id == stage_id)
                     .with_context(|| format!("no publish record {id} of this stage"))?;
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {
-                for r in stages.publishes(stage.id).await? {
+                for r in stages.publishes(stage_id).await? {
                     println!(
                         "{}  started {}  {} published, {} deleted, {} dependents, {} conflicts ({} skipped)",
                         r.id,
