@@ -9,12 +9,14 @@
 //! Its filter passes the event to the listener only while a request profile is
 //! in scope on the current task. sqlx builds the event when `log` or `tracing`
 //! says the level is enabled, and with per-layer filters the registry says yes
-//! once any filter is interested, even if that filter then declines. Under the
-//! default `RUST_LOG` (`tower_http=debug`) sqlx already builds it on `main`;
-//! under a filter with no DEBUG directive this layer's DEBUG hint makes sqlx
-//! build it for every statement (the first four words and a copy of the SQL),
-//! and the event is dropped outside a request. See "2. Per-request counters"
-//! in `docs/design/tracing-and-performance-tests.md`.
+//! once any filter is interested, even if that filter then declines. The
+//! default `RUST_LOG` (`info,sqlx=warn`) has no DEBUG directive, so it is this
+//! layer's DEBUG hint that makes sqlx build it for every statement (the first
+//! four words and a copy of the SQL), and the event is dropped outside a
+//! request; every statement in a request is counted. Under a filter with a
+//! DEBUG directive (`tower_http=debug`, the default before B428) sqlx builds it
+//! anyway. See "2. Per-request counters" in
+//! `docs/design/tracing-and-performance-tests.md`.
 
 use std::time::Duration;
 

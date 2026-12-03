@@ -24,7 +24,7 @@ pub use profile::{RequestProfile, RequestProfileSnapshot};
 pub const TARGET: &str = "gander";
 
 /// The log filter when `RUST_LOG` is not set.
-pub const DEFAULT_LOG_FILTER: &str = "info,tower_http=debug,sqlx=warn";
+pub const DEFAULT_LOG_FILTER: &str = "info,sqlx=warn";
 
 /// The server's `tracing` subscriber: the `fmt` log under `filter`, the query
 /// listener, the site log (`log`, at `INFO` and above), and, when `export`
@@ -153,9 +153,10 @@ pub fn method_label(method: &axum::http::Method) -> &'static str {
 /// The span `TraceLayer` makes for each request: the method and the matched
 /// route template, never the URI.
 ///
-/// `TraceLayer::new_for_http()` records `uri=` with its query string, and the
-/// default `RUST_LOG` prints that span on every log line inside a request, so
-/// a search term, a reset token or an email in a URL reached the log.
+/// `TraceLayer::new_for_http()` records `uri=` with its query string, and
+/// `RUST_LOG=tower_http=debug` (the default before B428) prints that span on
+/// every log line inside a request, so a search term, a reset token or an
+/// email in a URL reached the log.
 pub fn http_trace_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
     let route = request
         .extensions()
@@ -164,7 +165,7 @@ pub fn http_trace_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
             m.as_str()
         });
     // The target `tower_http` uses for its own span, so `RUST_LOG=tower_http=debug`
-    // (the default) keeps showing it exactly where it did.
+    // keeps showing it exactly where it did.
     tracing::debug_span!(
         target: "tower_http::trace::make_span",
         "request",
