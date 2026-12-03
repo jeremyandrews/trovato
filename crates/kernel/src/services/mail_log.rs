@@ -344,7 +344,10 @@ pub async fn record_feedback(
     let mut tx = pool.begin().await?;
 
     // Only a row that was sent to this address: a Message-ID from another
-    // install sharing the sending domain names someone else's row.
+    // install sharing the sending domain names someone else's row. A row
+    // still `sending` counts: the provider can report on a message between
+    // accepting it and the worker writing `sent`, and the worker's update
+    // only moves a row that is still `sending`, so the report stands.
     let outbox_id = match outbox_id {
         Some(id) => match feedback {
             Feedback::HardBounce | Feedback::Dropped { .. } => {
@@ -357,8 +360,8 @@ pub async fn record_feedback(
                     "UPDATE mail_outbox SET \
                          bounced_at = CASE WHEN $4 THEN now() END, \
                          status = 'failed', finished_at = COALESCE(finished_at, now()), \
-                         last_error = $3 \
-                     WHERE id = $1 AND lower(recipient) = $2 AND status IN ('sent', 'failed') \
+                         last_error = $3, locked_until = NULL \
+                     WHERE id = $1 AND lower(recipient) = $2 AND status IN ('sending', 'sent', 'failed') \
                      AND bounced_at IS NULL \
                      RETURNING id",
                 )
@@ -372,7 +375,8 @@ pub async fn record_feedback(
             Feedback::Complaint => {
                 sqlx::query_scalar::<_, i64>(
                     "UPDATE mail_outbox SET complained_at = COALESCE(complained_at, now()) \
-                     WHERE id = $1 AND lower(recipient) = $2 AND status = 'sent' RETURNING id",
+                     WHERE id = $1 AND lower(recipient) = $2 AND status IN ('sending', 'sent') \
+                     RETURNING id",
                 )
                 .bind(id)
                 .bind(&address)

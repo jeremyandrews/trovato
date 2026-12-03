@@ -1149,3 +1149,157 @@ fn a_message_the_provider_dropped_is_failed_not_sent() {
         );
     });
 }
+
+/// The provider can report on a message between accepting it and the worker
+/// writing `sent`. The report lands on the row the worker still holds as
+/// `sending`, and the worker's own update, which only moves a `sending` row,
+/// leaves it standing.
+#[test]
+fn a_report_that_beats_the_workers_sent_update_stands() {
+    run_test(async {
+        let app = app();
+        // What the worker writes once the transport accepted the message.
+        let worker_marks_sent = |id: i64| {
+            let pool = app.db.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE mail_outbox SET status = 'sent', sent_at = now(), \
+                     finished_at = now(), locked_until = NULL, last_error = NULL \
+                     WHERE id = $1 AND locked_by = 'bg18-race' AND status = 'sending'",
+                )
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap()
+                .rows_affected()
+            }
+        };
+        let in_flight = |to: String| async move {
+            let id = queue(app, NewMail::notification("test", &to, "Race", "Hello")).await;
+            sqlx::query(
+                "UPDATE mail_outbox SET status = 'sending', locked_by = 'bg18-race', \
+                 locked_until = now() + interval '10 minutes', attempts = 1 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            id
+        };
+
+        // A hard bounce.
+        let to = address("race-bounce");
+        clean_up(&app.db, &to);
+        let id = in_flight(to.clone()).await;
+        assert_eq!(
+            post_webhook(app, &hard_bounce(&to, id)).await,
+            StatusCode::OK
+        );
+        assert_eq!(worker_marks_sent(id).await, 0);
+        let (status, _, error) = row(&app.db, id).await;
+        assert_eq!(status, "failed");
+        assert!(error.unwrap_or_default().starts_with("hard bounce:"));
+
+        // A message the provider dropped for a reason of its own, which
+        // suppresses nothing: the row is the only record of it.
+        let to = address("race-dropped");
+        clean_up(&app.db, &to);
+        let id = in_flight(to.clone()).await;
+        let dropped = mailgun_event(serde_json::json!({
+            "event": "failed",
+            "severity": "permanent",
+            "reason": "espblock",
+            "recipient": to,
+            "message": {"headers": {"message-id": format!("outbox-{id}@bg18-admin.example.test")}},
+        }));
+        assert_eq!(post_webhook(app, &dropped).await, StatusCode::OK);
+        assert_eq!(worker_marks_sent(id).await, 0);
+        assert_eq!(row(&app.db, id).await.0, "failed");
+
+        // A complaint stamps the row and leaves it to be marked sent.
+        let to = address("race-complaint");
+        clean_up(&app.db, &to);
+        let id = in_flight(to.clone()).await;
+        assert_eq!(post_webhook(app, &complaint(&to, id)).await, StatusCode::OK);
+        assert_eq!(worker_marks_sent(id).await, 1);
+        assert_eq!(row(&app.db, id).await.0, "sent");
+        let complained: bool =
+            sqlx::query_scalar("SELECT complained_at IS NOT NULL FROM mail_outbox WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(complained, "the complaint on a sending row was lost");
+    });
+}
+
+/// An event is acknowledged only once it is recorded. A token another
+/// request took and has not settled (one still recording, or a process that
+/// died after taking it) gets 503, so the provider retries; once that entry
+/// expires the retry is recorded, and after that a replay is acknowledged.
+#[test]
+fn an_event_is_acknowledged_only_once_recorded() {
+    run_test(async {
+        use trovato_kernel::redis_conn::BoundedRedis;
+
+        let app = app();
+        let to = address("pending");
+        clean_up(&app.db, &to);
+        let id = sent_to(app, &to).await;
+        let event = hard_bounce(&to, id);
+        let key = format!(
+            "mail_webhook:token:{}",
+            event["signature"]["token"].as_str().unwrap()
+        );
+        let mut conn = app.state.redis().bounded_connection().await.unwrap();
+        // Taken by a request that died before it recorded anything.
+        redis::cmd("SET")
+            .arg(&key)
+            .arg("pending")
+            .arg("EX")
+            .arg(60)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            post_webhook(app, &event).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(row(&app.db, id).await.0, "sent");
+        assert_eq!(suppression(&app.db, &to).await, None);
+
+        // The pending entry expires; the retry is recorded.
+        redis::cmd("DEL")
+            .arg(&key)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(post_webhook(app, &event).await, StatusCode::OK);
+        assert_eq!(row(&app.db, id).await.0, "failed");
+        let held: Option<String> = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(held.as_deref(), Some("done"));
+        assert_eq!(post_webhook(app, &event).await, StatusCode::OK);
+    });
+}
+
+/// A page number past any listing's end, up to the largest integer, is an
+/// empty page, not an error.
+#[test]
+fn a_huge_page_number_is_an_empty_page() {
+    run_test(async {
+        let app = app();
+        let cookies = admin(app).await;
+        for path in [
+            "/admin/reports/mail",
+            "/admin/reports/mail/suppressions",
+            "/admin/mail",
+        ] {
+            let (status, _) = get(app, &format!("{path}?page={}", i64::MAX), &cookies).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
+    });
+}

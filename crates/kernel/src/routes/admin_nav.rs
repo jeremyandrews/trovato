@@ -894,7 +894,7 @@ pub const LINKS: &[Link] = &[
             "Blog mail",
             "/admin/mail",
             Permission("view own blog mail"),
-            "The mail this blog sent, and whether each message arrived.",
+            "The mail this blog sent: whether each message was sent, bounced or stopped.",
         )
     },
 ];

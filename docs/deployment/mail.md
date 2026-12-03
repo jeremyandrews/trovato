@@ -136,15 +136,16 @@ Every request must carry Mailgun's signature: the hex HMAC-SHA256 of its
 `timestamp` and `token` under the signing key, compared in constant time. A
 timestamp more than five minutes from the server's clock is refused, so keep
 the servers on NTP. A token is remembered in Redis for fifteen minutes, and a
-second request with it changes nothing.
+second request with it changes nothing once the first is recorded; while
+the first is still being recorded the second gets 503 and Mailgun retries.
 
 | Answer | Meaning | Mailgun |
 |---|---|---|
-| 200 | recorded, ignored (another event type), or already seen | done |
+| 200 | recorded, ignored (another event type), or already recorded | done |
 | 401 | bad signature, or a timestamp outside five minutes | retries; check the key and the clock |
 | 404 | no `MAIL_WEBHOOK_SIGNING_KEY`, or no mail configured | retries |
 | 406 | not a Mailgun event, or no usable recipient | does not retry |
-| 503 | Redis or the database failed | retries |
+| 503 | Redis or the database failed, or the same event is still being recorded | retries |
 
 The webhook has its own rate limit bucket, `mail_webhook`, 600 requests a
 minute per client IP (`TROVATO_RATE_LIMIT_MAIL_WEBHOOK` changes it), so a

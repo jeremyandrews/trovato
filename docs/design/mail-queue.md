@@ -374,13 +374,24 @@ with serde, so a malformed request is a 406 (Mailgun does not retry it) rather
 than an extractor's 415 or 422. The order of checks is: key configured (else
 404), payload readable (else 406), token length and signature (`Mac::verify_slice`,
 constant time; else 401), timestamp within 300 s (else 401), then the replay
-check (`SET mail_webhook:token:<token> 1 NX EX 900`). A token seen before
-answers 200 and does nothing, so Mailgun stops retrying an event whose first
-answer was lost. If recording fails the token is deleted again and the answer
-is 503, so the retry is taken. Not confirmed: whether Mailgun signs a retry afresh. If a retry carries
+check: the token is taken as `pending` (`SET mail_webhook:token:<token>
+pending NX EX 60`) and becomes `done` (`EX 900`) only once the record is
+committed. A token already `done` answers 200 and does nothing, so Mailgun
+stops retrying an event whose first answer was lost; a token still `pending`
+(another request is recording it, or a process died doing so) answers 503, so
+an event is never acknowledged before it is recorded, and once the pending
+entry expires the retry is taken. If recording fails the token is deleted
+again and the answer is 503, so the retry is taken. Recording an event twice
+changes nothing more. A row the worker still holds as `sending` takes the
+report too: the provider can report between accepting a message and the
+worker writing `sent`, and the worker only moves a row still `sending`. The
+signature must be 64 hex characters and the timestamp at most 20 before
+anything is decoded or hashed. Not confirmed: whether Mailgun signs a retry afresh. If a retry carries
 the first attempt's timestamp, a retry after a 503 (the first comes about ten
-minutes later) is refused as stale and that one bounce is not recorded. Nothing
-is lost: the address is still mailed, bounces again and is recorded then. The key lives on `MailConfig` as a
+minutes later) is refused as stale and that event is not recorded: the
+message keeps reading `sent`, and nothing goes back for it. A bounced address
+is suppressed only when a later message to it bounces and is reported; a lost
+complaint stays lost unless the recipient complains again. The key lives on `MailConfig` as a
 `WebhookKey`, whose `Debug` prints no secret, and is read through the email
 service: no mail configured means no webhook.
 

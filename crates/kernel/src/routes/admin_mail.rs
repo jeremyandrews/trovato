@@ -456,7 +456,6 @@ async fn message_detail(
 
     let mut context = tera::Context::new();
     context.insert("state", &status_view(&message.row.status));
-    context.insert("kind_label", kind_label(&message.row.kind));
     context.insert("message", &message);
     context.insert("message_id", &message_id);
     context.insert("actions", &actions);

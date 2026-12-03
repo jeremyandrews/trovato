@@ -587,7 +587,7 @@ impl MailWorker {
                 if done.rows_affected() == 0 {
                     warn!(
                         id = row.id,
-                        "mail sent after its claim passed to another worker"
+                        "mail sent, but the row was no longer this worker's to mark: its claim passed on, or the provider already reported on it"
                     );
                 }
                 debug!(id = row.id, "mail sent");
