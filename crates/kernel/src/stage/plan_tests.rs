@@ -140,21 +140,30 @@ fn an_item_changed_on_live_after_staging_is_live_modified() {
     let PublishPlan::Cancelled { conflicts } = plan else {
         panic!("Cancel with a conflict should cancel");
     };
-    assert_eq!(conflicts.len(), 1);
-    assert_eq!(conflicts[0].entity_type, ITEM);
-    assert_eq!(conflicts[0].entity_id, copy.to_string());
-    assert_eq!(
-        conflicts[0].conflict_type,
-        ConflictType::LiveModified {
-            staged_at: 10,
-            live_changed: 20
-        }
+    // A copy is also refused outright (B441): it is never moved to Live.
+    let refused = ConflictType::StagedCopy { live_item: live };
+    assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+    assert!(
+        conflicts
+            .iter()
+            .all(|c| c.entity_type == ITEM && c.entity_id == copy.to_string())
     );
+    let kinds: Vec<&ConflictType> = conflicts.iter().map(|c| &c.conflict_type).collect();
+    assert!(kinds.contains(&&ConflictType::LiveModified {
+        staged_at: 10,
+        live_changed: 20
+    }));
+    assert!(kinds.contains(&&refused));
 
-    // A Live copy changed before the stage copy was made is no conflict.
+    // A Live copy changed before the stage copy was made is not live
+    // modified; the copy is still refused.
     let mut earlier = snapshot.clone();
     earlier.live.items[0].changed = 9;
-    assert!(detect_conflicts(&earlier).is_empty());
+    let left: Vec<ConflictType> = detect_conflicts(&earlier)
+        .into_iter()
+        .map(|c| c.conflict_type)
+        .collect();
+    assert_eq!(left, vec![refused]);
 }
 
 #[test]
@@ -1364,9 +1373,10 @@ proptest! {
         prop_assert!(new.is_empty(), "dangling after publish: {new:?}");
     }
 
-    /// After any plan no item id is on Live twice, and no logical item gains
-    /// a second Live row: a stage's change to a Live item publishes as a
-    /// revision of it, and a copy is never moved beside its original.
+    /// After any plan no item id is on Live twice, and no logical item on
+    /// Live gains a second Live row: a stage's change to a Live item
+    /// publishes as a revision of it, and a copy is never moved beside its
+    /// original. (A group with no Live row has no Live item to duplicate.)
     #[test]
     fn no_item_or_logical_item_is_on_live_twice_after_a_plan(raw in raw(), resolution in resolution()) {
         let s = build(&raw);
@@ -1390,7 +1400,8 @@ proptest! {
         }
         let ids: BTreeSet<Uuid> = rows.iter().map(|(i, _)| *i).collect();
         prop_assert_eq!(ids.len(), rows.len(), "an item on Live twice: {:?}", rows);
-        let after = doubled(&rows);
+        let on_live: BTreeSet<Uuid> = s.live.items.iter().map(|l| l.group).collect();
+        let after: BTreeSet<Uuid> = doubled(&rows).intersection(&on_live).copied().collect();
         prop_assert!(after.is_subset(&before), "a logical item gained a Live row: {:?}", after.difference(&before).collect::<Vec<_>>());
     }
 

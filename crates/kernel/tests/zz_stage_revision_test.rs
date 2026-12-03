@@ -620,6 +620,7 @@ fn the_admin_content_list_in_the_stage_shows_its_version() {
 fn publishing_makes_the_stage_revision_current_on_the_same_item() {
     run_test(async {
         let app = shared_app().await;
+        common::ensure_translation_table(app);
         let s = stage(app, "b441p").await;
         let (user, _) = admin(app, "b441p").await;
         let marker = unique();
@@ -698,6 +699,16 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
                 .execute(&pool)
                 .await;
         });
+        // The item's body references the file, as an uploaded image does, so
+        // every save (and the publish) keeps the reference.
+        sqlx::query("UPDATE item SET fields = $1 WHERE id = $2")
+            .bind(serde_json::json!({
+                "field_body": {"value": format!("<img src=\"/files/b441/{marker}.txt\">")}
+            }))
+            .bind(item.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO file_reference (file_id, item_id) VALUES ($1, $2)")
             .bind(file)
             .bind(item.id)
@@ -999,6 +1010,34 @@ fn discarding_the_stage_revision_removes_it_and_leaves_live() {
             "the revision is gone"
         );
         assert_eq!(live_row(&app.db, item.id).await, live, "Live is unchanged");
+    });
+}
+
+/// A stage holding a pending revision is not deleted: its pointer would go
+/// with it, and the edit with no word.
+#[test]
+fn a_stage_with_a_pending_revision_is_not_deleted() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = stage(app, "b441x").await;
+        let (user, _) = admin(app, "b441x").await;
+        let item = page(app, LIVE_STAGE_ID, user, "b441 keep stage").await;
+        app.state
+            .items()
+            .update_in_stage(item.id, retitle("b441 keep stage staged"), s, &editor(user))
+            .await
+            .unwrap();
+
+        let err = app
+            .stage()
+            .delete_stage(s)
+            .await
+            .expect_err("a stage with an unpublished edit is refused");
+        assert!(
+            format!("{err:#}").contains("1 item revision"),
+            "the refusal names the revision: {err:#}"
+        );
+        assert!(pointer(&app.db, s, item.id).await.is_some());
     });
 }
 

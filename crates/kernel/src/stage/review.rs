@@ -1784,16 +1784,19 @@ pub fn render_text(review: &StageReview) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::stage::plan::{LiveItem, LiveState, StagedItem, plan_publish};
+    use crate::stage::plan::{LiveCurrent, LiveItem, LiveState, PendingRevision, plan_publish};
 
+    /// A stage revision of Live item 1, whose Live current revision moved
+    /// on after the stage first edited it: live modified.
     fn snapshot() -> PublishSnapshot {
-        let staged = Uuid::from_u128(10);
         let live = Uuid::from_u128(1);
         PublishSnapshot {
             stage_id: Uuid::from_u128(99),
-            items: vec![StagedItem {
-                id: staged,
+            revisions: vec![PendingRevision {
+                item: live,
                 group: live,
+                revision: Uuid::from_u128(10),
+                base: Some(Uuid::from_u128(20)),
                 staged_at: 100,
                 title: "Page".into(),
             }],
@@ -1803,6 +1806,10 @@ mod tests {
                     group: live,
                     changed: 200,
                     title: "Page".into(),
+                }],
+                current: vec![LiveCurrent {
+                    item: live,
+                    revision: Some(Uuid::from_u128(21)),
                 }],
                 ..LiveState::default()
             },
@@ -1815,7 +1822,7 @@ mod tests {
         let s = snapshot();
         let skip = plan_publish(&s, &resolution_from(&[], false));
         assert!(skip.steps().is_empty(), "{skip:?}");
-        let key = format!("item:{}", Uuid::from_u128(10));
+        let key = format!("item:{}", Uuid::from_u128(1));
         let overwrite = plan_publish(&s, &resolution_from(&[key], false));
         assert_eq!(overwrite.steps().len(), 1);
         assert!(matches!(
@@ -1843,7 +1850,7 @@ mod tests {
             fingerprint(&a, &plan_publish(&a, &r), &none),
             fingerprint(&b, &plan_publish(&b, &r), &none)
         );
-        let o = resolution_from(&[format!("item:{}", Uuid::from_u128(10))], false);
+        let o = resolution_from(&[format!("item:{}", Uuid::from_u128(1))], false);
         assert_ne!(
             fingerprint(&a, &plan_publish(&a, &r), &none),
             fingerprint(&a, &plan_publish(&a, &o), &none)

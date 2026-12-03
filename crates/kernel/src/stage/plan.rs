@@ -709,7 +709,8 @@ fn revision_cross_stage(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Ve
         .revisions
         .iter()
         .filter_map(|r| {
-            let other_stages = index.other_stages_touching(&OtherTouch::ItemGroup { group: r.group });
+            let other_stages =
+                index.other_stages_touching(&OtherTouch::ItemGroup { group: r.group });
             (!other_stages.is_empty()).then(|| item_conflict(r.item, &r.title, other_stages))
         })
         .collect()

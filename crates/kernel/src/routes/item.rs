@@ -2050,13 +2050,7 @@ async fn update_item(
     let moves = input.stage_id.is_some();
     match state
         .items()
-        .update_moderated_in(
-            id,
-            input,
-            request.moderation_state.as_deref(),
-            stage,
-            &user,
-        )
+        .update_moderated_in(id, input, request.moderation_state.as_deref(), stage, &user)
         .await
     {
         Ok(Some(item)) => {

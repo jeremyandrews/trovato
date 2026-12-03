@@ -340,7 +340,8 @@ async fn import_pending_revision(
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to read the stage's pending revision")?;
-    let current = pending.unwrap_or_else(|| (stored.title.clone(), stored.status, stored.fields.clone()));
+    let current =
+        pending.unwrap_or_else(|| (stored.title.clone(), stored.status, stored.fields.clone()));
     if current.0 == r.title && current.1 == status && &current.2 == fields {
         return Ok(Outcome::Unchanged);
     }

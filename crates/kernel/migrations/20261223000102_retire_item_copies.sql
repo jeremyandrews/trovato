@@ -102,10 +102,13 @@ BEGIN
         n_files := n_files + moved;
 
         -- A copy's translations were the stage's, and translations are not
-        -- revisioned: they are counted, and go with the copy.
-        SELECT COUNT(*) INTO moved FROM item_translation WHERE item_id = c.id;
-        n_translations := n_translations + moved;
-        DELETE FROM item_translation WHERE item_id = c.id;
+        -- revisioned: they are counted, and go with the copy. The table is
+        -- the translation plugin's, so it may not exist.
+        IF to_regclass('item_translation') IS NOT NULL THEN
+            EXECUTE 'DELETE FROM item_translation WHERE item_id = $1' USING c.id;
+            GET DIAGNOSTICS moved = ROW_COUNT;
+            n_translations := n_translations + moved;
+        END IF;
 
         DELETE FROM stage_deletion
         WHERE entity_type = 'item' AND stage_id = c.stage_id

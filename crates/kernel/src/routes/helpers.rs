@@ -1141,7 +1141,11 @@ pub async fn session_stage(session: &Session) -> Option<Uuid> {
 /// The stage `viewer`'s session reads beside Live, as [`read_stages`]
 /// decides it: `None` on Live. No query when the session asked for no stage,
 /// so a Live read pays nothing for stages.
-pub async fn viewer_stage(state: &AppState, viewer: &UserContext, session: &Session) -> Option<Uuid> {
+pub async fn viewer_stage(
+    state: &AppState,
+    viewer: &UserContext,
+    session: &Session,
+) -> Option<Uuid> {
     let requested = session_stage(session).await?;
     read_stages(state, viewer, Some(requested))
         .await

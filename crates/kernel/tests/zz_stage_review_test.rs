@@ -472,9 +472,7 @@ async fn rows_of(pool: &PgPool, seed: &Seed) -> String {
             .fetch_one(pool)
             .await
             .unwrap();
-    format!(
-        "{items:?}\n{aliases:?}\n{links:?}\n{deletions:?}\n{pending:?}\npublishes {publishes}"
-    )
+    format!("{items:?}\n{aliases:?}\n{links:?}\n{deletions:?}\n{pending:?}\npublishes {publishes}")
 }
 
 async fn stage_of(pool: &PgPool, table: &str, id: Uuid) -> Option<Uuid> {
@@ -1288,7 +1286,14 @@ fn the_cli_reviews_publishes_and_discards() {
         let overwrite = format!("item:{}", seed.live1);
         let ran = trovato(
             &url,
-            &["stage", "review", &machine, "--json", "--overwrite", &overwrite],
+            &[
+                "stage",
+                "review",
+                &machine,
+                "--json",
+                "--overwrite",
+                &overwrite,
+            ],
         )
         .await;
         assert_eq!(ran.code, Some(0), "{}", ran.all());
