@@ -461,12 +461,15 @@ revision of the same item that only the stage sees.
   stage moves `revision_id` and keeps the base and the first revision. The
   stage reference is `RESTRICT`: a stage holding a pending revision is not
   deleted.
-- `stage_published_revision (revision_id, item_id, published_at)` records
-  each stage revision a publish made current. Live history (the revision
-  list, preview and compare, revert, the moderation dashboard and "the
-  latest revision" a moderated save starts from) is the revisions made on
-  Live plus these, a published one ordered by when it was published; a
-  stage's unpublished revisions are in no Live history.
+- `stage_published_revision (revision_id, item_id, published_at,
+  publish_order)` records each stage revision a publish made current. Live
+  history (the revision list, preview and compare, revert, the moderation
+  dashboard and "the latest revision" a moderated save starts from) is the
+  revisions made on Live plus these, a published one ordered by when it was
+  published; a stage's unpublished revisions are in no Live history. Times
+  are in seconds, so within one second `publish_order`, a time ordered id
+  taken at the publish, is compared with Live revision ids: a Live save made
+  just before the publish in the same second stays older than it.
 - The `item` row, its denormalized columns, its search entry and every cache
   are Live's and are not written by a stage save. A stage save writes the
   revision and the pointer in one transaction (`Item::insert_stage_revision`)

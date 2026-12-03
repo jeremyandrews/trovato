@@ -297,9 +297,9 @@ sql = "select permission from role_permissions where role_id = $?"
 count = 1
 sql = "select r.* from roles r join user_roles ur on r.id = ur.role_id where ur.user_id = $? order by r.name"
 
-["admin_dashboard.admin.cold".statements."select:select:2b452296"]
+["admin_dashboard.admin.cold".statements."select:select:b85fa0c7"]
 count = 1
-sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from item_revision ir left join stage_published_revision sp on sp.revision_id = ir.id where ir.item_id = i.id and (ir.stage_id is null or sp.revision_id is not null) order by coalesce(sp.published_at, ir.created) desc, ir.id desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
+sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from item_revision ir left join stage_published_revision sp on sp.revision_id = ir.id where ir.item_id = i.id and (ir.stage_id is null or sp.revision_id is not null) order by coalesce(sp.published_at, ir.created) desc, coalesce(sp.publish_order, ir.id) desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
 
 ["admin_dashboard.admin.cold".statements."select:site_config:897f0424"]
 count = 3
@@ -355,9 +355,9 @@ sql = "select count(*), count(*) filter (where status <> ?) from item where auth
 count = 1
 sql = "select count(*) from plugin_queue where status = ?"
 
-["admin_dashboard.admin.warm".statements."select:select:2b452296"]
+["admin_dashboard.admin.warm".statements."select:select:b85fa0c7"]
 count = 1
-sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from item_revision ir left join stage_published_revision sp on sp.revision_id = ir.id where ir.item_id = i.id and (ir.stage_id is null or sp.revision_id is not null) order by coalesce(sp.published_at, ir.created) desc, ir.id desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
+sql = "select id, item_type, title, author_id, changed, state, ahead from ( select i.id, i.type as item_type, r.title, r.author_id, r.created as changed, coalesce(r.moderation_state, case when r.status = ? then ? else ? end) as state, (r.id is distinct from i.current_revision_id) as ahead from item i join item_type t on t.type = i.type and t.settings -> ? = ?::jsonb join lateral ( select ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state from item_revision ir left join stage_published_revision sp on sp.revision_id = ir.id where ir.item_id = i.id and (ir.stage_id is null or sp.revision_id is not null) order by coalesce(sp.published_at, ir.created) desc, coalesce(sp.publish_order, ir.id) desc limit ? ) r on true ) latest where state <> ? and ($?::text is null or state = $?) order by changed desc, id desc limit $?"
 
 ["admin_dashboard.admin.warm".statements."select:site_config:897f0424"]
 count = 3

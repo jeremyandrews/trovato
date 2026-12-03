@@ -1744,18 +1744,39 @@ fn a_published_stage_revision_is_the_latest_and_a_later_save_keeps_it() {
             )
             .await
             .unwrap();
+        // Another Live revision made before the publish, in the second the
+        // publish lands in: its id is taken now, its time once that second
+        // is known. Times are in seconds, so only the order within the
+        // second tells it from the published revision.
+        let same_second = Uuid::now_v7();
         let result = app
             .stage()
             .publish_with_resolution(s, ConflictResolution::OverwriteAll)
             .await
             .unwrap();
         assert!(result.success, "{result:?}");
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) \
+             SELECT $1, $2, $3, 'b441 mod same second', 1, '{}', published_at \
+             FROM stage_published_revision WHERE revision_id = $4",
+        )
+        .bind(same_second)
+        .bind(item.id)
+        .bind(user)
+        .bind(pending)
+        .execute(&app.db)
+        .await
+        .unwrap();
 
         let latest = Item::latest_revision(&app.db, item.id)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(latest.id, pending, "the published revision is the latest");
+        assert_eq!(
+            latest.id, pending,
+            "the published revision is the latest, ahead of a Live revision \
+             made just before the publish in the same second"
+        );
         app.state
             .items()
             .update_moderated(

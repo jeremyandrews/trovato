@@ -734,7 +734,8 @@ impl Item {
 
     /// The item's latest revision in its Live history ([`Self::get_revisions`]):
     /// the newest by when it reached Live (a published stage revision by when
-    /// it was published, any other by when it was made), then by id. On a
+    /// it was published, any other by when it was made), within a second by
+    /// the time ordered publish id or revision id. On a
     /// moderated item it can be newer than the current revision (a draft ahead
     /// of the published one); a Live revision older than a stage revision
     /// published after it never is.
@@ -744,7 +745,8 @@ impl Item {
              r.change_summary, r.ai_generated, r.moderation_state FROM item_revision r \
              LEFT JOIN stage_published_revision p ON p.revision_id = r.id \
              WHERE r.item_id = $1 AND (r.stage_id IS NULL OR p.revision_id IS NOT NULL){tenant} \
-             ORDER BY COALESCE(p.published_at, r.created) DESC, r.id DESC LIMIT 1",
+             ORDER BY COALESCE(p.published_at, r.created) DESC, \
+             COALESCE(p.publish_order, r.id) DESC LIMIT 1",
             tenant = crate::tenant_scope::sql_filter("r.tenant_id")
         )))
         .bind(item_id)
@@ -912,7 +914,8 @@ impl Item {
                      FROM item_revision ir \
                      LEFT JOIN stage_published_revision sp ON sp.revision_id = ir.id \
                      WHERE ir.item_id = i.id AND (ir.stage_id IS NULL OR sp.revision_id IS NOT NULL) \
-                     ORDER BY COALESCE(sp.published_at, ir.created) DESC, ir.id DESC LIMIT 1 \
+                     ORDER BY COALESCE(sp.published_at, ir.created) DESC, \
+                              COALESCE(sp.publish_order, ir.id) DESC LIMIT 1 \
                  ) r ON true \
              ) latest \
              WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \

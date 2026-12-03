@@ -798,13 +798,14 @@ async fn publish_revisions(
     }
     // From now on these revisions are Live history, published now.
     sqlx::query(
-        "INSERT INTO stage_published_revision (revision_id, item_id, published_at) \
-         SELECT revision_id, item_id, $2 FROM unnest($1::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
+        "INSERT INTO stage_published_revision (revision_id, item_id, published_at, publish_order) \
+         SELECT revision_id, item_id, $2, $4 FROM unnest($1::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
          ON CONFLICT (revision_id) DO NOTHING",
     )
     .bind(&items)
     .bind(now)
     .bind(&revisions)
+    .bind(Uuid::now_v7())
     .execute(&mut **tx)
     .await
     .context("failed to record the published revisions")?;

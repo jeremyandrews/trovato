@@ -44,10 +44,15 @@ CREATE INDEX IF NOT EXISTS stage_item_revision_base
 -- published, not by when the stage wrote it, so an older Live revision is
 -- never taken for a draft ahead of it. Revisions are immutable, so the fact
 -- is kept beside them rather than by clearing their `stage_id`.
+-- `published_at` is in seconds, as `item_revision.created` is; within one
+-- second, `publish_order` (a time ordered id taken at the publish) orders the
+-- revision against Live revision ids, so a Live save made in the same second
+-- just before the publish is never taken for the later one.
 CREATE TABLE IF NOT EXISTS stage_published_revision (
     revision_id UUID PRIMARY KEY REFERENCES item_revision(id) ON DELETE CASCADE,
     item_id UUID NOT NULL REFERENCES item(id) ON DELETE CASCADE,
-    published_at BIGINT NOT NULL
+    published_at BIGINT NOT NULL,
+    publish_order UUID NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS stage_published_revision_item
