@@ -1,0 +1,1305 @@
+//! The theme settings schema (themes part (b), `docs/design/themes.md`,
+//! "Settings schema (part (b))").
+//!
+//! The kernel defines every option a blog owner may set, its type and its
+//! bounds, here and only here. A theme says in `theme.toml` which of the
+//! structural options it offers, which values of each, which fonts, which
+//! palettes, and its defaults; it cannot invent an option. Values are closed
+//! Rust enums and fixed steps, never free strings or floats, so a class or a
+//! custom property later built from one comes from the enum's own
+//! `&'static str`, never from what was stored.
+//!
+//! Writes go through [`ThemeSettings::validate`], strict: an unknown key, a
+//! value outside its enum or step, an option the theme does not offer, or a
+//! font pair over the theme's budget is refused. Reads go through
+//! [`ThemeSettings::read`], lenient: each stored field that no longer
+//! validates is replaced by the theme's default on its own, so one bad field
+//! never drops the rest.
+//!
+//! Uploads (logo, header image, favicon) and their alt text are not here:
+//! they belong to part (j), once files are items with fields.
+//!
+//! This part stores and validates settings only. Compiling them into a
+//! stylesheet is part (c), palettes and contrast part (d), the font files
+//! part (e).
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The version of the stored `{ "v": 1, "values": {…} }` envelope.
+pub const SETTINGS_VERSION: u64 = 1;
+
+/// At most this many values of one structural option per theme.
+pub const MAX_STRUCTURAL_VALUES: usize = 3;
+
+/// The web font budget of a theme that declares none, in KB.
+pub const DEFAULT_FONT_BUDGET_KB: u32 = 120;
+
+/// The largest web font budget a theme may declare, in KB.
+pub const MAX_FONT_BUDGET_KB: u32 = 250;
+
+/// At most this many web font families on a page, a web monospace counted.
+pub const MAX_WEB_FAMILIES: usize = 2;
+
+/// A closed enum of string values, serialised as those strings.
+macro_rules! closed_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum $name {
+            $(#[serde(rename = $text)] $variant),+
+        }
+
+        impl $name {
+            /// Every value, in declaration order.
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
+            /// The value as stored and as a class name part.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text),+
+                }
+            }
+
+            /// The value named `text`, if it is one.
+            pub fn parse(text: &str) -> Option<Self> {
+                match text {
+                    $($text => Some($name::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+closed_enum!(
+    /// Light, dark, or following the reader's device.
+    Scheme { Device => "device", Light => "light", Dark => "dark" }
+);
+
+closed_enum!(
+    /// The measure: 45, 62 or 75 `ch`.
+    LineLength { Narrow => "narrow", Medium => "medium", Wide => "wide" }
+);
+
+closed_enum!(
+    /// Spacing and line height.
+    Density { Airy => "airy", Regular => "regular", Compact => "compact" }
+);
+
+closed_enum!(
+    /// Where the sidebar sits, if any (`right` is the inline end).
+    Sidebar { None => "none", Left => "left", Right => "right" }
+);
+
+closed_enum!(
+    /// The header's shape. Each theme offers at most three.
+    HeaderStyle {
+        Plain => "plain",
+        Photo => "photo",
+        Centered => "centered",
+        Bar => "bar",
+        Masthead => "masthead",
+        Compact => "compact",
+        Minimal => "minimal",
+    }
+);
+
+closed_enum!(
+    /// How a list of posts is drawn. Each theme offers at most three.
+    PostList {
+        Log => "log",
+        Cards => "cards",
+        Full => "full",
+        Dense => "dense",
+        Titles => "titles",
+        Sections => "sections",
+        Grid => "grid",
+    }
+);
+
+closed_enum!(
+    /// Whether lists show each item's image.
+    FeaturedImages { On => "on", Off => "off" }
+);
+
+closed_enum!(
+    /// The fonts the kernel knows: the bundled web faces (part (e) ships
+    /// them) and the two system stacks.
+    FontId {
+        AtkinsonHyperlegibleNext => "atkinson-hyperlegible-next",
+        Literata => "literata",
+        SourceSerif4 => "source-serif-4",
+        Fraunces => "fraunces",
+        Newsreader => "newsreader",
+        PublicSans => "public-sans",
+        JetbrainsMono => "jetbrains-mono",
+        SystemSans => "system-sans",
+        SystemSerif => "system-serif",
+    }
+);
+
+/// What the kernel knows about one font.
+#[derive(Debug, Clone, Copy)]
+pub struct FontFace {
+    /// A web font (a file the page loads), not a system stack.
+    pub web: bool,
+    /// A code face: a theme's `font_code`, never a heading or body font.
+    pub monospace: bool,
+    /// The roman file's size in KB.
+    pub roman_kb: u32,
+    /// The italic file's size in KB.
+    pub italic_kb: u32,
+}
+
+impl FontId {
+    /// The fonts every theme offers, listed or not.
+    pub const ALWAYS: &'static [FontId] = &[
+        FontId::AtkinsonHyperlegibleNext,
+        FontId::SystemSans,
+        FontId::SystemSerif,
+    ];
+
+    /// The face's facts. The sizes are provisional upper estimates of the
+    /// upstream WOFF2 files: part (e) ships the files, measures them and
+    /// replaces these numbers with the measured ones.
+    pub fn face(self) -> FontFace {
+        let web = |roman_kb, italic_kb| FontFace {
+            web: true,
+            monospace: false,
+            roman_kb,
+            italic_kb,
+        };
+        match self {
+            FontId::AtkinsonHyperlegibleNext => web(38, 40),
+            FontId::Literata => web(98, 104),
+            FontId::SourceSerif4 => web(72, 64),
+            FontId::Fraunces => web(84, 92),
+            FontId::Newsreader => web(88, 90),
+            FontId::PublicSans => web(46, 48),
+            FontId::JetbrainsMono => FontFace {
+                monospace: true,
+                ..web(54, 0)
+            },
+            FontId::SystemSans | FontId::SystemSerif => FontFace {
+                web: false,
+                monospace: false,
+                roman_kb: 0,
+                italic_kb: 0,
+            },
+        }
+    }
+}
+
+/// The text size multiplier: fixed steps from 1.00 to 1.25, never a free
+/// float. Stored as the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextSize(u8);
+
+impl TextSize {
+    /// Every step, in hundredths.
+    pub const STEPS: [u8; 6] = [100, 105, 110, 115, 120, 125];
+
+    /// The reader's own default.
+    pub const ONE: TextSize = TextSize(100);
+
+    /// The step `value` is, if it is one.
+    pub fn from_f64(value: f64) -> Option<Self> {
+        Self::STEPS
+            .iter()
+            .copied()
+            .find(|step| (f64::from(*step) / 100.0 - value).abs() < 1e-9)
+            .map(TextSize)
+    }
+
+    /// The multiplier.
+    pub fn as_f64(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+impl Serialize for TextSize {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.as_f64())
+    }
+}
+
+impl<'de> Deserialize<'de> for TextSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        TextSize::from_f64(value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "text size {value} is not one of 1.00, 1.05, 1.10, 1.15, 1.20, 1.25"
+            ))
+        })
+    }
+}
+
+/// A palette a theme offers. Its light and dark token sets are part (d)'s;
+/// here only its id and name are read, and every other key is left for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Palette {
+    pub id: String,
+    pub name: String,
+}
+
+/// `[options]` in `theme.toml`: which structural options the theme offers,
+/// with which values, and which fonts. An option left out is not offered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestOptions {
+    pub sidebar: Option<Vec<Sidebar>>,
+    pub fonts: Option<Vec<FontId>>,
+    pub header_style: Option<Vec<HeaderStyle>>,
+    pub post_list: Option<Vec<PostList>>,
+    pub featured_images: Option<Vec<FeaturedImages>>,
+}
+
+/// `[defaults]` in `theme.toml`. Also the shape of a settings write: every
+/// option a blog owner may set, each optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsInput {
+    pub scheme: Option<Scheme>,
+    pub palette: Option<String>,
+    pub accent: Option<String>,
+    pub font_heading: Option<FontId>,
+    pub font_body: Option<FontId>,
+    pub text_size: Option<TextSize>,
+    pub line_length: Option<LineLength>,
+    pub density: Option<Density>,
+    pub sidebar: Option<Sidebar>,
+    pub header_style: Option<HeaderStyle>,
+    pub post_list: Option<PostList>,
+    pub featured_images: Option<FeaturedImages>,
+}
+
+/// The options a theme offers once its manifest and its base are combined.
+/// An empty structural list means the option is not offered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThemeOptions {
+    pub sidebar: Vec<Sidebar>,
+    pub fonts: Vec<FontId>,
+    pub header_style: Vec<HeaderStyle>,
+    pub post_list: Vec<PostList>,
+    pub featured_images: Vec<FeaturedImages>,
+}
+
+impl Default for ThemeOptions {
+    fn default() -> Self {
+        Self {
+            sidebar: Vec::new(),
+            fonts: FontId::ALWAYS.to_vec(),
+            header_style: Vec::new(),
+            post_list: Vec::new(),
+            featured_images: Vec::new(),
+        }
+    }
+}
+
+/// Everything settings are checked against: the theme's options, palettes,
+/// defaults and font budget, after inheritance.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThemeSchema {
+    pub options: ThemeOptions,
+    pub palettes: Vec<Palette>,
+    pub defaults: ThemeSettings,
+    /// The web font budget, in KB.
+    pub font_budget_kb: u32,
+    /// The theme's code face, when it is a web font (`font_code`).
+    pub font_code: Option<FontId>,
+}
+
+impl Default for ThemeSchema {
+    /// The stock theme's: no structural options, no palettes, the kernel's
+    /// defaults.
+    fn default() -> Self {
+        Self {
+            options: ThemeOptions::default(),
+            palettes: Vec::new(),
+            defaults: ThemeSettings::kernel_defaults(),
+            font_budget_kb: DEFAULT_FONT_BUDGET_KB,
+            font_code: None,
+        }
+    }
+}
+
+/// One blog's settings for one theme, every option resolved.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThemeSettings {
+    pub scheme: Scheme,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub palette: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    pub font_heading: FontId,
+    pub font_body: FontId,
+    pub text_size: TextSize,
+    pub line_length: LineLength,
+    pub density: Density,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<Sidebar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_style: Option<HeaderStyle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_list: Option<PostList>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub featured_images: Option<FeaturedImages>,
+}
+
+/// Why a write, or a manifest, was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct SettingsError {
+    /// The option at fault, when there is one.
+    pub field: Option<String>,
+    pub message: String,
+}
+
+impl SettingsError {
+    fn field(field: &str, message: impl Into<String>) -> Self {
+        Self {
+            field: Some(field.to_string()),
+            message: message.into(),
+        }
+    }
+
+    fn whole(message: impl Into<String>) -> Self {
+        Self {
+            field: None,
+            message: message.into(),
+        }
+    }
+}
+
+/// One stored field a read could not use, and what it did instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadIssue {
+    /// The stored key.
+    pub field: String,
+    /// What was wrong and what was used.
+    pub message: String,
+}
+
+/// The option names a settings value may hold.
+pub const FIELDS: &[&str] = &[
+    "scheme",
+    "palette",
+    "accent",
+    "font_heading",
+    "font_body",
+    "text_size",
+    "line_length",
+    "density",
+    "sidebar",
+    "header_style",
+    "post_list",
+    "featured_images",
+];
+
+/// `#rrggbb`, lowercased.
+fn parse_accent(value: &str) -> Option<String> {
+    let hex = value.strip_prefix('#')?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("#{}", hex.to_ascii_lowercase()))
+}
+
+/// Whether `id` may be a palette id.
+pub fn is_palette_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The distinct web font families among `fonts`.
+pub fn web_families(fonts: &[FontId]) -> usize {
+    fonts
+        .iter()
+        .filter(|f| f.face().web)
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// The KB a heading and body pair loads, with the code face when it is a
+/// web font: the heading's roman, the body's roman and italic (no
+/// synthesised oblique for body text), the code face's roman. A file two
+/// roles share counts once.
+pub fn font_kb(heading: FontId, body: FontId, code: Option<FontId>) -> u32 {
+    let mut files: HashSet<(FontId, bool)> = HashSet::new();
+    files.insert((heading, false));
+    files.insert((body, false));
+    files.insert((body, true));
+    if let Some(code) = code {
+        files.insert((code, false));
+    }
+    files
+        .into_iter()
+        .map(|(font, italic)| {
+            let face = font.face();
+            match (face.web, italic) {
+                (false, _) => 0,
+                (true, false) => face.roman_kb,
+                (true, true) => face.italic_kb,
+            }
+        })
+        .sum()
+}
+
+/// Whether a heading and body pair fits `schema`: at most two web families
+/// with the theme's web code face counted, and within the font budget.
+fn check_fonts(schema: &ThemeSchema, heading: FontId, body: FontId) -> Result<(), SettingsError> {
+    let mut faces = vec![heading, body];
+    faces.extend(schema.font_code);
+    let families = web_families(&faces);
+    if families > MAX_WEB_FAMILIES {
+        return Err(SettingsError::field(
+            "font_body",
+            format!(
+                "These fonts load {families} web font families with the theme's code font; \
+                 at most {MAX_WEB_FAMILIES} may load on a page."
+            ),
+        ));
+    }
+    let kb = font_kb(heading, body, schema.font_code);
+    if kb > schema.font_budget_kb {
+        return Err(SettingsError::field(
+            "font_body",
+            format!(
+                "These fonts load {kb} KB, over this theme's font budget of {} KB.",
+                schema.font_budget_kb
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// One value checked against the values a theme offers for its option.
+fn offered<T: Copy + PartialEq>(
+    field: &str,
+    value: T,
+    list: &[T],
+    text: fn(T) -> &'static str,
+) -> Result<T, SettingsError> {
+    if list.is_empty() {
+        return Err(SettingsError::field(
+            field,
+            format!("This theme does not offer the {field} option."),
+        ));
+    }
+    if list.contains(&value) {
+        Ok(value)
+    } else {
+        let names: Vec<&str> = list.iter().map(|v| text(*v)).collect();
+        Err(SettingsError::field(
+            field,
+            format!(
+                "This theme does not offer {field} {}; it offers {}.",
+                text(value),
+                names.join(", ")
+            ),
+        ))
+    }
+}
+
+fn check_palette(schema: &ThemeSchema, id: &str) -> Result<String, SettingsError> {
+    if schema.palettes.iter().any(|p| p.id == id) {
+        return Ok(id.to_string());
+    }
+    let names: Vec<&str> = schema.palettes.iter().map(|p| p.id.as_str()).collect();
+    Err(SettingsError::field(
+        "palette",
+        if names.is_empty() {
+            "This theme offers no palettes.".to_string()
+        } else {
+            format!(
+                "This theme has no palette {id}; it has {}.",
+                names.join(", ")
+            )
+        },
+    ))
+}
+
+fn check_accent(value: &str) -> Result<Option<String>, SettingsError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    parse_accent(value).map(Some).ok_or_else(|| {
+        SettingsError::field(
+            "accent",
+            "The accent must be a colour written #rrggbb, or empty for the palette's own.",
+        )
+    })
+}
+
+fn check_font(schema: &ThemeSchema, field: &str, font: FontId) -> Result<FontId, SettingsError> {
+    if font.face().monospace {
+        return Err(SettingsError::field(
+            field,
+            format!("{} is a code font, not a heading or body font.", font.as_str()),
+        ));
+    }
+    offered(field, font, &schema.options.fonts, FontId::as_str)
+}
+
+impl ThemeSettings {
+    /// The kernel's own defaults, the stock theme's settings.
+    pub fn kernel_defaults() -> Self {
+        Self {
+            scheme: Scheme::Device,
+            palette: None,
+            accent: None,
+            font_heading: FontId::SystemSans,
+            font_body: FontId::SystemSans,
+            text_size: TextSize::ONE,
+            line_length: LineLength::Medium,
+            density: Density::Regular,
+            sidebar: None,
+            header_style: None,
+            post_list: None,
+            featured_images: None,
+        }
+    }
+
+    /// Check a settings write for a theme and return what to store: every
+    /// option resolved, an option the write leaves out taking the theme's
+    /// default. Refuses an unknown key, a value outside its enum or step, an
+    /// option or value the theme does not offer, an unknown palette, a
+    /// malformed accent, a code font as a heading or body font, and a font
+    /// pair over two web families or over the theme's budget.
+    pub fn validate(schema: &ThemeSchema, raw: &Value) -> Result<Self, SettingsError> {
+        if !raw.is_object() {
+            return Err(SettingsError::whole("Theme settings must be an object."));
+        }
+        let input: SettingsInput = serde_json::from_value(raw.clone())
+            .map_err(|e| SettingsError::whole(format!("The theme settings are not valid: {e}")))?;
+        Self::from_input(schema, &input, &schema.defaults)
+    }
+
+    /// `input` over `base`, every value checked against `schema`.
+    pub(crate) fn from_input(
+        schema: &ThemeSchema,
+        input: &SettingsInput,
+        base: &ThemeSettings,
+    ) -> Result<Self, SettingsError> {
+        let mut out = base.clone();
+        if let Some(v) = input.scheme {
+            out.scheme = v;
+        }
+        if let Some(id) = &input.palette {
+            out.palette = Some(check_palette(schema, id)?);
+        }
+        if let Some(accent) = &input.accent {
+            out.accent = check_accent(accent)?;
+        }
+        if let Some(v) = input.font_heading {
+            out.font_heading = check_font(schema, "font_heading", v)?;
+        }
+        if let Some(v) = input.font_body {
+            out.font_body = check_font(schema, "font_body", v)?;
+        }
+        if let Some(v) = input.text_size {
+            out.text_size = v;
+        }
+        if let Some(v) = input.line_length {
+            out.line_length = v;
+        }
+        if let Some(v) = input.density {
+            out.density = v;
+        }
+        let o = &schema.options;
+        if let Some(v) = input.sidebar {
+            out.sidebar = Some(offered("sidebar", v, &o.sidebar, Sidebar::as_str)?);
+        }
+        if let Some(v) = input.header_style {
+            out.header_style = Some(offered(
+                "header_style",
+                v,
+                &o.header_style,
+                HeaderStyle::as_str,
+            )?);
+        }
+        if let Some(v) = input.post_list {
+            out.post_list = Some(offered("post_list", v, &o.post_list, PostList::as_str)?);
+        }
+        if let Some(v) = input.featured_images {
+            out.featured_images = Some(offered(
+                "featured_images",
+                v,
+                &o.featured_images,
+                FeaturedImages::as_str,
+            )?);
+        }
+        check_fonts(schema, out.font_heading, out.font_body)?;
+        Ok(out)
+    }
+
+    /// The value to store: `{ "v": 1, "values": {…} }`.
+    pub fn to_stored(&self) -> Value {
+        serde_json::json!({ "v": SETTINGS_VERSION, "values": self })
+    }
+
+    /// Read a stored value for a theme, leniently: each field that no longer
+    /// validates (a kernel release narrowed a bound, the theme dropped a
+    /// palette or an option) is the theme's default, on its own; an unknown
+    /// key is ignored; a font pair that no longer fits is the theme's
+    /// default pair. Returns the settings and what it could not use.
+    pub fn read(schema: &ThemeSchema, stored: &Value) -> (Self, Vec<ReadIssue>) {
+        let mut out = schema.defaults.clone();
+        let mut issues = Vec::new();
+        let values = match stored.get("values").and_then(Value::as_object) {
+            Some(values) => values,
+            None => {
+                issues.push(ReadIssue {
+                    field: String::new(),
+                    message: "the stored settings have no values object; the theme's defaults \
+                              are used"
+                        .to_string(),
+                });
+                return (out, issues);
+            }
+        };
+        for (key, value) in values {
+            if !FIELDS.contains(&key.as_str()) {
+                issues.push(ReadIssue {
+                    field: key.clone(),
+                    message: format!("unknown setting {key} ignored"),
+                });
+                continue;
+            }
+            let one = serde_json::json!({ key.clone(): value.clone() });
+            let result = serde_json::from_value::<SettingsInput>(one)
+                .map_err(|e| SettingsError::field(key, e.to_string()))
+                .and_then(|input| Self::from_input_fields(schema, &input, &out));
+            match result {
+                Ok(next) => out = next,
+                Err(e) => issues.push(ReadIssue {
+                    field: key.clone(),
+                    message: format!(
+                        "stored {key} {value} no longer validates ({e}); the theme's default \
+                         is used"
+                    ),
+                }),
+            }
+        }
+        if let Err(e) = check_fonts(schema, out.font_heading, out.font_body) {
+            out.font_heading = schema.defaults.font_heading;
+            out.font_body = schema.defaults.font_body;
+            issues.push(ReadIssue {
+                field: "font_body".to_string(),
+                message: format!("stored fonts no longer fit ({e}); the theme's fonts are used"),
+            });
+        }
+        (out, issues)
+    }
+
+    /// [`Self::from_input`] without the pair check, which a read makes once
+    /// every field is in.
+    fn from_input_fields(
+        schema: &ThemeSchema,
+        input: &SettingsInput,
+        base: &ThemeSettings,
+    ) -> Result<Self, SettingsError> {
+        let relaxed = ThemeSchema {
+            font_budget_kb: u32::MAX,
+            font_code: None,
+            ..schema.clone()
+        };
+        Self::from_input(&relaxed, input, base)
+    }
+
+    /// The stored values as a map, for display and tests.
+    pub fn values(&self) -> BTreeMap<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map.into_iter().collect(),
+            _ => BTreeMap::new(),
+        }
+    }
+}
+
+/// Every structural list in `options`, by name, for the checks shared by
+/// manifests: at most three values, none twice.
+fn structural_lists(options: &ManifestOptions) -> Vec<(&'static str, Vec<&'static str>)> {
+    fn names<T: Copy>(list: &Option<Vec<T>>, text: fn(T) -> &'static str) -> Option<Vec<&'static str>> {
+        list.as_ref().map(|l| l.iter().map(|v| text(*v)).collect())
+    }
+    [
+        ("sidebar", names(&options.sidebar, Sidebar::as_str)),
+        ("header_style", names(&options.header_style, HeaderStyle::as_str)),
+        ("post_list", names(&options.post_list, PostList::as_str)),
+        (
+            "featured_images",
+            names(&options.featured_images, FeaturedImages::as_str),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, list)| list.map(|l| (name, l)))
+    .collect()
+}
+
+/// A narrowed list: `child` when it is given, which must then be within
+/// `base` unless `base_is_stock`, and `base` otherwise.
+fn narrow<T: Copy + PartialEq>(
+    field: &str,
+    base: &[T],
+    child: &Option<Vec<T>>,
+    base_is_stock: bool,
+    text: fn(T) -> &'static str,
+) -> Result<Vec<T>, String> {
+    let Some(child) = child else {
+        return Ok(base.to_vec());
+    };
+    if !base_is_stock {
+        if base.is_empty() && !child.is_empty() {
+            return Err(format!(
+                "it adds the option {field}, which its base does not offer"
+            ));
+        }
+        if let Some(extra) = child.iter().find(|v| !base.contains(v)) {
+            return Err(format!(
+                "it adds {field} {}, which its base does not offer",
+                text(*extra)
+            ));
+        }
+    }
+    Ok(child.clone())
+}
+
+/// What `theme.toml` says about settings, before inheritance.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestSettings {
+    pub options: ManifestOptions,
+    pub defaults: SettingsInput,
+    pub palettes: Vec<Palette>,
+    pub font_budget_kb: Option<u32>,
+    pub font_budget_reason: String,
+    pub font_code: Option<FontId>,
+}
+
+impl ManifestSettings {
+    /// The checks a manifest passes on its own, whatever its base: at most
+    /// three values per structural option and none twice, palette ids that
+    /// are ids and unique, a budget within bounds and explained when over the
+    /// default, a code face that is one.
+    pub fn check(&self) -> Result<(), String> {
+        for (name, list) in structural_lists(&self.options) {
+            if list.is_empty() {
+                return Err(format!("[options] {name} lists no value"));
+            }
+            if list.len() > MAX_STRUCTURAL_VALUES {
+                return Err(format!(
+                    "[options] {name} lists {} values; at most {MAX_STRUCTURAL_VALUES}",
+                    list.len()
+                ));
+            }
+            let distinct: HashSet<_> = list.iter().collect();
+            if distinct.len() != list.len() {
+                return Err(format!("[options] {name} lists a value twice"));
+            }
+        }
+        if let Some(fonts) = &self.options.fonts
+            && let Some(code) = fonts.iter().find(|f| f.face().monospace)
+        {
+            return Err(format!(
+                "[options] fonts lists {}, a code font; name it as font_code",
+                code.as_str()
+            ));
+        }
+        let mut ids = HashSet::new();
+        for palette in &self.palettes {
+            if !is_palette_id(&palette.id) {
+                return Err(format!("palette id {:?} is not an id", palette.id));
+            }
+            if !ids.insert(palette.id.as_str()) {
+                return Err(format!("palette {} is listed twice", palette.id));
+            }
+        }
+        if let Some(kb) = self.font_budget_kb {
+            if kb > MAX_FONT_BUDGET_KB {
+                return Err(format!(
+                    "font_budget_kb {kb} is over the most a theme may declare, \
+                     {MAX_FONT_BUDGET_KB}"
+                ));
+            }
+            if kb > DEFAULT_FONT_BUDGET_KB && self.font_budget_reason.trim().is_empty() {
+                return Err(format!(
+                    "font_budget_kb {kb} is over {DEFAULT_FONT_BUDGET_KB} without a \
+                     font_budget_reason"
+                ));
+            }
+        }
+        if let Some(code) = self.font_code
+            && !code.face().monospace
+        {
+            return Err(format!("font_code {} is not a code font", code.as_str()));
+        }
+        Ok(())
+    }
+
+    /// This manifest over its base's schema (`base` is the stock schema for
+    /// a theme with no base): options narrowed, palettes added, defaults
+    /// changed. A theme whose base is another theme may not add an option
+    /// or a value its base does not offer, nor reuse a palette id; every
+    /// default the manifest names must be within its own lists.
+    pub fn apply(&self, base: &ThemeSchema, base_is_stock: bool) -> Result<ThemeSchema, String> {
+        self.check()?;
+        let o = &self.options;
+        let b = &base.options;
+        let mut fonts = narrow("fonts", &b.fonts, &o.fonts, base_is_stock, FontId::as_str)?;
+        for always in FontId::ALWAYS {
+            if !fonts.contains(always) {
+                fonts.push(*always);
+            }
+        }
+        let options = ThemeOptions {
+            sidebar: narrow("sidebar", &b.sidebar, &o.sidebar, base_is_stock, Sidebar::as_str)?,
+            fonts,
+            header_style: narrow(
+                "header_style",
+                &b.header_style,
+                &o.header_style,
+                base_is_stock,
+                HeaderStyle::as_str,
+            )?,
+            post_list: narrow(
+                "post_list",
+                &b.post_list,
+                &o.post_list,
+                base_is_stock,
+                PostList::as_str,
+            )?,
+            featured_images: narrow(
+                "featured_images",
+                &b.featured_images,
+                &o.featured_images,
+                base_is_stock,
+                FeaturedImages::as_str,
+            )?,
+        };
+        let mut palettes = base.palettes.clone();
+        for palette in &self.palettes {
+            if palettes.iter().any(|p| p.id == palette.id) {
+                return Err(format!(
+                    "palette {} is already its base's; a child adds palettes, it does not \
+                     replace them",
+                    palette.id
+                ));
+            }
+            palettes.push(palette.clone());
+        }
+        let font_budget_kb = self.font_budget_kb.unwrap_or(base.font_budget_kb);
+        let font_code = self.font_code.or(base.font_code);
+
+        // The inherited defaults, each moved into the narrowed lists: the
+        // first value offered when the base's default is no longer offered.
+        let inherited = &base.defaults;
+        fn first_or_keep<T: Copy + PartialEq>(current: Option<T>, list: &[T]) -> Option<T> {
+            match current {
+                Some(v) if list.contains(&v) => Some(v),
+                _ => list.first().copied(),
+            }
+        }
+        let fits = |font: FontId| options.fonts.contains(&font);
+        let mut defaults = ThemeSettings {
+            palette: match &inherited.palette {
+                Some(id) if palettes.iter().any(|p| &p.id == id) => Some(id.clone()),
+                _ => palettes.first().map(|p| p.id.clone()),
+            },
+            font_heading: if fits(inherited.font_heading) {
+                inherited.font_heading
+            } else {
+                FontId::SystemSans
+            },
+            font_body: if fits(inherited.font_body) {
+                inherited.font_body
+            } else {
+                FontId::SystemSans
+            },
+            sidebar: first_or_keep(inherited.sidebar, &options.sidebar),
+            header_style: first_or_keep(inherited.header_style, &options.header_style),
+            post_list: first_or_keep(inherited.post_list, &options.post_list),
+            featured_images: first_or_keep(inherited.featured_images, &options.featured_images),
+            ..inherited.clone()
+        };
+        let schema = ThemeSchema {
+            options,
+            palettes,
+            defaults: defaults.clone(),
+            font_budget_kb,
+            font_code,
+        };
+        // The manifest's own defaults, each within its own lists.
+        defaults = ThemeSettings::from_input(&schema, &self.defaults, &defaults)
+            .map_err(|e| format!("[defaults] {e}"))?;
+        Ok(ThemeSchema { defaults, ..schema })
+    }
+}
+
+/// Every message logged once already: a read of the same bad field on every
+/// map rebuild says so the first time only.
+static LOGGED: std::sync::LazyLock<parking_lot::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether `message` is new, remembering it. A bounded set: past 10,000
+/// messages it starts again rather than grow.
+pub(crate) fn first_time(message: &str) -> bool {
+    let mut logged = LOGGED.lock();
+    if logged.len() >= 10_000 {
+        logged.clear();
+    }
+    logged.insert(message.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A theme like the design's Bolina: three structural options, fonts,
+    /// two palettes, a declared budget.
+    fn bolina() -> ThemeSchema {
+        let manifest = ManifestSettings {
+            options: ManifestOptions {
+                sidebar: Some(vec![Sidebar::None, Sidebar::Right]),
+                fonts: Some(vec![FontId::Literata, FontId::SourceSerif4]),
+                header_style: Some(vec![HeaderStyle::Plain, HeaderStyle::Photo]),
+                post_list: Some(vec![PostList::Log, PostList::Cards, PostList::Full]),
+                featured_images: Some(vec![FeaturedImages::On, FeaturedImages::Off]),
+            },
+            defaults: SettingsInput {
+                palette: Some("bonaccia".into()),
+                font_heading: Some(FontId::AtkinsonHyperlegibleNext),
+                font_body: Some(FontId::Literata),
+                post_list: Some(PostList::Log),
+                ..Default::default()
+            },
+            palettes: vec![
+                Palette {
+                    id: "bonaccia".into(),
+                    name: "Bonaccia".into(),
+                },
+                Palette {
+                    id: "burrasca".into(),
+                    name: "Burrasca".into(),
+                },
+            ],
+            font_budget_kb: Some(250),
+            font_budget_reason: "Literata roman and italic".into(),
+            font_code: None,
+        };
+        manifest.apply(&ThemeSchema::default(), true).unwrap()
+    }
+
+    #[test]
+    fn valid_settings_are_accepted_and_the_rest_are_the_defaults() {
+        let schema = bolina();
+        let settings = ThemeSettings::validate(
+            &schema,
+            &json!({
+                "scheme": "dark",
+                "palette": "burrasca",
+                "accent": "#AA3300",
+                "text_size": 1.15,
+                "sidebar": "right",
+                "post_list": "cards",
+                "font_body": "source-serif-4",
+            }),
+        )
+        .unwrap();
+        assert_eq!(settings.scheme, Scheme::Dark);
+        assert_eq!(settings.palette.as_deref(), Some("burrasca"));
+        assert_eq!(settings.accent.as_deref(), Some("#aa3300"));
+        assert_eq!(settings.text_size, TextSize::from_f64(1.15).unwrap());
+        assert_eq!(settings.sidebar, Some(Sidebar::Right));
+        assert_eq!(settings.post_list, Some(PostList::Cards));
+        assert_eq!(settings.font_body, FontId::SourceSerif4);
+        assert_eq!(
+            settings.font_heading,
+            FontId::AtkinsonHyperlegibleNext,
+            "left out: the theme's default"
+        );
+        assert_eq!(settings.header_style, Some(HeaderStyle::Plain));
+        assert_eq!(settings.line_length, LineLength::Medium);
+
+        let stored = settings.to_stored();
+        assert_eq!(stored["v"], json!(1));
+        assert_eq!(stored["values"]["text_size"], json!(1.15));
+        let (read, issues) = ThemeSettings::read(&schema, &stored);
+        assert_eq!(read, settings, "what is stored reads back the same");
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn writes_refuse_unknown_keys_out_of_range_steps_and_unoffered_options() {
+        let schema = bolina();
+        let refused = |raw: Value| ThemeSettings::validate(&schema, &raw).unwrap_err();
+
+        let e = refused(json!({ "colour": "red" }));
+        assert!(e.message.contains("unknown field"), "{e}");
+        // A key from the upload options part (j) owns is unknown here.
+        let e = refused(json!({ "logo_alt": "A boat" }));
+        assert!(e.message.contains("unknown field"), "{e}");
+        let e = refused(json!({ "text_size": 1.3 }));
+        assert!(e.message.contains("text size"), "{e}");
+        let e = refused(json!({ "text_size": 1.07 }));
+        assert!(e.message.contains("text size"), "{e}");
+        let e = refused(json!({ "scheme": "sepia" }));
+        assert!(e.message.contains("unknown variant"), "{e}");
+        let e = refused(json!({ "post_list": "grid" }));
+        assert_eq!(e.field.as_deref(), Some("post_list"));
+        assert!(e.message.contains("log, cards, full"), "{e}");
+        let e = refused(json!({ "sidebar": "left" }));
+        assert_eq!(e.field.as_deref(), Some("sidebar"));
+        let e = refused(json!({ "font_heading": "fraunces" }));
+        assert_eq!(e.field.as_deref(), Some("font_heading"));
+        let e = refused(json!({ "font_body": "jetbrains-mono" }));
+        assert!(e.message.contains("code font"), "{e}");
+        let e = refused(json!({ "palette": "nebbia" }));
+        assert!(e.message.contains("bonaccia, burrasca"), "{e}");
+        let e = refused(json!({ "accent": "red" }));
+        assert_eq!(e.field.as_deref(), Some("accent"));
+        let e = refused(json!(["scheme"]));
+        assert!(e.message.contains("object"), "{e}");
+
+        // The stock theme offers no structural option at all.
+        let stock = ThemeSchema::default();
+        let e = ThemeSettings::validate(&stock, &json!({ "header_style": "plain" })).unwrap_err();
+        assert!(e.message.contains("does not offer the header_style option"), "{e}");
+        assert!(ThemeSettings::validate(&stock, &json!({ "scheme": "light" })).is_ok());
+    }
+
+    #[test]
+    fn a_font_pair_over_the_budget_or_over_two_web_families_is_refused() {
+        // At the default budget, 120 KB: Literata roman and italic are 202.
+        let mut schema = bolina();
+        schema.font_budget_kb = DEFAULT_FONT_BUDGET_KB;
+        let e = ThemeSettings::validate(
+            &schema,
+            &json!({ "font_heading": "system-serif", "font_body": "literata" }),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("over this theme's font budget"), "{e}");
+        // A system pair loads nothing.
+        assert!(
+            ThemeSettings::validate(
+                &schema,
+                &json!({ "font_heading": "system-serif", "font_body": "system-sans" }),
+            )
+            .is_ok()
+        );
+
+        // Two web families plus the theme's web code face is three.
+        let mut schema = bolina();
+        schema.font_code = Some(FontId::JetbrainsMono);
+        schema.font_budget_kb = MAX_FONT_BUDGET_KB;
+        let e = ThemeSettings::validate(
+            &schema,
+            &json!({ "font_heading": "atkinson-hyperlegible-next", "font_body": "source-serif-4" }),
+        )
+        .unwrap_err();
+        assert!(e.message.contains("3 web font families"), "{e}");
+        // The same family for both leaves two.
+        assert!(
+            ThemeSettings::validate(
+                &schema,
+                &json!({ "font_heading": "source-serif-4", "font_body": "source-serif-4" }),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            web_families(&[FontId::Literata, FontId::Literata, FontId::SystemSans]),
+            1
+        );
+        assert_eq!(
+            font_kb(FontId::Literata, FontId::Literata, None),
+            98 + 104,
+            "a roman two roles share counts once"
+        );
+    }
+
+    #[test]
+    fn a_read_replaces_each_bad_field_alone_and_ignores_unknown_keys() {
+        let schema = bolina();
+        let stored = json!({
+            "v": 1,
+            "values": {
+                "scheme": "dark",
+                "palette": "dropped-palette",
+                "post_list": "grid",
+                "text_size": 9,
+                "sidebar": "right",
+                "logo": "file-id",
+                "accent": "#00ff00",
+            }
+        });
+        let (settings, issues) = ThemeSettings::read(&schema, &stored);
+        assert_eq!(settings.scheme, Scheme::Dark, "a good field is kept");
+        assert_eq!(settings.sidebar, Some(Sidebar::Right), "a good field is kept");
+        assert_eq!(settings.accent.as_deref(), Some("#00ff00"));
+        assert_eq!(
+            settings.palette.as_deref(),
+            Some("bonaccia"),
+            "a dropped palette is the default"
+        );
+        assert_eq!(settings.post_list, Some(PostList::Log), "the default list");
+        assert_eq!(settings.text_size, TextSize::ONE);
+        let fields: Vec<&str> = issues.iter().map(|i| i.field.as_str()).collect();
+        for field in ["palette", "post_list", "text_size", "logo"] {
+            assert!(fields.contains(&field), "{field} reported: {issues:?}");
+        }
+        assert_eq!(issues.len(), 4, "{issues:?}");
+
+        // Not an envelope at all: the defaults, said once.
+        let (settings, issues) = ThemeSettings::read(&schema, &json!("garbage"));
+        assert_eq!(settings, schema.defaults);
+        assert_eq!(issues.len(), 1);
+
+        // A pair that no longer fits the budget is the default pair.
+        let mut tight = schema.clone();
+        tight.font_budget_kb = 100;
+        tight.defaults.font_body = FontId::SystemSerif;
+        let stored = json!({ "v": 1, "values": { "font_body": "literata", "scheme": "light" } });
+        let (settings, issues) = ThemeSettings::read(&tight, &stored);
+        assert_eq!(settings.font_body, FontId::SystemSerif);
+        assert_eq!(settings.scheme, Scheme::Light, "the rest is kept");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+    }
+
+    #[test]
+    fn a_message_is_logged_once() {
+        let message = format!("bg27b once {}", uuid::Uuid::now_v7());
+        assert!(first_time(&message));
+        assert!(!first_time(&message));
+    }
+
+    #[test]
+    fn manifests_refuse_more_than_three_values_and_defaults_outside_their_lists() {
+        let four = ManifestSettings {
+            options: ManifestOptions {
+                post_list: Some(vec![
+                    PostList::Log,
+                    PostList::Cards,
+                    PostList::Full,
+                    PostList::Dense,
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = four.apply(&ThemeSchema::default(), true).unwrap_err();
+        assert!(e.contains("at most 3"), "{e}");
+
+        let outside = ManifestSettings {
+            options: ManifestOptions {
+                post_list: Some(vec![PostList::Log]),
+                ..Default::default()
+            },
+            defaults: SettingsInput {
+                post_list: Some(PostList::Cards),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = outside.apply(&ThemeSchema::default(), true).unwrap_err();
+        assert!(e.starts_with("[defaults]"), "{e}");
+
+        let not_listed = ManifestSettings {
+            defaults: SettingsInput {
+                header_style: Some(HeaderStyle::Plain),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(not_listed.apply(&ThemeSchema::default(), true).is_err());
+
+        let budget = ManifestSettings {
+            font_budget_kb: Some(180),
+            ..Default::default()
+        };
+        assert!(budget.apply(&ThemeSchema::default(), true).is_err(), "no reason");
+        let budget = ManifestSettings {
+            font_budget_kb: Some(300),
+            font_budget_reason: "big".into(),
+            ..Default::default()
+        };
+        assert!(budget.apply(&ThemeSchema::default(), true).is_err(), "over 250");
+    }
+
+    #[test]
+    fn a_child_narrows_options_adds_palettes_and_changes_defaults_but_adds_no_option() {
+        let base = bolina();
+        let child = ManifestSettings {
+            options: ManifestOptions {
+                sidebar: Some(vec![Sidebar::Right]),
+                post_list: Some(vec![PostList::Cards, PostList::Full]),
+                ..Default::default()
+            },
+            defaults: SettingsInput {
+                palette: Some("masthead".into()),
+                ..Default::default()
+            },
+            palettes: vec![Palette {
+                id: "masthead".into(),
+                name: "Masthead".into(),
+            }],
+            ..Default::default()
+        };
+        let schema = child.apply(&base, false).unwrap();
+        assert_eq!(schema.options.sidebar, vec![Sidebar::Right]);
+        assert_eq!(schema.options.header_style, base.options.header_style, "inherited");
+        assert_eq!(schema.palettes.len(), 3, "added to the base's");
+        assert_eq!(schema.defaults.palette.as_deref(), Some("masthead"));
+        assert_eq!(
+            schema.defaults.post_list,
+            Some(PostList::Cards),
+            "the base's default log is narrowed away: the first offered"
+        );
+        assert_eq!(schema.defaults.sidebar, Some(Sidebar::Right));
+        assert_eq!(schema.defaults.font_body, FontId::Literata, "inherited");
+        assert_eq!(schema.font_budget_kb, 250, "inherited");
+
+        let adds_value = ManifestSettings {
+            options: ManifestOptions {
+                post_list: Some(vec![PostList::Grid]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = adds_value.apply(&base, false).unwrap_err();
+        assert!(e.contains("adds post_list grid"), "{e}");
+
+        let mut plain = base.clone();
+        plain.options.featured_images.clear();
+        let adds_option = ManifestSettings {
+            options: ManifestOptions {
+                featured_images: Some(vec![FeaturedImages::On]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let e = adds_option.apply(&plain, false).unwrap_err();
+        assert!(e.contains("adds the option featured_images"), "{e}");
+
+        let adds_font = ManifestSettings {
+            options: ManifestOptions {
+                fonts: Some(vec![FontId::Fraunces]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(adds_font.apply(&base, false).is_err());
+
+        let reuses_palette = ManifestSettings {
+            palettes: vec![Palette {
+                id: "bonaccia".into(),
+                name: "Again".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(reuses_palette.apply(&base, false).is_err());
+    }
+}

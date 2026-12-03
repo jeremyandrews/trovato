@@ -20,6 +20,8 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::state::AppState;
 use crate::theme::ActiveThemes;
+use crate::models::SiteConfig;
+use crate::theme::choice;
 use crate::theme::registry::{self, STOCK};
 
 use super::admin_form;
@@ -191,6 +193,34 @@ async fn appearance_submit(
                 field,
                 format!("There is no theme named {name}."),
             ));
+        } else if field == "default_theme" {
+            // Themes part (b): the default tenant is a blog like any other,
+            // so its theme must be offered to it (`themes_offered`, or its
+            // own `themes_extra`). With neither stored, every theme but an
+            // `extra_only` one is, as before.
+            let offered = SiteConfig::get(state.db(), choice::THEMES_OFFERED_KEY)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
+            let extra = SiteConfig::get_own_for_tenant(
+                state.db(),
+                choice::THEMES_EXTRA_KEY,
+                crate::models::tenant::DEFAULT_TENANT_ID,
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+            .unwrap_or_default();
+            if let Err(message) = choice::check_blog_choice(
+                &state.theme().themes(),
+                offered.as_deref(),
+                &extra,
+                name,
+            ) {
+                errors.push(ValidationError::field(field, message));
+            }
         }
     }
     let form_state =

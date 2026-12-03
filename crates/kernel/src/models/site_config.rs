@@ -168,7 +168,46 @@ pub(crate) fn purge_for_key(key: &str) {
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
 }
 
+/// The per blog keys a blog role may write (`docs/design/hosted-tenancy.md`,
+/// "Per-blog settings"): the blog's theme choice. Every key not listed here
+/// or matched by [`BLOG_ROLE_KEY_PREFIXES`] is written by a network
+/// administrator only, `themes_extra`, `themes_offered`,
+/// `theme_network_default`, `theme_admin` and `theme_css.*` among them. The
+/// blog roles of hosted tenancy part BG4i read this list; until they exist
+/// only a network administrator writes any blog's keys.
+pub const BLOG_ROLE_KEYS: &[&str] = &[crate::theme::registry::DEFAULT_THEME_KEY];
+
+/// Key prefixes a blog role may write: its settings for each theme.
+pub const BLOG_ROLE_KEY_PREFIXES: &[&str] = &[crate::theme::choice::SETTINGS_PREFIX];
+
 impl SiteConfig {
+    /// Whether a blog role may write `key` for its own blog.
+    pub fn blog_role_may_write(key: &str) -> bool {
+        BLOG_ROLE_KEYS.contains(&key)
+            || BLOG_ROLE_KEY_PREFIXES
+                .iter()
+                .any(|prefix| key.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()))
+    }
+
+    /// A tenant's own value for `key`, exactly as stored: never the default
+    /// tenant's value when the tenant has none, and never an `env:` or
+    /// `literal:` reference resolved, for the default tenant too. Every per
+    /// blog theme key is read through this.
+    pub async fn get_own_for_tenant(
+        pool: &PgPool,
+        key: &str,
+        tenant_id: uuid::Uuid,
+    ) -> Result<Option<serde_json::Value>> {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
+        )
+        .bind(key)
+        .bind(tenant_id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to get a tenant's own site config")
+    }
+
     /// Get a configuration value by key (default tenant).
     pub async fn get(pool: &PgPool, key: &str) -> Result<Option<serde_json::Value>> {
         Self::get_for_tenant(pool, key, crate::models::tenant::DEFAULT_TENANT_ID).await

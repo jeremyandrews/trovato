@@ -1,7 +1,7 @@
 //! Choose the theme a request renders with (B108).
 //!
 //! The theme engine renders `/admin` pages with the admin theme and every
-//! other page with the default theme (`theme::registry`). Which one a render
+//! other page with the request's blog's theme (`theme::choice`). Which one a render
 //! is for is set here, once per request, from the request path, so every
 //! template a handler or an outer layer renders (the page, its forms, an
 //! error page) comes from the same theme.
@@ -22,6 +22,14 @@ use axum::response::Response;
 /// that spent a header CSRF token with the next one (`form::csrf`).
 pub async fn scope_theme(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
+    // The blog `resolve_tenant` (an outer layer) resolved this request to:
+    // the default tenant on a single site install, the header's in `header`
+    // mode, the host's in `host` mode.
+    let tenant = request
+        .extensions()
+        .get::<crate::models::tenant::TenantContext>()
+        .map(|t| t.id)
+        .unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
     let session = request
         .extensions()
         .get::<tower_sessions::Session>()
@@ -30,7 +38,11 @@ pub async fn scope_theme(request: Request, next: Next) -> Response {
         session.clone(),
         crate::routes::flash::scope_request(
             session,
-            crate::i18n::scope_request(crate::theme::scope_request(&path, next.run(request))),
+            crate::i18n::scope_request(crate::theme::scope_request_for(
+                &path,
+                tenant,
+                next.run(request),
+            )),
         ),
     )
     .await

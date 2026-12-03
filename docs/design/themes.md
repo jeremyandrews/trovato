@@ -1,8 +1,10 @@
 # Themes: Six Base Themes, Settings Instead of Templates
 
-**Status:** Design. Part (a), the stock CSS split, is built (see "Part (a):
-what this run built" at the end). Parts (b) to (l) build against this document
-in order, one pull request each.
+**Status:** Design. Part (a), the stock CSS split, and part (b), the settings
+schema, per blog theme choice and `base` inheritance, are built (see "Part
+(a): what this run built" and "Part (b): what this run built" at the end).
+Parts (c) to (l) build against this document in order, one pull request
+each.
 
 **Read against:** `origin/main` at `b5356190` (2026-12-02), every fact below
 rechecked on that commit.
@@ -317,9 +319,14 @@ only where a theme lists them.
 | `header_style` | structural | at most three per theme, from the theme's list | a class on `<body>` |
 | `post_list` | structural | at most three per theme | a class on the list wrapper; the kernel picks the item shape (`full` renders the body, every other value the same shared teaser; the teaser carries the list image only in `log`, `cards`, `sections` and `grid`, never in `dense` or `titles`, and only in a theme that lists `featured_images` with it set to `on`, so Cronaca's `cards` have no image) and the grouping (`sections` by the four categories with the most recent posts, `titles` by year with an `h2` per year, otherwise none); never a template per value |
 | `featured_images` | structural | at most `on`, `off`; a theme may list only `on` (Pellicola does); Bolina, Pietra and Rivista list `on`, `off` (default `on`); Cronaca and Foglio do not list it and show no list images | a class on `<body>`; `off` hides the item's image in lists and signatures, never on the post page |
-| `logo`, `logo_dark`, `header_image`, `favicon` | upload | a file id (see "Uploaded images") | markup only, never CSS |
-| `logo_alt`, `header_image_alt` | text | plain text, 1 to 150 characters after trimming, no character of general category Cc or Cf (so no bidi overrides U+202A to U+202E or U+2066 to U+2069) | HTML through autoescape only |
-| `header_image_decorative` | bool | `true`, `false` | empty `alt` when true |
+
+**Uploads and alt text are part (j)'s, not part (b)'s.** `logo`, `logo_dark`,
+`header_image`, `favicon`, `logo_alt`, `header_image_alt` and
+`header_image_decorative` are not in part (b)'s schema, validator or
+`theme.toml` parsing: files and media are about to become items with fields,
+and alt text lives on the media item. Part (j) designs them again after that
+move (see "Uploaded images"); until then a settings write naming one is
+refused as an unknown key, and a stored one is ignored on read.
 
 **Content fields themes read.** By machine name, when the item's type has
 them: `field_image` (the featured image; otherwise, in teaser shapes and
@@ -411,14 +418,14 @@ chose for each. `theme_admin` stays network only: the admin is the network's.
 **Validation on write and on read.** Writes go through one function,
 `ThemeSettings::validate(theme: &ThemeInfo, raw: &Value) -> Result<Self>`,
 which parses into the typed struct, checks every value against the kernel
-bounds and the theme's declared options, checks the two web font family cap,
-checks upload ownership, derives the adjusted accent and returns the value
-to store. A `theme_settings.<machine name>` write is refused unless that theme
+bounds and the theme's declared options, checks the two web font family cap
+and the font budget, and returns the value to store (part (d) adds the
+adjusted accent; upload checks are part (j)'s). A `theme_settings.<machine name>` write is refused unless that theme
 is offered to the blog (`themes_offered` or its `themes_extra`) and installed,
 the same check as `theme_default`. Reads parse the stored JSON field by field
 (`deny_unknown_fields` applies to writes only; on read an unknown key is
 ignored and logged once); a value that no longer validates (a kernel release narrowed a
-bound, a theme dropped a palette, an uploaded file was deleted) is replaced
+bound, a theme dropped a palette or an option) is replaced
 **per field** by the theme's default and logged once at `warn`, so one bad
 field never unstyles a blog.
 
@@ -433,19 +440,32 @@ A missing per blog key means the theme's default (settings) or
 
 **Theme choice.** The per process `ActiveThemes` becomes a per tenant map
 built from `site_config` at start, the same pattern `tenant_domain` uses: no
-query per request. A save on one blog bumps that blog's own generation
-(`Themes` scoped by tenant id), and each process reloads only that blog's
-rows on the bump: one blog's save costs each server one blog's rows, not the
-network's. A change to a network only key (`themes_offered`,
-`theme_network_default`) bumps the network generation and rebuilds the whole
-map, which is rare and operator driven. The request's
+query per request. There is no per blog generation:
+[hosted-tenancy.md](hosted-tenancy.md) ("Cache invalidation per blog") keeps
+`CacheKind::bump` a whole kind generation and rejects per tenant ones. Any
+theme key write, a blog's or the network's, bumps the one existing
+`CacheKind::Themes` generation, and every server rebuilds its whole map from
+`site_config` in one query that loads only the theme keys (the three network
+keys from the default tenant's rows; `theme_default`, `themes_extra` and
+`theme_settings.*` from every tenant's). Theme writes are rare owner and
+operator actions, so a full rebuild is acceptable. **Cost:** a blog that has
+chosen a theme and saved its settings has two rows, plus one per further
+theme whose settings it kept, and one more if it has `themes_extra`; at
+10,000 blogs that is about 20,000 to 30,000 rows of a few hundred bytes each
+(roughly 5 to 10 MB read) per rebuild on each server, once per theme write
+on the network, not per request. The query has no index on `key` alone, so
+it scans `site_config` (every key of every blog); at 10,000 blogs with ten
+keys each, 100,000 rows scanned. If theme writes ever became frequent, the
+answer is an index on `key` or a narrower rebuild, not per blog
+generations. The request's
 `TenantContext` selects the entry inside the existing `scope_request` task
 local, so `ThemeEngine::tera()` picks the blog's theme. A render outside that
 scope (a spawned task such as the password reset and welcome mails, which
 lose the task local) names its blog explicitly; with no blog in scope the
 engine renders `stock` with stock defaults, no per blog sheet and no upload,
 never the default tenant's entry. A part (b) test renders with no scope while
-the default tenant has another theme and a logo, and asserts neither appears.
+the default tenant has another theme and its own settings, and asserts
+neither appears.
 The resolved theme for a blog is:
 
 1. the blog's own `theme_default`, if it is in `themes_offered` (a missing
@@ -1399,7 +1419,7 @@ assertion is shown failing in the pull request, then restored).
 | (b) | An `extra_only` theme is refused on write and never listed for a blog whose `themes_extra` does not name it, with `themes_offered` missing. |
 | (b) | `base` cycle refused; depth over 3 refused; unknown base refuses the child; `base = "../x"` refused without a path join. |
 | (b) | Blog isolation: blog A's settings never render on blog B, by host, in one process, through the per tenant theme map, run with the page and edge caches on. Part (b) does not wait for hosted tenancy's cache work: any in-process page or render cache a themed page passes through is keyed by tenant id (part (b) adds the tenant to the key where it is missing), and when `TENANT_RESOLUTION_METHOD=header` the edge cache layer adds `Vary` on the tenant header, so a cache hit never serves one blog's theme on another's request. |
-| (b) | A blog's save bumps only its own theme generation: another server renders it without a restart and reloads only that blog's rows; withdrawing `theme_network_default` from `themes_offered` renders `stock` on every blog that relied on it. |
+| (b) | A blog's save bumps the whole kind `Themes` generation: another server renders it without a restart (it rebuilds its whole map from the theme keys); withdrawing `theme_network_default` from `themes_offered` renders `stock` on every blog that relied on it. |
 | (c) | CSS injection property test (above); HTML injection through alt text renders escaped. |
 | (c) | Stylesheet cache key: a request for blog B's hash on blog A's host gets A's sheet with `private, max-age=300` and inserts nothing; a malformed hash is 404; no response on the route sets a cookie; a stale hash after a kernel change is never `immutable`. |
 | (d) | Accent adjustment: for 24 hue inputs and every palette, the adjusted accent meets 4.5:1 and 3:1 against every surface in both modes; a deliberately unreachable input falls back to the palette accent. |
@@ -1484,3 +1504,55 @@ original or CC0, stored with their source in `assets/demo/SOURCES.md`.
   depth class render test, the stock only `theme.css` link test, and the
   guard that the page layout and menu state rules sit in `base.css`.
 - Contact sheet with the pixel diff results: `docs/images/bg27a/contact-sheet.png`.
+
+## Part (b): what this run built
+
+**Facts rechecked on `origin/main` at `d22d9158` (2026-12-03).** Unchanged
+from the list above except: hosted tenancy part 2 (BG4d, PR 429) landed, so
+`crate::tenant_scope` now scopes every `host` mode request to its blog, and
+the theme scope layer (`middleware::scope_theme`) runs inside
+`resolve_tenant`, so it reads the request's `TenantContext` in every
+resolution mode. Blog roles (BG4i) are still not merged, so no route lets a
+blog role write a key; `SiteConfig::get_for_tenant` still falls back to the
+default tenant; `CacheKind::Themes` already existed and is the one bumped.
+
+- `crates/kernel/src/theme/settings.rs`: the kernel schema. Closed enums for
+  `scheme`, `line_length`, `density`, `sidebar`, `header_style`, `post_list`,
+  `featured_images` and the fonts; `text_size` as six fixed steps;
+  `ThemeSettings::validate` (strict, `deny_unknown_fields`) and
+  `ThemeSettings::read` (per field, unknown keys ignored, each issue logged
+  once at `warn`); the stored envelope `{ "v": 1, "values": {…} }`.
+- **Fonts, provisionally.** The font table holds provisional upper estimates
+  of each face's roman and italic WOFF2 size, so the budget check works now;
+  part (e) ships the files, measures them and replaces the numbers. The two
+  family cap counts the theme's web `font_code` when it has one (parsed from
+  `theme.toml` here), so a heading and body pair that with the code face
+  would load three web families is refused on write; with only the two
+  owner fields and no web code face the cap cannot be exceeded.
+- `theme.toml`: `for`, `base`, `extra_only`, `font_budget_kb` (at most 250,
+  with `font_budget_reason` when over 120), `font_code`, `[options]`,
+  `[defaults]`, `[[palettes]]` (id and name only; the token sets are part
+  (d)'s). A value outside the kernel enum or an invented option does not
+  parse, and the theme is skipped with a warning as before; more than three
+  structural values, a default outside its own list, or a bad `base` refuses
+  the theme with its reason, listed on the appearance screen.
+- `crates/kernel/src/theme/registry.rs`: `base` resolved through
+  `discover()`'s list only; cycles, depth over 3, an unknown, malformed or
+  refused base refuse the child; a child narrows options, adds palettes and
+  changes defaults and may not add an option. Templates and static files
+  fall back along the chain to stock.
+- `crates/kernel/src/theme/choice.rs`: the per tenant theme map, the three
+  step resolution, the whole map rebuild, and `choice::write`, the one write
+  path with every check above (blog role allowlist, network only keys only on
+  the default tenant, `theme_css.*` refused, offered and installed themes,
+  `extra_only`, settings validation). `SiteConfig::get_own_for_tenant` and
+  the allowlist constants `BLOG_ROLE_KEYS` and `BLOG_ROLE_KEY_PREFIXES`.
+- The engine's render scope carries the request's tenant; outside any scope
+  the stock theme renders with stock defaults. The password reset and admin
+  welcome mails, which are spawned after the response, carry the request's
+  blog into their task.
+- **Not built here:** the edge cache `Vary` on the tenant header in `header`
+  mode (no in-process page or render cache exists for a themed page to pass
+  through, so none needed a tenant in its key); no route or screen writes a
+  blog's theme keys yet (the customise screen is part (k), blog roles BG4i).
+
