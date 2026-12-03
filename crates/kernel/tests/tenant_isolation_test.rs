@@ -58,6 +58,9 @@ fn host_app() -> &'static TestApp {
                 // the plugin's own migrations make.
                 app.ensure_plugin_enabled("trovato_audit_log").await;
                 common::ensure_plugin_tables(&app, "trovato_audit_log");
+                // The redirect table gained `tenant_id` in part 3, and a
+                // gather over it (the redirect admin list) filters on it.
+                common::ensure_plugin_tables(&app, "trovato_redirects");
                 app.state
                     .gather()
                     .reload_from_db()
@@ -2164,6 +2167,38 @@ async fn raw_get(
     (response.status(), location)
 }
 
+/// A request's status and `Location` through the redirect middleware on its
+/// own, behind the blog resolution the real stack runs it behind. (The test
+/// app's router carries no redirect layer.)
+async fn follow_redirect(app: &TestApp, host: &str, path: &str) -> (StatusCode, Option<String>) {
+    use tower::ServiceExt;
+    let router = axum::Router::new()
+        .fallback(|| async { "no redirect" })
+        .layer(axum::middleware::from_fn_with_state(
+            app.state.clone(),
+            trovato_kernel::middleware::check_redirect,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            app.state.clone(),
+            trovato_kernel::middleware::resolve_tenant,
+        ));
+    let response = router
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (response.status(), location)
+}
+
 #[test]
 fn aliases_and_redirects_resolve_per_blog() {
     run_test(async {
@@ -2350,11 +2385,11 @@ fn aliases_and_redirects_resolve_per_blog() {
         // Twice each: the second answer comes from the cache, where a key
         // without the blog would hand one blog the other's entry.
         for _ in 0..2 {
-            for (host, cookies, want) in [
+            for (host, _cookies, want) in [
                 (&host_a, &cookies_a, format!("/target-a-{m}")),
                 (&host_b, &cookies_b, format!("/target-b-{m}")),
             ] {
-                let (status, location) = raw_get(app, host, cookies, &old).await;
+                let (status, location) = follow_redirect(app, host, &old).await;
                 if status != StatusCode::MOVED_PERMANENTLY
                     || location.as_deref() != Some(want.as_str())
                 {
@@ -2364,14 +2399,14 @@ fn aliases_and_redirects_resolve_per_blog() {
                 }
             }
         }
-        let (status, location) = raw_get(app, &host_b, &cookies_b, &b_only_old).await;
+        let (status, location) = follow_redirect(app, &host_b, &b_only_old).await;
         if status != StatusCode::MOVED_PERMANENTLY || location.as_deref() != Some("/elsewhere") {
             failures.push(format!(
                 "positive control {b_only_old} on B: {status} {location:?}"
             ));
         }
         for _ in 0..2 {
-            let (status, location) = raw_get(app, &host_a, &cookies_a, &b_only_old).await;
+            let (status, location) = follow_redirect(app, &host_a, &b_only_old).await;
             if status.is_redirection() || location.is_some() {
                 failures.push(format!("B's redirect fired on A: {status} {location:?}"));
             }
