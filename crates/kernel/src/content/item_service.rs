@@ -1094,6 +1094,80 @@ impl ItemService {
             .await
     }
 
+    /// Change a stored item from type `from` to type `to` inside the
+    /// caller's transaction: the one place an item's type is written after
+    /// it is created.
+    ///
+    /// The caller writes the new revision (with the new type's fields, which
+    /// it has checked with no `previous`, the stored ones being the old
+    /// type's) in the same transaction, and clears the item caches once it
+    /// commits, as for any update (an import clears every cache). The `type`
+    /// column is written here, and the database trigger that queues the item
+    /// for search indexing fires on that update, so the search entry follows
+    /// the new type.
+    ///
+    /// What a type owns needs nothing else: URL aliases and redirects belong
+    /// to the item, not its type, and are left alone so old URLs keep
+    /// working (a path pattern applies when an alias is generated, never to
+    /// stored ones); comments, translations and revisions hang off the item
+    /// id; the comment and publishing defaults, tile visibility rules and
+    /// gather filters read the type at request time.
+    ///
+    /// Refused when `to` is not a content type, or the item is no longer
+    /// stored as `from`, or when either type is a group type or the item is
+    /// content of a group (groups key on the type; left for a follow up).
+    pub(crate) async fn change_type_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        // On the transaction's own connection: the item row is locked, and a
+        // second connection from the pool could wait on a saturated one.
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1)")
+                .bind(to)
+                .fetch_one(&mut **tx)
+                .await
+                .context("failed to check item type existence")?;
+        if !known {
+            anyhow::bail!("content type '{to}' does not exist");
+        }
+        // Groups key on the type: a group is an item of a group type, and a
+        // group allows only certain content types. Nothing here reconciles
+        // that, so refuse rather than leave a group's rows pointing at an
+        // item the group's rules do not allow.
+        let grouped: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM group_type WHERE machine_name IN ($2, $3)) \
+             OR EXISTS(SELECT 1 FROM group_relationship \
+                       WHERE kind = 'content' AND target_type = 'item' AND target_id = $1)",
+        )
+        .bind(id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&mut **tx)
+        .await
+        .context("failed to check the item's groups")?;
+        if grouped {
+            anyhow::bail!(
+                "item {id} cannot change type from '{from}' to '{to}': a group type is \
+                 involved, or the item is content of a group"
+            );
+        }
+        let result = sqlx::query("UPDATE item SET type = $3 WHERE id = $1 AND type = $2")
+            .bind(id)
+            .bind(from)
+            .bind(to)
+            .execute(&mut **tx)
+            .await
+            .context("failed to change the item's type")?;
+        if result.rows_affected() != 1 {
+            anyhow::bail!("item {id} is no longer stored as a '{from}'");
+        }
+        Ok(())
+    }
+
     /// Whether items of `item_type` are moderated: its `moderation` setting
     /// ([`moderation::is_moderated`]). Asked on the write path and by the
     /// forms, never on a read; a type that cannot be read is not moderated.
