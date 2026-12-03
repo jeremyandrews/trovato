@@ -1138,6 +1138,69 @@ pub async fn session_stage(session: &Session) -> Option<Uuid> {
         .filter(|id| *id != LIVE_STAGE_ID)
 }
 
+/// The stage `viewer`'s session reads beside Live, as [`read_stages`]
+/// decides it: `None` on Live. No query when the session asked for no stage,
+/// so a Live read pays nothing for stages.
+pub async fn viewer_stage(
+    state: &AppState,
+    viewer: &UserContext,
+    session: &Session,
+) -> Option<Uuid> {
+    let requested = session_stage(session).await?;
+    read_stages(state, viewer, Some(requested))
+        .await
+        .into_iter()
+        .find(|s| *s != LIVE_STAGE_ID)
+}
+
+/// The stage a save by `viewer` is placed in (B441): as [`viewer_stage`]
+/// decides it for a read, except that a failed stage lookup is an error, not
+/// Live. A read may fall back to Live; a save meant for a stage must never
+/// land on Live because the lookup failed.
+pub async fn write_stage(
+    state: &AppState,
+    viewer: &UserContext,
+    session: &Session,
+) -> anyhow::Result<Option<Uuid>> {
+    let Some(requested) = session_stage(session).await else {
+        return Ok(None);
+    };
+    if requested == LIVE_STAGE_ID || !viewer.can(crate::content::USE_STAGES) {
+        return Ok(None);
+    }
+    let exists = state
+        .items()
+        .stage_view()
+        .await
+        .map(|view| view.stage(requested).is_some());
+    write_stage_of(requested, exists)
+}
+
+/// [`write_stage`]'s decision for a session stage other than Live that the
+/// viewer may use, given whether it exists (or why that could not be told).
+fn write_stage_of(requested: Uuid, exists: anyhow::Result<bool>) -> anyhow::Result<Option<Uuid>> {
+    match exists {
+        Ok(true) => Ok(Some(requested)),
+        Ok(false) => Ok(None),
+        Err(e) => Err(e.context("the stage this save belongs to could not be read")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod write_stage_tests {
+    use super::write_stage_of;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_failed_stage_lookup_fails_the_save_instead_of_writing_live() {
+        let stage = Uuid::now_v7();
+        assert!(write_stage_of(stage, Err(anyhow::anyhow!("pool timed out"))).is_err());
+        assert_eq!(write_stage_of(stage, Ok(true)).unwrap(), Some(stage));
+        assert_eq!(write_stage_of(stage, Ok(false)).unwrap(), None);
+    }
+}
+
 /// The stages a read draws on for `viewer`: the one stage resolver.
 ///
 /// Live, for everyone. A holder of `use stages` (an administrator holds it

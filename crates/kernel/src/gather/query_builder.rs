@@ -222,8 +222,9 @@ impl GatherQueryBuilder {
         let mut sql = query.to_string(PostgresQueryBuilder);
 
         // Post-process: replace placeholders with COALESCE expressions for
-        // translated title and fields when a translation JOIN is active.
-        if self.language.is_some() && self.is_item_table() {
+        // translated title and fields when a translation JOIN is active, and
+        // for a stage's pending revisions when a stage is read (B441).
+        if (self.language.is_some() || self.pending_stage().is_some()) && self.is_item_table() {
             sql = self.apply_translation_coalesce(sql);
         }
 
@@ -243,6 +244,10 @@ impl GatherQueryBuilder {
 
         // Translation overlay: LEFT JOIN item_translation when language is set
         self.add_translation_join(&mut query);
+
+        // A stage's pending revisions (B441): one LEFT JOIN when a stage is
+        // read, none on Live.
+        self.add_pending_join(&mut query);
 
         // JOINs
         self.add_joins(&mut query);
@@ -473,6 +478,79 @@ impl GatherQueryBuilder {
         );
     }
 
+    /// The stage whose pending revisions (B441) a read of this item gather
+    /// shows over Live: the first stage read that is not Live. `None` on
+    /// Live, or for a gather that is not over items or not stage aware, so
+    /// a Live gather's SQL is what it always was.
+    fn pending_stage(&self) -> Option<Uuid> {
+        if !self.is_item_table() || !self.definition.stage_aware {
+            return None;
+        }
+        self.stage_ids
+            .iter()
+            .copied()
+            .find(|s| *s != crate::models::stage::LIVE_STAGE_ID)
+    }
+
+    /// Whether the pending revision overlay applies to `table`.
+    fn pending_applies_to(&self, table: &str) -> bool {
+        self.pending_stage().is_some() && table == self.definition.base_table
+    }
+
+    /// LEFT JOIN the stage's pending revisions, as `_sr` (`item_id`, `title`,
+    /// `fields`), when [`Self::pending_stage`] is set: a subquery of
+    /// `stage_item_revision` for the stage (its primary key's prefix) joined
+    /// to `item_revision` by id, matched on the item. At most one row per
+    /// item (the pointer's primary key is stage and item), so the result's
+    /// cardinality is unchanged.
+    fn add_pending_join(&self, query: &mut SelectStatement) {
+        let Some(stage) = self.pending_stage() else {
+            return;
+        };
+        let pending = Query::select()
+            .column((Alias::new("_p"), Alias::new("item_id")))
+            .column((Alias::new("_r"), Alias::new("title")))
+            .column((Alias::new("_r"), Alias::new("fields")))
+            .from_as(Alias::new("stage_item_revision"), Alias::new("_p"))
+            .join_as(
+                sea_query::JoinType::InnerJoin,
+                Alias::new("item_revision"),
+                Alias::new("_r"),
+                Expr::col((Alias::new("_r"), Alias::new("id")))
+                    .equals((Alias::new("_p"), Alias::new("revision_id"))),
+            )
+            .and_where(Expr::col((Alias::new("_p"), Alias::new("stage_id"))).eq(stage))
+            .to_owned();
+        query.join_subquery(
+            sea_query::JoinType::LeftJoin,
+            pending,
+            Alias::new("_sr"),
+            Expr::col((Alias::new(&self.definition.base_table), Alias::new("id")))
+                .equals((Alias::new("_sr"), Alias::new("item_id"))),
+        );
+    }
+
+    /// `table`'s title as the read shows it before any translation: the
+    /// stage's pending revision's when [`Self::pending_applies_to`] and it
+    /// has one, else the row's.
+    fn base_title_sql(&self, table: &str) -> String {
+        if self.pending_applies_to(table) {
+            format!("COALESCE(\"_sr\".\"title\", \"{table}\".\"title\")")
+        } else {
+            format!("\"{table}\".\"title\"")
+        }
+    }
+
+    /// `table`'s fields as the read shows them before any translation, as
+    /// [`Self::base_title_sql`].
+    fn base_fields_sql(&self, table: &str) -> String {
+        if self.pending_applies_to(table) {
+            format!("COALESCE(\"_sr\".\"fields\", \"{table}\".\"fields\")")
+        } else {
+            format!("\"{table}\".\"fields\"")
+        }
+    }
+
     /// The translation-overlay rule shared by every SQL projection this
     /// builder emits: the translated expression wins whenever it is
     /// non-NULL (including a key the translation explicitly set to JSON
@@ -516,10 +594,17 @@ impl GatherQueryBuilder {
         let select_all = format!("SELECT \"{base}\".*");
 
         if sql.starts_with(&select_all) {
-            let title =
-                Self::coalesce_overlay("\"_tr\".\"title\"", &format!("\"{base}\".\"title\""));
-            let merged_fields = format!("\"{base}\".\"fields\" || \"_tr\".\"fields\"");
-            let fields = Self::coalesce_overlay(&merged_fields, &format!("\"{base}\".\"fields\""));
+            // A stage's pending revision (B441) is what a translation lays
+            // over, and what shows where there is none.
+            let base_title = self.base_title_sql(base);
+            let base_fields = self.base_fields_sql(base);
+            let (title, fields) = if self.language.is_some() {
+                let title = Self::coalesce_overlay("\"_tr\".\"title\"", &base_title);
+                let merged_fields = format!("{base_fields} || \"_tr\".\"fields\"");
+                (title, Self::coalesce_overlay(&merged_fields, &base_fields))
+            } else {
+                (base_title, base_fields)
+            };
             let coalesce_cols =
                 format!("{select_all}, {title} AS \"title\", {fields} AS \"fields\"");
             sql.replacen(&select_all, &coalesce_cols, 1)
@@ -564,12 +649,22 @@ impl GatherQueryBuilder {
                     let expr = self.select_jsonb_extract_expr(table, jsonb_path);
                     query.expr_as(expr, Alias::new(field.result_key()));
                 } else if field.field_name == "title" && self.translation_applies_to(table) {
-                    let expr = Self::coalesce_overlay(
-                        "\"_tr\".\"title\"",
-                        &format!("\"{table}\".\"title\""),
-                    );
+                    let expr =
+                        Self::coalesce_overlay("\"_tr\".\"title\"", &self.base_title_sql(table));
                     query.expr_as(
                         Self::cust_or_null(Some(expr)),
+                        Alias::new(field.result_key()),
+                    );
+                } else if field.field_name == "title" && self.pending_applies_to(table) {
+                    query.expr_as(
+                        Self::cust_or_null(Some(self.base_title_sql(table))),
+                        Alias::new(field.result_key()),
+                    );
+                } else if field.field_name == "fields" && self.pending_applies_to(table) {
+                    // The whole fields object, as a path into it is: the
+                    // stage's pending revision over the Live row.
+                    query.expr_as(
+                        Self::cust_or_null(Some(self.base_fields_sql(table))),
                         Alias::new(field.result_key()),
                     );
                 } else {
@@ -1437,9 +1532,17 @@ impl GatherQueryBuilder {
     /// are deliberately unaffected — this gather's language overlay is a
     /// display concern, not a filtering/sorting one.
     fn select_jsonb_extract_expr(&self, table: &str, path: &str) -> SimpleExpr {
-        let Some(base_sql) = self.jsonb_path_sql(table, path) else {
+        let Some(mut base_sql) = self.jsonb_path_sql(table, path) else {
             return Self::cust_or_null(None);
         };
+        // A stage's pending revision's value (B441), where it has one.
+        if self.pending_applies_to(table)
+            && let Some(pending_sql) = self.jsonb_path_sql("_sr", path)
+        {
+            base_sql = format!(
+                "CASE WHEN \"_sr\".\"item_id\" IS NOT NULL THEN {pending_sql} ELSE {base_sql} END"
+            );
+        }
         if self.translation_applies_to(table)
             && let Some(tr_sql) = self.jsonb_path_sql("_tr", path)
         {
@@ -3072,5 +3175,39 @@ mod tests {
             sql1, sql2,
             "with_language(None) should produce identical SQL"
         );
+    }
+
+    /// A gather that projects the whole `fields` column, read in a stage,
+    /// returns the stage's pending fields over Live's, as a path into them
+    /// and `SELECT *` do; on Live the column is read as it is.
+    #[test]
+    fn an_explicit_fields_projection_in_a_stage_reads_the_pending_revision() {
+        let stage = Uuid::now_v7();
+        let def = || QueryDefinition {
+            base_table: "item".to_string(),
+            fields: vec![
+                QueryField {
+                    field_name: "id".to_string(),
+                    table_alias: None,
+                    label: None,
+                },
+                QueryField {
+                    field_name: "fields".to_string(),
+                    table_alias: None,
+                    label: None,
+                },
+            ],
+            stage_aware: true,
+            ..Default::default()
+        };
+        let staged =
+            GatherQueryBuilder::new_with_stages(def(), vec![stage, LIVE_STAGE_ID]).build(1, 10);
+        assert!(
+            staged.contains("COALESCE(\"_sr\".\"fields\", \"item\".\"fields\") AS \"fields\""),
+            "{staged}"
+        );
+        let live = GatherQueryBuilder::new(def(), LIVE_STAGE_ID).build(1, 10);
+        assert!(!live.contains("_sr"), "{live}");
+        assert!(live.contains("\"item\".\"fields\""), "{live}");
     }
 }

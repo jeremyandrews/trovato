@@ -216,15 +216,90 @@ fn skip_default() -> ConflictResolution {
     resolution_from(&[], false)
 }
 
-/// A stage holding a copy of a Live item, made after Live last changed, so
-/// there is no conflict yet.
-struct Copy {
+/// A stage holding a pending revision of a Live item, based on the Live
+/// item's current revision, so there is no conflict yet.
+struct Pending {
     stage: Uuid,
+    author: Uuid,
     live: Uuid,
-    copy: Uuid,
+    /// The Live item's current revision, the pending revision's base.
+    base: Uuid,
+    /// The pending revision.
+    revision: Uuid,
 }
 
-async fn staged_copy(pool: &PgPool, prefix: &str) -> Copy {
+async fn current_revision(pool: &PgPool, item: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+        .bind(item)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The stage's pending revision of `item`, if it still has one.
+async fn pending_of(pool: &PgPool, stage: Uuid, item: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT revision_id FROM stage_item_revision WHERE stage_id = $1 AND item_id = $2",
+    )
+    .bind(stage)
+    .bind(item)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// A revision of `item` made on `stage` and recorded as the stage's pending
+/// revision, based on `base`. The pointer and the revision go with the item.
+async fn insert_pending(
+    pool: &PgPool,
+    stage: Uuid,
+    author: Uuid,
+    item: Uuid,
+    base: Option<Uuid>,
+    title: &str,
+    at: i64,
+) -> Uuid {
+    let revision = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, stage_id) \
+         VALUES ($1, $2, $3, $4, 1, '{}', $5, $6)",
+    )
+    .bind(revision)
+    .bind(item)
+    .bind(author)
+    .bind(title)
+    .bind(at)
+    .bind(stage)
+    .execute(pool)
+    .await
+    .expect("create pending revision");
+    sqlx::query(
+        "INSERT INTO stage_item_revision \
+         (stage_id, item_id, revision_id, base_revision_id, staged_by, staged_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(stage)
+    .bind(item)
+    .bind(revision)
+    .bind(base)
+    .bind(author)
+    .bind(at)
+    .execute(pool)
+    .await
+    .expect("record pending revision");
+    let cleanup_pool = pool.clone();
+    defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM stage_item_revision WHERE stage_id = $1 AND item_id = $2")
+            .bind(stage)
+            .bind(item)
+            .execute(&cleanup_pool)
+            .await
+            .ok();
+    });
+    revision
+}
+
+async fn staged_revision(pool: &PgPool, prefix: &str) -> Pending {
     let stage = create_stage(pool, prefix).await;
     let (author, _) = create_user(pool, prefix).await;
     let now = chrono::Utc::now().timestamp();
@@ -238,17 +313,26 @@ async fn staged_copy(pool: &PgPool, prefix: &str) -> Copy {
         true,
     )
     .await;
-    let copy = insert_item(
+    let base = current_revision(pool, live)
+        .await
+        .expect("the Live item has a revision");
+    let revision = insert_pending(
         pool,
         stage,
         author,
-        "B429 edge copy",
-        Some(live),
+        live,
+        Some(base),
+        "B429 edge pending",
         now - 500,
-        true,
     )
     .await;
-    Copy { stage, live, copy }
+    Pending {
+        stage,
+        author,
+        live,
+        base,
+        revision,
+    }
 }
 
 // =============================================================================
@@ -262,7 +346,7 @@ async fn staged_copy(pool: &PgPool, prefix: &str) -> Copy {
 fn a_live_edit_in_flight_during_a_publish_makes_it_stale() {
     run_test(async {
         let app = shared_app().await;
-        let seed = staged_copy(&app.db, "b429race").await;
+        let seed = staged_revision(&app.db, "b429race").await;
         let review = app
             .stage()
             .review(seed.stage, &operator(), &skip_default())
@@ -270,14 +354,32 @@ fn a_live_edit_in_flight_during_a_publish_makes_it_stale() {
             .expect("review");
         assert!(review.conflicts.is_empty(), "{:?}", review.conflicts);
 
-        // An editor saves the Live copy, and has not committed yet.
+        // An editor saves the Live item, a new current revision, and has not
+        // committed yet.
         let mut editor = app.db.begin().await.unwrap();
-        sqlx::query("UPDATE item SET title = 'B429 edge live edited', changed = $1 WHERE id = $2")
-            .bind(chrono::Utc::now().timestamp() + 5)
-            .bind(seed.live)
-            .execute(&mut *editor)
-            .await
-            .unwrap();
+        let edited_at = chrono::Utc::now().timestamp() + 5;
+        let edit = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) \
+             VALUES ($1, $2, $3, 'B429 edge live edited', 1, '{}', $4)",
+        )
+        .bind(edit)
+        .bind(seed.live)
+        .bind(seed.author)
+        .bind(edited_at)
+        .execute(&mut *editor)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE item SET title = 'B429 edge live edited', changed = $1, \
+             current_revision_id = $2 WHERE id = $3",
+        )
+        .bind(edited_at)
+        .bind(edit)
+        .bind(seed.live)
+        .execute(&mut *editor)
+        .await
+        .unwrap();
 
         let stages = app.stage().clone();
         let (stage, fingerprint) = (seed.stage, review.fingerprint.clone());
@@ -298,9 +400,14 @@ fn a_live_edit_in_flight_during_a_publish_makes_it_stale() {
         let err = outcome.expect_err("the Live edit makes the review stale");
         assert!(err.downcast_ref::<StaleReview>().is_some(), "{err:#}");
         assert_eq!(
-            stage_of(&app.db, "item", seed.copy).await,
-            Some(seed.stage),
+            pending_of(&app.db, seed.stage, seed.live).await,
+            Some(seed.revision),
             "nothing moved"
+        );
+        assert_eq!(
+            current_revision(&app.db, seed.live).await,
+            Some(edit),
+            "Live keeps the editor's revision"
         );
     });
 }
@@ -483,20 +590,22 @@ fn a_live_edit_without_a_revision_names_nobody() {
             "B429 edge unrevised",
             None,
             now - 1000,
-            false,
-        )
-        .await;
-        insert_item(
-            &app.db,
-            stage,
-            author,
-            "B429 edge unrevised copy",
-            Some(live),
-            now - 500,
             true,
         )
         .await;
-        sqlx::query("UPDATE item SET changed = $1 WHERE id = $2")
+        let base = current_revision(&app.db, live).await;
+        insert_pending(
+            &app.db,
+            stage,
+            author,
+            live,
+            base,
+            "B429 edge unrevised pending",
+            now - 500,
+        )
+        .await;
+        // Live moves off the base to no revision at all.
+        sqlx::query("UPDATE item SET current_revision_id = NULL, changed = $1 WHERE id = $2")
             .bind(now - 100)
             .bind(live)
             .execute(&app.db)
@@ -604,8 +713,8 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
 fn review_and_discard_are_refused_on_a_blogs_host() {
     run_test(async {
         let app = shared_app().await;
-        let seed = staged_copy(&app.db, "b429blog").await;
-        let key = format!("item:{}", seed.copy);
+        let seed = staged_revision(&app.db, "b429blog").await;
+        let key = format!("revision:{}", seed.live);
         let on_blog = Scope {
             tenant: Uuid::now_v7(),
             network_host: false,
@@ -635,7 +744,11 @@ fn review_and_discard_are_refused_on_a_blogs_host() {
                 "{what}: {err:#}"
             );
         }
-        assert_eq!(stage_of(&app.db, "item", seed.copy).await, Some(seed.stage));
+        assert_eq!(
+            pending_of(&app.db, seed.stage, seed.live).await,
+            Some(seed.revision)
+        );
+        assert_eq!(current_revision(&app.db, seed.live).await, Some(seed.base));
     });
 }
 
@@ -658,8 +771,8 @@ async fn json_of(response: axum::response::Response) -> serde_json::Value {
 fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
     run_test(async {
         let app = shared_app().await;
-        let seed = staged_copy(&app.db, "b429gate").await;
-        let entity = format!("item:{}", seed.copy);
+        let seed = staged_revision(&app.db, "b429gate").await;
+        let entity = format!("revision:{}", seed.live);
 
         let post = |path: String, raw: &str, ip: &str, body: serde_json::Value| {
             Request::post(path)
@@ -718,7 +831,11 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             !body.to_string().contains("CSRF"),
             "refused for the permission: {body}"
         );
-        assert_eq!(stage_of(&app.db, "item", seed.copy).await, Some(seed.stage));
+        assert_eq!(
+            pending_of(&app.db, seed.stage, seed.live).await,
+            Some(seed.revision)
+        );
+        assert_eq!(current_revision(&app.db, seed.live).await, Some(seed.base));
 
         let response = app
             .request(post(
@@ -730,7 +847,7 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_of(response).await;
-        assert_eq!(body["items"][0], seed.copy.to_string(), "{body}");
+        assert_eq!(body["revisions"][0], seed.live.to_string(), "{body}");
 
         let response = app
             .request(post(
@@ -748,7 +865,11 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
             Some(64),
             "{body}"
         );
-        assert_eq!(stage_of(&app.db, "item", seed.copy).await, Some(seed.stage));
+        assert_eq!(
+            pending_of(&app.db, seed.stage, seed.live).await,
+            Some(seed.revision)
+        );
+        assert_eq!(current_revision(&app.db, seed.live).await, Some(seed.base));
         assert_eq!(
             stage_of(&app.db, "item", seed.live).await,
             Some(LIVE_STAGE_ID)
