@@ -7,11 +7,13 @@
 //!
 //! - what the router serves under `/user`, and
 //! - which paths no stored redirect may take over
-//!   (`crate::middleware::redirect`) and no redirect or alias may be written
-//!   for (`crate::services::reserved_path`).
+//!   (`crate::middleware::redirect`) and no redirect may be written for
+//!   (`crate::services::reserved_path`; an alias stays refused for all of
+//!   `/user`, which alias resolution never serves).
 //!
 //! A path matches a route the way axum matches it: segment by segment, a
-//! `{param}` segment taking any one non-empty segment. A route whose
+//! `{param}` segment taking any one non-empty segment, judged after
+//! percent-decoding as axum's `Path` decodes it. A route whose
 //! parameters the kernel only serves as UUIDs ([`Param::Uuid`]) matches
 //! only when every parameter is one: `/user/{id}` is a profile for a UUID
 //! and a 404 for a number, so a Drupal `/user/1` redirect is not a kernel
@@ -20,8 +22,11 @@
 //! `serve` refuses, at router build time, a route that is not in a table
 //! [`account_routes`] walks, so a module cannot serve account routes the
 //! protection does not know about. A route registered under `/user` some
-//! other way is still never redirected away from: the middleware also skips
-//! any request axum matched to a `/user` pattern this module does not know.
+//! other way (a plain `.route`, bypassing these tables) is protected only
+//! partly: the middleware skips a direct request axum matched to a `/user`
+//! pattern this module does not know, but a Drupal `/?q=` link to it and
+//! every redirect writer see only these tables. Declare every `/user` route
+//! here.
 
 use axum::Router;
 use axum::routing::MethodRouter;
@@ -38,11 +43,19 @@ pub enum Param {
 }
 
 impl Param {
+    /// Whether the route serves `segment`, a raw (possibly percent-encoded)
+    /// path segment. Judged on the decoded value, as the handler's `Path`
+    /// extractor sees it: `/user/%30190...` is the same profile as
+    /// `/user/0190...`. A segment that does not decode to UTF-8 is not
+    /// served (`Path` refuses it).
     fn accepts(self, segment: &str) -> bool {
-        !segment.is_empty()
+        let Ok(decoded) = urlencoding::decode(segment) else {
+            return false;
+        };
+        !decoded.is_empty()
             && match self {
                 Param::Any => true,
-                Param::Uuid => uuid::Uuid::parse_str(segment).is_ok(),
+                Param::Uuid => uuid::Uuid::parse_str(&decoded).is_ok(),
             }
     }
 }
@@ -164,6 +177,21 @@ mod tests {
         ] {
             assert!(is_account_route(path), "{path}");
         }
+    }
+
+    #[test]
+    fn a_percent_encoded_uuid_matches_as_the_handler_decodes_it() {
+        // `%30` is `0`: the profile route serves the same account.
+        for path in [
+            "/user/%30190a3c4-1b2c-7d3e-8f40-123456789abc",
+            "/user/0190a3c4-1b2c-7d3e-8f40-123456789ab%63",
+            "/user/%30190a3c4-1b2c-7d3e-8f40-123456789abc/cancel",
+            "/user/verify/%61bc",
+        ] {
+            assert!(is_account_route(path), "{path}");
+        }
+        assert!(!is_account_route("/user/%31"), "%31 is 1, not a UUID");
+        assert!(!is_account_route("/user/verify/%FF"), "not UTF-8");
     }
 
     #[test]

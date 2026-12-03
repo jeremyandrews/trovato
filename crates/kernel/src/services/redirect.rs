@@ -182,6 +182,23 @@ fn split_source(source: &str) -> Result<(&str, Option<&str>)> {
     })
 }
 
+/// Refuse a source on a kernel path (`services::reserved_path`).
+///
+/// The refusal is the error itself, not wrapped in a context, so a caller
+/// that shows only the top-level message (the JSON API) still says why. A
+/// failure of the check itself says only that, never the database's own
+/// diagnostic.
+async fn refuse_reserved_source(pool: &PgPool, source: &str) -> Result<()> {
+    let (source_path, _) = split_source(source)?;
+    if crate::services::reserved_path::is_reserved(pool, source_path)
+        .await
+        .context("failed to check the redirect source")?
+    {
+        anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
+    }
+    Ok(())
+}
+
 /// Percent-decode one query key or value, treating `+` as a space the way a
 /// form-encoded query does.
 fn decode_component(raw: &str) -> String {
@@ -306,10 +323,7 @@ impl Redirect {
         status_code: i16,
         language: &str,
     ) -> Result<Self> {
-        let (source_path, _) = split_source(source)?;
-        if crate::services::reserved_path::is_reserved(pool, source_path).await? {
-            anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
-        }
+        refuse_reserved_source(pool, source).await?;
         let source = canonicalize_source(source)?;
 
         if !validate_redirect_destination(destination) {
@@ -358,10 +372,7 @@ impl Redirect {
         status_code: i16,
         language: &str,
     ) -> Result<Option<Self>> {
-        let (source_path, _) = split_source(source)?;
-        if crate::services::reserved_path::is_reserved(pool, source_path).await? {
-            anyhow::bail!("{source_path} is a kernel path and cannot be redirected away from");
-        }
+        refuse_reserved_source(pool, source).await?;
         let source = canonicalize_source(source)?;
 
         if !validate_redirect_destination(destination) {
@@ -564,6 +575,7 @@ impl RedirectService {
         status_code: i16,
         language: &str,
     ) -> Result<Redirect> {
+        refuse_reserved_source(&self.pool, source).await?;
         let canonical_source = canonicalize_source(source)?;
         if Redirect::detect_loop(&self.pool, &canonical_source, destination, language).await? {
             anyhow::bail!(
@@ -590,6 +602,7 @@ impl RedirectService {
         status_code: i16,
         language: &str,
     ) -> Result<Option<Redirect>> {
+        refuse_reserved_source(&self.pool, source).await?;
         let canonical_source = canonicalize_source(source)?;
         if Redirect::detect_loop(&self.pool, &canonical_source, destination, language).await? {
             anyhow::bail!(
