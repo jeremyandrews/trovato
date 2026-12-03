@@ -412,7 +412,10 @@ async fn rows_of(pool: &PgPool, seed: &Seed) -> String {
 }
 
 async fn stage_of(pool: &PgPool, table: &str, id: Uuid) -> Option<Uuid> {
-    sqlx::query_scalar(&format!("SELECT stage_id FROM {table} WHERE id = $1"))
+    // `table` is one of three constant table names, never a value.
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT stage_id FROM {table} WHERE id = $1"
+    )))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -900,9 +903,10 @@ fn discarding_a_staged_deletion_removes_only_the_deletion() {
 /// Live's item, alias and menu link counts.
 async fn live_counts(pool: &PgPool) -> (i64, i64, i64) {
     let count = |table: &'static str| async move {
-        sqlx::query_scalar::<_, i64>(&format!(
+        // `table` is one of three constant table names, never a value.
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE stage_id = $1"
-        ))
+        )))
         .bind(LIVE_STAGE_ID)
         .fetch_one(pool)
         .await
