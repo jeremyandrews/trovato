@@ -121,6 +121,11 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // role by any migration; an administrator holds it implicitly. See
     // `routes::helpers::read_stages`.
     "use stages",
+    // Review what publishing a stage will change, publish it, and discard
+    // entries from it (B429; `stage::review`). Listing stages needs `use
+    // stages`; this one does not imply it. A migration grants it to every
+    // role holding `administer site`; an administrator holds it implicitly.
+    "publish stages",
     "access user profiles",
     "administer users",
     // `/admin/people/rules`: the username, email and address rules that
