@@ -553,8 +553,9 @@ impl Stage {
     /// Returned rather than summed so a refusal can say where the content is. Every
     /// one of these columns is a `RESTRICT` foreign key, so without this the
     /// refusal is a raw constraint error naming a constraint instead of a count.
-    /// Pending revisions are counted too: their pointers cascade with the
-    /// stage, so deleting it would drop unpublished edits without a word.
+    /// Pending revisions are counted too: their pointers are `RESTRICT` like
+    /// the rest, and a stage holding one keeps unpublished edits that a
+    /// delete must not drop.
     pub async fn reference_counts(pool: &PgPool, id: Uuid) -> Result<StageReferences> {
         let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1), \
