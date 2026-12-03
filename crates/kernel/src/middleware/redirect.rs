@@ -35,13 +35,18 @@ use crate::state::AppState;
 /// System paths `check_redirect` never redirects, whether asked for directly
 /// or through a Drupal `?q=`.
 ///
-/// `/user` closes a phishing hole: this middleware runs ahead of route
-/// matching, so a stored redirect whose source is `/user/login` would
-/// otherwise win over the real route and send a visitor to someone's own
-/// redirect destination instead of the kernel's login page. See
-/// `services::reserved_path`, which refuses storing a redirect or alias
-/// source here in the first place; this skip is the second half of that fix,
-/// for any row written before the refusal existed.
+/// The kernel's account routes close a phishing hole: this middleware runs
+/// ahead of the handler, so a stored redirect whose source is `/user/login`
+/// would otherwise win over the real route and send a visitor to someone's
+/// own redirect destination instead of the kernel's login page. They come
+/// from `routes::account`, the same definition the router serves them from,
+/// so a new account route is protected with no edit here. Any other path
+/// under `/user` (a Drupal `/user/1`, `/user/1/track`) is an ordinary path
+/// and its stored redirect is served (B426; PR 410 had skipped all of
+/// `/user`). See `services::reserved_path`, which refuses storing a redirect
+/// or alias source on an account route in the first place; this skip is the
+/// second half of that fix, for any row written before the refusal existed
+/// or by direct SQL.
 fn skips_redirects(path: &str) -> bool {
     path.starts_with("/admin")
         || path.starts_with("/api")
@@ -50,8 +55,7 @@ fn skips_redirects(path: &str) -> bool {
         || path.starts_with("/file")
         || path.starts_with("/install")
         || path.starts_with("/oauth")
-        || path == "/user"
-        || path.starts_with("/user/")
+        || crate::routes::account::is_account_route(path)
         || crate::routes::health::is_probe_path(path)
         || path == "/"
 }
@@ -180,6 +184,19 @@ pub async fn check_redirect(
     // Skip system paths that don't need redirect checking.
     if skips_redirects(path) {
         return next.run(request).await;
+    }
+
+    // Fail closed: a route the router matched under `/user` that the
+    // account definition does not know is still a kernel page. (A known
+    // pattern was already judged above, with its parameters: `/user/{id}`
+    // matched for `/user/1` is not a kernel page.)
+    if let Some(matched) = request.extensions().get::<axum::extract::MatchedPath>() {
+        let pattern = matched.as_str();
+        if (pattern == "/user" || pattern.starts_with("/user/"))
+            && !crate::routes::account::is_account_pattern(pattern)
+        {
+            return next.run(request).await;
+        }
     }
 
     // Skip when the redirects plugin is disabled

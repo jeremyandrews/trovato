@@ -509,7 +509,8 @@ in order, each standing alone behind `TENANT_RESOLUTION_METHOD=host`.
    endpoint. No cache-key or role change. A single-site install's
    behaviour changes in one place only, the reserved paths: a new redirect
    or alias at a kernel path is refused, and a stored redirect from `/user`
-   or `/user/...` is no longer followed. Per-blog `SITE_URL`, first planned
+   or `/user/...` is no longer followed (narrowed by B426 to the kernel's
+   account routes). Per-blog `SITE_URL`, first planned
    here, moved to part 5. Per-blog settings are stored and readable;
    rendering a blog's own site name and slogan waits for part 5, which
    makes page building read the request's blog.
@@ -588,6 +589,11 @@ not started; see "Left for a follow-up part" at the end.
   `check_redirect`'s skip list itself (as `/user` or `/user/...`), closing
   the named phishing hole directly (a stored redirect source of
   `/user/login` can no longer win over the real login route).
+  B426 narrowed both halves to the kernel's own account routes
+  (`routes::account`, the table the router serves them from): a stored
+  redirect from any other path under `/user/`, such as an imported Drupal
+  `/user/1`, is served again and may be written, and the importer refuses
+  an account route too.
 - `services::tenant_service::create_blog`, and `trovato blog create
   <machine_name> --owner <user> [--domain <host>]` calling it, live without
   a restart, by reusing the existing cache-generation-bump mechanism

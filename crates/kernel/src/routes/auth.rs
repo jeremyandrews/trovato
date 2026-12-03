@@ -2391,26 +2391,64 @@ async fn password_change(
     }
 }
 
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/login",
+        param: super::account::Param::Any,
+        methods: || get(login_form).post(login_form_submit),
+    },
+    super::account::AccountRoute {
+        path: "/user/login/json",
+        param: super::account::Param::Any,
+        methods: || post(login),
+    },
+    super::account::AccountRoute {
+        path: "/user/logout",
+        param: super::account::Param::Any,
+        methods: || get(logout_redirect).post(logout),
+    },
+    super::account::AccountRoute {
+        path: "/user/register",
+        param: super::account::Param::Any,
+        methods: || get(register_form).post(register_form_submit),
+    },
+    super::account::AccountRoute {
+        path: "/user/register/json",
+        param: super::account::Param::Any,
+        methods: || post(register_json),
+    },
+    super::account::AccountRoute {
+        path: "/user/verify/{token}",
+        param: super::account::Param::Any,
+        methods: || get(verify_email),
+    },
+    super::account::AccountRoute {
+        path: "/user/verify-email/{token}",
+        param: super::account::Param::Any,
+        methods: || get(verify_email_change),
+    },
+    super::account::AccountRoute {
+        path: "/user/profile",
+        param: super::account::Param::Any,
+        methods: || get(profile_form).post(profile_update),
+    },
+    super::account::AccountRoute {
+        path: "/user/password",
+        param: super::account::Param::Any,
+        methods: || post(password_change),
+    },
+    super::account::AccountRoute {
+        path: "/user/data-export",
+        param: super::account::Param::Any,
+        methods: || get(super::user_data_export::export_my_data),
+    },
+];
+
 /// Create the auth router.
 pub fn router() -> Router<AppState> {
-    Router::new()
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
         .merge(super::user_profile::router())
-        .route("/user/login", get(login_form).post(login_form_submit))
-        .route("/user/login/json", post(login))
-        .route("/user/logout", get(logout_redirect).post(logout))
-        .route(
-            "/user/register",
-            get(register_form).post(register_form_submit),
-        )
-        .route("/user/register/json", post(register_json))
-        .route("/user/verify/{token}", get(verify_email))
-        .route("/user/verify-email/{token}", get(verify_email_change))
-        .route("/user/profile", get(profile_form).post(profile_update))
-        .route("/user/password", post(password_change))
-        .route(
-            "/user/data-export",
-            get(super::user_data_export::export_my_data),
-        )
         .merge(super::mail_preference::router())
 }
 

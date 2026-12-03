@@ -1,0 +1,424 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! B426: a stored redirect under `/user/` is served again, except over a
+//! kernel account route.
+//!
+//! Hosted tenancy part 1 (PR 410) made `check_redirect` skip every path under
+//! `/user` and the write services refuse every source there, to keep a stored
+//! `/user/login` redirect from taking over the login page. That also stranded
+//! every redirect a Drupal site imported for its profile paths (`/user/1`,
+//! `/user/1/track`, `/user/1/track/feed`): they sat in the table and the
+//! request fell to the `/user/{id}` route, which answers 404 for a number.
+//!
+//! These tests hold the narrower rule: a stored `/user/N` redirect is served,
+//! a write of one is accepted, a write of a kernel account route is refused
+//! with the reserved path message, and a path with neither answers as before.
+//! `redirect_account_routes_test` checks every kernel account route the
+//! router serves.
+//!
+//! The middleware runs over the shared test app's router, layered outside it
+//! as `main.rs` layers it ahead of the routes; the test app's own router does
+//! not carry it.
+//!
+//! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
+
+mod common;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app, user_holding};
+use serde_json::json;
+use tower::ServiceExt;
+use trovato_kernel::import::{ImportFailed, import};
+use uuid::Uuid;
+
+/// One app for the whole file, built after the redirects plugin is enabled:
+/// the redirect cache exists only on a state built with it on.
+static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// The tests that store a `/user/1` redirect take turns: two rows for the
+/// same source would make which one answers a matter of timing.
+static USER_1: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn app() -> &'static TestApp {
+    let app = APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                shared_app()
+                    .await
+                    .ensure_plugin_enabled("trovato_redirects")
+                    .await;
+                TestApp::new().await
+            })
+        })
+        .join()
+        .expect("test app init thread panicked")
+    });
+    common::ensure_plugin_tables(app, "trovato_redirects");
+    assert!(
+        app.state.redirect_cache().is_some(),
+        "the redirects plugin is enabled"
+    );
+    app
+}
+
+/// `request` through the redirect middleware, then the kernel's routes.
+async fn through_kernel(request: Request<Body>) -> axum::response::Response {
+    let app = app();
+    let router = Router::new()
+        .fallback(move |request: axum::extract::Request| async move { app.request(request).await })
+        .layer(axum::middleware::from_fn_with_state(
+            app.state.clone(),
+            trovato_kernel::middleware::check_redirect,
+        ));
+    router.oneshot(request).await.unwrap()
+}
+
+/// The status and `Location` of a GET for `uri` through the middleware and
+/// the kernel.
+async fn get(uri: &str) -> (StatusCode, Option<String>) {
+    let response = through_kernel(Request::get(uri).body(Body::empty()).unwrap()).await;
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (response.status(), location)
+}
+
+/// The status of a GET for `uri` through the kernel alone, no middleware.
+async fn kernel_only(uri: &str) -> StatusCode {
+    app()
+        .request(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .status()
+}
+
+/// Insert a redirect row directly, as an import or an older release would
+/// have left it, and remove it when the test ends.
+async fn store(source: &str, destination: &str, status: i16) -> Uuid {
+    let app = app();
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO redirect (id, source, destination, status_code, language, created) \
+         VALUES ($1, $2, $3, $4, '', 0) RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(source)
+    .bind(destination)
+    .bind(status)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    forget(id);
+    app.state.redirect_cache().unwrap().clear();
+    id
+}
+
+/// Remove a redirect by id when the test ends.
+fn forget(id: Uuid) {
+    let pool = app().db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM redirect WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+}
+
+/// Remove every redirect with `source` when the test ends. For a write the
+/// test made through a form, the API or the importer, which may have
+/// succeeded when it should not have.
+fn forget_source(source: &'static str) {
+    let pool = app().db.clone();
+    defer_cleanup(move || async move {
+        let _ =
+            sqlx::query("DELETE FROM redirect WHERE source = $1 AND destination LIKE '/b426-%'")
+                .bind(source)
+                .execute(&pool)
+                .await;
+    });
+}
+
+async fn count_with_source(source: &str, destination: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM redirect WHERE source = $1 AND destination = $2")
+        .bind(source)
+        .bind(destination)
+        .fetch_one(&app().db)
+        .await
+        .unwrap()
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// 1. A stored redirect under /user is served
+// ---------------------------------------------------------------------------
+
+/// The Drupal profile paths a migrated site imported redirects for answer
+/// with their redirect, `301` to the page it names.
+#[test]
+fn a_stored_user_profile_redirect_is_served() {
+    run_test(async {
+        hold_until_cleanup(USER_1.lock().await);
+        // An existing page: the login form answers 200 to anyone.
+        let destination = "/user/login";
+        assert_eq!(kernel_only(destination).await, StatusCode::OK);
+
+        for source in ["/user/1", "/user/1/track", "/user/1/track/feed"] {
+            store(source, destination, 301).await;
+            let (status, location) = get(source).await;
+            assert_eq!(status, StatusCode::MOVED_PERMANENTLY, "{source}");
+            assert_eq!(location.as_deref(), Some(destination), "{source}");
+        }
+    });
+}
+
+/// A `/user/N` redirect is followed through a Drupal non-clean URL too, in
+/// one hop.
+#[test]
+fn a_stored_user_profile_redirect_is_served_through_drupal_q() {
+    run_test(async {
+        hold_until_cleanup(USER_1.lock().await);
+        store("/user/1", "/user/login", 302).await;
+        let (status, location) = get("/?q=user/1").await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(location.as_deref(), Some("/user/login"));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 3. A path under /user with no route and no redirect is unchanged
+// ---------------------------------------------------------------------------
+
+/// With no stored redirect, a path under `/user` answers exactly as the
+/// kernel answers it without the middleware: `/user/{id}` with a number is
+/// still the 404 it was, and so is a deeper path no route owns.
+#[test]
+fn a_user_path_with_no_redirect_answers_as_before() {
+    run_test(async {
+        let id = Uuid::now_v7();
+        let number = 900_000_000 + id.as_u128() % 99_999_999;
+        let s = id.simple().to_string();
+        for path in [
+            format!("/user/{number}"),
+            format!("/user/{number}/track"),
+            format!("/user/{number}/track/feed"),
+            format!("/user/b426-{}/nothing-here", &s[20..]),
+        ] {
+            let (status, location) = get(&path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(location, None, "{path}");
+            assert_eq!(kernel_only(&path).await, status, "{path}");
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 4. Writes: a kernel account route is refused, /user/1 is accepted
+// ---------------------------------------------------------------------------
+
+/// Kernel account routes a write must refuse, parameterised ones included.
+const KERNEL_SOURCES: [&str; 5] = [
+    "/user/login",
+    "/user/logout",
+    "/user/register",
+    "/user/verify/b426-token",
+    "/user/password-reset/b426-token",
+];
+
+/// A redirect administrator's session cookies.
+async fn administrator(prefix: &str) -> String {
+    let (_, cookies) = user_holding(
+        app(),
+        prefix,
+        &[
+            "access administration pages",
+            "view redirects",
+            "administer redirects",
+        ],
+    )
+    .await;
+    cookies
+}
+
+async fn add_form(cookies: &str) -> String {
+    let response = app()
+        .request_with_cookies(
+            Request::get("/admin/config/redirects/add")
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    body_text(response).await
+}
+
+/// Submit the admin add form for `source` to `destination`.
+async fn submit_form(cookies: &str, source: &str, destination: &str) -> (StatusCode, String) {
+    let fields = common::form_fields(&add_form(cookies).await, "redirect_form");
+    let body = format!(
+        "{fields}&source={}&destination={}&status_code=301&language=",
+        urlencoding::encode(source),
+        urlencoding::encode(destination),
+    );
+    let response = app()
+        .request_with_cookies(
+            Request::post("/admin/config/redirects/add")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_text(response).await)
+}
+
+#[test]
+fn the_admin_form_refuses_a_kernel_account_route_and_accepts_user_1() {
+    run_test(async {
+        hold_until_cleanup(USER_1.lock().await);
+        let cookies = administrator("b426-form").await;
+        let destination = "/b426-form-dest";
+        for source in KERNEL_SOURCES {
+            forget_source(source);
+            let (status, text) = submit_form(&cookies, source, destination).await;
+            assert_eq!(status, StatusCode::OK, "{source}: {text}");
+            let form = common::form_in(&text, "redirect_form").expect("the form again");
+            assert!(
+                form.contains(&format!(
+                    "{} is a kernel path and cannot be used here.",
+                    source.replace('/', "&#x2F;")
+                )),
+                "{source}: {form}"
+            );
+            assert_eq!(count_with_source(source, destination).await, 0, "{source}");
+        }
+
+        forget_source("/user/1");
+        let (status, text) = submit_form(&cookies, "/user/1", destination).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{text}");
+        assert_eq!(count_with_source("/user/1", destination).await, 1);
+    });
+}
+
+/// POST a redirect through the JSON API.
+async fn api_create(cookies: &str, source: &str, destination: &str) -> (StatusCode, String) {
+    let html = add_form(cookies).await;
+    let marker = "name=\"_token\" value=\"";
+    let start = html.find(marker).expect("csrf token field") + marker.len();
+    let token = html[start..].split('"').next().unwrap().to_string();
+    let response = app()
+        .request_with_cookies(
+            Request::post("/api/v1/redirect")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-CSRF-Token", &token)
+                .body(Body::from(
+                    json!({
+                        "source": source,
+                        "destination": destination,
+                        "status_code": 301,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let status = response.status();
+    (status, body_text(response).await)
+}
+
+#[test]
+fn the_api_refuses_a_kernel_account_route_and_accepts_user_1() {
+    run_test(async {
+        hold_until_cleanup(USER_1.lock().await);
+        let cookies = administrator("b426-api").await;
+        let destination = "/b426-api-dest";
+        for source in KERNEL_SOURCES {
+            forget_source(source);
+            let (status, text) = api_create(&cookies, source, destination).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{source}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "{source} is a kernel path and cannot be redirected away from"
+                )),
+                "{source}: {text}"
+            );
+            assert_eq!(count_with_source(source, destination).await, 0, "{source}");
+        }
+
+        forget_source("/user/1");
+        let (status, text) = api_create(&cookies, "/user/1", destination).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(count_with_source("/user/1", destination).await, 1);
+    });
+}
+
+/// Run `trovato import` on one redirect record.
+async fn import_redirect(id: Uuid, source: &str, destination: &str) -> anyhow::Result<()> {
+    let line = json!({
+        "type": "redirect", "id": id, "source": source,
+        "destination": destination, "created": 1_420_070_400_i64,
+    });
+    import(&app().state, format!("{line}\n").as_bytes(), false)
+        .await
+        .map(|_| ())
+}
+
+#[test]
+fn the_importer_refuses_a_kernel_account_route_and_accepts_user_1() {
+    run_test(async {
+        hold_until_cleanup(USER_1.lock().await);
+        let destination = "/b426-import-dest";
+        for source in KERNEL_SOURCES {
+            let id = Uuid::now_v7();
+            forget(id);
+            let error = import_redirect(id, source, destination)
+                .await
+                .expect_err(source);
+            let failed = error
+                .downcast_ref::<ImportFailed>()
+                .unwrap_or_else(|| panic!("{source}: {error:#}"));
+            assert!(
+                failed.message.contains(&format!(
+                    "{source} is a kernel path and cannot be redirected away from"
+                )),
+                "{source}: {failed}"
+            );
+            assert_eq!(count_with_source(source, destination).await, 0, "{source}");
+        }
+
+        let id = Uuid::now_v7();
+        forget(id);
+        import_redirect(id, "/user/1", destination)
+            .await
+            .expect("a /user/1 redirect imports");
+        assert_eq!(count_with_source("/user/1", destination).await, 1);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 5. What PR 410 added is unchanged
+// ---------------------------------------------------------------------------
+
+/// `/?q=user/login` still reaches the real login route, whatever a stored
+/// `/user/login` row says. (An unknown host's bare 404 is held by
+/// `tenant_host_resolution_test`.)
+#[test]
+fn drupal_q_user_login_still_reaches_the_login_route() {
+    run_test(async {
+        store("/user/login", "https://evil.example/login", 301).await;
+        let (status, location) = get("/?q=user/login").await;
+        assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location.as_deref(), Some("/user/login"));
+        let (status, location) = get("/user/login").await;
+        assert_eq!(status, StatusCode::OK, "{location:?}");
+    });
+}
