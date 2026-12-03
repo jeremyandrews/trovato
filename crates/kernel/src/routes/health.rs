@@ -354,8 +354,9 @@ impl WaitingServer {
     ///
     /// No connection is dropped unanswered on the way: those still in the
     /// backlog are left there for the full server, and every one the waiting
-    /// server has accepted gets an answer to the request it sends (see
-    /// [`stop_accepting`](Self::stop_accepting)). What a client may lose is
+    /// server has accepted gets an answer to the request it sends within the
+    /// bound below (see [`stop_accepting`](Self::stop_accepting)). What a
+    /// client may lose is
     /// only a request it sends on a kept-alive connection after an answer
     /// already told it `Connection: close`, or after that connection sat
     /// idle when the hand-over started, as with any server closing an idle
