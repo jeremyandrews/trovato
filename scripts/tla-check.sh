@@ -11,9 +11,13 @@
 # longer sees the bug it was written to catch, and a green run of the real
 # configuration would prove nothing.
 #
-# tla2tools.jar is pinned by version and SHA-256 and downloaded to
-# $TLA_JAR_DIR (default: $TMPDIR, or /tmp). A file there with the wrong
-# checksum is refused, not used. JAVA names the Java to run (default: java).
+# tla2tools.jar is pinned by version and SHA-256. It is downloaded into a
+# directory this script makes for itself (mktemp, mode 0700), checked there,
+# and run from there, so nothing another user can write to is ever opened.
+# TLA_JAR_DIR may name a directory holding a copy already downloaded
+# (tla2tools-<version>.jar); that copy is read once into the private
+# directory and checked like a download. JAVA names the Java to run
+# (default: java); TLC_JAVA_OPTS its options.
 set -euo pipefail
 
 TLA_VERSION="v1.7.4"
@@ -22,9 +26,13 @@ TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 specs="$root/verification/tla"
-jar_dir="${TLA_JAR_DIR:-${TMPDIR:-/tmp}}"
-jar="$jar_dir/tla2tools-${TLA_VERSION}.jar"
 java="${JAVA:-java}"
+java_opts="${TLC_JAVA_OPTS:--XX:+UseParallelGC -XX:MaxRAMPercentage=75}"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+chmod 700 "$work"
+jar="$work/tla2tools.jar"
 
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -34,19 +42,18 @@ sha256() {
     fi
 }
 
-mkdir -p "$jar_dir"
-if [ ! -f "$jar" ]; then
-    curl -fsSL --retry 3 -o "$jar.part" "$TLA_URL"
-    mv "$jar.part" "$jar"
+cached="${TLA_JAR_DIR:+$TLA_JAR_DIR/tla2tools-${TLA_VERSION}.jar}"
+if [ -n "$cached" ] && [ -f "$cached" ]; then
+    cp "$cached" "$jar"
+else
+    curl -fsSL --retry 3 -o "$jar" "$TLA_URL"
 fi
 got="$(sha256 "$jar")"
 if [ "$got" != "$TLA_SHA256" ]; then
-    echo "::error::$jar has SHA-256 $got, expected $TLA_SHA256" >&2
+    echo "::error::tla2tools.jar has SHA-256 $got, expected $TLA_SHA256" >&2
     exit 1
 fi
 
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
 cp "$specs"/*.tla "$specs"/*.cfg "$work"/
 
 status=0
@@ -56,7 +63,8 @@ for cfg in "$work"/*.cfg; do
     log="$work/$name.log"
     echo "::group::TLC $spec with $name.cfg"
     set +e
-    (cd "$work" && "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+    # shellcheck disable=SC2086 # java_opts is a list of options
+    (cd "$work" && "$java" $java_opts -cp "$jar" tlc2.TLC \
         -workers auto -deadlock -cleanup -difftrace \
         -metadir "$work/states-$name" \
         -config "$name.cfg" "$spec.tla") >"$log" 2>&1

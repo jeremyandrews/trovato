@@ -281,8 +281,8 @@ fn purge_flash_message(outcome: DrainOutcome) -> String {
         DrainOutcome::Dispatched { tags, all: false } => {
             format!("Purge sent: {}.", tags.join(", "))
         }
-        DrainOutcome::Failed { .. } => {
-            "The CDN purge plugin failed; the purge stays pending and is sent again within a second."
+        DrainOutcome::Failed => {
+            "The CDN purge plugin failed; the purge stays pending and the next drain sends it again."
                 .to_string()
         }
         DrainOutcome::NoPlugin => "No CDN purge plugin is enabled; nothing was sent.".to_string(),

@@ -11,13 +11,18 @@
 //! bumps later a counter can be back at exactly the value a server saw, and
 //! that server would keep what it has. So each poll also reads the hash's
 //! epoch (a random number in the field `_epoch`, written with `HSETNX` when it
-//! is missing, in the same transaction as the read) and Redis's `run_id`
-//! (`INFO server`), which every Redis process has its own of. A different
-//! epoch or run id than last time clears every kind (B405).
+//! is missing) and which Redis answered: its `run_id` (`INFO server`, new on
+//! every restart) and its `master_replid` (`INFO replication`, new on every
+//! promotion, a failback to an earlier primary included). A different epoch,
+//! run id or replication id than last time clears every kind (B405). One poll
+//! is one round trip and one transaction.
 //!
 //! A bump that fails, Redis being unreachable, is owed: the writing server
-//! remembers the kind and its poller sends the bump before its next successful
-//! read. `verification/tla/CacheGenerations.tla` models all of this, and
+//! remembers the kind and its poller sends the bump with its next successful
+//! read. The process's watcher starts from a baseline read before the server
+//! fills any cache; without one, its first read clears every kind. A clear
+//! whose reload from Postgres failed is tried again on every poll until it
+//! takes. `verification/tla/CacheGenerations.tla` models all of this, and
 //! `docs/design/cache-invalidation.md` states the bound it gives.
 //!
 //! No messages, no payload, no origin: a bump clears the whole kind, including
@@ -218,15 +223,48 @@ async fn increment(redis: &redis::Client, key: &str, kinds: &[CacheKind]) -> any
     Ok(())
 }
 
+/// What a clear callback says: `()` or `true` when the cache was cleared,
+/// `false` when it could not be (a reload from Postgres failed and the old
+/// entries are still served). A kind that was not cleared is tried again on
+/// every poll until it is, whether or not the counters change again.
+pub trait ClearOutcome {
+    /// Whether the clear took effect.
+    fn cleared(self) -> bool;
+}
+
+impl ClearOutcome for () {
+    fn cleared(self) -> bool {
+        true
+    }
+}
+
+impl ClearOutcome for bool {
+    fn cleared(self) -> bool {
+        self
+    }
+}
+
+/// Read the generations once, as the baseline the process's watcher starts
+/// from: call it before the server first fills any cache. Without a baseline
+/// a watcher clears every kind on its first successful read, since a write may
+/// have landed between the caches filling and that read.
+pub async fn take_baseline() {
+    if let Some(global) = GLOBAL.get() {
+        global.take_baseline().await;
+    }
+}
+
 /// Poll the counters forever, calling `clear` for each kind that changed, and
 /// for every kind when Redis restarted, failed over or lost the hash.
 ///
-/// The first successful read only records what it saw. A watcher on the Redis
-/// [`init`] was given also sends the bumps this process owes.
-pub fn spawn_watcher<F, Fut>(redis: redis::Client, clear: F)
+/// A watcher on the Redis [`init`] was given starts from the baseline
+/// [`take_baseline`] read, and also sends the bumps this process owes. Any
+/// other watcher clears every kind on its first successful read.
+pub fn spawn_watcher<F, Fut, O>(redis: redis::Client, clear: F)
 where
     F: Fn(CacheKind) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
+    Fut: Future<Output = O> + Send,
+    O: ClearOutcome,
 {
     match GLOBAL.get() {
         Some(global) if same_redis(&global.redis, &redis) => global.spawn_watcher(clear),
@@ -249,12 +287,23 @@ pub struct Generations {
     key: String,
     /// Kinds a bump from this process failed to reach Redis for.
     owed: Mutex<HashSet<CacheKind>>,
+    /// What [`Self::take_baseline`] read, for the first watcher to start from.
+    baseline: Mutex<Option<Snapshot>>,
+}
+
+/// Which Redis process answered, in which role. `run_id` changes when Redis
+/// restarts; `master_replid` changes whenever a server is promoted to
+/// primary, including a failback to a process that was primary before and so
+/// still has its old `run_id`. `None` when this Redis refuses `INFO`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    run_id: Option<String>,
+    replid: Option<String>,
 }
 
 /// What one poll read.
 struct Snapshot {
-    /// Redis's `run_id`, or `None` when this Redis refuses `INFO`.
-    run_id: Option<String>,
+    identity: Option<Identity>,
     epoch: Option<i64>,
     counters: HashMap<String, i64>,
 }
@@ -266,6 +315,7 @@ impl Generations {
             redis,
             key: key.into(),
             owed: Mutex::new(HashSet::new()),
+            baseline: Mutex::new(None),
         })
     }
 
@@ -310,27 +360,62 @@ impl Generations {
         self.owed_set().extend(kinds.iter().copied());
     }
 
+    /// [`take_baseline`] for this hash. A read that fails leaves no
+    /// baseline, and the watcher then clears everything on its first read.
+    pub async fn take_baseline(&self) {
+        let read = match self.redis.bounded_connection().await {
+            Ok(mut conn) => self.poll_with_fallback(&mut conn, &mut true).await,
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(snapshot) => {
+                *self.baseline.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            }
+            Err(e) => warn!(
+                error = %e,
+                "cannot read cache generations at startup; every cache is cleared once they \
+                 can be read"
+            ),
+        }
+    }
+
     /// [`spawn_watcher`] on this hash.
-    pub fn spawn_watcher<F, Fut>(self: &Arc<Self>, clear: F)
+    pub fn spawn_watcher<F, Fut, O>(self: &Arc<Self>, clear: F)
     where
         F: Fn(CacheKind) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send,
+        Fut: Future<Output = O> + Send,
+        O: ClearOutcome,
     {
         let this = Arc::clone(self);
+        let baseline = this
+            .baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         tokio::spawn(async move {
-            let mut seen: Option<Snapshot> = None;
+            let mut seen: Option<Snapshot> = baseline;
+            // Kinds whose last clear did not take effect.
+            let mut uncleared: HashSet<CacheKind> = HashSet::new();
             let mut conn = None;
             let mut failing = false;
-            let mut warned_no_run_id = false;
+            let mut ask_info = true;
+            let mut warned_no_info = false;
             let mut tick = tokio::time::interval(POLL_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
+                // A clear that failed is tried again on every poll, Redis or
+                // not: the change it was for is already in the past.
+                for kind in std::mem::take(&mut uncleared) {
+                    if !clear(kind).await.cleared() {
+                        uncleared.insert(kind);
+                    }
+                }
                 let read = match conn.as_mut() {
-                    Some(c) => this.poll(c).await,
+                    Some(c) => this.poll_with_fallback(c, &mut ask_info).await,
                     None => match this.redis.bounded_connection().await {
                         Ok(mut c) => {
-                            let r = this.poll(&mut c).await;
+                            let r = this.poll_with_fallback(&mut c, &mut ask_info).await;
                             conn = Some(c);
                             r
                         }
@@ -352,29 +437,42 @@ impl Generations {
                     info!("cache generations readable again");
                     failing = false;
                 }
-                if current.run_id.is_none() && !warned_no_run_id {
+                if current.identity.is_none() && !warned_no_info {
                     warn!(
                         "Redis refuses INFO, so a failover to a replica that lagged is not \
-                         noticed; caches may serve what such a failover lost until their TTLs"
+                         noticed; caches may serve what such a failover lost until their TTLs. \
+                         Allow INFO for this Redis user."
                     );
-                    warned_no_run_id = true;
+                    warned_no_info = true;
                 }
-                if let Some(previous) = &seen {
-                    let reset =
-                        current.epoch != previous.epoch || current.run_id != previous.run_id;
-                    if reset {
+                let reset = match &seen {
+                    None => {
                         info!(
-                            "Redis restarted, failed over or lost the cache generations; \
-                             clearing every cache"
+                            "first read of the cache generations without a baseline; clearing \
+                             every cache"
                         );
+                        true
                     }
-                    for kind in CacheKind::ALL {
-                        if reset
-                            || current.counters.get(kind.as_str())
-                                != previous.counters.get(kind.as_str())
-                        {
-                            clear(kind).await;
+                    Some(previous) => {
+                        let reset = current.epoch != previous.epoch
+                            || current.identity != previous.identity;
+                        if reset {
+                            info!(
+                                "Redis restarted, failed over or lost the cache generations; \
+                                 clearing every cache"
+                            );
                         }
+                        reset
+                    }
+                };
+                for kind in CacheKind::ALL {
+                    let changed = reset
+                        || seen.as_ref().is_some_and(|previous| {
+                            current.counters.get(kind.as_str())
+                                != previous.counters.get(kind.as_str())
+                        });
+                    if changed && !clear(kind).await.cleared() {
+                        uncleared.insert(kind);
                     }
                 }
                 seen = Some(current);
@@ -382,70 +480,98 @@ impl Generations {
         });
     }
 
-    /// One poll: send what this process owes, then read the run id, and set
-    /// the epoch if it is missing and read the hash in one transaction.
+    /// [`Self::poll`], and once more without `INFO` if Redis refused the
+    /// first attempt with a command error (an ACL, a managed Redis that
+    /// blocks it). `ask_info` remembers that for later polls.
+    async fn poll_with_fallback(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+        ask_info: &mut bool,
+    ) -> redis::RedisResult<Snapshot> {
+        match self.poll(conn, *ask_info).await {
+            Err(e)
+                if *ask_info
+                    && !(e.is_io_error()
+                        || e.is_timeout()
+                        || e.is_connection_dropped()
+                        || e.is_connection_refusal()) =>
+            {
+                *ask_info = false;
+                self.poll(conn, false).await
+            }
+            other => other,
+        }
+    }
+
+    /// One poll, in one round trip and one transaction: send what this
+    /// process owes, read which Redis process answers and in which role, set
+    /// the epoch if it is missing, and read the hash.
     async fn poll(
         &self,
         conn: &mut redis::aio::MultiplexedConnection,
+        with_info: bool,
     ) -> redis::RedisResult<Snapshot> {
         let owed: Vec<CacheKind> = std::mem::take(&mut *self.owed_set()).into_iter().collect();
-        if !owed.is_empty() {
-            let mut pipe = redis::pipe();
-            pipe.atomic();
-            for kind in &owed {
-                pipe.hincr(&self.key, kind.as_str(), 1).ignore();
-            }
-            if let Err(e) = pipe.query_async::<()>(conn).await {
+        // Positive and never zero.
+        let fresh_epoch = (rand::random::<i64>() & i64::MAX) | 1;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for kind in &owed {
+            pipe.hincr(&self.key, kind.as_str(), 1).ignore();
+        }
+        if with_info {
+            pipe.cmd("INFO").arg("server");
+            pipe.cmd("INFO").arg("replication");
+        }
+        pipe.hset_nx(&self.key, EPOCH_FIELD, fresh_epoch).ignore();
+        pipe.hgetall(&self.key);
+        let read: redis::RedisResult<(Option<String>, Option<String>, HashMap<String, i64>)> =
+            if with_info {
+                pipe.query_async::<(String, String, HashMap<String, i64>)>(conn)
+                    .await
+                    .map(|(server, replication, counters)| {
+                        (Some(server), Some(replication), counters)
+                    })
+            } else {
+                pipe.query_async::<(HashMap<String, i64>,)>(conn)
+                    .await
+                    .map(|(counters,)| (None, None, counters))
+            };
+        let (server, replication, counters) = match read {
+            Ok(read) => read,
+            Err(e) => {
+                // The transaction did not run, so neither did the bumps.
                 self.owe(&owed);
                 return Err(e);
             }
+        };
+        if !owed.is_empty() {
             info!(
                 kinds = ?owed.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
                 "sent the cache generation bumps owed since Redis was unreachable"
             );
         }
-
-        let run_id = match redis::cmd("INFO")
-            .arg("server")
-            .query_async::<String>(conn)
-            .await
-        {
-            Ok(info) => parse_run_id(&info),
-            Err(e)
-                if e.is_io_error()
-                    || e.is_timeout()
-                    || e.is_connection_dropped()
-                    || e.is_connection_refusal() =>
-            {
-                return Err(e);
-            }
-            // Refused (an ACL, a managed Redis): go on without it.
-            Err(_) => None,
+        let identity = match (server, replication) {
+            (Some(server), Some(replication)) => Some(Identity {
+                run_id: info_field(&server, "run_id"),
+                replid: info_field(&replication, "master_replid"),
+            }),
+            _ => None,
         };
-
-        // Positive and never zero.
-        let fresh_epoch = (rand::random::<i64>() & i64::MAX) | 1;
-        let (counters,): (HashMap<String, i64>,) = redis::pipe()
-            .atomic()
-            .hset_nx(&self.key, EPOCH_FIELD, fresh_epoch)
-            .ignore()
-            .hgetall(&self.key)
-            .query_async(conn)
-            .await?;
         Ok(Snapshot {
-            run_id,
+            identity,
             epoch: counters.get(EPOCH_FIELD).copied(),
             counters,
         })
     }
 }
 
-/// The `run_id:` line of `INFO server`.
-fn parse_run_id(info: &str) -> Option<String> {
+/// The value of the `name:` line of an `INFO` section.
+fn info_field(info: &str, name: &str) -> Option<String> {
     info.lines()
-        .find_map(|line| line.trim().strip_prefix("run_id:"))
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
+        .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(':'))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]
@@ -474,11 +600,20 @@ mod tests {
     }
 
     #[test]
-    fn the_run_id_is_read_from_info_server() {
-        let info = "# Server\r\nredis_version:7.2.4\r\nrun_id:5d1c0e6f2a\r\ntcp_port:6379\r\n";
-        assert_eq!(parse_run_id(info).as_deref(), Some("5d1c0e6f2a"));
-        assert_eq!(parse_run_id("# Server\r\nredis_version:7.2.4\r\n"), None);
-        assert_eq!(parse_run_id("run_id:\r\n"), None);
+    fn the_identity_is_read_from_info() {
+        let server = "# Server\r\nredis_version:7.2.4\r\nrun_id:5d1c0e6f2a\r\ntcp_port:6379\r\n";
+        assert_eq!(info_field(server, "run_id").as_deref(), Some("5d1c0e6f2a"));
+        let replication = "# Replication\r\nrole:master\r\nmaster_replid:9a8b\r\n\
+                           master_replid2:0000\r\n";
+        assert_eq!(
+            info_field(replication, "master_replid").as_deref(),
+            Some("9a8b")
+        );
+        assert_eq!(
+            info_field("# Server\r\nredis_version:7.2.4\r\n", "run_id"),
+            None
+        );
+        assert_eq!(info_field("run_id:\r\n", "run_id"), None);
     }
 
     #[test]

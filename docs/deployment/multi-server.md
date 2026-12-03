@@ -118,8 +118,10 @@ to their own time limits until Redis answers again. A write whose bump could
 not reach Redis is remembered by its server and sent as soon as Redis answers.
 When Redis restarts, fails over to a replica, or loses the hash, every server
 clears everything once on its next poll: the hash carries a random epoch and
-each poll also reads Redis's `run_id`, so a counter that went backwards and
-came back to a value a server had seen is not mistaken for no change. The
+each poll also reads Redis's `run_id` and `master_replid`, so a counter that
+went backwards and came back to a value a server had seen is not mistaken for
+no change. Allow `INFO` for the site's Redis user: without it a failover that
+lost bumps goes unnoticed until the caches' time limits. The
 bound, and the model and tests that check it, are in
 [cache invalidation](../design/cache-invalidation.md). Sessions live in Redis
 too, so a Redis that loses its data logs everyone out.

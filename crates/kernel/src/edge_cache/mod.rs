@@ -6,24 +6,26 @@
 //! decides the headers; this module is the other half: the pending set a
 //! write adds tags to after it commits ([`purge`], [`purge_everything`]), and
 //! the background drain that turns pending tags into one `tap_cache_purge`
-//! dispatch to whichever purge plugin is enabled. A dispatch the plugin
-//! fails puts its tags back for the next drain (B405), so a written tag is
-//! purged at least once: `verification/tla/EdgeCacheDrain.tla` checks it.
+//! dispatch to each enabled purge plugin. What a plugin fails is kept for
+//! that plugin alone and sent to it again by the next drain (B405), so a
+//! written tag reaches every purge plugin at least once and a plugin that
+//! keeps failing costs the others nothing: `verification/tla/EdgeCacheDrain.tla`
+//! checks it for one plugin.
 //!
 //! See `docs/deployment/cdn.md` for the full picture, including the
 //! write-to-tags table and the two shipped purge plugins.
 
 pub mod tags;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sqlx::PgPool;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::state::AppState;
-use crate::tap::{RequestServices, RequestState, TapDispatcher, UserContext};
+use crate::tap::{DispatchOutcome, RequestServices, RequestState, TapDispatcher, UserContext};
 
 /// How often the pending set is drained and dispatched.
 pub const DRAIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -41,10 +43,50 @@ struct Pending {
     all: bool,
 }
 
-static PENDING: Mutex<Pending> = Mutex::new(Pending {
-    tags: BTreeSet::new(),
-    all: false,
-});
+impl Pending {
+    const fn new() -> Self {
+        Self {
+            tags: BTreeSet::new(),
+            all: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tags.is_empty() && !self.all
+    }
+
+    /// Add `tags`, or everything; past [`MAX_PENDING_TAGS`] named tags this
+    /// becomes everything.
+    fn add<I, S>(&mut self, tags: I, all: bool)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if all {
+            self.all = true;
+        }
+        if self.all {
+            self.tags.clear();
+            return;
+        }
+        self.tags.extend(tags.into_iter().map(Into::into));
+        if self.tags.len() > MAX_PENDING_TAGS {
+            self.all = true;
+            self.tags.clear();
+        }
+    }
+}
+
+/// What writes recorded since the last drain, for every purge plugin.
+static PENDING: Mutex<Pending> = Mutex::new(Pending::new());
+
+/// What a purge plugin failed, by plugin name, kept for that plugin alone:
+/// the next drain sends it again to that plugin and to no other.
+static RETRY: Mutex<BTreeMap<String, Pending>> = Mutex::new(BTreeMap::new());
+
+/// Plugins whose last purge failed, so one that keeps failing warns once
+/// rather than once a second.
+static FAILING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Record that `tags` changed: call it right after the write that changed
 /// them commits.
@@ -53,33 +95,19 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.all {
-        return;
-    }
-    pending.tags.extend(tags.into_iter().map(Into::into));
-    if pending.tags.len() > MAX_PENDING_TAGS {
-        pending.all = true;
-        pending.tags.clear();
-    }
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .add(tags, false);
 }
 
 /// Record that everything changed: a stage publish, or an explicit "purge
 /// everything" from the admin.
 pub fn purge_everything() {
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    pending.all = true;
-    pending.tags.clear();
-}
-
-/// Put a dispatch's tags back after the plugin failed, the way [`purge`] or
-/// [`purge_everything`] would have recorded them.
-fn restore_pending(tags: Vec<String>, all: bool) {
-    if all {
-        purge_everything();
-    } else {
-        purge(tags);
-    }
+    PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .add(Vec::<String>::new(), true);
 }
 
 /// Take whatever is pending, leaving the set empty.
@@ -98,70 +126,112 @@ pub enum DrainOutcome {
     NoPlugin,
     /// Dispatched. `tags` is empty when `all` is true.
     Dispatched { tags: Vec<String>, all: bool },
-    /// Dispatched, and a plugin failed it (a trap, a time limit, an error
-    /// such as a failed queue push): the tags are pending again, for the
-    /// next drain. `tags` is empty when `all` is true.
-    Failed { tags: Vec<String>, all: bool },
+    /// A plugin failed its purge (a trap, a time limit, an error such as a
+    /// failed queue push): what it was sent is kept for it, and the next
+    /// drain sends it again. Other plugins may have taken theirs.
+    Failed,
 }
 
-/// One drain: take whatever is pending and, if an enabled plugin implements
-/// `tap_cache_purge`, dispatch it once. When nothing is pending, or no plugin
-/// implements the tap, this costs a lock and a clear and nothing else.
+/// One drain: take whatever is pending and dispatch it, with whatever each
+/// plugin failed last time, to every enabled plugin that implements
+/// `tap_cache_purge`. When nothing is pending, or no plugin implements the
+/// tap, this costs a lock and a clear and nothing else.
+///
+/// The drain runs to the end on a task of its own: the pending set is taken
+/// before the dispatch, so a caller that stops waiting (an admin request the
+/// browser abandoned) must not drop the batch with it.
 ///
 /// Takes the dispatcher and pool directly, rather than an [`AppState`], so a
 /// test can dispatch to a plugin it loaded into a dispatcher of its own
 /// without needing a whole app built around that plugin, see
 /// [`drain_now_with`].
 async fn drain(dispatcher: &Arc<TapDispatcher>, db: &PgPool) -> DrainOutcome {
-    let pending = take_pending();
-    if pending.tags.is_empty() && !pending.all {
+    let (dispatcher, db) = (Arc::clone(dispatcher), db.clone());
+    match tokio::spawn(async move { drain_to_the_end(&dispatcher, &db).await }).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            warn!(error = %e, "the CDN purge drain did not finish");
+            DrainOutcome::Failed
+        }
+    }
+}
+
+async fn drain_to_the_end(dispatcher: &Arc<TapDispatcher>, db: &PgPool) -> DrainOutcome {
+    let fresh = take_pending();
+    let plugins: Vec<String> = dispatcher
+        .registry()
+        .get_handlers(TAP_CACHE_PURGE)
+        .iter()
+        .map(|h| h.plugin.info.name.clone())
+        .collect();
+    let mut retry = std::mem::take(&mut *RETRY.lock().unwrap_or_else(|e| e.into_inner()));
+    // A plugin no longer enabled has nothing left to receive.
+    retry.retain(|name, _| plugins.contains(name));
+    if plugins.is_empty() {
+        return if fresh.is_empty() {
+            DrainOutcome::Nothing
+        } else {
+            DrainOutcome::NoPlugin
+        };
+    }
+    if fresh.is_empty() && retry.is_empty() {
         return DrainOutcome::Nothing;
     }
-
-    let handlers = dispatcher.registry().handler_count(TAP_CACHE_PURGE);
-    if handlers == 0 {
-        return DrainOutcome::NoPlugin;
-    }
-
-    let tags: Vec<String> = if pending.all {
-        Vec::new()
-    } else {
-        pending.tags.into_iter().collect()
-    };
-    let payload = serde_json::json!({ "tags": tags, "all": pending.all });
-    let Ok(payload_json) = serde_json::to_string(&payload) else {
-        return DrainOutcome::NoPlugin;
-    };
 
     let services = RequestServices::for_background(db.clone(), None, None, reqwest::Client::new())
         .with_plugin_runtime(dispatcher.runtime().clone());
     let request_state = RequestState::new(UserContext::background(), services);
 
-    // A plugin error is logged by the dispatcher and leaves no result. It does
-    // not reach the writer that recorded the purge, so the drain owns it: the
-    // tags go back for the next drain, and every plugin gets them again (a
-    // purge sent twice costs the CDN nothing; one never sent serves stale
-    // pages until `s-maxage`).
-    let results = dispatcher
-        .dispatch(TAP_CACHE_PURGE, &payload_json, request_state)
-        .await;
-    if results.len() < handlers {
-        warn!(
-            failed = handlers - results.len(),
-            tags = tags.len(),
-            all = pending.all,
-            "a CDN purge plugin failed; the purge stays pending for the next drain"
-        );
-        restore_pending(tags.clone(), pending.all);
-        return DrainOutcome::Failed {
-            tags,
-            all: pending.all,
-        };
+    let mut sent = Pending::default();
+    let mut failed = false;
+    for plugin in &plugins {
+        let mut batch = retry.remove(plugin).unwrap_or_default();
+        batch.add(fresh.tags.iter().cloned(), fresh.all);
+        if batch.is_empty() {
+            continue;
+        }
+        let tags: Vec<&String> = batch.tags.iter().collect();
+        let payload = serde_json::json!({ "tags": tags, "all": batch.all }).to_string();
+        // A plugin error does not reach the writer that recorded the purge,
+        // so the drain owns it: the batch stays with that plugin until it
+        // takes it (a purge sent twice costs the CDN nothing; one never sent
+        // serves stale pages until `s-maxage`).
+        let outcome = dispatcher
+            .dispatch_to_plugin_outcome(TAP_CACHE_PURGE, &payload, plugin, request_state.clone())
+            .await;
+        let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(outcome, DispatchOutcome::Ok(_)) {
+            if failing.remove(plugin) {
+                info!(plugin = %plugin, "the CDN purge plugin takes purges again");
+            }
+            sent.add(batch.tags, batch.all);
+        } else {
+            failed = true;
+            if failing.insert(plugin.clone()) {
+                warn!(
+                    plugin = %plugin,
+                    "a CDN purge plugin failed; its purge stays pending and the next drain \
+                     sends it again"
+                );
+            }
+            RETRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(plugin.clone())
+                .or_default()
+                .add(batch.tags, batch.all);
+        }
     }
 
-    DrainOutcome::Dispatched {
-        tags,
-        all: pending.all,
+    if failed {
+        DrainOutcome::Failed
+    } else if sent.is_empty() {
+        DrainOutcome::Nothing
+    } else {
+        DrainOutcome::Dispatched {
+            tags: sent.tags.into_iter().collect(),
+            all: sent.all,
+        }
     }
 }
 
@@ -244,33 +314,6 @@ mod tests {
         let pending = take_pending();
         assert!(pending.all, "over the cap must fall back to everything");
         assert!(pending.tags.is_empty());
-    }
-
-    #[test]
-    fn a_failed_dispatch_puts_its_tags_back_beside_newer_ones() {
-        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        purge_everything();
-        let _ = take_pending();
-
-        purge(["a".to_string()]);
-        let taken = take_pending();
-        // A write lands while the dispatch is out.
-        purge(["b".to_string()]);
-        restore_pending(taken.tags.into_iter().collect(), taken.all);
-        let pending = take_pending();
-        assert!(!pending.all);
-        assert_eq!(
-            pending.tags,
-            BTreeSet::from(["a".to_string(), "b".to_string()])
-        );
-
-        purge_everything();
-        let taken = take_pending();
-        restore_pending(Vec::new(), taken.all);
-        assert!(
-            take_pending().all,
-            "a failed everything is everything again"
-        );
     }
 
     #[test]

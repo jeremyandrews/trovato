@@ -392,3 +392,131 @@ fn a_bump_that_fails_while_redis_is_unreachable_arrives_after_reconnect() {
         );
     });
 }
+
+/// A watcher that could not read the generations when its server started
+/// clears every kind on its first successful read: the server may have
+/// cached something that a write elsewhere replaced before that read, and
+/// with no earlier value to compare with, a changed counter looks like any
+/// other.
+#[test]
+fn a_watcher_that_starts_while_redis_is_unreachable_clears_on_its_first_read() {
+    use trovato_kernel::cache::generation::Generations;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    with_own_runtime_then_delete(&[key.as_str()], async {
+        let cut = RedisCut::start().await;
+        cut.set_down(true);
+
+        let late = Generations::new(cut.client(), key.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        late.spawn_watcher(move |kind| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(kind);
+            }
+        });
+
+        // Another server writes while this one cannot read.
+        let writer = Generations::new(generation_test_redis(), key.clone());
+        writer.bump(CacheKind::Items);
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing can be cleared while Redis is cut off"
+        );
+
+        cut.set_down(false);
+        assert!(
+            cleared_within_deadline(&mut rx, CacheKind::Items).await,
+            "the first read after Redis answered did not clear items within {CLEAR_DEADLINE:?}"
+        );
+    });
+}
+
+/// A watcher that starts from a baseline read before its server cached
+/// anything sees a write that lands between that read and its first poll.
+#[test]
+fn a_write_between_the_baseline_and_the_first_poll_is_cleared() {
+    use trovato_kernel::cache::generation::Generations;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    with_own_runtime_then_delete(&[key.as_str()], async {
+        let server = Generations::new(generation_test_redis(), key.clone());
+        server.take_baseline().await;
+
+        let writer = Generations::new(generation_test_redis(), key.clone());
+        writer.bump(CacheKind::Users);
+        let redis = generation_test_redis();
+        let mut conn = redis.get_multiplexed_async_connection().await.unwrap();
+        let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
+        loop {
+            let users: Option<i64> = redis::cmd("HGET")
+                .arg(&key)
+                .arg(CacheKind::Users.as_str())
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if users.is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the bump never landed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        server.spawn_watcher(move |kind| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(kind);
+            }
+        });
+        assert!(
+            cleared_within_deadline(&mut rx, CacheKind::Users).await,
+            "the write after the baseline was not cleared within {CLEAR_DEADLINE:?}"
+        );
+    });
+}
+
+/// A clear that did not take (its reload from Postgres failed, so the old
+/// entries are still served) is tried again on the next poll, without
+/// waiting for another write to bump the kind.
+#[test]
+fn a_clear_that_did_not_take_is_tried_again_without_a_new_bump() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use trovato_kernel::cache::generation::Generations;
+    let key = format!("cache:gen:test:{}", Uuid::now_v7());
+    with_own_runtime_then_delete(&[key.as_str()], async {
+        let server = Generations::new(generation_test_redis(), key.clone());
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&attempts);
+        // No baseline: the first read clears every kind, and the first
+        // clear of items fails.
+        server.spawn_watcher(move |kind| {
+            let counted = std::sync::Arc::clone(&counted);
+            async move {
+                if kind != CacheKind::Items {
+                    return true;
+                }
+                counted.fetch_add(1, Ordering::SeqCst) > 0
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
+        while attempts.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the failed clear of items was not tried again within {CLEAR_DEADLINE:?} \
+                 ({} attempt(s))",
+                attempts.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "once a clear takes it is not tried again"
+        );
+    });
+}
