@@ -131,7 +131,7 @@ statement was written (2026-11-23) are marked **changed**.
 
 ## Survey
 
-Five systems, read for what an owner can change, how it stays safe, how it
+Four systems, read for what an owner can change, how it stays safe, how it
 does dark mode, and what users complain about. Nothing below is copied; each
 paragraph ends with what Trovato takes as a lesson and what it refuses.
 
@@ -167,21 +167,6 @@ the owner, and a platform level accent. *Refused:* theme uploads, code
 injection, settings that vanish on a switch, and any free text setting
 reaching markup or CSS.
 
-**Drupal's Olivero.** The default front end theme since Drupal 9.1, built
-accessibility first with the Drupal accessibility maintainers: visible focus
-everywhere, a skip link, landmarks, a mobile navigation that works by
-keyboard and screen reader, sufficient contrast checked at design time,
-forced colours support. Owner settings are deliberately few: a base primary
-colour (with presets), the site branding block, and a "mobile menu at all
-widths" switch. Safety is Drupal's: themes are code, installed by an
-administrator. Dark mode: none in the theme. Complaints: the base colour can
-be set to something that fails contrast (the theme warns rather than
-adjusts), there is little layout variety, and a site that wants to differ
-quickly ends up subtheming and copying templates. *Lesson:* accessibility as a
-design input, not an audit; few settings can be enough if each one matters.
-*Refused:* warning about a failing colour instead of fixing it, and
-subtheming by copying templates.
-
 **Hugo themes.** A theme is templates plus assets in a repository; a site
 overrides any template by placing a file of the same name, and
 `params` in the site configuration feed the theme whatever it reads (colours,
@@ -212,7 +197,9 @@ distinct look.
 **What follows from the survey.** The gap every system leaves is a set of
 typed, validated settings rich enough that blogs look different without CSS
 or templates, with contrast enforced rather than warned about, and dark mode
-that follows the reader. That is the design below.
+that follows the reader. Accessibility is a design input, not an audit:
+visible focus, a skip link, landmarks, navigation that works by keyboard and
+screen reader, and forced colours support. That is the design below.
 
 ## Design principles
 

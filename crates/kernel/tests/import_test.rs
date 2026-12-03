@@ -636,11 +636,13 @@ fn a_comment_that_fails_validation_writes_nothing() {
             ),
             (
                 {
+                    // A subject alone is a comment (B348); neither is not.
                     let mut c = comment_line(Uuid::now_v7(), one, None, writer, "x", Y2015);
+                    c["subject"] = json!(" ");
                     c["body"] = json!("  ");
                     c
                 },
-                "body",
+                "a comment needs a subject or a body",
             ),
             (
                 {

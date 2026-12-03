@@ -122,16 +122,20 @@ A past revision of an item, for the history the revisions page lists.
 | `item_id` | yes | The item commented on. |
 | `parent_id` | no | The comment replied to, on the same item. |
 | `author_id` | yes | A user id. |
-| `body` | yes | Non-empty. |
+| `body` | no | Optional when `subject` is given: a comment needs a subject or a body, and a record with neither (or only whitespace) is refused with `a comment needs a subject or a body`. Left out or empty, it is stored as the empty string. |
 | `body_format` | no | A text format that exists; default `filtered_html`. |
-| `subject` | no | At most 255 characters (the comment form's limit). |
+| `subject` | no | At most 255 characters (the comment form's limit). Trimmed; blank is no subject. |
 | `status` | no | 0 unpublished, 1 published, 2 pending, 3 spam; default 1. |
 | `created`, `changed` | yes | `changed` not before `created`. |
 
 Whether the item's content type takes new comments is not asked: that setting
 decides what visitors may post, and a closed thread keeps the comments it
-already has. A stored comment is not moved to another item or parent (its
-depth was set when it was written); its other values are updated in place.
+already has. Older sites (Drupal 4 and 5) stored comments with a subject and
+no body; such a record imports, and the thread shows its subject with no empty
+body under it. The rule is the one the comment forms and the JSON API apply
+(`require_subject_or_body` in `models/comment.rs`). A stored comment is not
+moved to another item or parent (its depth was set when it was written); its
+other values are updated in place.
 
 ### `alias`
 
@@ -437,7 +441,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 | item | `ItemService::create_moderated` (`content/item_service.rs`) | `Item::create_with_file_refs` (`models/item.rs`), own tx | write gates (publish, promotion, authoring, field access), page builder, owned category references, `field_values::validate_field_values`, file references; routes add `check_json_fields` / the form builder and the title length | `tap_item_presave`, pathauto alias, `tap_item_insert`, `tap_item_update_index`, embed job, audit `create` | `Uuid::now_v7()` for item and revision, `created` (unless authored on is set by `administer content`) and `changed` now |
 | item update | `ItemService::update_moderated` | `Item::update_with_file_refs`, own tx | the same, against the stored item | presave, pathauto, `tap_item_update`, index, item cache, audit `update` | new revision `now_v7()`, `changed` and revision `created` now |
 | revision | only as a side effect of the two above | | immutable by trigger once written | | |
-| comment | `CommentService::create_with_mail` (`services/comment.rs`) | `Comment::create` (`models/comment.rs`, any executor) | routes: item access, comments open, parent on the same item, body non-empty, subject ≤ 255 | `tap_comment_insert`, mail, audit | `now_v7()`, `created`/`changed` now |
+| comment | `CommentService::create_with_mail` (`services/comment.rs`) | `Comment::create` (`models/comment.rs`, any executor) | routes: item access, comments open, parent on the same item, a subject or a body, subject ≤ 255 | `tap_comment_insert`, mail, audit | `now_v7()`, `created`/`changed` now |
 | alias | `UrlAliasService::create` (`services/url_alias.rs`) | `UrlAlias::create` (`models/url_alias.rs`, pool) | `normalize_path`; unique `(alias, language, stage_id)` | menu cache bump, audit | `now_v7()`, `created`/`changed` now |
 | redirect | `routes/admin_redirect.rs` | `Redirect::create` (`services/redirect.rs`, pool) | `canonicalize_source`, `validate_redirect_destination`, status code | local redirect cache clear | `now_v7()`, `created` now |
 | tile | `TileService::create` (`services/tile.rs`) | `Tile::create` (`models/tile.rs`, pool) | routes: machine name, config, visibility; unique `(machine_name, stage_id)` | audit | `now_v7()`, `created`/`changed` now |

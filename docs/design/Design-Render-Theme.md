@@ -8,7 +8,7 @@
 
 ### Why No Opaque Strings
 
-Drupal 6 had a long history of XSS vulnerabilities because plugins could return arbitrary HTML. Storing `field_body` with a `"format"` key but never filtering it means every item body is a stored XSS vector.
+Letting a plugin return arbitrary HTML is risky: storing `field_body` with a `"format"` key but never filtering it means every item body is a stored XSS vector.
 
 The solution: plugins **must** return Render Elements (JSON), not HTML strings. The Kernel assembles these into a tree, runs `alter` taps, sanitizes based on text format, and then renders to HTML.
 
@@ -544,13 +544,13 @@ server sees an import when the TTL runs out.
 
 ### What This Doesn't Cover
 
-Deliberately simpler than Drupal 6's theme layer. Omitted: render arrays with `#weight` ordering (elements are sorted by `#weight` in the Render Tree, but the ordering algorithm is not specified), theme registry caching (Tera compiles at load time), theme inheritance chains (use Tera's `extends` directly), CSS/JS aggregation.
+The theme layer is deliberately simple. Omitted: render arrays with `#weight` ordering (elements are sorted by `#weight` in the Render Tree, but the ordering algorithm is not specified), theme registry caching (Tera compiles at load time), theme inheritance chains (use Tera's `extends` directly), CSS/JS aggregation.
 
 ---
 
 ## 10. The Form API
 
-In Drupal 6, you never write raw HTML forms. You define a form as a nested array, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state.
+A form built with the Form API is defined as a `Form` struct whose elements are a map of names to `FormElement` values, which can themselves hold child elements, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state. Not every form goes through it: a few are still written as HTML, such as the chat tile's message form (`chat_widget` in `crates/kernel/src/services/tile.rs`), and a plugin may return its own HTML.
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -10,7 +10,9 @@
     {% if shown.subject %}
     <h3 class="comment__subject">{{ shown.subject }}</h3>
     {% endif %}
+    {% if shown.body_html %}
     <div class="comment__body">
         {{ shown.body_html | safe }} {# SAFE: FilterPipeline output — sanitized by the comment's text format (routes::comment) #}
     </div>
+    {% endif %}
 </article>

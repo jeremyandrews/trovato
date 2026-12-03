@@ -48,7 +48,7 @@
                         {#- The row actions' name for a comment with no subject. -#}
                         <span id="row-{{ comment.id }}" hidden>{{ name }}</span>
                         {% endif %}
-                        <div class="comment-preview">{{ text | truncate(length=100) }}</div>
+                        {% if text %}<div class="comment-preview">{{ text | truncate(length=100) }}</div>{% endif %}
                         {% if comment.depth > 0 %}
                         <span class="comment-reply-indicator">{{ t(s="Reply (depth {depth})", depth=comment.depth) }}</span>
                         {% endif %}

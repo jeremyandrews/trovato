@@ -75,8 +75,9 @@ subprocess or hold the AI send path, so the plugin never served a request.
 
 ## 2. Scolta today
 
-Scolta is eleven packages. All of them are MIT except scolta-drupal, which is
-GPL-2.0-or-later. Each package is versioned independently with semver, and
+Scolta ships as a core engine plus bindings for several platforms, each its
+own package. All but one are MIT; one binding is GPL-2.0-or-later. Each
+package is versioned independently with semver, and
 compatibility between packages is expressed only through dependency constraints
 (`scolta-core/VERSIONING.md`). Here is what matters for Trovato.
 
@@ -140,26 +141,19 @@ The bundle contains no `eval` and no inline `<script>`. It does write inline
 `style=` attributes.
 
 **How sites get the bundle.** The WordPress, Node and Python packages each commit
-a copy. The Drupal and Laravel packages read it from scolta-php in `vendor/` and
-deploy it at run time (`scolta-core/ASSETS.md`).
+a copy. The Laravel package and the other PHP adapter read it from
+scolta-php in `vendor/` and deploy it at run time (`scolta-core/ASSETS.md`).
 
-**Drupal (`scolta-drupal`), the closest analogue to Trovato.**
+**What a server side binding has to settle.** Any binding that writes the
+index for a content system decides four things. The sections below answer each
+one for Trovato, or name the queued work that will:
 
-- Content writes (`hook_entity_insert`, `_update`, `_delete`) queue an
-  incremental rebuild on the `scolta_rebuild` queue, which an external
-  `drush queue:run` processes.
-- `hook_rebuild` redeploys the bundle to `public://scolta-assets`.
-- The AI routes require `use scolta ai`, which only authenticated users get by
-  default, and are flood limited per IP and site-wide.
-- The API key comes only from the environment or `settings.php`.
-- **Its access control is weaker than Trovato's.** `ScoltaContentGatherer`
-  queries with `accessCheck(FALSE)` and decides what is indexed by published
-  status alone. It renders the body as anonymous but takes the title and mapped
-  fields straight from storage, and it never consults node access grants. Its
-  README says so (`README.md:429`).
-
-Trovato should not copy that gatherer. Its own `indexable_documents` is already
-stricter.
+- when the index is rebuilt after a content write, and what process does it;
+- which permission the AI routes require, and how they are rate limited;
+- where the API key comes from;
+- which content reaches the index. For Trovato the answer is the access rule
+  in section 5: `indexable_documents` runs every candidate through the same
+  item and field access checks a page view uses, as the anonymous visitor.
 
 **Release cadence.** scolta-core was tagged five times from May to June 2026 and
 not since. scolta-php's newest tag is v1.3.0 (2026-08-20) with `2.0.0-dev` on
@@ -276,8 +270,7 @@ Scolta never decides what that is.**
   item page shows them.
 - **Scolta reads the index; it never writes it.** Under D, no Scolta code runs
   server side except pure functions over a query and its text. The browser
-  bundle can only fetch files the kernel already chose to publish. That is the
-  difference from scolta-drupal, whose gatherer decides by status alone.
+  bundle can only fetch files the kernel already chose to publish.
 - **No per-role indexes.** A static index cannot be partly private. Pagefind
   fetches chunks with plain GETs, so a role index would need authenticated
   serving of every chunk, a second build per role, and invalidation on every
@@ -432,8 +425,8 @@ The demo repositories were read for their README only.
 | Repository | Commit |
 |---|---|
 | scolta-core | `8b3a8f6c3ab6ed25daa35eee36ab168a696778e4` |
+| the GPL-licensed binding | `476497ba7e44c41d12390aa092a20e4457665341` |
 | scolta-php | `c11f6a32e29092e398c53752ec0dc6c3b0af9354` |
-| scolta-drupal | `476497ba7e44c41d12390aa092a20e4457665341` |
 | scolta-wp | `17760f53dd7add188933961ecaf874d1da577eda` |
 | scolta-laravel | `3a0aa7c8e7e89a6282783deb84bfe7f340e184f6` |
 | scolta-python | `f6e39f002f15f16d6075633df6dfd5f974748295` |
