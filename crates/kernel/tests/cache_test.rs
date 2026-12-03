@@ -111,3 +111,158 @@ fn a_bump_clears_this_servers_cache() {
         }
     });
 }
+
+// Generations across a Redis that loses data (B405). Each test runs its
+// pollers on a runtime of its own and shuts that runtime down before it
+// deletes what it wrote, so no poller writes the hash back after the cleanup.
+// They use a Redis database of their own, so emptying the hash there clears
+// nothing in the app the other tests share.
+
+/// The Redis database the generation tests write to: not the app's, and not
+/// the performance tests' (13).
+const GENERATION_TEST_REDIS_DB: u32 = 12;
+
+/// How long a test waits for a clear that must come: many polls, so a slow
+/// machine does not make it flaky.
+const CLEAR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `REDIS_URL` with its host and port, and the database number replaced.
+fn redis_url_for(host_port: Option<&str>, db: u32) -> String {
+    let base = trovato_test_utils::env::redis_url();
+    let (base, query) = base
+        .split_once('?')
+        .map_or((base.as_str(), None), |(b, q)| (b, Some(q)));
+    let after_scheme = base.find("://").map_or(0, |p| p + 3);
+    let authority = match base[after_scheme..].find('/') {
+        Some(p) => &base[after_scheme..after_scheme + p],
+        None => &base[after_scheme..],
+    };
+    let authority = match host_port {
+        // Keep any credentials in front of the host.
+        Some(hp) => match authority.rsplit_once('@') {
+            Some((creds, _)) => format!("{creds}@{hp}"),
+            None => hp.to_string(),
+        },
+        None => authority.to_string(),
+    };
+    let url = format!("{}{authority}/{db}", &base[..after_scheme]);
+    match query {
+        Some(q) => format!("{url}?{q}"),
+        None => url,
+    }
+}
+
+fn generation_test_redis() -> redis::Client {
+    redis::Client::open(redis_url_for(None, GENERATION_TEST_REDIS_DB)).unwrap()
+}
+
+/// Run `body` on a runtime of its own, shut that runtime down (stopping
+/// every poller `body` spawned), then delete `keys`.
+fn with_own_runtime_then_delete<F>(keys: &[&str], body: F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(body)));
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    let mut conn = generation_test_redis().get_connection().unwrap();
+    for key in keys {
+        let _: () = redis::cmd("DEL").arg(*key).query(&mut conn).unwrap();
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Wait until `rx` reports `kind`, or [`CLEAR_DEADLINE`] passes.
+async fn cleared_within_deadline(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<CacheKind>,
+    kind: CacheKind,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + CLEAR_DEADLINE;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(k)) if k == kind => return true,
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => return false,
+        }
+    }
+}
+
+/// Throw away whatever `rx` holds once the pollers have settled.
+async fn drain_after_settle(rx: &mut tokio::sync::mpsc::UnboundedReceiver<CacheKind>) {
+    tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+    while rx.try_recv().is_ok() {}
+}
+
+/// A Redis that comes back with the counter a server last saw, here because
+/// the hash was emptied and bumped back up to that same value between two of
+/// that server's polls, must still clear that server's cache: the bumps after
+/// the loss are writes it has not seen. This is what a restart without
+/// persistence followed by a few writes looks like to a poller, and what a
+/// failover to a replica that lagged looks like after as many writes as it
+/// lagged. Before B405 the poller compared counters only and kept serving
+/// what it had.
+#[test]
+fn a_hash_emptied_and_bumped_back_to_the_seen_value_clears_the_other_server() {
+    use trovato_kernel::cache::generation::{bump_now, spawn_watcher};
+    const KEY: &str = "cache:gen";
+    with_own_runtime_then_delete(&[KEY], async {
+        let redis = generation_test_redis();
+        let mut conn = redis.get_multiplexed_async_connection().await.unwrap();
+        let _: () = redis::cmd("DEL")
+            .arg(KEY)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+
+        // The other server: a poller that reports each kind it clears.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_watcher(redis.clone(), move |kind| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(kind);
+            }
+        });
+
+        // Bump until the poller clears items: from then on it has a value
+        // it saw. Its first read only records, so the first bump may be
+        // absorbed by it.
+        let mut synced = false;
+        for _ in 0..10 {
+            bump_now(&redis, &[CacheKind::Items]).await.unwrap();
+            if cleared_within_deadline(&mut rx, CacheKind::Items).await {
+                synced = true;
+                break;
+            }
+        }
+        assert!(synced, "the poller never cleared items after a bump");
+        drain_after_settle(&mut rx).await;
+        let seen: i64 = redis::cmd("HGET")
+            .arg(KEY)
+            .arg(CacheKind::Items.as_str())
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+
+        // In one transaction, so it lands between two polls whatever the
+        // timing: the hash is lost, then as many writes bump items as it
+        // takes to reach the value the poller saw.
+        let mut pipe = redis::pipe();
+        pipe.atomic().del(KEY).ignore();
+        for _ in 0..seen {
+            pipe.hincr(KEY, CacheKind::Items.as_str(), 1).ignore();
+        }
+        let _: () = pipe.query_async(&mut conn).await.unwrap();
+
+        assert!(
+            cleared_within_deadline(&mut rx, CacheKind::Items).await,
+            "the hash went back to items = {seen}, the value the poller had seen, \
+             through {seen} new bumps, and the poller did not clear items within {CLEAR_DEADLINE:?}"
+        );
+    });
+}
