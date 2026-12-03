@@ -27,7 +27,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
@@ -173,14 +173,16 @@ pub(crate) async fn sync_item_file_references(
     if refs.uris.is_empty() && refs.ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(
-        "INSERT INTO file_reference (file_id, item_id) \
-         SELECT id, $1 FROM file_managed WHERE uri = ANY($2) OR id = ANY($3) \
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO file_reference (file_id, item_id, tenant_id) \
+         SELECT id, $1, $4 FROM file_managed WHERE (uri = ANY($2) OR id = ANY($3)){} \
          ON CONFLICT DO NOTHING",
-    )
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
     .bind(item_id)
     .bind(&refs.uris)
     .bind(&refs.ids)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *conn)
     .await
     .context("failed to insert file references")?;

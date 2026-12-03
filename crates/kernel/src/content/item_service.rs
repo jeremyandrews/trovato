@@ -585,6 +585,9 @@ struct ManagedFileRefs {
     filename: String,
     filemime: String,
     alt_text: Option<String>,
+    /// The blog the file belongs to: a file of another blog is never served,
+    /// listed or attached, and answers as a missing file does.
+    tenant_id: Uuid,
     item_ids: Vec<Uuid>,
 }
 
@@ -613,7 +616,7 @@ impl ManagedFileRefs {
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, \
+const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, f.tenant_id, \
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
@@ -2266,8 +2269,22 @@ impl ItemService {
         refs: &FileReferences,
         user: &UserContext,
     ) -> Result<()> {
-        if user.is_admin() || user.is_background() || (refs.uris.is_empty() && refs.ids.is_empty())
-        {
+        if refs.uris.is_empty() && refs.ids.is_empty() {
+            return Ok(());
+        }
+        // In `host` mode no write, an administrator's included, attaches a file
+        // of another blog.
+        if crate::tenant_scope::tenant().is_some() {
+            let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
+            if files
+                .iter()
+                .any(|f| !crate::tenant_scope::admits(f.tenant_id))
+            {
+                warn!(user_id = %user.id, "write refused: it attaches a file of another blog");
+                return Err(WriteDenied::Files.into());
+            }
+        }
+        if user.is_admin() || user.is_background() {
             return Ok(());
         }
         let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
@@ -2310,6 +2327,11 @@ impl ItemService {
         files: &[ManagedFileRefs],
         viewer: &UserContext,
     ) -> Result<std::collections::HashSet<Uuid>> {
+        // A file of another blog is never servable, to anyone.
+        let files: Vec<&ManagedFileRefs> = files
+            .iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         if viewer.is_admin() {
             return Ok(files.iter().map(|f| f.id).collect());
         }
@@ -2433,6 +2455,7 @@ impl ItemService {
             .managed_file_refs(&[], ids)
             .await?
             .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
             .map(|f| {
                 let entry = f.entry(&public_url);
                 (

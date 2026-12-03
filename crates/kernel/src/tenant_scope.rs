@@ -114,6 +114,8 @@ pub const PER_BLOG_TABLES: &[&str] = &[
     "menu_link",
     "tile",
     "file_managed",
+    "file_reference",
+    "redirect",
 ];
 
 /// Network tables that record every blog's activity but carry no

@@ -767,9 +767,9 @@ impl DirectConfigStorage {
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (alias, language, stage_id) DO UPDATE SET
+            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (tenant_id, alias, language, stage_id) DO UPDATE SET
                 id = EXCLUDED.id,
                 source = EXCLUDED.source,
                 created = EXCLUDED.created,
@@ -783,6 +783,7 @@ impl DirectConfigStorage {
         .bind(alias.stage_id)
         .bind(alias.created)
         .bind(alias.changed)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&self.pool)
         .await
         .context("failed to save url alias")?;

@@ -163,6 +163,12 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
         // Children before parents: the content tables reference `tenant`
         // without a cascade.
         for sql in [
+            "DELETE FROM file_reference WHERE tenant_id = $1",
+            "DELETE FROM file_managed WHERE tenant_id = $1",
+            "DELETE FROM url_alias WHERE tenant_id = $1",
+            "DELETE FROM redirect WHERE tenant_id = $1",
+            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM tile WHERE tenant_id = $1",
             "DELETE FROM comment WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
@@ -2048,6 +2054,883 @@ fn a_known_foreign_item_is_answered_from_the_cache() {
             "a cached foreign item was read again: first {:?}, again {:?}",
             first.map(|i| i.map(|i| i.title)),
             again.map(|i| i.map(|i| i.title))
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Part 3 (BG4e): aliases, redirects, files, menu links and tiles per blog.
+// ---------------------------------------------------------------------------
+
+use trovato_kernel::models::tile::{CreateTile, Tile};
+use trovato_kernel::models::{CreateMenuLink, CreateUrlAlias, MenuLink, UrlAlias};
+use trovato_kernel::services::redirect::Redirect;
+
+fn scope_of(tenant: Uuid) -> Scope {
+    Scope {
+        tenant,
+        network_host: false,
+    }
+}
+
+async fn enable_redirects(app: &TestApp) {
+    app.ensure_plugin_enabled("trovato_redirects").await;
+    common::ensure_plugin_tables(app, "trovato_redirects");
+}
+
+/// An item made on `tenant`'s blog, titled `title`.
+async fn item_on(
+    app: &TestApp,
+    tenant: Uuid,
+    title: &str,
+    author: Uuid,
+    fields: serde_json::Value,
+) -> Result<Uuid, String> {
+    tenant_scope::scope(scope_of(tenant), async {
+        app.state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: ITEM_TYPE.to_string(),
+                    title: title.to_string(),
+                    author_id: author,
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(fields),
+                    stage_id: Some(LIVE_STAGE_ID),
+                    language: Some("en".to_string()),
+                    log: Some("tenant isolation test".to_string()),
+                },
+                &admin_context(),
+            )
+            .await
+            .map(|item| item.id)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+}
+
+/// A text file stored on `tenant`'s blog through the upload service, removed
+/// again (row and bytes) when the test ends.
+async fn file_on(
+    app: &TestApp,
+    tenant: Uuid,
+    owner: Uuid,
+    name: &str,
+) -> trovato_kernel::file::UploadResult {
+    let uploaded = tenant_scope::scope(scope_of(tenant), async {
+        app.state
+            .files()
+            .upload(owner, name, "text/plain", b"tenant isolation test")
+            .await
+            .expect("upload")
+    })
+    .await;
+    let state = app.state.clone();
+    let db = app.db.clone();
+    let (id, uri) = (uploaded.id, uploaded.uri.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+        let _ = state.files().storage().delete(&uri).await;
+    });
+    uploaded
+}
+
+/// A request's status and `Location`, without following it.
+async fn raw_get(
+    app: &TestApp,
+    host: &str,
+    cookies: &str,
+    path: &str,
+) -> (StatusCode, Option<String>) {
+    let response = app
+        .request_with_cookies(
+            Request::get(path)
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    (response.status(), location)
+}
+
+#[test]
+fn aliases_and_redirects_resolve_per_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        enable_redirects(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4e-ar-a", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4e-ar-b", admin).await;
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let title_a = format!("ALPHAPAGE{m}");
+        let title_b = format!("BRAVOPAGE{m}");
+        let item_a = item_on(app, tenant_a, &title_a, admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, &title_b, admin, json!({}))
+            .await
+            .expect("B's item");
+        let mut failures = Vec::new();
+
+        // The same alias on both blogs, each to its own item: one unique
+        // key per blog, not per install.
+        let shared = format!("/shared-{m}");
+        let only_b = format!("/only-b-{m}");
+        for (tenant, item) in [(tenant_a, item_a), (tenant_b, item_b)] {
+            let made = tenant_scope::scope(
+                scope_of(tenant),
+                UrlAlias::create(
+                    &app.db,
+                    CreateUrlAlias {
+                        source: format!("/item/{item}"),
+                        alias: shared.clone(),
+                        language: Some("en".to_string()),
+                        stage_id: Some(LIVE_STAGE_ID),
+                    },
+                ),
+            )
+            .await;
+            if let Err(e) = made {
+                failures.push(format!("the same alias on two blogs was refused: {e:#}"));
+            }
+        }
+        let only_b_alias = tenant_scope::scope(
+            scope_of(tenant_b),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item_b}"),
+                    alias: only_b.clone(),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("B's own alias");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for tenant in [tenant_a, tenant_b] {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE tenant_id = $1")
+                    .bind(tenant)
+                    .execute(&db)
+                    .await;
+            }
+        });
+        let _ = only_b_alias;
+
+        let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &shared, None).await;
+        if !status.is_success() || !body.contains(&title_a) || body.contains(&title_b) {
+            failures.push(format!(
+                "{shared} on A: {status}, shows A {}, shows B {}",
+                body.contains(&title_a),
+                body.contains(&title_b)
+            ));
+        }
+        let (status, body) = send(app, &host_b, &cookies_b, Method::GET, &shared, None).await;
+        if !status.is_success() || !body.contains(&title_b) || body.contains(&title_a) {
+            failures.push(format!(
+                "{shared} on B: {status}, shows B {}, shows A {}",
+                body.contains(&title_b),
+                body.contains(&title_a)
+            ));
+        }
+        // B's own alias answers on B, and on A it is a missing page.
+        let (status, body) = send(app, &host_b, &cookies_b, Method::GET, &only_b, None).await;
+        if !status.is_success() || !body.contains(&title_b) {
+            failures.push(format!("positive control {only_b} on B: {status}"));
+        }
+        let (status, body) = send(app, &host_a, &cookies_a, Method::GET, &only_b, None).await;
+        if status != StatusCode::NOT_FOUND || body.contains(&title_b) {
+            failures.push(format!(
+                "B's alias {only_b} on A: {status}, shows B {}",
+                body.contains(&title_b)
+            ));
+        }
+        let (missing, _) = raw_get(app, &host_a, &cookies_a, &format!("/never-made-{m}")).await;
+        if missing != StatusCode::NOT_FOUND {
+            failures.push(format!("a missing path on A is {missing}, not 404"));
+        }
+
+        // The alias lookups the item pages and lists use.
+        let sources = tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::sources_for_aliases(
+                &app.db,
+                &[shared.clone(), only_b.clone()],
+                &[LIVE_STAGE_ID],
+                "en",
+            ),
+        )
+        .await
+        .expect("sources on A");
+        if sources.get(&shared) != Some(&format!("/item/{item_a}")) || sources.contains_key(&only_b)
+        {
+            failures.push(format!("alias sources on A: {sources:?}"));
+        }
+        let canonical = tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::get_canonical_alias(&app.db, &format!("/item/{item_b}")),
+        )
+        .await
+        .expect("canonical on A");
+        if canonical.is_some() {
+            failures.push(format!(
+                "B's item has a canonical alias on A: {canonical:?}"
+            ));
+        }
+        let (_, listed) = tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::admin_page(&app.db, None, "created DESC", 100, 0),
+        )
+        .await
+        .map(|(rows, total)| (total, rows))
+        .expect("alias admin on A");
+        if listed
+            .iter()
+            .any(|a| a.source.contains(&item_b.to_string()))
+        {
+            failures.push("the alias admin on A lists B's alias".to_string());
+        }
+
+        // The same redirect source on both blogs, each to its own target.
+        let old = format!("/old-{m}");
+        let b_only_old = format!("/b-old-{m}");
+        for (tenant, target) in [
+            (tenant_a, format!("/target-a-{m}")),
+            (tenant_b, format!("/target-b-{m}")),
+        ] {
+            if let Err(e) = tenant_scope::scope(
+                scope_of(tenant),
+                Redirect::create(&app.db, &old, &target, 301, "en"),
+            )
+            .await
+            {
+                failures.push(format!(
+                    "the same redirect source on two blogs was refused: {e:#}"
+                ));
+            }
+        }
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            Redirect::create(&app.db, &b_only_old, "/elsewhere", 301, "en"),
+        )
+        .await
+        .expect("B's own redirect");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for tenant in [tenant_a, tenant_b] {
+                let _ = sqlx::query("DELETE FROM redirect WHERE tenant_id = $1")
+                    .bind(tenant)
+                    .execute(&db)
+                    .await;
+            }
+        });
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::Redirects,
+        );
+        if let Some(cache) = app.state.redirect_cache() {
+            cache.clear();
+        }
+        // Twice each: the second answer comes from the cache, where a key
+        // without the blog would hand one blog the other's entry.
+        for _ in 0..2 {
+            for (host, cookies, want) in [
+                (&host_a, &cookies_a, format!("/target-a-{m}")),
+                (&host_b, &cookies_b, format!("/target-b-{m}")),
+            ] {
+                let (status, location) = raw_get(app, host, cookies, &old).await;
+                if status != StatusCode::MOVED_PERMANENTLY
+                    || location.as_deref() != Some(want.as_str())
+                {
+                    failures.push(format!(
+                        "{old} on {host}: {status} {location:?}, wanted 301 {want}"
+                    ));
+                }
+            }
+        }
+        let (status, location) = raw_get(app, &host_b, &cookies_b, &b_only_old).await;
+        if status != StatusCode::MOVED_PERMANENTLY || location.as_deref() != Some("/elsewhere") {
+            failures.push(format!(
+                "positive control {b_only_old} on B: {status} {location:?}"
+            ));
+        }
+        for _ in 0..2 {
+            let (status, location) = raw_get(app, &host_a, &cookies_a, &b_only_old).await;
+            if status.is_redirection() || location.is_some() {
+                failures.push(format!("B's redirect fired on A: {status} {location:?}"));
+            }
+        }
+        // A's admin never lists, loads or deletes B's redirect.
+        let b_redirect: Uuid =
+            sqlx::query_scalar("SELECT id FROM redirect WHERE tenant_id = $1 AND source = $2")
+                .bind(tenant_b)
+                .bind(&b_only_old)
+                .fetch_one(&app.db)
+                .await
+                .expect("B's redirect row");
+        let (found, deleted, listed) = tenant_scope::scope(scope_of(tenant_a), async {
+            (
+                Redirect::find_by_id(&app.db, b_redirect)
+                    .await
+                    .expect("find")
+                    .is_some(),
+                Redirect::delete(&app.db, b_redirect).await.expect("delete"),
+                Redirect::list_all(&app.db, 100, 0)
+                    .await
+                    .expect("list")
+                    .iter()
+                    .any(|r| r.id == b_redirect),
+            )
+        })
+        .await;
+        if found || deleted || listed {
+            failures.push(format!(
+                "A reached B's redirect: found {found}, deleted {deleted}, listed {listed}"
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+#[test]
+fn files_never_cross_blogs() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4e-f-a", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4e-f-b", admin).await;
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let mut failures = Vec::new();
+
+        let file_a = file_on(app, tenant_a, admin, &format!("a-{m}.txt")).await;
+        let file_b = file_on(app, tenant_b, admin, &format!("b-{m}.txt")).await;
+
+        // An upload stores the blog it was made on.
+        for (what, file, want) in [
+            ("A's upload", &file_a, tenant_a),
+            ("B's upload", &file_b, tenant_b),
+        ] {
+            let stored = stored_tenant(
+                app,
+                "SELECT tenant_id FROM file_managed WHERE id = $1",
+                file.id,
+            )
+            .await;
+            if stored != Some(want) {
+                failures.push(format!("{what} stored {stored:?}, expected {want}"));
+            }
+        }
+
+        // Every serving route: by URL, by id, and as an image derivative.
+        let path_a = file_a.uri.trim_start_matches("local://").to_string();
+        let path_b = file_b.uri.trim_start_matches("local://").to_string();
+        let (control, _) = raw_get(app, &host_a, &cookies_a, &format!("/files/{path_a}")).await;
+        if control != StatusCode::OK {
+            failures.push(format!(
+                "positive control: A's own file by URL is {control}"
+            ));
+        }
+        let (control, _) = raw_get(app, &host_a, &cookies_a, &format!("/file/{}", file_a.id)).await;
+        if control != StatusCode::OK {
+            failures.push(format!("positive control: A's own file by id is {control}"));
+        }
+        let (control, _) = raw_get(app, &host_b, &cookies_b, &format!("/files/{path_b}")).await;
+        if control != StatusCode::OK {
+            failures.push(format!(
+                "positive control: B's own file by URL is {control}"
+            ));
+        }
+        let missing_name = format!("2099/01/{}_missing.txt", Uuid::now_v7());
+        for (route, foreign, missing) in [
+            (
+                "by URL",
+                format!("/files/{path_b}"),
+                format!("/files/{missing_name}"),
+            ),
+            (
+                "by id",
+                format!("/file/{}", file_b.id),
+                format!("/file/{}", Uuid::now_v7()),
+            ),
+            (
+                "as a derivative",
+                format!("/files/styles/w100/{path_b}"),
+                format!("/files/styles/w100/{missing_name}"),
+            ),
+        ] {
+            let (foreign_status, _) = raw_get(app, &host_a, &cookies_a, &foreign).await;
+            let (missing_status, _) = raw_get(app, &host_a, &cookies_a, &missing).await;
+            if foreign_status != missing_status || foreign_status.is_success() {
+                failures.push(format!(
+                    "B's file {route} on A: {foreign_status}, a missing file is {missing_status}"
+                ));
+            }
+        }
+
+        // Listings and the service reads never name B's file on A.
+        let (listed, got, count_by_status) = tenant_scope::scope(scope_of(tenant_a), async {
+            let files = app.state.files();
+            (
+                files
+                    .list_paginated(1000, 0)
+                    .await
+                    .expect("list")
+                    .iter()
+                    .any(|f| f.id == file_b.id),
+                files.get(file_b.id).await.expect("get").is_some(),
+                files
+                    .admin_page(None, None, "created DESC", 1000, 0)
+                    .await
+                    .expect("admin page")
+                    .0
+                    .iter()
+                    .any(|f| f.id == file_b.id),
+            )
+        })
+        .await;
+        if listed || got || count_by_status {
+            failures.push(format!("B's file on A: listed {listed}, read by id {got}, in the admin page {count_by_status}"));
+        }
+        let deleted = tenant_scope::scope(scope_of(tenant_a), app.state.files().delete(file_b.id))
+            .await
+            .unwrap_or(false);
+        let still: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_managed WHERE id = $1)")
+                .bind(file_b.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("exists");
+        if deleted || !still {
+            failures.push(format!(
+                "A deleted B's file: {deleted}, row remains {still}"
+            ));
+        }
+
+        // Attaching: A's item may reference A's file, never B's.
+        let own = item_on(
+            app,
+            tenant_a,
+            &format!("with-own-{m}"),
+            admin,
+            json!({ "note": file_a.url }),
+        )
+        .await;
+        match own {
+            Ok(item) => {
+                let stored = stored_tenant(
+                    app,
+                    "SELECT tenant_id FROM file_reference WHERE item_id = $1",
+                    item,
+                )
+                .await;
+                if stored != Some(tenant_a) {
+                    failures.push(format!("a file reference on A stored {stored:?}"));
+                }
+            }
+            Err(e) => failures.push(format!("A's item could not reference A's file: {e}")),
+        }
+        let foreign = item_on(
+            app,
+            tenant_a,
+            &format!("with-foreign-{m}"),
+            admin,
+            json!({ "note": file_b.url }),
+        )
+        .await;
+        if let Ok(item) = foreign {
+            let refs: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM file_reference WHERE item_id = $1")
+                    .bind(item)
+                    .fetch_one(&app.db)
+                    .await
+                    .expect("count refs");
+            failures.push(format!(
+                "A's item {item} attached B's file ({refs} reference row(s))"
+            ));
+        }
+        let by_id_foreign = {
+            // A File field names its file by id; the id is a strong ask, so
+            // exercise the same gate through the uri scan with the id's uri.
+            item_on(
+                app,
+                tenant_a,
+                &format!("with-foreign-uri-{m}"),
+                admin,
+                json!({ "note": format!("/files/{path_b}") }),
+            )
+            .await
+        };
+        if by_id_foreign.is_ok() {
+            failures.push("A's item attached B's file by its path".to_string());
+        }
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for tenant in [tenant_a, tenant_b] {
+                let _ =
+                    sqlx::query("DELETE FROM item WHERE tenant_id = $1 AND title LIKE 'with-%'")
+                        .bind(tenant)
+                        .execute(&db)
+                        .await;
+            }
+        });
+
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+#[test]
+fn menu_links_and_tiles_render_per_blog() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, tenant_a) = seed_blog(app, "bg4e-m-a", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4e-m-b", admin).await;
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let mut failures = Vec::new();
+        let item_a = item_on(app, tenant_a, &format!("page-a-{m}"), admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(app, tenant_b, &format!("page-b-{m}"), admin, json!({}))
+            .await
+            .expect("B's item");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for tenant in [tenant_a, tenant_b] {
+                let _ = sqlx::query("DELETE FROM menu_link WHERE tenant_id = $1")
+                    .bind(tenant)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM tile WHERE tenant_id = $1")
+                    .bind(tenant)
+                    .execute(&db)
+                    .await;
+            }
+        });
+
+        // The same link path on both blogs, in the same menu: one unique
+        // key per blog.
+        let shared_path = format!("/about-{m}");
+        for (tenant, title) in [
+            (tenant_a, format!("ALPHALINK{m}")),
+            (tenant_b, format!("BRAVOLINK{m}")),
+        ] {
+            let made = tenant_scope::scope(
+                scope_of(tenant),
+                MenuLink::create(
+                    &app.db,
+                    CreateMenuLink {
+                        menu_name: Some("user".to_string()),
+                        path: shared_path.clone(),
+                        title,
+                        parent_id: None,
+                        weight: Some(0),
+                        hidden: Some(false),
+                        plugin: None,
+                        stage_id: Some(LIVE_STAGE_ID),
+                    },
+                ),
+            )
+            .await;
+            if let Err(e) = made {
+                failures.push(format!(
+                    "the same menu link path on two blogs was refused: {e:#}"
+                ));
+            }
+        }
+        for (tenant, name, body) in [
+            (tenant_a, "alpha", format!("ALPHATILE{m}")),
+            (tenant_b, "bravo", format!("BRAVOTILE{m}")),
+        ] {
+            tenant_scope::scope(
+                scope_of(tenant),
+                Tile::create(
+                    &app.db,
+                    CreateTile {
+                        machine_name: format!("bg4e_{name}_{m}"),
+                        label: format!("{name} tile"),
+                        region: Some("sidebar".to_string()),
+                        tile_type: Some("custom_html".to_string()),
+                        config: Some(json!({ "body": body, "format": "plain_text" })),
+                        visibility: None,
+                        weight: Some(0),
+                        status: Some(1),
+                        plugin: None,
+                        stage_id: Some(LIVE_STAGE_ID),
+                    },
+                ),
+            )
+            .await
+            .expect("create tile");
+        }
+        trovato_kernel::menu::invalidate_config_menus();
+
+        // An item page draws the sidebar; the account page draws the menu.
+        let page_a = format!("/item/{item_a}");
+        let page_b = format!("/item/{item_b}");
+        let (_, item_html_a) = send(app, &host_a, &cookies_a, Method::GET, &page_a, None).await;
+        let (_, item_html_b) = send(app, &host_b, &cookies_b, Method::GET, &page_b, None).await;
+        let (_, profile_a) =
+            send(app, &host_a, &cookies_a, Method::GET, "/user/profile", None).await;
+        let (_, profile_b) =
+            send(app, &host_b, &cookies_b, Method::GET, "/user/profile", None).await;
+        for (what, html, shows, hides) in [
+            (
+                "A's tile on A",
+                &item_html_a,
+                format!("ALPHATILE{m}"),
+                format!("BRAVOTILE{m}"),
+            ),
+            (
+                "B's tile on B",
+                &item_html_b,
+                format!("BRAVOTILE{m}"),
+                format!("ALPHATILE{m}"),
+            ),
+            (
+                "A's menu link on A",
+                &profile_a,
+                format!("ALPHALINK{m}"),
+                format!("BRAVOLINK{m}"),
+            ),
+            (
+                "B's menu link on B",
+                &profile_b,
+                format!("BRAVOLINK{m}"),
+                format!("ALPHALINK{m}"),
+            ),
+        ] {
+            if !html.contains(&shows) {
+                failures.push(format!("positive control: {what} is not shown"));
+            }
+            if html.contains(&hides) {
+                failures.push(format!("{what}: the other blog's {hides} is shown"));
+            }
+        }
+
+        // The admin reads: A never lists or loads B's.
+        let b_link: Uuid =
+            sqlx::query_scalar("SELECT id FROM menu_link WHERE tenant_id = $1 AND path = $2")
+                .bind(tenant_b)
+                .bind(&shared_path)
+                .fetch_one(&app.db)
+                .await
+                .expect("B's link");
+        let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE tenant_id = $1")
+            .bind(tenant_b)
+            .fetch_one(&app.db)
+            .await
+            .expect("B's tile");
+        let (link_found, links_listed, link_deleted, tile_found, tiles_listed, tile_deleted) =
+            tenant_scope::scope(scope_of(tenant_a), async {
+                (
+                    MenuLink::find_by_id(&app.db, b_link)
+                        .await
+                        .expect("link")
+                        .is_some(),
+                    MenuLink::find_by_menu_and_stage(&app.db, "user", LIVE_STAGE_ID)
+                        .await
+                        .expect("links")
+                        .iter()
+                        .any(|l| l.id == b_link),
+                    MenuLink::delete(&app.db, b_link)
+                        .await
+                        .expect("delete link"),
+                    Tile::find_by_id(&app.db, b_tile)
+                        .await
+                        .expect("tile")
+                        .is_some(),
+                    Tile::list_all(&app.db)
+                        .await
+                        .expect("tiles")
+                        .iter()
+                        .any(|t| t.id == b_tile),
+                    Tile::delete(&app.db, b_tile).await.expect("delete tile"),
+                )
+            })
+            .await;
+        if link_found || links_listed || link_deleted || tile_found || tiles_listed || tile_deleted
+        {
+            failures.push(format!(
+                "A reached B's rows: link found {link_found}, listed {links_listed}, deleted {link_deleted}; tile found {tile_found}, listed {tiles_listed}, deleted {tile_deleted}"
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// One write per table, made on blog A through the code the routes call:
+/// each stores A's `tenant_id`.
+#[test]
+fn every_part_three_write_on_blog_a_stores_blog_a() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        enable_redirects(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4e-w", admin).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let mut failures = Vec::new();
+        let item = item_on(app, tenant_a, &format!("w-{m}"), admin, json!({}))
+            .await
+            .expect("item");
+        let file = file_on(app, tenant_a, admin, &format!("w-{m}.txt")).await;
+        let referencing = item_on(
+            app,
+            tenant_a,
+            &format!("w-ref-{m}"),
+            admin,
+            json!({ "note": file.url }),
+        )
+        .await
+        .expect("item with a file");
+        let alias = tenant_scope::scope(
+            scope_of(tenant_a),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item}"),
+                    alias: format!("/w-{m}"),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("alias");
+        let redirect = tenant_scope::scope(
+            scope_of(tenant_a),
+            Redirect::create(&app.db, &format!("/w-old-{m}"), "/w-new", 301, "en"),
+        )
+        .await
+        .expect("redirect");
+        let link = tenant_scope::scope(
+            scope_of(tenant_a),
+            MenuLink::create(
+                &app.db,
+                CreateMenuLink {
+                    menu_name: Some("user".to_string()),
+                    path: format!("/w-{m}"),
+                    title: "w".to_string(),
+                    parent_id: None,
+                    weight: Some(0),
+                    hidden: Some(false),
+                    plugin: None,
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("link");
+        let tile = tenant_scope::scope(
+            scope_of(tenant_a),
+            Tile::create(
+                &app.db,
+                CreateTile {
+                    machine_name: format!("bg4e_w_{m}"),
+                    label: "w".to_string(),
+                    region: Some("sidebar".to_string()),
+                    tile_type: Some("custom_html".to_string()),
+                    config: None,
+                    visibility: None,
+                    weight: Some(0),
+                    status: Some(1),
+                    plugin: None,
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("tile");
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = ANY($1)")
+                .bind(vec![item, referencing])
+                .execute(&db)
+                .await;
+        });
+        let rows: [(&str, &'static str, Uuid); 6] = [
+            (
+                "url_alias",
+                "SELECT tenant_id FROM url_alias WHERE id = $1",
+                alias.id,
+            ),
+            (
+                "redirect",
+                "SELECT tenant_id FROM redirect WHERE id = $1",
+                redirect.id,
+            ),
+            (
+                "file_managed",
+                "SELECT tenant_id FROM file_managed WHERE id = $1",
+                file.id,
+            ),
+            (
+                "file_reference",
+                "SELECT tenant_id FROM file_reference WHERE item_id = $1",
+                referencing,
+            ),
+            (
+                "menu_link",
+                "SELECT tenant_id FROM menu_link WHERE id = $1",
+                link.id,
+            ),
+            ("tile", "SELECT tenant_id FROM tile WHERE id = $1", tile.id),
+        ];
+        for (table, sql, id) in rows {
+            let stored = stored_tenant(app, sql, id).await;
+            if stored != Some(tenant_a) {
+                failures.push(format!(
+                    "{table}: stored {stored:?}, expected blog A {tenant_a}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     });
 }

@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
@@ -76,6 +76,12 @@ pub struct UpdateMenuLink {
     pub stage_id: Option<Uuid>,
 }
 
+/// Put the request's blog filter where `/*TENANT*/` stands: an
+/// `AND tenant_id = ...` in `host` mode, nothing otherwise.
+fn scoped(sql: &str) -> String {
+    sql.replace("/*TENANT*/", &crate::tenant_scope::sql_filter("tenant_id"))
+}
+
 impl MenuLink {
     /// Create a new menu link.
     pub async fn create(pool: &PgPool, input: CreateMenuLink) -> Result<Self> {
@@ -89,8 +95,8 @@ impl MenuLink {
 
         let link = sqlx::query_as::<_, MenuLink>(
             r#"
-            INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             "#,
         )
@@ -105,6 +111,7 @@ impl MenuLink {
         .bind(stage_id)
         .bind(now)
         .bind(now)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to create menu link")?;
@@ -115,9 +122,9 @@ impl MenuLink {
 
     /// Find a menu link by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let link = sqlx::query_as::<_, MenuLink>(
-            "SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed FROM menu_link WHERE id = $1",
-        )
+        let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
+            "SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed FROM menu_link WHERE id = $1 /*TENANT*/",
+        )))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -132,14 +139,14 @@ impl MenuLink {
         menu_name: &str,
         stage_id: Uuid,
     ) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             FROM menu_link
-            WHERE menu_name = $1 AND stage_id = $2
+            WHERE menu_name = $1 AND stage_id = $2 /*TENANT*/
             ORDER BY weight ASC, title ASC
             "#,
-        )
+        )))
         .bind(menu_name)
         .bind(stage_id)
         .fetch_all(pool)
@@ -152,14 +159,14 @@ impl MenuLink {
     /// Every menu link of a stage, in every menu, ordered by menu name, weight
     /// and title: what navigation is built from, in one query.
     pub async fn find_by_stage(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             FROM menu_link
-            WHERE stage_id = $1
+            WHERE stage_id = $1 /*TENANT*/
             ORDER BY menu_name ASC, weight ASC, title ASC
             "#,
-        )
+        )))
         .bind(stage_id)
         .fetch_all(pool)
         .await
@@ -175,13 +182,13 @@ impl MenuLink {
         menu_name: &str,
         stage_id: Uuid,
     ) -> Result<Option<Self>> {
-        let link = sqlx::query_as::<_, MenuLink>(
+        let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             FROM menu_link
-            WHERE path = $1 AND menu_name = $2 AND stage_id = $3
+            WHERE path = $1 AND menu_name = $2 AND stage_id = $3 /*TENANT*/
             "#,
-        )
+        )))
         .bind(path)
         .bind(menu_name)
         .bind(stage_id)
@@ -208,15 +215,15 @@ impl MenuLink {
         let plugin = input.plugin.unwrap_or(existing.plugin);
         let stage_id = input.stage_id.unwrap_or(existing.stage_id);
 
-        let updated = sqlx::query_as::<_, MenuLink>(
+        let updated = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
             r#"
             UPDATE menu_link
             SET menu_name = $1, path = $2, title = $3, parent_id = $4, weight = $5,
                 hidden = $6, plugin = $7, stage_id = $8, changed = $9
-            WHERE id = $10
+            WHERE id = $10 /*TENANT*/
             RETURNING id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             "#,
-        )
+        )))
         .bind(&menu_name)
         .bind(&path)
         .bind(&title)
@@ -240,14 +247,15 @@ impl MenuLink {
     /// link in another menu, drawn at the top of their old one. Nothing moves
     /// when any of them cannot (a link to the same path already in that menu).
     pub async fn move_to_menu(pool: &PgPool, ids: &[Uuid], menu_name: &str) -> Result<u64> {
-        let result =
-            sqlx::query("UPDATE menu_link SET menu_name = $1, changed = $2 WHERE id = ANY($3)")
-                .bind(menu_name)
-                .bind(chrono::Utc::now().timestamp())
-                .bind(ids)
-                .execute(pool)
-                .await
-                .context("failed to move menu links")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "UPDATE menu_link SET menu_name = $1, changed = $2 WHERE id = ANY($3) /*TENANT*/",
+        )))
+        .bind(menu_name)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(ids)
+        .execute(pool)
+        .await
+        .context("failed to move menu links")?;
         crate::menu::invalidate_config_menus();
 
         Ok(result.rows_affected())
@@ -255,11 +263,13 @@ impl MenuLink {
 
     /// Delete a menu link.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM menu_link WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete menu link")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM menu_link WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to delete menu link")?;
         crate::menu::invalidate_config_menus();
 
         Ok(result.rows_affected() > 0)
@@ -275,12 +285,13 @@ impl MenuLink {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        let parent: Option<(Option<Uuid>,)> =
-            sqlx::query_as("SELECT parent_id FROM menu_link WHERE id = $1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut **tx)
-                .await
-                .context("failed to load menu link")?;
+        let parent: Option<(Option<Uuid>,)> = sqlx::query_as(AssertSqlSafe(scoped(
+            "SELECT parent_id FROM menu_link WHERE id = $1 /*TENANT*/ FOR UPDATE",
+        )))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .context("failed to load menu link")?;
         let Some((parent_id,)) = parent else {
             return Ok(false);
         };
@@ -291,11 +302,13 @@ impl MenuLink {
             .execute(&mut **tx)
             .await
             .context("failed to promote menu link children")?;
-        let result = sqlx::query("DELETE FROM menu_link WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete menu link")?;
+        let result = sqlx::query(AssertSqlSafe(scoped(
+            "DELETE FROM menu_link WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete menu link")?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -306,11 +319,13 @@ impl MenuLink {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         paths: &[String],
     ) -> Result<u64> {
-        let ids: Vec<(Uuid,)> = sqlx::query_as("SELECT id FROM menu_link WHERE path = ANY($1)")
-            .bind(paths)
-            .fetch_all(&mut **tx)
-            .await
-            .context("failed to find menu links by path")?;
+        let ids: Vec<(Uuid,)> = sqlx::query_as(AssertSqlSafe(scoped(
+            "SELECT id FROM menu_link WHERE path = ANY($1) /*TENANT*/",
+        )))
+        .bind(paths)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to find menu links by path")?;
         let mut deleted = 0;
         for (id,) in ids {
             if Self::delete_in(tx, id).await? {
@@ -327,15 +342,15 @@ impl MenuLink {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Self>> {
-        let links = sqlx::query_as::<_, MenuLink>(
+        let links = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(
             r#"
             SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed
             FROM menu_link
-            WHERE menu_name = $1
+            WHERE menu_name = $1 /*TENANT*/
             ORDER BY weight ASC, title ASC
             LIMIT $2 OFFSET $3
             "#,
-        )
+        )))
         .bind(menu_name)
         .bind(limit)
         .bind(offset)
@@ -348,11 +363,13 @@ impl MenuLink {
 
     /// Count menu links for a given menu.
     pub async fn count_by_menu(pool: &PgPool, menu_name: &str) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM menu_link WHERE menu_name = $1")
-            .bind(menu_name)
-            .fetch_one(pool)
-            .await
-            .context("failed to count menu links by menu")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(scoped(
+            "SELECT COUNT(*) FROM menu_link WHERE menu_name = $1 /*TENANT*/",
+        )))
+        .bind(menu_name)
+        .fetch_one(pool)
+        .await
+        .context("failed to count menu links by menu")?;
 
         Ok(count)
     }
