@@ -58,13 +58,6 @@ fn default_behavior() -> String {
     "fill_if_empty".to_string()
 }
 
-/// Wrapper for the stored `field_rules` value: `{"rules": [...]}`.
-#[derive(Debug, Deserialize)]
-struct FieldRulesConfig {
-    #[serde(default)]
-    rules: Vec<FieldRule>,
-}
-
 /// Presave input from the kernel.
 ///
 /// The kernel serializes `{item_type, title, fields, status}` — not a
@@ -76,8 +69,10 @@ struct PresaveInput {
     title: String,
     #[serde(default)]
     fields: HashMap<String, serde_json::Value>,
+    // Not read; the kernel sends `null` for an unset status, so accept it.
     #[serde(default)]
-    status: i32,
+    #[allow(dead_code)]
+    status: Option<i32>,
 }
 
 // ---- Permissions ----
@@ -148,36 +143,53 @@ fn parse_field_rules(raw: &str) -> Vec<FieldRule> {
         }
     };
 
-    // Try parsing as {rules: [...]} first, then as a plain array
-    if let Ok(config) = serde_json::from_value::<FieldRulesConfig>(value.clone()) {
-        return config.rules;
-    }
-    if let Ok(rules) = serde_json::from_value::<Vec<FieldRule>>(value) {
+    // Accept `{"rules": [...]}` or a bare array. An object without a `rules`
+    // key is a misconfiguration and is reported, not treated as empty.
+    let list = match value {
+        serde_json::Value::Object(mut map) => map.remove("rules"),
+        other => Some(other),
+    };
+    if let Some(list) = list
+        && let Ok(rules) = serde_json::from_value::<Vec<FieldRule>>(list)
+    {
         return rules;
     }
 
     host::log(
         "warn",
         "trovato_ai",
-        "failed to parse field rules from the field_rules variable",
+        "failed to parse field rules from the field_rules variable: expected a \
+         `rules` array or a bare array of rules",
     );
     Vec::new()
 }
 
 /// Resolve `{field_name}` placeholders in a prompt template.
+///
+/// One pass over the template: substituted values are never rescanned, so a
+/// field whose text contains `{other_field}` cannot pull that field in.
 fn resolve_prompt(template: &str, fields: &HashMap<String, serde_json::Value>) -> String {
-    let mut result = template.to_string();
-    for (key, value) in fields {
-        let placeholder = format!("{{{key}}}");
-        if result.contains(&placeholder) {
-            let text = match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Null => String::new(),
-                other => other.to_string(),
-            };
-            result = result.replace(&placeholder, &text);
+    let mut result = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('}') {
+            Some(end) if fields.contains_key(&after[..end]) => {
+                match &fields[&after[..end]] {
+                    serde_json::Value::String(s) => result.push_str(s),
+                    serde_json::Value::Null => {}
+                    other => result.push_str(&other.to_string()),
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                result.push('{');
+                rest = after;
+            }
         }
     }
+    result.push_str(rest);
     result
 }
 
@@ -200,18 +212,22 @@ fn field_has_value(fields: &HashMap<String, serde_json::Value>, name: &str) -> b
 /// can be a subsequent rule's source, enabling chaining.
 #[plugin_tap]
 pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
+    // The kernel merges the returned `fields` over the item, so a save this
+    // plugin does not change returns no fields and keeps other handlers' edits.
+    let unchanged = || serde_json::json!({ "fields": {} });
+
     if !host::current_user_has_permission("use ai") {
-        return input_json;
+        return unchanged();
     }
 
-    let mut input: PresaveInput = match serde_json::from_value(input_json.clone()) {
+    let mut input: PresaveInput = match serde_json::from_value(input_json) {
         Ok(v) => v,
-        Err(_) => return input_json,
+        Err(_) => return unchanged(),
     };
 
     let mut rules = load_field_rules();
     if rules.is_empty() {
-        return input_json;
+        return unchanged();
     }
 
     // Filter and sort rules for this item type
@@ -219,8 +235,10 @@ pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
     rules.sort_by_key(|r| r.weight);
 
     if rules.is_empty() {
-        return input_json;
+        return unchanged();
     }
+
+    let mut changed = serde_json::Map::new();
 
     for rule in &rules {
         // fill_if_empty: skip if target already has a value
@@ -274,10 +292,9 @@ pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
             Ok(response) => {
                 let content = response.content.trim().to_string();
                 if !content.is_empty() {
-                    input.fields.insert(
-                        rule.target_field.clone(),
-                        serde_json::Value::String(content),
-                    );
+                    let value = serde_json::Value::String(content);
+                    changed.insert(rule.target_field.clone(), value.clone());
+                    input.fields.insert(rule.target_field.clone(), value);
                     host::log(
                         "info",
                         "trovato_ai",
@@ -305,7 +322,7 @@ pub fn tap_item_presave(input_json: serde_json::Value) -> serde_json::Value {
         }
     }
 
-    serde_json::to_value(&input).unwrap_or(input_json)
+    serde_json::json!({ "fields": changed })
 }
 
 // ---- Form Assist (tap_form_alter) ----
@@ -527,7 +544,41 @@ mod tests {
             "status": 1
         });
         let parsed = __inner_tap_item_presave(input);
-        assert_eq!(parsed["fields"]["field_description"], "A test conference");
+        // Nothing changed, so nothing is returned to merge over other handlers' edits.
+        assert_eq!(parsed, serde_json::json!({ "fields": {} }));
+    }
+
+    #[test]
+    fn presave_accepts_a_null_status() {
+        let input = serde_json::json!({
+            "item_type": "conference", "title": "T", "fields": {}, "status": null
+        });
+        let parsed: PresaveInput = serde_json::from_value(input).unwrap();
+        assert_eq!(parsed.status, None);
+    }
+
+    #[test]
+    fn a_misspelled_rules_key_is_not_a_valid_configuration() {
+        assert!(parse_field_rules(r#"{"rulez":[]}"#).is_empty());
+        let rule = r#"{"item_type":"a","source_field":"s","target_field":"t","prompt":"p"}"#;
+        assert!(parse_field_rules(&format!(r#"{{"rulez":[{rule}]}}"#)).is_empty());
+    }
+
+    #[test]
+    fn resolve_prompt_does_not_expand_placeholders_in_values() {
+        let mut fields = HashMap::new();
+        fields.insert("body".to_string(), serde_json::json!("see {private}"));
+        fields.insert("private".to_string(), serde_json::json!("SECRET"));
+        for _ in 0..8 {
+            assert_eq!(
+                resolve_prompt("S: {body} {nope}", &fields),
+                "S: see {private} {nope}"
+            );
+        }
+        assert_eq!(
+            resolve_prompt("{private}{body}", &fields),
+            "SECRETsee {private}"
+        );
     }
 
     #[test]

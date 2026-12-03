@@ -168,7 +168,7 @@ value:
     - item_type: conference
       source_field: field_description
       target_field: field_summary
-      trigger: on_change         # only when field value changes
+      trigger: on_change         # reserved: not yet evaluated; rules run on every save
       operation: chat
       prompt: "Summarize this conference description in 2-3 sentences for a listing card: {field_description}"
       behavior: fill_if_empty    # or "always_update"
@@ -177,7 +177,7 @@ value:
       source_field: field_description
       target_field: field_topics
       prompt: "Suggest up to 3 topic categories. Return only the category names, comma-separated: {field_description}"
-      behavior: suggest          # presents suggestions in UI, doesn't auto-apply
+      behavior: suggest          # reserved: currently skipped, no suggestion is produced
       weight: 20
 ```
 

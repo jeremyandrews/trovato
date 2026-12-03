@@ -109,7 +109,7 @@ fn a_stored_field_rule_is_applied_on_item_save() {
                 .label("Summary"),
         ];
         let settings = serde_json::json!({"fields": serde_json::to_value(&fields).unwrap()});
-        sqlx::query(
+        let type_created = sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings)
              VALUES ($1, 'B374 note', 'test', true, 'Title', 'core', $2)
              ON CONFLICT (type) DO NOTHING",
@@ -118,7 +118,9 @@ fn a_stored_field_rule_is_applied_on_item_save() {
         .bind(&settings)
         .execute(&app.db)
         .await
-        .unwrap();
+        .unwrap()
+        .rows_affected()
+            == 1;
         app.state
             .content_types()
             .replace(ITEM_TYPE, "B374 note", Some("test"), settings)
@@ -167,7 +169,7 @@ fn a_stored_field_rule_is_applied_on_item_save() {
                     item_type: ITEM_TYPE.to_string(),
                     title: "A note".to_string(),
                     author_id: admin.id,
-                    status: Some(1),
+                    status: None,
                     promote: None,
                     sticky: None,
                     fields: Some(serde_json::json!({"field_body": "Some long body text."})),
@@ -187,32 +189,36 @@ fn a_stored_field_rule_is_applied_on_item_save() {
                 .await
                 .ok();
         }
-        sqlx::query("DELETE FROM item WHERE type = $1")
-            .bind(ITEM_TYPE)
-            .execute(&app.db)
-            .await
-            .ok();
         sqlx::query("DELETE FROM users WHERE id = $1")
             .bind(admin_id)
             .execute(&app.db)
             .await
             .ok();
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(ITEM_TYPE)
-            .execute(&app.db)
-            .await
-            .ok();
+        // Only a type this test created is removed, with its items.
+        if type_created {
+            sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(ITEM_TYPE)
+                .execute(&app.db)
+                .await
+                .expect("clean up test items");
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(ITEM_TYPE)
+                .execute(&app.db)
+                .await
+                .expect("clean up test item type");
+        }
         for (k, v) in prior {
             match v {
                 Some(v) => {
                     SiteConfig::set(&app.db, &k, v).await.ok();
                 }
                 None => {
-                    sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    sqlx::query("DELETE FROM site_config WHERE key = $1 AND tenant_id = $2")
                         .bind(&k)
+                        .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
                         .execute(&app.db)
                         .await
-                        .ok();
+                        .expect("clean up site config");
                 }
             }
         }
