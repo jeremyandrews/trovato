@@ -1950,7 +1950,7 @@ async fn a_probe_accepted_before_the_hand_over_is_answered() {
     let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
     std_listener.set_nonblocking(true).unwrap();
     let addr = std_listener.local_addr().unwrap();
-    let mut waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
+    let waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
 
     let mut silent = TcpStream::connect(addr).await.unwrap();
     let mut answered = TcpStream::connect(addr).await.unwrap();
@@ -1965,7 +1965,7 @@ async fn a_probe_accepted_before_the_hand_over_is_answered() {
 
     // The silent connection is accepted and has sent nothing: hand over now,
     // and only then send its request.
-    waiting.stop_accepting().await;
+    waiting.stop_accepting();
     let handed_over = tokio::spawn(waiting.hand_over());
     let response = exchange(&mut silent, &probe).await;
     assert!(
@@ -1986,6 +1986,74 @@ async fn a_probe_accepted_before_the_hand_over_is_answered() {
         "{response:?}"
     );
     full.abort();
+}
+
+/// Read from `stream` until `needle` has arrived.
+async fn read_until(stream: &mut TcpStream, needle: &str) {
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !String::from_utf8_lossy(&seen).contains(needle) {
+        let n = stream.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "closed before {needle:?}: {seen:?}");
+        seen.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// The hand-over stays bounded with the probe server's own connections: one
+/// idle between requests on a kept-alive connection is closed at once, and
+/// one that never sends a request is closed after the bound, not waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hand_over_closes_idle_and_silent_probe_connections() {
+    async fn waiting_server() -> (trovato_kernel::routes::health::WaitingServer, String) {
+        let std_listener = StdListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap().to_string();
+        let waiting = trovato_kernel::routes::health::WaitingServer::start(std_listener).unwrap();
+        (waiting, addr)
+    }
+    async fn kept_alive(addr: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let probe = format!("GET /health/live HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        stream.write_all(probe.as_bytes()).await.unwrap();
+        read_until(&mut stream, "alive").await;
+        stream
+    }
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut rest = Vec::new();
+        matches!(
+            tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    // Only an idle kept-alive connection: closed, and no wait for the bound.
+    let (waiting, addr) = waiting_server().await;
+    let mut idle = kept_alive(&addr).await;
+    let started = Instant::now();
+    waiting.hand_over().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "an idle connection held the hand-over for {:?}",
+        started.elapsed()
+    );
+    assert!(closed(&mut idle).await, "the idle connection stayed open");
+
+    // A connection that never sends: accepted (the one after it has been
+    // answered), then closed once the bound has passed.
+    let (waiting, addr) = waiting_server().await;
+    let mut silent = TcpStream::connect(&addr).await.unwrap();
+    drop(kept_alive(&addr).await);
+    let started = Instant::now();
+    waiting.hand_over().await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(
+        closed(&mut silent).await,
+        "the silent connection stayed open"
+    );
 }
 
 /// SIGTERM while a `MIGRATE_ON_START=false` server builds its application

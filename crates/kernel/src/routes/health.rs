@@ -12,8 +12,11 @@
 //! the status word; pool statistics and the services report go to a loopback
 //! caller with no forwarding header, or to the holder of `HEALTH_TOKEN`.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -25,6 +28,10 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::state::AppState;
 
@@ -272,51 +279,273 @@ pub fn waiting_router() -> Router {
         .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
 }
 
+/// How long a hand-over waits for the connections the waiting server has
+/// accepted before it closes what is left of them.
+const HAND_OVER_BOUND: Duration = Duration::from_secs(2);
+
 /// The socket `serve` binds while it waits for its schema
 /// (`MIGRATE_ON_START=false`), and the probe-only server answering on it.
 pub struct WaitingServer {
     listener: std::net::TcpListener,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    /// Cancelled when the hand-over starts: accept nothing more, close idle
+    /// kept-alive connections, answer the rest with `Connection: close`.
+    stop: CancellationToken,
+    /// Cancelled when the hand-over has waited [`HAND_OVER_BOUND`]: every
+    /// connection still open reads end of file and closes.
+    cut: CancellationToken,
+    /// One token per accepted connection, dropped when it closes.
+    connections: TaskTracker,
+    /// The accept loop; it never ends by itself.
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl WaitingServer {
-    /// Answer the probes with [`waiting_router`] on `listener` (nonblocking).
+    /// Answer the probes with [`waiting_router`] on `listener`, which must be
+    /// nonblocking, until [`hand_over`](Self::hand_over).
     pub fn start(listener: std::net::TcpListener) -> std::io::Result<Self> {
-        let probe_listener = tokio::net::TcpListener::from_std(listener.try_clone()?)?;
-        let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = CancellationToken::new();
+        let cut = CancellationToken::new();
+        let connections = TaskTracker::new();
+        let probe_listener = ProbeListener {
+            inner: tokio::net::TcpListener::from_std(listener.try_clone()?)?,
+            stop: stop.clone(),
+            cut: cut.clone(),
+            connections: connections.clone(),
+        };
+        let stopping = stop.clone();
+        let app = waiting_router().layer(axum::middleware::map_response(
+            move |mut response: Response| {
+                let stopping = stopping.clone();
+                async move {
+                    // Answered after the hand-over started: tell the client
+                    // not to send another request on this connection.
+                    if stopping.is_cancelled() {
+                        response.headers_mut().insert(
+                            header::CONNECTION,
+                            header::HeaderValue::from_static("close"),
+                        );
+                    }
+                    response
+                }
+            },
+        ));
         let task = tokio::spawn(async move {
-            axum::serve(probe_listener, waiting_router())
-                .with_graceful_shutdown(async {
-                    let _ = stop_rx.await;
-                })
-                .await
+            let _ = axum::serve(probe_listener, app).await;
         });
         Ok(Self {
             listener,
-            stop: Some(stop),
-            task: Some(task),
+            stop,
+            cut,
+            connections,
+            task,
         })
     }
 
-    /// Main's behaviour, split in two for the reproduction.
-    pub async fn stop_accepting(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+    /// Start the hand-over: from now on no connection is accepted, so every
+    /// new one waits in the socket's backlog for the full server. A connection
+    /// already accepted is still answered, once, with `Connection: close`,
+    /// whether its request arrived before this or arrives after; one idle
+    /// between requests on a kept-alive connection is closed.
+    pub fn stop_accepting(&self) {
+        self.stop.cancel();
+    }
+
+    /// Stop answering probes and give the socket to the full server.
+    ///
+    /// No connection is dropped unanswered on the way: those still in the
+    /// backlog are left there for the full server, and every one the waiting
+    /// server has accepted gets an answer to the request it sends (see
+    /// [`stop_accepting`](Self::stop_accepting)). What a client may lose is
+    /// only a request it sends on a kept-alive connection after an answer
+    /// already told it `Connection: close`, or after that connection sat
+    /// idle when the hand-over started, as with any server closing an idle
+    /// connection.
+    ///
+    /// Bounded: the waiting server's connections get [`HAND_OVER_BOUND`] to
+    /// finish, after which whatever is left (a client holding a half-sent
+    /// request, or one that never sends) is closed and the hand-over goes on,
+    /// so it never hangs.
+    pub async fn hand_over(self) -> std::io::Result<tokio::net::TcpListener> {
+        self.stop_accepting();
+        self.connections.close();
+        if tokio::time::timeout(HAND_OVER_BOUND, self.connections.wait())
+            .await
+            .is_err()
+        {
+            self.cut.cancel();
         }
-        if let Some(mut task) = self.task.take() {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
+        // The accept loop accepts nothing once stopped, and every connection
+        // it did accept already runs in a task of its own.
+        self.task.abort();
+        tokio::net::TcpListener::from_std(self.listener)
+    }
+}
+
+/// The waiting server's side of its listening socket: accepts until the
+/// hand-over starts, then nothing, leaving the backlog to the full server.
+struct ProbeListener {
+    inner: tokio::net::TcpListener,
+    stop: CancellationToken,
+    cut: CancellationToken,
+    connections: TaskTracker,
+}
+
+impl axum::serve::Listener for ProbeListener {
+    type Io = ProbeConnection;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                () = self.stop.cancelled() => std::future::pending().await,
+                accepted = self.inner.accept() => accepted,
+            };
+            match accepted {
+                Ok((stream, addr)) => {
+                    let connection = ProbeConnection {
+                        stream,
+                        idle: false,
+                        stop: Box::pin(self.stop.clone().cancelled_owned()),
+                        cut: Box::pin(self.cut.clone().cancelled_owned()),
+                        _tracked: self.connections.token(),
+                    };
+                    return (connection, addr);
+                }
+                // As axum's own listener does: a connection that failed
+                // before it was accepted is skipped; anything else (out of
+                // file descriptors) is waited out.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             }
         }
     }
 
-    pub async fn hand_over(mut self) -> std::io::Result<tokio::net::TcpListener> {
-        self.stop_accepting().await;
-        tokio::net::TcpListener::from_std(self.listener)
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// A connection the waiting server accepted.
+struct ProbeConnection {
+    stream: tokio::net::TcpStream,
+    /// An answer was written and no request byte has been read since: the
+    /// connection waits between requests.
+    idle: bool,
+    stop: Pin<Box<WaitForCancellationFutureOwned>>,
+    cut: Pin<Box<WaitForCancellationFutureOwned>>,
+    _tracked: TaskTrackerToken,
+}
+
+impl ProbeConnection {
+    /// Whether the hand-over has given up on this connection, registering
+    /// for the wake-up if not.
+    fn is_cut(&mut self, cx: &mut Context<'_>) -> bool {
+        self.cut.as_mut().poll(cx).is_ready()
+    }
+
+    /// Whether a read with nothing to read should end the connection: the
+    /// hand-over gave up on it, or started while it sat idle. Registers for
+    /// both wake-ups either way, since the server may not read again after
+    /// its next answer until something wakes it.
+    fn ends_on_pending_read(&mut self, cx: &mut Context<'_>) -> bool {
+        let stopped = self.stop.as_mut().poll(cx).is_ready();
+        self.is_cut(cx) || (self.idle && stopped)
+    }
+}
+
+impl AsyncRead for ProbeConnection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.is_cut(cx) {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.stream).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    this.idle = false;
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            // End of file, which closes the connection.
+            Poll::Pending if this.ends_on_pending_read(cx) => Poll::Ready(Ok(())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl AsyncWrite for ProbeConnection {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.stream).poll_write(cx, buf);
+        this.after_write(cx, written)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.after_write(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+impl ProbeConnection {
+    /// Note an answer written, and fail a write the client is not taking
+    /// once the hand-over has given up on the connection.
+    fn after_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        match written {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.idle = true;
+                    // The hand-over has started, so the server must read
+                    // again to find the connection idle and close it: wake it
+                    // rather than leave that to the bound.
+                    if self.stop.as_mut().poll(cx).is_ready() {
+                        cx.waker().wake_by_ref();
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Pending if self.is_cut(cx) => {
+                Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+            }
+            other => other,
+        }
     }
 }
 
