@@ -1246,8 +1246,8 @@ has "pyramid: a TestApp reached through a helper" "$WORK/pyr.csv" "made-up,app_t
 has "pyramid: a TestApp reached through helpers in a sibling module" "$WORK/pyr.csv" "made-up,app_test,integration,a_helper_in_a_sibling_module_boots_the_app,services,integration,,yes,12.5,crates/a/tests/app_test.rs:26"
 has "pyramid: a unit test in a TestApp target" "$WORK/pyr.csv" "made-up,app_test,integration,a_pure_helper,none,unit,,yes,12.5,crates/a/tests/app_test.rs:31"
 if [ "$(wc -l < "$WORK/pyr.csv")" -eq 10 ]; then pass "pyramid: nine tests and a header, the text block left out"; else fail "pyramid: nine tests and a header, the text block left out"; sed 's/^/     /' "$WORK/pyr.csv"; fi
-has "pyramid: the summary counts each scope" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'unit (none)' 5 ' 55.6')"
-has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'end to end (http)' 1 ' 11.1')"
+has "pyramid: the summary counts each scope" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'unit' 5 ' 55.6')"
+has "pyramid: the summary counts the end to end test" "$WORK/pyr.out" "$(printf '%-34s %7d %6s' 'end to end' 1 ' 11.1')"
 expect "pyramid: no CSV path is an error" 1 env ROOT="$PYR" "$ROOT/scripts/test-pyramid-report.sh"
 
 # A package with targets and no tests: zero counts and a header only CSV.

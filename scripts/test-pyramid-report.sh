@@ -478,10 +478,10 @@ END {
     printf "%-12s %7d %6s   %7d %7d %7d\n", k, kind[k], pct(kind[k], total), ks[k, "unit"], ks[k, "integration"], ks[k, "e2e"]
   }
   printf "%-12s %7d %6s   %7d %7d %7d\n\n", "total", total, pct(total, total), scope["unit"], scope["integration"], scope["e2e"]
-  printf "%-34s %7s %6s\n", "scope (what the test uses)", "tests", "%"
-  printf "%-34s %7d %6s\n", "unit (none)", scope["unit"], pct(scope["unit"], total)
-  printf "%-34s %7d %6s\n", "integration (services)", scope["integration"], pct(scope["integration"], total)
-  printf "%-34s %7d %6s\n\n", "end to end (http)", scope["e2e"], pct(scope["e2e"], total)
+  printf "%-34s %7s %6s\n", "scope", "tests", "%"
+  printf "%-34s %7d %6s\n", "unit", scope["unit"], pct(scope["unit"], total)
+  printf "%-34s %7d %6s\n", "integration", scope["integration"], pct(scope["integration"], total)
+  printf "%-34s %7d %6s\n\n", "end to end", scope["e2e"], pct(scope["e2e"], total)
   # integration targets by their heaviest test
   for (t in seen) {
     c = ts[t, "e2e"] ? "e2e" : (ts[t, "integration"] ? "integration" : "unit")
