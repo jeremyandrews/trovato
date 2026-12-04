@@ -350,7 +350,7 @@ fn refuse_per_blog_on_blog_host<'a>(
     }
     match tables
         .into_iter()
-        .find(|table| crate::tenant_scope::is_per_blog_table(table))
+        .find(|table| crate::tenant_scope::is_refused_on_blog_host(table))
     {
         Some(table) => {
             warn!(
@@ -1634,6 +1634,28 @@ mod tests {
         })
         .await;
         assert_eq!(refused, host_errors::ERR_TABLE_NOT_DECLARED);
+    }
+
+    #[tokio::test]
+    async fn a_plugin_reads_no_blog_tagged_kernel_table_on_a_blog_host() {
+        for table in ["plugin_queue", "config_revision"] {
+            let policy = DbPolicy::from_parts("probe", [table.to_string()], false);
+            let q = format!(r#"{{"table":"{table}","columns":["id"]}}"#);
+            let (structured, raw) = crate::tenant_scope::scope(on_blog(), async {
+                (
+                    do_select(&policy, &lazy_pool(), &q).await.unwrap_err(),
+                    refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
+                )
+            })
+            .await;
+            assert_eq!(structured, host_errors::ERR_TABLE_NOT_DECLARED, "{table}");
+            assert_eq!(raw, Err(host_errors::ERR_TABLE_NOT_DECLARED), "{table}");
+            // Off a blog host, as before.
+            assert_eq!(
+                refuse_raw_per_blog_on_blog_host(&format!("SELECT * FROM {table}")),
+                Ok(())
+            );
+        }
     }
 
     #[tokio::test]

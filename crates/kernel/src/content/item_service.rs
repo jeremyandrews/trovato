@@ -186,7 +186,7 @@ struct ItemServiceInner {
     /// Deny-wins aggregation result, 5-minute TTL. **Shared** (`Arc`) with the
     /// `tap_services` `RequestServices` so a plugin config write flushes the same
     /// cache these read paths consult (amendment α).
-    field_access_cache: Arc<Cache<String, bool>>,
+    field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
     /// Counts hits and misses in every cache above.
     metrics: Arc<Metrics>,
     /// Optional embedding provider used to (re)generate item embeddings on
@@ -3419,12 +3419,17 @@ impl ItemService {
         item_type: &str,
         field: &str,
         operation: &str,
-    ) -> String {
+    ) -> (Option<Uuid>, String) {
         let perm_hash = Self::perm_hash(user);
         let authenticated = u8::from(user.authenticated);
-        format!(
-            "{perm_hash:x}:{}:{authenticated}:{item_type}:{field}:{operation}",
-            user.id
+        // Per blog: a plugin's field rules may read its per blog variables
+        // (hosted tenancy part 4).
+        (
+            crate::tenant_scope::tenant(),
+            format!(
+                "{perm_hash:x}:{}:{authenticated}:{item_type}:{field}:{operation}",
+                user.id
+            ),
         )
     }
 
@@ -4813,14 +4818,16 @@ mod tests {
     fn shared_field_access_cache_flush_empties_it() {
         // Amendment α: a config write flushes the whole field-access cache.
         let cache = crate::tap::new_field_access_cache();
-        cache.insert("k1".to_string(), true);
-        cache.insert("k2".to_string(), false);
+        let k1 = (None, "k1".to_string());
+        let k2 = (Some(Uuid::now_v7()), "k2".to_string());
+        cache.insert(k1.clone(), true);
+        cache.insert(k2.clone(), false);
         cache.run_pending_tasks();
-        assert_eq!(cache.get("k1"), Some(true));
+        assert_eq!(cache.get(&k1), Some(true));
         cache.invalidate_all();
         cache.run_pending_tasks();
-        assert!(cache.get("k1").is_none(), "flush must empty the cache");
-        assert!(cache.get("k2").is_none());
+        assert!(cache.get(&k1).is_none(), "flush must empty the cache");
+        assert!(cache.get(&k2).is_none());
     }
     // =======================================================================
     // S4 — the decision cache is keyed on the viewer, not only on their
@@ -4834,7 +4841,7 @@ mod tests {
     // up to five minutes.
     // =======================================================================
 
-    fn key(user: &UserContext, field: &str) -> String {
+    fn key(user: &UserContext, field: &str) -> (Option<Uuid>, String) {
         ItemService::field_access_cache_key(user, "person", field, "view")
     }
 

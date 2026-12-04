@@ -98,8 +98,10 @@ pub struct GatherService {
     /// eviction, which a site with fewer registered queries than that never
     /// reaches.
     queries: Cache<String, GatherQuery>,
-    /// Cache of distinct field values per `"item_type::source_field"`.
-    distinct_values_cache: Cache<String, Vec<String>>,
+    /// Cache of distinct field values per blog and `"item_type::source_field"`
+    /// (the blog is [`crate::tenant_scope::tenant`], `None` outside a `host`
+    /// mode request).
+    distinct_values_cache: Cache<(Option<Uuid>, String), Vec<String>>,
     /// The outbound URL alias of `/gather/{query_id}`, with the alias row's
     /// own `changed`, per query id, for a feed with no argument home path and
     /// no `canonical_url` ([`Self::outbound_alias_for_gather`]). `None` is
@@ -107,7 +109,10 @@ pub struct GatherService {
     /// request to its feed. Cleared at once on a `url_alias` write
     /// ([`Self::clear_outbound_alias_cache`]), same as
     /// [`crate::menu::clear_local_config_menus`].
-    outbound_alias_cache: Cache<String, Option<(String, i64)>>,
+    ///
+    /// Keyed by blog too, as `distinct_values_cache` is: the alias is the
+    /// request's blog's own (hosted tenancy part 4).
+    outbound_alias_cache: Cache<(Option<Uuid>, String), Option<(String, i64)>>,
     /// Moves on every clear of `outbound_alias_cache`. A lookup notes it before
     /// reading `url_alias` and drops what it stored if it moved meanwhile, so a
     /// read that started before an alias write cannot put the old answer back
@@ -665,7 +670,10 @@ impl GatherService {
     /// cached: the next request asks the database again rather than serving
     /// the raw gather path until the TTL runs out.
     pub async fn outbound_alias_for_gather(&self, query_id: &str) -> Option<(String, i64)> {
-        if let Some(cached) = self.outbound_alias_cache.get(query_id) {
+        if let Some(cached) = self
+            .outbound_alias_cache
+            .get(&(crate::tenant_scope::tenant(), query_id.to_string()))
+        {
             return cached;
         }
         let generation = self.outbound_alias_generation();
@@ -702,10 +710,10 @@ impl GatherService {
         generation: u64,
         alias: Option<(String, i64)>,
     ) {
-        self.outbound_alias_cache
-            .insert(query_id.to_string(), alias);
+        let key = (crate::tenant_scope::tenant(), query_id.to_string());
+        self.outbound_alias_cache.insert(key.clone(), alias);
         if self.outbound_alias_generation() != generation {
-            self.outbound_alias_cache.invalidate(query_id);
+            self.outbound_alias_cache.invalidate(&key);
         }
     }
 
@@ -849,10 +857,10 @@ impl GatherService {
 
         // Per blog in `host` mode: the values are the blog's own items'.
         let tenant = crate::tenant_scope::sql_filter("tenant_id");
-        let cache_key = match crate::tenant_scope::tenant() {
-            Some(blog) => format!("{blog}::{item_type}::{source_field}"),
-            None => format!("{item_type}::{source_field}"),
-        };
+        let cache_key = (
+            crate::tenant_scope::tenant(),
+            format!("{item_type}::{source_field}"),
+        );
 
         if let Some(cached) = self.metrics.cache_lookup(
             CacheName::GatherDistinct,
@@ -6161,7 +6169,10 @@ mod tests {
             None
         );
         assert!(
-            service.outbound_alias_cache.get("blog_listing").is_none(),
+            service
+                .outbound_alias_cache
+                .get(&(None, "blog_listing".to_string()))
+                .is_none(),
             "a lookup that failed must leave nothing cached"
         );
     }
@@ -6178,14 +6189,19 @@ mod tests {
         service.clear_outbound_alias_cache();
         service.remember_outbound_alias("blog_listing", started, Some(("/old".to_string(), 1)));
         assert!(
-            service.outbound_alias_cache.get("blog_listing").is_none(),
+            service
+                .outbound_alias_cache
+                .get(&(None, "blog_listing".to_string()))
+                .is_none(),
             "an answer read before the clear must not be cached after it"
         );
 
         let started = service.outbound_alias_generation();
         service.remember_outbound_alias("blog_listing", started, Some(("/blog".to_string(), 2)));
         assert_eq!(
-            service.outbound_alias_cache.get("blog_listing"),
+            service
+                .outbound_alias_cache
+                .get(&(None, "blog_listing".to_string())),
             Some(Some(("/blog".to_string(), 2)))
         );
     }

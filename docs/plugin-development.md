@@ -1904,6 +1904,27 @@ The WIT declares a `cache-api` interface (get, set and invalidate by tag), but
 the SDK has no binding for it yet, so a plugin cannot call the kernel cache
 through `trovato_sdk::host`.
 
+### Blogs: cache, variables and jobs follow the request
+
+On an install that serves many blogs by host name (`TENANT_RESOLUTION_METHOD=host`,
+see [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md)), a
+plugin's cache entries, its variables and the jobs it queues are scoped to
+the blog of the request it is serving, with nothing for the plugin to do. A
+`cache-api` key or tag set while serving one blog is never read or cleared
+while serving another. A variable set while serving a blog is that blog's;
+reading it while serving the blog gives the blog's own value, else the
+network's. A job queued while serving a blog records that blog
+(`plugin_queue.tenant_id`), and its `tap_queue_worker` runs on it: its
+item, query, cache, variable and database calls read and write that blog,
+exactly as the request that queued it did. Timers are the exception: a
+timer is named by plugin and name across the whole install, so two blogs
+setting a timer of the same name set the same timer, and it fires network
+wide, until timers are per blog. The worker is not told its blog in the payload; it does not need to be,
+since every call it makes is already scoped. A job queued from `tap_cron`, on the network
+host or on a single site install names no blog and runs network wide, as
+before. On a single site nothing changes: the keys, rows and payloads are
+the ones every earlier release wrote.
+
 ---
 
 ## Inter-Plugin Communication

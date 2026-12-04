@@ -120,6 +120,11 @@ pub struct EmbedJobPayload {
     pub item_id: Uuid,
     /// Hash of the embeddable text at enqueue time (see [`embed_content_hash`]).
     pub content_hash: String,
+    /// The blog the job was enqueued from, `None` for a network wide job
+    /// (hosted tenancy part 4). Left out of the payload when `None`, so a
+    /// single site's payload is what it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<Uuid>,
 }
 
 /// Stable hash of an item's embeddable text, used for coalescing.
@@ -169,6 +174,7 @@ pub async fn enqueue_embed_job(pool: &PgPool, item_id: Uuid, content_hash: &str)
     let payload = serde_json::to_value(EmbedJobPayload {
         item_id,
         content_hash: content_hash.to_string(),
+        tenant_id: crate::tenant_scope::job_tenant(),
     })
     .context("serialize embed job payload")?;
 

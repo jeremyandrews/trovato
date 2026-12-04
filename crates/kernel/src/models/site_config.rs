@@ -229,41 +229,34 @@ impl SiteConfig {
     /// Get a configuration value by key for a specific tenant.
     ///
     /// Falls back to the default tenant if the key is not found
-    /// for the requested tenant.
+    /// for the requested tenant. One statement either way: the tenant's own
+    /// row is preferred over the default tenant's in the same read.
     pub async fn get_for_tenant(
         pool: &PgPool,
         key: &str,
         tenant_id: uuid::Uuid,
     ) -> Result<Option<serde_json::Value>> {
-        // Try tenant-specific config first
-        let result = sqlx::query_scalar::<_, serde_json::Value>(
-            "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
-        )
-        .bind(key)
-        .bind(tenant_id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to get site config")?;
-
-        if result.is_some() {
-            return Ok(result);
-        }
-
-        // Fall back to default tenant
-        if tenant_id != crate::models::tenant::DEFAULT_TENANT_ID {
-            let fallback = sqlx::query_scalar::<_, serde_json::Value>(
+        let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        if tenant_id == default {
+            return sqlx::query_scalar::<_, serde_json::Value>(
                 "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
             )
             .bind(key)
-            .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+            .bind(tenant_id)
             .fetch_optional(pool)
             .await
-            .context("failed to get default tenant config")?;
-
-            return Ok(fallback);
+            .context("failed to get site config");
         }
-
-        Ok(None)
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT value FROM site_config WHERE key = $1 AND tenant_id IN ($2, $3) \
+             ORDER BY tenant_id = $2 DESC LIMIT 1",
+        )
+        .bind(key)
+        .bind(tenant_id)
+        .bind(default)
+        .fetch_optional(pool)
+        .await
+        .context("failed to get a tenant's site config")
     }
 
     /// Set a configuration value (default tenant).

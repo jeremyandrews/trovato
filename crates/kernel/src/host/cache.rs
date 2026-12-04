@@ -3,7 +3,10 @@
 //! Provides the shared Redis cache ([`crate::cache::CacheLayer`]; there is no
 //! in-process tier, see that module) accessible from WASM plugins. Cache keys
 //! are namespaced by plugin name and bin to prevent collisions:
-//! `plugin:{plugin_name}:{bin}:{key}`.
+//! `plugin:{plugin_name}:{bin}:{key}`. On a blog in `host` mode (hosted
+//! tenancy part 4) the blog comes first, `plugin:{tenant_id}:{plugin_name}:{bin}:{key}`,
+//! and so do the tags, so one blog never reads or clears another's entries;
+//! the default tenant keeps the format above byte for byte.
 //!
 //! When no cache service is available (background/test contexts), `get`
 //! returns a cache miss and `set`/`invalidate-tag` are silent no-ops.
@@ -11,13 +14,53 @@
 use anyhow::Result;
 use wasmtime::Linker;
 
+use uuid::Uuid;
+
 use super::trace::TracedLinker;
+use crate::models::tenant::DEFAULT_TENANT_ID;
 
 use super::{read_string_from_memory, write_string_to_memory};
 use crate::plugin::{PluginState, WasmtimeExt};
 
 /// Default TTL for plugin cache entries (5 minutes).
 const DEFAULT_TTL_SECS: u64 = 300;
+
+/// The blog part of a plugin cache name: `None` for no tenant and the
+/// default tenant (the format every single site key has always had), the
+/// blog otherwise.
+fn blog(tenant: Option<Uuid>) -> Option<Uuid> {
+    tenant.filter(|tenant| *tenant != DEFAULT_TENANT_ID)
+}
+
+/// The Redis key of a plugin's cache entry `key` in `bin` on `tenant`:
+/// `plugin:{plugin_name}:{bin}:{key}`, or `plugin:{tenant}:{plugin_name}:{bin}:{key}`
+/// on a blog.
+fn plugin_cache_key(tenant: Option<Uuid>, plugin_name: &str, bin: &str, key: &str) -> String {
+    match blog(tenant) {
+        Some(tenant) => format!("plugin:{tenant}:{plugin_name}:{bin}:{key}"),
+        None => format!("plugin:{plugin_name}:{bin}:{key}"),
+    }
+}
+
+/// The kernel tag a plugin's cache tag `tag` becomes on `tenant`.
+fn plugin_cache_tag(tenant: Option<Uuid>, plugin_name: &str, tag: &str) -> String {
+    match blog(tenant) {
+        Some(tenant) => format!("plugin:{tenant}:{plugin_name}:{tag}"),
+        None => format!("plugin:{plugin_name}:{tag}"),
+    }
+}
+
+/// The Redis key `cache-api` uses for `plugin_name`'s `key` in `bin`, on the
+/// blog of the current request ([`crate::tenant_scope::tenant`]).
+pub fn scoped_plugin_cache_key(plugin_name: &str, bin: &str, key: &str) -> String {
+    plugin_cache_key(crate::tenant_scope::tenant(), plugin_name, bin, key)
+}
+
+/// The kernel tag `cache-api` uses for `plugin_name`'s `tag`, on the blog of
+/// the current request.
+pub fn scoped_plugin_cache_tag(plugin_name: &str, tag: &str) -> String {
+    plugin_cache_tag(crate::tenant_scope::tenant(), plugin_name, tag)
+}
 
 /// Register cache host functions.
 pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> {
@@ -59,7 +102,7 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
 
                     let plugin_name = &caller.data().plugin_name;
-                    let cache_key = format!("plugin:{plugin_name}:{bin}:{key}");
+                    let cache_key = scoped_plugin_cache_key(plugin_name, &bin, &key);
 
                     match cache.get(&cache_key).await {
                         Some(value) => write_string_to_memory(
@@ -121,12 +164,12 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
 
                     let plugin_name = &caller.data().plugin_name;
-                    let cache_key = format!("plugin:{plugin_name}:{bin}:{key}");
+                    let cache_key = scoped_plugin_cache_key(plugin_name, &bin, &key);
 
                     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                     let prefixed_tags: Vec<String> = tags
                         .iter()
-                        .map(|t| format!("plugin:{plugin_name}:{t}"))
+                        .map(|t| scoped_plugin_cache_tag(plugin_name, t))
                         .collect();
                     let tag_refs: Vec<&str> = prefixed_tags.iter().map(|s| s.as_str()).collect();
 
@@ -162,7 +205,7 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
 
                     let plugin_name = &caller.data().plugin_name;
-                    let prefixed_tag = format!("plugin:{plugin_name}:{tag}");
+                    let prefixed_tag = scoped_plugin_cache_tag(plugin_name, &tag);
 
                     cache.invalidate_tag(&prefixed_tag).await;
                 })
@@ -187,5 +230,36 @@ mod tests {
 
         let result = register_cache_functions(&mut linker);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_single_site_key_keeps_todays_format() {
+        for tenant in [None, Some(DEFAULT_TENANT_ID)] {
+            assert_eq!(
+                plugin_cache_key(tenant, "blog", "render", "front"),
+                "plugin:blog:render:front"
+            );
+            assert_eq!(
+                plugin_cache_tag(tenant, "blog", "items"),
+                "plugin:blog:items"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blog_key_names_its_blog_first() {
+        let blog = Uuid::now_v7();
+        assert_eq!(
+            plugin_cache_key(Some(blog), "blog", "render", "front"),
+            format!("plugin:{blog}:blog:render:front")
+        );
+        assert_eq!(
+            plugin_cache_tag(Some(blog), "blog", "items"),
+            format!("plugin:{blog}:blog:items")
+        );
+        assert_ne!(
+            plugin_cache_key(Some(blog), "blog", "render", "front"),
+            plugin_cache_key(Some(Uuid::now_v7()), "blog", "render", "front")
+        );
     }
 }
