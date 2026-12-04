@@ -782,7 +782,9 @@ Re-verified against `main` first. The recheck matched the design for
   `(tenant_id, source, language)`; the 10,000 entry cap is still one cap
   for every blog.
 - Files: migration `20261225000102` adds `file_reference.tenant_id`
-  (backfilled from the item). Reads, listings, counts, updates and deletes of
+  (backfilled from the item; a stored reference from an item to a file of
+  another blog is deleted, and the media listing counts only items of the
+  file's own blog as vouching for it). Reads, listings, counts, updates and deletes of
   `file_managed` filter by blog; a file of another blog is never servable,
   not even to an administrator. A write that names one (by path or by a
   File field id) is not refused, since a refusal would tell the writer the
@@ -803,8 +805,12 @@ Re-verified against `main` first. The recheck matched the design for
   blog re-keys against the default blog's row.
 - The redirect and menu caches are keyed by the request's scope (`None`
   outside one), so an unfiltered lookup never fills the network host's
-  entry. The redirect admin form refuses a source and language the blog
-  already redirects as a form error.
+  entry. A redirect source and language the blog already has is answered
+  on the admin form as a form error, from the write's own unique constraint
+  (no lookup first).
+- An alias path is one blog's: a stage publish that deletes an item deletes
+  the menu links to its aliases on the item's blog only, and clearing an
+  item's aliases on its stage clears that blog's.
 
 **Left for the startup router part.** `MenuRegistry` is built once at
 startup from the plugins' menu declarations, with no blog; it holds the
