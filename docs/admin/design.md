@@ -9,8 +9,7 @@ builders, moderators, administrators. It should feel calm, ordered and
 predictable, work the same for a keyboard, a pointer or a screen reader, work
 without JavaScript, and read naturally in any language and either direction.
 
-It is its own thing. It is not modelled on Drupal's Seven, Claro or Gin, on
-WordPress, or on any dashboard kit, and it copies no icon, layout or
+It is its own thing. It is not modelled on any other CMS admin theme or dashboard kit, and it copies no icon, layout or
 illustration from one.
 
 ## 1. Information architecture

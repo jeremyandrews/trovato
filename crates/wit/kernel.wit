@@ -679,8 +679,8 @@ world plugin {
     // the `tap-api` response above, added at 0.101.
     //
     // `tap-theme`'s no-input `() -> string` shape has nothing to guess, and
-    // nothing consumes what it would return: in Drupal the equivalent registers
-    // templates, which needs template discovery and override resolution the
+    // nothing consumes what it would return: a tap that registered templates
+    // would need template discovery and override resolution, which the
     // kernel does not have. `tap-preprocess-item`'s context+item payload is
     // grounded by `tap-item-view`, and dispatching it means first deciding which
     // render-context keys a plugin may overwrite (`csrf_token` and

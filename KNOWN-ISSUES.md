@@ -285,9 +285,9 @@ Each needs a decision first, and neither is what a plugin-served page uses to re
 the theme — that is the `theme` field on the `tap_api` response, added at 0.101 and
 used by `plugins/trovato_contact`.
 
-`tap_theme` is `() -> string` and nothing consumes what it would return. In Drupal
-the equivalent registers templates, which needs template discovery and override
-resolution the kernel does not have.
+`tap_theme` is `() -> string` and nothing consumes what it would return. A tap that
+registered templates would need template discovery and override resolution,
+which the kernel does not have.
 
 `tap_preprocess_item` would let a plugin alter an item's render context, and the
 open question is which keys it may overwrite. `csrf_token`, `user_is_admin` and

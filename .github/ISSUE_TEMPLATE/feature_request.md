@@ -22,5 +22,5 @@ labels: enhancement
 
 ## Prior art
 
-<!-- How Drupal or another CMS handles this, if it does. Useful context, not a
+<!-- How another system handles this, if it does. Useful context, not a
      requirement. -->

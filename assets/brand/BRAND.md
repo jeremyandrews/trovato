@@ -20,7 +20,7 @@
 | Warm background | Cream | `#FAF5EF` |
 | App-icon gradient | `#C25A38 → #96421F` (vertical) |
 
-Why clay/terracotta: Italian roots (the name, the terracotta of Tuscany), a quiet nod to Rust (the language Trovato is built in), and clear separation from the CMS field's blues and purples (WordPress, Drupal, Strapi) without landing on Craft's bright red-orange.
+Why clay/terracotta: Italian roots (the name, the terracotta of Tuscany), a quiet nod to Rust (the language Trovato is built in), and clear separation from the CMS field's blues and purples (WordPress, Strapi) without landing on Craft's bright red-orange.
 
 ## Wordmark
 

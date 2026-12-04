@@ -132,7 +132,7 @@ moves an existing Trovato site's own files between stores) copies its files
 into the store before `trovato import` ever runs, and every one of them is an
 unmanaged file until its `file` record is imported. Set
 `SERVE_UNMANAGED_FILES=false` until that import finishes, so a file the
-migration has not yet registered (a Drupal `private://` file, for instance)
+migration has not yet registered (a private file from the old site, for instance)
 is `404` rather than served to anyone; set it back to `true` only once every
 migrated file has a row. This is unrelated to `trovato files migrate-to-s3`'s
 own "never run it again" rule above, which is about a Trovato site's own
@@ -454,8 +454,7 @@ is a fingerprinting detail with no upside for them.
   simply does not want it.
 
 On by default, which is a deliberate choice rather than an oversight: a site with no
-way to learn that a security fix exists is a site that does not get it. Drupal core
-has shipped update status on by default for two decades. The data flow is small
+way to learn that a security fix exists is a site that does not get it. The data flow is small
 enough to write down in full, which is what the paragraph above is.
 
 | Plugin | Description |

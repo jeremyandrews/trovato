@@ -77,6 +77,9 @@ run_check "CI timing scripts" ./scripts/ci-scripts-test.sh
 # setting the docs ask for has an admin page, a trovato command or a config
 # YAML file. The lines that stay are in scripts/docs-no-sql-allowlist.txt.
 run_check "No SQL in user docs" ./scripts/docs-no-sql-check.sh
+# No mention of Drupal in Trovato docs and user visible strings (B355d). Lines
+# that name it as a migrator source are in scripts/docs-no-drupal-allowlist.txt.
+run_check "No Drupal in docs" ./scripts/docs-no-drupal-check.sh
 # The version and changelog gates (mirrors CI: the Version Step job).
 run_check "Release gate scripts" ./scripts/release-scripts-test.sh
 # deploy/aws (mirrors CI: the Infrastructure job). Needs tofu, kubeconform,

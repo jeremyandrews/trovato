@@ -1,0 +1,11 @@
+# Lines that may name Drupal, checked by scripts/docs-no-drupal-check.sh
+# (B355d). Only a line naming Drupal as a source system a tool reads (the
+# migrator, an import format) belongs here. One per line, the whole line:
+#
+#   <path> | <the whole line, exactly> | <why it stays>
+#
+docs/design/Design-Project-Meta.md | ## 17. Migration Strategy from Existing Drupal 6 | section on importing a Drupal 6 site, a source system the importer reads
+docs/design/Design-Project-Meta.md | Map Drupal 6's `term_item` table to JSONB field references. Vocabulary and term tables map almost directly. | section on importing a Drupal 6 site, a source system the importer reads
+docs/design/import.md | migrated from Drupal 6 maps `node.comment`: `0` (disabled) to `hidden`, `1` | import format: names the Drupal source the importer reads
+docs/design/import.md | already has. Older sites (Drupal 4 and 5) stored comments with a subject and | import format: names the Drupal source the importer reads
+docs/design/import.md | A hash from another system (Drupal's `$S$`, bcrypt, MD5) is not accepted and | import format: names the Drupal source the importer reads
