@@ -872,9 +872,22 @@ these places, and the code was followed:
 - `config_revision` reads in the stage snapshot are limited, inside a
   `host` request, to revisions of the request's blog; outside one the
   statements are unchanged.
+- `SiteConfig::get_for_tenant` reads a blog's value with the network's as
+  fallback in one statement (the blog's row ordered first), so a plugin
+  variable a blog inherits costs what it costs a single site, which keeps
+  its own single key statement.
+- `plugin_queue` and `config_revision` name their blog but are no plugin's
+  to read by blog: a plugin's own SQL over them is refused on a blog host
+  (`tenant_scope::BLOG_TAGGED_TABLES`), as over the per blog tables. The
+  dead-letter queue endpoints list, requeue and delete only the request's
+  blog's jobs on a blog's own host; the network host and a single site see
+  every job, as before.
 
 **Left for later.** Plugin timers stay network wide: making them per blog
-means changing their `(owner, name)` uniqueness, which is a contract
-question for the timer API. `tap_cron` and the kernel's own cron tasks run
+means replacing their `(owner, name)` unique constraint, which the
+previous release's `ON CONFLICT (owner, name)` needs, so it is an expand in
+one release and a contract in the next. A queued blog job claimed by a
+server still on the previous release (a rolling deploy, a rollback) runs
+network wide. `tap_cron` and the kernel's own cron tasks run
 network wide, imports and the CLI still write to the default blog, and the
 search index queue is the search part's.

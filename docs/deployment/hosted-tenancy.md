@@ -74,8 +74,9 @@ What each cache, Redis key family, plugin storage call and job is:
 | Search settings and expansion cache | network wide until the search part |
 | Plugin `variables` | per blog, falling back to the network's value |
 | Plugin `cache-api` | per blog |
-| Plugin `db` tables | as part 2 left them (refused over content tables on a blog's host) |
+| Plugin `db` tables | refused on a blog's host over content tables (part 2) and over `plugin_queue` and `config_revision` |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
+| Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
 | Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
 | `tap_cron` and the kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
