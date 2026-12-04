@@ -12,7 +12,8 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
 # (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
 # test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
-# docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh). Fed
+# docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
+# and the import memory script's database handling (scripts/import-memory.sh). Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -1329,6 +1330,69 @@ expect "docs path: a checkout path holding a quote" 0 docs_path e
 has "docs path: is decoded from the JSON" "$WORK/out" "$QUOTED/docs"
 expect "docs path: outside a crate it fails" 1 docs_path ""
 expect "docs path: a failing cargo metadata fails" 1 docs_path a ""
+
+# ── import-memory.sh (B451) ────────────────────────────────────────────────
+# Stub PostgreSQL tools, cargo, time and trovato, each logging what it was
+# given, so the script's database handling is checked with no database.
+IM="$WORK/im"
+mkdir -p "$IM/bin" "$IM/target/release"
+cat > "$IM/bin/createdb" <<'STUB'
+#!/usr/bin/env bash
+echo "create ${*: -1} pw=${PGPASSWORD-} args=$*" >> "$IM_LOG"
+STUB
+cat > "$IM/bin/dropdb" <<'STUB'
+#!/usr/bin/env bash
+echo "drop ${*: -1} pw=${PGPASSWORD-} args=$*" >> "$IM_LOG"
+STUB
+cat > "$IM/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+cat > "$IM/time" <<'STUB'
+#!/usr/bin/env bash
+shift
+"$@"; rc=$?
+echo "  1048576  maximum resident set size" >&2
+exit $rc
+STUB
+cat > "$IM/target/release/trovato" <<'STUB'
+#!/usr/bin/env bash
+echo "import url=$DATABASE_URL" >> "$IM_LOG"
+[ -n "${IM_KILL-}" ] && kill -TERM "$PPID" && kill -TERM "$(ps -o ppid= -p "$PPID" | tr -d ' ')"
+exit "${IM_EXIT:-0}"
+STUB
+chmod +x "$IM/bin/"* "$IM/time" "$IM/target/release/trovato"
+im() { # im [env...]: one run at 5 records, logging to $IM_LOG
+  : > "$WORK/im.log"
+  env PATH="$IM/bin:$PATH" CARGO_TARGET_DIR="$IM/target" IMPORT_MEMORY_TIME="$IM/time" \
+    IM_LOG="$WORK/im.log" \
+    DATABASE_URL="postgres://site:s3cret@db.example:5433/tpl?sslmode=require" \
+    "$@" "$ROOT/scripts/import-memory.sh" 5
+}
+im_dropped_only_created() { # every dropped name was created by the run, earlier
+  awk '$1 == "create" { made[$2] = 1 } $1 == "drop" && !made[$2] { bad = 1 } END { exit bad }' "$WORK/im.log"
+}
+
+expect "import memory: a run succeeds" 0 im
+expect "import memory: drops only what it created" 0 im_dropped_only_created
+expect "import memory: drops both copies" 0 test "$(grep -c '^drop ' "$WORK/im.log")" = 2
+expect "import memory: no password in the tools' arguments" 1 grep -q 'args=.*s3cret' "$WORK/im.log"
+expect "import memory: the password reaches them in PGPASSWORD" 0 grep -q '^create .* pw=s3cret args=' "$WORK/im.log"
+expect "import memory: the import keeps host, port and query" 0 \
+  grep -qE '^import url=postgres://site:s3cret@db\.example:5433/import_memory_[0-9]+_5_dry_run\?sslmode=require$' "$WORK/im.log"
+expect "import memory: a failed import fails the run" 1 im IM_EXIT=1
+expect "import memory: and still drops its copy" 0 grep -q '^drop import_memory_[0-9]*_5_dry_run ' "$WORK/im.log"
+expect "import memory: an interrupted run fails" 1 im IM_KILL=1
+expect "import memory: and an interrupted run drops its copy" 0 grep -q '^drop import_memory_[0-9]*_5_dry_run ' "$WORK/im.log"
+expect "import memory: and drops nothing it did not create" 0 im_dropped_only_created
+# A name already taken: createdb refuses it, and the run never drops it.
+cat > "$IM/bin/createdb" <<'STUB'
+#!/usr/bin/env bash
+echo "refuse ${*: -1}" >> "$IM_LOG"
+exit 1
+STUB
+expect "import memory: a taken name fails the run" 1 im
+expect "import memory: and is never dropped" 1 grep -q '^drop ' "$WORK/im.log"
 
 echo
 if [ "$FAILS" -ne 0 ]; then
