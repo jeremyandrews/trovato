@@ -187,6 +187,15 @@ query runs, and a table on `GATHER_DENIED_TABLES` (accounts, credentials,
 tokens, permissions, secrets and the logs that record them) is refused
 whichever list names it.
 
+The kernel registers one record type of its own, `category_term`, over
+`category_tag`, so a gather can list the terms of one category. Its rows carry
+`id`, `title` (the term's name), `weight`, `slug`, `description` and `url`
+(the term's alias, else the page of the gather route that maps its category
+through `tag_category`, else `/api/v1/tag/{id}`). Such a gather must carry a
+top level `category` equals filter bound to a value, on save and on every run,
+because every category's terms share the one table. A category owned by a
+plugin lists only for a viewer who may read every category.
+
 An admin entity table is read only by a viewer holding the permission its own
 admin screen takes. That permission is checked when the gather runs, so it
 applies to a gather's page, its includes and its tiles alike, and

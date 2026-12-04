@@ -9,6 +9,8 @@
 //!
 //! Requires Postgres.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +26,8 @@ use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateUrlAlias, UrlAlias};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
+
+use common::{defer_cleanup, run_test};
 
 fn database_url() -> String {
     trovato_test_utils::env::load_dotenv();
@@ -75,6 +79,20 @@ async fn create_category(pool: &sqlx::PgPool, id: &str) {
         .execute(pool)
         .await
         .expect("create test category");
+    // Terms first, then the vocabulary; registered here so a failing assert
+    // still removes both.
+    let pool = pool.clone();
+    let id = id.to_string();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM category WHERE id = $1")
+            .bind(&id)
+            .execute(&pool)
+            .await;
+    });
 }
 
 async fn create_term(pool: &sqlx::PgPool, category_id: &str, label: &str, weight: i16) -> Uuid {
@@ -91,21 +109,6 @@ async fn create_term(pool: &sqlx::PgPool, category_id: &str, label: &str, weight
     .await
     .expect("create test term");
     id
-}
-
-async fn cleanup(pool: &sqlx::PgPool, category_ids: &[&str]) {
-    for id in category_ids {
-        sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .expect("cleanup terms");
-        sqlx::query("DELETE FROM category WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .expect("cleanup category");
-    }
 }
 
 fn context() -> QueryContext {
@@ -161,240 +164,245 @@ async fn pool() -> sqlx::PgPool {
     pool
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn term_gather_orders_by_weight_then_name_and_stays_within_its_category() {
-    let pool = pool().await;
-    let cat_a = fresh_category_id();
-    let cat_b = fresh_category_id();
-    create_category(&pool, &cat_a).await;
-    create_category(&pool, &cat_b).await;
+#[test]
+fn term_gather_orders_by_weight_then_name_and_stays_within_its_category() {
+    run_test(async {
+        let pool = pool().await;
+        let cat_a = fresh_category_id();
+        let cat_b = fresh_category_id();
+        create_category(&pool, &cat_a).await;
+        create_category(&pool, &cat_b).await;
 
-    // Out of insertion order, and two terms share a weight to exercise the
-    // name tie-break.
-    create_term(&pool, &cat_a, "Rust", 5).await;
-    create_term(&pool, &cat_a, "Zebra", 1).await;
-    create_term(&pool, &cat_a, "Apple", 1).await;
-    // A term in another vocabulary: must never appear in cat_a's listing.
-    create_term(&pool, &cat_b, "Intruder", 0).await;
+        // Out of insertion order, and two terms share a weight to exercise the
+        // name tie-break.
+        create_term(&pool, &cat_a, "Rust", 5).await;
+        create_term(&pool, &cat_a, "Zebra", 1).await;
+        create_term(&pool, &cat_a, "Apple", 1).await;
+        // A term in another vocabulary: must never appear in cat_a's listing.
+        create_term(&pool, &cat_b, "Intruder", 0).await;
 
-    let gather = wire(pool.clone());
-    let result = gather
-        .execute_definition_with_stages(
-            &term_gather(&cat_a),
-            &QueryDisplay::default(),
-            1,
-            HashMap::new(),
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect("gather execution");
+        let gather = wire(pool.clone());
+        let result = gather
+            .execute_definition_with_stages(
+                &term_gather(&cat_a),
+                &QueryDisplay::default(),
+                1,
+                HashMap::new(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("gather execution");
 
-    assert_eq!(result.total, 3, "only cat_a's three terms: {result:?}");
-    let labels: Vec<&str> = result
-        .items
-        .iter()
-        .map(|r| r.get("title").and_then(|v| v.as_str()).expect("title"))
-        .collect();
-    assert_eq!(
-        labels,
-        vec!["Apple", "Zebra", "Rust"],
-        "weight asc, then name asc within a tied weight: {labels:?}"
-    );
-    assert!(
-        result
+        assert_eq!(result.total, 3, "only cat_a's three terms: {result:?}");
+        let labels: Vec<&str> = result
             .items
             .iter()
-            .all(|r| r.get("title").and_then(|v| v.as_str()) != Some("Intruder")),
-        "never returns another category's terms: {:?}",
-        result.items
-    );
-    for row in &result.items {
-        assert!(row.get("weight").is_some(), "carries weight: {row}");
-        assert!(row.get("id").is_some(), "carries id: {row}");
-        assert!(row.get("url").is_some(), "carries url: {row}");
-    }
-
-    cleanup(&pool, &[&cat_a, &cat_b]).await;
+            .map(|r| r.get("title").and_then(|v| v.as_str()).expect("title"))
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["Apple", "Zebra", "Rust"],
+            "weight asc, then name asc within a tied weight: {labels:?}"
+        );
+        assert!(
+            result
+                .items
+                .iter()
+                .all(|r| r.get("title").and_then(|v| v.as_str()) != Some("Intruder")),
+            "never returns another category's terms: {:?}",
+            result.items
+        );
+        for row in &result.items {
+            assert!(row.get("weight").is_some(), "carries weight: {row}");
+            assert!(row.get("id").is_some(), "carries id: {row}");
+            assert!(row.get("url").is_some(), "carries url: {row}");
+        }
+    });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn term_gather_pages() {
-    let pool = pool().await;
-    let cat = fresh_category_id();
-    create_category(&pool, &cat).await;
-    create_term(&pool, &cat, "A", 0).await;
-    create_term(&pool, &cat, "B", 1).await;
-    create_term(&pool, &cat, "C", 2).await;
+#[test]
+fn term_gather_pages() {
+    run_test(async {
+        let pool = pool().await;
+        let cat = fresh_category_id();
+        create_category(&pool, &cat).await;
+        create_term(&pool, &cat, "A", 0).await;
+        create_term(&pool, &cat, "B", 1).await;
+        create_term(&pool, &cat, "C", 2).await;
 
-    let gather = wire(pool.clone());
-    let display = QueryDisplay {
-        items_per_page: Some(2),
-        ..Default::default()
-    };
+        let gather = wire(pool.clone());
+        let display = QueryDisplay {
+            items_per_page: Some(2),
+            ..Default::default()
+        };
 
-    let page1 = gather
-        .execute_definition_with_stages(
-            &term_gather(&cat),
-            &display,
-            1,
-            HashMap::new(),
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect("page 1");
-    assert_eq!(page1.total, 3);
-    assert_eq!(page1.total_pages, 2);
-    assert!(page1.has_next);
-    assert!(!page1.has_prev);
-    let page1_labels: Vec<&str> = page1
-        .items
-        .iter()
-        .map(|r| r.get("title").and_then(|v| v.as_str()).unwrap())
-        .collect();
-    assert_eq!(page1_labels, vec!["A", "B"]);
-
-    let page2 = gather
-        .execute_definition_with_stages(
-            &term_gather(&cat),
-            &display,
-            2,
-            HashMap::new(),
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect("page 2");
-    assert!(!page2.has_next);
-    assert!(page2.has_prev);
-    let page2_labels: Vec<&str> = page2
-        .items
-        .iter()
-        .map(|r| r.get("title").and_then(|v| v.as_str()).unwrap())
-        .collect();
-    assert_eq!(page2_labels, vec!["C"]);
-
-    cleanup(&pool, &[&cat]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn term_gather_carries_alias_when_set_else_term_path() {
-    let pool = pool().await;
-    let cat = fresh_category_id();
-    create_category(&pool, &cat).await;
-    let aliased = create_term(&pool, &cat, "Aliased", 0).await;
-    let plain = create_term(&pool, &cat, "Plain", 1).await;
-
-    let alias_path = format!("/nice-term-{}", aliased.simple());
-    UrlAlias::create(
-        &pool,
-        CreateUrlAlias {
-            source: format!("/tag/{aliased}"),
-            alias: alias_path.clone(),
-            language: None,
-            stage_id: Some(LIVE_STAGE_ID),
-        },
-    )
-    .await
-    .expect("create alias");
-
-    let gather = wire(pool.clone());
-    let result = gather
-        .execute_definition_with_stages(
-            &term_gather(&cat),
-            &QueryDisplay::default(),
-            1,
-            HashMap::new(),
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect("gather execution");
-
-    let row = |id: Uuid| {
-        result
+        let page1 = gather
+            .execute_definition_with_stages(
+                &term_gather(&cat),
+                &display,
+                1,
+                HashMap::new(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("page 1");
+        assert_eq!(page1.total, 3);
+        assert_eq!(page1.total_pages, 2);
+        assert!(page1.has_next);
+        assert!(!page1.has_prev);
+        let page1_labels: Vec<&str> = page1
             .items
             .iter()
-            .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(id.to_string()).as_deref())
-            .unwrap_or_else(|| panic!("row {id} present"))
-    };
-    let aliased_url = row(aliased).get("url").and_then(|v| v.as_str()).unwrap();
-    assert!(
-        aliased_url == alias_path,
-        "carries its alias: {aliased_url}"
-    );
-    let plain_url = row(plain).get("url").and_then(|v| v.as_str()).unwrap();
-    assert_eq!(
-        plain_url,
-        format!("/api/v1/tag/{plain}"),
-        "falls back to the served term resource with no alias or route"
-    );
+            .map(|r| r.get("title").and_then(|v| v.as_str()).unwrap())
+            .collect();
+        assert_eq!(page1_labels, vec!["A", "B"]);
 
-    sqlx::query("DELETE FROM url_alias WHERE source = $1")
-        .bind(format!("/tag/{aliased}"))
-        .execute(&pool)
-        .await
-        .expect("cleanup alias");
-    cleanup(&pool, &[&cat]).await;
+        let page2 = gather
+            .execute_definition_with_stages(
+                &term_gather(&cat),
+                &display,
+                2,
+                HashMap::new(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("page 2");
+        assert!(!page2.has_next);
+        assert!(page2.has_prev);
+        let page2_labels: Vec<&str> = page2
+            .items
+            .iter()
+            .map(|r| r.get("title").and_then(|v| v.as_str()).unwrap())
+            .collect();
+        assert_eq!(page2_labels, vec!["C"]);
+    });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn term_gather_without_a_bound_category_filter_is_refused() {
-    let pool = pool().await;
-    let cat = fresh_category_id();
-    create_category(&pool, &cat).await;
-    create_term(&pool, &cat, "Lonely", 0).await;
+#[test]
+fn term_gather_carries_alias_when_set_else_term_path() {
+    run_test(async {
+        let pool = pool().await;
+        let cat = fresh_category_id();
+        create_category(&pool, &cat).await;
+        let aliased = create_term(&pool, &cat, "Aliased", 0).await;
+        let plain = create_term(&pool, &cat, "Plain", 1).await;
 
-    let gather = wire(pool.clone());
-    let unfiltered = QueryDefinition {
-        record_type: Some(CATEGORY_TERM_RECORD_TYPE.to_string()),
-        ..Default::default()
-    };
-    let err = gather
-        .execute_definition_with_stages(
-            &unfiltered,
-            &QueryDisplay::default(),
-            1,
-            HashMap::new(),
-            &[LIVE_STAGE_ID],
-            &context(),
+        let alias_path = format!("/nice-term-{}", aliased.simple());
+        UrlAlias::create(
+            &pool,
+            CreateUrlAlias {
+                source: format!("/tag/{aliased}"),
+                alias: alias_path.clone(),
+                language: None,
+                stage_id: Some(LIVE_STAGE_ID),
+            },
         )
         .await
-        .expect_err("a category-term gather with no category filter must be refused");
-    assert!(
-        format!("{err:#}").contains("category"),
-        "error names the missing category filter: {err:#}"
-    );
+        .expect("create alias");
+        {
+            let pool = pool.clone();
+            let source = format!("/tag/{aliased}");
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                    .bind(&source)
+                    .execute(&pool)
+                    .await;
+            });
+        }
 
-    // Also refused when the filter is exposed and left unanswered: it is
-    // dropped before resolution, leaving the same unfiltered state.
-    let exposed_unanswered = QueryDefinition {
-        record_type: Some(CATEGORY_TERM_RECORD_TYPE.to_string()),
-        filters: vec![QueryFilter {
-            field: "category".to_string(),
-            operator: FilterOperator::Equals,
-            value: FilterValue::Null(()),
-            exposed: true,
-            exposed_label: None,
-            widget: Default::default(),
-            table_alias: None,
-        }],
-        ..Default::default()
-    };
-    gather
-        .execute_definition_with_stages(
-            &exposed_unanswered,
-            &QueryDisplay::default(),
-            1,
-            HashMap::new(),
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect_err("an exposed, unanswered category filter must be refused too");
+        let gather = wire(pool.clone());
+        let result = gather
+            .execute_definition_with_stages(
+                &term_gather(&cat),
+                &QueryDisplay::default(),
+                1,
+                HashMap::new(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("gather execution");
 
-    cleanup(&pool, &[&cat]).await;
+        let row = |id: Uuid| {
+            result
+                .items
+                .iter()
+                .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(id.to_string()).as_deref())
+                .unwrap_or_else(|| panic!("row {id} present"))
+        };
+        let aliased_url = row(aliased).get("url").and_then(|v| v.as_str()).unwrap();
+        assert!(
+            aliased_url == alias_path,
+            "carries its alias: {aliased_url}"
+        );
+        let plain_url = row(plain).get("url").and_then(|v| v.as_str()).unwrap();
+        assert_eq!(
+            plain_url,
+            format!("/api/v1/tag/{plain}"),
+            "falls back to the served term resource with no alias or route"
+        );
+    });
+}
+
+#[test]
+fn term_gather_without_a_bound_category_filter_is_refused() {
+    run_test(async {
+        let pool = pool().await;
+        let cat = fresh_category_id();
+        create_category(&pool, &cat).await;
+        create_term(&pool, &cat, "Lonely", 0).await;
+
+        let gather = wire(pool.clone());
+        let unfiltered = QueryDefinition {
+            record_type: Some(CATEGORY_TERM_RECORD_TYPE.to_string()),
+            ..Default::default()
+        };
+        let err = gather
+            .execute_definition_with_stages(
+                &unfiltered,
+                &QueryDisplay::default(),
+                1,
+                HashMap::new(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect_err("a category-term gather with no category filter must be refused");
+        assert!(
+            format!("{err:#}").contains("category"),
+            "error names the missing category filter: {err:#}"
+        );
+
+        // Also refused when the filter is exposed and left unanswered: it is
+        // dropped before resolution, leaving the same unfiltered state.
+        let exposed_unanswered = QueryDefinition {
+            record_type: Some(CATEGORY_TERM_RECORD_TYPE.to_string()),
+            filters: vec![QueryFilter {
+                field: "category".to_string(),
+                operator: FilterOperator::Equals,
+                value: FilterValue::Null(()),
+                exposed: true,
+                exposed_label: None,
+                widget: Default::default(),
+                table_alias: None,
+            }],
+            ..Default::default()
+        };
+        gather
+            .execute_definition_with_stages(
+                &exposed_unanswered,
+                &QueryDisplay::default(),
+                1,
+                HashMap::new(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect_err("an exposed, unanswered category filter must be refused too");
+    });
 }
 
 #[test]
@@ -421,133 +429,41 @@ fn run_args() -> (QueryDisplay, HashMap<String, FilterValue>) {
     (QueryDisplay::default(), HashMap::new())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn owned_vocabulary_terms_are_hidden_from_a_viewer_who_cannot_read_it() {
-    let pool = pool().await;
-    let owned = fresh_category_id();
-    let open = fresh_category_id();
-    create_category(&pool, &owned).await;
-    create_category(&pool, &open).await;
-    sqlx::query("UPDATE category SET owner_type = 'club', owner_id = 'c1' WHERE id = $1")
-        .bind(&owned)
-        .execute(&pool)
-        .await
-        .expect("own the vocabulary");
-    create_term(&pool, &owned, "Secret", 0).await;
-    create_term(&pool, &open, "Public", 0).await;
+#[test]
+fn owned_vocabulary_terms_are_hidden_from_a_viewer_who_cannot_read_it() {
+    run_test(async {
+        let pool = pool().await;
+        let owned = fresh_category_id();
+        let open = fresh_category_id();
+        create_category(&pool, &owned).await;
+        create_category(&pool, &open).await;
+        sqlx::query("UPDATE category SET owner_type = 'club', owner_id = 'c1' WHERE id = $1")
+            .bind(&owned)
+            .execute(&pool)
+            .await
+            .expect("own the vocabulary");
+        create_term(&pool, &owned, "Secret", 0).await;
+        create_term(&pool, &open, "Public", 0).await;
 
-    let gather = wire(pool.clone());
-    let (display, args) = run_args();
-    let hidden = gather
-        .execute_definition_with_stages(
-            &term_gather(&owned),
-            &display,
-            1,
-            args.clone(),
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect("gather execution");
-    assert!(hidden.items.is_empty(), "no rows: {hidden:?}");
-    assert_eq!(hidden.total, 0, "no total either: {hidden:?}");
-
-    let site_wide = gather
-        .execute_definition_with_stages(
-            &term_gather(&open),
-            &display,
-            1,
-            args,
-            &[LIVE_STAGE_ID],
-            &context(),
-        )
-        .await
-        .expect("gather execution");
-    assert_eq!(site_wide.total, 1, "a site-wide vocabulary still lists");
-
-    cleanup(&pool, &[&owned, &open]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_category_filter_inside_a_group_does_not_bind_the_listing() {
-    let pool = pool().await;
-    let cat = fresh_category_id();
-    create_category(&pool, &cat).await;
-    create_term(&pool, &cat, "One", 0).await;
-
-    let mut grouped = term_gather(&cat);
-    let filter = grouped.filters.remove(0);
-    grouped.filter_groups = vec![trovato_kernel::gather::FilterGroup {
-        conjunction: trovato_kernel::gather::Conjunction::Or,
-        filters: vec![filter],
-        groups: vec![],
-    }];
-
-    let (display, args) = run_args();
-    let gather = wire(pool.clone());
-    gather
-        .execute_definition_with_stages(&grouped, &display, 1, args, &[LIVE_STAGE_ID], &context())
-        .await
-        .expect_err("a grouped category filter may sit under an OR, so it does not bind");
-
-    cleanup(&pool, &[&cat]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn explicit_fields_keep_the_title_and_the_mapped_route_with_the_language_prefix() {
-    let pool = pool().await;
-    let cat = fresh_category_id();
-    create_category(&pool, &cat).await;
-    let term = create_term(&pool, &cat, "Soup", 0).await;
-    sqlx::query("UPDATE category_tag SET slug = 'soup' WHERE id = $1")
-        .bind(term)
-        .execute(&pool)
-        .await
-        .expect("set slug");
-
-    let gather = wire(pool.clone());
-    let query_id = format!("term_route_{}", Uuid::new_v4().simple());
-    gather
-        .register_query(trovato_kernel::gather::GatherQuery {
-            query_id: query_id.clone(),
-            label: "Term route".to_string(),
-            description: None,
-            definition: term_gather(&cat),
-            display: QueryDisplay {
-                routes: vec![trovato_kernel::gather::GatherRoute {
-                    path: format!("/recipes-{cat}/{{slug}}"),
-                    params: vec![trovato_kernel::gather::GatherRouteParam {
-                        segment: "slug".to_string(),
-                        param: "tag".to_string(),
-                        tag_category: Some(cat.clone()),
-                        user: false,
-                    }],
-                }],
-                ..Default::default()
-            },
-            plugin: "test".to_string(),
-            created: 0,
-            changed: 0,
-        })
-        .await
-        .expect("register route query");
-
-    let mut definition = term_gather(&cat);
-    definition.fields = ["id", "title", "weight"]
-        .into_iter()
-        .map(|name| trovato_kernel::gather::QueryField {
-            field_name: name.to_string(),
-            table_alias: None,
-            label: None,
-        })
-        .collect();
-
-    let (display, args) = run_args();
-    let result = trovato_kernel::i18n::scope_request(async {
-        trovato_kernel::i18n::set_request_language("it", "/it");
-        gather
+        let gather = wire(pool.clone());
+        let (display, args) = run_args();
+        let hidden = gather
             .execute_definition_with_stages(
-                &definition,
+                &term_gather(&owned),
+                &display,
+                1,
+                args.clone(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("gather execution");
+        assert!(hidden.items.is_empty(), "no rows: {hidden:?}");
+        assert_eq!(hidden.total, 0, "no total either: {hidden:?}");
+
+        let site_wide = gather
+            .execute_definition_with_stages(
+                &term_gather(&open),
                 &display,
                 1,
                 args,
@@ -555,18 +471,123 @@ async fn explicit_fields_keep_the_title_and_the_mapped_route_with_the_language_p
                 &context(),
             )
             .await
-    })
-    .await
-    .expect("gather execution");
+            .expect("gather execution");
+        assert_eq!(site_wide.total, 1, "a site-wide vocabulary still lists");
+    });
+}
 
-    let row = result.items.first().expect("one row");
-    assert_eq!(row.get("title").and_then(|v| v.as_str()), Some("Soup"));
-    assert_eq!(
-        row.get("url").and_then(|v| v.as_str()),
-        Some(format!("/it/recipes-{cat}/soup").as_str()),
-        "mapped route, language prefix kept: {row}"
-    );
+#[test]
+fn a_category_filter_inside_a_group_does_not_bind_the_listing() {
+    run_test(async {
+        let pool = pool().await;
+        let cat = fresh_category_id();
+        create_category(&pool, &cat).await;
+        create_term(&pool, &cat, "One", 0).await;
 
-    gather.delete_query(&query_id).await.expect("drop query");
-    cleanup(&pool, &[&cat]).await;
+        let mut grouped = term_gather(&cat);
+        let filter = grouped.filters.remove(0);
+        grouped.filter_groups = vec![trovato_kernel::gather::FilterGroup {
+            conjunction: trovato_kernel::gather::Conjunction::Or,
+            filters: vec![filter],
+            groups: vec![],
+        }];
+
+        let (display, args) = run_args();
+        let gather = wire(pool.clone());
+        gather
+            .execute_definition_with_stages(
+                &grouped,
+                &display,
+                1,
+                args,
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect_err("a grouped category filter may sit under an OR, so it does not bind");
+    });
+}
+
+#[test]
+fn explicit_fields_keep_the_title_and_the_mapped_route_with_the_language_prefix() {
+    run_test(async {
+        let pool = pool().await;
+        let cat = fresh_category_id();
+        create_category(&pool, &cat).await;
+        let term = create_term(&pool, &cat, "Soup", 0).await;
+        sqlx::query("UPDATE category_tag SET slug = 'soup' WHERE id = $1")
+            .bind(term)
+            .execute(&pool)
+            .await
+            .expect("set slug");
+
+        let gather = wire(pool.clone());
+        let query_id = format!("term_route_{}", Uuid::new_v4().simple());
+        gather
+            .register_query(trovato_kernel::gather::GatherQuery {
+                query_id: query_id.clone(),
+                label: "Term route".to_string(),
+                description: None,
+                definition: term_gather(&cat),
+                display: QueryDisplay {
+                    routes: vec![trovato_kernel::gather::GatherRoute {
+                        path: format!("/recipes-{cat}/{{slug}}"),
+                        params: vec![trovato_kernel::gather::GatherRouteParam {
+                            segment: "slug".to_string(),
+                            param: "tag".to_string(),
+                            tag_category: Some(cat.clone()),
+                            user: false,
+                        }],
+                    }],
+                    ..Default::default()
+                },
+                plugin: "test".to_string(),
+                created: 0,
+                changed: 0,
+            })
+            .await
+            .expect("register route query");
+        {
+            let gather = gather.clone();
+            let query_id = query_id.clone();
+            defer_cleanup(move || async move {
+                let _ = gather.delete_query(&query_id).await;
+            });
+        }
+
+        let mut definition = term_gather(&cat);
+        definition.fields = ["id", "title", "weight"]
+            .into_iter()
+            .map(|name| trovato_kernel::gather::QueryField {
+                field_name: name.to_string(),
+                table_alias: None,
+                label: None,
+            })
+            .collect();
+
+        let (display, args) = run_args();
+        let result = trovato_kernel::i18n::scope_request(async {
+            trovato_kernel::i18n::set_request_language("it", "/it");
+            gather
+                .execute_definition_with_stages(
+                    &definition,
+                    &display,
+                    1,
+                    args,
+                    &[LIVE_STAGE_ID],
+                    &context(),
+                )
+                .await
+        })
+        .await
+        .expect("gather execution");
+
+        let row = result.items.first().expect("one row");
+        assert_eq!(row.get("title").and_then(|v| v.as_str()), Some("Soup"));
+        assert_eq!(
+            row.get("url").and_then(|v| v.as_str()),
+            Some(format!("/it/recipes-{cat}/soup").as_str()),
+            "mapped route, language prefix kept: {row}"
+        );
+    });
 }
