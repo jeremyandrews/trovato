@@ -1587,6 +1587,32 @@ impl AppState {
             }),
         };
 
+        // A `category_term` gather lists an owned vocabulary to exactly the
+        // viewers the category API shows it to, which may take the owner
+        // plugin's answer. Weak, so the gather service does not keep the
+        // state it belongs to alive.
+        {
+            let weak = Arc::downgrade(&state.inner);
+            state
+                .gather()
+                .set_vocabulary_view(Arc::new(move |user, category| {
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        match weak.upgrade() {
+                            Some(inner) => {
+                                crate::content::owned_vocabulary::may_view(
+                                    &AppState { inner },
+                                    &user,
+                                    &category,
+                                )
+                                .await
+                            }
+                            None => false,
+                        }
+                    })
+                }));
+        }
+
         // The host-mode directory (`middleware::tenant::TenantDirectory`):
         // loaded only when host resolution is configured, so a `Default` or
         // `Header` install pays no startup query for a feature it does not use.

@@ -113,9 +113,10 @@ pub const CATEGORY_TERM_RECORD_TYPE: &str = "category_term";
 /// type carries. `title` maps to `label`, the term's name, since
 /// `category_tag` has no column literally named `title`.
 ///
-/// No `published_column`: a term carries no draft/publish state of its own, so
-/// every term in its vocabulary is visible to every viewer (admin and non-admin
-/// alike) once a gather's `category` filter selects that vocabulary.
+/// No `published_column`: a term carries no draft or publish state of its
+/// own. Who may list a vocabulary's terms is decided per vocabulary instead: a
+/// site-wide vocabulary lists for every viewer, an owned one only for the
+/// viewers the category API shows it to.
 ///
 /// `GatherService::check_term_category_filter` refuses to run a
 /// `category_term` gather that carries no bound filter on `category`: without

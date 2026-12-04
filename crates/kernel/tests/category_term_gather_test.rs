@@ -111,6 +111,9 @@ async fn create_term(pool: &sqlx::PgPool, category_id: &str, label: &str, weight
     id
 }
 
+/// The run-time refusal of a term gather that binds no category.
+const REFUSAL: &str = "would list every vocabulary's terms together";
+
 fn context() -> QueryContext {
     QueryContext {
         current_user_id: None,
@@ -294,7 +297,7 @@ fn term_gather_carries_alias_when_set_else_term_path() {
         UrlAlias::create(
             &pool,
             CreateUrlAlias {
-                source: format!("/tag/{aliased}"),
+                source: format!("/api/v1/tag/{aliased}"),
                 alias: alias_path.clone(),
                 language: None,
                 stage_id: Some(LIVE_STAGE_ID),
@@ -304,7 +307,7 @@ fn term_gather_carries_alias_when_set_else_term_path() {
         .expect("create alias");
         {
             let pool = pool.clone();
-            let source = format!("/tag/{aliased}");
+            let source = format!("/api/v1/tag/{aliased}");
             defer_cleanup(move || async move {
                 let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
                     .bind(&source)
@@ -372,36 +375,33 @@ fn term_gather_without_a_bound_category_filter_is_refused() {
             .await
             .expect_err("a category-term gather with no category filter must be refused");
         assert!(
-            format!("{err:#}").contains("category"),
-            "error names the missing category filter: {err:#}"
+            format!("{err:#}").contains(REFUSAL),
+            "refused for want of a bound category: {err:#}"
         );
 
-        // Also refused when the filter is exposed and left unanswered: it is
-        // dropped before resolution, leaving the same unfiltered state.
-        let exposed_unanswered = QueryDefinition {
-            record_type: Some(CATEGORY_TERM_RECORD_TYPE.to_string()),
-            filters: vec![QueryFilter {
-                field: "category".to_string(),
-                operator: FilterOperator::Equals,
-                value: FilterValue::Null(()),
-                exposed: true,
-                exposed_label: None,
-                widget: Default::default(),
-                table_alias: None,
-            }],
-            ..Default::default()
-        };
-        gather
+        // A saved definition whose category filter is exposed, with a bound
+        // default, passes save validation; a reader who answers it blank
+        // drops it, and the run must refuse rather than list every
+        // vocabulary.
+        let mut exposed = term_gather(&cat);
+        exposed.filters[0].exposed = true;
+        assert!(GatherService::validate_definition(&exposed).is_empty());
+        let blank = HashMap::from([("category".to_string(), FilterValue::String(String::new()))]);
+        let err = gather
             .execute_definition_with_stages(
-                &exposed_unanswered,
+                &exposed,
                 &QueryDisplay::default(),
                 1,
-                HashMap::new(),
+                blank,
                 &[LIVE_STAGE_ID],
                 &context(),
             )
             .await
-            .expect_err("an exposed, unanswered category filter must be refused too");
+            .expect_err("an exposed category filter answered blank must be refused");
+        assert!(
+            format!("{err:#}").contains(REFUSAL),
+            "refused for want of a bound category: {err:#}"
+        );
     });
 }
 
@@ -494,7 +494,7 @@ fn a_category_filter_inside_a_group_does_not_bind_the_listing() {
 
         let (display, args) = run_args();
         let gather = wire(pool.clone());
-        gather
+        let err = gather
             .execute_definition_with_stages(
                 &grouped,
                 &display,
@@ -505,6 +505,10 @@ fn a_category_filter_inside_a_group_does_not_bind_the_listing() {
             )
             .await
             .expect_err("a grouped category filter may sit under an OR, so it does not bind");
+        assert!(
+            format!("{err:#}").contains(REFUSAL),
+            "refused for want of a bound category: {err:#}"
+        );
     });
 }
 
@@ -589,5 +593,197 @@ fn explicit_fields_keep_the_title_and_the_mapped_route_with_the_language_prefix(
             Some(format!("/it/recipes-{cat}/soup").as_str()),
             "mapped route, language prefix kept: {row}"
         );
+
+        // A list naming the title alone still links each term.
+        let mut title_only = term_gather(&cat);
+        title_only.fields = vec![trovato_kernel::gather::QueryField {
+            field_name: "title".to_string(),
+            table_alias: None,
+            label: None,
+        }];
+        let (display, args) = run_args();
+        let result = gather
+            .execute_definition_with_stages(
+                &title_only,
+                &display,
+                1,
+                args,
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("gather execution");
+        let row = result.items.first().expect("one row");
+        assert_eq!(row.get("title").and_then(|v| v.as_str()), Some("Soup"));
+        assert_eq!(
+            row.get("url").and_then(|v| v.as_str()),
+            Some(format!("/recipes-{cat}/soup").as_str()),
+            "a title-only list keeps the link: {row}"
+        );
+    });
+}
+
+/// A blog of the hosted network, removed with every row on it when the test
+/// ends (registered before the rows, so it runs after their cleanups).
+async fn create_blog(pool: &sqlx::PgPool) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+        .bind(id)
+        .bind(format!("b185_{}", id.simple()))
+        .execute(pool)
+        .await
+        .expect("create test blog");
+    let pool = pool.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM category_tag WHERE tenant_id = $1",
+            "DELETE FROM category WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&pool).await;
+        }
+    });
+    id
+}
+
+async fn move_term_to(pool: &sqlx::PgPool, term: Uuid, blog: Uuid) {
+    sqlx::query("UPDATE category_tag SET tenant_id = $2 WHERE id = $1")
+        .bind(term)
+        .bind(blog)
+        .execute(pool)
+        .await
+        .expect("move term to blog");
+}
+
+#[test]
+fn on_a_blog_host_a_term_gather_lists_that_blogs_terms_only() {
+    run_test(async {
+        let pool = pool().await;
+        let blog_a = create_blog(&pool).await;
+        let blog_b = create_blog(&pool).await;
+
+        // A vocabulary of the network, which every blog shares, holding one
+        // term of each blog.
+        let shared = fresh_category_id();
+        create_category(&pool, &shared).await;
+        let a_term = create_term(&pool, &shared, "A's own", 0).await;
+        move_term_to(&pool, a_term, blog_a).await;
+        let b_term = create_term(&pool, &shared, "B's own", 1).await;
+        move_term_to(&pool, b_term, blog_b).await;
+
+        // A vocabulary of blog B alone.
+        let private_b = fresh_category_id();
+        create_category(&pool, &private_b).await;
+        sqlx::query("UPDATE category SET tenant_id = $2 WHERE id = $1")
+            .bind(&private_b)
+            .bind(blog_b)
+            .execute(&pool)
+            .await
+            .expect("give the vocabulary to blog B");
+        let b_private = create_term(&pool, &private_b, "B's private", 0).await;
+        move_term_to(&pool, b_private, blog_b).await;
+
+        let gather = wire(pool.clone());
+        let on_a = trovato_kernel::tenant_scope::Scope {
+            tenant: blog_a,
+            network_host: false,
+        };
+        let (display, args) = run_args();
+        let listed = trovato_kernel::tenant_scope::scope(
+            on_a,
+            gather.execute_definition_with_stages(
+                &term_gather(&shared),
+                &display,
+                1,
+                args.clone(),
+                &[LIVE_STAGE_ID],
+                &context(),
+            ),
+        )
+        .await
+        .expect("gather execution");
+        let titles: Vec<&str> = listed
+            .items
+            .iter()
+            .filter_map(|r| r.get("title").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(titles, vec!["A's own"], "blog A's terms only: {listed:?}");
+        assert_eq!(listed.total, 1, "the total counts blog A's terms only");
+
+        let foreign = trovato_kernel::tenant_scope::scope(
+            on_a,
+            gather.execute_definition_with_stages(
+                &term_gather(&private_b),
+                &display,
+                1,
+                args,
+                &[LIVE_STAGE_ID],
+                &context(),
+            ),
+        )
+        .await
+        .expect("gather execution");
+        assert!(foreign.items.is_empty(), "no rows: {foreign:?}");
+        assert_eq!(foreign.total, 0, "no total either: {foreign:?}");
+    });
+}
+
+#[test]
+fn a_joined_tables_category_does_not_authorize_the_listed_terms() {
+    run_test(async {
+        let pool = pool().await;
+        let owned = fresh_category_id();
+        let open = fresh_category_id();
+        create_category(&pool, &owned).await;
+        create_category(&pool, &open).await;
+        sqlx::query("UPDATE category SET owner_type = 'club', owner_id = 'c1' WHERE id = $1")
+            .bind(&owned)
+            .execute(&pool)
+            .await
+            .expect("own the vocabulary");
+        create_term(&pool, &owned, "Secret", 7).await;
+        create_term(&pool, &open, "Bait", 7).await;
+
+        // The listed terms are the owned vocabulary's; a join to terms of
+        // equal weight is filtered to the open one, ahead of the base filter.
+        let mut definition = term_gather(&owned);
+        definition.relationships = vec![trovato_kernel::gather::QueryRelationship {
+            name: "peer".to_string(),
+            target_table: "category_tag".to_string(),
+            join_type: Default::default(),
+            local_field: "weight".to_string(),
+            foreign_field: "weight".to_string(),
+            mode: Default::default(),
+            conditions: vec![],
+            local_table: None,
+        }];
+        definition.filters.insert(
+            0,
+            QueryFilter {
+                field: "category_id".to_string(),
+                operator: FilterOperator::Equals,
+                value: FilterValue::String(open.clone()),
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+                table_alias: Some("peer".to_string()),
+            },
+        );
+
+        let gather = wire(pool.clone());
+        let (display, args) = run_args();
+        let result = gather
+            .execute_definition_with_stages(
+                &definition,
+                &display,
+                1,
+                args,
+                &[LIVE_STAGE_ID],
+                &context(),
+            )
+            .await
+            .expect("gather execution");
+        assert!(result.items.is_empty(), "no owned terms: {result:?}");
+        assert_eq!(result.total, 0, "no total either: {result:?}");
     });
 }
