@@ -2758,7 +2758,12 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
     let storage = db.storage();
 
     let fresh = uuid::Uuid::now_v7();
-    storage.save_item(&item(fresh)).await.expect("imported");
+    storage
+        .save(&trovato_kernel::config_storage::ConfigEntity::Item(item(
+            fresh,
+        )))
+        .await
+        .expect("imported");
     let group: uuid::Uuid = sqlx::query_scalar("SELECT item_group_id FROM item WHERE id = $1")
         .bind(fresh)
         .fetch_one(pool)
@@ -2781,7 +2786,9 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
     .await
     .unwrap();
     let error = storage
-        .save_item(&item(its_group))
+        .save(&trovato_kernel::config_storage::ConfigEntity::Item(item(
+            its_group,
+        )))
         .await
         .expect_err("an id naming another item's group is refused");
     assert!(error.to_string().contains("logical item"), "{error:#}");
@@ -2793,6 +2800,11 @@ async fn an_imported_item_is_its_own_group_and_never_joins_another() {
     assert_eq!(rows, 1, "the group still has one row");
 
     // The earlier item itself still imports.
-    storage.save_item(&item(stored)).await.expect("re-imported");
+    storage
+        .save(&trovato_kernel::config_storage::ConfigEntity::Item(item(
+            stored,
+        )))
+        .await
+        .expect("re-imported");
     db.cleanup().await;
 }
