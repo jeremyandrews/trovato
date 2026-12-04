@@ -61,9 +61,14 @@ fn cleanup_for(app: &TestApp, user: Uuid) {
 }
 
 async fn mint(app: &TestApp, user: Uuid) -> (Uuid, String) {
-    let (token, raw) = ApiToken::create(&app.db, user, "proposals test", &trovato_kernel::auth_scope::TokenGrant::full())
-        .await
-        .unwrap();
+    let (token, raw) = ApiToken::create(
+        &app.db,
+        user,
+        "proposals test",
+        &trovato_kernel::auth_scope::TokenGrant::full(),
+    )
+    .await
+    .unwrap();
     let pool = app.db.clone();
     let id = token.id;
     common::defer_cleanup(move || async move {
@@ -206,11 +211,7 @@ fn the_caller_by_effect_matrix() {
                 token_principal(app, a.admin).await,
                 Channel::Api,
             ),
-            (
-                "mcp",
-                token_principal(app, a.admin).await,
-                Channel::Mcp,
-            ),
+            ("mcp", token_principal(app, a.admin).await, Channel::Mcp),
             ("assistant", Principal::session(a.admin), Channel::Assistant),
         ];
         for (name, principal, channel) in callers {

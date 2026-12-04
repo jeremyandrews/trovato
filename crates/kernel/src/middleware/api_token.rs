@@ -94,11 +94,7 @@ pub async fn authenticate_api_token(
         }
     };
     let user_id = token.user.id;
-    if let Some(refusal) = account_refusal(
-        request.method(),
-        request.uri().path(),
-        &token.grant,
-    ) {
+    if let Some(refusal) = account_refusal(request.method(), request.uri().path(), &token.grant) {
         return refusal;
     }
     let grant = token.grant.clone();
@@ -163,8 +159,10 @@ fn account_refusal(
     let path = path.trim_end_matches('/');
     if path == "/oauth/authorize" {
         return Some(
-            AppError::forbidden("/oauth/authorize needs a person in a browser; no token may consent")
-                .into_response(),
+            AppError::forbidden(
+                "/oauth/authorize needs a person in a browser; no token may consent",
+            )
+            .into_response(),
         );
     }
     if grant.is_full() {

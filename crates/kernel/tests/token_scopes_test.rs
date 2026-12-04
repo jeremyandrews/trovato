@@ -120,7 +120,14 @@ fn a_read_token_reads_and_its_write_is_refused_not_proposed() {
         let user = editor(app, "scope_read").await;
         let (_, raw) = mint(app, user, TokenGrant::new(&[Scope::ContentRead])).await;
 
-        let (status, body) = send(app, "POST", "/api/v1/tools/item_list", &raw, Some(serde_json::json!({}))).await;
+        let (status, body) = send(
+            app,
+            "POST",
+            "/api/v1/tools/item_list",
+            &raw,
+            Some(serde_json::json!({})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         let (status, body) = send(app, "GET", "/api/v1/tools", &raw, None).await;
@@ -151,7 +158,14 @@ fn a_write_token_proposes_without_apply_and_runs_with_it() {
         let app = shared_app().await;
         let user = editor(app, "scope_write").await;
         let (_, plain) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
-        let (status, body) = send(app, "POST", "/api/v1/tools/item_create", &plain, Some(create_input("scope proposal"))).await;
+        let (status, body) = send(
+            app,
+            "POST",
+            "/api/v1/tools/item_create",
+            &plain,
+            Some(create_input("scope proposal")),
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(proposal_count(app, user).await, 1);
 
@@ -161,7 +175,14 @@ fn a_write_token_proposes_without_apply_and_runs_with_it() {
             TokenGrant::new(&[Scope::ContentWrite]).apply(true),
         )
         .await;
-        let (status, body) = send(app, "POST", "/api/v1/tools/item_create", &apply, Some(create_input("scope applied"))).await;
+        let (status, body) = send(
+            app,
+            "POST",
+            "/api/v1/tools/item_create",
+            &apply,
+            Some(create_input("scope applied")),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
         let pool = app.db.clone();
@@ -174,7 +195,16 @@ fn a_write_token_proposes_without_apply_and_runs_with_it() {
         assert_eq!(proposal_count(app, user).await, 1, "no second proposal");
 
         // `apply` is never honoured on MCP.
-        let principal = Principal::api_token(user, mint(app, user, TokenGrant::new(&[Scope::ContentWrite]).apply(true)).await.0);
+        let principal = Principal::api_token(
+            user,
+            mint(
+                app,
+                user,
+                TokenGrant::new(&[Scope::ContentWrite]).apply(true),
+            )
+            .await
+            .0,
+        );
         let invoked = invoke(
             &app.state,
             &principal,
@@ -185,7 +215,10 @@ fn a_write_token_proposes_without_apply_and_runs_with_it() {
         )
         .await
         .unwrap();
-        assert!(matches!(invoked, trovato_kernel::tools::Invoked::Proposal(_)));
+        assert!(matches!(
+            invoked,
+            trovato_kernel::tools::Invoked::Proposal(_)
+        ));
     });
 }
 
@@ -201,11 +234,22 @@ fn an_administrators_write_token_is_refused_every_admin_page_and_full_reaches_th
             let (status, _) = send(app, "GET", path, &full, None).await;
             assert_eq!(status, StatusCode::OK, "full reaches {path}");
             let (status, _) = send(app, "GET", path, &narrow, None).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "content:write is refused {path}");
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "content:write is refused {path}"
+            );
         }
 
         // But the administrator's write token still writes content.
-        let (status, body) = send(app, "POST", "/api/v1/tools/item_create", &narrow, Some(create_input("admin narrow"))).await;
+        let (status, body) = send(
+            app,
+            "POST",
+            "/api/v1/tools/item_create",
+            &narrow,
+            Some(create_input("admin narrow")),
+        )
+        .await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     });
 }
@@ -269,25 +313,33 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
     run_test(async {
         let app = shared_app().await;
         let name = common::username("scope_role");
-        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com")).await;
+        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
         let user = common::user_id_of(app, &name).await;
         let role = Role::create(&app.db, &format!("scoperole-{}", Uuid::now_v7().simple()))
             .await
             .unwrap();
         common::track_test_role(&app.db, role.id);
-        Role::add_permission(&app.db, role.id, "access content").await.unwrap();
+        Role::add_permission(&app.db, role.id, "create content")
+            .await
+            .unwrap();
         Role::assign_to_user(&app.db, user, role.id).await.unwrap();
         app.state.permissions().invalidate_user(user);
 
-        let (id, _) = mint(app, user, TokenGrant::new(&[Scope::ContentRead])).await;
+        let (id, _) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
         let principal = Principal::api_token(user, id);
         let before = catalog(&app.state, &principal).await.unwrap();
-        assert!(before.iter().any(|t| t.name == "item_list"));
+        assert!(before.iter().any(|t| t.name == "item_create"));
 
-        Role::remove_from_user(&app.db, user, role.id).await.unwrap();
+        Role::remove_from_user(&app.db, user, role.id)
+            .await
+            .unwrap();
         app.state.permissions().invalidate_user(user);
         let after = catalog(&app.state, &principal).await.unwrap();
-        assert!(!after.iter().any(|t| t.name == "item_list"), "the role is gone");
+        assert!(
+            !after.iter().any(|t| t.name == "item_create"),
+            "the role is gone"
+        );
     });
 }
 
@@ -311,13 +363,25 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "create");
-        let (status, _) = send(app, "DELETE", &format!("/api/tokens/{victim}"), &narrow, None).await;
+        let (status, _) = send(
+            app,
+            "DELETE",
+            &format!("/api/tokens/{victim}"),
+            &narrow,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "delete");
         for path in ["/user/tokens", "/user/sessions", "/user/passkeys"] {
             let (status, _) = send(app, "GET", path, &narrow, None).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
         }
-        assert!(ApiToken::find_by_token(&app.db, "x").await.unwrap().is_none());
+        assert!(
+            ApiToken::find_by_token(&app.db, "x")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let (status, body) = send(app, "GET", "/api/tokens", &full, None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -345,7 +409,9 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
             "POST",
             "/api/tokens",
             &full,
-            Some(serde_json::json!({"name": "too long", "scopes": ["full"], "expires_in_days": 400})),
+            Some(
+                serde_json::json!({"name": "too long", "scopes": ["full"], "expires_in_days": 400}),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -375,7 +441,8 @@ fn a_cookie_plus_a_narrow_token_acts_as_the_cookie_user() {
     run_test(async {
         let app = shared_app().await;
         let name = common::username("scope_cookie");
-        app.create_test_admin(&name, PASSWORD, &format!("{name}@example.com")).await;
+        app.create_test_admin(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
         let user = common::user_id_of(app, &name).await;
         let (_, narrow) = mint(app, user, TokenGrant::new(&[Scope::ContentRead])).await;
         let cookies = app.login(&name, PASSWORD).await;

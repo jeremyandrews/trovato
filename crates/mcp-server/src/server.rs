@@ -31,8 +31,7 @@ pub struct TrovatoMcpServer {
 
 impl std::fmt::Debug for TrovatoMcpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TrovatoMcpServer")
-            .finish_non_exhaustive()
+        f.debug_struct("TrovatoMcpServer").finish_non_exhaustive()
     }
 }
 

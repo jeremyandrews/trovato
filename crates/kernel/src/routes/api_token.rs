@@ -134,8 +134,9 @@ fn grant_from(
 ) -> Result<crate::auth_scope::TokenGrant, String> {
     let mut parsed = Vec::new();
     for name in scopes {
-        let scope = crate::auth_scope::Scope::parse(name.trim())
-            .ok_or_else(|| format!("Unknown scope `{name}`: use content:read, content:write or full."))?;
+        let scope = crate::auth_scope::Scope::parse(name.trim()).ok_or_else(|| {
+            format!("Unknown scope `{name}`: use content:read, content:write or full.")
+        })?;
         if !parsed.contains(&scope) {
             parsed.push(scope);
         }
@@ -146,7 +147,11 @@ fn grant_from(
     }
     let grant = crate::auth_scope::TokenGrant {
         scopes: parsed,
-        tools: tools.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+        tools: tools
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
         apply,
         expires_at: Utc::now() + Duration::days(i64::from(days)),
     };
@@ -259,7 +264,11 @@ fn page_time(t: chrono::DateTime<Utc>) -> String {
 /// `values` (name, days) when it is shown again.
 fn build_create_form(page: &TokensPage<'_>) -> crate::form::Form {
     let (name, days) = (page.name, page.days);
-    let scope = if page.scope.is_empty() { "content:read" } else { page.scope };
+    let scope = if page.scope.is_empty() {
+        "content:read"
+    } else {
+        page.scope
+    };
     use crate::form::{Form, FormElement};
     Form::new("user_api_token_create")
         .action("/user/tokens")
@@ -432,7 +441,11 @@ async fn create_token_form(
     let scope = posted.get("scope").unwrap_or_default().trim();
     let tools = posted.get("tools").unwrap_or_default().trim();
     let apply = posted.contains("apply") && posted.get("apply") != Some("0");
-    let tool_list: Vec<String> = tools.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+    let tool_list: Vec<String> = tools
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
     let grant = match days.parse::<u32>() {
         Ok(days) => grant_from(&[scope.to_string()], &tool_list, apply, days),
         Err(_) => Err("Expires after must be a whole number of days from 1 to 365.".to_string()),
@@ -440,7 +453,16 @@ async fn create_token_form(
     let grant = match grant {
         Ok(grant) => Some(grant),
         Err(message) => {
-            let field = if message.contains("expires") || message.contains("last at most") || message.contains("future") { "expires_in_days" } else if message.contains("scope") { "scope" } else { "tools" };
+            let field = if message.contains("expires")
+                || message.contains("last at most")
+                || message.contains("future")
+            {
+                "expires_in_days"
+            } else if message.contains("scope") {
+                "scope"
+            } else {
+                "tools"
+            };
             errors.push(crate::form::ValidationError::field(field, message));
             None
         }
@@ -473,13 +495,13 @@ async fn create_token_form(
     };
 
     let Some(grant) = grant else {
-        return AppError::internal_ctx(anyhow::anyhow!("no grant"), "create API token").into_response();
+        return AppError::internal_ctx(anyhow::anyhow!("no grant"), "create API token")
+            .into_response();
     };
-    let raw_token =
-        match crate::services::api_token::create(&state, user.id, name, &grant).await {
-            Ok((_, raw_token)) => raw_token,
-            Err(e) => return AppError::internal_ctx(e, "create API token").into_response(),
-        };
+    let raw_token = match crate::services::api_token::create(&state, user.id, name, &grant).await {
+        Ok((_, raw_token)) => raw_token,
+        Err(e) => return AppError::internal_ctx(e, "create API token").into_response(),
+    };
     state
         .forms()
         .submitted(

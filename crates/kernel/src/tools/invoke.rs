@@ -16,9 +16,9 @@ use super::audit;
 use super::definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 use super::error::ToolError;
 use super::principal::{Channel, Credential, Mode, Principal};
-use crate::auth_scope::{TokenGrant, effective_rights};
 use super::proposals::{self, Receipt};
 use super::registry::{Registry, registry};
+use crate::auth_scope::{TokenGrant, effective_rights};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -380,7 +380,9 @@ async fn credential_grant_of(
             let token = crate::models::api_token::ApiToken::find_live(state.db(), *id, user_id)
                 .await
                 .map_err(ToolError::internal)?;
-            token.map(|t| Some(t.grant())).ok_or(ToolError::Unauthenticated)
+            token
+                .map(|t| Some(t.grant()))
+                .ok_or(ToolError::Unauthenticated)
         }
         Credential::ApiToken { id: None } => Err(ToolError::Unauthenticated),
         // The seam for B419g: an OAuth token's scopes become a `TokenGrant` here.
