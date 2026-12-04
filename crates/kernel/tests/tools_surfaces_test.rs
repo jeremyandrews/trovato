@@ -19,7 +19,7 @@ use uuid::Uuid;
 /// A token for `user_id`, deleted again when the test ends, with the user's
 /// audit rows.
 async fn token_for(app: &TestApp, user_id: Uuid) -> (Uuid, String) {
-    let (token, raw) = ApiToken::create(&app.db, user_id, "tools test", None)
+    let (token, raw) = ApiToken::create(&app.db, user_id, "tools test", &trovato_kernel::auth_scope::TokenGrant::full())
         .await
         .expect("mint token");
     let pool = app.db.clone();

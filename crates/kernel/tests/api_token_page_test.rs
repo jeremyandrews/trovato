@@ -76,14 +76,15 @@ fn the_token_page_lists_the_users_tokens() {
     run_test(async {
         let app = shared_app().await;
         let (user_id, cookies, ip) = signed_in_user(app).await;
-        let (_, first_raw) = ApiToken::create(&app.db, user_id, "b69 deploy key", None)
+        let (_, first_raw) = ApiToken::create(&app.db, user_id, "b69 deploy key", &trovato_kernel::auth_scope::TokenGrant::full())
             .await
             .expect("create token");
         let (_, second_raw) = ApiToken::create(
             &app.db,
             user_id,
             "b69 reporting key",
-            Some(chrono::Utc::now() + chrono::Duration::days(30)),
+            &trovato_kernel::auth_scope::TokenGrant::full()
+                .expires_at(chrono::Utc::now() + chrono::Duration::days(30)),
         )
         .await
         .expect("create token");
@@ -113,7 +114,7 @@ fn the_token_page_shows_only_the_users_own_tokens() {
         let (_, cookies, ip) = signed_in_user(app).await;
         let (other_id, _, _) = signed_in_user(app).await;
         let other_name = format!("b69 someone else {}", Uuid::now_v7().simple());
-        ApiToken::create(&app.db, other_id, &other_name, None)
+        ApiToken::create(&app.db, other_id, &other_name, &trovato_kernel::auth_scope::TokenGrant::full())
             .await
             .expect("create token");
 

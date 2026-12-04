@@ -907,7 +907,7 @@ fn blocking_a_user_ends_their_sessions_and_deletes_their_tokens() {
             &app.db,
             user_id,
             "blocked user's token",
-            None,
+            &trovato_kernel::auth_scope::TokenGrant::full(),
         )
         .await
         .expect("mint a token");
