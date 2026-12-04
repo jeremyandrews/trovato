@@ -1217,6 +1217,13 @@ form select:focus {
     display: none;
 }
 
+/* A File field's image is shown at its own size, never wider than the
+   column it sits in. */
+.field--file img {
+    max-width: 100%;
+    height: auto;
+}
+
 /* The search page's box: the field and its button on one row, as before the
    form renderer drew them in a form item and an actions row (B83c). */
 .search-form.form {

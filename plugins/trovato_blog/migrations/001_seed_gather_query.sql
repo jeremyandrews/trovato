@@ -65,5 +65,5 @@ VALUES (
     EXTRACT(EPOCH FROM NOW())::bigint,
     EXTRACT(EPOCH FROM NOW())::bigint
 )
-ON CONFLICT (alias, language, stage_id) DO UPDATE SET
+ON CONFLICT (tenant_id, alias, language, stage_id) DO UPDATE SET
     source = EXCLUDED.source;

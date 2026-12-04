@@ -1221,14 +1221,15 @@ impl GatherService {
         };
         let source = format!("/gather/{}", query.query_id);
         let result = sqlx::query(
-            "INSERT INTO redirect (id, source, destination, status_code, language, created) \
-                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint \
+            "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
+                 SELECT gen_random_uuid(), $1, $2, 301, 'en', EXTRACT(EPOCH FROM NOW())::bigint, $3 \
                  WHERE NOT EXISTS ( \
-                     SELECT 1 FROM redirect WHERE source = $1 AND language = 'en' \
+                     SELECT 1 FROM redirect WHERE source = $1 AND language = 'en' AND tenant_id = $3 \
                  )",
         )
         .bind(&source)
         .bind(canonical)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&self.pool)
         .await;
 
@@ -1785,7 +1786,7 @@ impl GatherService {
     }
 
     /// Give each row its File fields' files under `files.<field>`, each
-    /// `{id, url, filename, mime, alt}`: what the item page gives a template as
+    /// `{id, url, filename, mime, size, alt}`: what the item page gives a template as
     /// `referenced_files`, so a teaser list prints an image and its alt text.
     ///
     /// **One query for the whole result set**, for every file every row names.

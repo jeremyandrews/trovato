@@ -550,6 +550,11 @@ async fn view_item(
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
 
+    // Resolve File fields to the files this viewer may fetch: one query for
+    // every file the item names, filtered by the rule `/files/{path}` applies.
+    // The rendered fields and the template's `referenced_files` both read it.
+    let page_files = resolve_page_files(&state, &user, &item.fields, &content_type_fields).await;
+
     // Render fields through filter pipeline
     let (mut children_html, page_stylesheets, page_root) = render_item_fields(
         &state,
@@ -557,6 +562,8 @@ async fn view_item(
         &item.fields,
         &content_type_fields,
         &active_language,
+        &item.title,
+        Some(&page_files),
     )
     .await;
 
@@ -615,21 +622,9 @@ async fn view_item(
         }
     }
 
-    // Resolve File fields to the files this viewer may fetch: one query for
-    // every file the item names, filtered by the rule `/files/{path}` applies.
-    let referenced_files = state
-        .items()
-        .referenced_files(
-            &item,
-            &content_type_fields,
-            |uri| state.files().storage().public_url(uri),
-            &user,
-        )
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, item_id = %item.id, "failed to resolve file fields");
-            std::collections::HashMap::new()
-        });
+    // The File field values as the template reads them, keyed by field name,
+    // from the files resolved above.
+    let referenced_files = files_by_field(&item.fields, &content_type_fields, &page_files);
 
     // Resolve CategoryReference fields to their tags: one query for the tags,
     // one recursive query for their ancestors, and the URL of the gather route
@@ -934,17 +929,35 @@ async fn view_item(
 /// `content::page_builder::page_root_values`), `None` when the item has no
 /// page builder content. `language` is the language the page is rendered
 /// in: a Link to an item is shown at that language's alias when the target
-/// has one.
+/// has one. `title` is the item's title, an image's alt text when its file
+/// record has none. `files` is every file the fields name that `viewer` may
+/// be served ([`resolve_page_files`]), when the caller has already resolved
+/// them; `None` resolves them here, in one lookup, and only when a File field
+/// has a value.
 pub(crate) async fn render_item_fields(
     state: &AppState,
     viewer: &UserContext,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
     language: &str,
+    title: &str,
+    files: Option<&PageFiles>,
 ) -> (String, Vec<String>, Option<serde_json::Value>) {
     let mut children_html = String::new();
     let mut stylesheets: Vec<String> = Vec::new();
     let mut page_root: Option<serde_json::Value> = None;
+
+    // Every file a File field in `fields` names, with the ones this viewer may
+    // not be served already left out, so a page with several files is one
+    // lookup, not one per file.
+    let resolved;
+    let files = match files {
+        Some(files) => files,
+        None => {
+            resolved = resolve_page_files(state, viewer, fields, content_type_fields).await;
+            &resolved
+        }
+    };
 
     // Every `/item/<uuid>` a Link field in `fields` names, resolved to its
     // Live alias in one query, so a page with several links is not one round
@@ -1029,6 +1042,12 @@ pub(crate) async fn render_item_fields(
                                 filtered
                             ));
                         }
+                        continue;
+                    }
+                    trovato_sdk::types::FieldType::File => {
+                        let rendered =
+                            render_file_field(name, content_type_fields, value, files, title);
+                        children_html.push_str(&rendered);
                         continue;
                     }
                     trovato_sdk::types::FieldType::Telephone => {
@@ -1245,6 +1264,155 @@ pub(crate) async fn render_item_fields(
         }
     }
     (children_html, stylesheets, page_root)
+}
+
+/// Every file a page's File fields name that its viewer may be served, keyed
+/// by file id, each `{id, url, filename, mime, size, alt}`
+/// ([`crate::content::ItemService::servable_files_by_id`]).
+pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
+
+/// Resolve every file the File fields of `fields` name to the ones `viewer`
+/// may be served ([`PageFiles`]): only File fields are read, never the rest of
+/// the payload, and no query is made when no File field has a value,
+/// else one for the files and one for the items referencing them, the rule
+/// `/files/{path}` applies. A failed lookup is logged and resolves nothing, so
+/// the page renders without its files rather than failing.
+pub(crate) async fn resolve_page_files(
+    state: &AppState,
+    viewer: &UserContext,
+    fields: &serde_json::Value,
+    content_type_fields: &[trovato_sdk::types::FieldDefinition],
+) -> PageFiles {
+    let ids = crate::content::file_refs::file_field_ids_in(fields, content_type_fields);
+    if ids.is_empty() {
+        return PageFiles::new();
+    }
+    let storage = state.files().storage();
+    state
+        .items()
+        .servable_files_by_id(&ids, |uri| storage.public_url(uri), viewer)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to resolve file fields");
+            PageFiles::new()
+        })
+}
+
+/// The File field values of `fields` as a template reads them
+/// (`referenced_files`): keyed by field name, each the field's servable files
+/// from `files`, in the field's order. A field with none is left out.
+fn files_by_field(
+    fields: &serde_json::Value,
+    content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    files: &PageFiles,
+) -> std::collections::HashMap<String, Vec<serde_json::Value>> {
+    content_type_fields
+        .iter()
+        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
+        .filter_map(|d| {
+            let entries: Vec<serde_json::Value> =
+                crate::content::file_refs::file_field_ids(fields.get(&d.field_name))
+                    .iter()
+                    .filter_map(|id| files.get(id).cloned())
+                    .collect();
+            (!entries.is_empty()).then(|| (d.field_name.clone(), entries))
+        })
+        .collect()
+}
+
+/// The HTML a File field renders as: its label, then each value it stores
+/// whose file is in `files` ([`render_file_value`]), in the field's order, a
+/// file named twice shown twice. A file id with
+/// no record, or one the viewer may not be served, is left out with one
+/// `debug` line; a field left with no file renders nothing.
+fn render_file_field(
+    name: &str,
+    content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    value: &serde_json::Value,
+    files: &PageFiles,
+    title: &str,
+) -> String {
+    let items: Vec<String> = crate::content::file_refs::file_field_values(Some(value))
+        .into_iter()
+        .filter_map(|id| {
+            let file = files.get(&id);
+            if file.is_none() {
+                tracing::debug!(field = %name, file_id = %id, "file left out: no record, or not servable to this viewer");
+            }
+            file
+        })
+        .filter_map(|file| render_file_value(file, title))
+        .map(|html| format!("<div class=\"field__item\">{html}</div>"))
+        .collect();
+    if items.is_empty() {
+        return String::new();
+    }
+    let label = crate::content::revision_compare::field_label(content_type_fields, name);
+    format!(
+        "<div class=\"field field--file field-{}\"><strong class=\"field__label\">{}:</strong>{}</div>",
+        html_escape(name),
+        crate::i18n::data_html(&label),
+        items.concat()
+    )
+}
+
+/// The HTML one resolved file (`{url, filename, mime, size, alt}`) renders
+/// as: an `image/*` file as `<img loading="lazy">` with the file record's alt
+/// text, or `title` when it has none; anything else as a link named by its
+/// filename, followed by its size. Every string is escaped, and the ones a
+/// reader sees (alt text, filename, size) are marked as the site's data in
+/// marker mode, as a template's print would be. `None` for an entry with no
+/// URL.
+fn render_file_value(file: &serde_json::Value, title: &str) -> Option<String> {
+    let url = file.get("url").and_then(|v| v.as_str())?;
+    let filename = file.get("filename").and_then(|v| v.as_str()).unwrap_or(url);
+    let mime = file.get("mime").and_then(|v| v.as_str()).unwrap_or("");
+    if mime.starts_with("image/") {
+        let alt = file
+            .get("alt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(title);
+        return Some(format!(
+            "<img src=\"{}\" alt=\"{}\" loading=\"lazy\">",
+            html_escape(url),
+            crate::i18n::data_html(alt)
+        ));
+    }
+    let size = file
+        .get("size")
+        .and_then(serde_json::Value::as_i64)
+        .map(|bytes| {
+            format!(
+                " <span class=\"field__file-size\">({})</span>",
+                crate::i18n::data_html(&human_size(bytes))
+            )
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "<a href=\"{}\" type=\"{}\">{}</a>{size}",
+        html_escape(url),
+        html_escape(mime),
+        crate::i18n::data_html(filename)
+    ))
+}
+
+/// A byte count as a reader says it: `512 B`, `4.2 KB`, `1.3 MB`, `2.0 GB`.
+fn human_size(bytes: i64) -> String {
+    const UNITS: [&str; 3] = ["KB", "MB", "GB"];
+    if bytes < 1024 {
+        return format!("{} B", bytes.max(0));
+    }
+    // Precision lost past 2^53 bytes does not show at one decimal place.
+    #[allow(clippy::cast_precision_loss)]
+    let mut size = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
 }
 
 /// Whether `key` is `<name>_format` for a field `<name>` the item type declares
@@ -2578,6 +2746,8 @@ async fn preview_revision(
         &revision.fields,
         &content_type_fields,
         &item.language,
+        &revision.title,
+        None,
     )
     .await;
     let authors = revision_authors(&state, &revisions).await;
@@ -2667,6 +2837,8 @@ async fn latest_version(
         &revision.fields,
         &content_type_fields,
         &item.language,
+        &revision.title,
+        None,
     )
     .await;
     let authors = revision_authors(&state, std::slice::from_ref(&revision)).await;
@@ -3253,7 +3425,7 @@ mod api_gate_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::render_telephone_value;
+    use super::{human_size, render_file_field, render_file_value, render_telephone_value};
     use serde_json::json;
 
     #[test]
@@ -3271,5 +3443,96 @@ mod tests {
             render_telephone_value(&json!({"value": "0583 123456"})).as_deref(),
             Some("<a href=\"tel:0583123456\">0583 123456</a>")
         );
+    }
+
+    #[test]
+    fn an_image_file_is_an_img_with_its_alt_text_escaped() {
+        let file = json!({
+            "url": "/files/2026/12/a_<x>.png",
+            "filename": "a.png",
+            "mime": "image/png",
+            "size": 10,
+            "alt": "A \"quoted\" <stage>",
+        });
+        assert_eq!(
+            render_file_value(&file, "Title").as_deref(),
+            Some(
+                "<img src=\"/files/2026/12/a_&lt;x&gt;.png\" alt=\"A &quot;quoted&quot; &lt;stage&gt;\" loading=\"lazy\">"
+            )
+        );
+    }
+
+    #[test]
+    fn an_image_with_no_alt_text_takes_the_item_title() {
+        for alt in [json!(null), json!("  ")] {
+            let file = json!({"url": "/files/a.png", "filename": "a.png", "mime": "image/png", "alt": alt});
+            assert_eq!(
+                render_file_value(&file, "Tom & Jerry").as_deref(),
+                Some("<img src=\"/files/a.png\" alt=\"Tom &amp; Jerry\" loading=\"lazy\">")
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_file_is_a_link_named_by_its_filename_with_its_size() {
+        let file = json!({
+            "url": "/files/p.pdf",
+            "filename": "R&D <plan>.pdf",
+            "mime": "application/pdf",
+            "size": 2_621_440,
+        });
+        assert_eq!(
+            render_file_value(&file, "Title").as_deref(),
+            Some(
+                "<a href=\"/files/p.pdf\" type=\"application/pdf\">R&amp;D &lt;plan&gt;.pdf</a> <span class=\"field__file-size\">(2.5 MB)</span>"
+            )
+        );
+    }
+
+    #[test]
+    fn sizes_read_as_a_person_says_them() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KB");
+        assert_eq!(human_size(4300), "4.2 KB");
+        assert_eq!(human_size(5 * 1024 * 1024 * 1024), "5.0 GB");
+        assert_eq!(human_size(3 * 1024 * 1024 * 1024 * 1024), "3072.0 GB");
+    }
+
+    #[test]
+    fn a_file_named_twice_renders_twice_in_the_fields_order() {
+        let a = uuid::Uuid::now_v7();
+        let b = uuid::Uuid::now_v7();
+        let missing = uuid::Uuid::now_v7();
+        let defs = vec![
+            trovato_sdk::types::FieldDefinition::new(
+                "field_docs",
+                trovato_sdk::types::FieldType::File,
+            )
+            .label("Docs"),
+        ];
+        let files: super::PageFiles = [
+            (a, json!({"url": "/files/a.pdf", "filename": "a.pdf", "mime": "application/pdf", "size": 1})),
+            (b, json!({"url": "/files/b.pdf", "filename": "b.pdf", "mime": "application/pdf", "size": 1})),
+        ]
+        .into_iter()
+        .collect();
+        let value = json!([
+            a.to_string(),
+            b.to_string(),
+            missing.to_string(),
+            a.to_string()
+        ]);
+        let html = render_file_field("field_docs", &defs, &value, &files, "Title");
+        let order: Vec<&str> = html
+            .match_indices("href=\"")
+            .map(|(i, _)| &html[i + 6..i + 18])
+            .collect();
+        assert_eq!(
+            order,
+            vec!["/files/a.pdf", "/files/b.pdf", "/files/a.pdf"],
+            "{html}"
+        );
+        assert!(!html.contains(&missing.to_string()), "{html}");
     }
 }

@@ -88,6 +88,10 @@ pub struct StagedAlias {
     pub language: String,
     /// What it points at, e.g. `/item/{id}`.
     pub source: String,
+    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their blog, which matches any blog.
+    #[serde(default)]
+    pub tenant: Option<Uuid>,
 }
 
 /// A menu link row on the stage.
@@ -100,6 +104,10 @@ pub struct StagedMenuLink {
     /// Its parent link (`menu_link.parent_id`), if any.
     #[serde(default)]
     pub parent: Option<Uuid>,
+    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their blog, which matches any blog.
+    #[serde(default)]
+    pub tenant: Option<Uuid>,
 }
 
 /// A deletion the stage recorded (`stage_deletion`).
@@ -157,6 +165,10 @@ pub struct LiveAlias {
     pub alias: String,
     /// What it points at.
     pub source: String,
+    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their blog, which matches any blog.
+    #[serde(default)]
+    pub tenant: Option<Uuid>,
 }
 
 /// A menu link on Live linking to an item the stage deletes, or to one of its
@@ -167,6 +179,10 @@ pub struct LiveMenuLink {
     pub id: Uuid,
     /// The path it links to.
     pub path: String,
+    /// The blog the row is on (`tenant_id`); `None` in a snapshot recorded
+    /// before rows named their blog, which matches any blog.
+    #[serde(default)]
+    pub tenant: Option<Uuid>,
 }
 
 /// The newest Live revision of a config entity the stage also stages.
@@ -882,31 +898,42 @@ fn cascade_of_deletions(
         .aliases
         .iter()
         .filter(|a| points_at_deleted(&a.source))
-        .map(|a| (a.id, a.alias.clone()));
+        .map(|a| (a.id, a.tenant, a.alias.clone()));
     let staged_aliases = snapshot
         .aliases
         .iter()
         .filter(|a| points_at_deleted(&a.source) && !alias_skipped(skipped, &a.alias))
-        .map(|a| (a.id, a.alias.clone()));
-    let aliases: Vec<(Uuid, String)> = live_aliases.chain(staged_aliases).collect();
+        .map(|a| (a.id, a.tenant, a.alias.clone()));
+    let aliases: Vec<(Uuid, Option<Uuid>, String)> = live_aliases.chain(staged_aliases).collect();
 
-    let alias_paths: BTreeSet<&str> = aliases.iter().map(|(_, alias)| alias.as_str()).collect();
+    // An alias path is a blog's own: another blog's link to the same path
+    // (its own `/about`) is not a dependent of the deleted item.
+    let alias_paths: Vec<(Option<Uuid>, &str)> = aliases
+        .iter()
+        .map(|(_, tenant, alias)| (*tenant, alias.as_str()))
+        .collect();
+    let same_blog = |a: Option<Uuid>, b: Option<Uuid>| a.is_none() || b.is_none() || a == b;
     let links: BTreeSet<Uuid> = snapshot
         .live
         .menu_links
         .iter()
-        .map(|l| (l.id, l.path.as_str()))
+        .map(|l| (l.id, l.tenant, l.path.as_str()))
         .chain(
             snapshot
                 .menu_links
                 .iter()
                 .filter(|l| !menu_link_skipped(skipped, l.id))
-                .map(|l| (l.id, l.path.as_str())),
+                .map(|l| (l.id, l.tenant, l.path.as_str())),
         )
-        .filter(|(_, path)| points_at_deleted(path) || alias_paths.contains(path))
-        .map(|(id, _)| id)
+        .filter(|(_, tenant, path)| {
+            points_at_deleted(path)
+                || alias_paths
+                    .iter()
+                    .any(|(alias_tenant, alias)| alias == path && same_blog(*alias_tenant, *tenant))
+        })
+        .map(|(id, _, _)| id)
         .collect();
-    (aliases.into_iter().map(|(id, _)| id).collect(), links)
+    (aliases.into_iter().map(|(id, _, _)| id).collect(), links)
 }
 
 /// Why a staged dependent does not move.
