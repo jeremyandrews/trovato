@@ -550,13 +550,16 @@ process exactly as before and prints `No server is running for this site;
 importing in this process.` first. `--in-process` forces that path (an offline
 load, a fresh install). A job no server claims within 30 seconds while no
 server is present is withdrawn and imported in process. Whichever path ran,
-the database ends the same (`import_job_test.rs` compares the rows).
+the database ends the same (`import_job_test.rs` compares the rows): the
+command runs its own import in the same tenant scope the server's job would
+run in, the network's own site's when no blog is named.
 
 **Tenants.** A job carries its tenant (`--blog <machine_name>`, the network's
 own site otherwise) and runs in that tenant's scope. Since B458 the importer
 reads and writes only the run's site: an `item`, `revision`, `comment`,
-`tile` or `file` record naming an id another blog holds fails with "belongs to
-another site", new rows are stored with the run's tenant, and `user` records
+`tile` or `file` record, or a `delete` of any kind, naming an id another blog
+holds fails with "belongs to another site", new rows are stored with the run's
+tenant, and `user` records
 are refused in a run for one blog, since accounts are the network's
 (`tenant_isolation_test.rs`). `import_job` is a protected table no plugin may
 name and no gather may read: a row in it is an import the server runs as the

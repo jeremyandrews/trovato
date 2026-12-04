@@ -520,6 +520,7 @@ pub(crate) enum SiteTable {
     Comment,
     Tile,
     File,
+    Alias,
 }
 
 /// Refuse `id` when another site holds it in `table`: a record names only
@@ -536,6 +537,7 @@ pub(crate) async fn refuse_other_site(run: &mut Run<'_>, table: SiteTable, id: U
         SiteTable::Comment => ("SELECT tenant_id FROM comment WHERE id = $1", "comment"),
         SiteTable::Tile => ("SELECT tenant_id FROM tile WHERE id = $1", "tile"),
         SiteTable::File => ("SELECT tenant_id FROM file_managed WHERE id = $1", "file"),
+        SiteTable::Alias => ("SELECT tenant_id FROM url_alias WHERE id = $1", "alias"),
     };
     let holder: Option<Uuid> = sqlx::query_scalar(sql)
         .bind(id)

@@ -482,6 +482,11 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
     })
     .await;
 
+    // Removed before the result is recorded, so a job seen finished has no
+    // upload left.
+    if let Err(e) = state.files().storage().delete(&job.file_uri).await {
+        warn!(uri = %job.file_uri, error = %format!("{e:#}"), "import job: failed to remove its upload");
+    }
     let recorded = match &outcome {
         Ok(report) => {
             sqlx::query(
@@ -529,9 +534,6 @@ pub async fn run_claimed(state: &AppState, job: Job, instance: &str) {
         }
     }
 
-    if let Err(e) = state.files().storage().delete(&job.file_uri).await {
-        warn!(uri = %job.file_uri, error = %format!("{e:#}"), "import job: failed to remove its upload");
-    }
     // A tenant's turn is free: a server holding that tenant's next job
     // claims it now.
     let _ = sqlx::query("SELECT pg_notify($1, $2)")

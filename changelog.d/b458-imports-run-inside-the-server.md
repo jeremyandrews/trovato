@@ -28,8 +28,11 @@ shared advisory lock in the site's database, so a command never hands its file
 to a server of another database.
 
 The importer now reads and writes only the rows of the site it runs for: an
-item, revision, comment, tile or file record naming an id another blog holds
-fails with "belongs to another site" instead of changing that blog's row, new
+item, revision, comment, tile or file record, or a delete of any kind, naming
+an id another blog holds fails with "belongs to another site" instead of
+changing or deleting that blog's row (an alias delete used to remove another
+blog's alias), and an import in process runs in the network site's scope as a
+job does, new
 rows are stored with the run's tenant, and `user` records are refused in a run
 for one blog, since accounts are the network's. On a single site nothing
 changes. `import_job` is a protected table no plugin may name, and no gather

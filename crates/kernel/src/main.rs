@@ -2183,17 +2183,20 @@ async fn run_import_command(
             import::import(&state, std::io::BufReader::new(opened), dry_run).await
         }
     };
-    let report = match tenant {
-        // A blog's import runs in its scope, as a server's job for it does.
-        Some(tenant) => {
-            let scope = tenant_scope::Scope {
-                tenant,
-                network_host: false,
-            };
-            tenant_scope::scope(scope, run).await?
-        }
-        None => run.await?,
+    // In the same scope a server's job for the same site runs in, so the
+    // database ends the same whichever path ran: a blog's, or the network's
+    // own site (every model write and delete scoped to it).
+    let scope = match tenant {
+        Some(tenant) => tenant_scope::Scope {
+            tenant,
+            network_host: tenant == models::tenant::DEFAULT_TENANT_ID,
+        },
+        None => tenant_scope::Scope {
+            tenant: models::tenant::DEFAULT_TENANT_ID,
+            network_host: true,
+        },
     };
+    let report = tenant_scope::scope(scope, run).await?;
     print_import_report(&name, &report);
     Ok(())
 }
@@ -2246,14 +2249,46 @@ async fn import_through_server(
     let id = job::enqueue(pool, storage.as_ref(), tenant, name, &data, dry_run).await?;
     drop(data);
     println!("Handed to the running server as import job {id}; waiting for it.");
+    let outcome = wait_for_import_job(pool, storage.as_ref(), id).await;
+    // The server removes the upload from its storage; this removes it from
+    // the command's, in case the two are not the same (a misconfiguration
+    // the job fails on, which must not leave a site's content behind).
+    if let Err(e) = storage.delete(&job::upload_uri(id)).await {
+        warn!(error = %format!("{e:#}"), "could not remove the import file's upload");
+    }
+    outcome
+}
+
+/// Wait for import job `id` to end, printing its progress. `None` when the
+/// job was withdrawn unclaimed. Ctrl-C withdraws a job no server has claimed
+/// yet; a claimed one carries on in the server, and the command says so.
+async fn wait_for_import_job(
+    pool: &sqlx::PgPool,
+    storage: &dyn crate::file::FileStorage,
+    id: Uuid,
+) -> Result<Option<import::ImportReport>> {
+    use import::job::{self, JobState};
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
 
     let queued_since = std::time::Instant::now();
     let mut shown_progress = 0;
     let mut last_shown = std::time::Instant::now();
     loop {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = &mut interrupted => {
+                if job::withdraw(pool, storage, id).await? {
+                    anyhow::bail!("Interrupted: import job {id} was withdrawn; nothing was imported.");
+                }
+                anyhow::bail!(
+                    "Interrupted: import job {id} is already running in the server and carries \
+                     on there; it commits all of the file or none of it."
+                );
+            }
+        }
         // A job whose server stopped is failed here as anywhere else.
-        if let Err(e) = job::fail_orphans(pool, storage.as_ref()).await {
+        if let Err(e) = job::fail_orphans(pool, storage).await {
             warn!(error = %format!("{e:#}"), "could not check for abandoned import jobs");
         }
         let Some(current) = job::load(pool, id).await? else {
@@ -2264,7 +2299,7 @@ async fn import_through_server(
                 // No server took it, and none is there to: take it back.
                 if queued_since.elapsed() > std::time::Duration::from_secs(30)
                     && !job::server_present(pool).await.unwrap_or(false)
-                    && job::withdraw(pool, storage.as_ref(), id).await?
+                    && job::withdraw(pool, storage, id).await?
                 {
                     println!("No server took import job {id}; withdrawn.");
                     return Ok(None);

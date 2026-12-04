@@ -3606,6 +3606,20 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
         let item_b = item_on(app, tenant_b, &title_b, admin, json!({}))
             .await
             .expect("B's item");
+        let alias_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item_b}"),
+                    alias: format!("/b458-b-own-{m}"),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("B's alias");
         let mut failures = Vec::new();
 
         let run = |lines: Vec<serde_json::Value>| async move {
@@ -3675,6 +3689,11 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
                 "another site",
             ),
             (
+                "B's alias deleted",
+                vec![json!({"type": "delete", "kind": "alias", "id": alias_b.id})],
+                "another site",
+            ),
+            (
                 "an account",
                 vec![
                     json!({"type": "user", "id": Uuid::now_v7(), "name": format!("b458_{m}"),
@@ -3708,6 +3727,16 @@ fn an_import_job_for_one_blog_cannot_reach_another_blogs_rows() {
             .expect("B's item");
         if title_now.as_deref() != Some(title_b.as_str()) {
             failures.push(format!("B's item is now {title_now:?}"));
+        }
+        if stored_tenant(
+            app,
+            "SELECT tenant_id FROM url_alias WHERE id = $1",
+            alias_b.id,
+        )
+        .await
+            != Some(tenant_b)
+        {
+            failures.push("B's alias is gone".to_string());
         }
         assert!(
             failures.is_empty(),

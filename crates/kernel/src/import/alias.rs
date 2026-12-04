@@ -12,7 +12,9 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::{AliasRecord, RedirectRecord};
-use super::{Outcome, Run, require_id, require_language, require_order};
+use super::{
+    Outcome, Run, SiteTable, refuse_other_site, require_id, require_language, require_order,
+};
 use crate::models::UrlAlias;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::services::redirect::{canonicalize_source, validate_redirect_destination};
@@ -126,12 +128,14 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
 pub(crate) async fn delete_alias(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     let stored: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM url_alias WHERE id = $1 FOR UPDATE")
+        sqlx::query_scalar("SELECT 1 FROM url_alias WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(id)
+            .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to look up the alias")?;
     if stored.is_none() {
+        refuse_other_site(run, SiteTable::Alias, id).await?;
         return Ok(Outcome::Unchanged);
     }
     UrlAlias::delete_in(&mut run.tx, id).await?;
