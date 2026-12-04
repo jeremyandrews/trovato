@@ -445,7 +445,10 @@ gathers, plugin-seeded and config-imported gathers, and includes are held to the
 same rules, and a definition that breaks them is refused before any SQL runs.
 
 - `base_table` is `item`. A lightweight-record gather names its `record_type`
-  instead, and reads that record's table.
+  instead, and reads that record's table. Its rows hold only the fields the
+  record type declares, whatever the table holds besides, and its `fields` may
+  name only those ([Lightweight record
+  types](plugin-development.md#lightweight-record-types)).
 - A relationship may join only `item`, `item_translation`, `category`,
   `category_tag`, `category_tag_hierarchy`, `url_alias` or `file_managed`.
 - No definition may read account, credential, token, permission or secret

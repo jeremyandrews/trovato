@@ -66,6 +66,8 @@ pub struct PluginRow {
 #[derive(Debug, Clone, Default)]
 pub struct PluginConfigSet {
     plugins: HashMap<String, (PluginInfo, PathBuf)>,
+    /// The record types the plugins declare, resolved once at construction.
+    record_types: std::sync::Arc<crate::content::RecordTypeRegistry>,
 }
 
 impl PluginConfigSet {
@@ -76,7 +78,34 @@ impl PluginConfigSet {
 
     /// Wrap an already discovered set of plugins.
     pub fn from_discovered(plugins: HashMap<String, (PluginInfo, PathBuf)>) -> Self {
-        Self { plugins }
+        let policies: Vec<(&str, crate::plugin::DbPolicy, &PluginInfo)> = plugins
+            .iter()
+            .map(|(name, (info, dir))| {
+                (
+                    name.as_str(),
+                    crate::plugin::DbPolicy::derive(info, dir),
+                    info,
+                )
+            })
+            .collect();
+        let (registry, _rejected) = crate::content::RecordTypeRegistry::build(
+            policies
+                .iter()
+                .map(|(name, policy, info)| (*name, policy, info.record_types.as_slice())),
+            &std::collections::HashSet::new(),
+        );
+        Self {
+            record_types: std::sync::Arc::new(registry),
+            plugins,
+        }
+    }
+
+    /// The record type `name` as the plugins on disk declare it, resolved the
+    /// way the server's registry resolves it: a declaration whose table is
+    /// outside its plugin's allowlist is skipped, and of two with the same name
+    /// the first plugin in name order wins.
+    pub fn record_type(&self, name: &str) -> Option<crate::content::RecordTypeDef> {
+        self.record_types.get(name).cloned()
     }
 
     /// The manifest of `name`, when it is on disk.

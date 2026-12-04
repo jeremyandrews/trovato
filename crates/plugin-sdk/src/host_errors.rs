@@ -609,6 +609,36 @@ pub const ERR_TIMER_REPEAT_TOO_SHORT: i32 = -97;
 pub const ERR_TIMER_LIMIT: i32 = -98;
 
 // =============================================================================
+// Group errors (`trovato:kernel/group-api`)
+// =============================================================================
+
+/// The group id or the request is not valid.
+///
+/// Added by B298c, after 0.106.0.
+pub const ERR_GROUP_INVALID: i32 = -110;
+
+/// The group, the item or the user does not exist, or the id is not a group.
+///
+/// Added by B298c, after 0.106.0.
+pub const ERR_GROUP_NOT_FOUND: i32 = -111;
+
+/// The acting user may not do that in this group.
+///
+/// Added by B298c, after 0.106.0.
+pub const ERR_GROUP_DENIED: i32 = -112;
+
+/// The group's join policy or the membership's state does not allow it (a
+/// closed group, a request already waiting, an invitation that expired).
+///
+/// Added by B298c, after 0.106.0.
+pub const ERR_GROUP_CONFLICT: i32 = -113;
+
+/// The group is at its `max_members`.
+///
+/// Added by B298c, after 0.106.0.
+pub const ERR_GROUP_LIMIT: i32 = -114;
+
+// =============================================================================
 // HTTP API errors (`trovato:kernel/http`)
 // =============================================================================
 

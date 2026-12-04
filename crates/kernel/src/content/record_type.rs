@@ -59,7 +59,11 @@ pub struct RecordTypeDef {
 }
 
 impl RecordTypeDef {
-    fn from_decl(plugin: &str, decl: &RecordTypeDecl) -> Self {
+    /// The resolved definition of `decl`, declared by `plugin`, without the
+    /// whole-system checks [`RecordTypeRegistry::build`] adds. For a caller
+    /// that reads manifests from disk (a config import) and needs only what
+    /// the declaration names.
+    pub(crate) fn from_decl(plugin: &str, decl: &RecordTypeDecl) -> Self {
         Self {
             name: decl.name.clone(),
             plugin: plugin.to_string(),
@@ -93,6 +97,45 @@ impl RecordTypeDef {
             "published" => self.published_column.as_deref(),
             other => self.field_map.get(other).map(String::as_str),
         }
+    }
+
+    /// The columns the declaration names for the record's structural roles:
+    /// the id, title, created and changed columns, then the author and
+    /// published columns when declared.
+    pub fn structural_columns(&self) -> Vec<&str> {
+        let mut columns = vec![
+            self.id_column.as_str(),
+            self.title_column.as_str(),
+            self.created_column.as_str(),
+            self.changed_column.as_str(),
+        ];
+        columns.extend(self.author_column.as_deref());
+        columns.extend(self.published_column.as_deref());
+        columns
+    }
+
+    /// Whether a gather may name `name` as a field of this record type: a
+    /// structural role (`id`, `title`, ...), a logical field of the field map,
+    /// or a column or path the declaration itself names. Anything else is a
+    /// column the plugin did not expose, and never leaves the kernel.
+    pub fn declares(&self, name: &str) -> bool {
+        self.resolve_field(name).is_some()
+            || self.structural_columns().contains(&name)
+            || self.field_map.values().any(|target| target == name)
+    }
+
+    /// The logical field-map name a gather field `name` reads, for the field
+    /// access seam: `name` itself when it is a field-map key, otherwise the
+    /// key whose target `name` is. `None` for a structural column, which field
+    /// access does not govern.
+    pub fn logical_field<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.field_map.contains_key(name) {
+            return Some(name);
+        }
+        self.field_map
+            .iter()
+            .find(|(_, target)| target.as_str() == name)
+            .map(|(logical, _)| logical.as_str())
     }
 }
 
@@ -363,6 +406,39 @@ mod tests {
             published_column: None,
             fields: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn declares_structural_roles_mapped_fields_and_their_targets_only() {
+        let mut d = decl("device", "device_view");
+        d.published_column = Some("visible".to_string());
+        d.fields
+            .insert("mac".to_string(), "mac_address".to_string());
+        d.fields
+            .insert("vendor".to_string(), "fields.vendor".to_string());
+        let def = RecordTypeDef::from_decl("netgrasp", &d);
+
+        for name in [
+            "id",
+            "title",
+            "published",
+            "visible",
+            "mac",
+            "mac_address",
+            "vendor",
+            "fields.vendor",
+        ] {
+            assert!(def.declares(name), "{name} is declared");
+        }
+        // No author column is declared, so the role is not either.
+        for name in ["secret_column", "author", "fields", "fields.secret_key"] {
+            assert!(!def.declares(name), "{name} is not declared");
+        }
+
+        assert_eq!(def.logical_field("mac"), Some("mac"));
+        assert_eq!(def.logical_field("mac_address"), Some("mac"));
+        assert_eq!(def.logical_field("fields.vendor"), Some("vendor"));
+        assert_eq!(def.logical_field("title"), None);
     }
 
     #[test]

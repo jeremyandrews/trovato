@@ -1172,6 +1172,9 @@ impl AppState {
             items.clone(),
             content_types.clone(),
         ));
+        if let Some(ref email) = email {
+            groups.set_email(email.clone());
+        }
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
         // The viewers' group grants are cached in the shared tier (B298b).
@@ -1191,6 +1194,7 @@ impl AppState {
         // And the gather service, for the `query` host interface, by the same
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
+        tap_services.set_group_service(&groups);
 
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
