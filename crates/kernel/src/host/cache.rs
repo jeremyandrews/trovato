@@ -45,6 +45,18 @@ pub fn plugin_cache_tag(tenant: Option<Uuid>, plugin_name: &str, tag: &str) -> S
     format!("{}:{tag}", namespace(tenant, plugin_name))
 }
 
+/// The Redis key `cache-api` uses for `plugin_name`'s `key` in `bin`, on the
+/// blog of the current request ([`crate::tenant_scope::tenant`]).
+pub fn scoped_plugin_cache_key(plugin_name: &str, bin: &str, key: &str) -> String {
+    plugin_cache_key(crate::tenant_scope::tenant(), plugin_name, bin, key)
+}
+
+/// The kernel tag `cache-api` uses for `plugin_name`'s `tag`, on the blog of
+/// the current request.
+pub fn scoped_plugin_cache_tag(plugin_name: &str, tag: &str) -> String {
+    plugin_cache_tag(crate::tenant_scope::tenant(), plugin_name, tag)
+}
+
 /// Register cache host functions.
 pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> {
     // get(bin, key, out) -> i32 (bytes written or -1 for miss)
@@ -85,8 +97,7 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
 
                     let plugin_name = &caller.data().plugin_name;
-                    let cache_key =
-                        plugin_cache_key(crate::tenant_scope::tenant(), plugin_name, &bin, &key);
+                    let cache_key = scoped_plugin_cache_key(plugin_name, &bin, &key);
 
                     match cache.get(&cache_key).await {
                         Some(value) => write_string_to_memory(
@@ -148,13 +159,12 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
 
                     let plugin_name = &caller.data().plugin_name;
-                    let tenant = crate::tenant_scope::tenant();
-                    let cache_key = plugin_cache_key(tenant, plugin_name, &bin, &key);
+                    let cache_key = scoped_plugin_cache_key(plugin_name, &bin, &key);
 
                     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
                     let prefixed_tags: Vec<String> = tags
                         .iter()
-                        .map(|t| plugin_cache_tag(tenant, plugin_name, t))
+                        .map(|t| scoped_plugin_cache_tag(plugin_name, t))
                         .collect();
                     let tag_refs: Vec<&str> = prefixed_tags.iter().map(|s| s.as_str()).collect();
 
@@ -190,8 +200,7 @@ pub fn register_cache_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
 
                     let plugin_name = &caller.data().plugin_name;
-                    let prefixed_tag =
-                        plugin_cache_tag(crate::tenant_scope::tenant(), plugin_name, &tag);
+                    let prefixed_tag = scoped_plugin_cache_tag(plugin_name, &tag);
 
                     cache.invalidate_tag(&prefixed_tag).await;
                 })

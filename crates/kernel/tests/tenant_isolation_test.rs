@@ -3797,65 +3797,123 @@ fn an_in_process_cache_warmed_on_one_blog_never_serves_another() {
 
 /// A plugin's cache value and its variable, set while serving blog B, are
 /// not what the same plugin reads while serving blog A, and the network's
-/// own (default tenant) key is today's format.
+/// own (default tenant) cache key is today's format.
+///
+/// The cache keys are the ones `cache-api` builds (the SDK has no binding
+/// for it yet, so no plugin can call it); the variables go through a real
+/// plugin's `variables.get` and `variables.set`, its `tap_cron` dispatched
+/// once on each blog.
 #[test]
 fn a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another() {
-    use trovato_kernel::host::{plugin_cache_key, plugin_cache_tag};
+    use trovato_kernel::host::{scoped_plugin_cache_key, scoped_plugin_cache_tag};
     use trovato_kernel::models::SiteConfig;
+    use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
     run_test(async {
-        let app = host_app();
-        let (admin, _) = admin_on(app, NETWORK_HOST).await;
-        let (_host_a, tenant_a) = seed_blog(app, "bg4f-va", admin).await;
-        let (_host_b, tenant_b) = seed_blog(app, "bg4f-vb", admin).await;
+        let host = host_app();
+        ensure_item_type(host).await;
+        let (admin, _) = admin_on(host, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(host, "bg4f-va", admin).await;
+        let (_host_b, tenant_b) = seed_blog(host, "bg4f-vb", admin).await;
 
-        // The cache: the key a blog's host call builds is the blog's own.
-        let key_on = |tenant: Uuid| plugin_cache_key(Some(tenant), "bg4f", "bin", "front");
-        assert_ne!(key_on(tenant_a), key_on(tenant_b));
+        // The cache.
+        let key = || scoped_plugin_cache_key("bg4f", "bin", "front");
+        let tag = || scoped_plugin_cache_tag("bg4f", "items");
+        assert_eq!(key(), "plugin:bg4f:bin:front", "no scope: today's key");
+        let on_network = Scope {
+            tenant: DEFAULT_TENANT_ID,
+            network_host: true,
+        };
         assert_eq!(
-            plugin_cache_key(None, "bg4f", "bin", "front"),
-            "plugin:bg4f:bin:front"
+            tenant_scope::scope(on_network, async { key() }).await,
+            "plugin:bg4f:bin:front",
+            "the network host: today's key"
         );
-        assert_eq!(
-            plugin_cache_key(
-                Some(trovato_kernel::models::tenant::DEFAULT_TENANT_ID),
-                "bg4f",
-                "bin",
-                "front"
-            ),
-            "plugin:bg4f:bin:front"
-        );
-        let cache = app.state.cache();
-        let tag_b = plugin_cache_tag(Some(tenant_b), "bg4f", "items");
-        cache
-            .set(&key_on(tenant_b), "b's value", 60, &[&tag_b])
-            .await;
-        let seen_on_a = cache.get(&key_on(tenant_a)).await;
-        // A's tag clear leaves B's entry.
-        cache
-            .invalidate_tag(&plugin_cache_tag(Some(tenant_a), "bg4f", "items"))
-            .await;
-        let b_after_a_clear = cache.get(&key_on(tenant_b)).await;
-        cache.invalidate(&key_on(tenant_b)).await;
+        let cache = host.state.cache();
+        let (key_b, tag_b) =
+            tenant_scope::scope(scope_of(tenant_b), async { (key(), tag()) }).await;
+        let (key_a, tag_a) =
+            tenant_scope::scope(scope_of(tenant_a), async { (key(), tag()) }).await;
+        cache.set(&key_b, "b's value", 60, &[&tag_b]).await;
+        let seen_on_a = cache.get(&key_a).await;
+        cache.invalidate_tag(&tag_a).await;
+        let b_after_a_clear = cache.get(&key_b).await;
+        cache.invalidate(&key_b).await;
         cache.invalidate_tag(&tag_b).await;
         assert_eq!(seen_on_a, None, "A read B's plugin cache value");
-        assert_eq!(b_after_a_clear.as_deref(), Some("b's value"));
-
-        // The variable, through the host's own storage call.
-        let key = format!(
-            "plugin.bg4f_{}.setting",
-            &Uuid::now_v7().simple().to_string()[20..]
+        assert_eq!(
+            b_after_a_clear.as_deref(),
+            Some("b's value"),
+            "A's tag clear cleared B's entry"
         );
-        SiteConfig::set_for_tenant(&app.db, &key, json!("b's setting"), tenant_b)
+
+        // The variables: B's step is set on B only. Run on A, the plugin's
+        // `variables.get` finds no step (A has none, nor has the network);
+        // run on B it finds B's, does it, and stores its answer on B.
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let title_b = format!("bg4f variable b {suffix}");
+        let item_b = item_on(host, tenant_b, &title_b, admin, json!({}))
             .await
-            .expect("set B's variable");
-        let on_a = SiteConfig::get_for_tenant(&app.db, &key, tenant_a)
+            .expect("B's item");
+        let app = job_app();
+        let step_key = format!("plugin.{JOB_PLUGIN}.step");
+        let answer_key = format!("plugin.{JOB_PLUGIN}.cron_result");
+        {
+            let db = app.db.clone();
+            let keys = vec![step_key.clone(), answer_key.clone()];
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM site_config WHERE key = ANY($1)")
+                    .bind(&keys)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        let nonce = Uuid::now_v7().simple().to_string();
+        let step = json!({ "nonce": nonce, "op": "get", "id": item_b.to_string() });
+        SiteConfig::set_for_tenant(&app.db, &step_key, json!(step.to_string()), tenant_b)
             .await
-            .expect("read on A");
-        let on_network = SiteConfig::get(&app.db, &key)
-            .await
-            .expect("read on network");
-        assert_eq!(on_a, None, "A read B's plugin variable");
-        assert_eq!(on_network, None, "the network read B's plugin variable");
+            .expect("set B's step");
+        let answer_on = |tenant: Uuid| {
+            let db = app.db.clone();
+            let answer_key = answer_key.clone();
+            async move {
+                let stored: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
+                )
+                .bind(&answer_key)
+                .bind(tenant)
+                .fetch_optional(&db)
+                .await
+                .expect("read an answer");
+                stored.and_then(|v| {
+                    v.as_str()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                })
+            }
+        };
+        let cron = app.state.cron();
+        let ran_on_a = tenant_scope::scope(
+            scope_of(tenant_a),
+            cron.dispatch_background_tap("tap_cron", JOB_PLUGIN, "{}"),
+        )
+        .await;
+        let a_answer = answer_on(tenant_a).await;
+        let ran_on_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            cron.dispatch_background_tap("tap_cron", JOB_PLUGIN, "{}"),
+        )
+        .await;
+        let b_answer = answer_on(tenant_b).await;
+        let network_answer = answer_on(DEFAULT_TENANT_ID).await;
+
+        assert!(
+            ran_on_a.is_some() && ran_on_b.is_some(),
+            "tap_cron was dispatched"
+        );
+        assert_eq!(a_answer, None, "A read B's step: {a_answer:?}");
+        let b_answer = b_answer.expect("B's step was read and answered on B");
+        assert_eq!(b_answer["nonce"], json!(nonce));
+        assert_eq!(b_answer["title"], json!(title_b), "B's item, read on B");
+        assert_eq!(network_answer, None, "the answer was stored on the network");
     });
 }
 
@@ -3990,8 +4048,8 @@ fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
                     .bind(&queue)
                     .execute(&db)
                     .await;
-                let _ = sqlx::query("DELETE FROM site_config WHERE key LIKE $1")
-                    .bind(format!("plugin.{JOB_PLUGIN}.%"))
+                let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    .bind(format!("plugin.{JOB_PLUGIN}.queue_result"))
                     .execute(&db)
                     .await;
             });
