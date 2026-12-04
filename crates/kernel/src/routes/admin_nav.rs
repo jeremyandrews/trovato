@@ -799,6 +799,23 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
+        synonyms: &[
+            "proposals",
+            "approve",
+            "review",
+            "mcp",
+            "agent",
+            "assistant",
+        ],
+        ..page(
+            Reports,
+            "Proposals",
+            "/admin/proposals",
+            Permission("apply proposals"),
+            "Changes an agent or the assistant asked for, waiting for a person to apply or reject them.",
+        )
+    },
+    Link {
         plugin: Some(AUDIT_LOG),
         synonyms: &["history", "who changed", "trail", "security"],
         ..page(

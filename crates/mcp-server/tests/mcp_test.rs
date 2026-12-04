@@ -30,6 +30,68 @@ async fn call(
         .expect("a tool answers with structured content"))
 }
 
+/// The id of the proposal a write answered with: over MCP a write is stored for a
+/// person to apply, never run.
+fn proposal_id(receipt: &serde_json::Value) -> uuid::Uuid {
+    assert!(
+        receipt["summary"].is_string() && receipt["review_url"].is_string(),
+        "a write over MCP answers with a proposal, got {receipt}"
+    );
+    receipt["proposal_id"]
+        .as_str()
+        .expect("proposal_id")
+        .parse()
+        .expect("a uuid")
+}
+
+/// Apply proposal `id` as `person`, as they would at `/admin/proposals`, and
+/// remove the row. `Ok` is the outcome a requester may read (the ids the
+/// write produced or touched), `Err` why it was refused.
+async fn apply(
+    state: &trovato_kernel::state::AppState,
+    person: uuid::Uuid,
+    id: uuid::Uuid,
+) -> Result<serde_json::Value, String> {
+    use trovato_kernel::tools::proposals::{self, DecideError};
+    let result = proposals::apply(state, person, id, true).await;
+    let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
+        .bind(id)
+        .execute(state.db())
+        .await;
+    match result {
+        Ok(done) => Ok(serde_json::from_str(&done.outcome.unwrap_or_default())
+            .expect("the outcome names what the write touched")),
+        Err(DecideError::Refused(words)) => Err(words),
+        Err(other) => panic!("the apply did not run: {other:?}"),
+    }
+}
+
+/// A write over MCP, then the person applying it: what the tool produced.
+async fn call_applied(
+    state: &trovato_kernel::state::AppState,
+    person: uuid::Uuid,
+    server: &trovato_mcp::server::TrovatoMcpServer,
+    name: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    let receipt = call(server, name, args)
+        .await
+        .expect("the write is accepted");
+    let outcome = apply(state, person, proposal_id(&receipt))
+        .await
+        .expect("the person may apply it");
+    // The item as it is now.
+    let id: uuid::Uuid = serde_json::from_value(outcome["id"].clone()).expect("an item id");
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', id::text, 'title', title, 'status', status) \
+         FROM item WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(state.db())
+    .await
+    .expect("the applied item exists")
+}
+
 // =============================================================================
 // Tool list completeness (AC #9a)
 // =============================================================================
@@ -137,20 +199,50 @@ fn create_and_delete_item_via_tools() {
         let ctx = shared_app().await;
         let server = ctx.mcp_server();
 
-        let created = call(
-            &server,
-            "item_create",
-            serde_json::json!({"content_type": "page", "title": "MCP Created Item", "status": 1}),
-        )
-        .await
-        .expect("item_create should succeed");
-        let item_id = created["id"].as_str().expect("id field").to_string();
-
-        let deleted = call(&server, "item_delete", serde_json::json!({"id": item_id}))
+        let args =
+            serde_json::json!({"content_type": "page", "title": "MCP Created Item", "status": 1});
+        let receipt = call(&server, "item_create", args)
             .await
-            .expect("item_delete should succeed");
-        assert_eq!(deleted["deleted"], true);
+            .expect("item_create is accepted");
+        let created_id = proposal_id(&receipt);
+        let before: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE title = 'MCP Created Item'")
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        let created = apply(&ctx.state, ctx.admin_user.id, created_id)
+            .await
+            .expect("the person applies the create");
+        let item_id = created["id"].as_str().expect("id field").to_string();
+        let after: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE title = 'MCP Created Item'")
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert_eq!(after, before + 1, "the create happened when it was applied");
+
+        let receipt = call(&server, "item_delete", serde_json::json!({"id": item_id}))
+            .await
+            .expect("item_delete is accepted");
+        assert_eq!(receipt["effect"], "destructive");
+        let still_there: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1::uuid)")
+                .bind(&item_id)
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert!(still_there, "nothing is deleted before a person applies it");
+        let deleted = apply(&ctx.state, ctx.admin_user.id, proposal_id(&receipt))
+            .await
+            .expect("the person applies the delete");
         assert_eq!(deleted["id"], item_id);
+        let gone: bool =
+            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM item WHERE id = $1::uuid)")
+                .bind(&item_id)
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert!(gone, "the delete happened when it was applied");
     });
 }
 
@@ -176,7 +268,9 @@ fn update_item_via_tool() {
         .await
         .expect("create item");
 
-        let updated = call(
+        let updated = call_applied(
+            &ctx.state,
+            ctx.admin_user.id,
             &ctx.mcp_server(),
             "item_update",
             serde_json::json!({
@@ -185,8 +279,7 @@ fn update_item_via_tool() {
                 "log": "MCP update test",
             }),
         )
-        .await
-        .expect("item_update should succeed");
+        .await;
         assert_eq!(updated["title"], "After Update");
 
         Item::delete(ctx.state.db(), item.id).await.ok();
@@ -537,6 +630,7 @@ fn tools_list_over_stdio_pipe_matches_the_published_tool_names() {
                 "item_get",
                 "item_list",
                 "item_update",
+                "proposal_get",
                 "search_query",
                 "stage_discard",
                 "stage_list",
@@ -597,16 +691,20 @@ fn create_asking_to_publish_is_refused_without_publish_content() {
             .caller_holding(&["access content", "create content"])
             .await;
 
-        let err = call(
+        // The write is stored; the gate answers when the person applies it.
+        let receipt = call(
             &creator.server,
             "item_create",
             serde_json::json!({"content_type": "page", "title": "MCP publish attempt", "status": 1}),
         )
         .await
-        .expect_err("`status: 1` without `publish content` must be refused");
+        .expect("a create is accepted as a proposal");
+        let err = apply(&ctx.state, creator.user_id, proposal_id(&receipt))
+            .await
+            .expect_err("`status: 1` without `publish content` must be refused");
         assert!(
-            err.to_string().contains("permission denied"),
-            "the client should be told it is a permission problem, got {err}"
+            err.contains("permission denied"),
+            "the person should be told it is a permission problem, got {err}"
         );
 
         let landed: bool = sqlx::query_scalar(
@@ -628,13 +726,14 @@ fn create_asking_to_publish_succeeds_with_publish_content() {
             .caller_holding(&["access content", "create content", "publish content"])
             .await;
 
-        let created = call(
+        let created = call_applied(
+            &ctx.state,
+            publisher.user_id,
             &publisher.server,
             "item_create",
             serde_json::json!({"content_type": "page", "title": "MCP publish allowed", "status": 1}),
         )
-        .await
-        .expect("a holder of `publish content` may publish");
+        .await;
         assert_eq!(created["status"], 1);
 
         let id: uuid::Uuid = serde_json::from_value(created["id"].clone()).unwrap();
@@ -651,13 +750,14 @@ fn a_create_that_says_nothing_about_status_is_a_draft_without_the_permission() {
             .caller_holding(&["access content", "create content"])
             .await;
 
-        let created = call(
+        let created = call_applied(
+            &ctx.state,
+            creator.user_id,
             &creator.server,
             "item_create",
             serde_json::json!({"content_type": "page", "title": "MCP silent create"}),
         )
-        .await
-        .expect("saying nothing is not a refusal");
+        .await;
 
         // `Item::create` defaults a missing status to published, so this is the
         // case where the gate has to answer rather than pass the silence on.
@@ -699,15 +799,18 @@ fn update_changing_the_status_is_refused_without_publish_content() {
             .caller_holding(&["access content", "edit any content"])
             .await;
 
-        let err = call(
+        let receipt = call(
             &editor.server,
             "item_update",
             serde_json::json!({"id": item.id.to_string(), "status": 0}),
         )
         .await
-        .expect_err("unpublishing without `publish content` must be refused");
+        .expect("an update is accepted as a proposal");
+        let err = apply(&ctx.state, editor.user_id, proposal_id(&receipt))
+            .await
+            .expect_err("unpublishing without `publish content` must be refused");
         assert!(
-            err.to_string().contains("permission denied"),
+            err.contains("permission denied"),
             "a gate refusal must not be reported as 'not found', got {err}"
         );
 
@@ -719,13 +822,14 @@ fn update_changing_the_status_is_refused_without_publish_content() {
         assert_eq!(status, 1, "the page must still be published");
 
         // The same edit that leaves the status alone still saves.
-        call(
+        call_applied(
+            &ctx.state,
+            editor.user_id,
             &editor.server,
             "item_update",
             serde_json::json!({"id": item.id.to_string(), "title": "MCP edited page"}),
         )
-        .await
-        .expect("an ordinary edit is untouched by the publish gate");
+        .await;
 
         Item::delete(ctx.state.db(), item.id).await.ok();
         editor.cleanup(ctx).await;

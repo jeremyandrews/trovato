@@ -145,6 +145,7 @@ fn the_kernel_registers_every_operation() {
         "item_get",
         "item_list",
         "item_update",
+        "proposal_get",
         "search_query",
         "stage_discard",
         "stage_list",
