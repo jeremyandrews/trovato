@@ -162,8 +162,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
 
     // A change to an existing item while a stage other than Live is the
     // default stage (the one an import puts new items on) is that stage's
-    // pending revision of the item (B441): never a copy, and never a write
-    // to Live before the stage publishes. Only a Live item has one; an item
+    // pending revision of the item (B441), never a write to Live before the
+    // stage publishes. Only a Live item has one; an item
     // of another stage is written on its own stage.
     // Read only for an existing item: a new one goes where the insert puts
     // it, which reads the default stage itself.
@@ -237,6 +237,24 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     };
 
     if stored.is_none() {
+        // A new item is its own logical item (`item_group_id` is its id), so
+        // its id must not already name another item's group: the two rows
+        // would be one logical item, and a stage publish could put both on
+        // Live. Config import gave items groups of their own before it wrote
+        // each item's id, and those groups are still stored.
+        let names_a_group: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE item_group_id = $1)")
+                .bind(r.id)
+                .fetch_one(&mut *run.tx)
+                .await
+                .context("failed to check the item id against stored groups")?;
+        if names_a_group {
+            anyhow::bail!(
+                "item {} is the logical item (item_group_id) of another stored item; a new \
+                 item needs an id of its own",
+                r.id
+            );
+        }
         // As `Item::create_with_file_refs`: the item without a current
         // revision, its revision, then the item pointing at it. No stage
         // named: the default one, or Live if none is marked.

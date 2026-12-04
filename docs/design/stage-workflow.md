@@ -444,10 +444,14 @@ the only representation of a staged change to a Live item was a copy: a second
 which a publish then moved to Live beside the original. Live ended up with two
 rows for one page; the copy had its own id, so the alias, menu links, comments
 and files of the original stayed with the original, and the page's address
-showed the old content.
+showed the old content. The 2026-12 migrations converted those rows:
+`20261224000100_set_aside_unconvertible_copies.sql` set aside the ones that
+could not become revisions, and `20261224000102_retire_item_copies.sql` turned
+every other one into a pending revision of its original (its translations kept
+in `stage_retired_copy_translation`).
 
-**Decision.** A stage never holds a copy of an item. An edit in a stage is a
-revision of the same item that only the stage sees.
+**Decision.** An edit in a stage is a revision of the same item that only the
+stage sees.
 
 - `item_revision.stage_id` (nullable) names the stage a revision was written
   in; Live revisions have none.
@@ -571,14 +575,10 @@ beside the latest edit's author); the fingerprint covers
 the pointers through the snapshot. Discard of `revision:{item id}` deletes the
 pointer and the revision.
 
-**Copies are history.** Before B441 a change was staged as a second item row
-sharing the original's `item_group_id`. The 2026-12 migrations converted
-them: `20261224000100_set_aside_unconvertible_copies.sql` set aside the ones
-that could not become revisions, and `20261224000102_retire_item_copies.sql`
-turned every other one into a pending revision of its original (its
-translations kept in `stage_retired_copy_translation`). No writer makes one
-since, so a stage's item rows are new items, each its own logical item, and
-the planner has no notion of them.
+**A stage's item rows are new items.** Every writer of an item row makes the
+item its own logical item (`item_group_id` is its id), and the importers refuse
+an id that already names another item's group (config import gave groups other
+than ids before), so the planner moves a staged item as it is.
 
 **Guarantees, held by property tests** (added to section 9's list):
 

@@ -2724,3 +2724,75 @@ async fn every_in_tree_credential_column_is_declared_secret() {
     );
     db.cleanup().await;
 }
+
+/// A config-imported item is its own logical item, and an item whose id
+/// names another stored item's group is refused, so no two rows share one.
+///
+/// Before, config import gave every item a fresh group of its own, other
+/// than its id. A later import whose item id was that group inserted a
+/// second row of the same logical item, and a stage publish could put both
+/// on Live.
+#[tokio::test]
+async fn an_imported_item_is_its_own_group_and_never_joins_another() {
+    let db = ScratchDb::new("own_group").await;
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+         VALUES ('b441d_page', 'Page', '', true, 'Title', 'core', '{}')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let item = |id: uuid::Uuid| trovato_kernel::config_storage::ConfigItem {
+        id,
+        item_type: "b441d_page".to_string(),
+        title: format!("Item {id}"),
+        language: "en".to_string(),
+        status: 1,
+        fields: serde_json::json!({}),
+        promote: false,
+        sticky: false,
+        created: 0,
+        changed: 0,
+    };
+    let storage = db.storage();
+
+    let fresh = uuid::Uuid::now_v7();
+    storage.save_item(&item(fresh)).await.expect("imported");
+    let group: uuid::Uuid = sqlx::query_scalar("SELECT item_group_id FROM item WHERE id = $1")
+        .bind(fresh)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(group, fresh, "an imported item is its own logical item");
+
+    // An item an earlier import wrote with a group other than its id.
+    let (stored, its_group) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
+         promote, sticky, stage_id, language, item_group_id) \
+         VALUES ($1, 'b441d_page', 'Earlier', $2, 1, '{}', 1, 1, 0, 0, $3, 'en', $4)",
+    )
+    .bind(stored)
+    .bind(uuid::Uuid::nil())
+    .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+    .bind(its_group)
+    .execute(pool)
+    .await
+    .unwrap();
+    let error = storage
+        .save_item(&item(its_group))
+        .await
+        .expect_err("an id naming another item's group is refused");
+    assert!(error.to_string().contains("logical item"), "{error:#}");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE item_group_id = $1")
+        .bind(its_group)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "the group still has one row");
+
+    // The earlier item itself still imports.
+    storage.save_item(&item(stored)).await.expect("re-imported");
+    db.cleanup().await;
+}

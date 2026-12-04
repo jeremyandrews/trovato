@@ -798,7 +798,7 @@ struct ItemsPlan {
 /// item the stage deletes, except skipped ones. A pending revision publishes
 /// only onto an item on Live that this plan does not delete.
 fn plan_items(snapshot: &PublishSnapshot, skipped: &BTreeSet<(String, String)>) -> ItemsPlan {
-    let index = SnapshotIndex::of(snapshot);
+    let live: BTreeSet<Uuid> = snapshot.live.items.iter().map(|l| l.id).collect();
     let moved: BTreeSet<Uuid> = snapshot
         .items
         .iter()
@@ -814,7 +814,7 @@ fn plan_items(snapshot: &PublishSnapshot, skipped: &BTreeSet<(String, String)>) 
         .revisions
         .iter()
         .filter(|r| !item_skipped(skipped, r.item))
-        .filter(|r| index.live_items.contains_key(&r.item) && !deleted.contains(&r.item))
+        .filter(|r| live.contains(&r.item) && !deleted.contains(&r.item))
         .map(|r| (r.item, r.revision))
         .collect();
     let steps = moved

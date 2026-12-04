@@ -1062,6 +1062,25 @@ impl DirectConfigStorage {
             .begin()
             .await
             .context("failed to start item import")?;
+        // An item is its own logical item (`item_group_id` is its id), so an
+        // id that already names another item's group is refused: the two rows
+        // would be one logical item, and a stage publish could put both on
+        // Live. Items this import wrote before it used their own ids keep the
+        // groups it gave them.
+        let names_a_group: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM item WHERE item_group_id = $1 AND id <> $1)",
+        )
+        .bind(item.id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to check the item id against stored groups")?;
+        if names_a_group {
+            anyhow::bail!(
+                "item {} is the logical item (item_group_id) of another stored item; an \
+                 imported item needs an id of its own",
+                item.id
+            );
+        }
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1090,7 +1109,7 @@ impl DirectConfigStorage {
         .bind(i16::from(item.sticky))
         .bind(crate::models::stage::LIVE_STAGE_ID)
         .bind(&item.language)
-        .bind(Uuid::now_v7()) // item_group_id
+        .bind(item.id) // item_group_id: its own logical item
         .bind(declared_created)
         .execute(&mut *tx)
         .await

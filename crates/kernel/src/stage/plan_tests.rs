@@ -604,11 +604,14 @@ const CONFIG_IDS: [&str; 3] = ["t0", "t1", "t2"];
 
 /// Where pool item `n` is. Every item is its own logical item, on Live or
 /// created on the stage; a stage's change to a Live item is a pending
-/// revision of it (`Raw::revisions`).
+/// revision of it (`Raw::revisions`). A Live item's group is its id, or, for
+/// one config import wrote before it used ids as groups, a value of its own
+/// that no item id equals ([`legacy_group`]).
 #[derive(Debug, Clone, Copy)]
 enum Place {
     Live {
         changed: i64,
+        legacy: bool,
     },
     Staged {
         staged_at: i64,
@@ -617,9 +620,15 @@ enum Place {
     Elsewhere,
 }
 
+/// The stored group of pool item `n` when it is not the item's id: never
+/// any pool item's id, as the importers refuse an id that names a group.
+fn legacy_group(n: u128) -> Uuid {
+    Uuid::from_u128(100 + n)
+}
+
 fn place() -> impl Strategy<Value = Place> {
     prop_oneof![
-        (0..20i64).prop_map(|changed| Place::Live { changed }),
+        (0..20i64, any::<bool>()).prop_map(|(changed, legacy)| Place::Live { changed, legacy }),
         (0..20i64).prop_map(|staged_at| Place::Staged { staged_at }),
         Just(Place::Elsewhere),
     ]
@@ -655,6 +664,9 @@ fn alias_row() -> impl Strategy<Value = (usize, usize, String)> {
 fn other_touch() -> impl Strategy<Value = OtherStageTouch> {
     let touch = prop_oneof![
         (0..POOL).prop_map(|n| OtherTouch::ItemGroup { group: item(n) }),
+        (0..POOL).prop_map(|n| OtherTouch::ItemGroup {
+            group: legacy_group(n)
+        }),
         (0..ALIAS_TEXTS.len(), 0..LANGUAGES.len()).prop_map(|(a, l)| OtherTouch::Alias {
             alias: ALIAS_TEXTS[a].to_string(),
             language: LANGUAGES[l].to_string(),
@@ -761,8 +773,12 @@ fn build(raw: &Raw) -> PublishSnapshot {
     for (n, place) in raw.places.iter().enumerate() {
         let id = item(n as u128);
         match *place {
-            Place::Live { changed } => {
-                snapshot.live.items.push(live_item_row(id, changed));
+            Place::Live { changed, legacy } => {
+                let mut row = live_item_row(id, changed);
+                if legacy {
+                    row.group = legacy_group(n as u128);
+                }
+                snapshot.live.items.push(row);
                 snapshot
                     .live
                     .current
@@ -871,9 +887,15 @@ fn build(raw: &Raw) -> PublishSnapshot {
     for (k, (n, base, staged_at)) in raw.revisions.iter().enumerate() {
         if seen.insert(*n) {
             let id = item(*n);
+            let group = snapshot
+                .live
+                .items
+                .iter()
+                .find(|l| l.id == id)
+                .map_or(id, |l| l.group);
             snapshot.revisions.push(PendingRevision {
                 item: id,
-                group: id,
+                group,
                 revision: Uuid::from_u128(5000 + k as u128),
                 base: base.map(rev),
                 staged_at: *staged_at,

@@ -986,8 +986,21 @@ fn publish_skip_on_a_conflicted_alias_leaves_live_alias_unchanged() {
     });
 }
 
-/// Record that `stage` deletes item `id`, at `deleted_at`.
+/// Record that `stage` deletes item `id`, at `deleted_at`, removed when the
+/// test ends whatever it did.
 async fn insert_plan_deletion(app: &common::TestApp, stage: Uuid, id: Uuid, deleted_at: i64) {
+    let pool = app.db.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query(
+            "DELETE FROM stage_deletion WHERE stage_id = $1 AND entity_type = 'item' \
+             AND entity_id = $2",
+        )
+        .bind(stage)
+        .bind(id.to_string())
+        .execute(&pool)
+        .await
+        .ok();
+    });
     sqlx::query(
         "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'item', $2, $3)",
     )
