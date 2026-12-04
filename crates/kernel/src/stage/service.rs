@@ -377,7 +377,7 @@ impl StageService {
         let removed = discard_set(&mut tx, stage_id, entity_key, &target, true).await?;
 
         for id in &removed.menu_links {
-            crate::models::MenuLink::delete_in(&mut tx, *id).await?;
+            crate::models::MenuLink::delete_any_blog_in(&mut tx, *id).await?;
         }
         sqlx::query("DELETE FROM url_alias WHERE id = ANY($1) AND stage_id = $2")
             .bind(&removed.aliases)

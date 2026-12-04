@@ -191,9 +191,14 @@ pub(crate) async fn sync_item_file_references(
     if refs.uris.is_empty() && refs.ids.is_empty() {
         return Ok(());
     }
+    // The item's own blog, not the request's: a stage published from the
+    // network host, config import and the CLI all write items of any blog.
+    // A file of another blog than the item's is skipped, as a file that does
+    // not exist is.
     sqlx::query(
-        "INSERT INTO file_reference (file_id, item_id) \
-         SELECT id, $1 FROM file_managed WHERE uri = ANY($2) OR id = ANY($3) \
+        "INSERT INTO file_reference (file_id, item_id, tenant_id) \
+         SELECT f.id, i.id, i.tenant_id FROM file_managed f JOIN item i ON i.id = $1 \
+         WHERE (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = i.tenant_id \
          ON CONFLICT DO NOTHING",
     )
     .bind(item_id)

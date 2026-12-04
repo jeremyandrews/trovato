@@ -596,6 +596,9 @@ struct ManagedFileRefs {
     filemime: String,
     filesize: i64,
     alt_text: Option<String>,
+    /// The blog the file belongs to: a file of another blog is never served,
+    /// listed or attached, and answers as a missing file does.
+    tenant_id: Uuid,
     item_ids: Vec<Uuid>,
 }
 
@@ -626,7 +629,7 @@ impl ManagedFileRefs {
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, \
+const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, \
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
@@ -2521,7 +2524,15 @@ impl ItemService {
         {
             return Ok(());
         }
-        let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
+        // A file of another blog is a file that does not exist here: it is
+        // neither refused nor attached (`sync_item_file_references` skips it),
+        // so a write answers the same whichever blog owns the file.
+        let files: Vec<ManagedFileRefs> = self
+            .managed_file_refs(&refs.uris, &refs.ids)
+            .await?
+            .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         let new: Vec<ManagedFileRefs> = files
             .into_iter()
             .filter(|f| item_id.is_none_or(|id| !f.item_ids.contains(&id)))
@@ -2561,6 +2572,11 @@ impl ItemService {
         files: &[ManagedFileRefs],
         viewer: &UserContext,
     ) -> Result<std::collections::HashSet<Uuid>> {
+        // A file of another blog is never servable, to anyone.
+        let files: Vec<&ManagedFileRefs> = files
+            .iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         if viewer.is_admin() {
             return Ok(files.iter().map(|f| f.id).collect());
         }
@@ -2660,6 +2676,7 @@ impl ItemService {
             .managed_file_refs(&[], ids)
             .await?
             .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
             .map(|f| {
                 let entry = f.entry(&public_url);
                 (
