@@ -55,9 +55,8 @@ use uuid::Uuid;
 
 use crate::assistant::RegisteredScope;
 use crate::models::SiteConfig;
-use crate::models::assistant::{
-    Conversation, PROPOSAL_PROPOSED, Proposal, TranscriptEntry, now as epoch_now,
-};
+use crate::models::assistant::{Conversation, TranscriptEntry, now as epoch_now};
+use crate::tools::proposals::{self, PROPOSED as PROPOSAL_PROPOSED};
 use crate::services::ai_provider::{AiCaller, ChatRequest, ResolvedProvider};
 use crate::services::ai_tools::{ChatCompletion, ChatMessage, ToolCall, ToolSpec};
 use crate::state::AppState;
@@ -943,24 +942,37 @@ pub fn run_turn(
                             });
                         let risk = risk_name(declared.risk);
 
-                        let proposal = Proposal {
-                            id: proposal_id,
-                            conversation_id,
-                            user_id: user.id,
-                            scope: conversation.scope.clone(),
-                            scope_id: conversation.scope_id.clone(),
-                            tool: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                            description: description.clone(),
-                            risk: risk.to_string(),
-                            status: PROPOSAL_PROPOSED.to_string(),
-                            result: None,
-                            model: model_used.clone(),
-                            created: epoch_now(),
-                            resolved: None,
-                            resolved_by: None,
+                        let effect = if risk == "high" {
+                            crate::tools::Effect::Destructive
+                        } else {
+                            crate::tools::Effect::Write
                         };
-                        if let Err(e) = Proposal::create(&db, &proposal).await {
+                        let principal = crate::tools::Principal::session(user.id);
+                        let stored = proposals::create(
+                            &db,
+                            proposals::NewProposal {
+                                id: proposal_id,
+                                tool: &call.name,
+                                input: &call.arguments,
+                                audit_input: call.arguments.clone(),
+                                principal: &principal,
+                                channel: crate::tools::Channel::Assistant,
+                                summary: &description,
+                                details: json!({
+                                    "model": model_used,
+                                    "risk": risk,
+                                    "scope": conversation.scope,
+                                    "scope_id": conversation.scope_id,
+                                }),
+                                effect,
+                                conversation: Some((
+                                    conversation_id,
+                                    conversation.scope.clone(),
+                                    conversation.scope_id.clone(),
+                                )),
+                            },
+                        ).await;
+                        if let Err(e) = stored {
                             warn!(error = %e, "failed to record a proposal");
                             for value in refuse_call(
                                 &mut entries,
@@ -1070,6 +1082,44 @@ fn summarize(content: &str) -> String {
 /// Compact JSON for a description fallback.
 fn compact(value: &Value) -> String {
     crate::services::ai_tools::truncate_on_char_boundary(&value.to_string(), 200)
+}
+
+/// Carry out an Assistant proposal's plugin tool as `user`, the person
+/// applying it. `Ok` is what happened, `Err` why it did not.
+///
+/// The tool must still exist and still be a write: a plugin that dropped or
+/// repurposed a tool since the proposal was made must not have an old proposal
+/// executed against the new meaning.
+pub async fn execute_plugin_proposal(
+    state: &AppState,
+    user: &UserContext,
+    proposal: &crate::tools::proposals::Proposal,
+) -> Result<String, String> {
+    let gone = || "This tool is no longer available.".to_string();
+    let scope_name = proposal.scope.clone().ok_or_else(gone)?;
+    let scope = state
+        .assistant_scopes()
+        .get(&scope_name)
+        .cloned()
+        .ok_or_else(gone)?;
+    scope
+        .tool(&proposal.tool)
+        .filter(|tool| tool.kind == AssistantToolKind::Write)
+        .ok_or_else(gone)?;
+    let call = AssistantToolCall::new(
+        scope_name,
+        proposal.scope_id.clone(),
+        proposal.tool.clone(),
+        proposal.input.clone(),
+        AssistantToolMode::Execute,
+        user.id.to_string(),
+    )
+    .proposal(proposal.id.to_string());
+    let result = dispatch_tool(state, user, &scope.plugin, &call).await;
+    let text = result.summary.clone().unwrap_or_else(|| {
+        crate::services::ai_tools::truncate_on_char_boundary(&result.content, 500)
+    });
+    if result.ok { Ok(text) } else { Err(text) }
 }
 
 /// The wire name of a risk level, matching the SDK's serde representation.

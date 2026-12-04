@@ -98,6 +98,49 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### MCP and API token writes now return a proposal a person applies
+
+**Affects** anyone whose agent or script writes through MCP (`item_create`,
+`item_update`, `item_delete`, `stage_publish`, `stage_discard`) or through
+`POST /api/v1/tools/{name}` with an API token. **Check first**: the
+`tool_invocation` report (`/admin/reports/tools`, channel `mcp` or `api`,
+effect `write` or `destructive`) lists what your agents write today.
+
+Before, those calls changed the site at once. Now the invoker applies one write
+policy to every surface. A `read` runs. A `write` or `destructive` call runs at
+once only for a person in a browser session (cookie plus CSRF token), or an API
+token holding the `apply` grant, which arrives with token scopes and which no
+token holds yet. Every other call, always including MCP and the AI Assistant,
+stores a proposal and changes nothing. The JSON API answers `202 Accepted` and
+MCP answers `structuredContent`, both
+`{ "proposal_id", "summary", "effect", "review_url" }`. A client that checked
+for the tool's own output shape sees this one instead; an MCP client that
+validates `structuredContent` against `outputSchema` will reject it, so branch
+on `proposal_id`.
+
+A person applies the change at `/admin/proposals` (they need `apply proposals`,
+or it is a proposal they made themselves). Applying runs the tool again as that
+person, so they need the tool's own permission and the item must still be
+there. A proposal left alone expires after seven days
+(`tools.proposal_expiry_days` in site config). An agent can ask whether its
+proposal was applied with the read tool `proposal_get`.
+
+`apply proposals` is a new permission, granted to no role by any migration; an
+administrator holds it implicitly. A new nav link, Proposals, appears under
+Reports for holders.
+
+**The Assistant's proposals moved.** `ai_proposal` rows were copied into the new
+`tool_proposal` table by migration `20261225000100`: `discarded` and `failed`
+both become `rejected`, and a failed one keeps its message as the outcome. Open
+proposals get seven days from their creation. `ai_proposal` stays in place for
+this release and nothing writes to it; a later release drops it, which a
+rollback to the previous release can therefore still read. The Assistant's
+conversation JSON (`GET /api/v1/assistant/{id}`) now lists each proposal in the
+`tool_proposal` shape (`state`, `summary`, `outcome`, `input`) instead of
+`status`, `description`, `result`, `arguments`. An Apply that a plugin refuses
+leaves the proposal open, with the reason as its outcome, instead of ending it
+as `failed`.
+
 ### MCP tools come from the kernel's tool registry: new names, strict input, structured results
 
 The ten content MCP tools are now registered kernel tools, run by the kernel's invoker,

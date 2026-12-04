@@ -36,20 +36,16 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use tower_sessions::Session;
-use trovato_sdk::types::{
-    AssistantIdKind, AssistantToolCall, AssistantToolKind, AssistantToolMode,
-};
+use trovato_sdk::types::AssistantIdKind;
 use uuid::Uuid;
 
 use crate::assistant::RegisteredScope;
 use crate::error::AppError;
-use crate::models::assistant::{
-    Conversation, PROPOSAL_APPLIED, PROPOSAL_DISCARDED, PROPOSAL_FAILED, PROPOSAL_PROPOSED,
-    Proposal, STATUS_OPEN, TranscriptEntry, now as epoch_now,
-};
+use crate::models::assistant::{Conversation, STATUS_OPEN, TranscriptEntry, now as epoch_now};
+use crate::tools::proposals::{self, DecideError, Proposal};
 use crate::routes::helpers::{get_user_context, html_escape};
 use crate::services::ai_assistant::{
-    AssistantConfig, TurnRequest, dispatch_context, dispatch_tool, run_turn, truncate_snapshot,
+    AssistantConfig, TurnRequest, dispatch_context, run_turn, truncate_snapshot,
 };
 use crate::services::ai_provider::AiOperationType;
 use crate::services::ai_token_budget::BudgetAction;
@@ -454,8 +450,15 @@ fn timeline(conversation: &Conversation, proposals: &[Proposal]) -> Vec<serde_js
                 .map(str::to_string)
                 && let Some(proposal) = proposals.iter().find(|p| p.id.to_string() == id)
             {
-                object.insert("status".to_string(), serde_json::json!(proposal.status));
-                object.insert("result".to_string(), serde_json::json!(proposal.result));
+                // The words the card has always used: a rejected proposal reads
+                // as discarded.
+                let status = if proposal.state == proposals::REJECTED {
+                    "discarded"
+                } else {
+                    proposal.state.as_str()
+                };
+                object.insert("status".to_string(), serde_json::json!(status));
+                object.insert("result".to_string(), serde_json::json!(proposal.outcome));
             }
             value
         })
@@ -527,7 +530,7 @@ async fn render_conversation(
     conversation: &Conversation,
     config: &AssistantConfig,
 ) -> Response {
-    let proposals = Proposal::for_conversation(state.db(), conversation.id)
+    let proposals = proposals::for_conversation(state.db(), conversation.id)
         .await
         .unwrap_or_default();
     // The token the page's script sends in the X-CSRF-Token header.
@@ -619,7 +622,7 @@ async fn conversation_json(
         Err(response) => return response,
     };
     let config = state.ai_assistant().load_config().await.unwrap_or_default();
-    let proposals = Proposal::for_conversation(state.db(), conversation.id)
+    let proposals = proposals::for_conversation(state.db(), conversation.id)
         .await
         .unwrap_or_default();
     let read_only = read_only_reason(&conversation, &config);
@@ -1035,9 +1038,9 @@ async fn run_resolve(
         Err(response) => return response,
     };
 
-    let proposal = match Proposal::find_by_id(state.db(), proposal_id).await {
+    let proposal = match proposals::find(state.db(), proposal_id).await {
         Ok(Some(proposal))
-            if proposal.conversation_id == conversation_id && proposal.user_id == user.id =>
+            if proposal.conversation_id == Some(conversation_id) && proposal.user_id == user.id =>
         {
             proposal
         }
@@ -1047,42 +1050,39 @@ async fn run_resolve(
         Err(e) => return AppError::internal_ctx(e, "load proposal").into_response(),
     };
 
-    if proposal.status != PROPOSAL_PROPOSED {
-        return AppError::conflict(format!("This proposal was already {}.", proposal.status))
-            .into_response();
-    }
-
-    let Some(scope) = state.assistant_scopes().get(&conversation.scope).cloned() else {
-        return AppError::not_found("Assistant scope").into_response();
-    };
-
-    let (status, result_text, note) = if apply {
-        execute_proposal(&state, &user, &scope, &conversation, &proposal).await
+    // Applying runs the invoker's apply as this person; the claim inside it
+    // is the concurrency control, so a second apply is told so rather than
+    // executing twice. Clicking Apply on the card is the confirmation a
+    // high risk proposal needs.
+    let outcome = if apply {
+        proposals::apply(&state, user.id, proposal.id, true)
+            .await
+            .map(|done| (done.proposal.outcome.clone().unwrap_or_default(), true))
     } else {
-        (
-            PROPOSAL_DISCARDED.to_string(),
-            None,
-            format!("Discarded: {}", proposal.description),
-        )
+        proposals::reject(&state, user.id, proposal.id, crate::tools::Channel::Assistant)
+            .await
+            .map(|_| (String::new(), false))
     };
-
-    // The predicate inside `resolve` is the concurrency control: a second apply
-    // finds the row already moved and is told so rather than executing twice.
-    match Proposal::resolve(
-        state.db(),
-        proposal.id,
-        &status,
-        result_text.as_deref(),
-        user.id,
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
+    let note = match outcome {
+        Ok((result, true)) => format!("Applied: {}. {result}", proposal.summary),
+        Ok((_, false)) => format!("Discarded: {}", proposal.summary),
+        Err(DecideError::Refused(message)) => format!("Failed: {}. {message}", proposal.summary),
+        Err(DecideError::Closed(state)) => {
+            return AppError::conflict(format!("This proposal was already {state}."))
+                .into_response();
+        }
+        Err(DecideError::Busy) => {
             return AppError::conflict("This proposal was already resolved.").into_response();
         }
-        Err(e) => return AppError::internal_ctx(e, "resolve proposal").into_response(),
-    }
+        Err(DecideError::NotFound) => return AppError::not_found("Proposal").into_response(),
+        Err(DecideError::ConfirmRequired | DecideError::Internal) => {
+            return AppError::internal_ctx(
+                anyhow::anyhow!("proposal decision failed"),
+                "resolve proposal",
+            )
+            .into_response();
+        }
+    };
 
     let mut entries = conversation.entries();
     entries.push(TranscriptEntry::Note {
@@ -1102,7 +1102,7 @@ async fn run_resolve(
     }
 
     if wants_json(headers) {
-        let refreshed = Proposal::find_by_id(state.db(), proposal.id)
+        let refreshed = proposals::find(state.db(), proposal.id)
             .await
             .ok()
             .flatten();
@@ -1113,63 +1113,6 @@ async fn run_resolve(
         .into_response();
     }
     Redirect::to(&back_to(&conversation)).into_response()
-}
-
-/// Carry a proposal out, and say what to record.
-///
-/// This is the **only** `Execute` dispatch of a write tool anywhere in the
-/// kernel. A model cannot reach it; a person clicking Apply is what does.
-async fn execute_proposal(
-    state: &AppState,
-    user: &UserContext,
-    scope: &RegisteredScope,
-    conversation: &Conversation,
-    proposal: &Proposal,
-) -> (String, Option<String>, String) {
-    // The tool must still exist and must still be a write: a plugin that dropped
-    // or repurposed a tool since the proposal was made must not have an old
-    // proposal executed against the new meaning.
-    let declared = scope.tool(&proposal.tool);
-    let Some(declared) = declared.filter(|tool| tool.kind == AssistantToolKind::Write) else {
-        let message = "This tool is no longer available.".to_string();
-        return (
-            PROPOSAL_FAILED.to_string(),
-            Some(message.clone()),
-            format!("Failed: {}. {message}", proposal.description),
-        );
-    };
-    let _ = declared;
-
-    let call = AssistantToolCall::new(
-        conversation.scope.clone(),
-        conversation.scope_id.clone(),
-        proposal.tool.clone(),
-        proposal.arguments.clone(),
-        AssistantToolMode::Execute,
-        user.id.to_string(),
-    )
-    .proposal(proposal.id.to_string());
-
-    let result = dispatch_tool(state, user, &scope.plugin, &call).await;
-    if result.ok {
-        let summary = result.summary.clone().unwrap_or_else(|| {
-            crate::services::ai_tools::truncate_on_char_boundary(&result.content, 500)
-        });
-        (
-            PROPOSAL_APPLIED.to_string(),
-            Some(summary.clone()),
-            format!("Applied: {}. {summary}", proposal.description),
-        )
-    } else {
-        let message = result.summary.clone().unwrap_or_else(|| {
-            crate::services::ai_tools::truncate_on_char_boundary(&result.content, 500)
-        });
-        (
-            PROPOSAL_FAILED.to_string(),
-            Some(message.clone()),
-            format!("Failed: {}. {message}", proposal.description),
-        )
-    }
 }
 
 // =============================================================================
@@ -1219,7 +1162,7 @@ async fn run_reset(
 
     // A proposal whose conversation is gone can never be applied, so leaving it
     // `proposed` would be a lie the page would keep showing.
-    if let Err(e) = Proposal::discard_open(state.db(), conversation.id, user.id).await {
+    if let Err(e) = proposals::discard_open(state.db(), conversation.id, user.id).await {
         tracing::warn!(error = %e, "failed to discard open proposals on reset");
     }
     if conversation.is_open()

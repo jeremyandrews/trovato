@@ -23,10 +23,7 @@ pub mod user_mail_preference;
 pub mod webauthn_credential;
 pub mod workflow;
 
-pub use assistant::{
-    Conversation, PROPOSAL_APPLIED, PROPOSAL_DISCARDED, PROPOSAL_FAILED, PROPOSAL_PROPOSED,
-    Proposal, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry,
-};
+pub use assistant::{Conversation, STATUS_CLOSED, STATUS_OPEN, TranscriptEntry};
 pub use category::{
     Category, CreateCategory, CreateTag, Tag, TagHierarchy, TagTreeNode, TagWithDepth,
     UpdateCategory, UpdateTag,

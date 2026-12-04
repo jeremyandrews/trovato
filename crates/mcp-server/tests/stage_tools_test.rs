@@ -112,14 +112,28 @@ fn stage_tools_review_and_publish_for_a_publisher() {
         let review: serde_json::Value = serde_json::from_str(&text_of(&reviewed)).unwrap();
         let fingerprint = review["fingerprint"].as_str().unwrap().to_string();
 
-        let published = server
+        // Over MCP a publish is a proposal; the person applies it.
+        let receipt = server
             .call_named(
                 "stage_publish",
                 json!({"stage": stage.machine_name, "fingerprint": fingerprint}),
             )
             .await
-            .expect("publish");
-        let outcome: serde_json::Value = serde_json::from_str(&text_of(&published)).unwrap();
+            .expect("publish is accepted as a proposal")
+            .structured_content
+            .expect("a receipt");
+        let id: Uuid = receipt["proposal_id"].as_str().expect("proposal_id").parse().unwrap();
+        assert_eq!(receipt["effect"], "write", "{receipt}");
+        let applied = trovato_kernel::tools::proposals::apply(&ctx.state, ctx.admin_user.id, id, true)
+            .await
+            .expect("the person applies the publish");
+        let outcome: serde_json::Value =
+            serde_json::from_str(&applied.proposal.outcome.unwrap_or_default()).unwrap();
+        sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
+            .bind(id)
+            .execute(ctx.state.db())
+            .await
+            .ok();
         assert_eq!(outcome["result"]["success"], true, "{outcome}");
 
         sqlx::query("DELETE FROM stage_publish WHERE stage_id = $1")
@@ -138,15 +152,20 @@ fn a_stale_publish_carries_the_fresh_review() {
     run_test(async {
         let ctx = shared_app().await;
         let stage = scratch_stage(ctx).await;
-        let server = ctx.mcp_server();
 
-        let err = server
-            .call_named(
-                "stage_publish",
-                json!({"stage": stage.machine_name, "fingerprint": "0".repeat(64)}),
-            )
-            .await
-            .expect_err("a stale fingerprint is refused");
+        // A person at a browser runs the publish at once (over MCP it would be a
+        // proposal), so the conflict reaches the caller with the fresh review.
+        let err = trovato_kernel::tools::invoke(
+            &ctx.state,
+            &trovato_kernel::tools::Principal::session(ctx.admin_user.id),
+            trovato_kernel::tools::Channel::Form,
+            "stage_publish",
+            json!({"stage": stage.machine_name, "fingerprint": "0".repeat(64)}),
+            trovato_kernel::tools::Mode::Execute,
+        )
+        .await
+        .expect_err("a stale fingerprint is refused");
+        let err = trovato_mcp::server::to_mcp_error(&err);
         let data = err.data.expect("the error carries the fresh review");
         assert_eq!(data["stage_id"], json!(stage.id), "{data}");
         assert!(data["fingerprint"].as_str().is_some_and(|f| f.len() == 64));

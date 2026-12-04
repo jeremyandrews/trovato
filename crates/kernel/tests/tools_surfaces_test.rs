@@ -30,6 +30,10 @@ async fn token_for(app: &TestApp, user_id: Uuid) -> (Uuid, String) {
             .bind(user_id)
             .execute(&pool)
             .await;
+        let _ = sqlx::query("DELETE FROM tool_proposal WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
     });
     (token.id, raw)
 }
@@ -196,7 +200,7 @@ fn every_api_call_leaves_one_audit_row() {
             "tools audit probe"
         );
 
-        // A write and a delete are recorded too.
+        // A write and a delete are recorded too: a token's are proposals.
         let (status, created) = call(
             app,
             "POST",
@@ -205,8 +209,9 @@ fn every_api_call_leaves_one_audit_row() {
             Some(serde_json::json!({"content_type": "page", "title": "tools audit page"})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{created}");
-        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+        assert!(created["proposal_id"].is_string(), "{created}");
+        let id = session_item(app, user, "tools audit victim").await;
         let (status, body) = call(
             app,
             "POST",
@@ -215,10 +220,37 @@ fn every_api_call_leaves_one_audit_row() {
             Some(serde_json::json!({"id": id})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let effects: Vec<String> = rows_effects(app, user).await;
-        assert_eq!(effects, ["read", "write", "destructive"]);
+        // The read, the create proposal, the person's own create, the delete proposal.
+        assert_eq!(effects, ["read", "write", "write", "destructive"]);
     });
+}
+
+/// An item made as the person at a browser (a session runs writes), deleted
+/// again when the test ends.
+async fn session_item(app: &TestApp, user: Uuid, title: &str) -> String {
+    let created = trovato_kernel::tools::invoke(
+        &app.state,
+        &Principal::session(user),
+        Channel::Form,
+        "item_create",
+        serde_json::json!({"content_type": "page", "title": title, "fields": {}}),
+        Mode::Execute,
+    )
+    .await
+    .expect("a person at a browser creates the item")
+    .into_value();
+    let id = created["id"].as_str().unwrap().to_string();
+    let pool = app.db.clone();
+    let uuid: Uuid = id.parse().unwrap();
+    common::defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(uuid)
+            .execute(&pool)
+            .await;
+    });
+    id
 }
 
 async fn rows_effects(app: &TestApp, user: Uuid) -> Vec<String> {
@@ -336,16 +368,7 @@ fn an_unknown_tool_and_a_preview_are_recorded_and_told_apart() {
         assert_eq!(rows[0].get::<String, _>("outcome"), "not_found");
 
         // A preview of a delete changes nothing and is recorded as a preview.
-        let (status, created) = call(
-            app,
-            "POST",
-            "/api/v1/tools/item_create",
-            &raw,
-            Some(serde_json::json!({"content_type": "page", "title": "tools preview page"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{created}");
-        let id = created["id"].as_str().unwrap().to_string();
+        let id = session_item(app, user, "tools preview page").await;
         let (status, preview) = call(
             app,
             "POST",
@@ -363,7 +386,7 @@ fn an_unknown_tool_and_a_preview_are_recorded_and_told_apart() {
             Some(serde_json::json!({"id": id})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::ACCEPTED, "a token's delete is a proposal");
         let outcomes: Vec<String> = sqlx::query_scalar(
             "SELECT outcome FROM tool_invocation WHERE user_id = $1 AND tool = 'item_delete' \
              ORDER BY created, id",
@@ -372,6 +395,6 @@ fn an_unknown_tool_and_a_preview_are_recorded_and_told_apart() {
         .fetch_all(&app.db)
         .await
         .unwrap();
-        assert_eq!(outcomes, ["preview", "ok"]);
+        assert_eq!(outcomes, ["preview", "proposal"]);
     });
 }

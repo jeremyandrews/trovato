@@ -1,0 +1,54 @@
+{% extends "page--admin.html" %}
+{% import "admin/macros/list.html" as list %}
+
+{#- The proposals the viewer may review (routes::admin_proposals). `list` is
+    its filter and page (routes::admin_list): the requester text filter and
+    the state, tool and channel selects, newest first. -#}
+
+{% block page_title %}{{ t(s="Proposals") }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+</div>
+
+{% if entries %}
+<div class="admin-card">
+    {{ list::count(list=list) }}
+    <div class="table-scroll" role="region" aria-labelledby="proposals-caption" tabindex="0">
+        <table class="table table--stack">
+            <caption id="proposals-caption">{{ t(s="Proposals") }}</caption>
+            <thead>
+                <tr>
+                    <th scope="col">{{ t(s="Proposed") }}</th>
+                    <th scope="col">{{ t(s="What it would do") }}</th>
+                    <th scope="col">{{ t(s="Tool") }}</th>
+                    <th scope="col">{{ t(s="Requester") }}</th>
+                    <th scope="col">{{ t(s="Channel") }}</th>
+                    <th scope="col">{{ t(s="Risk") }}</th>
+                    <th scope="col">{{ t(s="State") }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for entry in entries %}
+                <tr id="row-{{ entry.id }}">
+                    <th scope="row">{{ admin_time(ts=entry.created, seconds=true) }}</th>
+                    <td><a href="/admin/proposals/{{ entry.id }}">{{ entry.summary }}</a></td>
+                    <td>{{ entry.tool }}</td>
+                    <td>{{ entry.requester }}</td>
+                    <td>{{ entry.channel }}</td>
+                    <td>{{ t(s=entry.risk) }}</td>
+                    <td>{{ t(s=entry.state) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {{ list::pager(list=list, action="/admin/proposals", label=t(s="Pages of proposals")) }}
+</div>
+{% elif list.filtered %}
+{{ list::empty(message=t(s="No proposal matches this filter."), add_url="/admin/proposals", add_label=t(s="Clear filter")) }}
+{% else %}
+{{ list::empty(message=t(s="Nothing is waiting for a person to apply.")) }}
+{% endif %}
+{% endblock content %}

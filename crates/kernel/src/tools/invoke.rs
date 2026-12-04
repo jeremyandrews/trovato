@@ -16,6 +16,7 @@ use super::audit;
 use super::definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 use super::error::ToolError;
 use super::principal::{Channel, Mode, Principal};
+use super::proposals::{self, Receipt};
 use super::registry::{Registry, registry};
 use crate::state::AppState;
 use crate::tap::UserContext;
@@ -27,6 +28,8 @@ pub enum Invoked {
     Output(Value),
     /// [`Mode::Describe`]: what it would do.
     Description(Description),
+    /// The write policy stored a proposal a person applies instead.
+    Proposal(Receipt),
 }
 
 impl Invoked {
@@ -37,6 +40,7 @@ impl Invoked {
             Self::Description(description) => {
                 serde_json::to_value(description).unwrap_or(Value::Null)
             }
+            Self::Proposal(receipt) => serde_json::to_value(receipt).unwrap_or(Value::Null),
         }
     }
 }
@@ -75,6 +79,65 @@ pub async fn invoke_in(
     input: Value,
     mode: Mode,
 ) -> Result<Invoked, ToolError> {
+    invoke_in_origin(
+        registry,
+        state,
+        principal,
+        channel,
+        name,
+        input,
+        mode,
+        Origin::Call,
+    )
+    .await
+}
+
+/// Where a call comes from: a caller's own request, or a person applying a
+/// stored proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// A caller's own request: the write policy decides.
+    Call,
+    /// A person applying proposal `id` from the review page: their being
+    /// there answers the write policy.
+    Apply(uuid::Uuid),
+}
+
+/// [`invoke`] for the proposals module.
+pub(super) async fn invoke_origin(
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: Value,
+    mode: Mode,
+    origin: Origin,
+) -> Result<Invoked, ToolError> {
+    invoke_in_origin(
+        registry(),
+        state,
+        principal,
+        channel,
+        name,
+        input,
+        mode,
+        origin,
+    )
+    .await
+}
+
+// The one entry every public form delegates to.
+#[allow(clippy::too_many_arguments)]
+async fn invoke_in_origin(
+    registry: &Registry,
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: Value,
+    mode: Mode,
+    origin: Origin,
+) -> Result<Invoked, ToolError> {
     let span = tracing::info_span!(
         "tool.invoke",
         tool = name,
@@ -84,7 +147,9 @@ pub async fn invoke_in(
     );
     let recorded = span.clone();
     let started = Instant::now();
-    let result = run(registry, state, principal, channel, name, &input, mode)
+    let result = run(
+        registry, state, principal, channel, name, &input, mode, origin,
+    )
         .instrument(span)
         .await;
     let outcome = match &result {
@@ -99,6 +164,16 @@ pub async fn invoke_in(
     };
     let preview = matches!(&result, Ok((_, Invoked::Description(_))));
     let outcome = if preview { "preview" } else { outcome };
+    let proposal_id = match (&result, origin) {
+        (Ok((_, Invoked::Proposal(receipt))), _) => Some(receipt.proposal_id),
+        (_, Origin::Apply(id)) => Some(id),
+        _ => None,
+    };
+    let outcome = if matches!(&result, Ok((_, Invoked::Proposal(_)))) {
+        "proposal"
+    } else {
+        outcome
+    };
     let result = result.map(|(_, invoked)| invoked).map_err(|(_, e)| e);
     let tool = tool_seen;
     let denied = result.as_ref().err().is_some_and(ToolError::is_denial);
@@ -106,6 +181,9 @@ pub async fn invoke_in(
     let interactive = principal.credential == super::principal::Credential::Session
         && matches!(channel, Channel::Api | Channel::Form);
     let skip = tool.is_some_and(|t| t.effect() == Effect::Read) && interactive && !denied;
+    // A stored proposal wrote its own row (`proposals::create`), which the
+    // Assistant shares.
+    let skip = skip || matches!(&result, Ok(Invoked::Proposal(_)));
     if !skip {
         let record = audit::Record {
             tool: tool.map_or_else(|| name.chars().take(64).collect(), |t| t.name().to_string()),
@@ -121,7 +199,7 @@ pub async fn invoke_in(
                 |t| audit::redact(t.input_schema_ref(), &input),
             ),
             outcome: outcome.to_string(),
-            proposal_id: None,
+            proposal_id,
             duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
         };
         if let Err(e) = audit::write(state.db(), record).await {
@@ -141,6 +219,7 @@ async fn run<'r>(
     name: &str,
     input: &Value,
     mode: Mode,
+    origin: Origin,
 ) -> Result<(&'r Tool, Invoked), Failed<'r>> {
     // 1. Find the tool.
     let Some(tool) = registry.get(name) else {
@@ -186,11 +265,20 @@ async fn run<'r>(
         return Err(fail(tool, error));
     }
 
-    // 8. Apply the write policy.
-    if mode == Mode::Execute
-        && let Err(error) = write_policy(tool, principal, channel)
+    // 8. Apply the write policy: a read runs; a write or destructive call runs
+    // for a person at a browser (or a token with the apply grant) and is a
+    // proposal for everyone else. Applying a stored proposal is the person.
+    let proposes = mode == Mode::Execute
+        && tool.effect() != Effect::Read
+        && match origin {
+            Origin::Call => !proposals::runs_directly(principal, channel),
+            Origin::Apply(_) => false,
+        };
+    if let Origin::Apply(_) = origin
+        && (principal.credential != super::principal::Credential::Session
+            || channel != Channel::Form)
     {
-        return Err(fail(tool, error));
+        return Err(fail(tool, ToolError::ProposalRequired));
     }
 
     let ctx = ToolContext {
@@ -200,7 +288,10 @@ async fn run<'r>(
         channel,
     };
 
-    // 9. Run the handler.
+    // 9. Run the handler, or store the proposal.
+    if proposes {
+        return propose(tool, ctx, input).await.map_err(|e| fail(tool, e));
+    }
     match mode {
         Mode::Describe => {
             if !tool.has_describe() {
@@ -255,7 +346,7 @@ fn validate_input(tool: &Tool, input: &Value) -> Result<(), ToolError> {
 }
 
 /// The caller's account and permissions, loaded for this call.
-async fn resolve_user(state: &AppState, principal: &Principal) -> Result<UserContext, ToolError> {
+pub(super) async fn resolve_user(state: &AppState, principal: &Principal) -> Result<UserContext, ToolError> {
     let Some(user_id) = principal.user_id else {
         return Ok(UserContext::anonymous());
     };
@@ -284,9 +375,34 @@ fn credential_grant(
     Ok(())
 }
 
-/// The write policy (B419b). Until then every call executes.
-fn write_policy(_tool: &Tool, _principal: &Principal, _channel: Channel) -> Result<(), ToolError> {
-    Ok(())
+/// Store the call as a proposal: say what it would do, change nothing.
+async fn propose<'r>(
+    tool: &'r Tool,
+    ctx: ToolContext,
+    input: &Value,
+) -> Result<(&'r Tool, Invoked), ToolError> {
+    let state = ctx.state.clone();
+    let principal = ctx.principal.clone();
+    let channel = ctx.channel;
+    let description = tool.call_describe(ctx, input.clone()).await?;
+    let receipt = proposals::create(
+        state.db(),
+        proposals::NewProposal {
+            id: uuid::Uuid::now_v7(),
+            tool: tool.name(),
+            input,
+            audit_input: audit::redact(tool.input_schema_ref(), input),
+            principal: &principal,
+            channel,
+            summary: &description.summary,
+            details: description.details,
+            effect: tool.effect(),
+            conversation: None,
+        },
+    )
+    .await
+    .map_err(ToolError::internal)?;
+    Ok((tool, Invoked::Proposal(receipt)))
 }
 
 async fn rate_limit(state: &AppState, tool: &Tool, principal: &Principal) -> Result<(), ToolError> {

@@ -1016,7 +1016,7 @@ fn a_write_tool_proposes_and_changes_nothing() {
         );
 
         let proposals: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT status, description, tool FROM ai_proposal WHERE conversation_id = $1",
+            "SELECT state, summary, tool FROM tool_proposal WHERE conversation_id = $1",
         )
         .bind(conversation)
         .fetch_all(&app.db)
@@ -1064,7 +1064,7 @@ fn applying_a_proposal_is_what_makes_the_change() {
         send_message(app, &admin, conversation, "make it teal").await;
 
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -1084,7 +1084,7 @@ fn applying_a_proposal_is_what_makes_the_change() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_json(response).await;
-        assert_eq!(body["proposal"]["status"], "applied");
+        assert_eq!(body["proposal"]["state"], "applied");
 
         assert_eq!(widget_color(app).await.as_deref(), Some("teal"));
 
@@ -1136,7 +1136,7 @@ fn the_no_javascript_paths_redirect_and_discard_executes_nothing() {
         send_message(app, &admin, conversation, "make it crimson").await;
 
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -1167,12 +1167,12 @@ fn the_no_javascript_paths_redirect_and_discard_executes_nothing() {
             Some(format!("/ai/assistant/{SCOPE}/{}", widget_id("w-form")).as_str())
         );
 
-        let status: String = sqlx::query_scalar("SELECT status FROM ai_proposal WHERE id = $1")
+        let status: String = sqlx::query_scalar("SELECT state FROM tool_proposal WHERE id = $1")
             .bind(proposal)
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(status, "discarded");
+        assert_eq!(status, "rejected");
         assert_eq!(widget_color(app).await, None, "discard executes nothing");
     });
 }
@@ -1192,7 +1192,7 @@ fn somebody_elses_proposal_is_a_404() {
         let conversation = open_conversation(app, &owner, "w-owner").await;
         send_message(app, &owner, conversation, "make it amber").await;
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -1412,12 +1412,12 @@ fn starting_over_closes_the_old_conversation_and_takes_a_fresh_snapshot() {
         // A proposal whose conversation is gone can never be applied, so it must
         // not be left saying it is waiting.
         let proposal_status: String =
-            sqlx::query_scalar("SELECT status FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT state FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(proposal_status, "discarded");
+        assert_eq!(proposal_status, "rejected");
     });
 }
 
@@ -1715,7 +1715,7 @@ fn the_whole_happy_path_works_in_the_anthropic_shape_too() {
         // And the proposal is a proposal, whatever the protocol.
         assert_eq!(widget_color(app).await, None);
         let status: String =
-            sqlx::query_scalar("SELECT status FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT state FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -2368,7 +2368,7 @@ fn every_post_returns_a_fresh_token_that_the_next_post_can_use() {
         body_string(response).await;
 
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -2410,7 +2410,7 @@ fn every_post_returns_a_fresh_token_that_the_next_post_can_use() {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .expect("the apply response must carry a fresh X-CSRF-Token too");
-        assert_eq!(body_json(response).await["proposal"]["status"], "applied");
+        assert_eq!(body_json(response).await["proposal"]["state"], "applied");
         assert_eq!(widget_color(app).await.as_deref(), Some("teal"));
 
         // And that one carries the next message.

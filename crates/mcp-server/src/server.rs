@@ -198,6 +198,12 @@ impl TrovatoMcpServer {
         .map_err(|e| to_mcp_error(&e))?;
         match invoked {
             Invoked::Output(value) => Ok(CallToolResult::structured(value)),
+            // A proposal, not the tool's output: a person applies it at the
+            // receipt's `review_url`, and `proposal_get` tells how it ended.
+            Invoked::Proposal(receipt) => Ok(CallToolResult::structured(
+                serde_json::to_value(receipt)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+            )),
             Invoked::Description(_) => {
                 Err(McpError::internal_error("internal error".to_string(), None))
             }
