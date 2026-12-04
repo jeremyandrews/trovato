@@ -58,8 +58,10 @@ created_column = "created"
 changed_column = "changed"
 
 # A record type over a table that holds more than it declares: `secret_column`
-# and the `secret_key` of the `fields` document are the plugin's private state.
-# A gather over `leak_record` returns `shown` and `note` and never the rest.
+# and the `secret_key` of the `fields` document (at its top level and inside
+# `nest`) are the plugin's private state. A gather over `leak_record` returns
+# `shown`, `note`, `deep` and, to a viewer holding "view secret_notes",
+# `guarded`, and never the rest.
 [[record_types]]
 name = "leak_record"
 table = "record_leak"
@@ -71,6 +73,8 @@ changed_column = "changed"
 [record_types.fields]
 shown = "shown"
 note = "fields.note"
+deep = "fields.nest.inner"
+guarded = "fields.guarded"
 
 # Declared capabilities (WASM-1, deny-unless-declared). tap_field_access reads
 # its rules from the `variables` host function (falling back to baked-in

@@ -200,6 +200,10 @@ struct RecordContext {
     listed_keys: Vec<(String, String)>,
 }
 
+/// How many `(record type, field)` pairs [`GatherService`] remembers having
+/// warned about (see `warn_undeclared_once`).
+const UNDECLARED_WARNED_CAP: usize = 1024;
+
 /// The statement timeout a plugin's definition runs under: the raw path's
 /// (`host::db`), not the 10 seconds a site's gather gets.
 const PLUGIN_STATEMENT_TIMEOUT: &str = "5s";
@@ -2315,7 +2319,7 @@ impl GatherService {
                 field.field_name = target.to_string();
             }
             if let Some(logical) = logical {
-                listed_keys.push((logical, field.result_key().to_string()));
+                listed_keys.push((logical, result_column_name(field.result_key()).to_string()));
             }
         }
 
@@ -2334,11 +2338,27 @@ impl GatherService {
 
     /// Log, once per process, that a gather over `record_type` named `field`,
     /// which the record type does not declare, and that it was dropped.
+    ///
+    /// At most [`UNDECLARED_WARNED_CAP`] pairs are remembered: a definition
+    /// handed to gather directly (a plugin's `query` call) can name any field,
+    /// so past the cap a drop is logged at debug level instead of being kept.
     fn warn_undeclared_once(&self, record_type: &str, field: &str) {
-        let first = self
-            .undeclared_warned
-            .lock()
-            .insert((record_type.to_string(), field.to_string()));
+        let first = {
+            let mut warned = self.undeclared_warned.lock();
+            let key = (record_type.to_string(), field.to_string());
+            if warned.contains(&key) {
+                false
+            } else if warned.len() < UNDECLARED_WARNED_CAP {
+                warned.insert(key)
+            } else {
+                tracing::debug!(
+                    record_type,
+                    field,
+                    "a gather names a field its record type does not declare; the field is dropped"
+                );
+                false
+            }
+        };
         if first {
             tracing::warn!(
                 record_type,
@@ -4118,6 +4138,7 @@ fn drop_undeclared_record_fields(
         .iter()
         .map(|r| r.name.clone())
         .collect();
+    let listed = !definition.fields.is_empty();
     let mut dropped = Vec::new();
     definition.fields.retain_mut(|field| {
         if field
@@ -4134,7 +4155,32 @@ fn drop_undeclared_record_fields(
         }
         keep
     });
+    // An empty list means every declared field, so a gather that listed only
+    // undeclared ones would widen to all of them. It keeps the record's id,
+    // the least a row of it can carry.
+    if listed && definition.fields.is_empty() {
+        definition.fields.push(super::types::QueryField {
+            field_name: "id".to_string(),
+            table_alias: None,
+            label: None,
+        });
+    }
     dropped
+}
+
+/// The name PostgreSQL gives a result column aliased `name`: identifiers
+/// longer than 63 bytes are cut to 63, at a character boundary. A row from
+/// `row_to_json` carries this key, so a listed field is looked for under it.
+fn result_column_name(name: &str) -> &str {
+    const MAX_IDENTIFIER_BYTES: usize = 63;
+    if name.len() <= MAX_IDENTIFIER_BYTES {
+        return name;
+    }
+    let mut end = MAX_IDENTIFIER_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
 }
 
 /// The SELECT list (over a page aliased `t`) that keeps only what `def`
@@ -4553,6 +4599,44 @@ mod tests {
         let sql = record_projection(&record_def(&pairs));
         assert_eq!(sql.matches("jsonb_build_object(").count(), 2, "{sql}");
         assert!(sql.contains(") || jsonb_build_object("), "{sql}");
+    }
+
+    #[test]
+    fn result_column_name_cuts_at_63_bytes_on_a_character_boundary() {
+        assert_eq!(result_column_name("short"), "short");
+        let ascii = "a".repeat(70);
+        assert_eq!(result_column_name(&ascii), &ascii[..63]);
+        // 31 two-byte characters fill 62 bytes; the 32nd would end at 64.
+        let wide = "é".repeat(40);
+        assert_eq!(result_column_name(&wide).len(), 62);
+    }
+
+    #[test]
+    fn dropping_every_listed_field_keeps_the_id_rather_than_widening() {
+        let def = record_def(&[("mac", "mac_address")]);
+        let mut definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item",
+            "record_type": "device",
+            "fields": [{ "field_name": "secret_column" }],
+        }))
+        .unwrap();
+        let dropped = drop_undeclared_record_fields(&mut definition, &def);
+        assert_eq!(dropped, vec!["secret_column".to_string()]);
+        let names: Vec<&str> = definition
+            .fields
+            .iter()
+            .map(|f| f.field_name.as_str())
+            .collect();
+        assert_eq!(names, vec!["id"]);
+
+        // An empty list stays empty: it already means every declared field.
+        let mut definition: QueryDefinition = serde_json::from_value(serde_json::json!({
+            "base_table": "item",
+            "record_type": "device",
+        }))
+        .unwrap();
+        assert!(drop_undeclared_record_fields(&mut definition, &def).is_empty());
+        assert!(definition.fields.is_empty());
     }
 
     #[test]

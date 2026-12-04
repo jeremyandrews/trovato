@@ -2,20 +2,24 @@
 //! A gather over a lightweight record type returns only what the record type
 //! declares.
 //!
-//! The reference plugin's `leak_record` maps two fields, `shown` (a column) and
-//! `note` (a key of the `fields` document), over `record_leak`. The table also
-//! holds `secret_column`, and the document holds `secret_key`, which the record
-//! type does not declare. A page used to be `row_to_json` of whatever the query
+//! The reference plugin's `leak_record` maps `shown` (a column), `note` and
+//! `guarded` (keys of the `fields` document) and `deep` (`fields.nest.inner`)
+//! over `record_leak`. The table also holds `secret_column`, and the document
+//! holds `secret_key` at its top level and inside `nest`, which the record type
+//! does not declare. The plugin denies `guarded` to a viewer without
+//! "view secret_notes". A page used to be `row_to_json` of whatever the query
 //! selected, and field access only ever removed a *declared* field the viewer
 //! was denied, so a gather with an empty `fields` list returned every column of
 //! the table: the plugin's private state, through the execute API, to anyone
 //! allowed to run the gather.
 //!
-//! Each test runs two gathers, one with an empty `fields` list and one listing
-//! the declared field, through the gather service and through
-//! `/api/v1/query/{id}/execute`, as an anonymous visitor, a signed in user and
-//! (through the service) an administrator, and asserts the undeclared column
-//! and its value never appear.
+//! The gathers that run (an empty `fields` list, the declared field listed, a
+//! stored gather naming undeclared fields, an alias naming the record's table,
+//! a denied field under a long label) go through the gather service as an
+//! anonymous visitor, a signed in user and an administrator, and most also
+//! through `/api/v1/query/{id}/execute`; none may return the undeclared column,
+//! key or value. The rest check that saving and importing refuse a gather
+//! naming an undeclared field.
 //!
 //! `trovato_record_ref` is `default_enabled = false` and `AppState` loads only
 //! enabled plugins, so this file installs it and builds its own `TestApp`, as
@@ -107,7 +111,9 @@ async fn seed(app: &'static TestApp) -> Uuid {
     sqlx::query(
         "INSERT INTO record_leak (id, title, shown, secret_column, fields, created, changed) \
          VALUES ($1, 'Projection Row', 'visible', $2, \
-                 jsonb_build_object('note', 'noted', $3::text, $2::text), \
+                 jsonb_build_object('note', 'noted', 'guarded', 'guarded-value', \
+                     'nest', jsonb_build_object('inner', 'deep-value', $3::text, $2::text), \
+                     $3::text, $2::text), \
                  1700000000, 1700000000)",
     )
     .bind(id)
@@ -275,9 +281,20 @@ fn an_empty_fields_record_gather_returns_only_declared_fields() {
                 "the declared document key stays: {row}"
             );
             assert_eq!(
+                row.pointer("/fields/nest/inner").and_then(|v| v.as_str()),
+                Some("deep-value"),
+                "the declared nested path stays, its undeclared sibling goes: {row}"
+            );
+            assert_eq!(
                 row.get("title").and_then(|v| v.as_str()),
                 Some("Projection Row")
             );
+            let guarded = row.pointer("/fields/guarded").and_then(|v| v.as_str());
+            if who == "administrator" {
+                assert_eq!(guarded, Some("guarded-value"), "{row}");
+            } else {
+                assert_eq!(guarded, None, "a denied field is removed: {row}");
+            }
         }
 
         let body = execute(app, &query.query_id, "").await;
@@ -578,5 +595,93 @@ fn a_stored_record_gather_naming_an_undeclared_field_runs_without_it() {
         let body = execute(app, &query_id, "").await;
         assert_no_leak(&body, "the execute API (anonymous, stored)");
         assert!(body.contains("visible"), "anonymous gets the row: {body}");
+    });
+}
+
+/// A listed `fields.` path is returned under its label, which PostgreSQL cuts
+/// to 63 bytes; a denied one is removed under that cut key, not left behind
+/// because the full label was looked for.
+#[test]
+fn a_denied_field_listed_under_a_long_label_is_removed() {
+    common::run_test(async {
+        let app = app();
+        disable_plugin_on_exit(app);
+        let id = seed(app).await;
+        let label = "g".repeat(70);
+        let query = register(
+            app,
+            "recproj_label",
+            serde_json::json!([
+                { "field_name": "id" },
+                { "field_name": "guarded", "label": label }
+            ]),
+        )
+        .await;
+
+        for (who, viewer) in viewers() {
+            let rows = service_rows(app, &query.definition, viewer).await;
+            let row = row(&rows, id, who);
+            let text = row.to_string();
+            if who == "administrator" {
+                assert_eq!(
+                    row.get(&label[..63]).and_then(|v| v.as_str()),
+                    Some("guarded-value"),
+                    "the value comes back under the cut label: {row}"
+                );
+            } else {
+                assert!(
+                    !text.contains("guarded-value"),
+                    "a denied field is removed ({who}): {row}"
+                );
+            }
+        }
+        let body = execute(app, &query.query_id, "").await;
+        assert!(
+            !body.contains("guarded-value"),
+            "the execute API (anonymous) returned a denied field: {body}"
+        );
+    });
+}
+
+/// A stored gather that listed only undeclared fields does not widen to every
+/// declared field once they are dropped: its rows carry the record id alone.
+#[test]
+fn a_stored_record_gather_listing_only_undeclared_fields_returns_the_id_only() {
+    common::run_test(async {
+        let app = app();
+        disable_plugin_on_exit(app);
+        let id = seed(app).await;
+        let query_id = format!("recproj_only_{}", Uuid::now_v7().simple());
+        sqlx::query(
+            "INSERT INTO gather_query \
+             (query_id, label, description, definition, display, plugin, created, changed) \
+             VALUES ($1, 'Record projection', NULL, $2, $3, 'core', 0, 0)",
+        )
+        .bind(&query_id)
+        .bind(serde_json::json!({
+            "base_table": "item",
+            "record_type": RECORD_TYPE,
+            "fields": [{ "field_name": SECRET_COLUMN }],
+        }))
+        .bind(serde_json::json!({ "format": "table", "items_per_page": 50 }))
+        .execute(&app.db)
+        .await
+        .expect("store a gather naming only an undeclared field");
+        let stored = query_id.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                .bind(&stored)
+                .execute(&app.db)
+                .await;
+        });
+        app.state.gather().load_queries().await.unwrap();
+        let query = app.state.gather().get_query(&query_id).unwrap();
+
+        for (who, viewer) in viewers() {
+            let rows = service_rows(app, &query.definition, viewer).await;
+            let row = row(&rows, id, who);
+            let keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+            assert_eq!(keys, vec!["id"], "only the id ({who}): {row}");
+        }
     });
 }

@@ -15,4 +15,7 @@ may see, as it means every field for an item gather. A gather whose `fields`
 names something its record type does not declare is refused when it is saved
 and when it is imported, naming the field and the record type; a stored gather
 that already names one still runs, without that field, and the kernel logs one
-warning naming it.
+warning naming it; one that named nothing else returns the record id alone.
+A field the viewer is denied is also removed when the gather lists it under a
+label longer than PostgreSQL's 63 byte identifier limit, which the database
+cuts and the removal used to look for in full.

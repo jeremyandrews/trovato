@@ -278,7 +278,9 @@ A gather over a record type follows the same rule as a gather over items:
   declare is refused when the gather is saved and when it is imported, with an
   error naming the field and the record type. A stored gather that already
   names one, written before this rule, still runs: the field is dropped from it
-  and the kernel logs one warning naming the field and the record type.
+  and the kernel logs one warning naming the field and the record type. If
+  every field it lists is dropped, its rows carry the record's id alone rather
+  than widening to every declared field.
   `trovato config export` writes such a gather without the field, and says so.
 
 ### Gathers that require a permission
