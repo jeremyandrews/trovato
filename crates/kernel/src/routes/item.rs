@@ -1349,7 +1349,7 @@ fn render_file_field(
     format!(
         "<div class=\"field field--file field-{}\"><strong class=\"field__label\">{}:</strong>{}</div>",
         html_escape(name),
-        html_escape(&label),
+        crate::i18n::data_html(&label),
         items.concat()
     )
 }
@@ -1357,8 +1357,10 @@ fn render_file_field(
 /// The HTML one resolved file (`{url, filename, mime, size, alt}`) renders
 /// as: an `image/*` file as `<img loading="lazy">` with the file record's alt
 /// text, or `title` when it has none; anything else as a link named by its
-/// filename, followed by its size. Every string is escaped. `None` for an
-/// entry with no URL.
+/// filename, followed by its size. Every string is escaped, and the ones a
+/// reader sees (alt text, filename, size) are marked as the site's data in
+/// marker mode, as a template's print would be. `None` for an entry with no
+/// URL.
 fn render_file_value(file: &serde_json::Value, title: &str) -> Option<String> {
     let url = file.get("url").and_then(|v| v.as_str())?;
     let filename = file.get("filename").and_then(|v| v.as_str()).unwrap_or(url);
@@ -1373,7 +1375,7 @@ fn render_file_value(file: &serde_json::Value, title: &str) -> Option<String> {
         return Some(format!(
             "<img src=\"{}\" alt=\"{}\" loading=\"lazy\">",
             html_escape(url),
-            html_escape(alt)
+            crate::i18n::data_html(alt)
         ));
     }
     let size = file
@@ -1382,7 +1384,7 @@ fn render_file_value(file: &serde_json::Value, title: &str) -> Option<String> {
         .map(|bytes| {
             format!(
                 " <span class=\"field__file-size\">({})</span>",
-                human_size(bytes)
+                crate::i18n::data_html(&human_size(bytes))
             )
         })
         .unwrap_or_default();
@@ -1390,7 +1392,7 @@ fn render_file_value(file: &serde_json::Value, title: &str) -> Option<String> {
         "<a href=\"{}\" type=\"{}\">{}</a>{size}",
         html_escape(url),
         html_escape(mime),
-        html_escape(filename)
+        crate::i18n::data_html(filename)
     ))
 }
 
