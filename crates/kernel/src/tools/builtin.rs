@@ -44,6 +44,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     registry.register(stage_review())?;
     registry.register(stage_publish())?;
     registry.register(stage_discard())?;
+    registry.register(proposal_get())?;
     Ok(())
 }
 
@@ -482,7 +483,7 @@ fn item_update() -> Tool {
         let item = ctx
             .state
             .items()
-            .load_for_view_filtered(input.id, &ctx.user, "update")
+            .load_for_view_filtered(input.id, &ctx.user, "edit")
             .await
             .map_err(internal)?
             .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
@@ -1083,4 +1084,58 @@ mod pointer_tests {
             assert_eq!(doc.pointer(&pointer), Some(&serde_json::json!(want)));
         }
     }
+}
+
+// =============================================================================
+// proposal_get
+// =============================================================================
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ProposalGetInput {
+    /// The `proposal_id` a write answered with.
+    proposal_id: Uuid,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ProposalGetOutput {
+    /// The proposal asked about.
+    proposal_id: Uuid,
+    /// The tool the proposal would run.
+    tool: String,
+    /// One sentence saying what applying it does.
+    summary: String,
+    /// `proposed`, `applied`, `rejected` or `expired`.
+    state: String,
+    /// What applying it produced, or why the last attempt was refused.
+    outcome: Option<String>,
+    /// Epoch seconds a person applied, rejected or let it expire.
+    decided_at: Option<i64>,
+}
+
+fn proposal_get() -> Tool {
+    Tool::new(
+        "proposal_get",
+        "Check a proposal",
+        "See whether a person applied a proposal this caller made: its state and, once applied, \
+         its outcome. A caller sees only its own proposals.",
+        Effect::Read,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: ProposalGetInput| async move {
+            let proposal = super::proposals::find(ctx.state.db(), input.proposal_id)
+                .await
+                .map_err(internal)?
+                .filter(|p| ctx.user.authenticated && p.user_id == ctx.user.id)
+                .ok_or_else(|| {
+                    ToolError::not_found(format!("proposal not found: {}", input.proposal_id))
+                })?;
+            Ok(ProposalGetOutput {
+                proposal_id: proposal.id,
+                tool: proposal.tool,
+                summary: proposal.summary,
+                state: proposal.state,
+                outcome: proposal.outcome,
+                decided_at: proposal.decided_at,
+            })
+        },
+    )
 }

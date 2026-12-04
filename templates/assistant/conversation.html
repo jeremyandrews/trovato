@@ -69,6 +69,9 @@
                 {% endif %}
                 {% if entry.status is not defined or entry.status == "proposed" %}
                 <div class="assistant-proposal__actions">
+                    {% if entry.risk == "high" %}
+                    <label class="assistant-proposal__confirm"><input type="checkbox" form="{{ proposal_form_id }}" name="confirm" value="{{ entry.proposal_id }}"> {{ t(s="I understand this cannot be undone") }}</label>
+                    {% endif %}
                     <button type="submit" form="{{ proposal_form_id }}" formaction="/api/v1/assistant/{{ conversation_id }}/proposals/{{ entry.proposal_id }}/apply" class="button button--primary">{{ t(s="Apply") }}</button>
                     <button type="submit" form="{{ proposal_form_id }}" formaction="/api/v1/assistant/{{ conversation_id }}/proposals/{{ entry.proposal_id }}/discard" class="button">{{ t(s="Discard") }}</button>
                 </div>

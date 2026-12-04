@@ -54,7 +54,11 @@ pub fn tap_assistant_scopes() -> Vec<AssistantScope> {
                 .parameters(serde_json::json!({
                     "type": "object",
                     "required": ["color"],
-                    "properties": {"color": {"type": "string"}}
+                    "properties": {
+                        "color": {"type": "string"},
+                        // Never stored in the tool audit record.
+                        "note": {"type": "string", "x-sensitive": true}
+                    }
                 })),
             )
             .tool(AssistantTool::read(

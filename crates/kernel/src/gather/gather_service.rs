@@ -3886,6 +3886,7 @@ pub(crate) const GATHER_DENIED_TABLES: &[&str] = &[
     "config_revision",
     "ai_conversation",
     "ai_proposal",
+    "tool_proposal",
     "ai_usage_log",
     "oauth_client",
     // The webhook signing secret is stored in plain text, and a gather with
@@ -5076,6 +5077,7 @@ mod tests {
             "config_revision",
             "ai_conversation",
             "ai_proposal",
+            "tool_proposal",
             "ai_usage_log",
             "oauth_client",
             "webhook",

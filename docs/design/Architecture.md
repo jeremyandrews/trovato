@@ -230,7 +230,7 @@ See [stage-workflow.md](stage-workflow.md).
 | `search_index_queue`, `search_index_state`, `search_index_file`, `search_page`, `search_page_terms`, `search_chunk` | The incremental static search index |
 | `search_daily`, `search_query_daily` | Search analytics |
 | `item_embeddings`, `item_embed_status` | Semantic search vectors (created only when pgvector is installed) and per item embedding state |
-| `ai_usage_log`, `ai_conversation`, `ai_proposal` | AI usage and budgets, assistant chats and the changes the assistant proposes |
+| `ai_usage_log`, `ai_conversation`, `ai_proposal` | AI usage and budgets, and assistant chats; `ai_proposal` is kept for one release and no longer written (proposals are in `tool_proposal`) |
 
 ### Audit and logs
 
@@ -239,3 +239,4 @@ See [stage-workflow.md](stage-workflow.md).
 | `security_audit_log` | Security relevant events |
 | `system_log` | Warnings, errors and notable events for the site log report |
 | `tool_invocation` | One row for each tool call, whatever surface made it |
+| `tool_proposal` | The writes waiting for a person to apply them, from every surface ([tools.md](tools.md)) |

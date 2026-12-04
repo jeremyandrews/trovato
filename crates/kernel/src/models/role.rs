@@ -116,6 +116,11 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // `/admin/reports/log` without `administer site`, as Drupal's permission of
     // the same name opens its recent log messages (B156).
     "access site reports",
+    // Review, apply and reject the proposals other people and agents made:
+    // `/admin/proposals`. Applying still checks the tool's own permission as the
+    // person applying (B419b). Granted by no migration; an administrator holds
+    // it implicitly.
+    "apply proposals",
     // Read a stage other than Live: switch the session's active stage, and see
     // it (with Live beneath it) in search, gathers and aliases. Granted to no
     // role by any migration; an administrator holds it implicitly. See
