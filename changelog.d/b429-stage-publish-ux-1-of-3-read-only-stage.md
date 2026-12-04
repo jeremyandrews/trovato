@@ -18,7 +18,7 @@ role holding `administer site`. Until now a stage publish was reachable only
 from tests.
 
 A reviewed publish now holds to what was reviewed in the cases it missed. The
-publish locks the Live copy of every staged item until it commits, so a Live
+publish locks every Live item it changes until it commits, so a Live
 edit in flight is waited for and then makes the review stale, where before it
 could land between the fingerprint check and the commit unseen. The
 fingerprint also covers each staged menu link's title, menu, weight and hidden
