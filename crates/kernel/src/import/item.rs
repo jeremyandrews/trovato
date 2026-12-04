@@ -79,7 +79,11 @@ async fn check_fields(
     fields: &mut Value,
     previous: Option<&Value>,
 ) -> Result<FileReferences> {
-    let Some(content_type) = run.state.content_types().get(item_type) else {
+    // From the database when the registry's copy has expired: an import runs
+    // longer than the registry's time to live, and the cache alone answered
+    // "does not exist" for a stored type from the moment its entry expired
+    // until the background reload put it back (B451).
+    let Some(content_type) = run.state.content_types().get_or_load(item_type).await? else {
         anyhow::bail!("content type '{item_type}' does not exist");
     };
     let Some(sent) = fields.as_object() else {
