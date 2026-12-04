@@ -66,6 +66,7 @@ PLUGINS=(
   trovato_cdn_purge_http
   trovato_cdn_purge_cloudflare
   test_timer
+  trovato_groups
 )
 
 if [ "${1:-}" = "--list" ]; then

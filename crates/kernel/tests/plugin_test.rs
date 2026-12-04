@@ -687,6 +687,8 @@ async fn every_known_host_interface_except_pending_is_registered() {
         (func (param i32 i32 i32 i32) (result i32)))
       (import "trovato:kernel/timer" "set"
         (func (param i32 i32) (result i32)))
+      (import "trovato:kernel/group-api" "is-member"
+        (func (param i32 i32) (result i32)))
       (memory (export "memory") 1))
     "#;
 
@@ -718,6 +720,7 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "query",
         "vocabulary",
         "timer",
+        "group-api",
     ]
     .into_iter()
     .collect();

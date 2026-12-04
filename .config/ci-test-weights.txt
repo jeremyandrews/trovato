@@ -15,7 +15,7 @@
 # 47152070429, 17.4 s in 47140730100: it varies by runner). theme_choice_test
 # (BG27b) is from 47198164112, where the drift gate found it unlisted.
 # redirect_under_user_test (B426) is from 47217821122, where the drift gate
-# found it unlisted. redirect_account_routes_test is 10.9 s from 47236870444
+# found it unlisted. redirect_account_routes_test was 10.9 s from 47236870444, then 22.1 s from 47332748379
 # (attempts 1 and 5, the same both times), where the partition placed it in
 # shard 3; the drift gate asked for it there. theme_sheet_test (BG27c) is from
 # 47283963117, where the drift gate found it unlisted.
@@ -264,7 +264,7 @@ trovato-kernel::record_reference_test 4.7
 trovato-kernel::recovery_flow_test 5.3
 trovato-kernel::recovery_plugin_flow_test 6.5
 trovato-kernel::recovery_tap_plugin_test 3.0
-trovato-kernel::redirect_account_routes_test 10.9
+trovato-kernel::redirect_account_routes_test 22.1
 trovato-kernel::redirect_plugin_toggle_test 3.9
 trovato-kernel::redirect_query_match_test 7.1
 trovato-kernel::redirect_query_test 6.8

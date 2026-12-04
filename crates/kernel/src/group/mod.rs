@@ -13,10 +13,12 @@
 //!
 //! See `docs/groups.md`.
 
+pub mod flows;
 pub mod rules;
 pub mod service;
 pub mod types;
 
+pub use flows::{ADMINISTER_MEMBERS, CREATE_CONTENT, MemberRow, UserGroup};
 pub use rules::{
     BYPASS_GROUP_ACCESS, GroupDecision, GroupFact, GroupFacts, GroupGrants, GroupPredicate,
     GroupRules, GroupTypeSet, PermissionLists, TypeGrants, bypasses,

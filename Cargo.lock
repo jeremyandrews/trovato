@@ -6645,6 +6645,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "trovato_groups"
+version = "0.106.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trovato-sdk",
+]
+
+[[package]]
 name = "trovato_image_styles"
 version = "0.106.0"
 dependencies = [
