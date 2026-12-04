@@ -77,6 +77,8 @@ pub async fn authenticate_api_token(
     }
 
     // If session already has a user (cookie auth), let it take precedence.
+    // Identity alone is correct (B419c): the cookie user keeps their own rights
+    // and the token is ignored, so no grant applies.
     if let Ok(Some(_)) = session.get::<Uuid>(SESSION_USER_ID).await {
         return next.run(request).await;
     }
