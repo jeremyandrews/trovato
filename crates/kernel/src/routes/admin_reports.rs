@@ -65,6 +65,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/admin/reports/status", get(status_report))
         .route("/admin/reports/log", get(log_report))
+        .route("/admin/reports/tools", get(tools_report))
         .route("/admin/reports/accessibility", get(accessibility_report))
 }
 
@@ -653,21 +654,22 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
 
-    let missing_total: i64 = sqlx::query_scalar(
+    let blog = crate::tenant_scope::sql_filter("tenant_id");
+    let missing_total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = '')",
-    )
+         AND (alt_text IS NULL OR btrim(alt_text) = ''){blog}"
+    )))
     .fetch_one(state.db())
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(error = %e, "accessibility report: count images");
         0
     });
-    let missing: Vec<MissingAlt> = sqlx::query_as(
+    let missing: Vec<MissingAlt> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, filename, created FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = '') \
-         ORDER BY created DESC, id DESC LIMIT $1",
-    )
+         AND (alt_text IS NULL OR btrim(alt_text) = ''){blog} \
+         ORDER BY created DESC, id DESC LIMIT $1"
+    )))
     .bind(MISSING_ALT_ROWS)
     .fetch_all(state.db())
     .await
@@ -1064,4 +1066,137 @@ async fn files_requirement(state: &AppState) -> Requirement {
                 .because("Uploads will fail. Set UPLOADS_DIR to a directory this server can write.")
         }
     }
+}
+
+// =============================================================================
+// Tool invocations (B419a)
+// =============================================================================
+
+/// The outcomes the tools report filters on: `ok`, and every way an
+/// invocation can fail ([`crate::tools::ToolError::kind`]).
+const TOOL_OUTCOMES: &[&str] = &[
+    "ok",
+    "preview",
+    "invalid_input",
+    "unauthenticated",
+    "forbidden",
+    "out_of_scope",
+    "conflict",
+    "rate_limited",
+    "proposal_required",
+    "not_found",
+    "internal",
+];
+
+/// The effects and channels the tools report filters on.
+const TOOL_EFFECTS: &[&str] = &["read", "write", "destructive", "unknown"];
+const TOOL_CHANNELS: &[&str] = &["api", "mcp", "assistant", "site_ai", "form"];
+
+/// GET /admin/reports/tools: what was asked of the site through the tool
+/// registry, by whom, through which surface, and how it ended. Takes
+/// `administer site`, as the status report does.
+async fn tools_report(
+    State(state): State<AppState>,
+    session: Session,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let user = match require_permission(&state, &session, PERMISSION).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let viewer = super::helpers::user_context_for(&state, &user).await;
+
+    let query = ListQuery::from_params(&params);
+    let pick = |key: &str, allowed: &[&str]| -> Option<String> {
+        let wanted = params.get(key).map(|v| v.trim()).unwrap_or("");
+        allowed
+            .iter()
+            .find(|a| **a == wanted)
+            .map(|a| (*a).to_string())
+    };
+    let tool_names: Vec<String> = crate::tools::registry()
+        .names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let filter = crate::tools::audit::Filter {
+        tool: params
+            .get("tool")
+            .map(|t| t.trim().to_string())
+            .filter(|t| tool_names.contains(t)),
+        effect: pick("effect", TOOL_EFFECTS),
+        channel: pick("channel", TOOL_CHANNELS),
+        outcome: pick("outcome", TOOL_OUTCOMES),
+        user: Some(query.q.trim().to_string()).filter(|q| !q.is_empty()),
+    };
+
+    let (entries, total) =
+        match crate::tools::audit::list(state.db(), &filter, PER_PAGE, query.offset()).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read the tool invocations");
+                return render_server_error("The tool invocations could not be read.");
+            }
+        };
+
+    let options = |values: &[&str]| -> Vec<(String, String)> {
+        values
+            .iter()
+            .map(|v| ((*v).to_string(), (*v).to_string()))
+            .collect()
+    };
+    let list = query.view(total, entries.len(), None);
+    let forms = match super::admin_list::render_forms(
+        &state,
+        &session,
+        &user,
+        &list,
+        "/admin/reports/tools",
+        "Filter the tool invocations",
+        "User contains",
+        vec![
+            (
+                "tool",
+                crate::form::FormElement::select(
+                    tool_names.iter().map(|n| (n.clone(), n.clone())).collect(),
+                )
+                .title("Tool")
+                .placeholder("- Any -")
+                .default_value(filter.tool.clone().unwrap_or_default()),
+            ),
+            (
+                "effect",
+                crate::form::FormElement::select(options(TOOL_EFFECTS))
+                    .title("Effect")
+                    .placeholder("- Any -")
+                    .default_value(filter.effect.clone().unwrap_or_default()),
+            ),
+            (
+                "channel",
+                crate::form::FormElement::select(options(TOOL_CHANNELS))
+                    .title("Channel")
+                    .placeholder("- Any -")
+                    .default_value(filter.channel.clone().unwrap_or_default()),
+            ),
+            (
+                "outcome",
+                crate::form::FormElement::select(options(TOOL_OUTCOMES))
+                    .title("Outcome")
+                    .placeholder("- Any -")
+                    .default_value(filter.outcome.clone().unwrap_or_default()),
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(forms) => forms,
+        Err(response) => return response,
+    };
+
+    let mut context = tera::Context::new();
+    context.insert("list", &list);
+    forms.insert_into(&mut context);
+    context.insert("entries", &entries);
+    context.insert("path", "/admin/reports/tools");
+    render_admin_template(&state, &viewer, "admin/reports/tools.html", context).await
 }

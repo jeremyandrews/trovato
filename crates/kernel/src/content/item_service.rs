@@ -469,6 +469,11 @@ pub enum WriteDenied {
     /// The write would change the item's own comment override, and the user
     /// does not hold [`SET_ITEM_COMMENT_STATUS`].
     CommentMode,
+    /// An edit in a stage would change what a revision does not hold: the
+    /// item's promotion, sticky placement, author or authored on time. A
+    /// stage's pending revision carries title, fields and status, so the
+    /// change could never reach Live; it is made on Live instead (B441).
+    LiveOnlyInStage,
 }
 
 impl std::fmt::Display for WriteDenied {
@@ -500,6 +505,11 @@ impl std::fmt::Display for WriteDenied {
             Self::CommentMode => write!(
                 f,
                 "changing this item's comment status requires `{SET_ITEM_COMMENT_STATUS}`"
+            ),
+            Self::LiveOnlyInStage => write!(
+                f,
+                "an edit in a stage cannot change an item's promotion, sticky placement, author \
+                 or authored on time: switch to Live to change them"
             ),
         }
     }
@@ -584,7 +594,11 @@ struct ManagedFileRefs {
     uri: String,
     filename: String,
     filemime: String,
+    filesize: i64,
     alt_text: Option<String>,
+    /// The blog the file belongs to: a file of another blog is never served,
+    /// listed or attached, and answers as a missing file does.
+    tenant_id: Uuid,
     item_ids: Vec<Uuid>,
 }
 
@@ -593,19 +607,21 @@ struct ManagedFileRefs {
 pub struct RowFile {
     /// The items that reference the file.
     pub referenced_by: Vec<Uuid>,
-    /// The file as [`ItemService::referenced_files`] gives it to a template:
-    /// `{id, url, filename, mime, alt}`.
+    /// The file as [`ItemService::servable_files_by_id`] gives it to a
+    /// template: `{id, url, filename, mime, size, alt}`.
     pub entry: serde_json::Value,
 }
 
 impl ManagedFileRefs {
-    /// The file as a template reads it: `{id, url, filename, mime, alt}`.
+    /// The file as a template reads it: `{id, url, filename, mime, size,
+    /// alt}`, `size` in bytes.
     fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "url": public_url(&self.uri),
             "filename": self.filename,
             "mime": self.filemime,
+            "size": self.filesize,
             "alt": self.alt_text,
         })
     }
@@ -613,7 +629,7 @@ impl ManagedFileRefs {
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, \
+const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, \
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
@@ -1203,11 +1219,20 @@ impl ItemService {
     /// title and fields of a draft ahead of the published revision, over the
     /// item row. `None` for an item whose type is not moderated. One query
     /// more than a load, on the edit form only.
-    pub async fn load_for_moderation(&self, item: &Item) -> Result<Option<(&'static str, Item)>> {
+    /// In a stage (`stage`, for an item that is not the stage's own) the
+    /// editor works on the stage's pending revision, not on a draft on Live.
+    pub async fn load_for_moderation(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(&'static str, Item)>> {
         if !self.is_moderated(&item.item_type).await {
             return Ok(None);
         }
-        let latest = Item::latest_revision(&self.inner.pool, item.id).await?;
+        let latest = match Self::revision_stage(item, stage, false) {
+            Some(stage) => Item::pending_revision(&self.inner.pool, stage, item.id).await?,
+            None => Item::latest_revision(&self.inner.pool, item.id).await?,
+        };
         let state = Self::moderation_state_of(item, latest.as_ref());
         let mut working = item.clone();
         if let Some(latest) = latest.filter(|r| Some(r.id) != item.current_revision_id) {
@@ -1343,6 +1368,79 @@ impl ItemService {
         Ok(Some(item))
     }
 
+    /// Put `stage`'s pending revision of `item` (B441) over it: its title,
+    /// fields and status, and when it was made as `changed`. The item keeps
+    /// its id, its stage and its current revision id. One query, by the
+    /// pointer's primary key; nothing when the stage has no pending
+    /// revision of it.
+    pub async fn overlay_pending(&self, item: &mut Item, stage: Uuid) -> Result<bool> {
+        let row: Option<(String, i16, serde_json::Value, i64)> = sqlx::query_as(
+            "SELECT r.title, r.status, r.fields, r.created FROM stage_item_revision p \
+             JOIN item_revision r ON r.id = p.revision_id \
+             WHERE p.stage_id = $1 AND p.item_id = $2",
+        )
+        .bind(stage)
+        .bind(item.id)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .context("failed to read the stage's pending revision")?;
+        let Some((title, status, fields, created)) = row else {
+            return Ok(false);
+        };
+        item.title = title;
+        item.status = status;
+        item.fields = fields;
+        item.changed = created;
+        Ok(true)
+    }
+
+    /// Put each stage's pending revision over the items of `items` it has
+    /// one of: the title, fields and status, as [`Self::overlay_pending`]
+    /// does for one, in one query for the page.
+    pub async fn overlay_pending_page(&self, items: &mut [Item], stage: Uuid) -> Result<()> {
+        if stage == LIVE_STAGE_ID || items.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
+        let rows: Vec<(Uuid, String, i16, serde_json::Value, i64)> = sqlx::query_as(
+            "SELECT p.item_id, r.title, r.status, r.fields, r.created FROM stage_item_revision p \
+             JOIN item_revision r ON r.id = p.revision_id \
+             WHERE p.stage_id = $1 AND p.item_id = ANY($2)",
+        )
+        .bind(stage)
+        .bind(&ids)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to read the stage's pending revisions")?;
+        let mut by_id: HashMap<Uuid, (String, i16, serde_json::Value, i64)> = rows
+            .into_iter()
+            .map(|(id, title, status, fields, created)| (id, (title, status, fields, created)))
+            .collect();
+        for item in items.iter_mut() {
+            if let Some((title, status, fields, created)) = by_id.remove(&item.id) {
+                item.title = title;
+                item.status = status;
+                item.fields = fields;
+                item.changed = created;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load an item as it reads in `stage`: [`Self::load`], then the
+    /// stage's pending revision of it over it (B441). `None`, Live, or the
+    /// item's own stage is [`Self::load`] alone, with no query more: a Live
+    /// read never pays for stages.
+    pub async fn load_in_stage(&self, id: Uuid, stage: Option<Uuid>) -> Result<Option<Item>> {
+        let Some(mut item) = self.load(id).await? else {
+            return Ok(None);
+        };
+        if let Some(stage) = Self::revision_stage(&item, stage, false) {
+            self.overlay_pending(&mut item, stage).await?;
+        }
+        Ok(Some(item))
+    }
+
     /// Load an item by ID with stage hierarchy overlay.
     ///
     /// Tries to find the item in the nearest stage in the ancestry chain.
@@ -1351,7 +1449,23 @@ impl ItemService {
     ///
     /// Falls back to `load()` if the item exists but isn't in any of the given stages
     /// (e.g., it was loaded by a direct UUID link).
+    ///
+    /// The first stage's pending revision of the item, when it has one, is
+    /// put over a Live item (B441, [`Self::overlay_pending`]): an item has
+    /// one row whatever stage edits it, and a stage's version of a Live item
+    /// is a revision of it. The cache holds the item row only.
     pub async fn load_with_overlay(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
+        let mut item = self.load_with_overlay_row(id, stage_ids).await?;
+        if let (Some(item), Some(stage)) = (item.as_mut(), stage_ids.first())
+            && Self::revision_stage(item, Some(*stage), false).is_some()
+        {
+            self.overlay_pending(item, *stage).await?;
+        }
+        Ok(item)
+    }
+
+    /// The item row [`Self::load_with_overlay`] starts from.
+    async fn load_with_overlay_row(&self, id: Uuid, stage_ids: &[Uuid]) -> Result<Option<Item>> {
         // Check cache first (cache is stage-agnostic — items have single stage_id)
         match self.cached_item(id) {
             // Another blog's item: nothing to read.
@@ -1750,7 +1864,18 @@ impl ItemService {
         id: Uuid,
         user: &UserContext,
     ) -> Result<Option<(Item, Vec<String>)>> {
-        let Some(mut item) = self.load(id).await? else {
+        self.load_for_view_in(id, user, None).await
+    }
+
+    /// [`Self::load_for_view`] as the item reads in `stage`
+    /// ([`Self::load_in_stage`]).
+    pub async fn load_for_view_in(
+        &self,
+        id: Uuid,
+        user: &UserContext,
+        stage: Option<Uuid>,
+    ) -> Result<Option<(Item, Vec<String>)>> {
+        let Some(mut item) = self.load_in_stage(id, stage).await? else {
             return Ok(None);
         };
 
@@ -1807,13 +1932,75 @@ impl ItemService {
     pub async fn update_moderated(
         &self,
         id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_moderated_in(id, input, moderation_state, None, user)
+            .await
+    }
+
+    /// [`Self::update`] made with the session in `stage` (B441).
+    pub async fn update_in_stage(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        stage: Uuid,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_moderated_in(id, input, None, Some(stage), user)
+            .await
+    }
+
+    /// Whether `input` changes what an item revision does not hold: the
+    /// promotion, sticky placement, author or authored on time of `existing`.
+    /// Asking for the value already stored is no change; the authored on
+    /// time is compared to the minute, the precision the edit form posts it
+    /// in, so a form saved as it was rendered changes nothing.
+    fn changes_live_only(input: &UpdateItem, existing: &Item) -> bool {
+        input.promote.is_some_and(|v| v != existing.promote)
+            || input.sticky.is_some_and(|v| v != existing.sticky)
+            || input.author_id.is_some_and(|v| v != existing.author_id)
+            || input
+                .created
+                .is_some_and(|v| v.div_euclid(60) != existing.created.div_euclid(60))
+    }
+
+    /// The stage an edit of `item` in `stage` is a pending revision in: the
+    /// stage, when it is not Live, the item is a Live item, and the edit does
+    /// not move it (`moves`, the explicit workflow move, which stays a move).
+    /// A publish makes a pending revision current on a Live item only, so an
+    /// item of another stage is never given one: it saves on its own stage,
+    /// as an item of that stage always has.
+    pub fn revision_stage(item: &Item, stage: Option<Uuid>, moves: bool) -> Option<Uuid> {
+        stage.filter(|s| *s != LIVE_STAGE_ID && item.stage_id == LIVE_STAGE_ID && !moves)
+    }
+
+    /// [`Self::update_moderated`] made with the session in `stage`.
+    ///
+    /// An edit of an item that is not the stage's own (a Live item) is a
+    /// revision of that same item made in the stage (B441): the revision is
+    /// written with its `stage_id`, and the stage's pending revision pointer
+    /// (`stage_item_revision`) is set to it, its base being the item's
+    /// current revision on the stage's first edit. The item row, its current
+    /// revision, its file references, its search entry and the Live caches
+    /// are not touched: Live is what it was until the stage publishes. The
+    /// edit starts from the stage's own version (its pending revision, if
+    /// any). Access, the field and publish gates, moderation and the presave
+    /// tap run as for any save; `tap_item_update` hears of it with the item's
+    /// `stage_id` set to the stage, and the indexing taps and the embedding do
+    /// not run, as nothing Live changed. Returned is the stage's version.
+    pub async fn update_moderated_in(
+        &self,
+        id: Uuid,
         mut input: UpdateItem,
         moderation_state: Option<&str>,
+        stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
         Self::refuse_if_too_deep()?;
         // Load existing item
-        let Some(existing) = self.load(id).await? else {
+        let Some(mut existing) = self.load(id).await? else {
             return Ok(None);
         };
 
@@ -1824,9 +2011,19 @@ impl ItemService {
 
         // A stage change is a move, decided by the workflow (the edit access
         // just checked is the other half of the rule). Asking for the stage the
-        // item is already on is no move at all.
+        // item is already on is no move at all, so it is cleared before the
+        // save is placed: naming the item's own stage never turns a stage save
+        // into a Live one.
         if input.stage_id == Some(existing.stage_id) {
             input.stage_id = None;
+        }
+        // The current revision the edit is built from, as read: a stage's
+        // first edit records it as the base, so a Live save after this read
+        // is a `live_modified` conflict rather than taken for the base.
+        let base = existing.current_revision_id;
+        let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
+        if let Some(stage) = in_stage {
+            self.overlay_pending(&mut existing, stage).await?;
         }
         if let Some(to) = input.stage_id {
             let view = self.stage_view().await?;
@@ -1842,7 +2039,12 @@ impl ItemService {
         let mut moderated_state = None;
         let mut forward = false;
         if self.is_moderated(&existing.item_type).await {
-            let latest = Item::latest_revision(&self.inner.pool, id).await?;
+            // In a stage the edit continues the stage's own revision (none
+            // yet: the Live item as it is), never a draft on Live.
+            let latest = match in_stage {
+                Some(stage) => Item::pending_revision(&self.inner.pool, stage, id).await?,
+                None => Item::latest_revision(&self.inner.pool, id).await?,
+            };
             let from = Self::moderation_state_of(&existing, latest.as_ref());
             let requested = match (moderation_state, input.status) {
                 (Some(name), _) => Some(name),
@@ -1871,6 +2073,12 @@ impl ItemService {
             } else {
                 moderation::status_of(to)
             });
+            // In a stage, a draft over a published item is the stage's
+            // revision, kept published as it is: the stage holds it until
+            // it publishes, which is what a forward revision is for.
+            if in_stage.is_some() {
+                forward = false;
+            }
             moderated_state = Some(to);
         } else {
             input.status = Self::gate_publish(user, input.status, Some(existing.status))?;
@@ -1887,6 +2095,11 @@ impl ItemService {
             input.created,
             Some((existing.author_id, existing.created)),
         )?;
+        // A stage's revision holds title, fields and status only: anything
+        // else the edit would change is refused, never accepted and dropped.
+        if in_stage.is_some() && Self::changes_live_only(&input, &existing) {
+            return Err(WriteDenied::LiveOnlyInStage.into());
+        }
         let gated_fields = self
             .gate_field_writes(
                 user,
@@ -1955,6 +2168,47 @@ impl ItemService {
             }
             None => None,
         };
+
+        if let Some(stage) = in_stage {
+            // The item is not saved past this point, so its title and fields
+            // are moved into the result rather than copied.
+            let title = input
+                .title
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut existing.title));
+            let fields = input
+                .fields
+                .take()
+                .unwrap_or_else(|| std::mem::take(&mut existing.fields));
+            let status = input.status.unwrap_or(existing.status);
+            let revision_id = Item::insert_stage_revision(
+                &self.inner.pool,
+                id,
+                stage,
+                user.id,
+                &title,
+                status,
+                &fields,
+                input.log.as_deref(),
+                moderated_state,
+                base,
+            )
+            .await?;
+            let mut staged = existing;
+            staged.title = title;
+            staged.fields = fields;
+            staged.status = status;
+            staged.stage_id = stage;
+            info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");
+            let item_json = serde_json::to_string(&staged).context("serialize item")?;
+            self.dispatch_write_tap("tap_item_update", &item_json, user)
+                .await;
+            let mut details = Self::audit_details(&staged);
+            details["revision_id"] = serde_json::Value::from(revision_id.to_string());
+            details["stage_id"] = serde_json::Value::from(stage.to_string());
+            self.audit("update", id, Some(user), details).await;
+            return Ok(Some(staged));
+        }
 
         // A draft over a published item: a revision, and nothing else. The
         // item row, its alias, its file references and the search index keep
@@ -2270,7 +2524,15 @@ impl ItemService {
         {
             return Ok(());
         }
-        let files = self.managed_file_refs(&refs.uris, &refs.ids).await?;
+        // A file of another blog is a file that does not exist here: it is
+        // neither refused nor attached (`sync_item_file_references` skips it),
+        // so a write answers the same whichever blog owns the file.
+        let files: Vec<ManagedFileRefs> = self
+            .managed_file_refs(&refs.uris, &refs.ids)
+            .await?
+            .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         let new: Vec<ManagedFileRefs> = files
             .into_iter()
             .filter(|f| item_id.is_none_or(|id| !f.item_ids.contains(&id)))
@@ -2310,6 +2572,11 @@ impl ItemService {
         files: &[ManagedFileRefs],
         viewer: &UserContext,
     ) -> Result<std::collections::HashSet<Uuid>> {
+        // A file of another blog is never servable, to anyone.
+        let files: Vec<&ManagedFileRefs> = files
+            .iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
+            .collect();
         if viewer.is_admin() {
             return Ok(files.iter().map(|f| f.id).collect());
         }
@@ -2367,53 +2634,29 @@ impl ItemService {
         ))
     }
 
-    /// The File field values of `item`, resolved to the files `viewer` may be
-    /// served, keyed by field name: `{id, url, filename, mime, alt}` each, in
-    /// the field's order. One query for every file the item names, and one for
-    /// the items referencing them (the access rule of [`Self::can_serve_file`]).
-    /// A uuid naming no file, or a file the viewer may not fetch, is left out.
-    pub async fn referenced_files(
+    /// The managed files `ids` name that `viewer` may be served, keyed by
+    /// file id, each `{id, url, filename, mime, size, alt}` as a template reads
+    /// it. One query for the files and one for the items referencing them (the
+    /// access rule of [`Self::can_serve_file`]); none at all when `ids` is
+    /// empty. A uuid naming no file, or a file the viewer may not fetch, is
+    /// left out. The item page resolves every File field it shows through
+    /// this, once, and both its `referenced_files` and its rendered fields
+    /// read the result.
+    pub async fn servable_files_by_id(
         &self,
-        item: &Item,
-        definitions: &[trovato_sdk::types::FieldDefinition],
+        ids: &[Uuid],
         public_url: impl Fn(&str) -> String,
         viewer: &UserContext,
-    ) -> Result<HashMap<String, Vec<serde_json::Value>>> {
-        let file_fields: Vec<(&str, Vec<Uuid>)> = definitions
-            .iter()
-            .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
-            .map(|d| {
-                (
-                    d.field_name.as_str(),
-                    file_refs::file_field_ids(item.fields.get(&d.field_name)),
-                )
-            })
-            .filter(|(_, ids)| !ids.is_empty())
-            .collect();
-        let ids: Vec<Uuid> = file_fields
-            .iter()
-            .flat_map(|(_, ids)| ids.clone())
-            .collect();
+    ) -> Result<HashMap<Uuid, serde_json::Value>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_file_refs(&[], &ids).await?;
+        let files = self.managed_file_refs(&[], ids).await?;
         let servable = self.servable_files(&files, viewer).await?;
-        let by_id: HashMap<Uuid, &ManagedFileRefs> = files
+        Ok(files
             .iter()
             .filter(|f| servable.contains(&f.id))
-            .map(|f| (f.id, f))
-            .collect();
-        Ok(file_fields
-            .into_iter()
-            .filter_map(|(name, ids)| {
-                let entries: Vec<serde_json::Value> = ids
-                    .iter()
-                    .filter_map(|id| by_id.get(id))
-                    .map(|f| f.entry(&public_url))
-                    .collect();
-                (!entries.is_empty()).then(|| (name.to_string(), entries))
-            })
+            .map(|f| (f.id, f.entry(&public_url)))
             .collect())
     }
 
@@ -2433,6 +2676,7 @@ impl ItemService {
             .managed_file_refs(&[], ids)
             .await?
             .into_iter()
+            .filter(|f| crate::tenant_scope::admits(f.tenant_id))
             .map(|f| {
                 let entry = f.entry(&public_url);
                 (
@@ -3602,7 +3846,7 @@ impl ItemService {
     /// `operation`, using one batched [`Self::field_access_decisions`] call for
     /// the item's type. Item-level access is the caller's responsibility (the
     /// seams below enforce it first).
-    async fn filter_item_fields(&self, item: &mut Item, user: &UserContext, operation: &str) {
+    pub async fn filter_item_fields(&self, item: &mut Item, user: &UserContext, operation: &str) {
         let field_names: Vec<String> = match item.fields.as_object() {
             Some(obj) if !obj.is_empty() => obj.keys().cloned().collect(),
             _ => return,
@@ -3626,7 +3870,20 @@ impl ItemService {
         user: &UserContext,
         operation: &str,
     ) -> Result<Option<Item>> {
-        let Some(mut item) = self.load(id).await? else {
+        self.load_for_view_filtered_in(id, user, operation, None)
+            .await
+    }
+
+    /// [`Self::load_for_view_filtered`] as the item reads in `stage`
+    /// ([`Self::load_in_stage`]).
+    pub async fn load_for_view_filtered_in(
+        &self,
+        id: Uuid,
+        user: &UserContext,
+        operation: &str,
+        stage: Option<Uuid>,
+    ) -> Result<Option<Item>> {
+        let Some(mut item) = self.load_in_stage(id, stage).await? else {
             return Ok(None);
         };
         if !self.check_access(&item, operation, user).await? {

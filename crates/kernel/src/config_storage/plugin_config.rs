@@ -66,6 +66,8 @@ pub struct PluginRow {
 #[derive(Debug, Clone, Default)]
 pub struct PluginConfigSet {
     plugins: HashMap<String, (PluginInfo, PathBuf)>,
+    /// The record types the plugins declare, resolved once at construction.
+    record_types: std::sync::Arc<crate::content::RecordTypeRegistry>,
 }
 
 impl PluginConfigSet {
@@ -76,7 +78,34 @@ impl PluginConfigSet {
 
     /// Wrap an already discovered set of plugins.
     pub fn from_discovered(plugins: HashMap<String, (PluginInfo, PathBuf)>) -> Self {
-        Self { plugins }
+        let policies: Vec<(&str, crate::plugin::DbPolicy, &PluginInfo)> = plugins
+            .iter()
+            .map(|(name, (info, dir))| {
+                (
+                    name.as_str(),
+                    crate::plugin::DbPolicy::derive(info, dir),
+                    info,
+                )
+            })
+            .collect();
+        let (registry, _rejected) = crate::content::RecordTypeRegistry::build(
+            policies
+                .iter()
+                .map(|(name, policy, info)| (*name, policy, info.record_types.as_slice())),
+            &std::collections::HashSet::new(),
+        );
+        Self {
+            record_types: std::sync::Arc::new(registry),
+            plugins,
+        }
+    }
+
+    /// The record type `name` as the plugins on disk declare it, resolved the
+    /// way the server's registry resolves it: a declaration whose table is
+    /// outside its plugin's allowlist is skipped, and of two with the same name
+    /// the first plugin in name order wins.
+    pub fn record_type(&self, name: &str) -> Option<crate::content::RecordTypeDef> {
+        self.record_types.get(name).cloned()
     }
 
     /// The manifest of `name`, when it is on disk.
@@ -590,7 +619,14 @@ pub async fn save_row(pool: &PgPool, row: &PluginRow) -> Result<()> {
     let mut tx = pool.begin().await?;
 
     for key in &shape.unique {
-        if !key.iter().all(|c| row.row.contains_key(c)) {
+        // A row exported before its table gained `tenant_id` (hosted tenancy
+        // part 3) names no blog; it is inserted with the column's default, the
+        // default tenant, so that is the key it collides on.
+        let tenant_missing = !row.row.contains_key("tenant_id");
+        if !key
+            .iter()
+            .all(|c| row.row.contains_key(c) || (c == "tenant_id" && tenant_missing))
+        {
             continue;
         }
         let set = shape
@@ -601,7 +637,13 @@ pub async fn save_row(pool: &PgPool, row: &PluginRow) -> Result<()> {
             .join(", ");
         let same_key = key
             .iter()
-            .map(|c| format!("t.{c} = r.{c}", c = ident(c)))
+            .map(|c| {
+                if c == "tenant_id" && tenant_missing {
+                    "t.tenant_id = $2".to_string()
+                } else {
+                    format!("t.{c} = r.{c}", c = ident(c))
+                }
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!(
@@ -610,8 +652,11 @@ pub async fn save_row(pool: &PgPool, row: &PluginRow) -> Result<()> {
             tbl = ident(table),
             pk = pk_match("t", "r"),
         );
-        sqlx::query(AssertSqlSafe(sql))
-            .bind(&value)
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(&value);
+        if tenant_missing && key.iter().any(|c| c == "tenant_id") {
+            query = query.bind(crate::models::tenant::DEFAULT_TENANT_ID);
+        }
+        query
             .execute(&mut *tx)
             .await
             .with_context(|| format!("failed to re-key the row holding this row's {key:?}"))?;

@@ -4,11 +4,10 @@ A group gathers users and content: a team, a club, a project, a course. Its
 members get permissions inside it that the site does not give them
 elsewhere, and its content can be hidden from everyone who is not a member.
 
-This page covers the first two parts of groups: the schema, the roles and
-the one access rule (B298a), and every listing honouring that rule inside its
-query, with each viewer's grants cached (B298b). Joining, invitations,
-requests, the group pages and the admin screens come later (B298c); until
-then groups are managed through the kernel's `GroupService`.
+This page covers the schema, the roles and the one access rule (B298a), every
+listing honouring that rule inside its query with each viewer's grants cached
+(B298b), and the membership flows, the group pages, the admin screens and the
+plugin host calls (B298c).
 
 ## Concepts
 
@@ -18,7 +17,8 @@ then groups are managed through the kernel's `GroupService`.
 |---|---|
 | `machine_name`, `label` | The type, and the item type of its groups |
 | `visibility` | `public` or `private` (see below) |
-| `join_policy` | `open`, `request`, `invite` or `closed`; stored now, the flows come in B298c |
+| `join_policy` | `open`, `request`, `invite` or `closed`; see "Joining and leaving" |
+| `invite_expiry_days` | How long an invitation stays open, 1 to 365; 14 by default |
 | `creator_membership`, `creator_roles` | Whether the user who creates a group becomes its first active member, and which individual roles they get |
 | `content_types` | Which item types its groups may hold, each with a `cardinality`: how many groups of this type one item may be in (default 1) |
 | `max_members` | The most active members one group may have; none by default |
@@ -72,7 +72,8 @@ holds every group permission in its scope.
 | `view own unpublished content` | View one's own unpublished items in the group |
 | `update any content`, `update own content` | Edit items in the group |
 | `delete any content`, `delete own content` | Delete items in the group |
-| `administer members` | Reserved for the membership flows of B298c |
+| `administer members` | Add, approve, reject, invite and remove members, and set their roles |
+| `create content` | Create items in the group and put existing items in it |
 
 "Own" means the signed in viewer authored the item; the anonymous visitor
 owns nothing.
@@ -201,7 +202,7 @@ counted and never quoted in a snippet:
 There is no plugin search host call: `search-index-enqueue` only queues
 items for the static index, which the export above builds. The plugin item
 host calls (`query-items`) still drop grouped items after their query
-through `check_access`; they move in B298c.
+through `check_access`.
 
 Search has a status rule of its own: published rows and, with the right
 site permission, the viewer's own drafts. It applies that rule to ungrouped
@@ -286,14 +287,93 @@ the same transaction. Deleting a group type removes its groups' memberships,
 content and counts, so their items fall back to site access; the group items
 stay, as items of their item type.
 
+## Joining and leaving
+
+The group service runs every flow in one transaction that holds the group's
+row, so the state it reads cannot change under it. A flow changes a membership
+only from the state it expects, so two answers to one request or invitation
+(two approvals, an approval against a rejection, an accept against a decline)
+have exactly one winner; the other gets a typed refusal (`NotPending`,
+`NotInvited`) and changes nothing. `max_members` is checked under the same lock
+on every path that makes a member active: joining, approving, accepting and an
+administrator's addition.
+
+| Policy | Member | Group administrator |
+|---|---|---|
+| `open` | `join`, `leave` | add, remove |
+| `request` | `request` (a `pending` membership), withdraw with `leave` | `approve`, `reject`, add, remove |
+| `invite` | `accept` or `decline` an `invited` membership | `invite` by user name or email, add, remove |
+| `closed` | `leave` | add, remove |
+
+An administrator is a member whose individual role grants `administer members`
+(an `admin` role grants every permission), a site administrator, or a user
+holding `bypass group access`. A pending or invited member is an outsider until
+active, as before. A **private** group is never joined or requested by a
+visitor: it is joined by invitation or by an administrator, because a visitor
+cannot see it.
+
+An invitation records when it expires and who sent it in the membership's
+`data`. Past its expiry it is not listed, it cannot be accepted (the refusal
+removes it), and `GroupService::expire_invitations` deletes the lapsed ones
+with a `delete` event whose action is `expire`. Inviting again renews it.
+
+Every flow that tells someone queues its mail through the kernel mail queue, in
+the flow's own transaction, so a flow that rolls back sends nothing: a request
+mails the group's administrators (active members holding an individual role
+that grants `administer members`, at most 20), an approval, a rejection and an
+invitation mail the user. Without SMTP configured nothing is queued.
+
+An item created in a group (`create_content_as`) and its relationship are one
+transaction: a save that fails leaves no relationship, and a relationship that
+fails leaves no item.
+
+## Pages
+
+The `trovato_groups` plugin serves the pages, none of which needs JavaScript:
+
+| Path | What it is |
+|---|---|
+| `/groups` | The directory: the groups the viewer may see, by type, with counts |
+| `/my-groups` | The viewer's groups, their invitations (accept, decline) and their requests (withdraw) |
+| `/group/<id>`, `/content`, `/members` | A group's tabs. The members tab lists roles and states, pages at 25, and shows an administrator the approve, reject, remove, roles and invite controls |
+| `POST /group/<id>/action` | Every button: a plain form carrying the page's CSRF token |
+| `/admin/structure/group-types` | Group types: add one, edit its settings (visibility, join policy, member limit, invitation lifetime) |
+| `/admin/structure/group-types/<type>/roles` | What each role of a type may do |
+
+The administration needs the site permission `administer group types`. The
+directory and "My groups" are served from the item API and the group host
+calls, which apply the same access rule as every other listing, rather than
+from stored Gather definitions.
+
+## Plugins
+
+A plugin that declares the `group-api` host interface reads and changes
+membership as the acting user, and the group's rules decide every call:
+
+| Call | What it does |
+|---|---|
+| `is-member`, `member-roles`, `has-permission` | The user's standing in a group |
+| `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
+| `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance; for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
+| `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |
+| `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` |
+
+Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
+(the join policy or the membership's state) and `-114` the group is full.
+`tap_group_relationship` now carries an `action` as well as the `event`:
+`create`, `add`, `remove`, `join`, `leave`, `request`, `approve`, `reject`,
+`invite`, `accept`, `decline`, `expire`, `role_change`, `content_add` or
+`content_remove`.
+
 ## Known limits
 
-- A stage copy of a grouped item (an item on a non Live stage, with its own
-  id) is not in the group: group rules see the Live item.
 - `tap_item_access` is not asked about a governed grouped item: the group
   decides it.
 - The plugin item host call `query-items` drops a grouped item the viewer may
   not see through `check_access`, after its query, so its pages can come up
-  short until B298c.
+  short.
+- The directory and "My groups" are not stored Gather definitions, My groups pages at 50 memberships, the directory lists the first 100 groups of each type, no group type has its own invitation sweep on a schedule (a lapsed invitation is hidden and replaced on use; `expire_invitations` clears at most 500 a call), and the
+  `follow_group` flag is not registered: the site has no flags to register it
+  with.
 - A deleted user's cached grants are not retired; nobody can sign in as
   them, and the entries expire within the hour.

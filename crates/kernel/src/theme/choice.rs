@@ -1,0 +1,978 @@
+//! Which theme each blog renders with (themes part (b),
+//! `docs/design/themes.md`, "Theme choice").
+//!
+//! Every theme key lives in `site_config` under `(tenant_id, key)`:
+//!
+//! | Key | Scope | Who writes |
+//! |---|---|---|
+//! | `theme_default` | per blog | blog owner (allowlist) |
+//! | `theme_settings.<machine name>` | per blog | blog owner (allowlist) |
+//! | `theme_css.<machine name>` | per blog | the kernel only (part (c)) |
+//! | `themes_extra` | per blog | network administrator only |
+//! | `themes_offered` | network only | network administrator |
+//! | `theme_network_default` | network only | network administrator |
+//! | `theme_admin` | network only | network administrator |
+//!
+//! The engine keeps a [`ThemeMap`], built from those rows at start and
+//! rebuilt whole on every `Themes` generation bump, so a request never
+//! queries for its theme. A write here bumps that one whole kind
+//! generation; there is no per blog generation (see `docs/design/
+//! hosted-tenancy.md`, "Cache invalidation per blog"). Theme writes are rare
+//! owner and operator actions, so a whole rebuild on each is acceptable.
+//!
+//! A blog's own keys are read only as that blog's own rows, never the
+//! default tenant's; the network only keys only from the default tenant's
+//! rows.
+//!
+//! A settings save also stores, in the same transaction, the hash of the
+//! stylesheet those settings compile to (`theme_css.<machine name>`, themes
+//! part (c)), and the map carries it, so a page links its blog's sheet
+//! without reading a row.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::compile::{COMPILER, compile, is_sheet_hash, sheet_hash};
+use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
+use super::settings::ThemeSettings;
+use super::sheet::SheetRef;
+use crate::models::tenant::DEFAULT_TENANT_ID;
+
+/// `site_config` key, network only: the themes offered to every blog.
+/// Missing means every theme found except the `extra_only` ones.
+pub const THEMES_OFFERED_KEY: &str = "themes_offered";
+
+/// `site_config` key, network only: the theme a blog with no valid choice of
+/// its own renders with. Missing means stock.
+pub const NETWORK_DEFAULT_KEY: &str = "theme_network_default";
+
+/// `site_config` key, per blog, network administrator only: themes offered
+/// to that blog alone, `extra_only` ones included.
+pub const THEMES_EXTRA_KEY: &str = "themes_extra";
+
+/// `site_config` key prefix, per blog: the blog's settings for one theme.
+pub const SETTINGS_PREFIX: &str = "theme_settings.";
+
+/// `site_config` key prefix, per blog, written by the kernel only (part (c)).
+pub const CSS_PREFIX: &str = "theme_css.";
+
+/// One blog's theme, its settings for that theme, and the stylesheet they
+/// compile to.
+#[derive(Debug, Clone)]
+pub struct BlogTheme {
+    pub theme: String,
+    pub settings: Arc<ThemeSettings>,
+    /// The per blog sheet its pages link (`/_theme/{sha256}.css`).
+    pub sheet: SheetRef,
+}
+
+impl BlogTheme {
+    /// `theme` with `settings`, linking the sheet this binary compiles from
+    /// them, with no stored row behind it.
+    pub fn compiled(theme: String, settings: Arc<ThemeSettings>) -> Self {
+        Self {
+            sheet: SheetRef::compiled(&settings),
+            theme,
+            settings,
+        }
+    }
+}
+
+impl Default for BlogTheme {
+    fn default() -> Self {
+        Self::compiled(
+            STOCK.to_string(),
+            Arc::new(ThemeSettings::kernel_defaults()),
+        )
+    }
+}
+
+/// Every blog's theme, built from `site_config`.
+#[derive(Debug, Clone, Default)]
+pub struct ThemeMap {
+    /// The `/admin` theme, the network's.
+    pub admin: String,
+    /// A blog with no theme row of its own: the network default with its
+    /// defaults.
+    pub fallback: BlogTheme,
+    /// Every blog with a theme row of its own.
+    pub blogs: HashMap<Uuid, BlogTheme>,
+}
+
+impl ThemeMap {
+    /// The theme `tenant` renders with.
+    pub fn blog(&self, tenant: Uuid) -> &BlogTheme {
+        self.blogs.get(&tenant).unwrap_or(&self.fallback)
+    }
+}
+
+/// One `site_config` row the map is built from.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ThemeRow {
+    pub tenant_id: Uuid,
+    pub key: String,
+    pub value: Value,
+}
+
+/// A list of machine names stored as a JSON array of strings.
+fn names(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn loaded<'a>(themes: &'a [ThemeInfo], name: &str) -> Option<&'a ThemeInfo> {
+    themes.iter().find(|t| t.machine_name == name)
+}
+
+/// The themes offered to every blog: `offered` as stored, each loaded and
+/// not `extra_only`, or with no `themes_offered` stored, every loaded theme
+/// that is not `extra_only`. `themes` is the loaded themes, stock included.
+pub fn offered_names(themes: &[ThemeInfo], offered: Option<&[String]>) -> Vec<String> {
+    match offered {
+        Some(list) => list
+            .iter()
+            .filter(|name| loaded(themes, name).is_some_and(|t| !t.extra_only))
+            .cloned()
+            .collect(),
+        None => themes
+            .iter()
+            .filter(|t| !t.extra_only)
+            .map(|t| t.machine_name.clone())
+            .collect(),
+    }
+}
+
+/// The themes a blog may choose: the offered ones and its own extras that
+/// are loaded.
+pub fn available_to_blog(
+    themes: &[ThemeInfo],
+    offered: Option<&[String]>,
+    extra: &[String],
+) -> Vec<String> {
+    let mut names = offered_names(themes, offered);
+    for name in extra {
+        if loaded(themes, name).is_some() && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// Whether a blog may choose `name`; the refusal names the themes it may.
+pub fn check_blog_choice(
+    themes: &[ThemeInfo],
+    offered: Option<&[String]>,
+    extra: &[String],
+    name: &str,
+) -> Result<(), String> {
+    let available = available_to_blog(themes, offered, extra);
+    if available.iter().any(|n| n == name) {
+        return Ok(());
+    }
+    let why = if loaded(themes, name).is_none() {
+        format!("The theme {name} is not installed.")
+    } else {
+        format!("The theme {name} is not offered to this blog.")
+    };
+    Err(format!(
+        "{why} The themes offered are: {}.",
+        available.join(", ")
+    ))
+}
+
+/// The theme a blog with no valid choice renders with: the network default
+/// when it is loaded, not `extra_only`, and offered (when `themes_offered`
+/// is stored); otherwise stock.
+pub fn resolve_network_default(
+    themes: &[ThemeInfo],
+    offered: Option<&[String]>,
+    network_default: Option<&str>,
+) -> String {
+    match network_default {
+        Some(name) if offered_names(themes, offered).iter().any(|n| n == name) => name.to_string(),
+        _ => STOCK.to_string(),
+    }
+}
+
+/// The settings a blog has stored for `theme`, read leniently, each issue
+/// logged once at `warn`; the theme's defaults with nothing stored.
+fn read_settings(tenant: Uuid, theme: &ThemeInfo, stored: Option<&Value>) -> Arc<ThemeSettings> {
+    let Some(stored) = stored else {
+        return Arc::new(theme.schema.defaults.clone());
+    };
+    let (settings, issues) = ThemeSettings::read(&theme.schema, stored);
+    for issue in issues {
+        let line = format!(
+            "{tenant} {} {}: {}",
+            theme.machine_name, issue.field, issue.message
+        );
+        if super::settings::first_time(&line) {
+            tracing::warn!(
+                tenant = %tenant,
+                theme = %theme.machine_name,
+                field = %issue.field,
+                "{}",
+                issue.message
+            );
+        }
+    }
+    Arc::new(settings)
+}
+
+/// Build the map from the theme rows. `themes` is the loaded themes, stock
+/// included. The resolved theme of a blog is
+///
+/// 1. its own `theme_default`, if offered to it (`themes_offered`, or every
+///    theme but the `extra_only` ones without that key, or its own
+///    `themes_extra`) and loaded;
+/// 2. otherwise `theme_network_default`, when loaded, not `extra_only`, and
+///    offered;
+/// 3. otherwise stock.
+///
+/// The network only keys are read from the default tenant's rows only; a
+/// blog row for one is ignored.
+pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
+    let network = |key: &str| {
+        rows.iter()
+            .find(|r| r.tenant_id == DEFAULT_TENANT_ID && r.key == key)
+            .map(|r| &r.value)
+    };
+    let offered: Option<Vec<String>> = network(THEMES_OFFERED_KEY).and_then(names);
+    let offered = offered.as_deref();
+    let fallback_name = resolve_network_default(
+        themes,
+        offered,
+        network(NETWORK_DEFAULT_KEY).and_then(Value::as_str),
+    );
+    let stock = ThemeInfo::stock();
+    let info = |name: &str| loaded(themes, name).unwrap_or(&stock);
+    let fallback = BlogTheme::compiled(
+        fallback_name.clone(),
+        Arc::new(info(&fallback_name).schema.defaults.clone()),
+    );
+    let admin = network(ADMIN_THEME_KEY)
+        .and_then(Value::as_str)
+        .filter(|name| loaded(themes, name).is_some())
+        .unwrap_or(STOCK)
+        .to_string();
+
+    // Each blog's own rows.
+    #[derive(Default)]
+    struct Own<'a> {
+        default: Option<&'a str>,
+        extra: Vec<String>,
+        settings: HashMap<&'a str, &'a Value>,
+        css: HashMap<&'a str, &'a Value>,
+    }
+    let mut own: HashMap<Uuid, Own<'_>> = HashMap::new();
+    for row in rows {
+        if row.key == DEFAULT_THEME_KEY {
+            own.entry(row.tenant_id).or_default().default = row.value.as_str();
+        } else if row.key == THEMES_EXTRA_KEY {
+            own.entry(row.tenant_id).or_default().extra = names(&row.value).unwrap_or_default();
+        } else if let Some(theme) = row.key.strip_prefix(SETTINGS_PREFIX) {
+            own.entry(row.tenant_id)
+                .or_default()
+                .settings
+                .insert(theme, &row.value);
+        } else if let Some(theme) = row.key.strip_prefix(CSS_PREFIX) {
+            own.entry(row.tenant_id)
+                .or_default()
+                .css
+                .insert(theme, &row.value);
+        }
+    }
+
+    // What `check_blog_choice` allows, with the offered list worked out once
+    // for every blog rather than once per blog.
+    let offered_to_all = offered_names(themes, offered);
+    let may_choose = |extra: &[String], name: &str| {
+        offered_to_all.iter().any(|n| n == name)
+            || (extra.iter().any(|n| n == name) && loaded(themes, name).is_some())
+    };
+    let blogs = own
+        .into_iter()
+        .map(|(tenant, own)| {
+            let theme = match own.default {
+                Some(name) if may_choose(&own.extra, name) => name.to_string(),
+                _ => fallback_name.clone(),
+            };
+            let saved = own.settings.get(theme.as_str()).copied();
+            let settings = read_settings(tenant, info(&theme), saved);
+            let sheet = blog_sheet(
+                &settings,
+                saved.is_some(),
+                own.css.get(theme.as_str()).copied(),
+            );
+            (
+                tenant,
+                BlogTheme {
+                    theme,
+                    settings,
+                    sheet,
+                },
+            )
+        })
+        .collect();
+    ThemeMap {
+        admin,
+        fallback,
+        blogs,
+    }
+}
+
+/// A stored `theme_css.<machine name>` value: the hash, the compiler that
+/// wrote it and the settings revision it was compiled from. `None` when it
+/// is not that shape.
+pub fn stored_sheet(value: &Value) -> Option<(String, u64, i64)> {
+    let sha256 = value.get("sha256")?.as_str()?;
+    let compiler = value.get("compiler")?.as_u64()?;
+    let rev = value.get("settings_rev")?.as_i64()?;
+    is_sheet_hash(sha256).then(|| (sha256.to_string(), compiler, rev))
+}
+
+/// The sheet a blog's pages link: always the hash of this binary's own
+/// compilation of `settings`, so a page never links a hash whose bytes this
+/// binary does not serve as those very bytes (a row another compiler wrote,
+/// or one a config import wrote back beside other settings). The stored row
+/// supplies the settings revision, and is marked to be brought up to date
+/// on first serve when it does not hold this hash from this compiler and the
+/// blog has saved settings. One compile per blog per map rebuild, a few
+/// microseconds each.
+fn blog_sheet(settings: &ThemeSettings, saved: bool, css: Option<&Value>) -> SheetRef {
+    let compiled = SheetRef::compiled(settings);
+    let stored = css.and_then(stored_sheet);
+    let current = stored.as_ref().is_some_and(|(sha256, compiler, _)| {
+        *sha256 == compiled.sha256 && *compiler == u64::from(COMPILER)
+    });
+    SheetRef {
+        settings_rev: stored.map_or(0, |(_, _, rev)| rev),
+        needs_store: saved && !current,
+        ..compiled
+    }
+}
+
+/// Whether `key` is one the theme map is built from ([`read_rows`]), so a
+/// write to it, through any path, must rebuild the map on every server.
+pub fn is_theme_key(key: &str) -> bool {
+    [
+        THEMES_OFFERED_KEY,
+        NETWORK_DEFAULT_KEY,
+        ADMIN_THEME_KEY,
+        DEFAULT_THEME_KEY,
+        THEMES_EXTRA_KEY,
+    ]
+    .contains(&key)
+        || key.starts_with(SETTINGS_PREFIX)
+        || key.starts_with(CSS_PREFIX)
+}
+
+/// Every theme row: the network keys from the default tenant, each blog's
+/// own keys from every tenant. One query; at 10,000 blogs it reads about
+/// two rows per blog that chose a theme and saved its settings, plus one per
+/// further theme whose settings it kept (see `docs/design/themes.md`).
+pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
+    let network: Vec<String> = [THEMES_OFFERED_KEY, NETWORK_DEFAULT_KEY, ADMIN_THEME_KEY]
+        .map(String::from)
+        .to_vec();
+    let blog: Vec<String> = [DEFAULT_THEME_KEY, THEMES_EXTRA_KEY]
+        .map(String::from)
+        .to_vec();
+    let rows = sqlx::query_as::<_, ThemeRow>(
+        "SELECT tenant_id, key, value FROM site_config \
+         WHERE (tenant_id = $1 AND key = ANY($2)) \
+            OR key = ANY($3) \
+            OR starts_with(key, $4) \
+            OR starts_with(key, $5)",
+    )
+    .bind(DEFAULT_TENANT_ID)
+    .bind(&network)
+    .bind(&blog)
+    .bind(SETTINGS_PREFIX)
+    .bind(CSS_PREFIX)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Rebuild `engine`'s map from `site_config`. On a read failure the map in
+/// use is kept and `false` returned, so a generation watcher retries. The
+/// caller holds `engine.lock_applying()`.
+pub(crate) async fn rebuild_locked(pool: &sqlx::PgPool, engine: &super::ThemeEngine) -> bool {
+    match read_rows(pool).await {
+        Ok(rows) => {
+            engine.set_map(build_map(&engine.themes(), &rows));
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the theme settings; keeping the themes in use");
+            false
+        }
+    }
+}
+
+/// Who is writing a theme key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    /// A blog role: only the keys on the per blog allowlist
+    /// (`SiteConfig::blog_role_may_write`), and only its own blog's.
+    BlogRole,
+    /// A network administrator: every theme key but the kernel's own.
+    NetworkAdmin,
+}
+
+/// Why a theme key write was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// The writer may not write this key.
+    #[error("{0}")]
+    NotAllowed(String),
+    /// The value is not one this key may hold.
+    #[error("{0}")]
+    Refused(String),
+    /// The store failed.
+    #[error(transparent)]
+    Storage(#[from] anyhow::Error),
+}
+
+fn string(value: &Value, key: &str) -> Result<String, WriteError> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| WriteError::Refused(format!("{key} must be a theme's machine name.")))
+}
+
+fn list(value: &Value, key: &str) -> Result<Vec<String>, WriteError> {
+    names(value)
+        .ok_or_else(|| WriteError::Refused(format!("{key} must be a list of theme machine names.")))
+}
+
+async fn stored_offered(pool: &sqlx::PgPool) -> anyhow::Result<Option<Vec<String>>> {
+    Ok(crate::models::SiteConfig::get(pool, THEMES_OFFERED_KEY)
+        .await?
+        .as_ref()
+        .and_then(names))
+}
+
+async fn stored_extra(pool: &sqlx::PgPool, tenant: Uuid) -> anyhow::Result<Vec<String>> {
+    Ok(
+        crate::models::SiteConfig::get_own_for_tenant(pool, THEMES_EXTRA_KEY, tenant)
+            .await?
+            .as_ref()
+            .and_then(names)
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `tenant` may choose `name`, by the stored `themes_offered` and
+/// its own `themes_extra` ([`check_blog_choice`]). A store that cannot be
+/// read is an error, never an unrestricted list.
+pub async fn check_stored_choice(
+    pool: &sqlx::PgPool,
+    themes: &[ThemeInfo],
+    tenant: Uuid,
+    name: &str,
+) -> Result<(), WriteError> {
+    let offered = stored_offered(pool).await?;
+    let extra = stored_extra(pool, tenant).await?;
+    check_blog_choice(themes, offered.as_deref(), &extra, name).map_err(WriteError::Refused)
+}
+
+/// Check, store and apply one theme key for `tenant`, then tell every other
+/// server through the `Themes` generation. Returns the value stored (for
+/// `theme_settings.*`, every option resolved).
+///
+/// Refused: a key outside the blog role allowlist written by a blog role; a
+/// network only key for any tenant but the default one; `theme_css.*`
+/// (the kernel's); a `theme_default` or `theme_settings.*` for a theme not
+/// offered to the blog or not installed; settings that do not validate; an
+/// `extra_only` or uninstalled theme in `themes_offered` or as
+/// `theme_network_default`, or a network default outside a stored
+/// `themes_offered`; an uninstalled theme in `themes_extra`.
+pub async fn write(
+    pool: &sqlx::PgPool,
+    engine: &super::ThemeEngine,
+    tenant: Uuid,
+    writer: Writer,
+    key: &str,
+    value: Value,
+) -> Result<Value, WriteError> {
+    let network_only = [THEMES_OFFERED_KEY, NETWORK_DEFAULT_KEY, ADMIN_THEME_KEY].contains(&key);
+    let per_blog =
+        key == DEFAULT_THEME_KEY || key == THEMES_EXTRA_KEY || key.starts_with(SETTINGS_PREFIX);
+    if key.starts_with(CSS_PREFIX) {
+        return Err(WriteError::NotAllowed(format!(
+            "{key} is written by the kernel only."
+        )));
+    }
+    if !network_only && !per_blog {
+        return Err(WriteError::NotAllowed(format!("{key} is not a theme key.")));
+    }
+    if writer == Writer::BlogRole && !crate::models::SiteConfig::blog_role_may_write(key) {
+        return Err(WriteError::NotAllowed(format!(
+            "{key} is written by a network administrator only."
+        )));
+    }
+    if network_only && tenant != DEFAULT_TENANT_ID {
+        return Err(WriteError::NotAllowed(format!(
+            "{key} is a network setting, not a blog's."
+        )));
+    }
+
+    let themes = engine.themes();
+    // For a settings write: the theme and the hash of the sheet the settings
+    // compile to, stored in the same transaction.
+    let mut sheet: Option<(&str, String)> = None;
+    let stored = match key {
+        DEFAULT_THEME_KEY => {
+            let name = string(&value, key)?;
+            check_stored_choice(pool, &themes, tenant, &name).await?;
+            Value::String(name)
+        }
+        THEMES_EXTRA_KEY => {
+            let names = list(&value, key)?;
+            if let Some(missing) = names.iter().find(|n| loaded(&themes, n).is_none()) {
+                return Err(WriteError::Refused(format!(
+                    "The theme {missing} is not installed."
+                )));
+            }
+            serde_json::json!(names)
+        }
+        THEMES_OFFERED_KEY => {
+            let names = list(&value, key)?;
+            for name in &names {
+                match loaded(&themes, name) {
+                    None => {
+                        return Err(WriteError::Refused(format!(
+                            "The theme {name} is not installed."
+                        )));
+                    }
+                    Some(t) if t.extra_only => {
+                        return Err(WriteError::Refused(format!(
+                            "The theme {name} is offered only through a blog's own extra themes."
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            serde_json::json!(names)
+        }
+        NETWORK_DEFAULT_KEY => {
+            let name = string(&value, key)?;
+            match loaded(&themes, &name) {
+                None => {
+                    return Err(WriteError::Refused(format!(
+                        "The theme {name} is not installed."
+                    )));
+                }
+                Some(t) if t.extra_only => {
+                    return Err(WriteError::Refused(format!(
+                        "The theme {name} is offered only through a blog's own extra themes, \
+                         so it cannot be the network default."
+                    )));
+                }
+                Some(_) => {}
+            }
+            let offered = stored_offered(pool).await?;
+            if let Some(offered) = &offered
+                && !offered.contains(&name)
+            {
+                return Err(WriteError::Refused(format!(
+                    "The theme {name} is not offered; the themes offered are: {}.",
+                    offered.join(", ")
+                )));
+            }
+            Value::String(name)
+        }
+        ADMIN_THEME_KEY => {
+            let name = string(&value, key)?;
+            if loaded(&themes, &name).is_none() {
+                return Err(WriteError::Refused(format!(
+                    "The theme {name} is not installed."
+                )));
+            }
+            Value::String(name)
+        }
+        _ => {
+            // theme_settings.<machine name>
+            let name = key.strip_prefix(SETTINGS_PREFIX).unwrap_or_default();
+            check_stored_choice(pool, &themes, tenant, name).await?;
+            let theme = loaded(&themes, name)
+                .cloned()
+                .unwrap_or_else(ThemeInfo::stock);
+            let settings = ThemeSettings::validate(&theme.schema, &value)
+                .map_err(|e| WriteError::Refused(e.message))?;
+            sheet = Some((name, sheet_hash(&compile(&settings))));
+            settings.to_stored()
+        }
+    };
+
+    {
+        // Ordered with every reload on this server (see
+        // `ThemeEngine::lock_applying`).
+        let _applying = engine.lock_applying().await;
+        match &sheet {
+            Some((theme, sha256)) => {
+                // The settings and the hash of their sheet, in one
+                // transaction: no server ever reads one without the other.
+                let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
+                crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
+                store_saved_sheet(&mut *tx, tenant, theme, sha256).await?;
+                tx.commit().await.map_err(anyhow::Error::from)?;
+            }
+            None => {
+                crate::models::SiteConfig::set_in(pool, key, stored.clone(), tenant).await?;
+            }
+        }
+        rebuild_locked(pool, engine).await;
+    }
+    // One whole kind bump: every server rebuilds its map.
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
+    crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    Ok(stored)
+}
+
+/// `settings_rev` of a stored `theme_css` row, 0 when it has none: SQL
+/// shared by the save and the recompile, so both read it the same way.
+macro_rules! stored_rev {
+    () => {
+        "(CASE WHEN jsonb_typeof(site_config.value->'settings_rev') = 'number' \
+         THEN (site_config.value->>'settings_rev')::numeric ELSE 0 END)"
+    };
+}
+
+/// Store, with a settings save, the hash of the sheet the saved settings
+/// compile to: `theme_css.<theme>` = `{ "sha256", "compiler", "settings_rev" }`,
+/// the revision one more than the stored one (1 with none). `executor` is
+/// the save's transaction.
+async fn store_saved_sheet<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    tenant: Uuid,
+    theme: &str,
+    sha256: &str,
+) -> anyhow::Result<()> {
+    let key = format!("{CSS_PREFIX}{theme}");
+    sqlx::query(concat!(
+        "INSERT INTO site_config (tenant_id, key, value, updated) \
+         VALUES ($1, $2, jsonb_build_object('sha256', $3::text, 'compiler', $4::bigint, \
+                 'settings_rev', 1), NOW()) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET \
+             value = jsonb_build_object('sha256', $3::text, 'compiler', $4::bigint, \
+                     'settings_rev', ",
+        stored_rev!(),
+        "::bigint + 1), \
+             updated = NOW()"
+    ))
+    .bind(tenant)
+    .bind(&key)
+    .bind(sha256)
+    .bind(i64::from(COMPILER))
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Store a recompile's hash, compiled by compiler `compiler` from the
+/// settings at `settings_rev`, only where the stored row still holds that
+/// revision and no newer compiler wrote it: `WHERE settings_rev =
+/// $compiled_rev AND compiler <= $compiler`. So a recompile never replaces
+/// the hash of a save that landed after it read the settings, and an older
+/// binary never replaces a newer one's. With no row stored (settings saved
+/// before part (c)), inserts one at revision `settings_rev`. Returns whether
+/// the row changed.
+pub async fn store_recompiled(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+    theme: &str,
+    sha256: &str,
+    settings_rev: i64,
+    compiler: u32,
+) -> anyhow::Result<bool> {
+    if !is_sheet_hash(sha256) {
+        anyhow::bail!("not a stylesheet hash");
+    }
+    let key = format!("{CSS_PREFIX}{theme}");
+    let done = sqlx::query(concat!(
+        "INSERT INTO site_config (tenant_id, key, value, updated) \
+         VALUES ($1, $2, jsonb_build_object('sha256', $3::text, 'compiler', $4::bigint, \
+                 'settings_rev', $5::bigint), NOW()) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated = NOW() \
+         WHERE ",
+        stored_rev!(),
+        " = $5 \
+           AND (CASE WHEN jsonb_typeof(site_config.value->'compiler') = 'number' \
+                THEN (site_config.value->>'compiler')::numeric ELSE 0 END) <= $4 \
+           AND site_config.value IS DISTINCT FROM EXCLUDED.value"
+    ))
+    .bind(tenant)
+    .bind(&key)
+    .bind(sha256)
+    .bind(i64::from(compiler))
+    .bind(settings_rev)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn theme(name: &str, extra_only: bool) -> ThemeInfo {
+        ThemeInfo {
+            machine_name: name.to_string(),
+            name: name.to_string(),
+            extra_only,
+            dir: Some(std::path::PathBuf::from(format!("/nowhere/{name}"))),
+            ..ThemeInfo::stock()
+        }
+    }
+
+    fn themes() -> Vec<ThemeInfo> {
+        vec![
+            ThemeInfo::stock(),
+            theme("bolina", false),
+            theme("cronaca", false),
+            theme("kernelnews", true),
+        ]
+    }
+
+    fn row(tenant: Uuid, key: &str, value: Value) -> ThemeRow {
+        ThemeRow {
+            tenant_id: tenant,
+            key: key.to_string(),
+            value,
+        }
+    }
+
+    #[test]
+    fn a_missing_themes_offered_offers_every_theme_but_the_extra_only_ones() {
+        let themes = themes();
+        assert_eq!(
+            offered_names(&themes, None),
+            vec!["stock", "bolina", "cronaca"]
+        );
+        let offered = vec!["cronaca".to_string(), "kernelnews".into(), "gone".into()];
+        assert_eq!(
+            offered_names(&themes, Some(&offered)),
+            vec!["cronaca"],
+            "an extra_only or uninstalled name in a stored list is never offered"
+        );
+        assert_eq!(
+            available_to_blog(
+                &themes,
+                Some(&offered),
+                &["kernelnews".into(), "gone".into()]
+            ),
+            vec!["cronaca", "kernelnews"]
+        );
+        let e = check_blog_choice(&themes, Some(&offered), &[], "bolina").unwrap_err();
+        assert_eq!(
+            e,
+            "The theme bolina is not offered to this blog. The themes offered are: cronaca."
+        );
+        let e = check_blog_choice(&themes, None, &[], "gone").unwrap_err();
+        assert!(e.starts_with("The theme gone is not installed."), "{e}");
+        assert!(e.contains("stock, bolina, cronaca"), "{e}");
+        assert!(check_blog_choice(&themes, None, &[], "kernelnews").is_err());
+        assert!(check_blog_choice(&themes, None, &["kernelnews".into()], "kernelnews").is_ok());
+    }
+
+    #[test]
+    fn resolution_falls_back_to_the_network_default_then_stock() {
+        let themes = themes();
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let c = Uuid::now_v7();
+        let d = Uuid::now_v7();
+        let rows = vec![
+            // A blog row for a network key changes nothing. Listed first, so
+            // a read that ignored the tenant would find these.
+            row(d, NETWORK_DEFAULT_KEY, json!("bolina")),
+            row(d, THEMES_OFFERED_KEY, json!(["bolina"])),
+            row(
+                DEFAULT_TENANT_ID,
+                THEMES_OFFERED_KEY,
+                json!(["stock", "cronaca"]),
+            ),
+            row(DEFAULT_TENANT_ID, NETWORK_DEFAULT_KEY, json!("cronaca")),
+            // Offered: its own.
+            row(a, DEFAULT_THEME_KEY, json!("stock")),
+            // Not offered: the network default.
+            row(b, DEFAULT_THEME_KEY, json!("bolina")),
+            // Its own extra.
+            row(c, DEFAULT_THEME_KEY, json!("kernelnews")),
+            row(c, THEMES_EXTRA_KEY, json!(["kernelnews"])),
+            // Not installed: the network default.
+            row(d, DEFAULT_THEME_KEY, json!("removed")),
+        ];
+        let map = build_map(&themes, &rows);
+        assert_eq!(map.blog(a).theme, "stock");
+        assert_eq!(map.blog(b).theme, "cronaca");
+        assert_eq!(map.blog(c).theme, "kernelnews");
+        assert_eq!(map.blog(d).theme, "cronaca");
+        assert_eq!(map.blog(Uuid::now_v7()).theme, "cronaca", "no row at all");
+
+        // The network default withdrawn from themes_offered: stock for every
+        // blog relying on it.
+        let mut withdrawn = rows.clone();
+        withdrawn[2] = row(
+            DEFAULT_TENANT_ID,
+            THEMES_OFFERED_KEY,
+            json!(["stock", "bolina"]),
+        );
+        let map = build_map(&themes, &withdrawn);
+        assert_eq!(map.blog(b).theme, "bolina", "now offered");
+        assert_eq!(map.blog(d).theme, "stock");
+        assert_eq!(map.blog(Uuid::now_v7()).theme, "stock");
+
+        // An extra_only network default is never used.
+        let map = build_map(
+            &themes,
+            &[row(
+                DEFAULT_TENANT_ID,
+                NETWORK_DEFAULT_KEY,
+                json!("kernelnews"),
+            )],
+        );
+        assert_eq!(map.fallback.theme, "stock");
+
+        // Nothing stored at all: a single site install is stock, as before;
+        // its own theme_default is used as before.
+        let map = build_map(&themes, &[]);
+        assert_eq!(map.blog(DEFAULT_TENANT_ID).theme, "stock");
+        let map = build_map(
+            &themes,
+            &[row(DEFAULT_TENANT_ID, DEFAULT_THEME_KEY, json!("bolina"))],
+        );
+        assert_eq!(map.blog(DEFAULT_TENANT_ID).theme, "bolina");
+        assert_eq!(
+            map.blog(a).theme,
+            "stock",
+            "another blog never gets the default tenant's choice"
+        );
+    }
+
+    /// The map links this binary's compilation of the settings it holds,
+    /// whatever hash is stored; a stored row that is not that hash from this
+    /// compiler is marked to be stored when the blog has saved settings; a
+    /// malformed row is ignored.
+    #[test]
+    fn the_map_links_only_the_hash_of_the_settings_it_holds() {
+        use super::super::compile::{COMPILER, compile, sheet_hash};
+        let themes = vec![ThemeInfo::stock()];
+        let a = Uuid::now_v7();
+        let stored = "c".repeat(64);
+        let settings = json!({ "v": 1, "values": { "density": "airy" } });
+        let compiled = {
+            let (s, _) = ThemeSettings::read(&ThemeInfo::stock().schema, &settings);
+            sheet_hash(&compile(&s))
+        };
+        let with_css = |css: Value| {
+            build_map(
+                &themes,
+                &[
+                    row(a, "theme_settings.stock", settings.clone()),
+                    row(a, "theme_css.stock", css),
+                ],
+            )
+        };
+        // The row this compiler wrote for these settings: linked, current.
+        let map = with_css(json!({ "sha256": compiled, "compiler": COMPILER, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(sheet.sha256, compiled);
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(!sheet.needs_store);
+
+        // A row at this compiler whose hash is not these settings' (a config
+        // import wrote it back beside other settings): never linked.
+        let map = with_css(json!({ "sha256": stored, "compiler": COMPILER, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(
+            sheet.sha256, compiled,
+            "a hash of other settings is not linked"
+        );
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(sheet.needs_store);
+
+        let map =
+            with_css(json!({ "sha256": stored, "compiler": COMPILER + 1, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(
+            sheet.sha256, compiled,
+            "another compiler's hash is not linked"
+        );
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(sheet.needs_store);
+
+        for bad in [
+            json!({ "sha256": "</style>", "compiler": COMPILER, "settings_rev": 1 }),
+            json!({ "sha256": stored.to_uppercase(), "compiler": COMPILER, "settings_rev": 1 }),
+            json!("x"),
+        ] {
+            let sheet = with_css(bad.clone()).blog(a).sheet.clone();
+            assert_eq!(sheet.sha256, compiled, "{bad}");
+            assert_eq!(sheet.settings_rev, 0, "{bad}");
+        }
+
+        // Settings saved before part (c), no row: compiled, stored on serve.
+        let map = build_map(&themes, &[row(a, "theme_settings.stock", settings.clone())]);
+        assert_eq!(map.blog(a).sheet.sha256, compiled);
+        assert!(map.blog(a).sheet.needs_store);
+        // Nothing saved: the defaults' sheet, nothing to store.
+        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults()));
+        let map = build_map(&themes, &[row(a, DEFAULT_THEME_KEY, json!("stock"))]);
+        assert_eq!(map.blog(a).sheet.sha256, defaults);
+        assert!(!map.blog(a).sheet.needs_store);
+        assert_eq!(map.blog(Uuid::now_v7()).sheet.sha256, defaults);
+        assert!(is_theme_key("theme_css.stock"));
+    }
+
+    #[test]
+    fn a_blogs_settings_are_its_own_and_read_per_field() {
+        let mut bolina = theme("bolina", false);
+        bolina.schema.options.post_list = vec![
+            super::super::settings::PostList::Log,
+            super::super::settings::PostList::Cards,
+        ];
+        bolina.schema.defaults.post_list = Some(super::super::settings::PostList::Log);
+        let themes = vec![ThemeInfo::stock(), bolina];
+        let a = Uuid::now_v7();
+        let rows = vec![
+            row(DEFAULT_TENANT_ID, DEFAULT_THEME_KEY, json!("bolina")),
+            row(
+                DEFAULT_TENANT_ID,
+                "theme_settings.bolina",
+                json!({ "v": 1, "values": { "scheme": "dark", "post_list": "cards" } }),
+            ),
+            row(a, DEFAULT_THEME_KEY, json!("bolina")),
+            row(
+                a,
+                "theme_settings.bolina",
+                json!({ "v": 1, "values": { "post_list": "grid", "scheme": "light" } }),
+            ),
+        ];
+        let map = build_map(&themes, &rows);
+        let mine = &map.blog(a).settings;
+        assert_eq!(mine.scheme, super::super::settings::Scheme::Light);
+        assert_eq!(
+            mine.post_list,
+            Some(super::super::settings::PostList::Log),
+            "the bad field is the default, not the default tenant's cards"
+        );
+        let b = Uuid::now_v7();
+        assert_eq!(
+            map.blog(b).settings.scheme,
+            super::super::settings::Scheme::Device,
+            "a blog with nothing stored has stock defaults, not the default tenant's"
+        );
+    }
+}

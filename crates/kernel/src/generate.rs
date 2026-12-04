@@ -317,8 +317,10 @@ pub async fn generate(
            SELECT rev, id, author, title, 1, fields, created, 'generated' FROM src \
          ) \
          INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
-                           changed, promote, sticky, fields, comment_count, language) \
-         SELECT id, rev, 'blog', title, author, 1, created, created, 0, 0, fields, comment_count, 'en' \
+                           changed, promote, sticky, fields, comment_count, language, \
+                           item_group_id) \
+         SELECT id, rev, 'blog', title, author, 1, created, created, 0, 0, fields, comment_count, 'en', \
+           id \
          FROM src",
         item_id = id_sql(seed, "item", "n"),
         rev_id = id_sql(seed, "rev", "n"),

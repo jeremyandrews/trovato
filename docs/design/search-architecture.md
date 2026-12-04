@@ -1,146 +1,110 @@
-# Trovato Search Architecture
+# Trovato search architecture
 
-**Status:** Design complete; Phase 1 index pipeline implemented
-**Date:** 2026-02-22
-**Context:** Progressive enhancement search architecture inspired by [The Practical Path to AI Search](https://www.tag1.com/how-to/the-practical-path-to-ai-search/). Adapted from Tag1's production implementation to Trovato's Rust/WASM plugin architecture.
+Search has two backends that serve different readers. PostgreSQL full text search answers server side callers: the `/search` page without JavaScript, the JSON API, the chat retrieval step and anything that has no browser. A static Pagefind index answers the browser, instantly and with no server load, and optional AI stages add query expansion, summaries and follow-up questions on top of it. Each stage works without the ones after it, so a site can run on Postgres alone, add the static index, or add AI.
 
----
+The static index is built by the kernel, not by a plugin, because a WASM plugin has no filesystem. The kernel serves search AI from its own routes for the same reason it serves chat: it holds the provider keys.
 
-## The Problem
+## The two backends
 
-Trovato already has tsvector-based full-text search (PostgreSQL, server-side). It works, but:
+### PostgreSQL full text search
 
-1. **Every search is a round-trip.** User types, browser hits the server, PostgreSQL runs the query, results come back. Fast, but never instant.
-2. **Keyword-only.** Searching "performance issues" won't find an article about "site speed optimization." Users don't think in keywords; they think in concepts.
-3. **No progressive enhancement.** Results are all-or-nothing. The user waits for the server, sees results, done. No opportunity to enrich results after the initial display.
+`item.search_vector` is a `tsvector` that a trigger keeps current. The trigger `trg_item_search` fires before an insert, or before an update of `title`, `fields` or `type`, and calls the function `item_search_vector`. A second trigger on `comment` recomputes the vector of an item when a comment is written, edited, published, unpublished, moved or deleted, so a comment is searchable inside its own transaction.
 
-The goal: instant client-side results with no server load for basic searches, AI-powered semantic understanding layered on top, and AI summaries for a conversational search experience. All without requiring vector databases or embedding pipelines as a prerequisite.
+The vector holds:
 
----
+- the title, at weight A;
+- every text field the type declares (`Text` and `TextLong`, value and summary), plus a `Link` field's title and a `List` field's label, each at its weight from `search_field_config`, and at D when it has none. A weight says how much a field counts. It does not decide whether the field is searched;
+- the body and subject of every published comment under a published parent, at D, unless the item's comment mode is hidden.
 
-## Architecture: Four-Stage Progressive Enhancement
+Markup is stripped before indexing. The `search_field_config` table maps a content type (`bundle`) and a field name to a weight letter from A to D, one row per pair. An administrator sets weights on the type's search screen, and a site can carry them in a config set.
 
-The core insight: show something instantly, then make it smarter. Each stage adds intelligence, and each stage is independently useful. A site can ship Stage 1 alone and add stages later.
+A type can switch itself out of search or switch its comments out. Both are stored in the type's settings under `search`, as `{"include": ..., "comments": ...}`, and only an explicit `false` turns one off. The screen is `/admin/structure/types/{type}/search` and needs `administer site`. Saving it recomputes the type's vectors and queues the type's items for the static index.
 
-```
-User types query
-    |
-    +-> Stage 1: Pagefind (client-side, ~50ms, no server)
-    |        +-> Instant keyword results displayed
-    |
-    +-> Stage 2: AI Query Expansion (server-side, ~500ms)
-    |        +-> Expanded terms sent back to client
-    |              +-> Client re-queries Pagefind with expanded terms
-    |                    +-> Additional results merged into display
-    |
-    +-> Stage 3: Result Merging & Re-ranking (client-side)
-    |        +-> Deduplicate, apply ranking signals, reorder display
-    |
-    +-> Stage 4: AI Summary (server-side, ~2s, plain JSON response)
-             +-> Synthesized answer appears above results
-```
+`SearchService::search` builds the query. The visitor's words are read the way `websearch_to_tsquery` reads them: every word must match, a quoted phrase matches as a phrase, `or` matches either side and a leading dash excludes a word. The kernel then renders each word as a prefix match, so `kernel` finds `kerneltrap`. Parsing never fails on punctuation. Results are ranked by `ts_rank` times the type boost from the search settings, then by creation date, and each carries a `ts_headline` snippet with markup stripped.
 
-### Stage 1: Pagefind (Client-Side Instant Search)
+What a visitor finds depends on who they are, in one predicate shared by the count and the page, so a total never counts a row the page does not show. Server search covers the Live stage and, for a holder of `use stages` who switched to a stage, that stage as well. It needs `search content` and `access content`. [../admin-permissions.md](../admin-permissions.md#search) lists who finds what, including unpublished items, group rules and plugin access answers.
 
-[Pagefind](https://pagefind.app/) is a Rust/WASM-based static search library. The search index is pre-built, chunked, and served as static files. The browser downloads only the index fragments it needs (~300kB even for 50,000+ pages). Search runs entirely in the browser -- zero server load, zero latency beyond the local WASM execution.
+### The static Pagefind index
 
-**How it works in Trovato:**
+[Pagefind](https://pagefind.app/) is a static search library: a prebuilt, chunked index in static files, and a script that loads only the pieces a query needs. Search runs in the browser. There is no request and no query on the server, a CDN can serve the files, and a very large site's index loads in pieces.
 
-- **Change detection (kernel):** Every write that changes what an item's search page holds queues that item in `search_index_queue`, with a reason. Writes to `item`, `comment` and `url_alias` rows are queued by triggers on those tables, in the write's own transaction, whoever makes them (the services, pathauto, a plugin's raw SQL). The other writers are the content type search switches and field weights (every item of the type), workspace publishing, and plugins changing something no trigger sees, such as data their `tap_field_access` reads, which call `host::search_index_enqueue` ([the rule](../plugin-development.md#the-static-search-index-queue-what-you-change)). Scheduled publishing writes through the item API. Nothing polls. The `pagefind_index_status` table remains the switch that says the site wants the index, and carries an operator's full rebuild request (`trovato search rebuild`).
-- **Index generation (kernel):** Each cron run drains the queue in batches of 200, rewriting only the queued items' fragments, the word chunks their words are in, the meta file and `pagefind-entry.json` (`cron/search_update.rs`; see [incremental-search-index.md](incremental-search-index.md#part-3-as-built)). A full build, which exports live-stage published items as HTML fragments (title, every text field, published comments, metadata; see [What Goes in the Index](#what-goes-in-the-index)), builds the Pagefind 1.3.0 index natively (crate `trovato-search-index`; no `pagefind` binary), and publishes it into `PAGEFIND_OUTPUT_DIR`, entry file last (`./static/pagefind/` by default, served at `/static/pagefind/`), runs only when there is no index yet, when an operator asks, when tombstones pass the compaction threshold, or when a precondition of the update fails (logged at `warn` with the reason).
-- **Why the kernel:** WASM plugins run in sandboxed instances with no access to the filesystem. The kernel writes the index files; the `trovato_search` plugin switches the index on and reports the queue length from `tap_cron`.
-- **Client-side search:** The Pagefind JS library loads in the browser. When the user types, Pagefind searches its local index and returns results. No HTTP request, no database query, no server involvement.
-- **Fallback:** If JavaScript is disabled or Pagefind fails to load, the search form submits to the server-side tsvector endpoint. Progressive enhancement means the server-side search is always available.
+The index contains only what an anonymous visitor may see. The files are public, so the kernel builds them as the anonymous role through the same item and field access seam a page view uses. An unpublished item, an item on a stage other than Live, a field a plugin denies to anonymous visitors, and an unpublished or held comment are never in it. The index is Live only. Server search is the way to search a stage.
 
-**Why Pagefind, not tsvector-first:**
+Each indexed page holds the item's title (weight A, also its Pagefind title), every text field at its weight, and every published comment the item page shows. Each text field is its own element with a `data-pagefind-weight` that keeps the ratios of PostgreSQL's default `ts_rank` weights, scaled so A is Pagefind's maximum:
 
-- **Zero server load** for the most common operation (basic search). The server only gets involved when AI enrichment is requested.
-- **Scales with CDN.** The index is static files. 10,000 concurrent searches cost nothing -- they're all local WASM execution.
-- **Offline-capable.** Once the index is cached, search works without a network connection (Service Worker territory, but the foundation is there).
-- **Faster cold start.** Even the very first search is ~50ms. tsvector requires a round-trip regardless.
+| Letter | `ts_rank` weight | `data-pagefind-weight` |
+|---|---|---|
+| A | 1.0 | 10.0 |
+| B | 0.4 | 4.0 |
+| C | 0.2 | 2.0 |
+| D | 0.1 | 1.0 |
 
-**tsvector's role:** tsvector remains the server-side search backbone for programmatic use -- Gather queries in plugin code, API consumers, admin search, cron jobs, anything without a browser. Pagefind is the user-facing default; tsvector is the server-side workhorse.
+A changed weight reaches the browser at the next index build. Values are indexed as plain text, never as markup.
 
-### Stage 2: AI Query Expansion
+The browser loads the index only when the `trovato_search` plugin is enabled and an index exists. Without JavaScript, or when the index fails to load, the search form submits to the server and `/search` answers from PostgreSQL.
 
-When the user searches, the query also goes to the server (async, non-blocking -- Stage 1 results are already visible). The server calls `ai_request(operation: Chat)` with a prompt like:
+#### How the index is built
 
-```
-Given the search query "{query}", generate 4-6 related search terms
-that cover synonyms, related concepts, and alternative phrasings.
-Return only the terms, comma-separated. Be specific to the domain;
-avoid generic terms like "technology" or "solution."
-```
+The index is a Pagefind 1.3.0 bundle written by the `trovato-search-index` crate: Pagefind's own tokenizer, vendored, and the file formats, written natively, so no `pagefind` binary runs and the stock `pagefind.js` reads the result. The kernel publishes it into `PAGEFIND_OUTPUT_DIR` (`./static/pagefind/` by default), which it serves at `/static/pagefind/`. Every server must see the same directory (see [../deployment/multi-server.md](../deployment/multi-server.md)).
 
-The LLM returns expanded terms. These go back to the client, which runs them through Pagefind again. New results merge into the existing display.
+Change detection is a queue, so nothing polls:
 
-**Key design decisions:**
+- Triggers on `item`, `comment` and `url_alias` put the affected item in `search_index_queue`, in the writing transaction, whoever writes: the services, pathauto, or a plugin's own SQL. One row per item, the last write wins, with a reason.
+- Saving a type's search switches or a field weight queues every item of the type. Publishing a stage queues every item the publish moves or deletes.
+- A plugin changing something no trigger sees, such as data its `tap_field_access` reads, calls the `search_index_enqueue` host function ([the rule](../plugin-development.md#the-static-search-index-queue-what-you-change)).
 
-- **Expansion runs server-side** because it needs `ai_request()` and the LLM API. But the expanded terms feed back into Pagefind on the client -- the actual search is still client-side.
-- **Cache aggressively.** The same query always produces similar expansions. Cache the expansion results (KV store, in-memory, or even a simple lookup table) to avoid redundant LLM calls. The article recommends this explicitly.
-- **Filter aggressively.** Early implementations found that generic expansions ("technology", "software") pollute results. The prompt constrains this, and a blocklist of overly-generic terms provides a safety net.
-- **This is where tsvector could optionally supplement.** If there are Items not in the Pagefind index (content on a stage other than Live, which server search reads for a `use stages` holder, or content created since the last re-index), a parallel tsvector query with the expanded terms catches them. The results merge client-side.
+Each cron run applies the queue (`cron/search_update.rs`). It takes queued items in batches of 200, oldest first. Under the advisory lock `pg_advisory_xact_lock(hashtext('search_index'))` it renders each item, tokenizes it, frees or tombstones its old page slot, and rewrites only the word chunks its old and new words live in, plus the meta file. It then publishes the new hashed files and writes `pagefind-entry.json` last, so a browser never sees an entry that points at missing files. Files no longer referenced are deleted after 24 hours, so a tab holding an older meta keeps working. The ledger tables (page slots, term cache, chunk plan, generation) are updated in the same transaction that deletes the applied queue rows.
 
-### Stage 3: Result Merging & Re-ranking
+An edit or a comment is searchable at the next cron run, and only the files it touched are rewritten. A full build, through the page ledger in `cron/search_index.rs`, runs when:
 
-With results from both the original query and expanded terms, the client deduplicates by URL/Item ID and applies ranking signals:
+- there is no index or no entry file yet;
+- an operator asks (`trovato search rebuild`, which sets `rebuild_requested` in `pagefind_index_status`);
+- tombstones pass the compaction threshold, `index_compaction_percent` (5 percent of a language's page slots by default), so one build renumbers densely;
+- more than 1,000 items are queued and they are more than a quarter of the index, where a full build costs less;
+- a precondition of the update fails, which is logged at `warn` with the reason.
 
-**Ranking signals:**
+The design record for the ledger, the update order and the measurements is [incremental-search-index.md](incremental-search-index.md#part-3-as-built).
 
-- **Exact match boost:** Results where search terms appear together rank higher than results where they're scattered. Title matches outweigh body matches.
-- **Recency decay:** Exponential decay with a configurable half-life (default: 1 year). New content gets a 50% boost, 1-year-old content 25%, 2-year-old 12.5%. Past a threshold (default: 5 years), an age penalty kicks in, capped at 30%. Authoritative older content can still surface.
-- **Priority pages:** Admin-configured mapping of keywords to authoritative pages. Searching "team" always shows the Team page first, regardless of keyword frequency elsewhere.
-- **Content type boost:** Configurable per content type. Documentation pages might rank higher than blog posts for technical queries.
+The `trovato_search` plugin does two small things. Its migration creates `pagefind_index_status`, and having that table is the signal that the site wants the index. Its `tap_cron` reports how many items are queued.
 
-```
-final_score = base_relevance x exact_match_boost x recency_factor x priority_boost x type_boost
+## Ranking in the browser
+
+`scolta.js` runs Pagefind, scores what it returns and merges the results of every query. The score of one result is:
+
+```text
+score = (pagefind_rank + recency + title_match + excerpt_match) * source_weight * type_boost * priority_boost
 ```
 
-These signals are multiplicative. The formula runs entirely client-side -- it's just arithmetic on the result metadata Pagefind already provides (or that we inject into the index at build time).
+| Signal | How it works |
+|---|---|
+| `pagefind_rank` | Position in Pagefind's own order, scaled from 1 down to 0 |
+| Recency | A boost of `recency_boost_max` that halves every `recency_half_life_days`. Past `recency_penalty_after_days` a penalty of 0.05 per extra year applies, capped at `recency_max_penalty`. With the defaults, new content gets 0.5, a year old gets 0.25, two years old 0.125 |
+| Title match | `title_match_boost` scaled by how many query terms appear as whole words in the title, and `title_all_terms_multiplier` when all do |
+| Excerpt match | `content_match_boost` scaled by the share of terms found as whole words in the excerpt |
+| Source weight | Each query term carries a weight. A result found through an expansion term is scored against that term and, at half the term's weight, against the original query, and the higher score wins |
+| Type boost | `type_boosts[type]`, 1.0 when a type has none |
+| Priority pages | `priority_boost` when the normalized query contains a configured keyword as a whole word and the result's path is the configured path |
 
-**UI elements (not AI, but part of the search UX):**
+Results are de-duplicated by URL and then by near-identical titles, and the search strips stopwords before it queries Pagefind or asks for expansions.
 
-- Autocomplete with recent search history and title suggestions
-- Content type filters (Blog, Documentation, Case Study, etc.)
-- Date range filtering
-- Result count announced for screen readers, proper ARIA labels on interactive elements
+### Which backend applies which signal
 
-### Stage 4: AI Summary Generation
+| Signal | Browser (`scolta.js`) | Server (`SearchService::search`) |
+|---|---|---|
+| Field weights | Yes, as `data-pagefind-weight` in the index | Yes, as `setweight` in the vector |
+| Title as weight A | Yes | Yes |
+| Type boost | Yes | Yes, multiplied into `ts_rank` through two arrays joined with `unnest`, in the same query |
+| Priority pages | Yes | No |
+| Recency boost and age penalty | Yes | No |
+| Title and excerpt match boosts | Yes | No |
 
-The top N results' URLs go to the server; it resolves each one to an item and reads only what the calling viewer may see. An `ai_request(operation: Chat)` call synthesizes a summary answer from that server built context, returned as a plain JSON response, not streamed.
+Recency, the match boosts and priority pages stay browser signals by design. Pagefind's results already carry the date, title and excerpt they need, and server search is the fallback and the API, not the ranked experience. A type boost is a statement about the content, so it applies in both places.
 
-**Prompt engineering matters:**
+## Search settings
 
-- Keep responses concise (configurable max tokens)
-- Cite sources with clickable links to the actual results
-- Acknowledge when the results don't actually answer the question (don't hallucinate)
-- Include the user's original query in the prompt for relevance
+The ranking signals, the AI stage switches and the analytics switches are one typed model, `SearchSettings` (`crates/kernel/src/search/settings.rs`). It is stored as one JSON value under the `site_config` key `search` and edited at `/admin/config/search` (permission `administer site`). Config export carries it inside the `variable` entity like any other `site_config` row.
 
-**Conversational follow-up:** After the initial summary, the user can ask follow-up questions. The system extracts keywords from the follow-up, runs additional Pagefind searches for newly relevant content, and sends their URLs alongside the conversation history so the server can build a response that builds on the previous answer from content it resolves and access checks itself, returned as plain JSON, not streamed.
-
-**Sentiment analysis:** Each interaction carries a signal. Follow-up phrasing reveals satisfaction, confusion, or unmet needs. A fast, cheap model classifies sentiment asynchronously. The classifications feed into analytics -- high "unsatisfied" rates on a topic flag content gaps, "confused" responses flag clarity problems. This runs async; users never wait for it.
-
----
-
-## Search Settings (as built)
-
-The ranking signals, the AI stage switches and the analytics switches are one
-typed model, `SearchSettings` (`crates/kernel/src/search/settings.rs`), stored as
-one JSON value under the `site_config` key `search` and edited at
-`/admin/config/search` (permission `administer site`). Config export carries it
-inside the `variable` entity like any other `site_config` row. Every reader goes
-through `SearchSettings::load`, which reads the kernel's two tier cache (key
-`search_settings`) and falls back to the database: a search request costs no
-database round trip for its settings. Saving through the screen drops the cached
-copy; a value written another way (config import, a hand edit) takes effect when
-the cached copy expires, within five minutes. A missing key is the defaults; a
-value that does not parse or is out of range is the defaults with a warning in
-the log.
-
-The defaults are the values `templates/search.html` carried as a literal JSON
-block before the model existed, so a site that never opens the screen ranks
-exactly as it did. The search page now renders that block from the model, with
-Tera's `json_encode` filter.
+Every reader goes through `SearchSettings::load`, which reads the shared cache under the key `search_settings` and falls back to the database, so a search request costs no database round trip for its settings. Saving through the screen drops the cached copy. `trovato config import` and `trovato cache clear` drop it too. A value written any other way takes effect when the cached copy expires, within five minutes. A missing key means the defaults. A value that does not parse or is out of range means the defaults, with a warning in the log. The search page renders its browser configuration from the model into a `scolta-config` block.
 
 | Setting | Default | Range |
 |---|---|---|
@@ -164,432 +128,90 @@ Tera's `json_encode` filter.
 | `analytics_enabled` | on | |
 | `analytics_retention_days` | 90 | 1 to 365 |
 | `sentiment_enabled` | off | |
-| `index_compaction_percent` | 5.0 | 0.5 to 50: the share of a language's Pagefind page slots that may be tombstones (left by deleted or unpublished items and not yet reused) before cron compacts the index with one full build that renumbers densely; see [incremental-search-index.md](incremental-search-index.md#compaction) |
+| `index_compaction_percent` | 5.0 | 0.5 to 50 |
 
-### Which backend applies which signal
+`index_compaction_percent` is the share of a language's Pagefind page slots that may be tombstones (left by deleted or unpublished items and not yet reused) before cron compacts the index. See [incremental-search-index.md](incremental-search-index.md#compaction).
 
-| Signal | Browser (Pagefind, `scolta.js` `scoreResults`) | Server (`SearchService::search`, tsvector) |
-|---|---|---|
-| Field weights (`search_field_config`, per type) | yes, as `data-pagefind-weight` in the index | yes, as `setweight` in the trigger |
-| Title as weight A | yes | yes |
-| Type boost | yes, multiplies the score by `TYPE_BOOSTS[meta.type]` | yes, multiplies `ts_rank`; the boosts are bound as two arrays and joined with `unnest`, in the same query |
-| Priority pages | yes, multiplies by `priority_boost` when the normalized query holds the keyword as a whole word and the result URL is the path | no |
-| Recency boost and age penalty | yes | no |
-| Title and excerpt match boosts | yes | no |
+## The AI stages
 
-Recency, the match boosts and priority pages stay browser signals by design: the
-brief puts them in the browser, where Pagefind's results already carry the date,
-title and excerpt they need, and server search is the fallback and the API, not
-the ranked experience. Type boosts are applied in both because a type boost is a
-statement about the content, not about the page it is shown on.
+The three stages are kernel routes under `/api/v1/search`. They are not tied to a plugin gate. Each asks for the `use ai` permission, which a default install grants to every role that may search, so an ordinary visitor gets them. A signed-in person's calls count against their token budget and an anonymous visitor's against the site level anonymous cap. They resolve the site's default Chat provider and send through `AiProviderService::chat_once`, the kernel's one send path ([ai-integration.md](ai-integration.md)).
 
-### Field weights in the Pagefind index
+Each endpoint reads its stage switch first and answers 404 with a short JSON error when the stage is off, before any cache or provider work, so switching a stage off stops the spending. `/followup` answers 400 to a conversation with more user turns than `max_followups` plus one (the opening question), counted on `messages`. Each message must have a user or assistant role and the last must be a user question. All three routes enforce a 64 KiB request body limit and reject queries longer than `MAX_QUERY_LENGTH`.
 
-Each text field is its own element inside `data-pagefind-body`, with a
-`data-pagefind-weight` from its letter, at the ratios of PostgreSQL's default
-`ts_rank` weights scaled so A is Pagefind's maximum:
+Rate limits apply per client in the `search_expand` (30 a minute), `search_summarize` (10) and `search_followup` (5) buckets. The beacon described below uses the general `search` bucket (20 a minute).
 
-| Letter | `ts_rank` weight | `data-pagefind-weight` |
-|---|---|---|
-| A | 1.0 | 10.0 |
-| B | 0.4 | 4.0 |
-| C | 0.2 | 2.0 |
-| D | 0.1 | 1.0 |
+### Stage 1: instant results
 
-The title is A, as in the trigger, and sits inside the indexed region with
-`data-pagefind-meta="title"`, so a title alone is findable. Fields are ordered by
-weight, then by name. A text field with no configured weight is indexed at D. A changed weight reaches the browser at the
-next index build.
+The browser queries Pagefind and shows keyword results with no round trip. This stage needs no AI.
 
-### AI stages are enforced on the server
+### Stage 2: query expansion
 
-`/api/v1/search/expand`, `/summarize` and `/followup` read the settings first
-and answer 404 with a short JSON error when their stage is off, before any cache
-or provider work. The browser still supplies the visitor's query on all three, and a follow-up
-takes the conversation so far (earlier assistant turns included, which the
-server cannot verify, so they are only size bounded). What it no longer
-supplies is the content of the search results: `/summarize` and `/followup` take `results: [{url}]`, the server resolves each
-URL to an item and reads only what the calling viewer may see
-(`ItemService::filter_page_for_view`), cut to `ai_summary_max_chars` characters per item. Each result reaches the
-model with its URL. A follow-up cuts each message to `ai_summary_max_chars`, and
-the messages after the opening one to `max_followups` times that between them
-(oldest dropped first). A follow-up must end on a `user` message. A request body
-that does not fit the strict shape (an old client sending `context`, say) is
-refused with 400.
-`/followup`'s `messages` must carry a role of `user` or `assistant`
-(case-insensitively) or the request is refused with 400; it then answers 400 to
-a conversation holding more `user` turns than `max_followups` plus one (the
-opening question). A query over `search::MAX_QUERY_LENGTH`, on any of the
-three, is refused with 400, and a request body over 64 KiB with 413.
+`POST /api/v1/search/expand` asks the Chat provider for related terms: synonyms, related concepts and alternative phrasings, specific to the site. The prompt, resolved with the site's name and slogan (`search/prompts.rs`), forbids overly generic terms. The terms go back to the browser, which runs each through Pagefind and merges the results. Semantic understanding comes from the model at read time, so no embeddings are needed.
 
----
+Expansions are cached in the shared cache under a key that hashes the normalized query with the site name, the slogan and the prompt, so a rename or a prompt change makes new entries. The time to live is the `CACHE_TTL_SEARCH_EXPAND` setting, 30 days by default, because an expansion costs provider tokens and does not go stale like content. A value of 0 turns the cache off. Entries carry the tag `search_expand`. Only a real expansion is cached.
 
-## Search Analytics (as built)
+### Stage 3: summary
 
-What visitors search for, counted per UTC day, without the kernel storing
-anything that identifies a person. On by default; switched off, and its
-retention set, on `/admin/config/search`. Read at `/admin/reports/search`.
+`POST /api/v1/search/summarize` takes the query and result URLs. The server resolves item paths and aliases, checks item and field access for the caller, and builds excerpts from up to `ai_summary_top_n` visible items within `ai_summary_max_chars`. With visible context it calls the provider and returns one JSON object, `{"summary": "..."}`, up to 500 tokens. The reply is not streamed. The prompt tells the model to answer from the excerpts only, to link only to URLs that appear in them, and to say so when they do not answer the question.
 
-**What is stored, and only this.** Two tables:
+### Stage 4: follow-up
+
+`POST /api/v1/search/followup` continues the conversation and returns `{"response": "..."}`. The browser runs further Pagefind searches for the follow-up's terms and sends their URLs. The server applies the same access checks as for a summary. Both routes reject client supplied excerpts and context. The browser renders answer links only for HTTP, HTTPS and local paths. When both `sentiment_enabled` and `analytics_enabled` are on, a successful follow-up also queues the visitor's previous exchange for classification (see below).
+
+## Search analytics
+
+Analytics counts what visitors search for, per UTC day, without storing anything that identifies a person. It is on by default, and its switch and retention are on `/admin/config/search`. The report is at `/admin/reports/search`.
+
+### What is stored
 
 | Table | Key | Counters |
 |---|---|---|
 | `search_query_daily` | UTC `day`, normalized `query` | `searches`, `zero_results` |
 | `search_daily` | UTC `day` | `expansion_hits`, `expansion_misses`, `satisfied`, `confused`, `unmet` |
 
-The query is stored as `search::analytics::normalize_for_analytics` leaves it:
-trimmed, whitespace collapsed, lowercased (the same `search::normalize_query`
-the expansion cache keys on), then every email shaped token replaced by
-`[email]` and every number of six or more digits by `[number]`, then cut to 100
-characters. A number is a token made only of digits and the punctuation numbers
-are written with (`+ - . , ( ) / #`): `12345678`, `+44(0)20-7946-0958`. Digits
-inside a word are left alone, so a product code such as `inv12345678` is stored
-as typed; five digits or fewer (a postcode, a year) are kept too. A query that
-normalizes to nothing is not recorded.
-
-**What is never stored**, in a table or in a log line this work adds: an IP
-address, a user id, a session id, a user agent, a referrer, or any time finer
-than the UTC day. The one debug line that logged a raw query on an expansion
-cache hit was removed.
-
-**Where searches are counted.** Server: `SearchService::search`, the path
-`/search`, `/api/search` and `/api/v1/search` all take, once per search on its
-first page, with the result total. `SearchService::search_unrecorded` is the same
-search uncounted, for callers that are not a visitor searching (the AI chat's
-retrieval, the MCP tool, tests). Browser: `scolta.js` sends
-`POST /api/search/log` with `{query, results}` through `navigator.sendBeacon`,
-once per search the visitor runs, after the primary results render; not for a
-filter toggle, not for the search the page runs from its own `?q=` (the server
-counted that one when it rendered the page), and only when the rendered config
-says `analytics: true`. The endpoint checks the query is at most 500 bytes and
-`results` is 0 to 100,000, answers 204, and touches no database. The rate
-limiter files it under the `search` bucket. The expansion endpoint counts a
-cache hit or miss for every expansion it is asked for.
-
-**Recording never slows a search.** `SearchAnalytics::record` and
-`SearchAnalytics::count` take a short synchronous lock on an in memory map and
-return. A background task flushes every 30 seconds, and once more on shutdown,
-with one `INSERT ... SELECT FROM unnest(...) ON CONFLICT ... DO UPDATE SET n =
-n + EXCLUDED.n` per table, so several kernel processes add up correctly. At most
-10,000 distinct (day, query) keys wait between flushes; past that, new queries
-are dropped and the count dropped is logged at the next flush. A flush that fails
-is logged and its batch dropped rather than kept. A crash loses at most one flush
-window, 30 seconds of counts.
-
-**Retention.** Cron deletes rows older than `analytics_retention_days` (default
-90, 1 to 365) from both tables, one `DELETE` each, at most once a day across all
-processes (a Redis claim, `cron:search_analytics_prune`).
-
-**The report.** A 7, 30 or 90 day period (never longer than retention), the
-searches and zero result searches with their share, the top 25 queries, the top
-25 queries that found nothing, the expansion cache hit rate, and the follow-up
-sentiment counts (zero until sentiment classification exists and is switched on). Each is one aggregate query over the period (`GROUP BY`,
-`ORDER BY`, `LIMIT`), run concurrently.
-
-
-### Follow-up sentiment (as built)
-
-The Ritrovo brief (30.6) asks that each follow-up be classified as satisfied,
-confused or unmet, asynchronously, so a high unmet rate can flag a content gap,
-without the visitor waiting. The follow-up endpoint and its client already
-existed; what the kernel lacked was the server side turn cap (Part 1), a
-classifier, and somewhere to count its labels (Part 2's `search_daily`). This is
-the small piece.
-
-When `sentiment_enabled` and `analytics_enabled` are both on (sentiment is off by
-default), `/api/v1/search/followup`, after it has built a successful answer,
-`try_send`s the visitor's newest message (without the search context
-`scolta.js` appends to it) and the assistant answer before it to a bounded
-channel (256 jobs) and returns. One background worker, owned by `AppState`
-(`search::sentiment::SentimentQueue`), drains it: it re-reads the settings,
-resolves the Chat provider the same way the endpoints do, sends the
-`CLASSIFY_SENTIMENT` prompt (`search/prompts.rs`, resolved through
-`prompts::resolve`) through `api_search::complete`, which sends it through
-`AiProviderService::chat_once`, the kernel's one send path, and adds the label to the day's counter
-through the analytics aggregator. A reply that is not exactly one of the three
-words counts nothing and logs one warning, without the reply text. A full channel
-drops the job; the number dropped is logged at the next analytics flush. Provider
-failures are logged through `log_provider_failure`, like the endpoints'. Like
-the three search endpoints, the classifier records no token usage against the
-AI budgets.
-
-The text goes to the provider and nowhere else: no table, no log line. It costs
-tokens on every follow-up, which is why the settings screen says so beside the
-switch. There is no separate "lightweight model" setting: the classifier uses the
-site's Chat provider and model, the same resolution the endpoints use.
-
----
-
-## The Vector Database Question
-
-The standard AI search architecture generates embeddings for all content, stores them in a vector database, converts each query to an embedding at search time, and finds nearest neighbors. This works, but for most content sites it's unnecessary complexity.
-
-**Query expansion gets you semantic understanding without embeddings.** The AI knows that "performance issues" and "site speed" refer to the same concept, so it expands the query. Multiple fast keyword searches across related terms, then AI synthesizes. Intelligence at read time rather than index time.
-
-**When you DO need embeddings/vectors:**
-
-- Millions of documents (Pagefind index size becomes unwieldy)
-- Content rarely uses the terms users search for (highly technical or domain-specific jargon mismatch)
-- Recommendation systems ("show me similar items" based on content similarity, not keywords)
-- Multi-modal search (images, audio alongside text)
-
-**Trovato's position:** The `VectorStore` trait and `SemanticSimilarity` Gather operator exist in the AI Integration design (Story 31.11). They're the upgrade path. A site that outgrows query expansion can add pgvector + embeddings, and the summarization/conversation layers transfer over -- you're just swapping how results are found. But query expansion is the default, not embeddings.
-
----
-
-## Plugin Architecture
-
-The architecture splits responsibility between the `trovato_search` WASM plugin and the kernel:
-
-- **Plugin (WASM):** Its `pagefind_index_status` table switches the index on and carries an operator's full rebuild request. Its `tap_cron` reports how many items are queued. Cannot access the filesystem due to WASM sandbox constraints.
-- **Kernel (`cron/pagefind.rs`, `cron/search_update.rs`):** Each cron run drains `search_index_queue` through the incremental updater, or takes a full build through the page ledger (`cron/search_index.rs`) when one is requested or needed, and publishes entry file last. Only runs when the `trovato_search` plugin is enabled (`pagefind_enabled` flag on `CronService`).
-
-### `trovato_search` Plugin
-
-| Component | Implementation | Notes |
-|---|---|---|
-| Change detection | Table triggers and kernel writers | Item, comment and alias writes are queued by triggers in their own transaction; the type screens and workspace publishing queue their items; plugins call `host::search_index_enqueue` for changes no trigger sees |
-| Index generation | Kernel `cron/pagefind.rs` | Drains the queue through `cron/search_update.rs` (only the queued items' files), or a full build in `cron/search_index.rs`; publishes entry file last |
-| Index serving | Static files in `./static/pagefind/` | Served by web server/CDN, not Trovato app code |
-| Pagefind client JS | Frontend asset bundled with plugin | Loaded on search pages, optional preload on all pages |
-| Query expansion endpoint | `tap_menu` -> `/api/v1/search/expand` | Calls `ai_request(operation: Chat)`, returns expanded terms as JSON |
-| Expansion cache | KV store or in-memory cache | Same query -> same expansion. Configurable TTL. |
-| Re-ranking config | `SearchSettings` in `site_config` (see "Search Settings (as built)") | Admin UI at `/admin/config/search` |
-| AI summary endpoint | `tap_menu` -> `/api/v1/search/summarize` | Plain JSON via `ai_request(operation: Chat)`, context built from server-resolved result URLs |
-| Conversational follow-up | Session-scoped history on summary endpoint | Plain JSON; messages are query/answer text, search context travels as result URLs |
-| Sentiment classification | Async `ai_request()` post-response | Fast model, fire-and-forget to analytics |
-| tsvector fallback | Existing Gather search | Activated when Pagefind unavailable or for server-side consumers |
-
-### Configuration
-
-The design sketch below predates the build. What exists is the settings model in
-"Search Settings (as built)" above; there is no `engine` setting.
-
-```toml
-[search]
-engine = "pagefind"              # "pagefind" (default) or "server" (tsvector only)
-index_path = "pagefind"          # relative to static directory
-rebuild_on_save = true           # or false for cron-only rebuild
-
-[search.ai]
-enabled = true                   # enables Stages 2-4
-expansion_cache_ttl = 3600       # seconds; 0 = no cache
-                                 # Implemented as the CACHE_TTL_SEARCH_EXPAND
-                                 # environment variable, default 30 days: an
-                                 # expansion costs provider tokens and does not
-                                 # go stale the way content does. 0 still
-                                 # disables the cache.
-expansion_max_terms = 6
-summary_max_tokens = 300
-summary_model = "default"        # or specific provider/model override
-sentiment_enabled = true
-sentiment_model = "default"      # fast/cheap model recommended
-conversation_max_turns = 3       # follow-up limit per session
-
-[search.ranking]
-recency_half_life_days = 365
-recency_penalty_after_days = 1825  # 5 years
-recency_penalty_max = 0.30
-exact_match_boost = 1.5
-title_match_boost = 2.0
-
-[[search.ranking.priority_pages]]
-keywords = ["team", "about us", "who we are"]
-path = "/team"
-boost = 10.0
-
-[[search.ranking.type_boosts]]
-item_type = "documentation"
-boost = 1.3
-
-[[search.ranking.type_boosts]]
-item_type = "blog"
-boost = 1.0
-```
-
-### Permissions
-
-Server search needs `search content` and `access content` ([admin-permissions.md](../admin-permissions.md#search)). Pagefind indexes live-stage content with public visibility only. The AI-enhanced stages (2-4) require `use ai` permission for authenticated users. Anonymous users can be configured to receive AI features or not (site-wide toggle).
-
-### Rate Limiting
-
-AI search endpoints use the existing Tower rate-limiting middleware. Recommended defaults:
-
-- Query expansion: 30 requests/minute per IP (fast, cached)
-- AI summary: 10 requests/minute per IP (expensive)
-- Follow-up: 5 requests/minute per IP (most expensive, context-heavy)
-
-Token budgets from Story 31.3 apply to all search-related AI operations.
-
----
-
-## Pagefind Integration Details
-
-### Index Build Pipeline
-
-```
-A write (item, comment or alias row, by any writer: a trigger, in the same
-transaction; type switches or weights; workspace publish; a plugin's
-search_index_enqueue)
-    |
-    +-> INSERT INTO search_index_queue (item_id, op, reason)
-          one row per item, the last write wins
-
-Cron interval fires
-    |
-    +-> Kernel cron/pagefind.rs (only when trovato_search is enabled):
-          A full rebuild requested, no index yet, or no entry file?
-              -> full build through the page ledger (cron/search_index.rs)
-          Otherwise, per batch of 200 queued items (cron/search_update.rs):
-              |
-              +-> Export just those items (the same access seam: Live,
-              |     published, viewable by anonymous)
-              |
-              +-> Under pg_advisory_xact_lock('search_index'): render,
-              |     tokenize (term cache by fragment hash), free or tombstone
-              |     their page slots, rewrite the word chunks their old and
-              |     new words are in (split past 40,000 locations, drop when
-              |     empty), a new meta file
-              |
-              +-> Publish: new hashed files, then pagefind-entry.json
-              |     (files no longer referenced deleted after 24 hours)
-              |
-              +-> Record ledger, terms, chunk plan, generation; delete the
-                    queue rows applied; commit
-          Tombstones above the compaction setting (5% of a language's
-          slots by default) -> one full build that renumbers densely
-```
-
-An edit or a comment is searchable at the next cron run, and only the files it
-touched are rewritten (see
-[incremental-search-index.md](incremental-search-index.md#part-3-as-built) for
-the measurements). A batch import of 50 items is one update of 50 pages at the
-next cron run. Past 1,000 queued items and a quarter of the index, a full build
-is cheaper and is taken instead.
-
-### What Goes in the Index
-
-**By default, everything an anonymous visitor can see is searchable**, in both
-backends (the Pagefind index and the Postgres vector behind `/search`):
-
-- every published item on the **live stage** that the anonymous role may view;
-- its **title** (weight A);
-- **every text field** its type declares (`Text` and `TextLong`, value and
-  summary; `Link`'s `title`, never its `uri`; a `List` value's label, not its
-  key), each at its `search_field_config` weight, D when it has none. A
-  weight says how much a field counts; it no longer decides whether the field is
-  searched. Files, references, numbers, dates, booleans, Telephone and structured
-  fields are not text and are not indexed;
-- **every published comment** on it that the item page shows (published, under
-  a published parent), at Pagefind's default weight and D in Postgres. A match in
-  a comment is a result for the item and links to the item.
-
-Every value is indexed as plain text (`page_meta::plain_text`: tags stripped,
-entities decoded), never as markup.
-
-**Only content an anonymous visitor may see goes in the Pagefind index.** The
-index is a set of static files any visitor downloads, so it is built as the
-anonymous role, through the same item and field access seam a page view uses: an
-unpublished item, an item on an internal stage, a field `tap_field_access`
-denies to anonymous visitors, and an unpublished or held comment are never in
-it. Server side search applies the rule in
-[admin-permissions.md](../admin-permissions.md#search) instead.
-
-#### The two switches
-
-Each content type has two checkboxes at `/admin/structure/types/{type}/search`
-(permission `administer site`), both on by default, so a new install and every
-existing site search everything:
-
-- **Include this content type in search.** Off, no item of the type is found by
-  either backend.
-- **Include comments in search.** Off, the type's items stay searchable by
-  their title and fields, but no longer by words found only in their comments.
-
-They are stored in the type's `item_type.settings` under `search`
-(`{"include": …, "comments": …}`, only an explicit `false` turns one off), so
-`config export` and `config import` carry them with the type. Saving recomputes
-the type's Postgres vectors at once and queues every item of the type for the
-Pagefind index, which the next cron run updates.
-
-#### When the index is updated
-
-Every writer queues the items it changed (B218). Triggers on `item`, `comment`
-and `url_alias` queue the item a write changes, in the write's own
-transaction, whoever makes it. The type search switches and the field weights
-queue every item of the type, workspace publishing every item the publish
-moves or deletes, and plugins call `host::search_index_enqueue` for a change no
-trigger sees. Scheduled publishing changes the status through the item API. The
-next cron run applies the queue, so a new comment is findable one cron interval
-after it is posted. A queued item that is not searchable (a draft, an item
-anonymous may not see) is taken out of the index or left out.
-The Postgres vector needs no rebuild: triggers on `item` and `comment` keep it
-current inside the write's own transaction.
-
-Pagefind supports custom metadata per page, which is how we inject ranking signals into the client-side index.
-
-Searching a stage other than Live is server side, with stage-scoped queries; items on an internal-visibility stage are found only by a superuser ([admin-permissions.md](../admin-permissions.md#search)). **The Pagefind index is Live only:** it is built from published Live items and served as static files to everyone, so it never contains a stage's content. Server-side search reads a stage only for a holder of `use stages` who switched to it (`routes::helpers::read_stages`; see `docs/design/stage-workflow.md` §8); everyone else, and every Pagefind query, reads Live.
-
-### Rust/WASM Synergy
-
-Trovato is Rust. Pagefind is Rust. The Pagefind indexer can potentially be called as a library rather than shelled out to a binary -- same language, same toolchain. This isn't required for the initial implementation (CLI invocation via cron is fine), but it's a future optimization: embed the Pagefind indexer directly in the Trovato binary for zero-overhead index rebuilds.
-
----
-
-## What This Means for the Existing Design
-
-### AI Integration Updates
-
-The AI Integration design doc (`docs/design/ai-integration.md`) describes embeddings + `SemanticSimilarity` as an advanced search upgrade path. With this architecture:
-
-- **Query expansion becomes the default AI search path.** Simpler, no infrastructure, works with Pagefind.
-- **Embeddings/pgvector become the advanced path.** For sites that outgrow keyword + expansion.
-- **`SemanticSimilarity` Gather operator still exists** -- it's the upgrade, not the default.
-- **The `VectorStore` trait still exists** -- it's the pluggable backend for sites that need it.
-
-### AI Core Integration
-
-The [AI Core](ai-integration.md) provides what Stages 2-4 depend on:
-
-- Provider registry and the `ai_request()` host function, required for query expansion and summary generation
-- Token budgets, which apply to all search AI operations
-- The chatbot tile with SSE streaming (a separate feature; search summaries answer plain JSON)
-- The `VectorStore` trait plus pgvector, the upgrade path beyond query expansion
-
-The tutorial teaches query expansion first because it's simpler and demonstrates the AI subsystem without introducing pgvector. Embeddings become an optional "going further" section.
-
----
-
-## Phasing
-
-**Phase 1: Pagefind integration** (no AI, just client-side search)
-- Pagefind index generation on content change (tap_cron + kernel cron builder)
-- Client-side search UI replacing or supplementing server-side search
-- tsvector fallback for server-side consumers
-- Basic ranking signals (recency, exact match, title boost)
-
-**Phase 2: AI query expansion** (requires AI Core from Epic 3 Phase A)
-- `/api/v1/search/expand` endpoint
-- Expansion cache
-- Client-side merging of expanded results
-- Priority pages configuration
-
-**Phase 3: AI summaries & conversation** (requires Phase 2)
-- JSON summaries, built from server-resolved results
-- Conversational follow-up
-- Sentiment classification
-- Analytics integration
-
-**Phase 4: Embeddings upgrade path** (optional, requires Epic 3 Phase B)
-- pgvector + `SemanticSimilarity` for sites that need it
-- Hybrid: Pagefind for instant results + semantic similarity for precision
-- Recommendation-driven "related content" features
-
----
-
-## Related
-
-- [The Practical Path to AI Search](https://www.tag1.com/how-to/the-practical-path-to-ai-search/) -- Source article. Tag1's production implementation.
-- [Pagefind](https://pagefind.app/) -- Rust/WASM static search library
-- [AI Integration Design](ai-integration.md) -- Full AI design document
-- [Incremental search index](incremental-search-index.md) -- Design for updating the Pagefind index per item instead of rebuilding it (B216)
+The query is stored as `search::analytics::normalize_for_analytics` leaves it: trimmed, whitespace collapsed and lowercased (the same normalization the expansion cache keys on), every email shaped token replaced by `[email]`, every number of six or more digits replaced by `[number]`, then cut to 100 characters. A number is a token made only of digits and the punctuation numbers are written with. Digits inside a word are left alone, and five digits or fewer (a postcode, a year) are kept. A query that normalizes to nothing is not recorded.
+
+The kernel never stores an IP address, a user id, a session id, a user agent, a referrer, or a time finer than the UTC day.
+
+### Where searches are counted
+
+On the server, `SearchService::search` counts once per search, on its first page, with the result total. The page `/search`, `/api/v1/search` and its alias `/api/search` all take that path. `SearchService::search_unrecorded` is the same search uncounted, for callers that are not a visitor searching, such as the chat retrieval step.
+
+In the browser, `scolta.js` posts `{query, results}` to `/api/v1/search/log` with `navigator.sendBeacon`, once per search the visitor runs, after the primary results render. It does not report a filter toggle, nor the search the page runs from its own `?q=` (the server counted that), and it reports only when the rendered configuration says analytics is on. The endpoint accepts a query of at most 500 bytes and a result count from 0 to 100,000, answers 204, and touches no database. Every expansion request counts a cache hit or a miss.
+
+### Recording never slows a search
+
+`SearchAnalytics::record` and `count` take a short lock on an in memory map and return. A background task flushes the map every 30 seconds and once more on shutdown, adding counts with one upsert per table, so several processes add up correctly. At most 10,000 distinct (day, query) keys wait between flushes. Past that, new queries are dropped and the number dropped is logged at the next flush. A failed flush is logged and its batch dropped. A crash loses at most one flush window.
+
+### Retention and the report
+
+Cron deletes rows older than `analytics_retention_days` from both tables, at most once a day across all processes (a Redis claim, `cron:search_analytics_prune`). The report covers 7, 30 or 90 days (never longer than retention): searches and zero result searches with their share, the top 25 queries, the top 25 queries that found nothing, the expansion cache hit rate, and the follow-up sentiment counts.
+
+### Follow-up sentiment
+
+A follow-up can be classified as satisfied, confused or unmet, asynchronously, so a high unmet rate flags a content gap without the visitor waiting. When `sentiment_enabled` and `analytics_enabled` are both on, `/api/v1/search/followup` hands the visitor's newest message and the answer before it to a bounded channel of 256 jobs and returns. One background worker, owned by `AppState` (`search::sentiment::SentimentQueue`), drains the channel. It re-reads the settings, resolves the Chat provider the way the endpoints do, sends the `CLASSIFY_SENTIMENT` prompt through the same send path, and adds the label to the day's counter. A reply that is not exactly one of the three words counts nothing and logs one warning, without the reply text. A full channel drops the job and the number dropped is logged at the next analytics flush.
+
+The text goes to the provider and nowhere else: no table, no log line. It costs tokens on every follow-up, which is why the settings screen says so beside the switch. There is no separate model setting: the classifier uses the site's Chat provider and model. Its calls are made as an anonymous background caller under the usage source `kernel_search_sentiment`, so they count against the site level anonymous cap and appear in the usage log.
+
+## What is indexed
+
+By default everything an anonymous visitor can see is searchable, in both backends:
+
+- every published item on the Live stage that the anonymous role may view;
+- its title;
+- every text field its type declares, at the field's weight, D when it has none. A `Link` contributes its title and never its address, and a `List` its label and not its key. Files, references, numbers, dates, booleans, telephone numbers and structured fields are not text and are not indexed;
+- every published comment on it that the item page shows, at Pagefind's default weight and at D in PostgreSQL. A match in a comment is a result for the item and links to the item.
+
+A queued item that is not searchable, such as a draft or an item anonymous visitors may not see, is taken out of the index or left out. The PostgreSQL vector needs no rebuild, because its triggers keep it current in the write's own transaction.
+
+## Retrieval for chat
+
+The chat endpoint uses the PostgreSQL backend for retrieval. `search_for_context` runs `search_unrecorded` with the viewer's own visibility, keeps hits ranked at or above `rag_min_score`, loads them, and passes each through the item and field access seam before any text reaches the prompt, so the chatbot never quotes a field the viewer may not see. See [ai-integration.md](ai-integration.md#the-chat-endpoint).
+
+## Semantic search
+
+Query expansion is the default way to find content a visitor's words do not literally match. Embeddings are the option for sites that outgrow it, for example millions of documents, heavy jargon mismatch, or related content features. They are stored in pgvector, searched through the `SemanticSimilarity` gather filter, and described in [ai-integration.md](ai-integration.md#embeddings-and-semantic-search). The summary and conversation layers do not depend on how results were found.
+
+## Not built yet
+
+An approximate vector index for large corpora is a ROADMAP.md entry ("An approximate vector index").

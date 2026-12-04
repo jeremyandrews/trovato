@@ -29,7 +29,9 @@ pub use extension::{
     RelationshipHandler, SortContext, SortExtension, SortHandler,
 };
 #[allow(unused_imports)]
-pub use gather_service::{GatherConfig, GatherService, MAX_ITEMS_PER_PAGE, PluginScope};
+pub use gather_service::{
+    GatherConfig, GatherService, MAX_ITEMS_PER_PAGE, PluginScope, VocabularyViewCheck,
+};
 #[allow(unused_imports)]
 pub use handlers::{HierarchicalInFilterHandler, JsonbArrayContainsFilterHandler};
 pub use joinable::{

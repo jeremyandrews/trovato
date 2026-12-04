@@ -1144,3 +1144,103 @@ fn owned_vocabularies_are_hidden_from_public_category_reads() {
         disable_plugin(app).await;
     });
 }
+
+/// A gather listing an owned vocabulary's terms (`record_type:
+/// "category_term"`) answers each viewer as the category API does: the
+/// manager the owner plugin grants and a holder of the owner's declared
+/// permission see the terms; a plain user and an anonymous one get no rows
+/// and a zero total.
+#[test]
+fn a_term_gather_lists_an_owned_vocabulary_to_whom_the_category_api_shows_it() {
+    common::run_test(async {
+        let app = app();
+        let creator = creator(app).await;
+        let (_, club_id, vocabulary) = club(app, &creator).await;
+        {
+            let db = app.db.clone();
+            let (club_id, vocabulary) = (club_id.clone(), vocabulary.clone());
+            common::defer_cleanup(move || async move {
+                for (sql, key) in [
+                    (
+                        "DELETE FROM category_tag WHERE category_id = $1",
+                        &vocabulary,
+                    ),
+                    ("DELETE FROM category WHERE id = $1", &vocabulary),
+                    ("DELETE FROM tov_manager WHERE club_id = $1", &club_id),
+                    ("DELETE FROM tov_club WHERE id = $1", &club_id),
+                ] {
+                    let _ = sqlx::query(sql).bind(key).execute(&db).await;
+                }
+            });
+        }
+        two_terms(app, &vocabulary, "Gigs").await;
+
+        let (_, manager) = user(app, "ov_b185_mgr").await;
+        manage(app, &club_id, manager).await;
+        let (_, holder) = user(app, "ov_b185_all").await;
+        grant(app, holder, PERM_ALL_CLUBS).await;
+        let (_, plain) = user(app, "ov_b185_plain").await;
+
+        let definition = trovato_kernel::gather::QueryDefinition {
+            record_type: Some("category_term".to_string()),
+            filters: vec![trovato_kernel::gather::QueryFilter {
+                field: "category".to_string(),
+                operator: trovato_kernel::gather::FilterOperator::Equals,
+                value: trovato_kernel::gather::FilterValue::String(vocabulary.clone()),
+                exposed: false,
+                exposed_label: None,
+                widget: Default::default(),
+                table_alias: None,
+            }],
+            ..Default::default()
+        };
+
+        let viewers = [
+            (
+                "the manager the plugin grants",
+                Some(manager),
+                UserContext::authenticated(manager, vec![]),
+                true,
+            ),
+            (
+                "a holder of the declared permission",
+                Some(holder),
+                UserContext::authenticated(holder, vec![PERM_ALL_CLUBS.to_string()]),
+                true,
+            ),
+            (
+                "a plain user",
+                Some(plain),
+                UserContext::authenticated(plain, vec![]),
+                false,
+            ),
+            ("an anonymous viewer", None, UserContext::anonymous(), false),
+        ];
+        for (who, id, viewer, sees) in viewers {
+            let context = trovato_kernel::gather::QueryContext {
+                current_user_id: id,
+                viewer: Some(viewer),
+                url_args: std::collections::HashMap::new(),
+                language: None,
+                current_item_id: None,
+                current_item_fields: None,
+            };
+            let result = app
+                .state
+                .gather()
+                .execute_definition_with_stages(
+                    &definition,
+                    &trovato_kernel::gather::QueryDisplay::default(),
+                    1,
+                    std::collections::HashMap::new(),
+                    &[trovato_kernel::models::stage::LIVE_STAGE_ID],
+                    &context,
+                )
+                .await
+                .expect("gather execution");
+            let expected = if sees { 2 } else { 0 };
+            assert_eq!(result.total, expected, "{who}: {result:?}");
+            assert_eq!(result.items.len(), expected as usize, "{who}: {result:?}");
+        }
+    });
+}

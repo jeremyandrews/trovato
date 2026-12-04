@@ -354,6 +354,10 @@ impl AppState {
     /// Create new application state with database connections.
     ///
     pub async fn new(config: &Config) -> Result<Self> {
+        // Build the tool registry now: a tool that breaks its rules refuses
+        // startup instead of the first request.
+        let _ = crate::tools::registry();
+
         // The `full_html` sanitizer keeps a form action on this origin.
         crate::content::set_site_origin(&config.site_url);
 
@@ -416,7 +420,11 @@ impl AppState {
                 rate_limit_config,
                 config.trusted_proxies.clone(),
             )
-            .with_static_prefixes(&["/static", config.files_url.as_str()]),
+            .with_static_prefixes(&[
+                "/static",
+                crate::routes::theme_sheet::PREFIX,
+                config.files_url.as_str(),
+            ]),
         );
 
         // Test Redis connection
@@ -429,6 +437,11 @@ impl AppState {
             .query_async::<String>(&mut conn)
             .await
             .context("Redis PING failed")?;
+
+        // Cache generations (`cache::generation`): read them now, before this
+        // server fills any cache, so its watcher starts from what was current
+        // before anything was cached and sees every write after it.
+        let generations_baseline = crate::cache::generation::take_baseline(&redis).await;
 
         // Create config storage
         // File service with local storage. Created here because config storage
@@ -910,6 +923,14 @@ impl AppState {
             for err in &errors {
                 warn!(error = %err, "skipping invalid lightweight-record declaration");
             }
+            // The kernel's own built-in record type (B185): terms of one
+            // category, listed through the same lightweight-record gather path
+            // a plugin's record type uses. Not plugin-declared, so it is added
+            // directly rather than through `build`'s allowlist check.
+            let registry = registry.with_builtin(
+                crate::content::category_term_record_type(),
+                &content_type_names,
+            );
             if !registry.is_empty() {
                 info!(
                     count = registry.len(),
@@ -1039,7 +1060,8 @@ impl AppState {
             .cloned()
             .collect();
         info!(template_dirs = ?template_dirs, "loading templates from search path");
-        let themes = crate::theme::registry::discover(&config.themes_dirs);
+        let (themes, refused_themes) =
+            crate::theme::registry::discover_with_refusals(&config.themes_dirs);
         info!(themes = themes.len(), themes_dirs = ?config.themes_dirs, "discovered themes");
         // A kernel, plugin or app template that does not parse stops startup
         // with an error naming each broken file and Tera's message (B138). It
@@ -1057,7 +1079,8 @@ impl AppState {
             .context("failed to load templates from the search path")?
             .with_components(page_builder_components.clone())
             .context("failed to load page builder components")?
-            .with_themes(themes, &template_dirs, locale.clone());
+            .with_themes(themes, &template_dirs, locale.clone())
+            .with_refused(refused_themes);
         let theme = Arc::new(theme);
 
         // Create form service
@@ -1149,6 +1172,9 @@ impl AppState {
             items.clone(),
             content_types.clone(),
         ));
+        if let Some(ref email) = email {
+            groups.set_email(email.clone());
+        }
         items.set_page_builder_components(page_builder_components.clone());
         items.set_audit_trail(audit_trail.clone());
         // The viewers' group grants are cached in the shared tier (B298b).
@@ -1168,6 +1194,7 @@ impl AppState {
         // And the gather service, for the `query` host interface, by the same
         // shared, weak cell.
         tap_services.set_gather_service(&gather);
+        tap_services.set_group_service(&groups);
 
         // Late-bind the item-access seam into the gather service (Story 3.4):
         // gather is constructed before ItemService, so it holds a OnceLock the
@@ -1564,6 +1591,32 @@ impl AppState {
             }),
         };
 
+        // A `category_term` gather lists an owned vocabulary to exactly the
+        // viewers the category API shows it to, which may take the owner
+        // plugin's answer. Weak, so the gather service does not keep the
+        // state it belongs to alive.
+        {
+            let weak = Arc::downgrade(&state.inner);
+            state
+                .gather()
+                .set_vocabulary_view(Arc::new(move |user, category| {
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        match weak.upgrade() {
+                            Some(inner) => {
+                                crate::content::owned_vocabulary::may_view(
+                                    &AppState { inner },
+                                    &user,
+                                    &category,
+                                )
+                                .await
+                            }
+                            None => false,
+                        }
+                    })
+                }));
+        }
+
         // The host-mode directory (`middleware::tenant::TenantDirectory`):
         // loaded only when host resolution is configured, so a `Default` or
         // `Header` install pays no startup query for a feature it does not use.
@@ -1597,10 +1650,14 @@ impl AppState {
         // this too; it then only ever sees its own bumps.
         crate::cache::generation::init(state.redis());
         let watched = state.clone();
-        crate::cache::generation::spawn_watcher(state.redis().clone(), move |kind| {
-            let state = watched.clone();
-            async move { state.clear_local_cache(kind).await }
-        });
+        crate::cache::generation::spawn_watcher_from(
+            state.redis().clone(),
+            generations_baseline,
+            move |kind| {
+                let state = watched.clone();
+                async move { state.clear_local_cache(kind).await }
+            },
+        );
 
         Ok(state)
     }
@@ -1614,8 +1671,10 @@ impl AppState {
     }
 
     /// Clear this server's cache of `kind`, without bumping: what a bump from
-    /// any server, this one included, does here.
-    async fn clear_local_cache(&self, kind: crate::cache::generation::CacheKind) {
+    /// any server, this one included, does here. `false` when a reload from
+    /// Postgres failed and the old entries are still in use: the watcher then
+    /// tries again on its next poll.
+    async fn clear_local_cache(&self, kind: crate::cache::generation::CacheKind) -> bool {
         use crate::cache::generation::CacheKind;
         match kind {
             CacheKind::Permissions => self.permissions().clear_local(),
@@ -1623,19 +1682,23 @@ impl AppState {
             CacheKind::Items => self.items().clear_local(),
             CacheKind::FieldAccess => self.items().flush_field_access_cache(),
             CacheKind::ContentTypes => {
-                if let Err(e) = self.content_types().reload_from_db().await {
+                let reloaded = self.content_types().reload_from_db().await;
+                if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload content types after a bump");
                 }
                 // A field marked or unmarked elsewhere (another server, a config
                 // import): bring its index in line (B207).
                 self.reconcile_field_indexes();
+                return reloaded.is_ok();
             }
             CacheKind::Categories => self.categories().clear_local(),
             CacheKind::Gather => {
-                if let Err(e) = self.gather().refresh_local().await {
+                let reloaded = self.gather().refresh_local().await;
+                if let Err(e) = &reloaded {
                     warn!(error = %e, "failed to reload gather queries after a bump");
                 }
                 self.reconcile_field_indexes();
+                return reloaded.is_ok();
             }
             CacheKind::Redirects => self.inner.redirect_cache.clear(),
             CacheKind::Locale => {
@@ -1643,6 +1706,7 @@ impl AppState {
                     && let Err(e) = locale.reload().await
                 {
                     warn!(error = %e, "failed to reload locale strings after a bump");
+                    return false;
                 }
             }
             CacheKind::Menus => {
@@ -1652,6 +1716,7 @@ impl AppState {
             CacheKind::Languages => {
                 if let Err(e) = self.reload_languages().await {
                     warn!(error = %e, "failed to reload languages after a bump");
+                    return false;
                 }
             }
             CacheKind::SiteConfig => {
@@ -1660,11 +1725,15 @@ impl AppState {
                 self.items().view_counter().clear();
             }
             CacheKind::Themes => {
-                crate::theme::registry::load_active(self.db(), self.theme()).await;
+                // A failed read keeps the map in use; retried next poll.
+                if !crate::theme::registry::load_active(self.db(), self.theme()).await {
+                    return false;
+                }
             }
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {
                     warn!(error = %e, "failed to reload text formats after a bump");
+                    return false;
                 }
             }
             CacheKind::TenantDomains => {
@@ -1676,16 +1745,20 @@ impl AppState {
                 ) && let Err(e) = self.inner.tenant_domains.reload_from_db(self.db()).await
                 {
                     warn!(error = %e, "failed to reload tenant domains after a bump");
+                    return false;
                 }
             }
             CacheKind::GroupTypes => {
                 let rules = self.inner.items.group_rules();
                 if let Err(e) = rules.reload().await {
                     warn!(error = %e, "failed to reload group types after a bump");
+                    // Emptied rather than kept: nothing stale is served, so
+                    // this clear took effect.
                     rules.clear();
                 }
             }
         }
+        true
     }
 
     /// The configuration request handling reads.

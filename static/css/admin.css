@@ -2230,9 +2230,10 @@
         margin-block-start: var(--space-3);
     }
 
-    /* Comment edit form: who wrote it, on what, when. */
+    /* Comment edit form: who wrote it, on what, when. A proposal's facts. */
     .comment-meta,
-    .file-info {
+    .file-info,
+    .proposal__facts {
         display: grid;
         grid-template-columns: auto 1fr;
         gap: var(--space-2) var(--space-4);
@@ -2240,15 +2241,23 @@
     }
 
     .comment-meta dt,
-    .file-info dt {
+    .file-info dt,
+    .proposal__facts dt {
         font-weight: 650;
         color: var(--text-muted);
     }
 
     .comment-meta dd,
-    .file-info dd {
+    .file-info dd,
+    .proposal__facts dd {
         margin: 0;
         overflow-wrap: anywhere;
+    }
+
+    /* A high risk proposal says so in the danger colour, not by colour alone. */
+    .proposal__risk--high {
+        color: var(--danger);
+        font-weight: 650;
     }
 
     /* Translation editor: original beside the translation. */

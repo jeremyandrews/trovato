@@ -79,7 +79,11 @@ async fn check_fields(
     fields: &mut Value,
     previous: Option<&Value>,
 ) -> Result<FileReferences> {
-    let Some(content_type) = run.state.content_types().get(item_type) else {
+    // From the database when the registry's copy has expired: an import runs
+    // longer than the registry's time to live, and the cache alone answered
+    // "does not exist" for a stored type from the moment its entry expired
+    // until the background reload put it back (B451).
+    let Some(content_type) = run.state.content_types().get_or_load(item_type).await? else {
         anyhow::bail!("content type '{item_type}' does not exist");
     };
     let Some(sent) = fields.as_object() else {
@@ -156,6 +160,35 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     )
     .await?;
 
+    // A change to an existing item while a stage other than Live is the
+    // default stage (the one an import puts new items on) is that stage's
+    // pending revision of the item (B441), never a write to Live before the
+    // stage publishes. Only a Live item has one; an item
+    // of another stage is written on its own stage.
+    // Read only for an existing item: a new one goes where the insert puts
+    // it, which reads the default stage itself.
+    let default_stage: Option<Uuid> = match &stored {
+        Some(_) => sqlx::query_scalar("SELECT tag_id FROM stage_config WHERE is_default")
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to read the default stage")?,
+        None => None,
+    };
+    if let Some(stored) = &stored
+        && let Some(stage) =
+            default_stage.filter(|s| *s != LIVE_STAGE_ID && stored.stage_id == LIVE_STAGE_ID)
+    {
+        if type_change.is_some() {
+            anyhow::bail!(
+                "item {} would change type in stage {stage}; a stage's change to an item is a \
+                 revision of it, and a revision cannot change the item's type",
+                r.id
+            );
+        }
+        return import_pending_revision(run, &r, stored, stage, status, &fields, revision_author)
+            .await;
+    }
+
     if let Some(stored) = &stored
         && stored.title == r.title
         && stored.author_id == r.author_id
@@ -204,6 +237,24 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     };
 
     if stored.is_none() {
+        // A new item is its own logical item (`item_group_id` is its id), so
+        // its id must not already name another item's group: the two rows
+        // would be one logical item, and a stage publish could put both on
+        // Live. Config import gave items groups of their own before it wrote
+        // each item's id, and those groups are still stored.
+        let names_a_group: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE item_group_id = $1)")
+                .bind(r.id)
+                .fetch_one(&mut *run.tx)
+                .await
+                .context("failed to check the item id against stored groups")?;
+        if names_a_group {
+            anyhow::bail!(
+                "item {} is the logical item (item_group_id) of another stored item; a new \
+                 item needs an id of its own",
+                r.id
+            );
+        }
         // As `Item::create_with_file_refs`: the item without a current
         // revision, its revision, then the item pointing at it. No stage
         // named: the default one, or Live if none is marked.
@@ -290,6 +341,79 @@ pub(crate) async fn import_item(run: &mut Run<'_>, r: ItemRecord) -> Result<Outc
     } else {
         Outcome::Updated
     })
+}
+
+/// A record's change to `stored` as `stage`'s pending revision of it: a
+/// revision made in the stage (title, status and fields, dated `changed`,
+/// with the record's revision id when it gives one), and the stage's pointer
+/// set to it, its base the item's current revision on the stage's first
+/// change. The item row and its file references are Live's and stay as they
+/// are. Unchanged when the stage's pending revision already says the same.
+async fn import_pending_revision(
+    run: &mut Run<'_>,
+    r: &ItemRecord,
+    stored: &Item,
+    stage: Uuid,
+    status: i16,
+    fields: &Value,
+    revision_author: Uuid,
+) -> Result<Outcome> {
+    let pending: Option<(String, i16, Value)> = sqlx::query_as(
+        "SELECT rv.title, rv.status, rv.fields FROM stage_item_revision p \
+         JOIN item_revision rv ON rv.id = p.revision_id \
+         WHERE p.stage_id = $1 AND p.item_id = $2 FOR UPDATE OF p",
+    )
+    .bind(stage)
+    .bind(stored.id)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to read the stage's pending revision")?;
+    let current =
+        pending.unwrap_or_else(|| (stored.title.clone(), stored.status, stored.fields.clone()));
+    if current.0 == r.title && current.1 == status && &current.2 == fields {
+        return Ok(Outcome::Unchanged);
+    }
+    let revision_id = match r.revision_id {
+        Some(id) => {
+            require_id(id, "revision_id")?;
+            if revision_exists(run, id).await? {
+                anyhow::bail!(
+                    "revision {id} is already stored; a changed item needs a new \
+                     revision_id, or none"
+                );
+            }
+            id
+        }
+        None => Uuid::now_v7(),
+    };
+    sqlx::query(
+        "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
+         tenant_id, stage_id) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, tenant_id, $9 FROM item WHERE id = $2",
+    )
+    .bind(revision_id)
+    .bind(stored.id)
+    .bind(revision_author)
+    .bind(&r.title)
+    .bind(status)
+    .bind(fields)
+    .bind(r.changed)
+    .bind(r.log.as_deref())
+    .bind(stage)
+    .execute(&mut *run.tx)
+    .await
+    .context("failed to insert the stage's revision")?;
+    Item::point_stage_at(
+        &mut run.tx,
+        stage,
+        stored.id,
+        revision_id,
+        stored.current_revision_id,
+        revision_author,
+        r.changed,
+    )
+    .await?;
+    Ok(Outcome::Updated)
 }
 
 /// Import one `delete` record naming an item: remove it, with its revisions,

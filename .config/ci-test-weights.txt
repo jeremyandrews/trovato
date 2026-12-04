@@ -10,7 +10,18 @@
 # access_agreement_test (B401) is the median of 46896557247, 46902163328
 # and 46902336599, where the drift gate (scripts/ci-time-budgets.sh) found
 # it unlisted. zz_stage_review_test (B429) is from 47040802514, where the
-# drift gate found it unlisted.
+# drift gate found it unlisted. redirect_account_routes_test (B426) is from
+# 47153847761, where the drift gate found it unlisted (12.0 s on main in
+# 47152070429, 17.4 s in 47140730100: it varies by runner). theme_choice_test
+# (BG27b) is from 47198164112, where the drift gate found it unlisted.
+# redirect_under_user_test (B426) is from 47217821122, where the drift gate
+# found it unlisted. redirect_account_routes_test was 10.9 s from 47236870444, then 22.1 s from 47332748379
+# (attempts 1 and 5, the same both times), where the partition placed it in
+# shard 3; the drift gate asked for it there. theme_sheet_test (BG27c) is from
+# 47283963117, where the drift gate found it unlisted.
+# record_gather_projection_test (B444) is estimated from
+# admin_record_view_test, which builds its own TestApp the same way, until a
+# CI run measures it.
 # Every target in the tree at that run is listed; a later one runs at
 # @default. field_index_test is from 46748047179 alone: B396 seeds its fixture
 # once per run instead of once per test, which took it from 146 to 174 s to 71.
@@ -88,7 +99,7 @@ trovato-kernel::blog_listing_test 3.5
 trovato-kernel::book_tree_test 8.6
 trovato-kernel::breadcrumb_trail_test 4.2
 trovato-kernel::cache_metrics_test 5.1
-trovato-kernel::cache_test 4.8
+trovato-kernel::cache_test 5.0
 trovato-kernel::category_reference_import_test 1.7
 trovato-kernel::category_reference_test 5.2
 trovato-kernel::category_test 0.0
@@ -247,14 +258,17 @@ trovato-kernel::rate_limit_page_bucket_test 8.0
 trovato-kernel::rate_limit_roles_test 5.0
 trovato-kernel::raw_sql_read_gate_test 0.2
 trovato-kernel::record_gather_fixture_test 0.6
+trovato-kernel::record_gather_projection_test 5.0
 trovato-kernel::record_reference_bench 0.0
 trovato-kernel::record_reference_test 4.7
 trovato-kernel::recovery_flow_test 5.3
 trovato-kernel::recovery_plugin_flow_test 6.5
 trovato-kernel::recovery_tap_plugin_test 3.0
+trovato-kernel::redirect_account_routes_test 22.1
 trovato-kernel::redirect_plugin_toggle_test 3.9
 trovato-kernel::redirect_query_match_test 7.1
 trovato-kernel::redirect_query_test 6.8
+trovato-kernel::redirect_under_user_test 20.2
 trovato-kernel::redirect_writes_test 4.4
 trovato-kernel::redis_stuck_test 40.1
 trovato-kernel::referenced_files_test 3.8
@@ -305,6 +319,8 @@ trovato-kernel::tenant_host_resolution_test 3.9
 trovato-kernel::term_autocomplete_test 4.3
 trovato-kernel::text_format_config_test 3.2
 trovato-kernel::text_formats_test 3.7
+trovato-kernel::theme_choice_test 23.8
+trovato-kernel::theme_sheet_test 22.2
 trovato-kernel::theme_test 0.0
 trovato-kernel::tile_audience_test 4.4
 trovato-kernel::tile_search_form_test 4.2

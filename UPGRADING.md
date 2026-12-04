@@ -98,6 +98,147 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### MCP and API token writes now return a proposal a person applies
+
+**Affects** anyone whose agent or script writes through MCP (`item_create`,
+`item_update`, `item_delete`, `stage_publish`, `stage_discard`) or through
+`POST /api/v1/tools/{name}` with an API token. **Check first**: the
+`tool_invocation` report (`/admin/reports/tools`, channel `mcp` or `api`,
+effect `write` or `destructive`) lists what your agents write today.
+
+Before, those calls changed the site at once. Now the invoker applies one write
+policy to every surface. A `read` runs. A `write` or `destructive` call runs at
+once only for a person in a browser session (cookie plus CSRF token), or an API
+token holding the `apply` grant, which arrives with token scopes and which no
+token holds yet. Every other call, always including MCP and the AI Assistant,
+stores a proposal and changes nothing. The JSON API answers `202 Accepted` and
+MCP answers `structuredContent`, both
+`{ "proposal_id", "summary", "effect", "review_url" }`. A client that checked
+for the tool's own output shape sees this one instead. On MCP, `tools/list` now
+advertises that receipt as the `outputSchema` of every write and destructive
+tool, and marks none of them idempotent, since each call stores a new
+proposal, so a client that validates `structuredContent` keeps working; one that
+read the old output schema to parse a created item must ask `proposal_get`, and
+then `item_get`, once a person has applied it.
+
+A person applies the change at `/admin/proposals` (they need `apply proposals`,
+or it is a proposal they made themselves). Applying runs the tool again as that
+person, so they need the tool's own permission and the item must still be
+there. A proposal left alone expires after seven days
+(`tools.proposal_expiry_days` in site config). An agent can ask whether its
+proposal was applied with the read tool `proposal_get`.
+
+`apply proposals` is a new permission, granted to no role by any migration; an
+administrator holds it implicitly. A new nav link, Proposals, appears under
+Reports for holders.
+
+**The Assistant's proposals moved.** `ai_proposal` rows were copied into the new
+`tool_proposal` table by migration `20261225000100`: `discarded` and `failed`
+both become `rejected`, and a failed one keeps its message as the outcome. Open
+proposals get seven days from their creation. `ai_proposal` stays in place for
+this release and nothing writes to it; a later release drops it, which a
+rollback to the previous release can therefore still read. A decision on a
+copied proposal is written to its `ai_proposal` row too, so after a rollback the
+previous release does not offer to apply it again, and a proposal the previous
+release decided during a rolling upgrade is closed here as well.
+
+The Assistant's JSON changed shape in two places: the conversation
+(`GET /api/v1/assistant/{id}`) and the Apply and Discard responses
+(`POST /api/v1/assistant/{id}/proposals/{proposal}/apply` and `.../discard`,
+whose `proposal`). Both now give each proposal in the `tool_proposal` shape
+(`state`, `summary`, `outcome`, `input`, with `rejected` where `discarded`
+was) instead of `status`, `description`, `result`, `arguments`. A client of
+either endpoint reads the new names. An Apply that a plugin refuses leaves
+the proposal open, with the reason as its outcome, instead of ending it as
+`failed`. A high risk Assistant proposal now needs a confirmation to apply,
+as on `/admin/proposals`: the card's checkbox (posted as
+`confirm=<proposal id>`) or `?confirm=1`; without it the Apply answers 400 and
+the proposal stays open. Applying, from the card or the review page, also
+checks again that the person may still use the Assistant scope.
+
+What a requester reads as a proposal's outcome (`proposal_get`, the review
+page) is the ids the write produced or touched, such as `{"id": "..."}`, not
+the tool's output: that output was read with the access of the person who
+applied it. Read the item yourself with `item_get`.
+
+### URL aliases, redirects and menu links are unique per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, and anyone with their own SQL that writes `url_alias`
+or `redirect` with `ON CONFLICT`. Nobody running a single server with brief
+downtime at each release needs to act.
+
+**What changed.** Hosted tenancy part 3
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) lets two
+blogs each own the same alias, redirect source and menu link path.
+`20261225000101_incompatible_url_alias_unique_per_tenant.sql` replaces the
+unique index on `url_alias (alias, language, stage_id)` with one on
+`(tenant_id, alias, language, stage_id)`. The previous release's config import
+names the old key as its `ON CONFLICT` arbiter, so it would fail on aliases
+against the new schema; the migration is therefore named `_incompatible_`, and
+older binaries refuse to start against it. `20261225000103_menu_link_unique_per_tenant.sql`
+widens `menu_link`'s unique index the same way (nothing in the previous release
+names that one). The `trovato_redirects` plugin's `004_tenant_id.sql` adds
+`redirect.tenant_id` and a unique constraint on `(tenant_id, source,
+language)`: where several redirects shared one source and language, only the
+newest was ever served, and the older ones are deleted (of two created in the
+same second, the one with the highest id is kept, which may not be the one
+that was served). A redirect saved with
+a source and language the blog already has is now refused instead of being
+stored behind the newer one. `20261225000102_file_reference_tenant_id.sql`
+adds `file_reference.tenant_id`, filled from each reference's item.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that writes
+`url_alias` with `ON CONFLICT (alias, language, stage_id)` to name
+`(tenant_id, alias, language, stage_id)`. Before upgrading, this finds the
+redirects the plugin migration will delete:
+
+```sql
+SELECT source, language, count(*) FROM redirect
+ GROUP BY source, language HAVING count(*) > 1;
+```
+
+### MCP tools come from the kernel's tool registry: new names, strict input, structured results
+
+The ten content MCP tools are now registered kernel tools, run by the kernel's invoker,
+and `GET /api/v1/tools` serves the same registry. This affects every MCP client
+and any script that reads the MCP tool list. Run `tools/list` against your
+current server to see what you call today.
+
+- **Names changed.** `list_items` is `item_list`, `get_item` is `item_get`,
+  `create_item` is `item_create`, `update_item` is `item_update`, `delete_item`
+  is `item_delete`, `search` is `search_query`, `list_content_types` is
+  `content_type_list`, `list_categories` is `category_list`, `list_tags` is
+  `category_list_tags`, and `run_gather` is `gather_run`. Update any client
+  configuration or allow list that names a tool. The stage tools new in this
+  release are `stage_list`, `stage_review`, `stage_publish` and
+  `stage_discard`.
+- **Input is validated against the full schema.** An unknown property, a wrong
+  type or a malformed UUID is refused, naming the offending value by JSON
+  Pointer (`/id`), before the tool runs. Optional parameters are published as a
+  type union with `null` (`["integer", "null"]`) rather than `nullable: true`.
+- **Results are structured.** A call answers with `structuredContent` (the
+  JSON the tool returns, described by the tool's `outputSchema`); the text block
+  carries the same JSON, compact rather than pretty printed. `item_delete`
+  answers `{"id": ..., "deleted": true}` instead of a sentence. Item content
+  fields are unchanged.
+- **Permissions are read on every call.** A role change takes effect on the next
+  call rather than at the next session, and a tool the caller may not call is
+  not listed. `item_get`, `item_update` and `item_delete` now take
+  `access content`, as the item JSON API does; `item_create` takes
+  `create content`.
+- **A new table, `tool_invocation`, records every call.** The migration adds the
+  table and nothing reads it in the previous release, so a rollback is safe.
+  Retention is the site config key `tools.audit_retention_days` (default 90);
+  cron prunes older rows. Reads by an interactive browser session are not
+  recorded; everything else is. `/admin/reports/tools` (`administer site`) lists
+  and filters the record.
+- **Calls are rate limited per user and surface**: 600 reads and 120 writes per
+  minute.
+
 ### Feeds that share an Atom path are all served; saving a second one is refused
 
 Two feed paths whose Atom sibling is the same (`/blog/feed` and

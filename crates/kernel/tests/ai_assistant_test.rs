@@ -1016,7 +1016,7 @@ fn a_write_tool_proposes_and_changes_nothing() {
         );
 
         let proposals: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT status, description, tool FROM ai_proposal WHERE conversation_id = $1",
+            "SELECT state, summary, tool FROM tool_proposal WHERE conversation_id = $1",
         )
         .bind(conversation)
         .fetch_all(&app.db)
@@ -1064,7 +1064,7 @@ fn applying_a_proposal_is_what_makes_the_change() {
         send_message(app, &admin, conversation, "make it teal").await;
 
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -1084,7 +1084,7 @@ fn applying_a_proposal_is_what_makes_the_change() {
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_json(response).await;
-        assert_eq!(body["proposal"]["status"], "applied");
+        assert_eq!(body["proposal"]["state"], "applied");
 
         assert_eq!(widget_color(app).await.as_deref(), Some("teal"));
 
@@ -1136,7 +1136,7 @@ fn the_no_javascript_paths_redirect_and_discard_executes_nothing() {
         send_message(app, &admin, conversation, "make it crimson").await;
 
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -1167,12 +1167,12 @@ fn the_no_javascript_paths_redirect_and_discard_executes_nothing() {
             Some(format!("/ai/assistant/{SCOPE}/{}", widget_id("w-form")).as_str())
         );
 
-        let status: String = sqlx::query_scalar("SELECT status FROM ai_proposal WHERE id = $1")
+        let status: String = sqlx::query_scalar("SELECT state FROM tool_proposal WHERE id = $1")
             .bind(proposal)
             .fetch_one(&app.db)
             .await
             .unwrap();
-        assert_eq!(status, "discarded");
+        assert_eq!(status, "rejected");
         assert_eq!(widget_color(app).await, None, "discard executes nothing");
     });
 }
@@ -1192,7 +1192,7 @@ fn somebody_elses_proposal_is_a_404() {
         let conversation = open_conversation(app, &owner, "w-owner").await;
         send_message(app, &owner, conversation, "make it amber").await;
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -1412,12 +1412,22 @@ fn starting_over_closes_the_old_conversation_and_takes_a_fresh_snapshot() {
         // A proposal whose conversation is gone can never be applied, so it must
         // not be left saying it is waiting.
         let proposal_status: String =
-            sqlx::query_scalar("SELECT status FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT state FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(proposal_status, "discarded");
+        assert_eq!(proposal_status, "rejected");
+        // And the rejection is on the record like any other decision.
+        let decided: Vec<String> = sqlx::query_scalar(
+            "SELECT i.outcome FROM tool_invocation i JOIN tool_proposal p ON p.id = i.proposal_id \
+             WHERE p.conversation_id = $1 ORDER BY i.created, i.id",
+        )
+        .bind(conversation)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(decided, ["proposal", "rejected"]);
     });
 }
 
@@ -1715,7 +1725,7 @@ fn the_whole_happy_path_works_in_the_anthropic_shape_too() {
         // And the proposal is a proposal, whatever the protocol.
         assert_eq!(widget_color(app).await, None);
         let status: String =
-            sqlx::query_scalar("SELECT status FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT state FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -2368,7 +2378,7 @@ fn every_post_returns_a_fresh_token_that_the_next_post_can_use() {
         body_string(response).await;
 
         let proposal: Uuid =
-            sqlx::query_scalar("SELECT id FROM ai_proposal WHERE conversation_id = $1")
+            sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
                 .bind(conversation)
                 .fetch_one(&app.db)
                 .await
@@ -2410,7 +2420,7 @@ fn every_post_returns_a_fresh_token_that_the_next_post_can_use() {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .expect("the apply response must carry a fresh X-CSRF-Token too");
-        assert_eq!(body_json(response).await["proposal"]["status"], "applied");
+        assert_eq!(body_json(response).await["proposal"]["state"], "applied");
         assert_eq!(widget_color(app).await.as_deref(), Some("teal"));
 
         // And that one carries the next message.
@@ -2666,5 +2676,232 @@ fn b83c_the_conversation_page_forms_are_pipeline_forms() {
             conversation,
             "Start over opens a fresh conversation"
         );
+    });
+}
+
+// =============================================================================
+// Applying, on the one proposal store
+// =============================================================================
+
+/// Have the scripted model propose `arguments` for `set_widget_color` in a
+/// fresh conversation of `cookies`, and return the conversation and proposal.
+async fn propose_color(
+    app: &TestApp,
+    cookies: &str,
+    widget: &str,
+    arguments: &str,
+) -> (Uuid, Uuid) {
+    let recorder = use_provider(app, "open_ai_compatible").await;
+    recorder.push(calls("c1", "set_widget_color", arguments));
+    recorder.push(says("Proposed."));
+    let conversation = open_conversation(app, cookies, widget).await;
+    send_message(app, cookies, conversation, "change the colour").await;
+    let proposal: Uuid =
+        sqlx::query_scalar("SELECT id FROM tool_proposal WHERE conversation_id = $1")
+            .bind(conversation)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    (conversation, proposal)
+}
+
+/// POST the card's Apply for `proposal`, `?confirm=1` when `confirm`.
+async fn press_apply(
+    app: &TestApp,
+    cookies: &str,
+    conversation: Uuid,
+    proposal: Uuid,
+    confirm: bool,
+) -> StatusCode {
+    let token = csrf_token(app, cookies).await;
+    let query = if confirm { "?confirm=1" } else { "" };
+    app.request_with_cookies(
+        Request::post(format!(
+            "/api/v1/assistant/{conversation}/proposals/{proposal}/apply{query}"
+        ))
+        .header("X-CSRF-Token", token)
+        .body(Body::empty())
+        .unwrap(),
+        cookies,
+    )
+    .await
+    .status()
+}
+
+async fn proposal_state(app: &TestApp, proposal: Uuid) -> String {
+    sqlx::query_scalar("SELECT state FROM tool_proposal WHERE id = $1")
+        .bind(proposal)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn a_high_risk_proposal_needs_the_confirmation() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        set_config(app, base_config()).await;
+        clear_widget_color(app).await;
+        let admin = admin_who_may_configure(app, &common::username("asst_confirm")).await;
+        let (conversation, proposal) =
+            propose_color(app, &admin, "w-confirm", r#"{"color":"crimson"}"#).await;
+        // A tool the plugin calls high risk is stored as destructive.
+        sqlx::query("UPDATE tool_proposal SET effect = 'destructive' WHERE id = $1")
+            .bind(proposal)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        let status = press_apply(app, &admin, conversation, proposal, false).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(proposal_state(app, proposal).await, "proposed");
+        assert_eq!(
+            widget_color(app).await,
+            None,
+            "applied without the confirmation"
+        );
+
+        let status = press_apply(app, &admin, conversation, proposal, true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(proposal_state(app, proposal).await, "applied");
+        assert_eq!(widget_color(app).await.as_deref(), Some("crimson"));
+    });
+}
+
+#[test]
+fn a_sensitive_argument_never_reaches_the_tool_record() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        set_config(app, base_config()).await;
+        clear_widget_color(app).await;
+        let admin = admin_who_may_configure(app, &common::username("asst_secret")).await;
+        let (conversation, proposal) = propose_color(
+            app,
+            &admin,
+            "w-secret",
+            r#"{"color":"olive","note":"secret-note-7731"}"#,
+        )
+        .await;
+        assert_eq!(
+            press_apply(app, &admin, conversation, proposal, false).await,
+            StatusCode::OK
+        );
+        let inputs: Vec<serde_json::Value> =
+            sqlx::query_scalar("SELECT input FROM tool_invocation WHERE proposal_id = $1")
+                .bind(proposal)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(inputs.len(), 2, "the proposal and the apply: {inputs:?}");
+        for input in inputs {
+            assert_eq!(input["note"], "[redacted]", "{input}");
+            assert_eq!(input["color"], "olive", "{input}");
+        }
+    });
+}
+
+#[test]
+fn an_owner_who_lost_the_scope_cannot_apply_from_anywhere() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        set_config(app, base_config()).await;
+        clear_widget_color(app).await;
+        let name = common::username("asst_revoked");
+        let cookies = app
+            .create_and_login_user(&name, "Password123!", &format!("{name}@test.local"))
+            .await;
+        let user = user_id_of(app, &name).await;
+        for permission in ["use ai", "use ai assistant", PERM] {
+            grant(app, user, permission).await;
+        }
+        let (_, proposal) = propose_color(app, &cookies, "w-revoked", r#"{"color":"navy"}"#).await;
+
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE permission = $1 AND role_id IN \
+             (SELECT role_id FROM user_roles WHERE user_id = $2)",
+        )
+        .bind(PERM)
+        .bind(user)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.permissions().invalidate_user(user);
+
+        // The review page's apply path, which does not go through the
+        // conversation page's gate.
+        let refused =
+            trovato_kernel::tools::proposals::apply(&app.state, user, proposal, true).await;
+        assert!(
+            matches!(
+                refused,
+                Err(trovato_kernel::tools::proposals::DecideError::Refused(_))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(widget_color(app).await, None);
+        assert_eq!(proposal_state(app, proposal).await, "proposed");
+    });
+}
+
+#[test]
+fn a_copied_proposal_stays_decided_for_the_previous_release() {
+    common::run_test(async {
+        let app = app();
+        common::hold_until_cleanup(SITE_LOCK.lock().await);
+        set_config(app, base_config()).await;
+        clear_widget_color(app).await;
+        let admin = admin_who_may_configure(app, &common::username("asst_mirror")).await;
+
+        // The migration's copy of a row the previous release still reads.
+        let copy = |id: Uuid, status: &'static str| async move {
+            sqlx::query(
+                "INSERT INTO ai_proposal (id, conversation_id, user_id, scope, scope_id, tool, \
+                 arguments, description, risk, status, model, created) \
+                 SELECT id, conversation_id, user_id, scope, scope_id, tool, input, summary, \
+                 'normal', $2, 'test-model', created FROM tool_proposal WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            let pool = app.db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM ai_proposal WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            });
+        };
+
+        // Applied here: the old row says so too, so a rollback cannot run it again.
+        let (conversation, proposal) =
+            propose_color(app, &admin, "w-mirror-a", r#"{"color":"gold"}"#).await;
+        copy(proposal, "proposed").await;
+        assert_eq!(
+            press_apply(app, &admin, conversation, proposal, false).await,
+            StatusCode::OK
+        );
+        let old: String = sqlx::query_scalar("SELECT status FROM ai_proposal WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(old, "applied");
+
+        // Decided by a previous release instance during the upgrade: not
+        // applied again here.
+        clear_widget_color(app).await;
+        let (conversation, proposal) =
+            propose_color(app, &admin, "w-mirror-b", r#"{"color":"plum"}"#).await;
+        copy(proposal, "discarded").await;
+        assert_eq!(
+            press_apply(app, &admin, conversation, proposal, false).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(widget_color(app).await, None);
     });
 }

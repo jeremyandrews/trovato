@@ -178,12 +178,15 @@ pub struct StageReferences {
     pub menu_links: i64,
     /// Tiles.
     pub tiles: i64,
+    /// Pending revisions of items on other stages (B441): an edit in this
+    /// stage not yet published.
+    pub revisions: i64,
 }
 
 impl StageReferences {
     /// Total across every table.
     pub fn total(&self) -> i64 {
-        self.items + self.url_aliases + self.menu_links + self.tiles
+        self.items + self.url_aliases + self.menu_links + self.tiles + self.revisions
     }
 
     /// A human-readable list of the non-zero counts.
@@ -197,6 +200,7 @@ impl StageReferences {
             (self.url_aliases, "URL alias", "URL aliases"),
             (self.menu_links, "menu link", "menu links"),
             (self.tiles, "tile", "tiles"),
+            (self.revisions, "item revision", "item revisions"),
         ] {
             if count > 0 {
                 let noun = if count == 1 { singular } else { plural };
@@ -549,12 +553,16 @@ impl Stage {
     /// Returned rather than summed so a refusal can say where the content is. Every
     /// one of these columns is a `RESTRICT` foreign key, so without this the
     /// refusal is a raw constraint error naming a constraint instead of a count.
+    /// Pending revisions are counted too: their pointers are `RESTRICT` like
+    /// the rest, and a stage holding one keeps unpublished edits that a
+    /// delete must not drop.
     pub async fn reference_counts(pool: &PgPool, id: Uuid) -> Result<StageReferences> {
-        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1), \
                     (SELECT COUNT(*) FROM url_alias WHERE stage_id = $1), \
                     (SELECT COUNT(*) FROM menu_link WHERE stage_id = $1), \
-                    (SELECT COUNT(*) FROM tile WHERE stage_id = $1)",
+                    (SELECT COUNT(*) FROM tile WHERE stage_id = $1), \
+                    (SELECT COUNT(*) FROM stage_item_revision WHERE stage_id = $1)",
         )
         .bind(id)
         .fetch_one(pool)
@@ -566,6 +574,7 @@ impl Stage {
             url_aliases: counts.1,
             menu_links: counts.2,
             tiles: counts.3,
+            revisions: counts.4,
         })
     }
 
@@ -633,6 +642,7 @@ mod tests {
             url_aliases,
             menu_links,
             tiles,
+            revisions: 0,
         }
     }
 

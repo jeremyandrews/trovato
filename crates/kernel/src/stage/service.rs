@@ -151,6 +151,15 @@ impl StageService {
             .begin()
             .await
             .context("failed to start transaction")?;
+        // One publish at a time, whatever the stage, taken before any row
+        // lock. Two publishes can lock the same Live item (both stages have
+        // a pending revision of it, or one stage published twice at once),
+        // and each would hold a share lock on it while waiting to write it:
+        // a deadlock. Serialized, the second waits here holding nothing.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('stage_publish'))")
+            .execute(&mut *tx)
+            .await
+            .context("failed to wait for other publishes")?;
         let loaded = load(&mut tx, stage_id, true).await?;
         let plan = plan::plan_publish(&loaded.snapshot, resolution);
         let fingerprint = review::fingerprint(&loaded.snapshot, &plan, &loaded.details.covered());
@@ -348,8 +357,9 @@ impl StageService {
     }
 
     /// Remove one entry from the stage: a staged item (with the stage's
-    /// aliases and menu links pointing at it), a staged alias, a staged menu
-    /// link, or a deletion record. Live is never touched. Audited.
+    /// aliases and menu links pointing at it), a pending revision of a Live
+    /// item (the pointer and the revision it names), a staged alias, a staged
+    /// menu link, or a deletion record. Live is never touched. Audited.
     pub async fn discard(
         &self,
         stage_id: Uuid,
@@ -367,7 +377,7 @@ impl StageService {
         let removed = discard_set(&mut tx, stage_id, entity_key, &target, true).await?;
 
         for id in &removed.menu_links {
-            crate::models::MenuLink::delete_in(&mut tx, *id).await?;
+            crate::models::MenuLink::delete_any_blog_in(&mut tx, *id).await?;
         }
         sqlx::query("DELETE FROM url_alias WHERE id = ANY($1) AND stage_id = $2")
             .bind(&removed.aliases)
@@ -408,6 +418,29 @@ impl StageService {
         } = &target
         {
             delete_deletion_records(&mut tx, stage_id, entity_type, entity_id).await?;
+        }
+        if !removed.revisions.is_empty() {
+            // The pointer, then the revision it named: never a Live one (a
+            // pending revision is not current until a publish, which drops
+            // the pointer), and none another stage points at.
+            let revisions: Vec<Uuid> = sqlx::query_scalar(
+                "DELETE FROM stage_item_revision WHERE stage_id = $1 AND item_id = ANY($2) \
+                 RETURNING revision_id",
+            )
+            .bind(stage_id)
+            .bind(&removed.revisions)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to discard pending revisions")?;
+            sqlx::query(
+                "DELETE FROM item_revision r WHERE r.id = ANY($1) \
+                 AND NOT EXISTS (SELECT 1 FROM item i WHERE i.current_revision_id = r.id) \
+                 AND NOT EXISTS (SELECT 1 FROM stage_item_revision p WHERE p.revision_id = r.id)",
+            )
+            .bind(&revisions)
+            .execute(&mut *tx)
+            .await
+            .context("failed to delete discarded revisions")?;
         }
         tx.commit().await.context("failed to commit the discard")?;
 
@@ -548,6 +581,18 @@ async fn discard_set(
             .fetch_all(&mut **tx)
             .await
             .context("failed to find the staged menu links")?;
+        }
+        DiscardTarget::Revision(id) => {
+            // By its primary key (stage, item): one row, whatever the stage holds.
+            preview.revisions = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+                "SELECT item_id FROM stage_item_revision WHERE stage_id = $1 \
+                 AND item_id = $2{lock_clause}"
+            )))
+            .bind(stage_id)
+            .bind(*id)
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to find the pending revision")?;
         }
         DiscardTarget::AliasId(id) => {
             preview.aliases = stage_ids(

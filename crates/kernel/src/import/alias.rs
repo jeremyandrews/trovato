@@ -52,9 +52,10 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     };
     let stored: Option<StoredAlias> = sqlx::query_as(
         "SELECT source, alias, language, created, changed FROM url_alias \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the alias")?;
@@ -66,12 +67,13 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     // the write, and saying which alias holds it is more use.
     let holder: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM url_alias WHERE alias = $1 AND language = $2 AND stage_id = $3 \
-         AND id <> $4",
+         AND id <> $4 AND tenant_id = $5",
     )
     .bind(&wanted.alias)
     .bind(&wanted.language)
     .bind(LIVE_STAGE_ID)
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the address")?;
@@ -100,8 +102,8 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
         return Ok(Outcome::Updated);
     }
     sqlx::query(
-        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(r.id)
     .bind(&wanted.source)
@@ -110,6 +112,7 @@ pub(crate) async fn import_alias(run: &mut Run<'_>, r: AliasRecord) -> Result<Ou
     .bind(LIVE_STAGE_ID)
     .bind(wanted.created)
     .bind(wanted.changed)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the alias")?;
@@ -187,9 +190,10 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     };
     let stored: Option<StoredRedirect> = sqlx::query_as(
         "SELECT source, destination, status_code, language, created FROM redirect \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(crate::tenant_scope::write_tenant())
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the redirect")?;
@@ -213,8 +217,8 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
         return Ok(Outcome::Updated);
     }
     sqlx::query(
-        "INSERT INTO redirect (id, source, destination, status_code, language, created) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(r.id)
     .bind(&wanted.source)
@@ -222,6 +226,7 @@ pub(crate) async fn import_redirect(run: &mut Run<'_>, r: RedirectRecord) -> Res
     .bind(wanted.status_code)
     .bind(&wanted.language)
     .bind(wanted.created)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the redirect")?;

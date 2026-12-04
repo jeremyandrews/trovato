@@ -659,6 +659,13 @@ async fn create_submit(
     }
     let (definition, display, query_errors) = read_query(&values, None);
     errors.extend(query_errors);
+    errors.extend(
+        state
+            .gather()
+            .record_field_errors(&definition)
+            .into_iter()
+            .map(ValidationError::form),
+    );
     errors.extend(feed_path_errors(&state, &values.query_id, &display));
 
     let form_state =
@@ -775,6 +782,13 @@ async fn save_submit(
     }
     let (definition, display, query_errors) = read_query(&values, Some(&existing));
     errors.extend(query_errors);
+    errors.extend(
+        state
+            .gather()
+            .record_field_errors(&definition)
+            .into_iter()
+            .map(ValidationError::form),
+    );
     errors.extend(feed_path_errors(&state, &id, &display));
 
     let form_state =

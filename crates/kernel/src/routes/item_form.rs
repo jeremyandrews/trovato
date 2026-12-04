@@ -49,7 +49,7 @@ pub(crate) async fn build(
     // On a moderated type the form edits the latest revision, which can be a
     // draft ahead of the published one, and a state select replaces the
     // published checkbox.
-    let moderation = moderation_context(state, type_name, item).await;
+    let moderation = moderation_context(state, session, user, type_name, item).await;
     let working = moderation.as_ref().and_then(|m| m.working.as_ref());
     let item = working.or(item);
     let modes =
@@ -160,6 +160,8 @@ pub(crate) async fn render_preview(
         &Value::Object(fields.clone()),
         &content_type.fields,
         &state.default_language(),
+        title,
+        None,
     )
     .await;
     // The preview's own words in the admin language on an admin page
@@ -337,6 +339,8 @@ pub(crate) struct ModerationContext {
 /// `type_name`: `None` when the type is not moderated.
 pub(crate) async fn moderation_context(
     state: &AppState,
+    session: &Session,
+    user: &UserContext,
     type_name: &str,
     item: Option<&Item>,
 ) -> Option<ModerationContext> {
@@ -349,7 +353,14 @@ pub(crate) async fn moderation_context(
                 state: crate::content::moderation::DRAFT,
                 working: None,
             }),
-        Some(item) => match state.items().load_for_moderation(item).await {
+        Some(item) => match state
+            .items()
+            .load_for_moderation(
+                item,
+                super::helpers::viewer_stage(state, user, session).await,
+            )
+            .await
+        {
             Ok(found) => found.map(|(state, working)| ModerationContext {
                 state,
                 working: Some(working),
@@ -469,9 +480,15 @@ pub(crate) async fn process(
     // A save builds on what the form showed: on a moderated type, the latest
     // revision.
     let working = match item {
-        Some(stored) => moderation_context(state, &content_type.machine_name, Some(stored))
-            .await
-            .and_then(|m| m.working),
+        Some(stored) => moderation_context(
+            state,
+            session,
+            user,
+            &content_type.machine_name,
+            Some(stored),
+        )
+        .await
+        .and_then(|m| m.working),
         None => None,
     };
     let item = working.as_ref().or(item);
@@ -1196,6 +1213,9 @@ pub(crate) async fn apply_menu(
             MenuProblem::ParentGone => {
                 "The menu link was not changed: the parent link chosen is no longer available."
             }
+            MenuProblem::OnLive => {
+                "The menu link was not changed: it is on Live, and an edit in a stage does not change Live."
+            }
             MenuProblem::Failed(e) => {
                 tracing::warn!(error = %e, item_id = %item.id, "failed to save the item's menu link");
                 "The menu link could not be saved."
@@ -1212,6 +1232,9 @@ enum MenuProblem {
     /// The parent chosen is not a link the item's link can go under (any
     /// more): deleted, in another menu, or the link's own or one under it.
     ParentGone,
+    /// The item's link is on Live and the save is in a stage (B441): a
+    /// stage never changes Live.
+    OnLive,
     /// Reading or writing the links failed.
     Failed(anyhow::Error),
 }
@@ -1232,9 +1255,17 @@ async fn save_menu_link(
     if current.as_ref().map(|c| c.id) != shown && current.is_some() {
         return Err(MenuProblem::ChangedMeanwhile);
     }
+    // A save in a stage writes the stage's rows; a link on Live is Live's
+    // (B441): a change to it is refused, an unchanged one is left alone.
+    let on_live = |link: &crate::models::MenuLink| {
+        item.stage_id != crate::models::stage::LIVE_STAGE_ID && link.stage_id != item.stage_id
+    };
 
     if !posted.contains("menu_enabled") {
         if let Some(link) = current {
+            if on_live(&link) {
+                return Err(MenuProblem::OnLive);
+            }
             state
                 .menu_links()
                 .delete(link.id)
@@ -1307,6 +1338,9 @@ async fn save_menu_link(
     {
         // Nothing to change: no write, and the menus keep their cache.
         return Ok(());
+    }
+    if on_live(&link) {
+        return Err(MenuProblem::OnLive);
     }
     if link.menu_name != menu {
         // The links under it move with it.
@@ -1403,17 +1437,27 @@ pub(crate) async fn url_alias_element(
 /// item's aliases; on the add form it leaves the automatic one. `None` (the
 /// field was not posted) changes nothing. A refused alias is logged, not
 /// fatal: the item is already saved.
+///
+/// `staged` is an edit in a stage of an item that is not the stage's own
+/// (B441): `item` is the stage's version, and an empty field clears only the
+/// aliases on that stage, never Live's address or another stage's.
 pub(crate) async fn apply_url_alias(
     state: &AppState,
     item: &Item,
     requested: Option<&str>,
     created: bool,
+    staged: bool,
 ) {
     let Some(alias) = requested.map(str::trim) else {
         return;
     };
     if alias.is_empty() {
-        if !created && let Err(e) = state.aliases().clear_for_item(item).await {
+        let cleared = match (created, staged) {
+            (true, _) => Ok(0),
+            (false, true) => state.aliases().clear_for_item_on_its_stage(item).await,
+            (false, false) => state.aliases().clear_for_item(item).await,
+        };
+        if let Err(e) = cleared {
             tracing::warn!(error = %e, "failed to delete url alias");
         }
         return;

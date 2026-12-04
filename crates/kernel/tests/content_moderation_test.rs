@@ -344,7 +344,7 @@ fn a_draft_over_a_published_item_leaves_the_published_version_live() {
         let (state, working) = app
             .state
             .items()
-            .load_for_moderation(&stored)
+            .load_for_moderation(&stored, None)
             .await
             .unwrap()
             .expect("a moderated type");

@@ -30,8 +30,10 @@ pub const GROUP_PERMISSIONS: &[&str] = &[
     "update own content",
     "delete any content",
     "delete own content",
-    // Reserved for the membership flows of a later part (B298c).
+    // Add, approve and invite members, and set their roles (B298c).
     "administer members",
+    // Create items in the group and put existing ones in it (B298c).
+    "create content",
 ];
 
 /// The kernel operation `op`, as group rules name it, or `None` when group
@@ -156,6 +158,10 @@ fn all_operations() -> Vec<String> {
     OPERATIONS.iter().map(|s| s.to_string()).collect()
 }
 
+fn default_invite_days() -> u32 {
+    14
+}
+
 fn yes() -> bool {
     true
 }
@@ -185,6 +191,9 @@ pub struct GroupType {
     /// The most active members one group may have.
     #[serde(default)]
     pub max_members: Option<u32>,
+    /// How many days an invitation stays open (B298c).
+    #[serde(default = "default_invite_days")]
+    pub invite_expiry_days: u32,
     /// The path segment a group's pages will be served under (B298c).
     #[serde(default)]
     pub path_key: String,
@@ -222,6 +231,8 @@ pub enum GroupTypeError {
     Nested(String),
     #[error("max_members must be at least 1")]
     MaxMembers,
+    #[error("invite_expiry_days must be between 1 and 365")]
+    InviteExpiry,
 }
 
 /// A machine name: lowercase ASCII letters, digits and underscores, starting
@@ -249,6 +260,7 @@ impl GroupType {
             creator_roles: Vec::new(),
             content_types: Vec::new(),
             max_members: None,
+            invite_expiry_days: default_invite_days(),
             path_key: machine_name.to_string(),
             governs: all_operations(),
             roles: Vec::new(),
@@ -331,6 +343,9 @@ impl GroupType {
         }
         if self.max_members == Some(0) {
             return Err(GroupTypeError::MaxMembers);
+        }
+        if !(1..=365).contains(&self.invite_expiry_days) {
+            return Err(GroupTypeError::InviteExpiry);
         }
         Ok(())
     }

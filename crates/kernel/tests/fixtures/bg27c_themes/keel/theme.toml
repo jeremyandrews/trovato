@@ -1,0 +1,3 @@
+name = "Keel"
+description = "BG27c fixture: a child of Mast with its own stylesheet and a static file, no templates."
+base = "mast"

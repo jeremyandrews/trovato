@@ -476,10 +476,11 @@ async fn list_menus(
         Err(redirect) => return redirect,
     };
 
-    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(
+    let rows: Vec<(String, i64, i64)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT menu_name, COUNT(*), COUNT(*) FILTER (WHERE plugin = $1) \
-         FROM menu_link WHERE stage_id = $2 GROUP BY menu_name ORDER BY menu_name",
-    )
+         FROM menu_link WHERE stage_id = $2{} GROUP BY menu_name ORDER BY menu_name",
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
     .bind(CORE_PLUGIN)
     .bind(LIVE_STAGE_ID)
     .fetch_all(state.db())

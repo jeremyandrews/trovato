@@ -1,4 +1,5 @@
-//! Static file serving.
+//! Static file serving, and the per blog stylesheet route
+//! (`routes::theme_sheet`), mounted with it.
 
 use axum::{
     Router,
@@ -15,7 +16,9 @@ use crate::state::AppState;
 
 /// Create the static files router.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/static/{*path}", get(serve_static))
+    Router::new()
+        .route("/static/{*path}", get(serve_static))
+        .merge(super::theme_sheet::router())
 }
 
 /// Serve a static file.
@@ -42,9 +45,15 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
         // from there, so a server never mixes its files with a stale copy.
         resolve_static_file(std::slice::from_ref(&runtime.pagefind_output_dir), rest).await
     } else if let Some((theme, rest)) = theme_path(path) {
-        // A theme's own files, from its `static/` directory (B108).
-        match state.theme().theme(theme).and_then(|t| t.static_dir()) {
-            Some(dir) => resolve_static_file(std::slice::from_ref(&dir), rest).await,
+        // A theme's own files, from its `static/` directory (B108), falling
+        // back along its `base` chain to the stock static files (themes
+        // part (b)).
+        match state.theme().theme_static_dirs(theme) {
+            Some(chain) => {
+                let dirs: Vec<std::path::PathBuf> =
+                    runtime.static_dirs.iter().cloned().chain(chain).collect();
+                resolve_static_file(&dirs, rest).await
+            }
             None => None,
         }
     } else if let Some((plugin, rest)) = plugin_path(path) {
@@ -135,53 +144,73 @@ fn not_found() -> Response<Body> {
         .unwrap()
 }
 
-/// Build an asset manifest mapping original paths to content-hashed paths.
-///
-/// Scans the given static search path, computes SHA-256 of each file, and creates
-/// a mapping like `css/theme.css` → `css/theme.a1b2c3d4.css`. The short hash
-/// (first 8 hex chars) is inserted before the extension.
+/// The SHA-256 (64 hex characters) of every file on a static search path,
+/// by its path relative to its directory.
 ///
 /// Every directory is scanned in order and a later directory replaces an
 /// earlier entry of the same relative path, which is the precedence
-/// `resolve_static_file` serves with. Both ends have to agree: if the manifest
-/// hashed a shadowed file, `asset_url` would emit a hash of bytes nobody is
-/// ever served, and the cache-busting URL would be wrong for the file behind
-/// it.
-///
-/// Takes the search path rather than reading `STATIC_DIR`: there used to be a
-/// no-argument wrapper that did, and it was the only other environment reader in
-/// this module.
-pub fn build_asset_manifest(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
-    use std::collections::HashMap;
-
-    let mut manifest = HashMap::new();
-
+/// `resolve_static_file` serves with. Both ends have to agree: a hash of a
+/// shadowed file would version a URL by bytes nobody is ever served.
+/// `theme_asset()` versions a theme's files with this (`?v=<hash>`, themes
+/// part (c)); [`build_asset_manifest`] names hashed copies with it.
+pub fn content_hashes(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
+    let mut hashes = std::collections::HashMap::new();
     for dir in dirs {
         // A missing directory yields nothing rather than an error, so an
         // optional app overlay directory is not a startup failure.
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-
         for entry in entries.flatten() {
-            scan_dir_recursive(dir, &entry.path(), &mut manifest);
+            scan_dir_recursive(dir, &entry.path(), &mut hashes);
         }
     }
+    hashes
+}
 
-    manifest
+/// Build an asset manifest mapping original paths to content-hashed paths.
+///
+/// Hashes the given static search path with [`content_hashes`] and creates
+/// a mapping like `css/theme.css` → `css/theme.a1b2c3d4.css`. The short hash
+/// (first 8 hex chars) is inserted before the extension.
+///
+/// Takes the search path rather than reading `STATIC_DIR`: there used to be a
+/// no-argument wrapper that did, and it was the only other environment reader in
+/// this module.
+pub fn build_asset_manifest(dirs: &[PathBuf]) -> std::collections::HashMap<String, String> {
+    content_hashes(dirs)
+        .into_iter()
+        .map(|(relative, hash)| {
+            let short_hash = &hash[..8];
+            // "css/theme.css" → "css/theme.a1b2c3d4.css"
+            let hashed = match std::path::Path::new(&relative)
+                .extension()
+                .and_then(|e| e.to_str())
+            {
+                Some(ext) => {
+                    let stem = relative
+                        .strip_suffix(&format!(".{ext}"))
+                        .unwrap_or(&relative);
+                    format!("{stem}.{short_hash}.{ext}")
+                }
+                None => format!("{relative}.{short_hash}"),
+            };
+            (relative, hashed)
+        })
+        .collect()
 }
 
 fn scan_dir_recursive(
     base: &std::path::Path,
     path: &std::path::Path,
-    manifest: &mut std::collections::HashMap<String, String>,
+    hashes: &mut std::collections::HashMap<String, String>,
 ) {
     use sha2::{Digest, Sha256};
 
     if path.is_dir() {
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                scan_dir_recursive(base, &entry.path(), manifest);
+                scan_dir_recursive(base, &entry.path(), hashes);
             }
         }
         return;
@@ -190,29 +219,15 @@ fn scan_dir_recursive(
     let Ok(content) = std::fs::read(path) else {
         return;
     };
-
-    let mut hasher = Sha256::new();
-    hasher.update(&content);
-    let hash = hex::encode(hasher.finalize());
-    let short_hash = &hash[..8];
-
-    // Get relative path from static dir
     let Ok(relative) = path.strip_prefix(base) else {
         return;
     };
-    let relative_str = relative.to_string_lossy().to_string();
-
-    // Build hashed path: "css/theme.css" → "css/theme.a1b2c3d4.css"
-    let hashed = if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let stem = relative_str
-            .strip_suffix(&format!(".{ext}"))
-            .unwrap_or(&relative_str);
-        format!("{stem}.{short_hash}.{ext}")
-    } else {
-        format!("{relative_str}.{short_hash}")
-    };
-
-    manifest.insert(relative_str, hashed);
+    let relative = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    hashes.insert(relative, hex::encode(Sha256::digest(&content)));
 }
 
 /// Register the `asset_url` Tera function using the manifest.

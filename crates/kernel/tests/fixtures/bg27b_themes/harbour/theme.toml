@@ -1,0 +1,27 @@
+name = "Harbour"
+description = "BG27b fixture: a theme with settings, palettes and a font budget. Its base.html is Lakeside's with its own stylesheet."
+for = "Tests of per blog theme choice"
+font_budget_kb = 250
+font_budget_reason = "Literata roman and italic"
+
+[options]
+sidebar = ["none", "right"]
+fonts = ["literata", "source-serif-4"]
+header_style = ["plain", "photo"]
+post_list = ["log", "cards", "full"]
+featured_images = ["on", "off"]
+
+[defaults]
+palette = "bonaccia"
+font_body = "literata"
+post_list = "log"
+header_style = "plain"
+sidebar = "none"
+
+[[palettes]]
+id = "bonaccia"
+name = "Bonaccia"
+
+[[palettes]]
+id = "burrasca"
+name = "Burrasca"

@@ -59,7 +59,11 @@ pub struct RecordTypeDef {
 }
 
 impl RecordTypeDef {
-    fn from_decl(plugin: &str, decl: &RecordTypeDecl) -> Self {
+    /// The resolved definition of `decl`, declared by `plugin`, without the
+    /// whole-system checks [`RecordTypeRegistry::build`] adds. For a caller
+    /// that reads manifests from disk (a config import) and needs only what
+    /// the declaration names.
+    pub(crate) fn from_decl(plugin: &str, decl: &RecordTypeDecl) -> Self {
         Self {
             name: decl.name.clone(),
             plugin: plugin.to_string(),
@@ -93,6 +97,92 @@ impl RecordTypeDef {
             "published" => self.published_column.as_deref(),
             other => self.field_map.get(other).map(String::as_str),
         }
+    }
+
+    /// The columns the declaration names for the record's structural roles:
+    /// the id, title, created and changed columns, then the author and
+    /// published columns when declared.
+    pub fn structural_columns(&self) -> Vec<&str> {
+        let mut columns = vec![
+            self.id_column.as_str(),
+            self.title_column.as_str(),
+            self.created_column.as_str(),
+            self.changed_column.as_str(),
+        ];
+        columns.extend(self.author_column.as_deref());
+        columns.extend(self.published_column.as_deref());
+        columns
+    }
+
+    /// Whether a gather may name `name` as a field of this record type: a
+    /// structural role (`id`, `title`, ...), a logical field of the field map,
+    /// or a column or path the declaration itself names. Anything else is a
+    /// column the plugin did not expose, and never leaves the kernel.
+    pub fn declares(&self, name: &str) -> bool {
+        self.resolve_field(name).is_some()
+            || self.structural_columns().contains(&name)
+            || self.field_map.values().any(|target| target == name)
+    }
+
+    /// The logical field-map name a gather field `name` reads, for the field
+    /// access seam: `name` itself when it is a field-map key, otherwise the
+    /// key whose target `name` is. `None` for a structural column, which field
+    /// access does not govern.
+    pub fn logical_field<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.field_map.contains_key(name) {
+            return Some(name);
+        }
+        self.field_map
+            .iter()
+            .find(|(_, target)| target.as_str() == name)
+            .map(|(logical, _)| logical.as_str())
+    }
+}
+
+/// Name of the kernel's built-in lightweight-record type (B185) over
+/// `category_tag`, letting a gather list the terms of one vocabulary (filtered,
+/// sorted, paged) the same way it lists `item` rows or a plugin's record type.
+///
+/// Registered directly by [`RecordTypeRegistry::with_builtin`] rather than
+/// through a plugin manifest, `category_tag` is a kernel-owned table, not any
+/// plugin's migration-owned table or declared `db_tables` allowlist entry, so
+/// the usual `RecordTypeRegistry::admit` allowlist check does not apply to it.
+pub const CATEGORY_TERM_RECORD_TYPE: &str = "category_term";
+
+/// The kernel's built-in `category_term` record type (B185): one row per term
+/// (`category_tag`), with `category` (the vocabulary machine name),
+/// `description`, `weight` and `slug` as logical fields alongside the
+/// structural `id`/`title`(`label`)/`created`/`changed` columns every record
+/// type carries. `title` maps to `label`, the term's name, since
+/// `category_tag` has no column literally named `title`.
+///
+/// No `published_column`: a term carries no draft or publish state of its
+/// own. Who may list a vocabulary's terms is decided per vocabulary instead: a
+/// site-wide vocabulary lists for every viewer, an owned one only for the
+/// viewers the category API shows it to.
+///
+/// `GatherService::check_term_category_filter` refuses to run a
+/// `category_term` gather that carries no bound filter on `category`: without
+/// one, `category_tag` holds every vocabulary's terms in one shared table, so
+/// an unfiltered listing would mix them all together.
+pub fn category_term_record_type() -> RecordTypeDef {
+    let mut field_map = HashMap::new();
+    field_map.insert("category".to_string(), "category_id".to_string());
+    field_map.insert("weight".to_string(), "weight".to_string());
+    field_map.insert("description".to_string(), "description".to_string());
+    field_map.insert("slug".to_string(), "slug".to_string());
+
+    RecordTypeDef {
+        name: CATEGORY_TERM_RECORD_TYPE.to_string(),
+        plugin: "core".to_string(),
+        table: "category_tag".to_string(),
+        id_column: "id".to_string(),
+        title_column: "label".to_string(),
+        created_column: "created".to_string(),
+        changed_column: "changed".to_string(),
+        author_column: None,
+        published_column: None,
+        field_map,
     }
 }
 
@@ -177,6 +267,14 @@ impl RecordTypeRegistry {
         content_type_names: &HashSet<String>,
         admitted: &HashMap<String, RecordTypeDef>,
     ) -> Result<(), String> {
+        // `category_term` is the kernel's own built-in record type; the gather
+        // service dispatches its term behaviour on that name, so no plugin may
+        // declare it.
+        if decl.name == CATEGORY_TERM_RECORD_TYPE {
+            return Err(format!(
+                "name '{CATEGORY_TERM_RECORD_TYPE}' is reserved for the kernel's built-in record type"
+            ));
+        }
         // Effective-allowlist cross-check (WASM-2 / D-19): a plugin may only
         // expose a table it is itself allowed to touch.
         if let Err(e) = policy.check_table(&decl.table) {
@@ -225,6 +323,37 @@ impl RecordTypeRegistry {
     /// Whether no record types are registered (the common case).
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
+    }
+
+    /// Register a kernel-owned built-in record type (B185), one not declared
+    /// by any plugin manifest, and so not subject to `Self::admit`'s
+    /// effective-DB-allowlist check (there is no owning plugin to check it
+    /// against). Still refuses a name collision with a plugin-declared record
+    /// type or a content type, logged rather than fatal, the same
+    /// fail-closed-but-non-aborting rule [`Self::build`] uses.
+    #[must_use]
+    pub fn with_builtin(
+        mut self,
+        def: RecordTypeDef,
+        content_type_names: &HashSet<String>,
+    ) -> Self {
+        if content_type_names.contains(&def.name) {
+            tracing::warn!(
+                name = %def.name,
+                "skipping built-in record type: name collides with a content type"
+            );
+            return self;
+        }
+        if let Some(existing) = self.types.get(&def.name) {
+            tracing::warn!(
+                name = %def.name,
+                plugin = %existing.plugin,
+                "skipping built-in record type: name already declared by a plugin"
+            );
+            return self;
+        }
+        self.types.insert(def.name.clone(), def);
+        self
     }
 }
 
@@ -280,6 +409,39 @@ mod tests {
     }
 
     #[test]
+    fn declares_structural_roles_mapped_fields_and_their_targets_only() {
+        let mut d = decl("device", "device_view");
+        d.published_column = Some("visible".to_string());
+        d.fields
+            .insert("mac".to_string(), "mac_address".to_string());
+        d.fields
+            .insert("vendor".to_string(), "fields.vendor".to_string());
+        let def = RecordTypeDef::from_decl("netgrasp", &d);
+
+        for name in [
+            "id",
+            "title",
+            "published",
+            "visible",
+            "mac",
+            "mac_address",
+            "vendor",
+            "fields.vendor",
+        ] {
+            assert!(def.declares(name), "{name} is declared");
+        }
+        // No author column is declared, so the role is not either.
+        for name in ["secret_column", "author", "fields", "fields.secret_key"] {
+            assert!(!def.declares(name), "{name} is not declared");
+        }
+
+        assert_eq!(def.logical_field("mac"), Some("mac"));
+        assert_eq!(def.logical_field("mac_address"), Some("mac"));
+        assert_eq!(def.logical_field("fields.vendor"), Some("vendor"));
+        assert_eq!(def.logical_field("title"), None);
+    }
+
+    #[test]
     fn admits_declaration_backed_by_allowlisted_table() {
         let policy = policy_with_tables(&["conf_records"]);
         let decls = vec![decl("conference", "conf_records")];
@@ -301,6 +463,17 @@ mod tests {
         assert!(reg.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].reason.contains("effective DB allowlist"));
+    }
+
+    #[test]
+    fn rejects_the_reserved_builtin_name() {
+        let policy = policy_with_tables(&["category_tag"]);
+        let decls = vec![decl(CATEGORY_TERM_RECORD_TYPE, "category_tag")];
+        let (reg, errors) =
+            RecordTypeRegistry::build([("events", &policy, decls.as_slice())], &HashSet::new());
+        assert!(reg.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].reason.contains("reserved"));
     }
 
     #[test]

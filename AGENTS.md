@@ -1,0 +1,154 @@
+# Trovato: a guide for coding agents
+
+Trovato is a content management system written in Rust, on PostgreSQL, which
+stores content as JSONB, and Redis. Features are plugins: WebAssembly modules
+that each run in their own sandbox and reach only the host interfaces their
+manifest declares ([README.md](README.md)). The kernel
+enables; plugins implement ([CONTRIBUTING.md](CONTRIBUTING.md#kernel-minimality)).
+
+Two skills hold the conventions for the two kinds of change:
+`writing-trovato-plugins` and `contributing-to-the-kernel`, in `.agents/skills/`.
+The facts at the end of this file are generated from the source and checked by
+CI, so trust them over your memory of the API.
+
+## Layout
+
+- `crates/kernel/`: the kernel, the `trovato` binary (`crates/kernel/src/main.rs`
+  holds the CLI) and most integration tests (`crates/kernel/tests/`).
+- `crates/kernel/migrations/`: kernel SQL migrations.
+- `crates/plugin-sdk/` and `crates/plugin-sdk-macros/`: `trovato-sdk`, what a
+  plugin builds against.
+- `crates/wit/kernel.wit`: the plugin contract, every host function and tap.
+- `crates/kernel-test-common/`: the shared test fixture (`TestApp`), which a test
+  file reaches as `mod common;`.
+- `plugins/`: the in tree plugins, one crate each, built for `--target wasm32-wasip1`.
+- `templates/` and `static/`: Tera templates and assets.
+- `docs/`: everything else; `docs/design/` holds the design records.
+- `changelog.d/`: one changelog fragment per pull request.
+- `scripts/`: the local gate and the CI scripts.
+
+## Commands
+
+```sh
+cargo build                                   # the kernel
+./scripts/pre-commit-check.sh                 # fmt, clippy, docs, unit and doc tests
+./scripts/pre-commit-check.sh --quick         # fmt and clippy only
+./scripts/pre-commit-check.sh --full          # adds a release build and the WASM plugins
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --all --lib                        # unit tests, no database or Redis
+```
+
+The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
+`createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
+The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
+CI runs the integration targets in four shards with a database each, twice;
+[docs/testing-ci.md](docs/testing-ci.md) says how.
+
+Refresh the generated facts below after changing what they list:
+
+```sh
+UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
+```
+
+## Hard rules
+
+- The plugin contract (the WIT surface, `trovato-sdk`, the manifest semantics,
+  the error vocabularies) does not change before 1.0 except by addition
+  ([docs/design/Versioning.md](docs/design/Versioning.md#the-contract-is-frozen-the-number-is-pre-10)).
+- There is one version for everything; `Cargo.toml` names the next release and
+  a pull request raises it only when it still equals the newest `v*` tag
+  ([docs/design/Versioning.md](docs/design/Versioning.md#semantics)).
+- Every pull request adds one fragment under `changelog.d/`, never an edit to
+  `CHANGELOG.md`, and writes `none` in it when no entry is needed
+  ([CONTRIBUTING.md](CONTRIBUTING.md#changelog-entries)).
+- A test owns whatever it creates and removes it, registering cleanup with
+  `common::defer_cleanup` where it creates the thing, because the suite runs
+  twice against one database ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
+- An integration target must pass alone on a fresh database and never rely on a
+  target that sorts before it ([docs/testing-ci.md](docs/testing-ci.md#where-a-new-test-goes)).
+- Every migration leaves the previous release working: expand now, contract in a
+  later release ([docs/design/upgrades-and-probes.md](docs/design/upgrades-and-probes.md#3-the-compatibility-rule-expand-then-contract)).
+- No `.unwrap()` in production code; use `.expect("reason")` with a `# Panics`
+  section, or propagate the error ([docs/coding-standards.md](docs/coding-standards.md#unwrap-policy)).
+- Never build SQL with `format!()`; use SeaQuery's parameterized queries
+  ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
+- Every state changing endpoint uses `require_csrf`
+  ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
+- Every `| safe` in a Tera template carries a `{# SAFE: reason #}` comment
+  ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
+- A new `#[allow(clippy::...)]` carries a comment saying why
+  ([docs/coding-standards.md](docs/coding-standards.md#allow-annotation-rules)).
+- New public items get `///` docs and new `.rs` files get `//!` module docs
+  ([CONTRIBUTING.md](CONTRIBUTING.md#coding-standards)).
+- Use Trovato's words, not Drupal's: item, tap, plugin, category, gather, tile
+  ([docs/design/Terminology.md](docs/design/Terminology.md)).
+- A feature that only feature routes depend on is a plugin, not a kernel service
+  ([CONTRIBUTING.md](CONTRIBUTING.md#kernel-minimality)).
+- A change that makes a page run more statements, cache lookups or plugin calls
+  updates the expected counts of `performance_test` in the same commit
+  ([docs/performance-tests.md](docs/performance-tests.md)).
+- Commit messages, comments, the changelog and pull requests do not name the
+  tool that wrote them and carry no `Co-Authored-By` trailer
+  ([CONTRIBUTING.md](CONTRIBUTING.md#ai-assisted-contributions)).
+
+## Facts generated from the source
+
+<!-- BEGIN GENERATED: agent facts -->
+<!-- Generated from the source by crates/kernel/tests/agent_guide/mod.rs. Do not edit by hand: refresh with UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test -->
+
+- Kernel version, `[workspace.package]` in `Cargo.toml`: `0.106.0`
+- Plugin API, `KERNEL_API_VERSION` in `crates/kernel/src/plugin/mod.rs`: `(0, 106)`, declared in a manifest as `api_version = "0.106"`
+- CLI subcommands, from `crates/kernel/src/main.rs`:
+  - `trovato blog`: `create`
+  - `trovato cache`: `clear`
+  - `trovato config`: `export`, `import`
+  - `trovato files`: `migrate-to-s3`
+  - `trovato generate`
+  - `trovato import`
+  - `trovato install`
+  - `trovato item`: `revision-delete`
+  - `trovato locale`: `import`
+  - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
+  - `trovato migrate`
+  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`
+  - `trovato queue-runner`: `disable`, `enable`, `show`
+  - `trovato search`: `rebuild`
+  - `trovato serve`
+  - `trovato stage`: `discard`, `list`, `publish`, `publishes`, `review`
+  - `trovato user`: `create`, `reset-password`, `role-add`, `role-remove`, `roles`
+- Host interfaces a manifest may list in `host_interfaces`, with their functions, from `crates/wit/kernel.wit`:
+  - `ai-api`: `ai-request`
+  - `cache-api`: `get`, `invalidate-tag`, `set`
+  - `crypto-api`: `constant-time-eq`, `hmac-sha256`, `random-bytes`, `sha256`, `sign-jwt-es256`
+  - `db`: `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `update`, `upsert`
+  - `group-api`: `add-relationship`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
+  - `http`: `http-close`, `http-open`, `http-read`, `request`
+  - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`
+  - `logging`: `log`
+  - `mail`: `send-to-site-contacts`, `send-to-user`
+  - `plugin-api`: `invoke`, `plugin-exists`
+  - `query`: `run`
+  - `queue`: `enqueue`, `push`
+  - `request-context`: `get`, `set`
+  - `text-format`: `filter-text`
+  - `timer`: `cancel`, `get`, `set`
+  - `user-api`: `current-user-has-permission`, `current-user-id`, `find-user-by-name`, `find-users-by-name-prefix`, `load-users`
+  - `variables`: `get`, `set`
+  - `vocabulary`: `create-owned`, `list-owned`
+- Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-api`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-assistant-tool`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-theme`, `tap-timer`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`
+- Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_users`, `public_functions`, `raw_sql`, `user_directory`
+- Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
+  - `ERR_MEMORY_MISSING = -1`, `ERR_PARAM1_READ = -2`, `ERR_PARAM2_OR_OUTPUT = -3`, `ERR_PARAM3_READ = -4`
+  - `ERR_NO_SERVICES = -10`, `ERR_DDL_REJECTED = -11`, `ERR_SQL_FAILED = -12`, `ERR_SERIALIZE_FAILED = -13`, `ERR_PARAM_DESERIALIZE = -14`, `ERR_INVALID_IDENTIFIER = -15`, `ERR_TABLE_NOT_DECLARED = -16`, `ERR_RAW_SQL_NOT_DECLARED = -17`
+  - `ERR_AI_NO_PROVIDER = -20`, `ERR_AI_REQUEST_FAILED = -21`, `ERR_AI_RATE_LIMITED = -22`, `ERR_AI_INVALID_REQUEST = -23`, `ERR_AI_AUTH_FAILED = -24`, `ERR_AI_PROVIDER_ERROR = -25`, `ERR_AI_BUDGET_EXCEEDED = -26`, `ERR_AI_PERMISSION_DENIED = -27`, `ERR_AI_BACKGROUND_DENIED = -28`
+  - `ERR_HTTP_REQUEST_FAILED = -30`, `ERR_HTTP_TIMEOUT = -31`, `ERR_HTTP_INVALID_URL = -32`, `ERR_HTTP_RESPONSE_TOO_LARGE = -33`, `ERR_QUEUE_INVALID_PAYLOAD = -34`, `ERR_QUEUE_INVALID_OPTS = -35`, `ERR_QUEUE_INSERT_FAILED = -36`, `ERR_HTTP_HANDLE_INVALID = -37`, `ERR_HTTP_STREAM_READ_FAILED = -38`, `ERR_HTTP_TRANSFER_BUDGET = -39`
+  - `ERR_HTTP_TOO_MANY_HANDLES = -40`, `ERR_AI_OPERATION_UNSUPPORTED = -41`
+  - `ERR_MAIL_NOT_CONFIGURED = -50`, `ERR_MAIL_NO_RECIPIENT = -51`, `ERR_MAIL_INVALID_REQUEST = -52`, `ERR_MAIL_ATTACHMENT_TOO_LARGE = -53`, `ERR_MAIL_SEND_FAILED = -54`, `ERR_MAIL_RATE_LIMITED = -55`, `ERR_MAIL_USERS_DENIED = -56`, `ERR_MAIL_RECIPIENT_UNAVAILABLE = -57`, `ERR_MAIL_OPTED_OUT = -58`
+  - `ERR_ITEM_ACCESS_DENIED = -60`, `ERR_ITEM_BACKGROUND_DENIED = -61`, `ERR_ITEM_NOT_FOUND = -62`, `ERR_ITEM_WRITE_DEPTH = -63`, `ERR_ITEM_SERVICE_UNAVAILABLE = -64`, `ERR_ITEM_INVALID_FIELDS = -65`
+  - `ERR_TEXT_FORMAT_NOT_PERMITTED = -70`, `ERR_TEXT_FORMAT_UNKNOWN = -71`, `ERR_TEXT_FORMAT_TOO_LARGE = -72`, `ERR_USER_DIRECTORY_DENIED = -73`, `ERR_USER_IDS_INVALID = -74`, `ERR_USER_IDS_TOO_MANY = -75`, `ERR_USER_NAME_INVALID = -76`, `ERR_USER_NAME_PREFIX_INVALID = -77`
+  - `ERR_QUERY_INVALID = -80`, `ERR_QUERY_BOUND = -81`, `ERR_DB_BATCH_TOO_LARGE = -82`, `ERR_CRYPTO_KEY_UNMAPPED = -83`, `ERR_CRYPTO_KEY_INVALID = -84`, `ERR_CRYPTO_JWT_INVALID_JSON = -85`, `ERR_CRYPTO_JWT_ALG_OVERRIDE = -86`
+  - `ERR_VOCABULARY_OWNER_UNDECLARED = -90`, `ERR_VOCABULARY_INVALID = -91`, `ERR_VOCABULARY_EXISTS = -92`, `ERR_TIMER_INVALID = -95`, `ERR_TIMER_PAYLOAD_TOO_LARGE = -96`, `ERR_TIMER_REPEAT_TOO_SHORT = -97`, `ERR_TIMER_LIMIT = -98`
+  - `ERR_SDK_SERIALIZE = -100`, `ERR_SDK_UTF8 = -101`, `ERR_SDK_DESERIALIZE = -102`, `ERR_SDK_OUTPUT_BUFFER_EXCEEDED = -103`
+  - `ERR_GROUP_INVALID = -110`, `ERR_GROUP_NOT_FOUND = -111`, `ERR_GROUP_DENIED = -112`, `ERR_GROUP_CONFLICT = -113`, `ERR_GROUP_LIMIT = -114`
+<!-- END GENERATED: agent facts -->

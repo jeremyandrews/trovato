@@ -544,8 +544,9 @@ impl DirectConfigStorage {
         .execute(&self.pool)
         .await
         .context("failed to save variable")?;
-        // Every server drops its in-memory site config (the front page path).
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        // Every server drops its in-memory site config (the front page path)
+        // and, for a theme key, rebuilds its theme map.
+        crate::models::site_config::bump_for_key(key);
 
         Ok(())
     }
@@ -557,7 +558,7 @@ impl DirectConfigStorage {
             .execute(&self.pool)
             .await
             .context("failed to delete variable")?;
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        crate::models::site_config::bump_for_key(key);
 
         Ok(result.rows_affected() > 0)
     }
@@ -645,7 +646,15 @@ impl DirectConfigStorage {
     async fn save_gather_query(&self, query: &GatherQuery) -> Result<()> {
         // An imported gather is written straight to the table, past
         // `register_query`, so it is checked here. Execution checks it again.
-        let errors = crate::gather::GatherService::validate_definition(&query.definition);
+        let mut errors = crate::gather::GatherService::validate_definition(&query.definition);
+        // A record gather may name only the fields its record type declares,
+        // read from the manifests on disk when this storage has them.
+        if let Some(plugins) = &self.plugins {
+            errors.extend(crate::gather::GatherService::undeclared_record_fields(
+                &query.definition,
+                &|name| plugins.record_type(name),
+            ));
+        }
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{}' is invalid: {}",
@@ -763,13 +772,16 @@ impl DirectConfigStorage {
     /// Save a URL alias. The alias that already holds this path, language and
     /// stage (one a plugin migration seeded under a random id, say) takes the
     /// file's id and timestamp, so an exported alias reads back the same from
-    /// another install.
+    /// another install. An alias already stored under this id stays on its
+    /// own blog (an export lists every blog's aliases); a new one goes to the
+    /// writing blog.
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (alias, language, stage_id) DO UPDATE SET
+            INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7,
+                    COALESCE((SELECT tenant_id FROM url_alias WHERE id = $1), $8))
+            ON CONFLICT (tenant_id, alias, language, stage_id) DO UPDATE SET
                 id = EXCLUDED.id,
                 source = EXCLUDED.source,
                 created = EXCLUDED.created,
@@ -783,6 +795,7 @@ impl DirectConfigStorage {
         .bind(alias.stage_id)
         .bind(alias.created)
         .bind(alias.changed)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(&self.pool)
         .await
         .context("failed to save url alias")?;
@@ -1061,6 +1074,25 @@ impl DirectConfigStorage {
             .begin()
             .await
             .context("failed to start item import")?;
+        // An item is its own logical item (`item_group_id` is its id), so an
+        // id that already names another item's group is refused: the two rows
+        // would be one logical item, and a stage publish could put both on
+        // Live. Items this import wrote before it used their own ids keep the
+        // groups it gave them.
+        let names_a_group: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM item WHERE item_group_id = $1 AND id <> $1)",
+        )
+        .bind(item.id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to check the item id against stored groups")?;
+        if names_a_group {
+            anyhow::bail!(
+                "item {} is the logical item (item_group_id) of another stored item; an \
+                 imported item needs an id of its own",
+                item.id
+            );
+        }
         sqlx::query(
             r#"
             INSERT INTO item (id, type, title, author_id, status, fields, created, changed,
@@ -1089,7 +1121,7 @@ impl DirectConfigStorage {
         .bind(i16::from(item.sticky))
         .bind(crate::models::stage::LIVE_STAGE_ID)
         .bind(&item.language)
-        .bind(Uuid::now_v7()) // item_group_id
+        .bind(item.id) // item_group_id: its own logical item
         .bind(declared_created)
         .execute(&mut *tx)
         .await
