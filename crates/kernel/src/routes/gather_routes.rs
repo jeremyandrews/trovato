@@ -12,7 +12,7 @@
 //! This replaces the former `ritrovo_topics.rs` module, which hard-coded
 //! routes for `/topics/{slug}` and `/location/{country}[/{city}]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -44,11 +44,18 @@ struct RouteConfig {
 ///
 /// Called once at startup after gather queries are loaded from the database.
 /// Each route is registered with a handler that captures its configuration.
+///
+/// Gathers are walked in query id order, so when two declare one path the
+/// same gather serves it on every start, whatever order the registry lists
+/// them in; the other is skipped with a warning naming both.
 pub fn build_gather_route_router(queries: &[GatherQuery]) -> Router<AppState> {
     let mut router = Router::new();
-    let mut registered_paths: HashSet<String> = HashSet::new();
+    // Path → the gather that registered it.
+    let mut registered_paths: HashMap<String, String> = HashMap::new();
+    let mut sorted: Vec<&GatherQuery> = queries.iter().collect();
+    sorted.sort_by(|a, b| a.query_id.cmp(&b.query_id));
 
-    for query in queries {
+    for query in sorted {
         for route in &query.display.routes {
             let config = Arc::new(RouteConfig {
                 query_id: query.query_id.clone(),
@@ -65,15 +72,17 @@ pub fn build_gather_route_router(queries: &[GatherQuery]) -> Router<AppState> {
                 continue;
             }
 
-            // Guard against duplicate paths — axum panics on route conflicts.
-            if !registered_paths.insert(route.path.clone()) {
+            // Guard against duplicate paths: axum panics on route conflicts.
+            if let Some(holder) = registered_paths.get(&route.path) {
                 tracing::warn!(
                     query_id = %query.query_id,
                     path = %route.path,
+                    served_by = %holder,
                     "skipping duplicate gather route path"
                 );
                 continue;
             }
+            registered_paths.insert(route.path.clone(), query.query_id.clone());
 
             tracing::info!(
                 query_id = %query.query_id,
@@ -287,7 +296,9 @@ async fn handle_gather_route(
     // argument it was reached with (`/blog/author/jeremy` →
     // `/blog/author/jeremy/feed.xml`).
     let feeds = query
-        .map(|query| crate::routes::feed::argument_feed_links(&query, &segments))
+        .map(|query| {
+            crate::routes::feed::argument_feed_links_in(state.feed_plan(), &query, &segments)
+        })
         .unwrap_or_default();
     let params = ExecuteParams::new(page, stage, all_filters)
         .with_feeds(feeds)

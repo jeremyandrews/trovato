@@ -71,7 +71,8 @@ const REQUIRED_ACTIONS: &[RequiredAction] = &[RequiredAction {
 /// `HEAD`); nothing else under that prefix, and no other method, is an asset.
 fn always_exempt(path: &str, method: &Method) -> bool {
     (method == Method::POST && path == "/user/logout")
-        || ((method == Method::GET || method == Method::HEAD) && path.starts_with("/static/"))
+        || ((method == Method::GET || method == Method::HEAD)
+            && (path.starts_with("/static/") || path.starts_with("/_theme/")))
 }
 
 /// The middleware. See the module documentation for where it sits.

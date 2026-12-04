@@ -1,0 +1,393 @@
+//! The invoker: the only code that runs a tool.
+//!
+//! The order is the contract (`docs/design/tools.md`): find the tool,
+//! validate the input against the whole schema, resolve the principal, check
+//! the permission, check the credential grant, apply the rate limit, apply the
+//! AI token budget, apply the write policy, run the handler, validate the
+//! output (debug builds and tests), write the audit row, emit one span.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tracing::Instrument;
+
+use super::audit;
+use super::definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
+use super::error::ToolError;
+use super::principal::{Channel, Mode, Principal};
+use super::registry::{Registry, registry};
+use crate::state::AppState;
+use crate::tap::UserContext;
+
+/// What an invocation produced.
+#[derive(Debug, Clone)]
+pub enum Invoked {
+    /// The tool ran; this is its output.
+    Output(Value),
+    /// [`Mode::Describe`]: what it would do.
+    Description(Description),
+}
+
+impl Invoked {
+    /// The result as JSON, whichever it is.
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Output(value) => value,
+            Self::Description(description) => {
+                serde_json::to_value(description).unwrap_or(Value::Null)
+            }
+        }
+    }
+}
+
+/// Calls allowed per principal and minute, by effect.
+const READ_LIMIT_PER_MINUTE: u32 = 600;
+const WRITE_LIMIT_PER_MINUTE: u32 = 120;
+
+/// Run tool `name` through the kernel's registry.
+///
+/// # Errors
+///
+/// A [`ToolError`], as described in `docs/design/tools.md`.
+pub async fn invoke(
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: Value,
+    mode: Mode,
+) -> Result<Invoked, ToolError> {
+    invoke_in(registry(), state, principal, channel, name, input, mode).await
+}
+
+/// [`invoke`] against a given registry (the kernel's own is [`registry`]).
+///
+/// # Errors
+///
+/// A [`ToolError`].
+pub async fn invoke_in(
+    registry: &Registry,
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: Value,
+    mode: Mode,
+) -> Result<Invoked, ToolError> {
+    let span = tracing::info_span!(
+        "tool.invoke",
+        tool = name,
+        channel = channel.as_str(),
+        credential = principal.credential.kind(),
+        outcome = tracing::field::Empty,
+    );
+    let recorded = span.clone();
+    let started = Instant::now();
+    let result = run(registry, state, principal, channel, name, &input, mode)
+        .instrument(span)
+        .await;
+    let outcome = match &result {
+        Ok(_) => "ok",
+        Err((_, error)) => error.kind(),
+    };
+    recorded.record("outcome", outcome);
+
+    let tool_seen = match &result {
+        Ok((tool, _)) => Some(*tool),
+        Err((tool, _)) => *tool,
+    };
+    let preview = matches!(&result, Ok((_, Invoked::Description(_))));
+    let outcome = if preview { "preview" } else { outcome };
+    let result = result.map(|(_, invoked)| invoked).map_err(|(_, e)| e);
+    let tool = tool_seen;
+    let denied = result.as_ref().err().is_some_and(ToolError::is_denial);
+    // A read by a person at a browser is not recorded; a refusal always is.
+    let interactive = principal.credential == super::principal::Credential::Session
+        && matches!(channel, Channel::Api | Channel::Form);
+    let skip = tool.is_some_and(|t| t.effect() == Effect::Read) && interactive && !denied;
+    if !skip {
+        let record = audit::Record {
+            tool: tool.map_or_else(|| name.chars().take(64).collect(), |t| t.name().to_string()),
+            effect: tool.map_or("unknown", |t| t.effect().as_str()).to_string(),
+            channel: channel.as_str().to_string(),
+            user_id: principal.user_id,
+            credential_id: principal.credential.id(),
+            credential_kind: principal.credential.kind().to_string(),
+            oauth_client_id: principal.credential.oauth_client_id().map(str::to_string),
+            // Without a schema nothing can be told sensitive: store no input.
+            input: tool.map_or_else(
+                || serde_json::json!({}),
+                |t| audit::redact(t.input_schema_ref(), &input),
+            ),
+            outcome: outcome.to_string(),
+            proposal_id: None,
+            duration_ms: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        };
+        if let Err(e) = audit::write(state.db(), record).await {
+            tracing::error!(error = %e, tool = name, "failed to record a tool invocation");
+        }
+    }
+    result
+}
+
+type Failed<'r> = (Option<&'r Tool>, ToolError);
+
+async fn run<'r>(
+    registry: &'r Registry,
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: &Value,
+    mode: Mode,
+) -> Result<(&'r Tool, Invoked), Failed<'r>> {
+    // 1. Find the tool.
+    let Some(tool) = registry.get(name) else {
+        return Err((None, ToolError::not_found(format!("unknown tool: {name}"))));
+    };
+    let fail = |tool: &'r Tool, error: ToolError| -> Failed<'r> { (Some(tool), error) };
+
+    // 2. Validate the input against the whole schema.
+    if let Err(error) = validate_input(tool, input) {
+        return Err(fail(tool, error));
+    }
+
+    // 3. Resolve the principal: the account and its permissions, now.
+    let user = match resolve_user(state, principal).await {
+        Ok(user) => user,
+        Err(error) => return Err(fail(tool, error)),
+    };
+
+    // 4. Check the permission.
+    if !user.can(tool.permission()) {
+        let error = if user.authenticated {
+            ToolError::forbidden(tool.permission())
+        } else {
+            ToolError::Unauthenticated
+        };
+        return Err(fail(tool, error));
+    }
+
+    // 5. Check the credential grant.
+    if let Err(error) = credential_grant(tool, principal, &user) {
+        return Err(fail(tool, error));
+    }
+
+    // 6. Apply the rate limit for the principal and the effect.
+    if let Err(error) = rate_limit(state, tool, principal).await {
+        return Err(fail(tool, error));
+    }
+
+    // 7. Apply the AI token budget when the channel is an AI one.
+    if channel.is_ai()
+        && let Err(error) = ai_budget(state, principal).await
+    {
+        return Err(fail(tool, error));
+    }
+
+    // 8. Apply the write policy.
+    if mode == Mode::Execute
+        && let Err(error) = write_policy(tool, principal, channel)
+    {
+        return Err(fail(tool, error));
+    }
+
+    let ctx = ToolContext {
+        state: state.clone(),
+        user: Arc::new(user),
+        principal: principal.clone(),
+        channel,
+    };
+
+    // 9. Run the handler.
+    match mode {
+        Mode::Describe => {
+            if !tool.has_describe() {
+                // A read has nothing to describe: say so.
+                let description = Description {
+                    summary: format!("{} changes nothing.", tool.title()),
+                    details: serde_json::json!({"effect": tool.effect().as_str()}),
+                };
+                return Ok((tool, Invoked::Description(description)));
+            }
+            match tool.call_describe(ctx, input.clone()).await {
+                Ok(description) => Ok((tool, Invoked::Description(description))),
+                Err(error) => Err(fail(tool, error)),
+            }
+        }
+        Mode::Execute => {
+            let output = match tool.call_execute(ctx, input.clone()).await {
+                Ok(output) => output,
+                Err(error) => return Err(fail(tool, error)),
+            };
+            // 10. In debug builds and tests, hold the output to its schema.
+            #[cfg(debug_assertions)]
+            if let Some(validator) = &tool.output_validator
+                && let Err(e) = validator.validate(&output)
+            {
+                tracing::error!(
+                    tool = tool.name(),
+                    path = %e.instance_path(),
+                    error = %e,
+                    "tool output does not satisfy its output schema"
+                );
+                return Err(fail(tool, ToolError::Internal));
+            }
+            Ok((tool, Invoked::Output(output)))
+        }
+    }
+}
+
+/// Validate `input` against the tool's input schema, naming the first
+/// offending value by JSON Pointer.
+fn validate_input(tool: &Tool, input: &Value) -> Result<(), ToolError> {
+    let Some(validator) = &tool.input_validator else {
+        return Err(ToolError::Internal);
+    };
+    match validator.validate(input) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(ToolError::invalid(
+            error.instance_path().to_string(),
+            error.to_string(),
+        )),
+    }
+}
+
+/// The caller's account and permissions, loaded for this call.
+async fn resolve_user(state: &AppState, principal: &Principal) -> Result<UserContext, ToolError> {
+    let Some(user_id) = principal.user_id else {
+        return Ok(UserContext::anonymous());
+    };
+    let user = state
+        .users()
+        .find_by_id(user_id)
+        .await
+        .map_err(ToolError::internal)?;
+    let Some(user) = user.filter(|u| u.is_active()) else {
+        return Err(ToolError::Unauthenticated);
+    };
+    state
+        .permissions()
+        .user_context(&user)
+        .await
+        .map_err(ToolError::internal)
+}
+
+/// The credential grant (B419c). Until then every credential grants everything
+/// its user may do.
+fn credential_grant(
+    _tool: &Tool,
+    _principal: &Principal,
+    _user: &UserContext,
+) -> Result<(), ToolError> {
+    Ok(())
+}
+
+/// The write policy (B419b). Until then every call executes.
+fn write_policy(_tool: &Tool, _principal: &Principal, _channel: Channel) -> Result<(), ToolError> {
+    Ok(())
+}
+
+async fn rate_limit(state: &AppState, tool: &Tool, principal: &Principal) -> Result<(), ToolError> {
+    let (bucket, limit) = match tool.effect() {
+        Effect::Read => ("tool_read", READ_LIMIT_PER_MINUTE),
+        Effect::Write | Effect::Destructive => ("tool_write", WRITE_LIMIT_PER_MINUTE),
+    };
+    let who = principal
+        .user_id
+        .map_or_else(|| "anonymous".to_string(), |id| id.to_string());
+    let identifier = who;
+    state
+        .rate_limiter()
+        .check_limit(bucket, &identifier, limit, Duration::from_secs(60))
+        .await
+        .map_err(|retry_after_secs| ToolError::RateLimited { retry_after_secs })
+}
+
+/// An AI caller whose token budget is spent for any provider is refused.
+async fn ai_budget(state: &AppState, principal: &Principal) -> Result<(), ToolError> {
+    use crate::services::ai_token_budget::BudgetAction;
+    let Some(user_id) = principal.user_id else {
+        return Ok(());
+    };
+    let budgets = state.ai_budgets();
+    let Some(config) = budgets.get_config().await.map_err(ToolError::internal)? else {
+        return Ok(());
+    };
+    // Every provider with a limit: a role default or this user's own override.
+    let mut providers: std::collections::BTreeSet<String> =
+        config.defaults.keys().cloned().collect();
+    providers.extend(
+        budgets
+            .get_all_user_overrides(state.db(), user_id)
+            .await
+            .map_err(ToolError::internal)?
+            .into_keys(),
+    );
+    for provider in &providers {
+        let check = budgets
+            .check_budget(state.db(), user_id, provider)
+            .await
+            .map_err(ToolError::internal)?;
+        if !check.allowed && matches!(check.action, BudgetAction::Deny | BudgetAction::Queue) {
+            return Err(ToolError::RateLimited {
+                retry_after_secs: 3600,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What `principal` may call: the registry's tools whose permission the
+/// caller holds, sorted by name. The one list both the JSON API and MCP
+/// serve.
+///
+/// # Errors
+///
+/// `Unauthenticated` for a user who is gone or blocked; `Internal` otherwise.
+pub async fn catalog(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Vec<ToolDescriptor>, ToolError> {
+    catalog_in(registry(), state, principal).await
+}
+
+/// [`catalog`] against a given registry.
+///
+/// # Errors
+///
+/// As [`catalog`].
+pub async fn catalog_in(
+    registry: &Registry,
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Vec<ToolDescriptor>, ToolError> {
+    let user = resolve_user(state, principal).await?;
+    Ok(registry
+        .iter()
+        .filter(|tool| user.can(tool.permission()))
+        .map(Tool::descriptor)
+        .collect())
+}
+
+/// One tool as `principal` may see it: `NotFound` when it does not exist or
+/// the caller may not call it, so a hidden tool is not told apart from none.
+///
+/// # Errors
+///
+/// `NotFound`, or as [`catalog`].
+pub async fn describe_tool(
+    state: &AppState,
+    principal: &Principal,
+    name: &str,
+) -> Result<ToolDescriptor, ToolError> {
+    let hidden = || ToolError::not_found(format!("unknown tool: {name}"));
+    let tool = registry().get(name).ok_or_else(hidden)?;
+    let user = resolve_user(state, principal).await?;
+    if user.can(tool.permission()) {
+        Ok(tool.descriptor())
+    } else {
+        Err(hidden())
+    }
+}

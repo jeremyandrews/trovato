@@ -8,7 +8,7 @@ use rmcp::model::*;
 
 use trovato_kernel::state::AppState;
 
-use crate::tools::to_json;
+use crate::support::to_json;
 
 /// Read all content type definitions.
 pub async fn read_all(state: &AppState) -> Result<ReadResourceResult, McpError> {

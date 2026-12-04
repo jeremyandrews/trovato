@@ -833,7 +833,12 @@ async fn add_user_submit(
             if values.notify {
                 // After the answer, as every kernel mail is: the request does
                 // not wait on the mail server.
-                tokio::spawn(send_welcome_mail(state.clone(), user.clone()));
+                // In the blog's front end theme, as before: a spawned task
+                // does not inherit the request's render scope.
+                tokio::spawn(crate::theme::in_render_scope(
+                    crate::theme::current_blog_scope(),
+                    send_welcome_mail(state.clone(), user.clone()),
+                ));
             }
             if let Some(message) = access_rule_warning(&state, &values.name, &values.mail).await {
                 let _ = session.insert(ACCESS_RULE_WARNING_KEY, message).await;

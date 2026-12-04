@@ -171,6 +171,16 @@ async fn list_content(
     // let them. The answers are `check_access`'s, so the list never shows or
     // offers more than the items themselves allow.
     let viewer = admin_user_context(&state, &user).await;
+    // In a stage the list shows the stage's version of each item it changed
+    // (B441): one query for the page, none on Live. It is put over the rows
+    // before access is decided, as the item page decides it, so a row is
+    // shown, and offered for edit or delete, on the version it shows.
+    let mut items = items;
+    if let Some(stage) = super::helpers::viewer_stage(&state, &viewer, &session).await
+        && let Err(e) = state.items().overlay_pending_page(&mut items, stage).await
+    {
+        tracing::warn!(error = %e, "failed to read the stage's versions for the content list");
+    }
     let editor = viewer.can(EDIT_ANY_CONTENT);
     let deleter = viewer.can("delete any content");
     let mut shown = Vec::with_capacity(items.len());
@@ -873,7 +883,8 @@ async fn add_content_submit(
                 tracing::error!(error = %e, item_id = %item.id, "failed to set the new item's comment status");
             }
             super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
-            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true).await;
+            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true, false)
+                .await;
 
             state
                 .forms()
@@ -987,7 +998,16 @@ async fn edit_content_form(
         Err(redirect) => return redirect,
     };
 
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
+    // In a stage the form shows the stage's version of the item (B441).
+    let viewer = admin_user_context(&state, &user).await;
+    let stage = super::helpers::viewer_stage(&state, &viewer, &session).await;
+    let Some(item) = state
+        .items()
+        .load_in_stage(item_id, stage)
+        .await
+        .ok()
+        .flatten()
+    else {
         return render_not_found();
     };
 
@@ -1063,15 +1083,36 @@ async fn edit_content_submit(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    let user_ctx = admin_user_context(&state, &user).await;
 
-    let Some(item) = state.items().load(item_id).await.ok().flatten() else {
-        return render_not_found();
+    // A save in a stage is a revision of the item pending in that stage
+    // (B441), built over the stage's version of it, as on the item's own
+    // edit form. A stage that cannot be read fails the save rather than
+    // sending it to Live.
+    let stage = match super::helpers::write_stage(&state, &user_ctx, &session).await {
+        Ok(stage) => stage,
+        Err(e) => {
+            if let Some(refused) = e.downcast_ref::<super::helpers::StageWriteRefused>() {
+                return super::helpers::error_page(axum::http::StatusCode::CONFLICT, refused.0);
+            }
+            tracing::error!(error = %e, item_id = %item_id, "the stage of a save could not be read");
+            return render_server_error("The stage you are working in could not be read.");
+        }
     };
+    // The stage's version of the item; the overlay keeps the row's own stage.
+    let item = match state.items().load_in_stage(item_id, stage).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %item_id, "failed to load the item to save");
+            return render_server_error("The item could not be read; nothing was saved.");
+        }
+    };
+    let row_stage = item.stage_id;
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
     };
-    let user_ctx = admin_user_context(&state, &user).await;
 
     // Built over the stored fields from the list the form rendered, so a key
     // it did not show is kept rather than erased.
@@ -1170,23 +1211,31 @@ async fn edit_content_submit(
         return response;
     }
 
+    let moves = input.stage_id.is_some_and(|to| to != row_stage);
     match state
         .items()
-        .update_moderated(
+        .update_moderated_in(
             item_id,
             input,
             requested_moderation_state(&posted),
+            stage,
             &user_ctx,
         )
         .await
     {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
+            let staged_revision = stage.is_some()
+                && !moves
+                && Some(row_stage) != stage
+                && updated.as_ref().is_some_and(|u| Some(u.stage_id) == stage);
 
             // The item's own comment override (B239): not part of
             // `UpdateItem`, since it is not revisioned, so applied as its own
-            // write once the update above has already succeeded.
-            if let Some(mode) = super::item_form::requested_comment_mode(&posted)
+            // write once the update above has already succeeded. A stage
+            // edit of a Live item leaves it as it is.
+            if let Some(mode) =
+                super::item_form::requested_comment_mode(&posted).filter(|_| !staged_revision)
                 && let Err(e) = state
                     .items()
                     .set_comment_mode(item_id, &mode, &user_ctx)
@@ -1202,6 +1251,7 @@ async fn edit_content_submit(
                     updated_item,
                     posted.get("url_alias"),
                     false,
+                    staged_revision,
                 )
                 .await;
             }

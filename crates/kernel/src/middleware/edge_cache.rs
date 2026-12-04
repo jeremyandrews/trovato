@@ -138,6 +138,14 @@ fn is_valid_header_token(s: &str) -> bool {
         })
 }
 
+/// A response extension a handler sets beside its own `Cache-Control`: the
+/// `Cache-Control` to send instead when the finished response sets a cookie
+/// (the session layer saving a session just signed in, say), so a response
+/// meant to be `public` never carries a `Set-Cookie` into a shared cache.
+/// `/_theme/{sha256}.css` sets it (themes part (c)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheControlIfSetsCookie(pub &'static str);
+
 /// What [`decide`] decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -317,6 +325,14 @@ pub async fn set_cache_headers(
 
     let collected: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let mut response = crate::edge_cache::tags::scope(collected.clone(), next.run(request)).await;
+
+    if response.headers().contains_key(header::SET_COOKIE)
+        && let Some(CacheControlIfSetsCookie(value)) = response.extensions().get().copied()
+    {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    }
 
     let settings = &state.runtime().edge_cache;
     let handler_set_cache_control = response.headers().contains_key(header::CACHE_CONTROL);

@@ -75,8 +75,8 @@
                     </td>
                 </tr>
                 {% endif %}
-                {#- One row per translation (trovato_content_translation), as
-                    Drupal's content overview lists each translation. -#}
+                {#- One row per translation (trovato_content_translation), so the overview lists each
+                    translation. -#}
                 {% for tr in translations[item.id] | default(value=[]) %}
                 {#- A translation's key: the item's id and the language code,
                     neither of which a person types. -#}

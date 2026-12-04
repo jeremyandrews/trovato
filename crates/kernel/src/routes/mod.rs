@@ -48,6 +48,7 @@ pub mod api_chat;
 pub mod api_search;
 pub mod api_stage;
 pub mod api_token;
+pub mod api_tools;
 pub mod api_v1;
 pub mod assistant;
 pub mod auth;
@@ -86,6 +87,7 @@ pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
 pub mod tenant_domain;
+pub mod theme_sheet;
 pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;

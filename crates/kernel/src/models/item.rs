@@ -224,6 +224,27 @@ fn filter_conditions(
     (conditions, param_idx)
 }
 
+/// The revisions of an item's Live history, as a predicate over
+/// `item_revision`: made on Live, or a stage revision a publish made current
+/// (B441). The rest are a stage's own. A correlated `EXISTS`, probing the
+/// record's primary key per revision read: an `IN` list here plans as a hash
+/// of every revision ever published, on each read.
+const LIVE_HISTORY: &str = "(item_revision.stage_id IS NULL OR EXISTS (SELECT 1 FROM \
+     stage_published_revision sp WHERE sp.revision_id = item_revision.id))";
+
+/// The candidates for an item's latest Live revision, as rows `(rid, at,
+/// ord)`: its newest revision made on Live, by when it was made, and its
+/// newest published stage revision, by when it was published. `{item}` is
+/// the item id's expression. Each is one bounded index read
+/// (`item_revision_live_latest`, `stage_published_revision_item`), so the
+/// cost does not grow with the item's history (B441).
+const NEWEST_LIVE_HISTORY: &str = "(SELECT lr.id AS rid, lr.created AS at, lr.id AS ord \
+     FROM item_revision lr WHERE lr.item_id = {item} AND lr.stage_id IS NULL \
+     ORDER BY lr.created DESC, lr.id DESC LIMIT 1) \
+     UNION ALL (SELECT sp.revision_id, sp.published_at, sp.publish_order \
+     FROM stage_published_revision sp WHERE sp.item_id = {item} \
+     ORDER BY sp.published_at DESC, sp.publish_order DESC LIMIT 1)";
+
 impl Item {
     /// Check if this item is published.
     pub fn is_published(&self) -> bool {
@@ -683,7 +704,9 @@ impl Item {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Get all revisions for an item.
+    /// The item's Live history, newest first: every revision made on Live
+    /// and every stage revision a publish made current. A stage's revisions
+    /// are its own until then (B441).
     pub async fn get_revisions(pool: &PgPool, item_id: Uuid) -> Result<Vec<ItemRevision>> {
         // Every column the struct declares. `change_summary` and `ai_generated`
         // were added to `ItemRevision` and to the table (migrations
@@ -692,8 +715,9 @@ impl Item {
         // which is why the revision list page answered 500 to everybody.
         let revisions = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
-             change_summary, ai_generated, moderation_state FROM item_revision WHERE item_id = $1{tenant} \
-             ORDER BY created DESC, id DESC",
+             change_summary, ai_generated, moderation_state FROM item_revision WHERE item_id = $1 \
+             AND {live}{tenant} ORDER BY created DESC, id DESC",
+            live = LIVE_HISTORY,
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_id)
@@ -705,12 +729,14 @@ impl Item {
     }
 
     /// Delete revision `revision_id` of item `item_id`, unless it is the item's
-    /// current revision. `false` when no row matched: another item's revision,
-    /// a revision already gone, or the current one.
+    /// current revision or a stage's pending one (B441: a stage discards its
+    /// own). `false` when no row matched: another item's revision, a revision
+    /// already gone, the current one or a pending one.
     pub async fn delete_revision(pool: &PgPool, item_id: Uuid, revision_id: Uuid) -> Result<bool> {
         let result = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM item_revision WHERE id = $1 AND item_id = $2 \
-             AND id IS DISTINCT FROM (SELECT current_revision_id FROM item WHERE id = $2){}",
+             AND id IS DISTINCT FROM (SELECT current_revision_id FROM item WHERE id = $2) \
+             AND NOT EXISTS (SELECT 1 FROM stage_item_revision WHERE revision_id = $1){}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -721,20 +747,37 @@ impl Item {
         Ok(result.rows_affected() == 1)
     }
 
-    /// The item's latest revision: the newest by time, then by id. On a
-    /// moderated item it can be newer than the current revision (a draft
-    /// ahead of the published one).
+    /// The item's latest revision in its Live history ([`Self::get_revisions`]):
+    /// the newest by when it reached Live (a published stage revision by when
+    /// it was published, any other by when it was made), within a second by
+    /// the time ordered publish id or revision id. On a
+    /// moderated item it can be newer than the current revision (a draft ahead
+    /// of the published one); a Live revision older than a stage revision
+    /// published after it never is.
+    ///
+    /// Two bounded reads, whatever the length of the item's history: its
+    /// newest revision made on Live (`item_revision_live_latest`, which holds
+    /// no stage revision, published or not) and its newest published stage
+    /// revision; the newer of the two is the latest.
     pub async fn latest_revision(pool: &PgPool, item_id: Uuid) -> Result<Option<ItemRevision>> {
-        sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
-            "SELECT id, item_id, author_id, title, status, fields, created, log, \
-             change_summary, ai_generated, moderation_state FROM item_revision \
-             WHERE item_id = $1{tenant} ORDER BY created DESC, id DESC LIMIT 1",
-            tenant = crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(item_id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to fetch the latest revision")
+        sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(Self::latest_revision_sql()))
+            .bind(item_id)
+            .fetch_optional(pool)
+            .await
+            .context("failed to fetch the latest revision")
+    }
+
+    /// The statement [`Self::latest_revision`] runs, with the item id as `$1`:
+    /// public so its plan can be examined as it is run.
+    pub fn latest_revision_sql() -> String {
+        format!(
+            "SELECT r.id, r.item_id, r.author_id, r.title, r.status, r.fields, r.created, r.log, \
+             r.change_summary, r.ai_generated, r.moderation_state FROM ({newest}) w \
+             JOIN item_revision r ON r.id = w.rid WHERE r.item_id = $1{tenant} \
+             ORDER BY w.at DESC, w.ord DESC LIMIT 1",
+            newest = NEWEST_LIVE_HISTORY.replace("{item}", "$1"),
+            tenant = crate::tenant_scope::sql_filter("r.tenant_id")
+        )
     }
 
     /// Record a revision of item `id` that the item row does not take: a
@@ -775,6 +818,118 @@ impl Item {
         Ok(revision_id)
     }
 
+    /// Record a revision of item `id` made in `stage` and point the stage's
+    /// pending revision of the item at it (B441), in one transaction. The
+    /// pointer's base is the item's current revision when the stage first
+    /// edits it, and stays as it was on every later edit. The item row is not
+    /// touched. Returns the revision's id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_stage_revision(
+        pool: &PgPool,
+        id: Uuid,
+        stage: Uuid,
+        author_id: Uuid,
+        title: &str,
+        status: i16,
+        fields: &serde_json::Value,
+        log: Option<&str>,
+        moderation_state: Option<&str>,
+        base: Option<Uuid>,
+    ) -> Result<Uuid> {
+        let revision_id = Uuid::now_v7();
+        let now = chrono::Utc::now().timestamp();
+        let mut tx = pool.begin().await.context("failed to start a stage save")?;
+        // The revision takes its item's blog; another blog's item takes none.
+        let inserted = sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+             log, moderation_state, tenant_id, stage_id) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10 FROM item WHERE id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(revision_id)
+        .bind(id)
+        .bind(author_id)
+        .bind(title)
+        .bind(status)
+        .bind(fields)
+        .bind(now)
+        .bind(log)
+        .bind(moderation_state)
+        .bind(stage)
+        .execute(&mut *tx)
+        .await
+        .context("failed to insert the stage's revision")?;
+        if inserted.rows_affected() == 0 {
+            anyhow::bail!("item not found: {id}");
+        }
+        Self::point_stage_at(&mut tx, stage, id, revision_id, base, author_id, now).await?;
+        tx.commit().await.context("failed to commit a stage save")?;
+        Ok(revision_id)
+    }
+
+    /// Point `stage` at `revision` of item `id`. The stage's first edit of the
+    /// item records `base`, the current revision the edit was built from (as
+    /// the caller read it, so a Live save landing after that read is still a
+    /// `live_modified` conflict), with who and when; a later edit moves only
+    /// the revision. Every stage write of an item (a save, an import) uses it.
+    ///
+    /// The pointer is written only for a revision of that item made in that
+    /// stage: readers put the revision over the item it points from, so a
+    /// mismatched pair is refused here rather than shown as another item's
+    /// content.
+    pub async fn point_stage_at(
+        conn: &mut sqlx::PgConnection,
+        stage: Uuid,
+        id: Uuid,
+        revision: Uuid,
+        base: Option<Uuid>,
+        staged_by: Uuid,
+        staged_at: i64,
+    ) -> Result<()> {
+        let written = sqlx::query(
+            "INSERT INTO stage_item_revision (stage_id, item_id, revision_id, base_revision_id, \
+             staged_by, staged_at) \
+             SELECT $1, $2, r.id, $4, $5, $6 FROM item_revision r \
+             WHERE r.id = $3 AND r.item_id = $2 AND r.stage_id = $1 \
+             ON CONFLICT (stage_id, item_id) DO UPDATE SET revision_id = EXCLUDED.revision_id",
+        )
+        .bind(stage)
+        .bind(id)
+        .bind(revision)
+        .bind(base)
+        .bind(staged_by)
+        .bind(staged_at)
+        .execute(conn)
+        .await
+        .context("failed to point the stage at its revision")?;
+        if written.rows_affected() == 0 {
+            anyhow::bail!(
+                "revision {revision} is not a revision of item {id} made in stage {stage}; \
+                 the stage was not pointed at it"
+            );
+        }
+        Ok(())
+    }
+
+    /// The revision of item `id` pending in `stage`, if the stage has one.
+    pub async fn pending_revision(
+        pool: &PgPool,
+        stage: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ItemRevision>> {
+        sqlx::query_as::<_, ItemRevision>(
+            "SELECT r.id, r.item_id, r.author_id, r.title, r.status, r.fields, r.created, r.log, \
+             r.change_summary, r.ai_generated, r.moderation_state FROM stage_item_revision p \
+             JOIN item_revision r ON r.id = p.revision_id \
+             WHERE p.stage_id = $1 AND p.item_id = $2",
+        )
+        .bind(stage)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to read the stage's pending revision")
+    }
+
     /// The items of moderated types whose latest revision is not published,
     /// newest change first: the moderated content list. `state` narrows it to
     /// one state. A revision saved before its type was moderated reads its
@@ -793,13 +948,14 @@ impl Item {
                  FROM item i \
                  JOIN item_type t ON t.type = i.type AND t.settings -> 'moderation' = 'true'::jsonb{tenant} \
                  JOIN LATERAL ( \
-                     SELECT id, title, author_id, created, status, moderation_state \
-                     FROM item_revision WHERE item_id = i.id \
-                     ORDER BY created DESC, id DESC LIMIT 1 \
+                     SELECT ir.id, ir.title, ir.author_id, ir.created, ir.status, ir.moderation_state \
+                     FROM ({newest}) w JOIN item_revision ir ON ir.id = w.rid \
+                     ORDER BY w.at DESC, w.ord DESC LIMIT 1 \
                  ) r ON true \
              ) latest \
              WHERE state <> 'published' AND ($1::text IS NULL OR state = $1) \
              ORDER BY changed DESC, id DESC LIMIT $2",
+            newest = NEWEST_LIVE_HISTORY.replace("{item}", "i.id"),
             tenant = crate::tenant_scope::sql_filter("i.tenant_id")
         )))
         .bind(state)
@@ -809,12 +965,15 @@ impl Item {
         .context("failed to list moderated items")
     }
 
-    /// Get a specific revision.
+    /// A revision in its item's Live history; a stage's own revision is
+    /// `None` here, as it is absent from the list.
     pub async fn get_revision(pool: &PgPool, revision_id: Uuid) -> Result<Option<ItemRevision>> {
         // Another blog's revision does not exist in this request's blog.
         let revision = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
-             change_summary, ai_generated, moderation_state FROM item_revision WHERE id = $1{}",
+             change_summary, ai_generated, moderation_state FROM item_revision WHERE id = $1 \
+             AND {}{}",
+            LIVE_HISTORY,
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -838,7 +997,8 @@ impl Item {
         let revisions = sqlx::query_as::<_, ItemRevision>(AssertSqlSafe(format!(
             "SELECT id, item_id, author_id, title, status, fields, created, log, \
              change_summary, ai_generated, moderation_state FROM item_revision \
-             WHERE item_id = $1 AND id = ANY($2){tenant} ORDER BY created DESC, id DESC",
+             WHERE item_id = $1 AND id = ANY($2) AND {live}{tenant} ORDER BY created DESC, id DESC",
+            live = LIVE_HISTORY,
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_id)

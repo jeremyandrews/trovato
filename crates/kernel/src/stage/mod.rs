@@ -20,11 +20,12 @@
 //!
 //! The plan reports, before any write:
 //! - **Cross-stage conflicts**: another stage has the same config entity, the
-//!   same alias path and language, or a copy (or deletion) of the same logical
-//!   item (`item_group_id`).
-//! - **Live-modified conflicts**: the Live config revision, or the Live copy of
-//!   an item, changed after the stage's version was made (or after the stage
-//!   recorded its deletion).
+//!   same alias path and language, or a pending revision (or deletion) of the
+//!   same logical item (`item_group_id`).
+//! - **Live-modified conflicts**: the Live config revision changed after the
+//!   stage's version was made, a Live item's current revision is no longer
+//!   the one the stage's pending revision started from, or a Live item changed
+//!   after the stage recorded its deletion.
 //! - **Missing targets**: a staged alias or menu link whose item will not be
 //!   on Live; it stays on the stage whatever the resolution.
 //!
@@ -511,7 +512,8 @@ impl StageService {
     }
 
     /// Check if a stage has any pending changes: anything a publish would
-    /// carry (an item, config, a URL alias, a menu link, or a deletion).
+    /// carry (an item, a pending revision, config, a URL alias, a menu link,
+    /// or a deletion).
     pub async fn has_changes(&self, stage_id: Uuid) -> Result<bool> {
         Ok(self
             .stages_with_changes(&[stage_id])
@@ -539,7 +541,8 @@ impl StageService {
              OR EXISTS (SELECT 1 FROM config_stage_association WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM url_alias WHERE stage_id = s.id) \
              OR EXISTS (SELECT 1 FROM menu_link WHERE stage_id = s.id) \
-             OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id)",
+             OR EXISTS (SELECT 1 FROM stage_deletion WHERE stage_id = s.id) \
+             OR EXISTS (SELECT 1 FROM stage_item_revision WHERE stage_id = s.id)",
         )
         .bind(&ids)
         .fetch_all(&self.pool)

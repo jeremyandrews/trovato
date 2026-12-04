@@ -55,6 +55,10 @@ Or the steps by hand:
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --all --lib` (unit tests; no database or Redis needed)
 
+`AGENTS.md` and the skills in `.agents/skills/` guide coding agents. Their
+facts block is generated from the source and CI fails when it drifts; refresh it
+with `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test`.
+
 Before writing a test, decide its scope and pick the lightest tool that
 covers it: [docs/testing-pyramid.md](docs/testing-pyramid.md).
 
@@ -143,9 +147,8 @@ rules that come up most:
 - `.unwrap()` is not allowed in production code. Use `.expect("reason")` with a
   `# Panics` section on the enclosing function, or propagate the error.
 - A new `#[allow(clippy::...)]` needs a comment explaining why.
-- Use Trovato's vocabulary, not Drupal's: category (not taxonomy or vocabulary),
-  item (not node), tap (not hook), plugin (not module), gather (not views), tile
-  (not block). [docs/design/Terminology.md](docs/design/Terminology.md) has the
+- Use Trovato's vocabulary: category, item, tap, plugin, gather and tile
+  (never taxonomy, vocabulary, node, hook, module, views or block). [docs/design/Terminology.md](docs/design/Terminology.md) has the
   full map.
 - Never build SQL with `format!()`. Use SeaQuery's parameterized queries.
 - All state-changing endpoints use `require_csrf`.

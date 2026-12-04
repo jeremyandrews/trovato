@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -24,29 +24,27 @@ fn item(n: u128) -> Uuid {
     Uuid::from_u128(1 + n)
 }
 
-/// Logical item (group) `n`.
-fn group(n: u128) -> Uuid {
-    Uuid::from_u128(100 + n)
-}
-
 /// Another stage, `n`.
 fn other_stage(n: u128) -> Uuid {
     Uuid::from_u128(200 + n)
 }
 
-fn staged_item(id: Uuid, group: Uuid, staged_at: i64) -> StagedItem {
+/// An item created on the stage: its own logical item, as every writer of
+/// an item row makes it.
+fn staged_item(id: Uuid, staged_at: i64) -> StagedItem {
     StagedItem {
         id,
-        group,
+        group: id,
         staged_at,
         title: format!("Item {id}"),
     }
 }
 
-fn live_item_row(id: Uuid, group: Uuid, changed: i64) -> LiveItem {
+/// An item on Live: its own logical item.
+fn live_item_row(id: Uuid, changed: i64) -> LiveItem {
     LiveItem {
         id,
-        group,
+        group: id,
         changed,
         title: format!("Item {id}"),
     }
@@ -85,7 +83,7 @@ fn a_skipped_alias_keeps_its_steps_and_its_menu_links_out() {
     let link_id = Uuid::from_u128(2000);
     let snapshot = PublishSnapshot {
         stage_id: stage(),
-        items: vec![staged_item(staged, group(0), 5)],
+        items: vec![staged_item(staged, 5)],
         aliases: vec![StagedAlias {
             id: alias_id,
             alias: "/about".into(),
@@ -124,14 +122,16 @@ fn a_skipped_alias_keeps_its_steps_and_its_menu_links_out() {
 }
 
 #[test]
-fn an_item_changed_on_live_after_staging_is_live_modified() {
+fn an_item_changed_on_live_after_its_deletion_was_staged_is_live_modified() {
     let live = item(0);
-    let copy = item(1);
     let snapshot = PublishSnapshot {
         stage_id: stage(),
-        items: vec![staged_item(copy, live, 10)],
+        deletions: vec![Deletion::Item {
+            id: live,
+            deleted_at: 10,
+        }],
         live: LiveState {
-            items: vec![live_item_row(live, live, 20)],
+            items: vec![live_item_row(live, 20)],
             ..LiveState::default()
         },
         ..PublishSnapshot::default()
@@ -140,9 +140,9 @@ fn an_item_changed_on_live_after_staging_is_live_modified() {
     let PublishPlan::Cancelled { conflicts } = plan else {
         panic!("Cancel with a conflict should cancel");
     };
-    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
     assert_eq!(conflicts[0].entity_type, ITEM);
-    assert_eq!(conflicts[0].entity_id, copy.to_string());
+    assert_eq!(conflicts[0].entity_id, live.to_string());
     assert_eq!(
         conflicts[0].conflict_type,
         ConflictType::LiveModified {
@@ -151,7 +151,7 @@ fn an_item_changed_on_live_after_staging_is_live_modified() {
         }
     );
 
-    // A Live copy changed before the stage copy was made is no conflict.
+    // A Live edit before the deletion was recorded is not live modified.
     let mut earlier = snapshot.clone();
     earlier.live.items[0].changed = 9;
     assert!(detect_conflicts(&earlier).is_empty());
@@ -159,20 +159,21 @@ fn an_item_changed_on_live_after_staging_is_live_modified() {
 
 #[test]
 fn an_item_in_two_stages_is_cross_stage_and_skip_keeps_it_and_its_alias() {
-    let copy = item(0);
+    // A new item another stage also has a pending revision of.
+    let page = item(0);
     let alias_id = Uuid::from_u128(1000);
     let snapshot = PublishSnapshot {
         stage_id: stage(),
-        items: vec![staged_item(copy, group(0), 10)],
+        items: vec![staged_item(page, 10)],
         aliases: vec![StagedAlias {
             id: alias_id,
             alias: "/x".into(),
             language: "en".into(),
-            source: format!("/item/{copy}"),
+            source: format!("/item/{page}"),
         }],
         other_stages: vec![OtherStageTouch {
             stage_id: other_stage(1),
-            touch: OtherTouch::ItemGroup { group: group(0) },
+            touch: OtherTouch::ItemGroup { group: page },
         }],
         ..PublishSnapshot::default()
     };
@@ -208,7 +209,7 @@ fn deleting_an_item_deletes_what_points_at_it() {
             deleted_at: 50,
         }],
         live: LiveState {
-            items: vec![live_item_row(doomed, doomed, 10)],
+            items: vec![live_item_row(doomed, 10)],
             aliases: vec![LiveAlias {
                 id: live_alias,
                 alias: "/doomed".into(),
@@ -330,7 +331,7 @@ fn deleting_an_item_spares_a_staged_alias_to_it_that_is_skipped() {
             deleted_at: 50,
         }],
         live: LiveState {
-            items: vec![live_item_row(doomed, doomed, 10)],
+            items: vec![live_item_row(doomed, 10)],
             ..LiveState::default()
         },
         other_stages: vec![OtherStageTouch {
@@ -393,7 +394,7 @@ fn a_child_menu_link_stays_with_a_parent_held_on_the_stage() {
 
     // With the parent's item on Live, all three move, parents first.
     let mut on_live = snapshot.clone();
-    on_live.live.items.push(live_item_row(item(5), item(5), 1));
+    on_live.live.items.push(live_item_row(item(5), 1));
     let plan = plan_publish(&on_live, &ConflictResolution::OverwriteAll);
     assert_eq!(
         plan.steps(),
@@ -406,14 +407,16 @@ fn a_child_menu_link_stays_with_a_parent_held_on_the_stage() {
 }
 
 #[test]
-fn a_live_edit_in_the_same_second_as_staging_is_live_modified() {
+fn a_live_edit_in_the_same_second_as_a_deletion_is_live_modified() {
     let live = item(0);
-    let copy = item(1);
     let snapshot = PublishSnapshot {
         stage_id: stage(),
-        items: vec![staged_item(copy, live, 10)],
+        deletions: vec![Deletion::Item {
+            id: live,
+            deleted_at: 10,
+        }],
         live: LiveState {
-            items: vec![live_item_row(live, live, 10)],
+            items: vec![live_item_row(live, 10)],
             ..LiveState::default()
         },
         ..PublishSnapshot::default()
@@ -426,7 +429,7 @@ fn a_live_edit_in_the_same_second_as_staging_is_live_modified() {
 fn a_plan_round_trips_through_json() {
     let snapshot = PublishSnapshot {
         stage_id: stage(),
-        items: vec![staged_item(item(0), group(0), 1)],
+        items: vec![staged_item(item(0), 1)],
         deletions: vec![Deletion::Other {
             entity_type: "category".into(),
             entity_id: "tags".into(),
@@ -443,36 +446,190 @@ fn a_plan_round_trips_through_json() {
     );
 }
 
+// ── Pending revisions (B441) ────────────────────────────────────────────────
+
+/// Revision `n` of the pool.
+fn rev(n: u128) -> Uuid {
+    Uuid::from_u128(4000 + n)
+}
+
+fn pending(item: Uuid, revision: Uuid, base: Option<Uuid>, staged_at: i64) -> PendingRevision {
+    PendingRevision {
+        item,
+        group: item,
+        revision,
+        base,
+        staged_at,
+        title: format!("Item {item}"),
+    }
+}
+
+fn live_current(item: Uuid, revision: Option<Uuid>) -> LiveCurrent {
+    LiveCurrent { item, revision }
+}
+
+#[test]
+fn a_pending_revision_publishes_as_a_revision_of_the_same_item() {
+    let live = item(0);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        revisions: vec![pending(live, rev(1), Some(rev(0)), 10)],
+        live: LiveState {
+            items: vec![live_item_row(live, 5)],
+            current: vec![live_current(live, Some(rev(0)))],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
+    assert_eq!(
+        plan,
+        PublishPlan::Writes {
+            conflicts: vec![],
+            steps: vec![PublishStep::PublishRevision {
+                item: live,
+                revision: rev(1)
+            }]
+        }
+    );
+    // Live's `changed` moving past the edit is no conflict: the base is still
+    // current.
+    let mut later = snapshot.clone();
+    later.live.items[0].changed = 50;
+    assert!(detect_conflicts(&later).is_empty());
+}
+
+#[test]
+fn a_pending_revision_whose_base_is_not_current_is_live_modified() {
+    let live = item(0);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        revisions: vec![pending(live, rev(1), Some(rev(0)), 10)],
+        live: LiveState {
+            items: vec![live_item_row(live, 5)],
+            current: vec![live_current(live, Some(rev(2)))],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    // Decided by revision ids: Live's `changed` is before the edit here.
+    let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
+    let PublishPlan::Cancelled { conflicts } = plan else {
+        panic!("Cancel with a conflict should cancel");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].entity_id, live.to_string());
+    assert!(matches!(
+        conflicts[0].conflict_type,
+        ConflictType::LiveModified { .. }
+    ));
+    assert!(
+        plan_publish(&snapshot, &ConflictResolution::SkipAll)
+            .steps()
+            .is_empty(),
+        "Skip leaves Live on its current revision"
+    );
+    assert_eq!(
+        plan_publish(&snapshot, &ConflictResolution::OverwriteAll).steps(),
+        &[PublishStep::PublishRevision {
+            item: live,
+            revision: rev(1)
+        }]
+    );
+}
+
+#[test]
+fn a_pending_revision_another_stage_also_has_is_cross_stage() {
+    let live = item(0);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        revisions: vec![pending(live, rev(1), Some(rev(0)), 10)],
+        live: LiveState {
+            items: vec![live_item_row(live, 5)],
+            current: vec![live_current(live, Some(rev(0)))],
+            ..LiveState::default()
+        },
+        other_stages: vec![OtherStageTouch {
+            stage_id: other_stage(1),
+            touch: OtherTouch::ItemGroup { group: live },
+        }],
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::SkipAll);
+    assert_eq!(
+        plan.conflicts(),
+        &[ConflictInfo::new(
+            ITEM,
+            live.to_string(),
+            ConflictType::CrossStage {
+                other_stages: vec![other_stage(1)]
+            }
+        )
+        .with_label(format!("Item {live}"))]
+    );
+    assert!(plan.steps().is_empty());
+}
+
+#[test]
+fn a_pending_revision_of_an_item_the_stage_deletes_does_not_publish() {
+    let live = item(0);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        revisions: vec![pending(live, rev(1), Some(rev(0)), 10)],
+        deletions: vec![Deletion::Item {
+            id: live,
+            deleted_at: 20,
+        }],
+        live: LiveState {
+            items: vec![live_item_row(live, 5)],
+            current: vec![live_current(live, Some(rev(0)))],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+    assert_eq!(plan.steps(), &[PublishStep::DeleteItem { id: live }]);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Random snapshots
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// How many items the pool has. Small, so that ids, groups, paths and stages
-/// collide often.
+/// How many items the pool has. Small, so that ids, paths and stages collide
+/// often.
 const POOL: u128 = 8;
 const ALIAS_TEXTS: [&str; 4] = ["/a0", "/a1", "/a2", "/a3"];
 const LANGUAGES: [&str; 2] = ["en", "fr"];
 const CONFIG_IDS: [&str; 3] = ["t0", "t1", "t2"];
 
-/// Where pool item `n` is.
+/// Where pool item `n` is. Every item is its own logical item, on Live or
+/// created on the stage; a stage's change to a Live item is a pending
+/// revision of it (`Raw::revisions`). A Live item's group is its id, or, for
+/// one config import wrote before it used ids as groups, a value of its own
+/// that no item id equals ([`legacy_group`]).
 #[derive(Debug, Clone, Copy)]
 enum Place {
     Live {
-        group: u128,
         changed: i64,
+        legacy: bool,
     },
     Staged {
-        group: u128,
         staged_at: i64,
     },
     /// On another stage, or nowhere: not in the snapshot as an item.
     Elsewhere,
 }
 
+/// The stored group of pool item `n` when it is not the item's id: never
+/// any pool item's id, as the importers refuse an id that names a group.
+fn legacy_group(n: u128) -> Uuid {
+    Uuid::from_u128(100 + n)
+}
+
 fn place() -> impl Strategy<Value = Place> {
     prop_oneof![
-        (0..4u128, 0..20i64).prop_map(|(group, changed)| Place::Live { group, changed }),
-        (0..4u128, 0..20i64).prop_map(|(group, staged_at)| Place::Staged { group, staged_at }),
+        (0..20i64, any::<bool>()).prop_map(|(changed, legacy)| Place::Live { changed, legacy }),
+        (0..20i64).prop_map(|staged_at| Place::Staged { staged_at }),
         Just(Place::Elsewhere),
     ]
 }
@@ -506,7 +663,10 @@ fn alias_row() -> impl Strategy<Value = (usize, usize, String)> {
 
 fn other_touch() -> impl Strategy<Value = OtherStageTouch> {
     let touch = prop_oneof![
-        (0..4u128).prop_map(|g| OtherTouch::ItemGroup { group: group(g) }),
+        (0..POOL).prop_map(|n| OtherTouch::ItemGroup { group: item(n) }),
+        (0..POOL).prop_map(|n| OtherTouch::ItemGroup {
+            group: legacy_group(n)
+        }),
         (0..ALIAS_TEXTS.len(), 0..LANGUAGES.len()).prop_map(|(a, l)| OtherTouch::Alias {
             alias: ALIAS_TEXTS[a].to_string(),
             language: LANGUAGES[l].to_string(),
@@ -537,6 +697,10 @@ struct Raw {
     config: Vec<(usize, Option<i64>)>,
     live_config: Vec<(usize, i64)>,
     other_stages: Vec<OtherStageTouch>,
+    /// Each pool item's current revision when it is on Live: `rev(n)`.
+    live_current: Vec<u128>,
+    /// Pending revisions: (pool item, base `rev(n)` if any, staged at).
+    revisions: Vec<(u128, Option<u128>, i64)>,
 }
 
 fn raw() -> impl Strategy<Value = Raw> {
@@ -554,20 +718,31 @@ fn raw() -> impl Strategy<Value = Raw> {
         prop::collection::vec((0..CONFIG_IDS.len(), 0..20i64), 0..3),
         prop::collection::vec(other_touch(), 0..6),
     )
+        .prop_flat_map(|first| {
+            (
+                Just(first),
+                prop::collection::vec(0..2u128, POOL as usize),
+                prop::collection::vec((0..POOL, prop::option::of(0..2u128), 0..20i64), 0..4),
+            )
+        })
         .prop_map(
             |(
-                places,
-                staged_aliases,
-                live_aliases,
-                staged_links,
-                live_links,
-                item_deletions,
-                alias_deletions,
-                link_deletions,
-                other_deletions,
-                config,
-                live_config,
-                other_stages,
+                (
+                    places,
+                    staged_aliases,
+                    live_aliases,
+                    staged_links,
+                    live_links,
+                    item_deletions,
+                    alias_deletions,
+                    link_deletions,
+                    other_deletions,
+                    config,
+                    live_config,
+                    other_stages,
+                ),
+                live_current,
+                revisions,
             )| Raw {
                 places,
                 staged_aliases,
@@ -581,6 +756,8 @@ fn raw() -> impl Strategy<Value = Raw> {
                 config,
                 live_config,
                 other_stages,
+                live_current,
+                revisions,
             },
         )
 }
@@ -596,16 +773,18 @@ fn build(raw: &Raw) -> PublishSnapshot {
     for (n, place) in raw.places.iter().enumerate() {
         let id = item(n as u128);
         match *place {
-            Place::Live { group: g, changed } => {
+            Place::Live { changed, legacy } => {
+                let mut row = live_item_row(id, changed);
+                if legacy {
+                    row.group = legacy_group(n as u128);
+                }
+                snapshot.live.items.push(row);
                 snapshot
                     .live
-                    .items
-                    .push(live_item_row(id, group(g), changed));
+                    .current
+                    .push(live_current(id, Some(rev(raw.live_current[n]))));
             }
-            Place::Staged {
-                group: g,
-                staged_at,
-            } => snapshot.items.push(staged_item(id, group(g), staged_at)),
+            Place::Staged { staged_at } => snapshot.items.push(staged_item(id, staged_at)),
             Place::Elsewhere => {}
         }
     }
@@ -702,6 +881,28 @@ fn build(raw: &Raw) -> PublishSnapshot {
         }
     }
     snapshot.other_stages = raw.other_stages.clone();
+    // One pending revision per item, of any pool item: one on Live, one the
+    // stage holds (which the database never makes), or one on neither.
+    let mut seen = BTreeSet::new();
+    for (k, (n, base, staged_at)) in raw.revisions.iter().enumerate() {
+        if seen.insert(*n) {
+            let id = item(*n);
+            let group = snapshot
+                .live
+                .items
+                .iter()
+                .find(|l| l.id == id)
+                .map_or(id, |l| l.group);
+            snapshot.revisions.push(PendingRevision {
+                item: id,
+                group,
+                revision: Uuid::from_u128(5000 + k as u128),
+                base: base.map(rev),
+                staged_at: *staged_at,
+                title: format!("Item {id}"),
+            });
+        }
+    }
     snapshot
 }
 
@@ -881,6 +1082,7 @@ fn apply(s: &PublishSnapshot, world: &mut World, step: &PublishStep) {
         }
         PublishStep::PublishConfig { .. }
         | PublishStep::PublishCategory { .. }
+        | PublishStep::PublishRevision { .. }
         | PublishStep::DiscardDeletion { .. } => {}
     }
 }
@@ -939,6 +1141,7 @@ proptest! {
             let reference = match step {
                 PublishStep::MoveAlias { id } => item_of_path(&staged_alias(&s, *id).unwrap().source),
                 PublishStep::MoveMenuLink { id } => item_of_path(&staged_link(&s, *id).unwrap().path),
+                PublishStep::PublishRevision { item, .. } => Some(*item),
                 _ => None,
             };
             if let Some(item) = reference {
@@ -982,7 +1185,9 @@ proptest! {
         let (_, alias_records, link_records) = recorded(&s);
         for step in plan.steps() {
             match step {
-                PublishStep::MoveItem { id } | PublishStep::DeleteItem { id } => {
+                PublishStep::MoveItem { id }
+                | PublishStep::DeleteItem { id }
+                | PublishStep::PublishRevision { item: id, .. } => {
                     prop_assert!(!skipped.contains(&(ITEM.into(), id.to_string())), "{step:?}");
                 }
                 PublishStep::MoveAlias { id } => {
@@ -1037,8 +1242,15 @@ proptest! {
             if others(&OtherTouch::ItemGroup { group: i.group }) {
                 prop_assert!(reported(ITEM, &i.id.to_string(), true), "cross stage {i:?}");
             }
-            if s.live.items.iter().any(|l| l.group == i.group && l.id != i.id && l.changed >= i.staged_at) {
-                prop_assert!(reported(ITEM, &i.id.to_string(), false), "live modified {i:?}");
+        }
+        for r in &s.revisions {
+            if others(&OtherTouch::ItemGroup { group: r.group }) {
+                prop_assert!(reported(ITEM, &r.item.to_string(), true), "cross stage {r:?}");
+            }
+            if let Some(current) = s.live.current.iter().find(|c| c.item == r.item)
+                && current.revision != r.base
+            {
+                prop_assert!(reported(ITEM, &r.item.to_string(), false), "live modified {r:?}");
             }
         }
         for d in &s.deletions {
@@ -1091,6 +1303,10 @@ proptest! {
         for step in plan.steps() {
             let ok = match step {
                 PublishStep::MoveItem { id } => s.items.iter().any(|i| i.id == *id),
+                PublishStep::PublishRevision { item, revision } => s
+                    .revisions
+                    .iter()
+                    .any(|r| r.item == *item && r.revision == *revision),
                 PublishStep::DeleteItem { id } => item_records.contains(id),
                 PublishStep::MoveAlias { id } => staged_alias(&s, *id).is_some(),
                 PublishStep::MoveMenuLink { id } => staged_link(&s, *id).is_some(),
@@ -1126,6 +1342,44 @@ proptest! {
         let now = dangling(&after, &gone, &live_aliases);
         let new: Vec<_> = now.difference(&was).collect();
         prop_assert!(new.is_empty(), "dangling after publish: {new:?}");
+    }
+
+    /// After any plan no item id is on Live twice, and no logical item has
+    /// a second Live row: a stage's change to a Live item publishes as a
+    /// revision of it, on the same row, and every item the stage moves is a
+    /// new one.
+    #[test]
+    fn no_item_or_logical_item_is_on_live_twice_after_a_plan(raw in raw(), resolution in resolution()) {
+        let s = build(&raw);
+        let plan = plan_publish(&s, &resolution);
+        let group_of = |id: Uuid| s.items.iter().find(|i| i.id == id).map(|i| i.group);
+        let mut rows: Vec<(Uuid, Uuid)> = s.live.items.iter().map(|l| (l.id, l.group)).collect();
+        // Live rows per logical item, counted.
+        let per_group = |rows: &[(Uuid, Uuid)]| -> BTreeMap<Uuid, usize> {
+            let mut counts = BTreeMap::new();
+            for (_, g) in rows {
+                *counts.entry(*g).or_insert(0) += 1;
+            }
+            counts
+        };
+        for step in plan.steps() {
+            match step {
+                PublishStep::MoveItem { id } => rows.push((*id, group_of(*id).unwrap())),
+                PublishStep::DeleteItem { id } => rows.retain(|(i, _)| i != id),
+                PublishStep::PublishRevision { item, .. } => {
+                    prop_assert!(rows.iter().any(|(i, _)| i == item), "{step:?}: not on Live");
+                }
+                _ => {}
+            }
+        }
+        let ids: BTreeSet<Uuid> = rows.iter().map(|(i, _)| *i).collect();
+        prop_assert_eq!(ids.len(), rows.len(), "an item on Live twice: {:?}", rows);
+        for (group, count) in per_group(&rows) {
+            prop_assert!(
+                count == 1,
+                "logical item {group} has {count} Live rows after the plan"
+            );
+        }
     }
 
     /// The decision survives a JSON round trip of its input.

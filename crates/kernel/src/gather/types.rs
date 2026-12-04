@@ -978,6 +978,18 @@ pub struct QueryDisplay {
 /// `.atom` sibling (the last segment's extension replaced, or `.atom`
 /// appended when it has none), so `/rss/blog.xml` is also `/rss/blog.atom`.
 ///
+/// Two RSS paths can derive one Atom path (`/blog/feed` and `/blog/feed.xml`
+/// both give `/blog/feed.atom`). RSS and Atom paths are claimed separately,
+/// gathers in query id order ([`crate::routes::feed::plan_feeds`]), so the
+/// outcome is the same on every start: every declared RSS path is served
+/// unless another declaration holds that same RSS path; paths of one gather
+/// that derive one Atom path share it; and when two gathers derive one Atom
+/// path, the first by query id serves it and the other is served as RSS only,
+/// advertising no Atom URL. Every skip is logged with both gathers named.
+/// Saving or importing a gather whose feed path or derived Atom path is
+/// another gather's is refused
+/// ([`crate::gather::GatherService::validate_feed_paths`]).
+///
 /// The feed carries whatever the fetching viewer's own execution of the query
 /// returns, so an anonymous aggregator sees exactly what an anonymous visitor
 /// would see on the query's page.

@@ -24,9 +24,13 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::plan::{
-    Deletion, ITEM, LiveAlias, LiveItem, LiveMenuLink, MENU_LINK, PublishPlan, PublishSnapshot,
-    PublishStep, StagedItem, URL_ALIAS, item_of_path, item_paths,
+    Deletion, ITEM, LiveAlias, LiveItem, LiveMenuLink, MENU_LINK, PendingRevision, PublishPlan,
+    PublishSnapshot, PublishStep, StagedItem, URL_ALIAS, item_of_path, item_paths,
 };
+
+/// The key of a stage's pending revision of an item (B441): what `discard`
+/// takes, and how the review lists it.
+pub const REVISION: &str = "revision";
 use super::{ConflictInfo, ConflictResolution, ConflictType, PublishResult, Resolution};
 
 /// What a viewer who may not use stages is told instead of a stage's name.
@@ -89,9 +93,9 @@ pub struct StageReview {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemChange {
-    /// Live has no copy of it.
+    /// Live does not have it yet: an item created on the stage.
     New,
-    /// It replaces a Live copy.
+    /// Its pending revision replaces Live's current revision of it.
     Changed,
     /// The stage deletes it.
     Deleted,
@@ -109,11 +113,13 @@ pub enum EntryOutcome {
     HeldBack,
 }
 
-/// One staged item, or one item the stage deletes.
+/// One staged item, one pending revision of a Live item, or one item the
+/// stage deletes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewItem {
-    /// `item:{id}` for a staged item, `deletion:item:{id}` for a deletion:
-    /// what `discard` takes.
+    /// `item:{id}` for a staged item, `revision:{id}` for a pending revision
+    /// of Live item `id` (B441), `deletion:item:{id}` for a deletion: what
+    /// `discard` takes.
     pub key: String,
     /// The item.
     pub id: Uuid,
@@ -124,7 +130,8 @@ pub struct ReviewItem {
     /// Who staged it: the author of its current revision, or who recorded
     /// the deletion.
     pub staged_by: Option<String>,
-    /// When: the staged copy's creation, or the deletion's record.
+    /// When: the staged item's creation, the pending revision's, or the
+    /// deletion's record.
     pub staged_at: Option<i64>,
     /// The Live item it replaces or deletes.
     pub live_item_id: Option<Uuid>,
@@ -356,10 +363,10 @@ pub struct PublishedItem {
     pub title: String,
     /// New, changed or deleted.
     pub change: ItemChange,
-    /// Live's current revision of the item before: the replaced Live copy's,
-    /// or the deleted item's. `None` for a new item.
+    /// Live's current revision of the item before: the one the pending
+    /// revision replaced, or the deleted item's. `None` for a new item.
     pub live_revision_before: Option<Uuid>,
-    /// After: the published copy's. `None` for a deletion.
+    /// After: the published revision. `None` for a deletion.
     pub live_revision_after: Option<Uuid>,
 }
 
@@ -454,6 +461,9 @@ pub struct DiscardPreview {
     pub menu_links: Vec<Uuid>,
     /// Deletion records, by key (`deletion:{type}:{id}`).
     pub deletions: Vec<String>,
+    /// Items whose pending revision on the stage goes (B441).
+    #[serde(default)]
+    pub revisions: Vec<Uuid>,
 }
 
 /// What `discard` did.
@@ -485,23 +495,26 @@ pub enum DiscardTarget {
         /// Its entity id, as the key gave it.
         entity_id: String,
     },
+    /// The stage's pending revision of a Live item (B441).
+    Revision(Uuid),
 }
 
 impl DiscardTarget {
-    /// Read an entity key: `item:{uuid}`, `url_alias:{uuid}` or
-    /// `url_alias:{path}`, `menu_link:{uuid}`, or
+    /// Read an entity key: `item:{uuid}`, `revision:{item uuid}`,
+    /// `url_alias:{uuid}` or `url_alias:{path}`, `menu_link:{uuid}`, or
     /// `deletion:{entity_type}:{entity_id}`.
     pub fn parse(key: &str) -> Result<Self, StageRequestError> {
         let bad = || {
             StageRequestError::Refused(format!(
-                "'{key}' is not an entry key: use item:<id>, url_alias:<id or path>, \
-                 menu_link:<id> or deletion:<type>:<id>"
+                "'{key}' is not an entry key: use item:<id>, revision:<item id>, \
+                 url_alias:<id or path>, menu_link:<id> or deletion:<type>:<id>"
             ))
         };
         let (kind, rest) = key.split_once(':').ok_or_else(bad)?;
         let uuid = || Uuid::parse_str(rest).map_err(|_| bad());
         match kind {
             ITEM => Ok(Self::Item(uuid()?)),
+            REVISION => Ok(Self::Revision(uuid()?)),
             MENU_LINK => Ok(Self::MenuLink(uuid()?)),
             URL_ALIAS => Ok(match Uuid::parse_str(rest) {
                 Ok(id) => Self::AliasId(id),
@@ -589,6 +602,10 @@ pub struct ReviewDetails {
     pub alias_paths: HashMap<Uuid, String>,
     /// Other stages' labels.
     pub stage_labels: HashMap<Uuid, String>,
+    /// Who made each pending revision and when, by revision id (B441): the
+    /// stage's latest edit of the item, so the review names one edit's
+    /// author and time together.
+    pub revision_authors: HashMap<Uuid, (Option<String>, i64)>,
 }
 
 /// A staged menu link's own fields that the snapshot does not hold: they
@@ -633,6 +650,7 @@ fn snapshot_item_ids(snapshot: &PublishSnapshot) -> Vec<Uuid> {
         Deletion::Item { id, .. } => Some(*id),
         _ => None,
     }));
+    ids.extend(snapshot.revisions.iter().map(|r| r.item));
     ids.into_iter().collect()
 }
 
@@ -761,6 +779,21 @@ pub async fn load_details(
     for r in &rows {
         details.stage_labels.insert(r.get("id"), r.get("label"));
     }
+
+    let revisions: Vec<Uuid> = snapshot.revisions.iter().map(|r| r.revision).collect();
+    let rows = sqlx::query(
+        "SELECT r.id, u.name, r.created FROM item_revision r \
+         LEFT JOIN users u ON u.id = r.author_id WHERE r.id = ANY($1)",
+    )
+    .bind(&revisions)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load the pending revisions' authors")?;
+    for r in &rows {
+        details
+            .revision_authors
+            .insert(r.get("id"), (r.get("name"), r.get("created")));
+    }
     Ok(details)
 }
 
@@ -786,6 +819,8 @@ pub fn canonical_snapshot(snapshot: &PublishSnapshot) -> PublishSnapshot {
     s.live.menu_links.sort_by_key(|l| l.id);
     by_json(&mut s.live.config);
     by_json(&mut s.other_stages);
+    s.revisions.sort_by_key(|r| r.item);
+    s.live.current.sort_by_key(|c| c.item);
     s
 }
 
@@ -845,8 +880,11 @@ fn spoken_date(ts: i64, now: i64) -> String {
 /// once so neither scans a collection per entry.
 struct Lookup<'a> {
     staged: HashMap<Uuid, &'a StagedItem>,
+    /// Pending revisions by item (B441).
+    revisions: HashMap<Uuid, &'a PendingRevision>,
+    /// Items the stage records a deletion of.
+    deleted: BTreeSet<Uuid>,
     live: HashMap<Uuid, &'a LiveItem>,
-    live_by_group: HashMap<Uuid, Vec<&'a LiveItem>>,
     live_aliases_by_item: HashMap<Uuid, Vec<&'a LiveAlias>>,
     live_links_by_path: HashMap<&'a str, Vec<&'a LiveMenuLink>>,
 }
@@ -855,14 +893,19 @@ impl<'a> Lookup<'a> {
     fn of(snapshot: &'a PublishSnapshot) -> Self {
         let mut lookup = Self {
             staged: snapshot.items.iter().map(|i| (i.id, i)).collect(),
+            revisions: snapshot.revisions.iter().map(|r| (r.item, r)).collect(),
+            deleted: snapshot
+                .deletions
+                .iter()
+                .filter_map(|d| match d {
+                    Deletion::Item { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect(),
             live: snapshot.live.items.iter().map(|l| (l.id, l)).collect(),
-            live_by_group: HashMap::new(),
             live_aliases_by_item: HashMap::new(),
             live_links_by_path: HashMap::new(),
         };
-        for l in &snapshot.live.items {
-            lookup.live_by_group.entry(l.group).or_default().push(l);
-        }
         for a in &snapshot.live.aliases {
             if let Some(item) = item_of_path(&a.source) {
                 lookup.live_aliases_by_item.entry(item).or_default().push(a);
@@ -876,17 +919,6 @@ impl<'a> Lookup<'a> {
                 .push(l);
         }
         lookup
-    }
-
-    /// The Live copy of a staged item of `group`: the newest Live row of the
-    /// group that is not the item itself.
-    fn live_copy(&self, group: Uuid, own: Uuid) -> Option<&'a LiveItem> {
-        self.live_by_group
-            .get(&group)?
-            .iter()
-            .copied()
-            .filter(|l| l.id != own)
-            .max_by_key(|l| (l.changed, l.id))
     }
 }
 
@@ -922,7 +954,6 @@ pub fn build_review(
     let steps = Steps::of(plan);
     let lookup = Lookup::of(snapshot);
     let cancelled = matches!(plan, PublishPlan::Cancelled { .. });
-    let live_copy = |group: Uuid, own: Uuid| lookup.live_copy(group, own);
     let item_detail = |id: Uuid| details.items.get(&id).cloned().unwrap_or_default();
     let outcome = |publishes: bool, removed: bool| {
         if publishes {
@@ -937,22 +968,50 @@ pub fn build_review(
     // Items.
     let mut items: Vec<ReviewItem> = Vec::new();
     for s in &snapshot.items {
-        let live = live_copy(s.group, s.id);
         let own = item_detail(s.id);
         items.push(ReviewItem {
             key: format!("{ITEM}:{}", s.id),
             id: s.id,
-            change: if live.is_some() {
-                ItemChange::Changed
-            } else {
-                ItemChange::New
-            },
+            change: ItemChange::New,
             title: s.title.clone(),
             staged_by: own.author,
             staged_at: Some(s.staged_at),
-            live_item_id: live.map(|l| l.id),
-            live_revision_id: live.and_then(|l| item_detail(l.id).revision),
+            live_item_id: None,
+            live_revision_id: None,
             outcome: outcome(steps.has(&PublishStep::MoveItem { id: s.id }), false),
+        });
+    }
+    // Pending revisions of Live items (B441): each a change to the Live item
+    // it replaces the current revision of.
+    for r in &snapshot.revisions {
+        let live = lookup.live.get(&r.item);
+        items.push(ReviewItem {
+            key: format!("{REVISION}:{}", r.item),
+            id: r.item,
+            change: ItemChange::Changed,
+            title: r.title.clone(),
+            // Who made the revision the stage holds now, and when: one
+            // edit's author and time, never the first edit's time beside
+            // the latest one's author.
+            staged_by: details
+                .revision_authors
+                .get(&r.revision)
+                .and_then(|(name, _)| name.clone()),
+            staged_at: Some(
+                details
+                    .revision_authors
+                    .get(&r.revision)
+                    .map_or(r.staged_at, |(_, at)| *at),
+            ),
+            live_item_id: live.map(|l| l.id),
+            live_revision_id: item_detail(r.item).revision,
+            outcome: outcome(
+                steps.has(&PublishStep::PublishRevision {
+                    item: r.item,
+                    revision: r.revision,
+                }),
+                false,
+            ),
         });
     }
     let mut deletions: Vec<ReviewDeletion> = Vec::new();
@@ -1201,6 +1260,10 @@ fn describe_conflict(
         .then(|| Uuid::parse_str(&c.entity_id).ok())
         .flatten();
     let staged_item = item_id.and_then(|id| lookup.staged.get(&id).copied());
+    // A pending revision of a Live item the stage does not also delete.
+    let revised = item_id
+        .filter(|id| staged_item.is_none() && !lookup.deleted.contains(id))
+        .and_then(|id| lookup.revisions.get(&id).copied());
     let label = c
         .label
         .clone()
@@ -1248,12 +1311,18 @@ fn describe_conflict(
             };
             conflict.code = ConflictCode::CrossStage;
             (conflict.skip_keeps, conflict.overwrite_loses) = match c.entity_type.as_str() {
-                ITEM if staged_item.is_some() => (
+                ITEM if revised.is_some() => (
                     format!(
-                        "Skip leaves {quoted} on Live as it is and keeps this copy on this stage."
+                        "Skip leaves {quoted} on Live as it is and keeps this stage's revision of it on this stage."
                     ),
                     format!(
-                        "Overwrite publishes this copy; {other} also has a copy, and if it publishes later, its copy replaces this one."
+                        "Overwrite makes this stage's revision current; {other} also changes it, and if it publishes later, its revision replaces this one."
+                    ),
+                ),
+                ITEM if staged_item.is_some() => (
+                    format!("Skip keeps {quoted} on this stage."),
+                    format!(
+                        "Overwrite publishes {quoted}; {other} also changes it, and if it publishes later, its change replaces this one."
                     ),
                 ),
                 ITEM => (
@@ -1284,13 +1353,8 @@ fn describe_conflict(
             conflict.code = ConflictCode::LiveModified;
             conflict.staged_at = Some(*staged_at);
             conflict.live_changed_at = Some(*live_changed);
-            // The Live item that changed: the staged copy's Live copy, or
-            // the deleted item itself.
-            let live = match staged_item {
-                Some(s) => lookup.live_copy(s.group, s.id).map(|l| l.id),
-                None => item_id,
-            };
-            conflict.live_changed_by = live
+            // The Live item that changed: the revised or deleted item itself.
+            conflict.live_changed_by = item_id
                 .and_then(|id| details.items.get(&id))
                 .and_then(|d| d.author.clone());
             let when = spoken_date(*live_changed, now);
@@ -1299,9 +1363,9 @@ fn describe_conflict(
                 None => format!("the Live edit made on {when}"),
             };
             (conflict.skip_keeps, conflict.overwrite_loses) = match c.entity_type.as_str() {
-                ITEM if staged_item.is_some() => (
+                ITEM if revised.is_some() => (
                     format!(
-                        "Skip keeps the Live version of {quoted} and leaves the staged copy on this stage."
+                        "Skip keeps the Live version of {quoted} and leaves this stage's revision on this stage."
                     ),
                     format!("Overwrite replaces {edit}."),
                 ),
@@ -1488,7 +1552,7 @@ pub fn published_items(
     plan: &PublishPlan,
     details: &ReviewDetails,
 ) -> Vec<PublishedItem> {
-    let revision = |id: Uuid| details.items.get(&id).and_then(|d| d.revision);
+    let current_revision = |id: Uuid| details.items.get(&id).and_then(|d| d.revision);
     let lookup = Lookup::of(snapshot);
     let mut out = Vec::new();
     for step in plan.steps() {
@@ -1497,17 +1561,24 @@ pub fn published_items(
                 let Some(s) = lookup.staged.get(id) else {
                     continue;
                 };
-                let live = lookup.live_copy(s.group, s.id);
                 out.push(PublishedItem {
                     item_id: *id,
                     title: s.title.clone(),
-                    change: if live.is_some() {
-                        ItemChange::Changed
-                    } else {
-                        ItemChange::New
-                    },
-                    live_revision_before: live.and_then(|l| revision(l.id)),
-                    live_revision_after: revision(*id),
+                    change: ItemChange::New,
+                    live_revision_before: None,
+                    live_revision_after: current_revision(*id),
+                });
+            }
+            PublishStep::PublishRevision { item, revision } => {
+                let Some(r) = lookup.revisions.get(item) else {
+                    continue;
+                };
+                out.push(PublishedItem {
+                    item_id: *item,
+                    title: r.title.clone(),
+                    change: ItemChange::Changed,
+                    live_revision_before: current_revision(*item),
+                    live_revision_after: Some(*revision),
                 });
             }
             PublishStep::DeleteItem { id } => {
@@ -1520,7 +1591,7 @@ pub fn published_items(
                     item_id: *id,
                     title,
                     change: ItemChange::Deleted,
-                    live_revision_before: revision(*id),
+                    live_revision_before: current_revision(*id),
                     live_revision_after: None,
                 });
             }
@@ -1675,16 +1746,19 @@ pub fn render_text(review: &StageReview) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::stage::plan::{LiveItem, LiveState, StagedItem, plan_publish};
+    use crate::stage::plan::{LiveCurrent, LiveItem, LiveState, PendingRevision, plan_publish};
 
+    /// A stage revision of Live item 1, whose Live current revision moved
+    /// on after the stage first edited it: live modified.
     fn snapshot() -> PublishSnapshot {
-        let staged = Uuid::from_u128(10);
         let live = Uuid::from_u128(1);
         PublishSnapshot {
             stage_id: Uuid::from_u128(99),
-            items: vec![StagedItem {
-                id: staged,
+            revisions: vec![PendingRevision {
+                item: live,
                 group: live,
+                revision: Uuid::from_u128(10),
+                base: Some(Uuid::from_u128(20)),
                 staged_at: 100,
                 title: "Page".into(),
             }],
@@ -1694,6 +1768,10 @@ mod tests {
                     group: live,
                     changed: 200,
                     title: "Page".into(),
+                }],
+                current: vec![LiveCurrent {
+                    item: live,
+                    revision: Some(Uuid::from_u128(21)),
                 }],
                 ..LiveState::default()
             },
@@ -1706,7 +1784,7 @@ mod tests {
         let s = snapshot();
         let skip = plan_publish(&s, &resolution_from(&[], false));
         assert!(skip.steps().is_empty(), "{skip:?}");
-        let key = format!("item:{}", Uuid::from_u128(10));
+        let key = format!("item:{}", Uuid::from_u128(1));
         let overwrite = plan_publish(&s, &resolution_from(&[key], false));
         assert_eq!(overwrite.steps().len(), 1);
         assert!(matches!(
@@ -1734,7 +1812,7 @@ mod tests {
             fingerprint(&a, &plan_publish(&a, &r), &none),
             fingerprint(&b, &plan_publish(&b, &r), &none)
         );
-        let o = resolution_from(&[format!("item:{}", Uuid::from_u128(10))], false);
+        let o = resolution_from(&[format!("item:{}", Uuid::from_u128(1))], false);
         assert_ne!(
             fingerprint(&a, &plan_publish(&a, &r), &none),
             fingerprint(&a, &plan_publish(&a, &o), &none)

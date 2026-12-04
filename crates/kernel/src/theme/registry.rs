@@ -18,10 +18,18 @@
 //! readable manifest, or whose name is not `[a-z0-9_-]+`, is skipped with a
 //! warning, so one broken theme cannot stop the server.
 //!
-//! Which theme a site uses is stored in `site_config` (`theme_default` and
-//! `theme_admin`), read once at start and kept in the engine; the
-//! appearance screen changes it there and on every other server through the
-//! `Themes` cache generation, without a restart.
+//! Since themes part (b) `theme.toml` may also name a `base` theme it
+//! extends (templates and static files fall back along the chain to stock,
+//! at most [`MAX_DEPTH`] deep, resolved through the discovered list only),
+//! `extra_only`, a font budget, and the settings it offers (`[options]`,
+//! `[defaults]`, `[[palettes]]`, checked against `theme::settings`). Every
+//! key is optional, so a theme written before still loads unchanged.
+//!
+//! Which theme each blog uses is stored in `site_config` (`theme_default`
+//! per blog, `theme_admin` for the network; see `theme::choice`), read at
+//! start and kept in the engine; the appearance screen changes the default
+//! tenant's there and on every other server through the `Themes` cache
+//! generation, without a restart.
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +57,26 @@ pub struct ThemeInfo {
     /// The theme directory; `None` for the stock theme.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
+    /// The gallery's one line (`for` in `theme.toml`).
+    pub for_line: String,
+    /// The theme this one extends: `stock`, or another theme's machine name.
+    pub base: String,
+    /// Offered to a blog only through that blog's `themes_extra`.
+    pub extra_only: bool,
+    /// Why the theme declares a font budget over the default.
+    pub font_budget_reason: String,
+    /// What its settings are checked against, its base's combined in.
+    pub schema: super::settings::ThemeSchema,
+    /// The theme directories its templates and static files are looked up
+    /// in, the furthest base first and this theme last; empty for stock.
+    #[serde(skip)]
+    pub chain: Vec<PathBuf>,
+}
+
+impl Default for ThemeInfo {
+    fn default() -> Self {
+        Self::stock()
+    }
 }
 
 impl ThemeInfo {
@@ -62,6 +90,12 @@ impl ThemeInfo {
                 .to_string(),
             screenshot: None,
             dir: None,
+            for_line: String::new(),
+            base: STOCK.to_string(),
+            extra_only: false,
+            font_budget_reason: String::new(),
+            schema: super::settings::ThemeSchema::default(),
+            chain: Vec::new(),
         }
     }
 
@@ -73,6 +107,32 @@ impl ThemeInfo {
     /// Its `static/` directory, for a theme that is not the stock one.
     pub fn static_dir(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("static"))
+    }
+
+    /// The theme directories along its `base` chain, the furthest base first
+    /// and this theme last. A theme built by hand (a test) with no chain is
+    /// its own directory alone.
+    pub fn chain_dirs(&self) -> Vec<PathBuf> {
+        if !self.chain.is_empty() {
+            return self.chain.clone();
+        }
+        self.dir.iter().cloned().collect()
+    }
+
+    /// The `templates/` directories along the chain, lowest precedence first.
+    pub fn chain_templates_dirs(&self) -> Vec<PathBuf> {
+        self.chain_dirs()
+            .into_iter()
+            .map(|d| d.join("templates"))
+            .collect()
+    }
+
+    /// The `static/` directories along the chain, lowest precedence first.
+    pub fn chain_static_dirs(&self) -> Vec<PathBuf> {
+        self.chain_dirs()
+            .into_iter()
+            .map(|d| d.join("static"))
+            .collect()
     }
 
     /// The screenshot's path on disk, if it has one that stays inside the
@@ -87,7 +147,10 @@ impl ThemeInfo {
     }
 }
 
-/// `theme.toml`.
+/// `theme.toml`. Every key but `name` is optional, so a theme written
+/// before part (b) loads unchanged. Unknown top level keys are ignored, as
+/// they always were; `[options]` and `[defaults]` refuse unknown keys,
+/// since a theme cannot invent an option.
 #[derive(Debug, Deserialize)]
 struct Manifest {
     name: String,
@@ -95,7 +158,42 @@ struct Manifest {
     description: String,
     #[serde(default)]
     screenshot: Option<String>,
+    #[serde(default, rename = "for")]
+    for_line: String,
+    #[serde(default)]
+    base: Option<String>,
+    #[serde(default)]
+    extra_only: bool,
+    #[serde(default)]
+    font_budget_kb: Option<u32>,
+    #[serde(default)]
+    font_budget_reason: String,
+    #[serde(default)]
+    font_code: Option<super::settings::FontId>,
+    #[serde(default)]
+    options: super::settings::ManifestOptions,
+    #[serde(default)]
+    defaults: super::settings::SettingsInput,
+    #[serde(default)]
+    palettes: Vec<super::settings::Palette>,
 }
+
+impl Manifest {
+    fn settings(&self) -> super::settings::ManifestSettings {
+        super::settings::ManifestSettings {
+            options: self.options.clone(),
+            defaults: self.defaults.clone(),
+            palettes: self.palettes.clone(),
+            font_budget_kb: self.font_budget_kb,
+            font_budget_reason: self.font_budget_reason.clone(),
+            font_code: self.font_code,
+        }
+    }
+}
+
+/// The longest `base` chain, counting the theme and stock: child, base,
+/// stock.
+pub const MAX_DEPTH: usize = 3;
 
 /// Whether `name` may be a theme's machine name.
 pub fn is_machine_name(name: &str) -> bool {
@@ -120,9 +218,21 @@ pub fn is_safe_relative(path: &str) -> bool {
 
 /// Every theme: the stock theme first, then each theme found under
 /// `themes_dirs`, sorted by name. A later search path entry's theme replaces
-/// an earlier one with the same machine name.
+/// an earlier one with the same machine name. A theme refused at discovery
+/// is left out (see [`discover_with_refusals`]).
 pub fn discover(themes_dirs: &[PathBuf]) -> Vec<ThemeInfo> {
-    let mut found: Vec<ThemeInfo> = Vec::new();
+    discover_with_refusals(themes_dirs).0
+}
+
+/// [`discover`], with the themes refused at discovery and why: a manifest
+/// whose options or defaults the kernel schema refuses, or whose `base`
+/// is unknown, refused, part of a cycle or more than [`MAX_DEPTH`] deep.
+/// Each is logged once at `warn`. A directory whose `theme.toml` does not
+/// parse at all is skipped with a warning, as it always was.
+pub fn discover_with_refusals(
+    themes_dirs: &[PathBuf],
+) -> (Vec<ThemeInfo>, Vec<(ThemeInfo, String)>) {
+    let mut found: Vec<(ThemeInfo, Manifest)> = Vec::new();
     for root in themes_dirs {
         let Ok(entries) = std::fs::read_dir(root) else {
             continue;
@@ -157,43 +267,141 @@ pub fn discover(themes_dirs: &[PathBuf]) -> Vec<ThemeInfo> {
                 name: if manifest.name.trim().is_empty() {
                     machine_name.clone()
                 } else {
-                    manifest.name
+                    manifest.name.clone()
                 },
-                description: manifest.description,
-                screenshot: manifest.screenshot.filter(|s| is_safe_relative(s)),
+                description: manifest.description.clone(),
+                screenshot: manifest.screenshot.clone().filter(|s| is_safe_relative(s)),
                 dir: Some(dir),
+                for_line: manifest.for_line.clone(),
+                base: manifest.base.clone().unwrap_or_else(|| STOCK.to_string()),
+                extra_only: manifest.extra_only,
+                font_budget_reason: manifest.font_budget_reason.clone(),
+                schema: super::settings::ThemeSchema::default(),
+                chain: Vec::new(),
             };
-            found.retain(|t| t.machine_name != machine_name);
-            found.push(info);
+            found.retain(|(t, _)| t.machine_name != machine_name);
+            found.push((info, manifest));
         }
     }
-    found.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut themes = vec![ThemeInfo::stock()];
-    themes.extend(found);
-    themes
+
+    let (mut themes, mut refused) = resolve_bases(found);
+    for (info, reason) in &refused {
+        tracing::warn!(theme = %info.machine_name, reason = %reason, "a theme is refused");
+    }
+    themes.sort_by(|a, b| a.name.cmp(&b.name));
+    refused.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let mut all = vec![ThemeInfo::stock()];
+    all.extend(themes);
+    (all, refused)
 }
 
-/// Read the stored theme choice and apply it to `engine`. A missing or
-/// unreadable setting, or a theme that is no longer installed, is the stock
-/// theme.
-pub async fn load_active(pool: &sqlx::PgPool, engine: &super::ThemeEngine) {
-    let _applying = engine.lock_applying().await;
-    // Two reads, not one snapshot. A save on another server commits both keys
-    // in one transaction and bumps `Themes` after it commits, so a pair read
-    // across that commit is replaced on this server's next poll.
-    let read = |key: &'static str| async move {
-        match crate::models::SiteConfig::get(pool, key).await {
-            Ok(Some(value)) => value.as_str().unwrap_or(STOCK).to_string(),
-            Ok(None) => STOCK.to_string(),
-            Err(e) => {
-                tracing::warn!(error = %e, key, "failed to read the theme setting");
-                STOCK.to_string()
+/// Resolve every theme's `base` through the discovered list only (never a
+/// path), combining each schema with its base's. Returns the themes that
+/// resolve and the ones refused, with the reason.
+fn resolve_bases(found: Vec<(ThemeInfo, Manifest)>) -> (Vec<ThemeInfo>, Vec<(ThemeInfo, String)>) {
+    use std::collections::HashMap;
+    let by_name: HashMap<String, usize> = found
+        .iter()
+        .enumerate()
+        .map(|(i, (t, _))| (t.machine_name.clone(), i))
+        .collect();
+    let mut done: HashMap<String, Result<ThemeInfo, String>> = HashMap::new();
+
+    /// Walk `index`'s base names, without resolving any of them, at most
+    /// one step past the deepest chain allowed: a cycle or a chain too deep
+    /// is refused here, so the resolution below never recurses more than
+    /// [`MAX_DEPTH`] themes deep, however the manifests are written. A base
+    /// that is not a machine name or not installed ends the walk; resolving
+    /// says why.
+    fn check_chain(
+        index: usize,
+        found: &[(ThemeInfo, Manifest)],
+        by_name: &HashMap<String, usize>,
+    ) -> Result<(), String> {
+        let mut names = vec![found[index].0.machine_name.as_str()];
+        let mut base = found[index].0.base.as_str();
+        while base != STOCK {
+            if names.contains(&base) {
+                names.push(base);
+                return Err(format!("its base chain is a cycle: {}", names.join(" -> ")));
             }
+            let Some(&next) = by_name.get(base) else {
+                return Ok(());
+            };
+            // The themes so far, this base and stock.
+            if names.len() + 2 > MAX_DEPTH {
+                return Err(format!(
+                    "its base chain is deeper than {MAX_DEPTH} (theme, base, stock)"
+                ));
+            }
+            names.push(base);
+            base = found[next].0.base.as_str();
         }
-    };
-    let default = read(DEFAULT_THEME_KEY).await;
-    let admin = read(ADMIN_THEME_KEY).await;
-    engine.set_active(super::ActiveThemes { default, admin });
+        Ok(())
+    }
+
+    fn resolve(
+        index: usize,
+        found: &[(ThemeInfo, Manifest)],
+        by_name: &HashMap<String, usize>,
+        done: &mut HashMap<String, Result<ThemeInfo, String>>,
+    ) -> Result<ThemeInfo, String> {
+        let (info, manifest) = &found[index];
+        if let Some(result) = done.get(&info.machine_name) {
+            return result.clone();
+        }
+        let result = (|| {
+            check_chain(index, found, by_name)?;
+            let base = info.base.as_str();
+            let (base_schema, base_chain, base_is_stock) = if base == STOCK {
+                (super::settings::ThemeSchema::default(), Vec::new(), true)
+            } else {
+                if !is_machine_name(base) {
+                    return Err(format!("its base {base:?} is not a theme machine name"));
+                }
+                let Some(&base_index) = by_name.get(base) else {
+                    return Err(format!("its base {base} is not installed"));
+                };
+                let parent = resolve(base_index, found, by_name, done)
+                    .map_err(|_| format!("its base {base} is refused"))?;
+                (parent.schema.clone(), parent.chain_dirs(), false)
+            };
+            let schema = manifest.settings().apply(&base_schema, base_is_stock)?;
+            let mut chain = base_chain;
+            chain.extend(info.dir.clone());
+            Ok(ThemeInfo {
+                schema,
+                chain,
+                ..info.clone()
+            })
+        })();
+        done.insert(info.machine_name.clone(), result.clone());
+        result
+    }
+
+    let mut themes = Vec::new();
+    let mut refused = Vec::new();
+    for index in 0..found.len() {
+        match resolve(index, &found, &by_name, &mut done) {
+            Ok(info) => themes.push(info),
+            Err(reason) => refused.push((found[index].0.clone(), reason)),
+        }
+    }
+    (themes, refused)
+}
+
+/// Read every blog's stored theme choice and settings and apply them to
+/// `engine` (`theme::choice::build_map`). A missing or unreadable choice, or
+/// a theme that is no longer installed or offered, resolves as
+/// `theme::choice` says, down to the stock theme. `false` when the rows
+/// could not be read: the themes in use are kept.
+pub async fn load_active(pool: &sqlx::PgPool, engine: &super::ThemeEngine) -> bool {
+    let _applying = engine.lock_applying().await;
+    // One read of every theme row: a save on another server commits its
+    // keys in one transaction and bumps `Themes` after it commits, so a
+    // rebuild that read across that commit is replaced on this server's
+    // next poll.
+    super::choice::rebuild_locked(pool, engine).await
 }
 
 /// Store the theme choice, apply it here, and tell every other server.
@@ -226,7 +434,13 @@ pub async fn save_active(
         )
         .await?;
         tx.commit().await?;
-        engine.set_active(active.clone());
+        // Rebuild from what is stored, so the default tenant keeps the
+        // settings it saved for the theme it now uses. If the read fails,
+        // apply the choice with that theme's defaults; the `Themes` bump below
+        // has the generation watcher rebuild once the store answers again.
+        if !super::choice::rebuild_locked(pool, engine).await {
+            engine.set_active(active.clone());
+        }
     }
     // What `SiteConfig::set` tells the other servers, once for the pair.
     crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
@@ -278,6 +492,227 @@ mod tests {
             "a screenshot outside the theme is dropped"
         );
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("{label}_{}", uuid::Uuid::now_v7().simple()))
+    }
+
+    /// Themes part (b): `[options]`, `[defaults]`, `[[palettes]]`, `base`,
+    /// `extra_only` and the font budget parse, and a theme with none of them
+    /// loads exactly as before.
+    #[test]
+    fn a_manifest_with_settings_parses_and_one_without_loads_unchanged() {
+        use super::super::settings::*;
+        let root = scratch("bg27b_parse");
+        theme(
+            &root,
+            "bolina",
+            r#"name = "Bolina"
+description = "A logbook."
+for = "Sailing logs"
+base = "stock"
+extra_only = true
+font_budget_kb = 240
+font_budget_reason = "Literata roman and italic"
+
+[options]
+sidebar = ["none", "right"]
+fonts = ["literata"]
+header_style = ["plain", "photo"]
+post_list = ["log", "cards", "full"]
+featured_images = ["on", "off"]
+
+[defaults]
+palette = "bonaccia"
+font_body = "literata"
+post_list = "cards"
+
+[[palettes]]
+id = "bonaccia"
+name = "Bonaccia"
+light = { page = "oklch(0.98 0.01 230)" }
+"#,
+        );
+        theme(&root, "plain", "name = \"Plain\"\ndescription = \"Old\"\n");
+        let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
+        assert!(refused.is_empty(), "{refused:?}");
+        let bolina = themes.iter().find(|t| t.machine_name == "bolina").unwrap();
+        assert!(bolina.extra_only);
+        assert_eq!(bolina.for_line, "Sailing logs");
+        assert_eq!(bolina.schema.font_budget_kb, 240);
+        assert_eq!(bolina.schema.options.post_list.len(), 3);
+        assert_eq!(bolina.schema.defaults.post_list, Some(PostList::Cards));
+        assert_eq!(
+            bolina.schema.defaults.header_style,
+            Some(HeaderStyle::Plain)
+        );
+        assert_eq!(bolina.schema.defaults.palette.as_deref(), Some("bonaccia"));
+        assert!(
+            bolina.schema.options.fonts.contains(&FontId::SystemSerif),
+            "always offered"
+        );
+
+        let plain = themes.iter().find(|t| t.machine_name == "plain").unwrap();
+        assert_eq!(plain.base, STOCK);
+        assert!(!plain.extra_only);
+        assert_eq!(plain.schema, ThemeSchema::default(), "the stock schema");
+        assert_eq!(plain.chain, vec![root.join("plain")]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A value outside the kernel enum, more than three structural values or
+    /// a default outside its own list refuses the theme with its reason.
+    #[test]
+    fn a_manifest_the_schema_refuses_is_refused_with_its_reason() {
+        let root = scratch("bg27b_refuse");
+        theme(
+            &root,
+            "carousel",
+            "name = \"C\"\n[options]\npost_list = [\"carousel\"]\n",
+        );
+        theme(
+            &root,
+            "four",
+            "name = \"F\"\n[options]\npost_list = [\"log\", \"cards\", \"full\", \"dense\"]\n",
+        );
+        theme(
+            &root,
+            "outside",
+            "name = \"O\"\n[options]\npost_list = [\"log\"]\n[defaults]\npost_list = \"grid\"\n",
+        );
+        theme(
+            &root,
+            "invented",
+            "name = \"I\"\n[options]\nlogo = [\"x\"]\n",
+        );
+        theme(&root, "fine", "name = \"Fine\"\n");
+        let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
+        let names: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
+        assert_eq!(names, vec!["stock", "fine"]);
+        let reason = |name: &str| {
+            refused
+                .iter()
+                .find(|(t, _)| t.machine_name == name)
+                .map(|(_, r)| r.clone())
+        };
+        // A value outside the enum, or an invented option, does not parse:
+        // skipped with a warning, as a manifest that does not parse always
+        // was.
+        assert!(reason("carousel").is_none() && !names.contains(&"carousel"));
+        assert!(reason("invented").is_none() && !names.contains(&"invented"));
+        assert!(reason("four").unwrap().contains("at most 3"), "{refused:?}");
+        assert!(
+            reason("outside").unwrap().starts_with("[defaults]"),
+            "{refused:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `base`: templates and static files along the chain, a cycle, depth
+    /// over 3, an unknown or malformed base each refused with the reason,
+    /// and a child that adds an option refused.
+    #[test]
+    fn base_chains_resolve_through_the_discovered_list_only() {
+        let root = scratch("bg27b_base");
+        theme(
+            &root,
+            "parent",
+            "name = \"Parent\"\n[options]\npost_list = [\"log\", \"cards\"]\n",
+        );
+        theme(
+            &root,
+            "child",
+            "name = \"Child\"\nbase = \"parent\"\n[options]\npost_list = [\"cards\"]\n",
+        );
+        theme(&root, "grandchild", "name = \"Grand\"\nbase = \"child\"\n");
+        theme(&root, "ping", "name = \"Ping\"\nbase = \"pong\"\n");
+        theme(&root, "pong", "name = \"Pong\"\nbase = \"ping\"\n");
+        theme(&root, "orphan", "name = \"Orphan\"\nbase = \"missing\"\n");
+        theme(&root, "escape", "name = \"Escape\"\nbase = \"../parent\"\n");
+        theme(
+            &root,
+            "adds",
+            "name = \"Adds\"\nbase = \"parent\"\n[options]\nsidebar = [\"left\"]\n",
+        );
+        theme(
+            &root,
+            "under_orphan",
+            "name = \"Under\"\nbase = \"orphan\"\n",
+        );
+        let (themes, refused) = discover_with_refusals(std::slice::from_ref(&root));
+        let names: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
+        assert_eq!(names, vec!["stock", "child", "parent"]);
+        let child = themes.iter().find(|t| t.machine_name == "child").unwrap();
+        assert_eq!(child.chain, vec![root.join("parent"), root.join("child")]);
+        assert_eq!(
+            child.chain_templates_dirs(),
+            vec![root.join("parent/templates"), root.join("child/templates")]
+        );
+        assert_eq!(
+            child.schema.defaults.post_list,
+            Some(super::super::settings::PostList::Cards)
+        );
+        let reason = |name: &str| {
+            refused
+                .iter()
+                .find(|(t, _)| t.machine_name == name)
+                .map(|(_, r)| r.clone())
+                .unwrap_or_else(|| panic!("{name} refused: {refused:?}"))
+        };
+        assert!(
+            reason("grandchild").contains("deeper than 3"),
+            "{}",
+            reason("grandchild")
+        );
+        assert!(reason("ping").contains("cycle"), "{}", reason("ping"));
+        assert!(reason("pong").contains("cycle"), "{}", reason("pong"));
+        assert_eq!(reason("orphan"), "its base missing is not installed");
+        assert!(
+            reason("escape").contains("not a theme machine name"),
+            "{}",
+            reason("escape")
+        );
+        assert!(
+            reason("adds").contains("adds the option sidebar"),
+            "{}",
+            reason("adds")
+        );
+        assert_eq!(reason("under_orphan"), "its base orphan is refused");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A base chain far longer than allowed is refused by walking at most
+    /// a few names of it per theme: resolving never recurses down it, so
+    /// it cannot exhaust the stack, and every theme gets its reason.
+    #[test]
+    fn a_very_long_base_chain_is_refused_without_recursing_down_it() {
+        const LENGTH: usize = 200_000;
+        let found: Vec<(ThemeInfo, Manifest)> = (0..LENGTH)
+            .map(|i| {
+                let info = ThemeInfo {
+                    machine_name: format!("t{i}"),
+                    base: if i + 1 == LENGTH {
+                        STOCK.to_string()
+                    } else {
+                        format!("t{}", i + 1)
+                    },
+                    dir: None,
+                    ..ThemeInfo::default()
+                };
+                let manifest: Manifest = toml::from_str("name = \"T\"\n").unwrap();
+                (info, manifest)
+            })
+            .collect();
+        let (themes, refused) = resolve_bases(found);
+        let loaded: Vec<&str> = themes.iter().map(|t| t.machine_name.as_str()).collect();
+        let last = format!("t{}", LENGTH - 1);
+        let second = format!("t{}", LENGTH - 2);
+        assert_eq!(loaded, vec![second.as_str(), last.as_str()]);
+        assert_eq!(refused.len(), LENGTH - 2);
+        let (first, reason) = &refused[0];
+        assert_eq!(first.machine_name, "t0");
+        assert!(reason.contains("deeper than 3"), "{reason}");
     }
 
     #[test]

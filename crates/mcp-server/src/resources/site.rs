@@ -10,7 +10,7 @@ use trovato_kernel::models::SiteConfig;
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
 
-use crate::tools::to_json;
+use crate::support::to_json;
 
 /// Read public site configuration.
 pub async fn read_site_config(state: &AppState) -> Result<ReadResourceResult, McpError> {
@@ -59,7 +59,7 @@ pub async fn read_recent_items(
         .items()
         .recent_published_for(user_ctx, 20)
         .await
-        .map_err(crate::tools::internal_err)?;
+        .map_err(crate::support::internal_err)?;
 
     let summaries: Vec<serde_json::Value> = items
         .iter()

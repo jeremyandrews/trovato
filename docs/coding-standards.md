@@ -383,7 +383,7 @@ New code in the kernel must justify its placement. See `docs/kernel-minimality-a
 
 Things CI can't catch — reviewers should verify:
 
-1. **Terminology compliance** — no Drupal-isms in new code, comments, or UI strings
+1. **Terminology compliance**: no words from other systems (see Terminology.md) in new code, comments, or UI strings
 2. **Helper reuse** — shared helpers used instead of inline reimplementations
 3. **Error response correctness** — 400 vs 500 vs 404 used appropriately
 4. **Admin route placement** — handlers in the right `admin_*.rs` file

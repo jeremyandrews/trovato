@@ -51,6 +51,7 @@ fn skips_redirects(path: &str) -> bool {
     path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/static")
+        || crate::routes::theme_sheet::is_sheet_path(path)
         || path.starts_with("/files")
         || path.starts_with("/file")
         || path.starts_with("/install")
@@ -276,6 +277,17 @@ pub async fn check_redirect(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The stylesheet route skips redirects; a sibling path such as
+    /// `/_themes` is an ordinary path whose stored redirect is served.
+    #[test]
+    fn only_the_stylesheet_route_itself_skips_redirects() {
+        assert!(skips_redirects("/_theme"));
+        assert!(skips_redirects(&format!("/_theme/{}.css", "a".repeat(64))));
+        assert!(!skips_redirects("/_themes"));
+        assert!(!skips_redirects("/_themes/old-post"));
+        assert!(!skips_redirects("/_theme-archive"));
+    }
 
     #[test]
     fn status_code_mapping() {

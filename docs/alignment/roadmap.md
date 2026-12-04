@@ -1,6 +1,6 @@
 # Alignment Roadmap
 
-Plan for addressing Drupal 6 alignment gaps, mapping each to the appropriate epic or explicitly deferring.
+Plan for addressing the gaps listed in gap-analysis.md, mapping each to the appropriate epic or explicitly deferring.
 
 ---
 
@@ -44,12 +44,12 @@ These gaps have already been resolved:
 
 | Gap | Story | Priority |
 |---|---|---|
-| No Gather admin UI | 23.1 through 23.8 | HIGH |
+| Gather admin builder: advanced queries it cannot show | 23.1 through 23.8 | HIGH |
 | No exposed filter config UI | 23.4 | MEDIUM |
 | Convert hardcoded queries to Gather | 23.9 | MEDIUM |
 | Gather query access control | 23.10 | MEDIUM |
 
-This is the most significant remaining alignment gap. Gather works programmatically but lacks the admin UI that made D6 Views accessible to non-developers.
+Gather has an admin builder where a site builder creates, edits, clones and deletes queries. The builder cannot show every advanced query, and those are still edited as definitions. The gaps in the table above are the work left.
 
 ### Epic 24: Block Editor (Backlog)
 
@@ -57,7 +57,7 @@ This is the most significant remaining alignment gap. Gather works programmatica
 |---|---|---|
 | Block-based content editing | 24.1 through 24.9 | MEDIUM |
 
-Not a D6 alignment gap (D6 had no block editor), but a modern CMS expectation.
+A modern CMS expectation.
 
 ---
 
@@ -124,27 +124,27 @@ Add pattern-based URL alias generation (Pathauto equivalent) for items.
 
 ## Gaps Intentionally Skipped
 
-These D6 features are intentionally not being implemented:
+These features are intentionally not being implemented:
 
 | Gap | Rationale |
 |---|---|
-| `hook_init` / `hook_exit` | Axum middleware handles per-request concerns more efficiently. |
+| Per-request lifecycle taps | Axum middleware handles per-request concerns more efficiently. |
 | ~~Actions/Trigger system~~ | Reversed 2026-11-23 for the hosted case: tap system + webhooks cover a plugin author, not a code-free blog owner. See [gap-analysis.md](gap-analysis.md#11-no-actionstrigger-system) and [rules.md](../design/rules.md). |
 | Update status checking | Different deployment model (compiled binary, not download-and-unzip). |
-| Term synonyms | Rarely used in D6 sites. |
+| Term synonyms | Rarely needed. |
 | Poor man's cron | External scheduling (systemd, cron, k8s) is more reliable. |
-| User 1 magic | Replaced with `is_admin` boolean (intentional improvement). |
-| EAV field storage | Replaced with JSONB (intentional improvement). |
-| Database sessions | Replaced with Redis (intentional improvement). |
-| MD5 password hashing | Replaced with Argon2id (intentional improvement). |
-| PHP modules | Replaced with WASM sandboxed plugins (intentional improvement). |
+| A special first user ID | Admin status is the `is_admin` boolean (intentional). |
+| A table per field | Fields live in JSONB (intentional). |
+| Database sessions | Sessions live in Redis (intentional). |
+| Fast hash passwords | Passwords use Argon2id (intentional). |
+| In process plugins | Plugins are WASM sandboxed (intentional). |
 | Multi-database support | PostgreSQL-only (intentional; see `intentional-divergences.md` Section 12). |
 
 ---
 
-## Success Criteria for D6 + CCK + Views Parity
+## Success Criteria
 
-Trovato reaches D6 core + CCK + Views functional parity when these 14 subsystems are operational. Status is assessed against the `drupal6-mapping.md` alignment tables.
+This table lists 14 subsystems and the state of each. It is a status list, not a release criterion.
 
 | # | Subsystem | Status | Blocking Gaps |
 |---|---|---|---|
@@ -165,4 +165,4 @@ Trovato reaches D6 core + CCK + Views functional parity when these 14 subsystems
 
 **Summary:** 13 of 14 subsystems are fully operational. The only remaining gap is the Tile/Block subsystem (#14), which is intentionally deferred to post-v1.0 — page layout is handled through Tera templates. Epic 28 adds public user registration (self-service signup) and automatic path alias generation (Pathauto).
 
-Trovato significantly exceeds D6 in: content staging (Stages), security (WASM sandbox, RenderElements, Argon2id, CSRF, rate limiting, cargo-audit CI), performance (JSONB, two-tier cache, async runtime), and modern features (OAuth2, webhooks, image styles, scheduled publishing, content locking, audit logging, config export/import, block editor). It is PostgreSQL-only, which is the primary migration barrier for D6 sites running MySQL.
+Trovato goes further in: content staging (Stages), security (WASM sandbox, RenderElements, Argon2id, CSRF, rate limiting, cargo-audit CI), performance (JSONB, two-tier cache, async runtime), and modern features (OAuth2, webhooks, image styles, scheduled publishing, content locking, audit logging, config export/import, block editor). It is PostgreSQL only, so a site on another database needs a data migration first.
