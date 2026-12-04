@@ -1396,12 +1396,41 @@ expect "import memory: and is never dropped" 1 grep -q '^drop ' "$WORK/im.log"
 
 # ── docs-no-drupal-check.sh (B355d) ──────────────────────────────────────────
 
-expect "no drupal: the real tree is clean" 0 "$ROOT/scripts/docs-no-drupal-check.sh"
-mkdir -p "$WORK/nd/docs" "$WORK/nd/templates"
-printf 'Views came from Drupal.\n' > "$WORK/nd/docs/a.md"
-expect "no drupal: a fixture tree with a Drupal line fails" 1 "$ROOT/scripts/docs-no-drupal-check.sh" "$WORK/nd"
-has "no drupal: and names the line" "$WORK/out" "docs/a.md:1:Views came from Drupal."
-
+NDC="$ROOT/scripts/docs-no-drupal-check.sh"
+expect "no drupal: the real tree is clean" 0 "$NDC"
+: > "$WORK/nd-empty.txt"
+printf 'x | ## About Drupal | reason\n' > "$WORK/nd-allow.txt"
+nd_tree() { rm -rf "$WORK/nd"; mkdir -p "$WORK/nd/docs" "$WORK/nd/templates" "$WORK/nd/assets/brand" "$WORK/nd/crates/k/src" "$WORK/nd/plugins/p/migrations"; printf 'Plain text.\n' > "$WORK/nd/docs/a.md"; }
+nd_tree
+expect "no drupal: a clean fixture tree passes" 0 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+printf 'Views came from Drupal.\n' >> "$WORK/nd/docs/a.md"
+expect "no drupal: the same tree with one Drupal line fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+has "no drupal: and names the line" "$WORK/out" "docs/a.md:2:Views came from Drupal."
+nd_tree
+printf '## About Drupal\n' > "$WORK/nd/docs/a.md"
+printf 'docs/a.md | ## About Drupal | an import source\n' > "$WORK/nd-allow.txt"
+expect "no drupal: an allowed line passes" 0 "$NDC" "$WORK/nd" "$WORK/nd-allow.txt"
+printf '## About Drupal, and how Views came from it\n' > "$WORK/nd/docs/a.md"
+expect "no drupal: an allowed line with text appended fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-allow.txt"
+has "no drupal: as an unapproved line" "$WORK/out" "docs/a.md:1:## About Drupal, and how Views came from it"
+has "no drupal: and as a stale entry" "$WORK/out" "docs-no-drupal: allow list entry matches no line any more: docs/a.md | ## About Drupal"
+nd_tree
+printf '// Drupal did it this way\nfn f() { let _ = drupal_q_path(); }\n' > "$WORK/nd/crates/k/src/lib.rs"
+printf 'Drupal in a migration comment\n' > "$WORK/nd/plugins/p/migrations/001.sql"
+printf 'Drupal in a brand sibling\n' > "$WORK/nd/assets/brand/other.md"
+expect "no drupal: a Rust comment, an identifier, a migration and a brand sibling pass" 0 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+printf 'fn m() -> &'"'"'static str { "Imported from Drupal" }\n' >> "$WORK/nd/crates/k/src/lib.rs"
+expect "no drupal: a Rust message naming Drupal fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+has "no drupal: and names it" "$WORK/out" "crates/k/src/lib.rs:3:fn m() -> &'static str { \"Imported from Drupal\" }"
+nd_tree
+printf 'Drupal\n' > "$WORK/nd/assets/brand/BRAND.md"
+expect "no drupal: assets/brand/BRAND.md is checked" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+if [ "$(id -u)" -ne 0 ]; then
+  nd_tree
+  printf 'Plain.\n' > "$WORK/nd/templates/t.html"; chmod 000 "$WORK/nd/templates/t.html"
+  expect "no drupal: an unreadable in scope file fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+  chmod 644 "$WORK/nd/templates/t.html"
+fi
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"
