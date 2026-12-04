@@ -94,7 +94,9 @@ One rule for every surface, in `tools::proposals::runs_directly`:
 A proposal: the invoker calls `describe` (as the requester, so a call that
 cannot see its target fails here), stores one `tool_proposal` row and returns
 `{ proposal_id, summary, effect, review_url }`, HTTP 202 on the JSON API and
-`structuredContent` on MCP. The row holds the tool, the input as given, the
+`structuredContent` on MCP, where `tools/list` advertises this receipt as the
+`outputSchema` of every write and destructive tool, since no write runs there.
+The row holds the tool, the input as given, the
 requester, the credential id and kind, the channel, the summary and details
 `describe` produced, the effect, the state (`proposed`, `applied`, `rejected`,
 `expired`), who decided and when, and when it expires (site config

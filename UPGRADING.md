@@ -114,9 +114,11 @@ token holds yet. Every other call, always including MCP and the AI Assistant,
 stores a proposal and changes nothing. The JSON API answers `202 Accepted` and
 MCP answers `structuredContent`, both
 `{ "proposal_id", "summary", "effect", "review_url" }`. A client that checked
-for the tool's own output shape sees this one instead; an MCP client that
-validates `structuredContent` against `outputSchema` will reject it, so branch
-on `proposal_id`.
+for the tool's own output shape sees this one instead. On MCP, `tools/list` now
+advertises that receipt as the `outputSchema` of every write and destructive
+tool, so a client that validates `structuredContent` keeps working; one that
+read the old output schema to parse a created item must ask `proposal_get`, and
+then `item_get`, once a person has applied it.
 
 A person applies the change at `/admin/proposals` (they need `apply proposals`,
 or it is a proposal they made themselves). Applying runs the tool again as that

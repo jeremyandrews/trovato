@@ -591,7 +591,7 @@ pub async fn reject(
     if let Err(e) = audit::write(state.db(), record).await {
         tracing::error!(error = %e, "failed to record a proposal decision");
     }
-    Ok(find(state.db(), id).await?.ok_or(DecideError::NotFound)?)
+    find(state.db(), id).await?.ok_or(DecideError::NotFound)
 }
 
 /// Reject every open proposal of an Assistant conversation, and say how many.
