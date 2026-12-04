@@ -162,13 +162,22 @@ impl TrovatoMcpServer {
             .into_iter()
             .map(|d| {
                 let input = object_of(d.input_schema);
+                // A write on MCP stores a new proposal on every call, so only a
+                // read keeps the tool's own idempotence.
                 let annotations = ToolAnnotations::new()
                     .read_only(d.effect == Effect::Read)
                     .destructive(d.effect == Effect::Destructive)
-                    .idempotent(d.idempotent);
+                    .idempotent(d.effect == Effect::Read && d.idempotent);
+                // Every write on MCP becomes a proposal, so what a write tool
+                // returns here is the receipt, never the tool's own output.
+                let output = if d.effect == Effect::Read {
+                    d.output_schema
+                } else {
+                    trovato_kernel::tools::proposals::receipt_schema()
+                };
                 Tool::new(d.name, d.description, input)
                     .with_title(d.title)
-                    .with_raw_output_schema(Arc::new(object_of(d.output_schema)))
+                    .with_raw_output_schema(Arc::new(object_of(output)))
                     .with_annotations(annotations)
             })
             .collect())
@@ -198,6 +207,12 @@ impl TrovatoMcpServer {
         .map_err(|e| to_mcp_error(&e))?;
         match invoked {
             Invoked::Output(value) => Ok(CallToolResult::structured(value)),
+            // A proposal, not the tool's output: a person applies it at the
+            // receipt's `review_url`, and `proposal_get` tells how it ended.
+            Invoked::Proposal(receipt) => Ok(CallToolResult::structured(
+                serde_json::to_value(receipt)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+            )),
             Invoked::Description(_) => {
                 Err(McpError::internal_error("internal error".to_string(), None))
             }

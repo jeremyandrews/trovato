@@ -1,6 +1,6 @@
 # Versioning
 
-Trovato has **one version number**. The kernel, the SDK crates, every plugin,
+One version number covers all of Trovato, so a reader who knows the release a site runs knows what everything else is. The kernel, the SDK crates, every plugin,
 every plugin manifest, the plugin API tuple and the Docker tags all carry it,
 and they all move together.
 
@@ -58,13 +58,12 @@ is derived from the crate version rather than written out:
 <!-- version:begin -->
 `0.106.0` gives `(0, 106)`.
 <!-- version:end -->
-`crates/kernel/src/plugin/mod.rs`.
 
 ## Compatibility rule
 
-At plugin install and enable time the kernel enforces:
+When a plugin is installed or enabled, and when a configuration import names it, the kernel enforces:
 
-```
+```text
 Plugin API MAJOR == Kernel API MAJOR
 Plugin API MINOR <= Kernel API MINOR
 ```
@@ -78,10 +77,11 @@ With a kernel at API 0.106:
 | 0.42 | Yes | Same major, older minor: the kernel provides everything it asks for |
 | 0.107 | No | Needs host functions this kernel may not export |
 <!-- version:end -->
-| 1.0 | No | Major version mismatch |
 
-The check runs before any expensive work (WASM compilation, migrations) and
-produces an error naming both versions.
+A plugin built for a different major version is always refused.
+
+The check runs before any file or database change and produces an error naming
+both versions.
 
 This is a compatibility gate, not a provenance check. It answers "does this
 kernel provide everything the plugin declared it needs", and nothing more.
@@ -94,7 +94,7 @@ and does not change before 1.0.
 
 Read that alongside how SemVer treats 0.x versions, because the two do not line
 up. Under the 0.x rules a breaking change is permitted by a MINOR bump, so
-`cargo-semver-checks` in the `SDK Semver Gate` CI job **cannot** fail a break
+`cargo-semver-checks` in the `SDK Semver Gate` CI job cannot fail a break
 that moves one MINOR to the next. Before 1.0 the freeze is therefore policy, held by
 review, not by the tool. At 1.0.0 the tooling and the policy agree again, and a
 break requires a MAJOR bump plus a written justification.
@@ -110,10 +110,10 @@ addition keeps working unchanged. Additions since the last release tag:
 | Since | Addition | Where |
 |---|---|---|
 | v0.105.0 | Queue workers can opt into permanent failure through the existing WIT error string. Plain returns still consume the job. | `trovato_sdk::QueueError`, [worker outcomes](../plugin-queue.md#telling-the-queue-why) |
-| v0.105.0 | `ApiResponse::form` and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
-| v0.105.0 | `ApiRequest::form_values` and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
+| v0.105.0 | The `ApiResponse::form` field and `ApiResponse::with_form`: a `tap_api` page hands the kernel a form to build, draw and check (B83b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#serving-a-form) |
+| v0.105.0 | The `ApiRequest::form_values` field and `ApiRequest::form_value`: the checked values of a submitted plugin form (B83b) | `trovato-sdk` `types.rs` |
 | v0.105.0 | `render::escape_html`, re-exported as `trovato_sdk::escape_html` (B83b) | `trovato-sdk` `render.rs` |
-| v0.105.0 | `ApiResponse::messages`, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
+| v0.105.0 | The `ApiResponse::messages` field, `ApiResponse::with_message`, `StatusMessage` and `MessageLevel`: status messages a `tap_api` answer leaves for the visitor's next page (B85b) | `trovato-sdk` `types.rs`; [plugin-development.md](../plugin-development.md#showing-a-status-message) |
 
 These ship in the version `[workspace.package]` already names (0.106.0), which
 is ahead of the newest tag, so no version was raised for them.
@@ -139,17 +139,11 @@ api_version = "0.106"
 
 If `api_version` is omitted it defaults to the current kernel API.
 
-## Host function lifecycle
+## Removing and deprecating
 
-Host functions and taps follow four states:
-
-1. **experimental** — available but may change without notice
-2. **stable** — committed contract; changes only via deprecation
-3. **deprecated** — still works, logs a warning naming the replacement and the
-   removal version
-4. **removed** — gone in the next MAJOR
-
-Deprecation lasts at least one MINOR before removal.
+The kernel has no deprecation machinery. Before 1.0 nothing in the plugin
+contract is removed. After 1.0 a removal needs a MAJOR bump and a written
+justification.
 
 ## Docker images
 
@@ -164,13 +158,13 @@ While no `vMAJOR.MINOR.*` tag exists, which is the case whenever `main` heads
 for a new minor or major, a nightly is a SemVer prerelease of `MAJOR.MINOR.0`,
 so it sorts below that release whichever is published first:
 
-```
+```text
 version = MAJOR.MINOR.0-nightly.<commits since the previous v* tag>
 ```
 
 Once a `vMAJOR.MINOR.*` tag exists, a nightly is numbered from it:
 
-```
+```text
 version = MAJOR.MINOR.(PATCH + commits since that tag)
 ```
 
@@ -185,9 +179,6 @@ before the tag is pushed. Heading for a new minor avoids it.
 
 ## Support policy
 
-At most two active MAJOR versions:
-
-- **Current major**: bug fixes, security fixes, new features
-- **Previous major**: security fixes (12 months), critical bug fixes (6 months)
-
-Before 1.0 there is one active line and no back-porting.
+Before 1.0 there is one active line. Security fixes land on the current minor
+only and there is no back-porting. The supported-versions table in
+[SECURITY.md](../../SECURITY.md#supported-versions) says which minor that is.

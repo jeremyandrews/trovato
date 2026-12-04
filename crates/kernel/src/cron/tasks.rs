@@ -204,6 +204,12 @@ impl CronTasks {
         crate::tools::audit::prune(&self.pool).await
     }
 
+    /// Expire the open tool proposals past their time (site config
+    /// `tools.proposal_expiry_days`, default 7 days).
+    pub async fn expire_tool_proposals(&self) -> Result<u64> {
+        crate::tools::proposals::expire(&self.pool).await
+    }
+
     /// Cleanup temporary files older than 6 hours.
     ///
     /// Temporary files (status=0) are uploaded but not yet attached

@@ -98,6 +98,69 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### MCP and API token writes now return a proposal a person applies
+
+**Affects** anyone whose agent or script writes through MCP (`item_create`,
+`item_update`, `item_delete`, `stage_publish`, `stage_discard`) or through
+`POST /api/v1/tools/{name}` with an API token. **Check first**: the
+`tool_invocation` report (`/admin/reports/tools`, channel `mcp` or `api`,
+effect `write` or `destructive`) lists what your agents write today.
+
+Before, those calls changed the site at once. Now the invoker applies one write
+policy to every surface. A `read` runs. A `write` or `destructive` call runs at
+once only for a person in a browser session (cookie plus CSRF token), or an API
+token holding the `apply` grant, which arrives with token scopes and which no
+token holds yet. Every other call, always including MCP and the AI Assistant,
+stores a proposal and changes nothing. The JSON API answers `202 Accepted` and
+MCP answers `structuredContent`, both
+`{ "proposal_id", "summary", "effect", "review_url" }`. A client that checked
+for the tool's own output shape sees this one instead. On MCP, `tools/list` now
+advertises that receipt as the `outputSchema` of every write and destructive
+tool, and marks none of them idempotent, since each call stores a new
+proposal, so a client that validates `structuredContent` keeps working; one that
+read the old output schema to parse a created item must ask `proposal_get`, and
+then `item_get`, once a person has applied it.
+
+A person applies the change at `/admin/proposals` (they need `apply proposals`,
+or it is a proposal they made themselves). Applying runs the tool again as that
+person, so they need the tool's own permission and the item must still be
+there. A proposal left alone expires after seven days
+(`tools.proposal_expiry_days` in site config). An agent can ask whether its
+proposal was applied with the read tool `proposal_get`.
+
+`apply proposals` is a new permission, granted to no role by any migration; an
+administrator holds it implicitly. A new nav link, Proposals, appears under
+Reports for holders.
+
+**The Assistant's proposals moved.** `ai_proposal` rows were copied into the new
+`tool_proposal` table by migration `20261225000100`: `discarded` and `failed`
+both become `rejected`, and a failed one keeps its message as the outcome. Open
+proposals get seven days from their creation. `ai_proposal` stays in place for
+this release and nothing writes to it; a later release drops it, which a
+rollback to the previous release can therefore still read. A decision on a
+copied proposal is written to its `ai_proposal` row too, so after a rollback the
+previous release does not offer to apply it again, and a proposal the previous
+release decided during a rolling upgrade is closed here as well.
+
+The Assistant's JSON changed shape in two places: the conversation
+(`GET /api/v1/assistant/{id}`) and the Apply and Discard responses
+(`POST /api/v1/assistant/{id}/proposals/{proposal}/apply` and `.../discard`,
+whose `proposal`). Both now give each proposal in the `tool_proposal` shape
+(`state`, `summary`, `outcome`, `input`, with `rejected` where `discarded`
+was) instead of `status`, `description`, `result`, `arguments`. A client of
+either endpoint reads the new names. An Apply that a plugin refuses leaves
+the proposal open, with the reason as its outcome, instead of ending it as
+`failed`. A high risk Assistant proposal now needs a confirmation to apply,
+as on `/admin/proposals`: the card's checkbox (posted as
+`confirm=<proposal id>`) or `?confirm=1`; without it the Apply answers 400 and
+the proposal stays open. Applying, from the card or the review page, also
+checks again that the person may still use the Assistant scope.
+
+What a requester reads as a proposal's outcome (`proposal_get`, the review
+page) is the ids the write produced or touched, such as `{"id": "..."}`, not
+the tool's output: that output was read with the access of the person who
+applied it. Read the item yourself with `item_get`.
+
 ### URL aliases, redirects and menu links are unique per blog: planned downtime
 
 **Who is affected:** anyone who upgrades by rolling image replacement rather
