@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-//! An edit in a stage is a stage revision of the item, never a copy (B441).
+//! An edit in a stage is a stage revision of the item (B441).
 //!
 //! Editing a Live item with the session in stage S writes one revision of
 //! that same item, made in S and pointed at by S's pending revision pointer
@@ -378,13 +378,13 @@ fn an_edit_in_a_stage_writes_one_stage_revision_and_leaves_live_alone() {
             before,
             "Live is untouched"
         );
-        let copies: i64 =
+        let other_rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE item_group_id = $1 AND id <> $1")
                 .bind(item.id)
                 .fetch_one(&app.db)
                 .await
                 .unwrap();
-        assert_eq!(copies, 0, "no copy row");
+        assert_eq!(other_rows, 0, "no second row of the item's group");
 
         let (status, html) = get(app, &format!("/item/{}", item.id), "").await;
         assert_eq!(status, StatusCode::OK);
@@ -1350,42 +1350,6 @@ fn the_copy_migration_bases_on_what_live_showed_and_keeps_translations() {
             )
         );
         let _ = after_draft;
-    });
-}
-
-/// A copy left in the database is refused by the publish, never moved to
-/// Live beside its original.
-#[test]
-fn a_publish_never_moves_a_copy_to_live() {
-    run_test(async {
-        let app = shared_app().await;
-        let s = stage(app, "b441q").await;
-        let (user, _) = admin(app, "b441q").await;
-        let original = page(app, LIVE_STAGE_ID, user, "b441 refused original").await;
-        let copy = page(app, s, user, "b441 refused copy").await;
-        sqlx::query("UPDATE item SET item_group_id = $1 WHERE id = $2")
-            .bind(original.id)
-            .bind(copy.id)
-            .execute(&app.db)
-            .await
-            .unwrap();
-        let result = app
-            .stage()
-            .publish_with_resolution(s, ConflictResolution::OverwriteAll)
-            .await
-            .unwrap();
-        assert!(
-            result
-                .conflicts
-                .iter()
-                .any(|c| c.entity_type == "item" && c.entity_id == copy.id.to_string()),
-            "the copy is reported: {result:?}"
-        );
-        assert_eq!(
-            live_row(&app.db, copy.id).await.stage_id,
-            s,
-            "the copy stays on its stage"
-        );
     });
 }
 

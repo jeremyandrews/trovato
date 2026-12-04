@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | `theme_default` | per blog | blog owner (allowlist) |
 //! | `theme_settings.<machine name>` | per blog | blog owner (allowlist) |
+//! | `theme_css.<machine name>` | per blog | the kernel only (part (c)) |
 //! | `themes_extra` | per blog | network administrator only |
 //! | `themes_offered` | network only | network administrator |
 //! | `theme_network_default` | network only | network administrator |
@@ -22,6 +23,11 @@
 //! A blog's own keys are read only as that blog's own rows, never the
 //! default tenant's; the network only keys only from the default tenant's
 //! rows.
+//!
+//! A settings save also stores, in the same transaction, the hash of the
+//! stylesheet those settings compile to (`theme_css.<machine name>`, themes
+//! part (c)), and the map carries it, so a page links its blog's sheet
+//! without reading a row.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,8 +35,10 @@ use std::sync::Arc;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::compile::{COMPILER, compile, is_sheet_hash, sheet_hash};
 use super::registry::{ADMIN_THEME_KEY, DEFAULT_THEME_KEY, STOCK, ThemeInfo};
 use super::settings::ThemeSettings;
+use super::sheet::SheetRef;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 
 /// `site_config` key, network only: the themes offered to every blog.
@@ -51,19 +59,34 @@ pub const SETTINGS_PREFIX: &str = "theme_settings.";
 /// `site_config` key prefix, per blog, written by the kernel only (part (c)).
 pub const CSS_PREFIX: &str = "theme_css.";
 
-/// One blog's theme and its settings for that theme.
+/// One blog's theme, its settings for that theme, and the stylesheet they
+/// compile to.
 #[derive(Debug, Clone)]
 pub struct BlogTheme {
     pub theme: String,
     pub settings: Arc<ThemeSettings>,
+    /// The per blog sheet its pages link (`/_theme/{sha256}.css`).
+    pub sheet: SheetRef,
+}
+
+impl BlogTheme {
+    /// `theme` with `settings`, linking the sheet this binary compiles from
+    /// them, with no stored row behind it.
+    pub fn compiled(theme: String, settings: Arc<ThemeSettings>) -> Self {
+        Self {
+            sheet: SheetRef::compiled(&settings),
+            theme,
+            settings,
+        }
+    }
 }
 
 impl Default for BlogTheme {
     fn default() -> Self {
-        Self {
-            theme: STOCK.to_string(),
-            settings: Arc::new(ThemeSettings::kernel_defaults()),
-        }
+        Self::compiled(
+            STOCK.to_string(),
+            Arc::new(ThemeSettings::kernel_defaults()),
+        )
     }
 }
 
@@ -229,10 +252,10 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
     );
     let stock = ThemeInfo::stock();
     let info = |name: &str| loaded(themes, name).unwrap_or(&stock);
-    let fallback = BlogTheme {
-        settings: Arc::new(info(&fallback_name).schema.defaults.clone()),
-        theme: fallback_name.clone(),
-    };
+    let fallback = BlogTheme::compiled(
+        fallback_name.clone(),
+        Arc::new(info(&fallback_name).schema.defaults.clone()),
+    );
     let admin = network(ADMIN_THEME_KEY)
         .and_then(Value::as_str)
         .filter(|name| loaded(themes, name).is_some())
@@ -245,6 +268,7 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
         default: Option<&'a str>,
         extra: Vec<String>,
         settings: HashMap<&'a str, &'a Value>,
+        css: HashMap<&'a str, &'a Value>,
     }
     let mut own: HashMap<Uuid, Own<'_>> = HashMap::new();
     for row in rows {
@@ -256,6 +280,11 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
             own.entry(row.tenant_id)
                 .or_default()
                 .settings
+                .insert(theme, &row.value);
+        } else if let Some(theme) = row.key.strip_prefix(CSS_PREFIX) {
+            own.entry(row.tenant_id)
+                .or_default()
+                .css
                 .insert(theme, &row.value);
         }
     }
@@ -274,18 +303,58 @@ pub fn build_map(themes: &[ThemeInfo], rows: &[ThemeRow]) -> ThemeMap {
                 Some(name) if may_choose(&own.extra, name) => name.to_string(),
                 _ => fallback_name.clone(),
             };
-            let settings = read_settings(
-                tenant,
-                info(&theme),
-                own.settings.get(theme.as_str()).copied(),
+            let saved = own.settings.get(theme.as_str()).copied();
+            let settings = read_settings(tenant, info(&theme), saved);
+            let sheet = blog_sheet(
+                &settings,
+                saved.is_some(),
+                own.css.get(theme.as_str()).copied(),
             );
-            (tenant, BlogTheme { theme, settings })
+            (
+                tenant,
+                BlogTheme {
+                    theme,
+                    settings,
+                    sheet,
+                },
+            )
         })
         .collect();
     ThemeMap {
         admin,
         fallback,
         blogs,
+    }
+}
+
+/// A stored `theme_css.<machine name>` value: the hash, the compiler that
+/// wrote it and the settings revision it was compiled from. `None` when it
+/// is not that shape.
+pub fn stored_sheet(value: &Value) -> Option<(String, u64, i64)> {
+    let sha256 = value.get("sha256")?.as_str()?;
+    let compiler = value.get("compiler")?.as_u64()?;
+    let rev = value.get("settings_rev")?.as_i64()?;
+    is_sheet_hash(sha256).then(|| (sha256.to_string(), compiler, rev))
+}
+
+/// The sheet a blog's pages link: always the hash of this binary's own
+/// compilation of `settings`, so a page never links a hash whose bytes this
+/// binary does not serve as those very bytes (a row another compiler wrote,
+/// or one a config import wrote back beside other settings). The stored row
+/// supplies the settings revision, and is marked to be brought up to date
+/// on first serve when it does not hold this hash from this compiler and the
+/// blog has saved settings. One compile per blog per map rebuild, a few
+/// microseconds each.
+fn blog_sheet(settings: &ThemeSettings, saved: bool, css: Option<&Value>) -> SheetRef {
+    let compiled = SheetRef::compiled(settings);
+    let stored = css.and_then(stored_sheet);
+    let current = stored.as_ref().is_some_and(|(sha256, compiler, _)| {
+        *sha256 == compiled.sha256 && *compiler == u64::from(COMPILER)
+    });
+    SheetRef {
+        settings_rev: stored.map_or(0, |(_, _, rev)| rev),
+        needs_store: saved && !current,
+        ..compiled
     }
 }
 
@@ -301,6 +370,7 @@ pub fn is_theme_key(key: &str) -> bool {
     ]
     .contains(&key)
         || key.starts_with(SETTINGS_PREFIX)
+        || key.starts_with(CSS_PREFIX)
 }
 
 /// Every theme row: the network keys from the default tenant, each blog's
@@ -318,12 +388,14 @@ pub async fn read_rows(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ThemeRow>> {
         "SELECT tenant_id, key, value FROM site_config \
          WHERE (tenant_id = $1 AND key = ANY($2)) \
             OR key = ANY($3) \
-            OR starts_with(key, $4)",
+            OR starts_with(key, $4) \
+            OR starts_with(key, $5)",
     )
     .bind(DEFAULT_TENANT_ID)
     .bind(&network)
     .bind(&blog)
     .bind(SETTINGS_PREFIX)
+    .bind(CSS_PREFIX)
     .fetch_all(pool)
     .await?;
     Ok(rows)
@@ -454,6 +526,9 @@ pub async fn write(
     }
 
     let themes = engine.themes();
+    // For a settings write: the theme and the hash of the sheet the settings
+    // compile to, stored in the same transaction.
+    let mut sheet: Option<(&str, String)> = None;
     let stored = match key {
         DEFAULT_THEME_KEY => {
             let name = string(&value, key)?;
@@ -531,9 +606,10 @@ pub async fn write(
             let theme = loaded(&themes, name)
                 .cloned()
                 .unwrap_or_else(ThemeInfo::stock);
-            ThemeSettings::validate(&theme.schema, &value)
-                .map_err(|e| WriteError::Refused(e.message))?
-                .to_stored()
+            let settings = ThemeSettings::validate(&theme.schema, &value)
+                .map_err(|e| WriteError::Refused(e.message))?;
+            sheet = Some((name, sheet_hash(&compile(&settings))));
+            settings.to_stored()
         }
     };
 
@@ -541,13 +617,107 @@ pub async fn write(
         // Ordered with every reload on this server (see
         // `ThemeEngine::lock_applying`).
         let _applying = engine.lock_applying().await;
-        crate::models::SiteConfig::set_in(pool, key, stored.clone(), tenant).await?;
+        match &sheet {
+            Some((theme, sha256)) => {
+                // The settings and the hash of their sheet, in one
+                // transaction: no server ever reads one without the other.
+                let mut tx = pool.begin().await.map_err(anyhow::Error::from)?;
+                crate::models::SiteConfig::set_in(&mut *tx, key, stored.clone(), tenant).await?;
+                store_saved_sheet(&mut *tx, tenant, theme, sha256).await?;
+                tx.commit().await.map_err(anyhow::Error::from)?;
+            }
+            None => {
+                crate::models::SiteConfig::set_in(pool, key, stored.clone(), tenant).await?;
+            }
+        }
         rebuild_locked(pool, engine).await;
     }
     // One whole kind bump: every server rebuilds its map.
     crate::cache::generation::bump(crate::cache::generation::CacheKind::Themes);
     crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
     Ok(stored)
+}
+
+/// `settings_rev` of a stored `theme_css` row, 0 when it has none: SQL
+/// shared by the save and the recompile, so both read it the same way.
+macro_rules! stored_rev {
+    () => {
+        "(CASE WHEN jsonb_typeof(site_config.value->'settings_rev') = 'number' \
+         THEN (site_config.value->>'settings_rev')::numeric ELSE 0 END)"
+    };
+}
+
+/// Store, with a settings save, the hash of the sheet the saved settings
+/// compile to: `theme_css.<theme>` = `{ "sha256", "compiler", "settings_rev" }`,
+/// the revision one more than the stored one (1 with none). `executor` is
+/// the save's transaction.
+async fn store_saved_sheet<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    tenant: Uuid,
+    theme: &str,
+    sha256: &str,
+) -> anyhow::Result<()> {
+    let key = format!("{CSS_PREFIX}{theme}");
+    sqlx::query(concat!(
+        "INSERT INTO site_config (tenant_id, key, value, updated) \
+         VALUES ($1, $2, jsonb_build_object('sha256', $3::text, 'compiler', $4::bigint, \
+                 'settings_rev', 1), NOW()) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET \
+             value = jsonb_build_object('sha256', $3::text, 'compiler', $4::bigint, \
+                     'settings_rev', ",
+        stored_rev!(),
+        "::bigint + 1), \
+             updated = NOW()"
+    ))
+    .bind(tenant)
+    .bind(&key)
+    .bind(sha256)
+    .bind(i64::from(COMPILER))
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Store a recompile's hash, compiled by compiler `compiler` from the
+/// settings at `settings_rev`, only where the stored row still holds that
+/// revision and no newer compiler wrote it: `WHERE settings_rev =
+/// $compiled_rev AND compiler <= $compiler`. So a recompile never replaces
+/// the hash of a save that landed after it read the settings, and an older
+/// binary never replaces a newer one's. With no row stored (settings saved
+/// before part (c)), inserts one at revision `settings_rev`. Returns whether
+/// the row changed.
+pub async fn store_recompiled(
+    pool: &sqlx::PgPool,
+    tenant: Uuid,
+    theme: &str,
+    sha256: &str,
+    settings_rev: i64,
+    compiler: u32,
+) -> anyhow::Result<bool> {
+    if !is_sheet_hash(sha256) {
+        anyhow::bail!("not a stylesheet hash");
+    }
+    let key = format!("{CSS_PREFIX}{theme}");
+    let done = sqlx::query(concat!(
+        "INSERT INTO site_config (tenant_id, key, value, updated) \
+         VALUES ($1, $2, jsonb_build_object('sha256', $3::text, 'compiler', $4::bigint, \
+                 'settings_rev', $5::bigint), NOW()) \
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated = NOW() \
+         WHERE ",
+        stored_rev!(),
+        " = $5 \
+           AND (CASE WHEN jsonb_typeof(site_config.value->'compiler') = 'number' \
+                THEN (site_config.value->>'compiler')::numeric ELSE 0 END) <= $4 \
+           AND site_config.value IS DISTINCT FROM EXCLUDED.value"
+    ))
+    .bind(tenant)
+    .bind(&key)
+    .bind(sha256)
+    .bind(i64::from(compiler))
+    .bind(settings_rev)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -689,6 +859,81 @@ mod tests {
             "stock",
             "another blog never gets the default tenant's choice"
         );
+    }
+
+    /// The map links this binary's compilation of the settings it holds,
+    /// whatever hash is stored; a stored row that is not that hash from this
+    /// compiler is marked to be stored when the blog has saved settings; a
+    /// malformed row is ignored.
+    #[test]
+    fn the_map_links_only_the_hash_of_the_settings_it_holds() {
+        use super::super::compile::{COMPILER, compile, sheet_hash};
+        let themes = vec![ThemeInfo::stock()];
+        let a = Uuid::now_v7();
+        let stored = "c".repeat(64);
+        let settings = json!({ "v": 1, "values": { "density": "airy" } });
+        let compiled = {
+            let (s, _) = ThemeSettings::read(&ThemeInfo::stock().schema, &settings);
+            sheet_hash(&compile(&s))
+        };
+        let with_css = |css: Value| {
+            build_map(
+                &themes,
+                &[
+                    row(a, "theme_settings.stock", settings.clone()),
+                    row(a, "theme_css.stock", css),
+                ],
+            )
+        };
+        // The row this compiler wrote for these settings: linked, current.
+        let map = with_css(json!({ "sha256": compiled, "compiler": COMPILER, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(sheet.sha256, compiled);
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(!sheet.needs_store);
+
+        // A row at this compiler whose hash is not these settings' (a config
+        // import wrote it back beside other settings): never linked.
+        let map = with_css(json!({ "sha256": stored, "compiler": COMPILER, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(
+            sheet.sha256, compiled,
+            "a hash of other settings is not linked"
+        );
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(sheet.needs_store);
+
+        let map =
+            with_css(json!({ "sha256": stored, "compiler": COMPILER + 1, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(
+            sheet.sha256, compiled,
+            "another compiler's hash is not linked"
+        );
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(sheet.needs_store);
+
+        for bad in [
+            json!({ "sha256": "</style>", "compiler": COMPILER, "settings_rev": 1 }),
+            json!({ "sha256": stored.to_uppercase(), "compiler": COMPILER, "settings_rev": 1 }),
+            json!("x"),
+        ] {
+            let sheet = with_css(bad.clone()).blog(a).sheet.clone();
+            assert_eq!(sheet.sha256, compiled, "{bad}");
+            assert_eq!(sheet.settings_rev, 0, "{bad}");
+        }
+
+        // Settings saved before part (c), no row: compiled, stored on serve.
+        let map = build_map(&themes, &[row(a, "theme_settings.stock", settings.clone())]);
+        assert_eq!(map.blog(a).sheet.sha256, compiled);
+        assert!(map.blog(a).sheet.needs_store);
+        // Nothing saved: the defaults' sheet, nothing to store.
+        let defaults = sheet_hash(&compile(&ThemeSettings::kernel_defaults()));
+        let map = build_map(&themes, &[row(a, DEFAULT_THEME_KEY, json!("stock"))]);
+        assert_eq!(map.blog(a).sheet.sha256, defaults);
+        assert!(!map.blog(a).sheet.needs_store);
+        assert_eq!(map.blog(Uuid::now_v7()).sheet.sha256, defaults);
+        assert!(is_theme_key("theme_css.stock"));
     }
 
     #[test]

@@ -4,10 +4,12 @@
 //! and RenderElement to HTML conversion.
 
 pub mod choice;
+pub mod compile;
 mod engine;
 pub mod registry;
 mod render;
 pub mod settings;
+pub mod sheet;
 mod viewer;
 
 pub use engine::{

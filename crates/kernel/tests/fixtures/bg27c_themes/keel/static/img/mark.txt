@@ -1,0 +1,1 @@
+BG27c fixture: a theme static file theme_asset() versions.

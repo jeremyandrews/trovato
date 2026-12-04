@@ -51,6 +51,7 @@ pub fn is_exempt(path: &str) -> bool {
     };
     under("/user/login")
         || under("/static")
+        || under(crate::routes::theme_sheet::PREFIX)
         || crate::routes::health::is_probe_path(path)
         || under("/cron")
 }
