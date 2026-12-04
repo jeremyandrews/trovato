@@ -190,7 +190,9 @@ pub(crate) async fn served_file_cache_control(
 /// Trovato's own working names are refused too: the startup write check's
 /// `.trovato-write-check-*` and a local write's `.trovato-tmp-*`, which
 /// a crash can leave behind and which have no `file_managed` row, so the
-/// access check would otherwise treat them as unmanaged files anyone may fetch.
+/// access check would otherwise treat them as unmanaged files anyone may fetch;
+/// and an import job's upload, `.trovato-import-*` (`import::job`), a site's
+/// whole content export, private until the job removes it.
 pub(crate) fn is_original_upload_path(path: &str) -> bool {
     !path
         .split('/')
@@ -281,7 +283,9 @@ pub(crate) fn range_not_satisfiable_response(total: u64) -> Response {
 fn is_working_name(c: &str) -> bool {
     // Case-blind, for a case-insensitive local filesystem.
     let c = c.to_ascii_lowercase();
-    c.starts_with(".trovato-write-check-") || c.starts_with(".trovato-tmp-")
+    c.starts_with(".trovato-write-check-")
+        || c.starts_with(".trovato-tmp-")
+        || crate::import::job::is_upload_name(&c)
 }
 
 /// Get file info.

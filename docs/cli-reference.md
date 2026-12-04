@@ -28,7 +28,7 @@ and `trovato <command> --help` print the same, from the binary.
 | `trovato stage list` / `review <stage> [--json] [--overwrite <entity>]... [--cancel-on-conflict]` | List the stages; show what publishing one would change, and the fingerprint to publish it. |
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
-| `trovato import <file> [--dry-run]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates. |
+| `trovato import <file> [--dry-run] [--in-process] [--blog <name>]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks). |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
 
@@ -405,7 +405,7 @@ above.
 ## `trovato import`
 
 ```
-trovato import <file> [--dry-run]
+trovato import <file> [--dry-run] [--in-process] [--blog <machine_name>]
 ```
 
 Imports content from another site, keeping each record's id and its created
@@ -439,9 +439,37 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   asked: the file says what is stored.
 - `--dry-run` checks every record and prints what would change, and writes
   nothing.
+- **Inside the running server.** When a server is serving the site, the
+  command stores the file in the site's file storage as a private upload (no
+  route serves it), queues an import job, and waits: the server runs the
+  import in its own process, with the plugins and templates it already holds,
+  so the import adds only its per record memory to the server instead of a
+  second process's startup floor. The command prints `Handed to the running
+  server as import job <id>; waiting for it.`, the line it has reached every
+  few seconds, then the same result as an import in process, and exits
+  nonzero when a line fails. The upload is removed when the job ends. A server
+  runs one import at a time, and a site one at a time across every server; a
+  further job waits its turn. The command and the server must share the file
+  storage (`FILE_STORAGE`, and `UPLOADS_DIR` for a directory).
+- **No server running.** The command imports in its own process, as before,
+  and prints `No server is running for this site; importing in this process.`
+  first. A server is running when one holds the import workers' advisory lock
+  in the site's database, so a command pointed at another database never
+  hands its file to this site's server.
+- `--in-process` imports in the command's own process even when a server is
+  running (an offline load, a fresh install). The database ends the same
+  either way.
+- `--blog <machine_name>` imports into that blog of a hosted network rather
+  than the network's own site: every row is read and written in that blog
+  only, a record naming another blog's id fails, and `user` records are
+  refused (accounts are the network's, not one blog's).
+- A job whose server stops while it runs is rolled back with that server's
+  connection, marked failed when next seen by any server or waiting command,
+  and never run again by itself; run the command again.
 
 Runs as the operator, like every command on this page; no web route, API or
-plugin host function can choose an id or a date.
+plugin host function can choose an id or a date, and no plugin may read or
+write the job table (`import_job` is a protected table).
 
 ```
 $ trovato import site.ndjson

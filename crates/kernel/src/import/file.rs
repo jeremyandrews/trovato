@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::FileRecord;
-use super::{Outcome, Run, require_id, require_user};
+use super::{Outcome, Run, SiteTable, refuse_other_site, require_id, require_user};
 use crate::file::{FileService, FileStatus, is_not_found};
 
 /// A stored file, as a record would describe it, with the storage URI import
@@ -120,12 +120,16 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 
     let stored: Option<StoredFile> = sqlx::query_as(
         "SELECT uri, owner_id, filename, filemime, filesize, status, created FROM file_managed \
-         WHERE id = $1 FOR UPDATE",
+         WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the file")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::File, r.id).await?;
+    }
     if let Some(stored) = &stored
         && stored.uri != wanted.uri
     {
@@ -171,7 +175,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 
     sqlx::query(
         "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
-         created, changed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+         created, changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)",
     )
     .bind(r.id)
     .bind(wanted.owner_id)
@@ -181,6 +185,7 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
     .bind(wanted.filesize)
     .bind(wanted.status)
     .bind(wanted.created)
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the file")?;
@@ -207,13 +212,16 @@ pub(crate) async fn import_file(run: &mut Run<'_>, r: FileRecord) -> Result<Outc
 /// idempotent.
 pub(crate) async fn delete_file(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the file")?;
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT uri FROM file_managed WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the file")?;
     let Some(uri) = stored else {
+        refuse_other_site(run, SiteTable::File, id).await?;
         return Ok(Outcome::Unchanged);
     };
     FileService::delete_row_in(&mut run.tx, id).await?;

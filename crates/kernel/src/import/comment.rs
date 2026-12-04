@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use uuid::Uuid;
 
 use super::record::CommentRecord;
-use super::{Outcome, Run, require_id, require_order, require_user};
+use super::{Outcome, Run, SiteTable, refuse_other_site, require_id, require_order, require_user};
 use crate::models::Comment;
 use crate::models::comment::{
     CommentStatus, normalize_subject, require_subject_or_body, subject_too_long,
@@ -69,12 +69,16 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     };
     let stored: Option<StoredComment> = sqlx::query_as(
         "SELECT item_id, parent_id, author_id, subject, body, body_format, status, created, \
-         changed FROM comment WHERE id = $1 FOR UPDATE",
+         changed FROM comment WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the comment")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Comment, r.id).await?;
+    }
     if let Some(stored) = &stored {
         if *stored == wanted {
             return Ok(Outcome::Unchanged);
@@ -90,23 +94,28 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         }
     }
 
-    let item: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1")
-        .bind(r.item_id)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up the item")?;
+    let item: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2")
+            .bind(r.item_id)
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the item")?;
     if item.is_none() {
+        refuse_other_site(run, SiteTable::Item, r.item_id).await?;
         anyhow::bail!(
             "item {} does not exist (stored, or on an earlier line)",
             r.item_id
         );
     }
     if let Some(parent) = r.parent_id {
-        let on: Option<Uuid> = sqlx::query_scalar("SELECT item_id FROM comment WHERE id = $1")
-            .bind(parent)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the parent comment")?;
+        let on: Option<Uuid> =
+            sqlx::query_scalar("SELECT item_id FROM comment WHERE id = $1 AND tenant_id = $2")
+                .bind(parent)
+                .bind(run.tenant)
+                .fetch_optional(&mut *run.tx)
+                .await
+                .context("failed to look up the parent comment")?;
         match on {
             None => anyhow::bail!(
                 "parent comment {parent} does not exist (stored, or on an earlier line)"
@@ -139,7 +148,8 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     }
     sqlx::query(
         "INSERT INTO comment (id, item_id, parent_id, author_id, subject, body, body_format, \
-         status, created, changed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         status, created, changed, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(r.id)
     .bind(wanted.item_id)
@@ -151,6 +161,7 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
     .bind(wanted.status)
     .bind(wanted.created)
     .bind(wanted.changed)
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the comment")?;
@@ -165,12 +176,15 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
 /// stored comment is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_comment(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let stored: Option<i32> = sqlx::query_scalar("SELECT 1 FROM comment WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up the comment")?;
+    let stored: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM comment WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the comment")?;
     if stored.is_none() {
+        refuse_other_site(run, SiteTable::Comment, id).await?;
         return Ok(Outcome::Unchanged);
     }
     Comment::delete_in(&mut run.tx, id).await?;

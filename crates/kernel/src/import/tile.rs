@@ -11,7 +11,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::record::TileRecord;
-use super::{Outcome, Run, require_flag, require_id, require_order};
+use super::{Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id, require_order};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::Tile;
 use crate::routes::helpers::is_valid_machine_name;
@@ -120,12 +120,16 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     };
     let stored: Option<StoredTile> = sqlx::query_as(
         "SELECT machine_name, label, region, tile_type, config, visibility, weight, status, \
-         created, changed FROM tile WHERE id = $1 FOR UPDATE",
+         created, changed FROM tile WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
     )
     .bind(r.id)
+    .bind(run.tenant)
     .fetch_optional(&mut *run.tx)
     .await
     .context("failed to look up the tile")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Tile, r.id).await?;
+    }
     if stored.as_ref() == Some(&wanted) {
         return Ok(Outcome::Unchanged);
     }
@@ -169,8 +173,8 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     }
     sqlx::query(
         "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
-         weight, status, plugin, stage_id, created, changed) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'core', $10, $11, $12)",
+         weight, status, plugin, stage_id, created, changed, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'core', $10, $11, $12, $13)",
     )
     .bind(r.id)
     .bind(&wanted.machine_name)
@@ -184,6 +188,7 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     .bind(LIVE_STAGE_ID)
     .bind(wanted.created)
     .bind(wanted.changed)
+    .bind(run.tenant)
     .execute(&mut *run.tx)
     .await
     .context("failed to insert the tile")?;
@@ -196,12 +201,15 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
 /// rerun is idempotent.
 pub(crate) async fn delete_tile(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let stored: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tile WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *run.tx)
-        .await
-        .context("failed to look up the tile")?;
+    let stored: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM tile WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(run.tenant)
+            .fetch_optional(&mut *run.tx)
+            .await
+            .context("failed to look up the tile")?;
     if stored.is_none() {
+        refuse_other_site(run, SiteTable::Tile, id).await?;
         return Ok(Outcome::Unchanged);
     }
     Tile::delete_in(&mut run.tx, id).await?;

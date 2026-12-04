@@ -8,13 +8,16 @@
 //! Choosing a record's id and its dates is a migration power. It lives here
 //! and nowhere else: the statements that write a caller's id and dates are
 //! private to this module's children, no input struct elsewhere gained an id
-//! or a date, and the only way in is the `trovato import` command. No route,
-//! API or plugin host function calls [`import`].
+//! or a date, and the only way in is the `trovato import` command, run in its
+//! own process or handed to the running server as an import job ([`job`]),
+//! which only the command queues: `import_job` is a table no plugin may name.
+//! No route, API or plugin host function calls [`import`].
 
 mod alias;
 mod comment;
 mod file;
 mod item;
+pub mod job;
 mod record;
 mod tile;
 mod user;
@@ -36,7 +39,7 @@ use record::Record;
 
 /// How many records of one type an import created, updated, left alone and
 /// deleted.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     /// Absent before, written now.
     pub created: usize,
@@ -128,6 +131,12 @@ impl std::error::Error for ImportFailed {}
 pub(crate) struct Run<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) tx: Transaction<'static, Postgres>,
+    /// The site every row this run reads by id or writes belongs to: the
+    /// tenant scope's (`tenant_scope::write_tenant`), the default tenant
+    /// outside one. A record naming an id another site holds fails
+    /// ([`refuse_other_site`]), so a job for one blog never reads or writes
+    /// another's rows.
+    pub(crate) tenant: Uuid,
     /// The site's default language, for a record that names none.
     pub(crate) default_language: String,
     /// Every text format: the importer writes as an administrator would.
@@ -179,6 +188,38 @@ pub(crate) enum Outcome {
 /// anything, every cache kind is bumped once, so running servers serve the
 /// imported content on their next request.
 pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Result<ImportReport> {
+    import_from(state, Input::Read(input.lines()), dry_run, None).await
+}
+
+/// The lines an import reads: a file or stdin read in this process, or a
+/// job's upload streamed from the site's file storage, one line at a time
+/// either way.
+pub(crate) enum Input<R> {
+    /// Read here, as `trovato import` in process reads its file.
+    Read(std::io::Lines<R>),
+    /// Streamed from storage, as a server reads a job's upload.
+    Stored(tokio::io::Lines<job::StoredReader>),
+}
+
+impl<R: BufRead> Input<R> {
+    async fn next_line(&mut self) -> Option<std::io::Result<String>> {
+        match self {
+            Self::Read(lines) => lines.next(),
+            Self::Stored(lines) => lines.next_line().await.transpose(),
+        }
+    }
+}
+
+/// [`import`], from either kind of [`Input`], and inside a server's job when
+/// `job` is given: its progress is counted there, and the job is marked
+/// succeeded in the import's own transaction, so the two commit together
+/// (`job::JobRun::confirm_in`).
+pub(crate) async fn import_from<R: BufRead>(
+    state: &AppState,
+    mut input: Input<R>,
+    dry_run: bool,
+    job: Option<&job::JobRun>,
+) -> Result<ImportReport> {
     let default_language = crate::models::Language::get_default(state.db())
         .await?
         .map(|l| l.id)
@@ -193,6 +234,7 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             .context("failed to start the import")?,
         default_language,
         formats: crate::content::submission::permitted_text_formats(&operator),
+        tenant: crate::tenant_scope::write_tenant(),
         security_events: Vec::new(),
         role_grants: Vec::new(),
         touched: HashSet::new(),
@@ -205,8 +247,9 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         ..ImportReport::default()
     };
 
-    for (index, line) in input.lines().enumerate() {
-        let number = index + 1;
+    let mut number = 0;
+    while let Some(line) = input.next_line().await {
+        number += 1;
         let fail = |message: String| ImportFailed {
             line: number,
             message,
@@ -244,6 +287,9 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
             .await
             .map_err(|e| fail(format!("{e:#}")))?;
         report.records += 1;
+        if let Some(job) = job {
+            job.progress(number);
+        }
         let counts = report.counts.entry(bucket).or_default();
         match outcome {
             Outcome::Created => counts.created += 1,
@@ -279,6 +325,12 @@ pub async fn import(state: &AppState, input: impl BufRead, dry_run: bool) -> Res
         .await
         .context("failed to record an imported role grant")?;
         grants.push((user_id, role_id, name));
+    }
+    // A server's job is marked succeeded in this same transaction: if it is
+    // no longer this server's to finish (seen as orphaned, and failed, while
+    // this run was stalled), nothing commits.
+    if let Some(job) = job {
+        job.confirm_in(&mut run.tx, &report).await?;
     }
     run.tx
         .commit()
@@ -456,6 +508,42 @@ pub(crate) async fn require_user(run: &mut Run<'_>, id: Uuid, what: &str) -> Res
         .context("failed to look up a user")?;
     if found.is_none() {
         anyhow::bail!("{what} {id} is not a user (stored, or on an earlier line)");
+    }
+    Ok(())
+}
+
+/// A per site table whose rows a record names by id.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SiteTable {
+    Item,
+    Revision,
+    Comment,
+    Tile,
+    File,
+}
+
+/// Refuse `id` when another site holds it in `table`: a record names only
+/// its own site's rows. Called where the run's own, tenant filtered lookup
+/// found nothing, so an id stored nowhere passes, and the insert that follows
+/// is the run's to make.
+pub(crate) async fn refuse_other_site(run: &mut Run<'_>, table: SiteTable, id: Uuid) -> Result<()> {
+    let (sql, what) = match table {
+        SiteTable::Item => ("SELECT tenant_id FROM item WHERE id = $1", "item"),
+        SiteTable::Revision => (
+            "SELECT tenant_id FROM item_revision WHERE id = $1",
+            "revision",
+        ),
+        SiteTable::Comment => ("SELECT tenant_id FROM comment WHERE id = $1", "comment"),
+        SiteTable::Tile => ("SELECT tenant_id FROM tile WHERE id = $1", "tile"),
+        SiteTable::File => ("SELECT tenant_id FROM file_managed WHERE id = $1", "file"),
+    };
+    let holder: Option<Uuid> = sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_optional(&mut *run.tx)
+        .await
+        .with_context(|| format!("failed to look up the {what}"))?;
+    if holder.is_some_and(|holder| holder != run.tenant) {
+        anyhow::bail!("{what} {id} belongs to another site, and an import writes only its own");
     }
     Ok(())
 }

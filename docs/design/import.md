@@ -20,7 +20,10 @@ power. No form, route, JSON API or plugin host function offers it, and this
 design adds it to none of them:
 
 - The importer is a module of the kernel crate (`crates/kernel/src/import/`),
-  reached only from `trovato import` in `main.rs`. Its write statements are
+  reached only from `trovato import` in `main.rs`: in the command's own
+  process, or in the running server through an import job the command queues
+  ("Imports run inside the server", below), which no route, API or plugin can
+  queue (`import_job` is a protected table). Its write statements are
   private to that module. No `CreateItem`, `UpdateItem`, `CreateComment` or
   other input struct gains an `id` or a date field, so no existing caller can
   set one by accident or by being asked to.
@@ -447,11 +450,176 @@ command: a file of half a million records adds about 25 MiB of ids, and a
 few million records approach the startup floor itself. Accounts add their
 security events on top (above). These are the import process's own numbers:
 a container that runs an import beside a server needs room for both floors
-and for the server's own working set, which was not measured here.
+and for the server's own working set, which was not measured here. Since
+B458 the import runs inside the server instead (below), and pays no second
+floor.
 
 The import's speed is another matter: a comment insert does more work as the
 transaction grows, and the 50,000 record file took eleven minutes against
 fifteen seconds for the 5,000 record one.
+
+## Imports run inside the server
+
+B451 showed the import needs no memory beyond any `trovato` process's startup
+floor. The trouble was that a site importing while it served paid that floor
+twice: once for the server, and once more for a `trovato import` process
+beside it in the same container. Since B458 the import runs inside the server
+that is already serving the site, and adds only its per record memory to it.
+
+### The floor, broken down
+
+Measured on 2026-12-04 (B458) on macOS, release build, with the site's nine
+default plugins enabled, using `footprint`, `vmmap --summary` and `heap` on
+the live process. An idle server after two page requests, and a
+`trovato import - --dry-run` process waiting on its first line:
+
+| | Server, idle | Import, before its first line |
+|---|---|---|
+| Resident set (`ps`) | 116.6 to 118.9 MiB | 111.2 MiB |
+| Heap pages, dirty (`Malloc Small`) | 72 MB | 70 MB |
+| of which live allocations (`heap`) | 19.5 MB in 109,265 blocks | 17.5 MB in 84,472 blocks |
+| of which freed but kept by the allocator | about 50 MB | about 53 MB (77% of the heap zone) |
+| Binary text, clean and file backed (`__TEXT`) | 29 MB | 23 MB |
+| Thread stacks | 5.5 MB (69 threads on a 32 core machine) | 4.9 MB |
+| Compiled WebAssembly code and other anonymous mappings (`Untagged`) | 1.4 MB | 1.4 MB |
+| Everything else (`__DATA*`, allocator metadata, page tables) | about 7 MB | about 7 MB |
+| `phys_footprint` (dirty memory) | 86 MB | 83 MB |
+
+A process holds one `wasmtime` engine (`plugin::runtime::create_engine`; the
+other `Engine::new` calls under `host/` are in tests) and one compiled module
+per enabled plugin, nine here. Their code is about 1.4 MB. The pooling
+allocator's reservation is address space, not memory (`Guard`, 385 GB
+virtual, nothing resident). So the floor is, in order: heap the startup freed
+and the allocator kept (plugin compilation and template parsing are the big
+transient users), the live heap of the registries and parsed templates, the
+binary's text, and thread stacks. None of it is the import's, and an import
+job inside the server reuses all of it: `import()` takes the server's
+`AppState`, so no plugin is compiled and no template parsed a second time.
+
+On this machine on this day an empty `--dry-run` in process peaked at 108.8
+MiB and the 5,006 record dry run at 109.1 MiB (`time -l`), lower than the
+162.5 and 166.6 MiB B451 recorded above; the difference was not chased.
+
+### The job
+
+`trovato import <file>` asks the database whether a server is serving the
+site: every server's import worker holds a shared advisory lock
+(`import::job::PRESENCE_LOCK`) on its listening connection for as long as it
+runs, so the answer comes from the site's own database, goes away with a
+crashed server's connection, and a command pointed at another database never
+sees this site's servers. With a server there, the command:
+
+1. stores the file through the site's file storage (`FILE_STORAGE`, a
+   directory or S3) under a working name, `.trovato-import-<job>.ndjson`, that
+   the file routes refuse, so no route serves it;
+2. queues a row in `import_job` (tenant, file, dry run flag, state, progress,
+   report, error and its line, timestamps, the server that claimed it) and
+   sends a Postgres `NOTIFY`;
+3. waits, printing the line the job has reached every few seconds, then the
+   same result lines as an import in process, and exits nonzero when the job
+   failed, with the failing line as before.
+
+The server's worker wakes on the `NOTIFY` (or every 30 seconds without one),
+claims the oldest queued job, streams the upload from storage line by line
+into the same `import()` (`Input::Stored`), inside the job's tenant scope, and
+removes the upload when the job ends, whether it succeeded or failed. The
+guarantees are the ones above, unchanged: one transaction, nothing written
+when any line fails, `--dry-run` writes nothing, the delete after create
+checks refuse, the file format is the same.
+
+**One per process, one per tenant.** A server's worker runs one job at a
+time, so a server process never holds two imports. A tenant has at most one
+running import across every server: the claim skips a tenant with a running
+job, and a unique index on a running job's tenant
+(`import_job_one_running_per_tenant`) refuses the second when two servers
+claim at the same moment. A further job waits, queued. These are fixed rules,
+not settings.
+
+**The job commits with the import.** The job is marked succeeded inside the
+import's own transaction, just before it commits, and only while it is still
+running and still claimed by this server. A running job's server renews a
+heartbeat every five seconds. A job whose heartbeat is a minute old belongs to
+a server that stopped: its transaction ended with its connection, so nothing
+was written, and whichever server or waiting command looks next marks it
+failed and removes its upload. It is never queued again; the operator runs the
+command again. A server that only stalled for a minute and then reaches its
+commit finds the job no longer its own, and rolls back.
+
+**The fallback.** With no server running, the command imports in its own
+process exactly as before and prints `No server is running for this site;
+importing in this process.` first. `--in-process` forces that path (an offline
+load, a fresh install). A job no server claims within 30 seconds while no
+server is present is withdrawn and imported in process. Whichever path ran,
+the database ends the same (`import_job_test.rs` compares the rows).
+
+**Tenants.** A job carries its tenant (`--blog <machine_name>`, the network's
+own site otherwise) and runs in that tenant's scope. Since B458 the importer
+reads and writes only the run's site: an `item`, `revision`, `comment`,
+`tile` or `file` record naming an id another blog holds fails with "belongs to
+another site", new rows are stored with the run's tenant, and `user` records
+are refused in a run for one blog, since accounts are the network's
+(`tenant_isolation_test.rs`). `import_job` is a protected table no plugin may
+name and no gather may read: a row in it is an import the server runs as the
+operator, with the power to choose ids and dates.
+
+### Before and after
+
+The same release binary, the 50,005 record file (5,880 items, 29,400
+comments; 52 MB) imported for real through a running server, sampled every
+second with `ps`:
+
+| | Resident set |
+|---|---|
+| Server, idle | 116.6 MiB |
+| Server, peak during the job | 124.8 MiB (+8.2 MiB) |
+| Server's dirty peak (`phys_footprint_peak`) | 84 MB, its startup peak, unchanged |
+| The waiting `trovato import` process, peak | 71.0 MiB, while it reads and uploads the 52 MB file; for the 5,006 record file, 26.0 MiB |
+
+Next to B451's numbers above: an import in its own process peaked at 160 to
+167 MiB, all of it a second floor, on top of the server. As a job, the same
+50,005 records cost the server 8.2 MiB, the id set and the allocator's
+working room, and the server stays at 124.8 MiB afterward (the allocator keeps
+what it used). The job took 14 minutes, with a full build running on the same
+machine; the import's speed did not change and is not this section's subject.
+
+### Why this is the multi tenant answer
+
+A hosted network serves many blogs from a few server processes. If each blog's
+import were a process of its own, every import would pay the whole floor, and
+a container sized for its server would fail the first large import; sizing
+every container for two floors wastes the second one all the time it is not
+importing. Inside the server, the floor is paid once per server process, no
+matter how many blogs import, and the per tenant rule keeps two imports of one
+blog from contending while imports of different blogs run on different
+servers. A site the size of KernelTrap (about 3,600 items and 15,000 comments,
+roughly half the measured file) adds a few MiB to a server of about 117 MiB,
+well inside a 320 MiB container.
+
+### Floor reductions found, not made here
+
+Each is a follow up; none is part of B458.
+
+- **Give freed heap back after startup.** About 50 MB of the floor is heap the
+  startup freed and the allocator kept. Calling `malloc_zone_pressure_relief`
+  (macOS) or `malloc_trim(0)` (glibc) once the plugins are compiled and the
+  templates parsed should return most of it: expected saving 30 to 50 MB per
+  process. Using `jemalloc` or `mimalloc` with decay would do the same and is a
+  new dependency.
+- **Compile plugins one at a time, or cache their compiled code.** Plugins are
+  compiled in parallel (`spawn_blocking` per plugin), so the startup's heap
+  peak holds several Cranelift compilations at once. Compiling sequentially
+  lowers that peak (and so what the allocator keeps); caching each module's
+  compiled code on disk (`Module::serialize`, then `deserialize_file`, which
+  maps the code) removes the compilation from every start after the first.
+  Expected saving: most of the 50 MB above, and seconds of startup.
+- **Size the runtime to the container.** The Studio runs 69 threads (one
+  worker per core plus blocking threads); in a container limited to one or
+  two cores Tokio starts fewer, so the 5.5 MB of stacks is mostly a large
+  machine's cost. Setting the worker count from the container's CPU limit is
+  worth a few MB at most.
+- **Stream the upload.** The waiting command reads the whole file before it
+  stores it (`FileStorage::write` takes the bytes), 71 MiB for a 52 MB file,
+  briefly. A streaming write would hold one buffer.
 
 ## What the import does not do, on purpose
 
