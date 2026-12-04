@@ -6,9 +6,9 @@
 //! deletion records, the items it deletes and the Live aliases and menu links
 //! those deletions remove) and holds a `FOR KEY SHARE` lock on every Live
 //! item a staged alias or menu link points at, so none of them can be deleted
-//! between the plan and the commit, and a `FOR SHARE` lock on the Live copy of
-//! every staged item and on every Live item the stage has a pending revision
-//! of (B441), so none can be edited in that time either. The stage's pending
+//! between the plan and the commit, and a `FOR SHARE` lock on every Live item
+//! the stage has a pending revision of (B441), so none can be edited in that
+//! time either. The stage's pending
 //! revision pointers (`stage_item_revision`) are locked `FOR UPDATE`.
 //! Conflict detection reads without locks.
 
@@ -235,8 +235,6 @@ async fn load_live(
         .chain(snapshot.menu_links.iter().map(|l| l.path.as_str()))
         .filter_map(item_of_path)
         .collect();
-    let groups: Vec<Uuid> = snapshot.items.iter().map(|i| i.group).collect();
-    let staged: Vec<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
 
     // Deleted items are locked for the delete; on any stage, as the delete
     // is by id, but only those on the target are Live items.
@@ -262,26 +260,11 @@ async fn load_live(
         .await
         .context("failed to load the referenced items")?,
     );
-    // Live copies of the staged items, for the live modified check. Locked
-    // against an edit until the publish commits, so a Live edit cannot land
-    // between the plan (and a reviewed publish's fingerprint) and the commit
-    // unseen: one in flight is waited for and then read.
-    rows.extend(
-        sqlx::query(AssertSqlSafe(format!(
-            "SELECT id, item_group_id, changed, title, stage_id FROM item \
-             WHERE item_group_id = ANY($1) AND stage_id = $2 AND id <> ALL($3) ORDER BY id{}",
-            for_share(lock)
-        )))
-        .bind(&groups)
-        .bind(target)
-        .bind(&staged)
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to load the Live copies of staged items")?,
-    );
     // Live items the stage has pending revisions of: their current revision
     // decides the live modified check, and they are locked against an edit
-    // until the publish commits, as the Live copies above are.
+    // until the publish commits, so a Live edit cannot land between the plan
+    // (and a reviewed publish's fingerprint) and the commit unseen: one in
+    // flight is waited for and then read.
     let revised: Vec<Uuid> = snapshot.revisions.iter().map(|r| r.item).collect();
     let current_rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT id, item_group_id, changed, title, stage_id, current_revision_id FROM item \
@@ -411,10 +394,7 @@ async fn load_other_stages(
     groups.extend(snapshot.revisions.iter().map(|r| r.group));
 
     let rows = sqlx::query(
-        "SELECT DISTINCT stage_id, item_group_id FROM item \
-         WHERE item_group_id = ANY($1) AND stage_id <> ALL($2) \
-         UNION \
-         SELECT DISTINCT p.stage_id, i.item_group_id FROM stage_item_revision p \
+        "SELECT DISTINCT p.stage_id, i.item_group_id FROM stage_item_revision p \
          JOIN item i ON i.id = p.item_id \
          WHERE i.item_group_id = ANY($1) AND p.stage_id <> ALL($2) \
          UNION \

@@ -413,6 +413,46 @@ fn a_record_that_fails_validation_writes_nothing() {
     });
 }
 
+/// A new item whose id names another stored item's logical item
+/// (`item_group_id`) is refused and writes nothing: the two rows would be one
+/// logical item, and a stage publish could put both on Live. Config import
+/// gave items groups other than their ids before, and those are still stored.
+#[test]
+fn a_new_item_whose_id_names_another_items_group_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let writer = author(app, "b441d_group").await;
+        let (stored, its_group) = (Uuid::now_v7(), Uuid::now_v7());
+        forget_items(app, vec![stored, its_group]);
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
+             promote, sticky, stage_id, language, item_group_id) \
+             VALUES ($1, 'page', 'B441d earlier', $2, 1, '{}', $3, $3, 0, 0, $4, 'en', $5)",
+        )
+        .bind(stored)
+        .bind(writer)
+        .bind(Y2014)
+        .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+        .bind(its_group)
+        .execute(&app.db)
+        .await
+        .expect("seed an item with a group other than its id");
+
+        let error = run(
+            app,
+            &[item_line(its_group, writer, "B441d joiner", Y2015)],
+            false,
+        )
+        .await
+        .expect_err("refused");
+        let failed = error
+            .downcast_ref::<ImportFailed>()
+            .expect("an ImportFailed");
+        assert!(failed.message.contains("logical item"), "{failed}");
+        assert!(dates_of(app, its_group).await.is_none(), "nothing written");
+    });
+}
+
 #[test]
 fn a_stored_revision_is_never_rewritten_and_never_newer_than_the_item() {
     run_test(async {

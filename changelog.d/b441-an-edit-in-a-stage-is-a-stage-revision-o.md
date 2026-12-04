@@ -34,8 +34,7 @@ references with them, keeping its translations aside in
 converted. A migration before it sets aside the copies it must not convert:
 a copy its own stage deletes is removed rather than made a pending revision,
 and a copy of another tenant's item (only imported data holds one) stays its
-own item. A stage that still holds a copy, or two staged rows of one item,
-publishes nothing until the copy is discarded (`staged_copy`).
+own item.
 
 In a stage, an edit of a Live item cannot change its Live menu link or comment
 settings, and one that would change its promotion, sticky placement, author or

@@ -20,16 +20,14 @@
 //!
 //! The plan reports, before any write:
 //! - **Cross-stage conflicts**: another stage has the same config entity, the
-//!   same alias path and language, or a copy (or deletion) of the same logical
-//!   item (`item_group_id`).
-//! - **Live-modified conflicts**: the Live config revision, or the Live copy of
-//!   an item, changed after the stage's version was made (or after the stage
-//!   recorded its deletion).
+//!   same alias path and language, or a pending revision (or deletion) of the
+//!   same logical item (`item_group_id`).
+//! - **Live-modified conflicts**: the Live config revision changed after the
+//!   stage's version was made, a Live item's current revision is no longer
+//!   the one the stage's pending revision started from, or a Live item changed
+//!   after the stage recorded its deletion.
 //! - **Missing targets**: a staged alias or menu link whose item will not be
 //!   on Live; it stays on the stage whatever the resolution.
-//! - **Staged copies**: a staged item that copies a Live item, which a stage
-//!   no longer makes (B441: a change to a Live item is a pending revision of
-//!   it, published by `PublishRevision`); it is never published.
 //!
 //! The publisher resolves them with Skip (the entity and what depends on it
 //! stay where they are), Overwrite (publish it; the last publish wins) or
@@ -113,17 +111,6 @@ pub enum ConflictType {
         /// The path it points at.
         target: String,
     },
-    /// A staged item that is a copy (a second row of its `item_group_id`):
-    /// of a Live item, the representation stages used before B441, or of
-    /// another of the stage's items. A change to an existing item is a
-    /// pending revision of it now, so a snapshot holding a copy is malformed
-    /// and its publish is refused whole, whatever the resolution; the B441
-    /// migration (`stage_retire_item_copies`) converts a copy of a Live item.
-    StagedCopy {
-        /// The item it copies: the Live row, or the logical item it shares
-        /// with another staged item.
-        live_item: Uuid,
-    },
 }
 
 impl std::fmt::Display for ConflictType {
@@ -146,12 +133,6 @@ impl std::fmt::Display for ConflictType {
                 write!(
                     f,
                     "points at {target}, which will not be on live; held on the stage"
-                )
-            }
-            ConflictType::StagedCopy { live_item } => {
-                write!(
-                    f,
-                    "a copy of live item {live_item}; a stage change to a live item is a revision of it, so the copy is held on the stage"
                 )
             }
         }

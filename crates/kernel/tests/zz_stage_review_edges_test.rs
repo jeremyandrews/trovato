@@ -98,7 +98,6 @@ async fn insert_item(
     stage: Uuid,
     author: Uuid,
     title: &str,
-    group: Option<Uuid>,
     at: i64,
     revised: bool,
 ) -> Uuid {
@@ -113,7 +112,7 @@ async fn insert_item(
     .bind(author)
     .bind(at)
     .bind(stage)
-    .bind(group.unwrap_or(id))
+    .bind(id)
     .execute(pool)
     .await
     .expect("create item");
@@ -308,7 +307,6 @@ async fn staged_revision(pool: &PgPool, prefix: &str) -> Pending {
         LIVE_STAGE_ID,
         author,
         "B429 edge live",
-        None,
         now - 1000,
         true,
     )
@@ -339,9 +337,9 @@ async fn staged_revision(pool: &PgPool, prefix: &str) -> Pending {
 // Publish what was reviewed
 // =============================================================================
 
-/// A Live edit of a staged item's Live copy that is in flight when the
-/// publish checks its fingerprint holds the publish until it commits, and
-/// the publish then sees it: refused as stale, nothing moved.
+/// A Live edit of an item the stage has a pending revision of, in flight
+/// when the publish checks its fingerprint, holds the publish until it
+/// commits, and the publish then sees it: refused as stale, nothing moved.
 #[test]
 fn a_live_edit_in_flight_during_a_publish_makes_it_stale() {
     run_test(async {
@@ -421,7 +419,7 @@ fn a_staged_menu_link_edited_after_the_review_makes_it_stale() {
         let stage = create_stage(&app.db, "b429link").await;
         let (author, _) = create_user(&app.db, "b429link").await;
         let now = chrono::Utc::now().timestamp();
-        let item = insert_item(&app.db, stage, author, "B429 edge new", None, now, true).await;
+        let item = insert_item(&app.db, stage, author, "B429 edge new", now, true).await;
         let link = insert_link(&app.db, stage, &format!("/item/{item}"), None).await;
 
         let review = app
@@ -461,16 +459,7 @@ fn a_publish_with_resolution_writes_a_publish_record() {
         let stage = create_stage(&app.db, "b429rec").await;
         let (author, _) = create_user(&app.db, "b429rec").await;
         let now = chrono::Utc::now().timestamp();
-        let item = insert_item(
-            &app.db,
-            stage,
-            author,
-            "B429 edge recorded",
-            None,
-            now,
-            true,
-        )
-        .await;
+        let item = insert_item(&app.db, stage, author, "B429 edge recorded", now, true).await;
 
         let result = app
             .stage()
@@ -509,7 +498,6 @@ fn a_failed_publish_does_not_tell_the_database_error() {
             LIVE_STAGE_ID,
             author,
             "B429 edge aliased",
-            None,
             1000,
             true,
         )
@@ -588,7 +576,6 @@ fn a_live_edit_without_a_revision_names_nobody() {
             LIVE_STAGE_ID,
             author,
             "B429 edge unrevised",
-            None,
             now - 1000,
             true,
         )
@@ -643,7 +630,6 @@ fn a_stage_with_only_an_alias_or_a_menu_link_has_changes() {
             LIVE_STAGE_ID,
             author,
             "B429 edge target",
-            None,
             1000,
             true,
         )
