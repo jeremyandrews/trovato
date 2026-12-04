@@ -56,7 +56,7 @@ Each fact in the brief was checked against `99f7a68`:
      the outermost box of the kernel ("Profiler ◄── Gander Middleware").
    - `docs/design/Architecture.md`: "Observability: Gander profiling
      middleware, Prometheus metrics, health check".
-   - `docs/design/Overview.md`, `Phases.md` and `Design-Project-Meta.md` list
+   - `docs/design/Overview.md` (since merged into `Design-Overview.md`), `Phases.md` and `Design-Project-Meta.md` list
      "Gander profiling middleware" as Phase 1 scope (marked complete, though
      nothing was built), and `ai-integration.md` asks for "Gander integration
      for profiling" of AI requests (latency, model, plugin).
