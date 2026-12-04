@@ -281,6 +281,7 @@ trovato-kernel::search_expansion_cache_test 3.8
 trovato-kernel::search_index_gates_test 21.8
 trovato-kernel::search_index_writers_test 7.4
 trovato-kernel::search_link_list_test 3.4
+trovato-kernel::search_filter_test 5.0
 trovato-kernel::search_pager_test 4.2
 trovato-kernel::search_query_test 12.5
 trovato-kernel::search_report_test 4.2

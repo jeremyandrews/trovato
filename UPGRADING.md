@@ -98,6 +98,29 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### Search takes `type` and `sort`; plugins get `search-items`
+
+`/search` and `GET /api/v1/search` now read `type` (repeat it or give a comma
+list) and `sort` (`relevance`, `newest`, `oldest`, `title`). Existing `q` and
+paging URLs behave as before. Nothing to migrate.
+
+- **Sites with a custom `search.html`.** The kernel template now renders a
+  filter form after the search box and builds its pager links from
+  `pager_query`. A site template that is not updated keeps working, but shows no
+  controls and its pager links drop `type` and `sort`. To offer them, render the
+  new context values: `type_options` (`name`, `label`, `checked`),
+  `sort_options` (`value`, `label`, `selected`), `filters_active`, `limit_param`
+  (the page size when it is not the default, kept as a hidden field) and
+  `pager_query` (every pair of the request except `page`; print it as
+  `/search?{{ pager_query }}&page={{ next_page }}`). Copy the form from the
+  kernel's `templates/search.html`; it is a GET form with a fieldset and
+  legend, labelled controls and no script.
+- **Plugin authors.** The new `search-items` call (`trovato_sdk::host::search_items`,
+  `item-api` interface) runs the site search as the acting user with the access
+  rules of `/search`, restricted by content type or by a list of item ids (at
+  most 10,000; more is `ERR_ITEM_SEARCH_IDS_TOO_MANY`, -66). It is additive: a
+  plugin that does not use it is unaffected.
+
 ### MCP tools come from the kernel's tool registry: new names, strict input, structured results
 
 The ten content MCP tools are now registered kernel tools, run by the kernel's invoker,

@@ -53,6 +53,14 @@ interface item-api {
     /// each row's URL; this stays for loading full items.
     query-items: func(query-json: string) -> result<string, string>;
 
+    /// Search the site as the user the plugin acts for, with the access
+    /// checks `/search` applies. `query-json` is `{query, types, item_ids (at
+    /// most 10,000, else -66), sort (relevance, newest, oldest, title),
+    /// offset, limit (at most 50)}`; returns `{items: [{id, type, title,
+    /// excerpt (HTML)}], total}`, the total counted after access filtering.
+    /// Added by B257.
+    search-items: func(query-json: string) -> result<string, string>;
+
     /// The translations of up to 100 items (`item-ids-json`, a JSON array of
     /// ids) the user may view, as a JSON array of `{item_id, language, title,
     /// fields, created, changed}`, by item in the order asked and then by

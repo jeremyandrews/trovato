@@ -123,7 +123,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `crypto-api`: `constant-time-eq`, `hmac-sha256`, `random-bytes`, `sha256`, `sign-jwt-es256`
   - `db`: `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `update`, `upsert`
   - `http`: `http-close`, `http-open`, `http-read`, `request`
-  - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`
+  - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`, `search-items`
   - `logging`: `log`
   - `mail`: `send-to-site-contacts`, `send-to-user`
   - `plugin-api`: `invoke`, `plugin-exists`
@@ -144,7 +144,7 @@ UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
   - `ERR_HTTP_REQUEST_FAILED = -30`, `ERR_HTTP_TIMEOUT = -31`, `ERR_HTTP_INVALID_URL = -32`, `ERR_HTTP_RESPONSE_TOO_LARGE = -33`, `ERR_QUEUE_INVALID_PAYLOAD = -34`, `ERR_QUEUE_INVALID_OPTS = -35`, `ERR_QUEUE_INSERT_FAILED = -36`, `ERR_HTTP_HANDLE_INVALID = -37`, `ERR_HTTP_STREAM_READ_FAILED = -38`, `ERR_HTTP_TRANSFER_BUDGET = -39`
   - `ERR_HTTP_TOO_MANY_HANDLES = -40`, `ERR_AI_OPERATION_UNSUPPORTED = -41`
   - `ERR_MAIL_NOT_CONFIGURED = -50`, `ERR_MAIL_NO_RECIPIENT = -51`, `ERR_MAIL_INVALID_REQUEST = -52`, `ERR_MAIL_ATTACHMENT_TOO_LARGE = -53`, `ERR_MAIL_SEND_FAILED = -54`, `ERR_MAIL_RATE_LIMITED = -55`, `ERR_MAIL_USERS_DENIED = -56`, `ERR_MAIL_RECIPIENT_UNAVAILABLE = -57`, `ERR_MAIL_OPTED_OUT = -58`
-  - `ERR_ITEM_ACCESS_DENIED = -60`, `ERR_ITEM_BACKGROUND_DENIED = -61`, `ERR_ITEM_NOT_FOUND = -62`, `ERR_ITEM_WRITE_DEPTH = -63`, `ERR_ITEM_SERVICE_UNAVAILABLE = -64`, `ERR_ITEM_INVALID_FIELDS = -65`
+  - `ERR_ITEM_ACCESS_DENIED = -60`, `ERR_ITEM_BACKGROUND_DENIED = -61`, `ERR_ITEM_NOT_FOUND = -62`, `ERR_ITEM_WRITE_DEPTH = -63`, `ERR_ITEM_SERVICE_UNAVAILABLE = -64`, `ERR_ITEM_INVALID_FIELDS = -65`, `ERR_ITEM_SEARCH_IDS_TOO_MANY = -66`
   - `ERR_TEXT_FORMAT_NOT_PERMITTED = -70`, `ERR_TEXT_FORMAT_UNKNOWN = -71`, `ERR_TEXT_FORMAT_TOO_LARGE = -72`, `ERR_USER_DIRECTORY_DENIED = -73`, `ERR_USER_IDS_INVALID = -74`, `ERR_USER_IDS_TOO_MANY = -75`, `ERR_USER_NAME_INVALID = -76`, `ERR_USER_NAME_PREFIX_INVALID = -77`
   - `ERR_QUERY_INVALID = -80`, `ERR_QUERY_BOUND = -81`, `ERR_DB_BATCH_TOO_LARGE = -82`, `ERR_CRYPTO_KEY_UNMAPPED = -83`, `ERR_CRYPTO_KEY_INVALID = -84`, `ERR_CRYPTO_JWT_INVALID_JSON = -85`, `ERR_CRYPTO_JWT_ALG_OVERRIDE = -86`
   - `ERR_VOCABULARY_OWNER_UNDECLARED = -90`, `ERR_VOCABULARY_INVALID = -91`, `ERR_VOCABULARY_EXISTS = -92`, `ERR_TIMER_INVALID = -95`, `ERR_TIMER_PAYLOAD_TOO_LARGE = -96`, `ERR_TIMER_REPEAT_TOO_SHORT = -97`, `ERR_TIMER_LIMIT = -98`

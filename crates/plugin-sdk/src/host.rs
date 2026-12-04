@@ -261,6 +261,9 @@ unsafe extern "C" {
 
     #[link_name = "query-items"]
     fn __item_query(query_ptr: i32, query_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+
+    #[link_name = "search-items"]
+    fn __item_search(query_ptr: i32, query_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -394,6 +397,36 @@ pub fn save_item(item: &serde_json::Value) -> Result<Option<crate::types::Item>,
 pub fn delete_item(id: &str) -> Result<(), i32> {
     let result = unsafe { __item_delete(id.as_ptr() as i32, id.len() as i32) };
     if result < 0 { Err(result) } else { Ok(()) }
+}
+
+/// Search the site as the user the plugin is acting for (B257), with the
+/// access checks the `/search` page applies: no result is returned that the
+/// user could not see there, and `total` counts after those checks.
+///
+/// `request` is a JSON object: `query` (required, the text a visitor would
+/// type), `types` (content type names; unknown ones are ignored), `item_ids`
+/// (only these items, for example one group's; at most 10,000, more is
+/// [`ERR_ITEM_SEARCH_IDS_TOO_MANY`](crate::host_errors::ERR_ITEM_SEARCH_IDS_TOO_MANY),
+/// never truncated), `sort` (`relevance` by default, `newest`, `oldest`,
+/// `title`), `offset` and `limit` (default 10, at most 50).
+///
+/// # Errors
+///
+/// A host error code; see [`crate::host_errors`], "Item API". A user without
+/// `search content` and `access content` is
+/// [`ERR_ITEM_ACCESS_DENIED`](crate::host_errors::ERR_ITEM_ACCESS_DENIED).
+#[cfg(target_arch = "wasm32")]
+pub fn search_items(request: &serde_json::Value) -> Result<crate::types::SearchHits, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    item_call(|out, max| unsafe {
+        __item_search(json.as_ptr() as i32, json.len() as i32, out, max)
+    })
+}
+
+/// Search (stub for native testing, always no results).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn search_items(_request: &serde_json::Value) -> Result<crate::types::SearchHits, i32> {
+    Ok(crate::types::SearchHits::default())
 }
 
 /// List items the user the plugin is acting for may view.

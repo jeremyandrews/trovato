@@ -1175,6 +1175,7 @@ impl AppState {
         // lines above sees this binding, and neither side keeps the other
         // alive.
         tap_services.set_item_service(&items);
+        tap_services.set_search_service(&search);
 
         // And the gather service, for the `query` host interface, by the same
         // shared, weak cell.

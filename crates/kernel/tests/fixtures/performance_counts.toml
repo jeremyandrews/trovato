@@ -1754,8 +1754,8 @@ count = 1
 sql = "select * from users where lower(mail) = lower($?)"
 
 ["search.anonymous.cold"]
-queries = 16
-cache_gets = 9
+queries = 18
+cache_gets = 10
 cache_misses = 7
 cache_sets = 1
 plugin_calls = 0
@@ -1763,21 +1763,25 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.anonymous.cold".statements."select:item:1c96c2a4"]
+["search.anonymous.cold".statements."select:item:14bae3fa"]
 count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)"
+sql = "select distinct type from item where (search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)) order by type"
+
+["search.anonymous.cold".statements."select:item:662f3fdc"]
+count = 1
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where (search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) order by rank desc, item.created desc, item.id desc limit $? offset $?"
 
 ["search.anonymous.cold".statements."select:item:749f977f"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
-["search.anonymous.cold".statements."select:item:c79e8656"]
+["search.anonymous.cold".statements."select:item:8d216597"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select count(*), numnode(to_tsquery(?)) from item where (search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[]))"
 
-["search.anonymous.cold".statements."select:item:e224c386"]
-count = 1
-sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) limit $?"
+["search.anonymous.cold".statements."select:item:f37d4a32"]
+count = 2
+sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) limit $?"
 
 ["search.anonymous.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1808,8 +1812,8 @@ count = 2
 sql = "select * from users where id = $?"
 
 ["search.anonymous.warm"]
-queries = 12
-cache_gets = 9
+queries = 14
+cache_gets = 10
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -1817,17 +1821,21 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.anonymous.warm".statements."select:item:1c96c2a4"]
+["search.anonymous.warm".statements."select:item:14bae3fa"]
 count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)"
+sql = "select distinct type from item where (search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)) order by type"
 
-["search.anonymous.warm".statements."select:item:c79e8656"]
+["search.anonymous.warm".statements."select:item:662f3fdc"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where (search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) order by rank desc, item.created desc, item.id desc limit $? offset $?"
 
-["search.anonymous.warm".statements."select:item:e224c386"]
+["search.anonymous.warm".statements."select:item:8d216597"]
 count = 1
-sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) limit $?"
+sql = "select count(*), numnode(to_tsquery(?)) from item where (search_vector @@ to_tsquery(?) and status = ? and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[]))"
+
+["search.anonymous.warm".statements."select:item:f37d4a32"]
+count = 2
+sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) limit $?"
 
 ["search.anonymous.warm".statements."select:site_config:5ae99b77"]
 count = 1
@@ -1850,8 +1858,8 @@ count = 2
 sql = "select * from users where id = $?"
 
 ["search.user.cold"]
-queries = 18
-cache_gets = 10
+queries = 20
+cache_gets = 11
 cache_misses = 7
 cache_sets = 1
 plugin_calls = 0
@@ -1859,21 +1867,25 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.user.cold".statements."select:item:3b0be5c3"]
+["search.user.cold".statements."select:item:28266ef8"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
-
-["search.user.cold".statements."select:item:573ce99e"]
-count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)"
+sql = "select distinct type from item where (search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)) order by type"
 
 ["search.user.cold".statements."select:item:749f977f"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id from item where id = $?"
 
-["search.user.cold".statements."select:item:e224c386"]
+["search.user.cold".statements."select:item:911ca7c7"]
 count = 1
-sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) limit $?"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where (search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) order by rank desc, item.created desc, item.id desc limit $? offset $?"
+
+["search.user.cold".statements."select:item:b6fc017f"]
+count = 1
+sql = "select count(*), numnode(to_tsquery(?)) from item where (search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[]))"
+
+["search.user.cold".statements."select:item:f37d4a32"]
+count = 2
+sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) limit $?"
 
 ["search.user.cold".statements."select:menu_link:17337ab4"]
 count = 1
@@ -1912,8 +1924,8 @@ count = 2
 sql = "select * from users where id = $?"
 
 ["search.user.warm"]
-queries = 12
-cache_gets = 10
+queries = 14
+cache_gets = 11
 cache_misses = 0
 cache_sets = 0
 plugin_calls = 0
@@ -1921,17 +1933,21 @@ host_calls = 0
 gathers = 0
 renders = 0
 
-["search.user.warm".statements."select:item:3b0be5c3"]
+["search.user.warm".statements."select:item:28266ef8"]
 count = 1
-sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?) order by rank desc, created desc limit $? offset $?"
+sql = "select distinct type from item where (search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)) order by type"
 
-["search.user.warm".statements."select:item:573ce99e"]
+["search.user.warm".statements."select:item:911ca7c7"]
 count = 1
-sql = "select count(*), numnode(to_tsquery(?)) from item where search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)"
+sql = "select id, type, title, ts_rank(search_vector, to_tsquery(?)) * coalesce(boost.factor, ?::real) as rank, ts_headline( ?, translate( regexp_replace( coalesce(title, ?) || ? || coalesce( fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, fields->?->>?, case when jsonb_typeof(fields->?) = ? then fields->>? end, ? ), ? ), u&? ), to_tsquery(?), ? ) as snippet from item left join unnest($?::text[], $?::real[]) as boost(item_type, factor) on boost.item_type = item.type where (search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) order by rank desc, item.created desc, item.id desc limit $? offset $?"
 
-["search.user.warm".statements."select:item:e224c386"]
+["search.user.warm".statements."select:item:b6fc017f"]
 count = 1
-sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) limit $?"
+sql = "select count(*), numnode(to_tsquery(?)) from item where (search_vector @@ to_tsquery(?) and ((item.status = ? or (item.author_id = $? and item.type in (?)))) and stage_id = any($?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[]))"
+
+["search.user.warm".statements."select:item:f37d4a32"]
+count = 2
+sql = "select id, type, author_id, status, stage_id from item where search_vector @@ to_tsquery(?) and stage_id = any($?) and (not (item.status = ?)) and (cardinality($?::text[]) = ? or item.type = any($?::text[])) and ($?::uuid[] is null or item.id = any($?::uuid[])) limit $?"
 
 ["search.user.warm".statements."select:site_config:5ae99b77"]
 count = 1

@@ -24,6 +24,12 @@
         if (!fallback || typeof Scolta === 'undefined') {
             return;
         }
+        // The static index takes no type or sort: a request that narrows or
+        // orders keeps the server results, which honour both.
+        var narrowed = new URLSearchParams(window.location.search);
+        if (narrowed.has('type') || narrowed.has('type[]') || narrowed.has('sort')) {
+            return;
+        }
         var ready = Scolta.init('#scolta-search');
         if (ready && typeof ready.then === 'function') {
             ready.then(function() {

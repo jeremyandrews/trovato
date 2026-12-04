@@ -324,6 +324,8 @@ GET /api/v1/search?q=hello&page=1&per_page=10
 | Query Param | Default | Range | Description        |
 |-------------|--------:|------:|--------------------|
 | `q`         |         |       | Search query       |
+| `type`      | all     |       | Only these content types; repeat it or give a comma list (`type=page,story`). A type the site lacks is ignored |
+| `sort`      | `relevance` |   | `relevance`, `newest`, `oldest` or `title`; anything else is `relevance`. Ties break on the item id |
 | `page`      |       1 |   1+  | Page number        |
 | `per_page`  |      10 | 1–50  | Results per page (`limit` is an alias) |
 
