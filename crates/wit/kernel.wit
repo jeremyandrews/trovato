@@ -546,10 +546,11 @@ interface group-api {
     group-members: func(group-id: string, offset: u32, limit: u32) -> result<string, string>;
     add-relationship: func(group-id: string, request-json: string) -> result<string, string>;
     remove-relationship: func(group-id: string, request-json: string) -> result<bool, string>;
-    /// Group type config, for a user holding the site permission `administer group types`.
     /// What a group page needs: the group, its policy, the user's standing and what they may do.
     group-info: func(group-id: string) -> result<string, string>;
+    /// Every group type's config, for a user holding the site permission `administer group types`.
     group-types: func() -> result<string, string>;
+    /// Save one group type's config, for a user holding `administer group types`.
     save-group-type: func(type-json: string) -> result<_, string>;
 }
 

@@ -101,6 +101,7 @@ pub fn tap_menu() -> Vec<MenuRoute> {
         MenuRoute::api("GET", "/group/:id/members", "members").title(s::MEMBERS),
         MenuRoute::api("POST", "/group/:id/action", "action").title("Group action"),
         MenuRoute::api("POST", "/group/:id/invite", "invite").title("Invite"),
+        MenuRoute::api("POST", "/group/:id/add-member", "add_member").title("Add a member"),
         MenuRoute::api("POST", "/group/:id/create", "create_content").title("Create content"),
         admin(
             "GET",
@@ -154,6 +155,7 @@ pub fn tap_api(request: ApiRequest) -> ApiResponse {
         "members" => members(&request),
         "action" => action(&request),
         "invite" => invite(&request),
+        "add_member" => add_member(&request),
         "create_content" => create_content(&request),
         "types" => types(&request),
         "type_add" => type_add(&request),
@@ -416,10 +418,15 @@ fn pager(base: &str, page: u32, total: i64) -> String {
 
 // ─── Public pages ────────────────────────────────────────────────────
 
-fn counts() -> HashMap<String, (i64, i64)> {
+/// The member and content counts of the groups `ids` only.
+fn counts(ids: &[String]) -> HashMap<String, (i64, i64)> {
+    if ids.is_empty() {
+        return HashMap::new();
+    }
     rows(
-        "SELECT group_id::text AS id, member_count, content_count FROM group_stats",
-        &[],
+        "SELECT group_id::text AS id, member_count, content_count FROM group_stats \
+         WHERE group_id::text IN (SELECT jsonb_array_elements_text($1::text::jsonb))",
+        &[json!(ids)],
     )
     .iter()
     .map(|r| {
@@ -439,7 +446,6 @@ fn directory(request: &ApiRequest) -> ApiResponse {
         &[],
     );
     let wanted = request.query.get("type").cloned().unwrap_or_default();
-    let stats = counts();
     let mut body = String::from("<nav aria-label=\"Group types\"><ul class=\"group-types\">");
     body.push_str("<li><a href=\"/groups\">All</a></li>");
     for t in &types {
@@ -461,6 +467,8 @@ fn directory(request: &ApiRequest) -> ApiResponse {
         if items.is_empty() {
             continue;
         }
+        let ids: Vec<String> = items.iter().map(|i| i.id.to_string()).collect();
+        let stats = counts(&ids);
         body.push_str(&format!(
             "<section><h2>{}</h2><p>Join policy: {}</p><table class=\"group-directory\">\
              <thead><tr><th scope=\"col\">Group</th><th scope=\"col\">Members</th>\
@@ -486,6 +494,34 @@ fn directory(request: &ApiRequest) -> ApiResponse {
     page(s::DIRECTORY, body)
 }
 
+/// Memberships shown on one page of My groups.
+const MY_GROUPS_PAGE: u32 = 50;
+
+/// Previous and next links for My groups, whose pages hold
+/// [`MY_GROUPS_PAGE`] memberships.
+fn my_groups_pager(page: u32, total: i64) -> String {
+    let pages = (total.max(0) as u32).div_ceil(MY_GROUPS_PAGE).max(1);
+    if pages <= 1 {
+        return String::new();
+    }
+    let mut out = String::from("<nav aria-label=\"Pages\" class=\"pager\"><ul>");
+    if page > 1 {
+        out.push_str(&format!(
+            "<li><a href=\"/my-groups?page={}\" rel=\"prev\">Previous</a></li>",
+            page - 1
+        ));
+    }
+    out.push_str(&format!("<li>Page {page} of {pages}</li>"));
+    if page < pages {
+        out.push_str(&format!(
+            "<li><a href=\"/my-groups?page={}\" rel=\"next\">Next</a></li>",
+            page + 1
+        ));
+    }
+    out.push_str("</ul></nav>");
+    out
+}
+
 /// The viewer's groups, invitations and requests.
 fn my_groups(request: &ApiRequest) -> ApiResponse {
     if !request.authenticated {
@@ -495,7 +531,8 @@ fn my_groups(request: &ApiRequest) -> ApiResponse {
             format!("<p>{} <a href=\"/user/login\">Sign in</a></p>", s::SIGN_IN),
         );
     }
-    let list = host::group_my_groups(0, 100)
+    let current = page_number(request);
+    let list = host::group_my_groups((current - 1) * MY_GROUPS_PAGE, MY_GROUPS_PAGE)
         .ok()
         .and_then(|j| serde_json::from_str::<Value>(&j).ok())
         .unwrap_or(Value::Null);
@@ -542,7 +579,7 @@ fn my_groups(request: &ApiRequest) -> ApiResponse {
                     body.push_str(&button(
                         request,
                         &id,
-                        "leave",
+                        "decline",
                         &[],
                         s::DECLINE,
                         "/my-groups",
@@ -551,7 +588,7 @@ fn my_groups(request: &ApiRequest) -> ApiResponse {
                 "pending" => body.push_str(&button(
                     request,
                     &id,
-                    "leave",
+                    "withdraw",
                     &[],
                     s::WITHDRAW,
                     "/my-groups",
@@ -562,6 +599,8 @@ fn my_groups(request: &ApiRequest) -> ApiResponse {
         }
         body.push_str("</ul></section>");
     }
+    let total = list["total"].as_i64().unwrap_or(0);
+    body.push_str(&my_groups_pager(current, total));
     if body.is_empty() {
         body = "<p>You are not in any group. <a href=\"/groups\">Browse the groups.</a></p>".into();
     }
@@ -581,12 +620,12 @@ fn join_buttons(request: &ApiRequest, id: &str, info: &Value) -> String {
         ("active", _) => button(request, id, "leave", &[], s::LEAVE, &next),
         ("pending", _) => format!(
             "<p>Your request is waiting for approval.</p>{}",
-            button(request, id, "leave", &[], s::WITHDRAW, &next)
+            button(request, id, "withdraw", &[], s::WITHDRAW, &next)
         ),
         ("invited", _) => format!(
             "<p>You are invited.</p>{}{}",
             button(request, id, "accept", &[], s::ACCEPT, &next),
-            button(request, id, "leave", &[], s::DECLINE, &next)
+            button(request, id, "decline", &[], s::DECLINE, &next)
         ),
         (_, "open") => button(request, id, "join", &[], s::JOIN, &next),
         (_, "request") => button(request, id, "join", &[], s::REQUEST, &next),
@@ -825,6 +864,19 @@ fn members(request: &ApiRequest) -> ApiResponse {
     body.push_str("</tbody></table>");
     body.push_str(&pager(&next, current, list["total"].as_i64().unwrap_or(0)));
     let title = text(&info, "title");
+    if admin && text(&info, "join_policy") == "closed" {
+        return page(&title, body).with_form(json!({
+            "form_id": "trovato_groups_add_member",
+            "action": format!("/group/{id}/add-member"),
+            "title": "Add a member",
+            "description": "A user name or an email address. They join at once.",
+            "elements": {
+                "who": {"type": "textfield", "title": "User name or email", "required": true,
+                        "weight": 0},
+                "add": {"type": "submit", "value": "Add member", "weight": 10}
+            }
+        }));
+    }
     if admin && text(&info, "join_policy") == "invite" {
         return page(&title, body).with_form(json!({
             "form_id": "trovato_groups_invite",
@@ -867,14 +919,21 @@ fn action(request: &ApiRequest) -> ApiResponse {
     let ok_user = |u: &str| valid_uuid(u);
     let result: Result<(), i32> = match first(&form, "action").as_str() {
         // A join, a request or an acceptance: the group's policy picks.
-        "join" | "accept" => host::group_add_relationship(
+        "join" => host::group_add_relationship(
             &id,
             &json!({"kind": "member", "target_id": me}).to_string(),
         )
         .map(|_| ()),
-        "leave" => host::group_remove_relationship(
+        "accept" => host::group_add_relationship(
             &id,
-            &json!({"kind": "member", "target_id": me}).to_string(),
+            &json!({"kind": "member", "target_id": me, "op": "accept"}).to_string(),
+        )
+        .map(|_| ()),
+        // Each names the state it ends, so a form left open in a tab cannot
+        // end a membership that has changed since.
+        "leave" | "withdraw" | "decline" => host::group_remove_relationship(
+            &id,
+            &json!({"kind": "member", "target_id": me, "op": first(&form, "action")}).to_string(),
         )
         .map(|_| ()),
         "approve" | "reject" if ok_user(&user) => {
@@ -938,6 +997,33 @@ fn invite(request: &ApiRequest) -> ApiResponse {
         Err(host_errors::ERR_GROUP_INVALID) => ApiResponse::themed_with_status(
             404,
             "Not invited",
+            format!(
+                "<p role=\"alert\">No user matches that name or address.</p>\
+                 <p><a href=\"{}\">Go back</a></p>",
+                esc(&back)
+            ),
+        ),
+        Err(code) => refused(code, &back),
+    }
+}
+
+fn add_member(request: &ApiRequest) -> ApiResponse {
+    let Some(id) = group_id(request) else {
+        return not_found();
+    };
+    let back = format!("/group/{id}/members");
+    let Some(values) = values(request) else {
+        return redirect(&back);
+    };
+    let who = text(&values, "who");
+    match host::group_add_relationship(
+        &id,
+        &json!({"kind": "member", "op": "add", "name_or_email": who.trim()}).to_string(),
+    ) {
+        Ok(_) => redirect(&back),
+        Err(host_errors::ERR_GROUP_INVALID) => ApiResponse::themed_with_status(
+            404,
+            "Not added",
             format!(
                 "<p role=\"alert\">No user matches that name or address.</p>\
                  <p><a href=\"{}\">Go back</a></p>",
@@ -1048,6 +1134,17 @@ fn type_add(request: &ApiRequest) -> ApiResponse {
         return redirect("/admin/structure/group-types");
     };
     let name = text(&values, "machine_name");
+    // Adding never replaces: a type that exists keeps its roles and settings.
+    match load_types() {
+        Ok(all) if all.iter().any(|t| text(t, "machine_name") == name.trim()) => {
+            return refused(
+                host_errors::ERR_GROUP_CONFLICT,
+                "/admin/structure/group-types",
+            );
+        }
+        Ok(_) => {}
+        Err(code) => return refused(code, "/admin/structure/group-types"),
+    }
     let new = json!({
         "machine_name": name.trim(),
         "label": text(&values, "label").trim(),
@@ -1214,6 +1311,29 @@ fn roles(request: &ApiRequest) -> ApiResponse {
     }
     summary.push_str("</tbody></table>");
     elements.insert(
+        "new_role_name".into(),
+        json!({"type": "textfield", "title": "New role: machine name",
+               "description": "Leave empty to add no role. Its permissions are set after it is saved.",
+               "weight": 5}),
+    );
+    elements.insert(
+        "new_role_label".into(),
+        json!({"type": "textfield", "title": "New role: name", "weight": 6}),
+    );
+    elements.insert(
+        "new_role_scope".into(),
+        json!({"type": "select", "title": "New role: scope",
+               "options": [["individual", "Individual: given to one member at a time"],
+                           ["insider", "Insider: every active member holding a site role"],
+                           ["outsider", "Outsider: visitors who are not members"]],
+               "default_value": "individual", "weight": 7}),
+    );
+    elements.insert(
+        "new_role_site_roles".into(),
+        json!({"type": "textfield", "title": "New role: site roles (comma separated)",
+               "description": "For an insider or outsider role.", "weight": 8}),
+    );
+    elements.insert(
         "save".into(),
         json!({"type": "submit", "value": "Save roles", "weight": 10}),
     );
@@ -1246,13 +1366,45 @@ fn roles_save(request: &ApiRequest) -> ApiResponse {
     if let Some(list) = t["roles"].as_array_mut() {
         for (ri, r) in list.iter_mut().enumerate() {
             r["admin"] = json!(checked(&format!("r{ri:02}__admin")));
-            let held: Vec<&str> = GROUP_PERMISSIONS
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| checked(&permission_key(ri, *i)))
-                .map(|(_, p)| *p)
+            // A grant this form does not list (a newer kernel's) is kept.
+            let mut held: Vec<String> = r["permissions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str())
+                .filter(|p| !GROUP_PERMISSIONS.contains(p))
+                .map(String::from)
                 .collect();
+            held.extend(
+                GROUP_PERMISSIONS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| checked(&permission_key(ri, *i)))
+                    .map(|(_, p)| (*p).to_string()),
+            );
             r["permissions"] = json!(held);
+        }
+    }
+    let new_name = text(&values, "new_role_name");
+    if !new_name.trim().is_empty() {
+        let site_roles: Vec<String> = text(&values, "new_role_site_roles")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let label = text(&values, "new_role_label");
+        let role = json!({
+            "name": new_name.trim(),
+            "label": if label.trim().is_empty() { new_name.trim() } else { label.trim() },
+            "scope": text(&values, "new_role_scope"),
+            "site_roles": site_roles,
+            "admin": false,
+            "permissions": []
+        });
+        if let Some(list) = t["roles"].as_array_mut() {
+            list.push(role);
+        } else {
+            t["roles"] = json!([role]);
         }
     }
     match host::save_group_type(&t.to_string()) {

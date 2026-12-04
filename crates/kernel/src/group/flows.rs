@@ -28,6 +28,9 @@ use crate::models::{CreateItem, Item};
 use crate::services::email::NewMail;
 use crate::tap::UserContext;
 
+/// The most invitations one sweep deletes.
+pub const EXPIRY_BATCH: i64 = 500;
+
 /// The permission that adds, approves, invites and removes members.
 pub const ADMINISTER_MEMBERS: &str = "administer members";
 /// The permission that puts content in a group and takes it out.
@@ -165,10 +168,13 @@ impl GroupService {
     pub async fn standing(&self, group_id: Uuid, user_id: Uuid) -> Result<Standing> {
         let row: Option<(Uuid, String)> = sqlx::query_as(
             "SELECT id, state FROM group_relationship WHERE group_id = $1 \
-             AND kind = 'member' AND target_type = 'user' AND target_id = $2",
+             AND kind = 'member' AND target_type = 'user' AND target_id = $2 \
+             AND (state <> 'invited' OR COALESCE((data->>'expires')::bigint, \
+                  9223372036854775807) > $3)",
         )
         .bind(group_id)
         .bind(user_id)
+        .bind(now())
         .fetch_optional(&self.pool)
         .await?;
         let Some((rel, state)) = row else {
@@ -204,6 +210,24 @@ impl GroupService {
             &standing,
             permission,
         ))
+    }
+
+    /// Whether `user` may view the group `group_id`: the access rule's own
+    /// view clauses, `view group` for a published group and
+    /// `view unpublished group` for any other.
+    pub async fn can_view(&self, group_id: Uuid, user: &UserContext) -> Result<bool> {
+        if super::rules::bypasses(user) {
+            return Ok(true);
+        }
+        let Ok((item, _)) = self.group_and_type(group_id).await else {
+            return Ok(false);
+        };
+        let permission = if item.is_published() {
+            "view group"
+        } else {
+            "view unpublished group"
+        };
+        self.can(group_id, user, permission).await
     }
 
     /// A group's memberships, oldest first: `state` narrows to one state
@@ -336,6 +360,17 @@ impl GroupService {
             .map(|e| e.site_url().trim_end_matches('/').to_string())
             .unwrap_or_default();
         format!("{base}/group/{}", group.id)
+    }
+
+    /// Where a signed in user answers an invitation, whatever the group's
+    /// visibility: the group page of a private group is hidden from them.
+    fn my_groups_url(&self) -> String {
+        let base = self
+            .email
+            .get()
+            .map(|e| e.site_url().trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        format!("{base}/my-groups")
     }
 
     async fn mail_of(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<Option<String>> {
@@ -502,16 +537,31 @@ impl GroupService {
     /// Leave a group: end an active membership, withdraw a request or
     /// decline nothing else. Whatever its state, the membership goes.
     pub async fn leave(&self, group_id: Uuid, user: &UserContext) -> Result<()> {
+        self.leave_in(group_id, user, None).await
+    }
+
+    /// End the user's membership only while it is in `state`: a leave that
+    /// a stale form cannot turn into the removal of a membership an
+    /// administrator approved meanwhile.
+    pub async fn leave_in(
+        &self,
+        group_id: Uuid,
+        user: &UserContext,
+        state: Option<MemberState>,
+    ) -> Result<()> {
         Self::authenticated(user)?;
+        let only = state.map(MemberState::as_str);
         let mut tx = self.pool.begin().await?;
         let (group, _) = self.lock_group(&mut tx, group_id).await?;
         let gone: Option<String> = sqlx::query_scalar(
             "DELETE FROM group_relationship WHERE group_id = $1 \
              AND kind = 'member' AND target_type = 'user' AND target_id = $2 \
+             AND ($3::text IS NULL OR state = $3) \
              RETURNING state",
         )
         .bind(group_id)
         .bind(user.id)
+        .bind(only)
         .fetch_optional(&mut *tx)
         .await
         .context("leave group")?;
@@ -539,14 +589,28 @@ impl GroupService {
         }
         Self::visible_to_join(&t)?;
         lock_member_user(&mut tx, user.id).await?;
-        match Self::locked_membership(&mut tx, group_id, user.id)
-            .await?
-            .as_ref()
-            .map(|(s, _)| s.as_str())
-        {
+        let existing = Self::locked_membership(&mut tx, group_id, user.id).await?;
+        match existing.as_ref().map(|(s, _)| s.as_str()) {
             Some("active") => return Err(GroupError::AlreadyMember.into()),
             Some("pending") => return Err(GroupError::AlreadyPending.into()),
-            Some(_) => return Err(GroupError::AlreadyInvited.into()),
+            // An invitation that lapsed is no invitation: the request replaces it.
+            Some(_) => {
+                let lapsed = existing
+                    .as_ref()
+                    .and_then(|(_, d)| d.get("expires")?.as_i64())
+                    .is_some_and(|e| e <= now());
+                if !lapsed {
+                    return Err(GroupError::AlreadyInvited.into());
+                }
+                sqlx::query(
+                    "DELETE FROM group_relationship WHERE group_id = $1 AND kind = 'member' \
+                     AND target_type = 'user' AND target_id = $2",
+                )
+                .bind(group_id)
+                .bind(user.id)
+                .execute(&mut *tx)
+                .await?;
+            }
             None => {}
         }
         insert_member(
@@ -656,12 +720,67 @@ impl GroupService {
         }
     }
 
+    /// Check `permission` again once the group row is locked: a revocation
+    /// of the actor's role locks the group too, so after this the answer
+    /// holds for the rest of the transaction.
+    async fn require_locked(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        group_id: Uuid,
+        t: &GroupType,
+        actor: &UserContext,
+        permission: &str,
+    ) -> Result<()> {
+        if super::rules::bypasses(actor) {
+            return Ok(());
+        }
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, state FROM group_relationship WHERE group_id = $1 \
+             AND kind = 'member' AND target_type = 'user' AND target_id = $2",
+        )
+        .bind(group_id)
+        .bind(actor.id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let standing = match row {
+            None => Standing::default(),
+            Some((rel, state)) => {
+                let roles: Vec<String> = sqlx::query_scalar(
+                    "SELECT role FROM group_membership_role WHERE relationship_id = $1 \
+                     ORDER BY role",
+                )
+                .bind(rel)
+                .fetch_all(&mut **tx)
+                .await?;
+                let membership = match state.as_str() {
+                    "active" => Membership::Active,
+                    "pending" => Membership::Pending,
+                    _ => Membership::Invited,
+                };
+                Standing { membership, roles }
+            }
+        };
+        if rule::scope_has(
+            &GroupTypeFacts::from(t),
+            &ViewerFacts::of(actor),
+            &standing,
+            permission,
+        ) {
+            Ok(())
+        } else {
+            Err(GroupError::NotAllowed.into())
+        }
+    }
+
     /// Approve a pending request. One winner against a second approval, a
     /// rejection and the member withdrawing.
     pub async fn approve(&self, group_id: Uuid, user_id: Uuid, actor: &UserContext) -> Result<()> {
         self.require(group_id, actor, ADMINISTER_MEMBERS).await?;
         let mut tx = self.pool.begin().await?;
         let (group, t) = self.lock_group(&mut tx, group_id).await?;
+
+        self.require_locked(&mut tx, group_id, &t, actor, ADMINISTER_MEMBERS)
+            .await?;
         let current = Self::locked_membership(&mut tx, group_id, user_id).await?;
         if !matches!(&current, Some((s, _)) if s == "pending") {
             return Err(GroupError::NotPending.into());
@@ -692,7 +811,10 @@ impl GroupService {
     pub async fn reject(&self, group_id: Uuid, user_id: Uuid, actor: &UserContext) -> Result<()> {
         self.require(group_id, actor, ADMINISTER_MEMBERS).await?;
         let mut tx = self.pool.begin().await?;
-        let (group, _) = self.lock_group(&mut tx, group_id).await?;
+        let (group, t) = self.lock_group(&mut tx, group_id).await?;
+
+        self.require_locked(&mut tx, group_id, &t, actor, ADMINISTER_MEMBERS)
+            .await?;
         let gone = sqlx::query(
             "DELETE FROM group_relationship WHERE group_id = $1 AND kind = 'member' \
              AND target_type = 'user' AND target_id = $2 AND state = 'pending'",
@@ -731,6 +853,9 @@ impl GroupService {
         self.require(group_id, actor, ADMINISTER_MEMBERS).await?;
         let mut tx = self.pool.begin().await?;
         let (group, t) = self.lock_group(&mut tx, group_id).await?;
+
+        self.require_locked(&mut tx, group_id, &t, actor, ADMINISTER_MEMBERS)
+            .await?;
         if t.join_policy != JoinPolicy::Invite {
             return Err(GroupError::JoinPolicy {
                 policy: policy_name(t.join_policy),
@@ -778,7 +903,7 @@ impl GroupService {
                      days.\n\nAccept or decline it here:\n{}\n",
                     group.title,
                     t.invite_expiry_days,
-                    self.group_url(&group)
+                    self.my_groups_url()
                 ),
             }],
             None => Vec::new(),
@@ -792,14 +917,9 @@ impl GroupService {
         Ok(())
     }
 
-    /// Invite the user named `name_or_email`, matched on user name or on
-    /// email address, case insensitively.
-    pub async fn invite_by_name_or_email(
-        &self,
-        group_id: Uuid,
-        name_or_email: &str,
-        actor: &UserContext,
-    ) -> Result<()> {
+    /// The one active user named or addressed `name_or_email`, matched case
+    /// insensitively.
+    async fn find_user(&self, name_or_email: &str) -> Result<Uuid> {
         let needle = name_or_email.trim();
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM users WHERE status = 1 \
@@ -809,9 +929,36 @@ impl GroupService {
         .fetch_all(&self.pool)
         .await?;
         match ids.as_slice() {
-            [id] => self.invite(group_id, *id, actor).await,
+            [id] => Ok(*id),
             _ => Err(GroupError::UnknownUserName(needle.to_string()).into()),
         }
+    }
+
+    /// Add the user named `name_or_email` as an active member, as
+    /// [`add_as`](Self::add_as) does.
+    pub async fn add_by_name_or_email(
+        &self,
+        group_id: Uuid,
+        name_or_email: &str,
+        roles: &[String],
+        actor: &UserContext,
+    ) -> Result<()> {
+        self.require(group_id, actor, ADMINISTER_MEMBERS).await?;
+        let id = self.find_user(name_or_email).await?;
+        self.add_as(group_id, id, roles, actor).await
+    }
+
+    /// Invite the user named `name_or_email`, matched on user name or on
+    /// email address, case insensitively.
+    pub async fn invite_by_name_or_email(
+        &self,
+        group_id: Uuid,
+        name_or_email: &str,
+        actor: &UserContext,
+    ) -> Result<()> {
+        self.require(group_id, actor, ADMINISTER_MEMBERS).await?;
+        let id = self.find_user(name_or_email).await?;
+        self.invite(group_id, id, actor).await
     }
 
     /// Add `user_id` as an active member, whatever the join policy, with
@@ -826,6 +973,9 @@ impl GroupService {
         self.require(group_id, actor, ADMINISTER_MEMBERS).await?;
         let mut tx = self.pool.begin().await?;
         let (group, t) = self.lock_group(&mut tx, group_id).await?;
+
+        self.require_locked(&mut tx, group_id, &t, actor, ADMINISTER_MEMBERS)
+            .await?;
         for name in roles {
             if t.role(name)
                 .is_none_or(|r| r.scope != super::types::RoleScope::Individual)
@@ -906,14 +1056,26 @@ impl GroupService {
     }
 
     /// Delete the invitations past their expiry, with a `delete` event each.
-    /// Returns how many. Safe to run from any server at any time.
+    /// Returns how many, at most [`EXPIRY_BATCH`] a call (a backlog is cleared
+    /// by calling again). Safe to run from any server at any time.
     pub async fn expire_invitations(&self) -> Result<u64> {
+        self.expire_invitations_in(None).await
+    }
+
+    /// [`expire_invitations`](Self::expire_invitations), narrowed to one group
+    /// when `group` is given.
+    pub async fn expire_invitations_in(&self, group: Option<Uuid>) -> Result<u64> {
         let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "DELETE FROM group_relationship WHERE kind = 'member' AND state = 'invited' \
-             AND COALESCE((data->>'expires')::bigint, 9223372036854775807) <= $1 \
+            "DELETE FROM group_relationship WHERE id IN (\
+                 SELECT id FROM group_relationship WHERE kind = 'member' AND state = 'invited' \
+                 AND COALESCE((data->>'expires')::bigint, 9223372036854775807) <= $1 \
+                 AND ($3::uuid IS NULL OR group_id = $3) \
+                 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED) \
              RETURNING group_id, target_id",
         )
         .bind(now())
+        .bind(EXPIRY_BATCH)
+        .bind(group)
         .fetch_all(&self.pool)
         .await
         .context("expire invitations")?;

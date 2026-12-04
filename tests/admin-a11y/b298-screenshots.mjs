@@ -31,7 +31,7 @@ function check(condition, message) {
 }
 
 async function signedIn(name) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, javaScriptEnabled: false });
   const page = await context.newPage();
   await page.goto(`${BASE}/user/login`);
   await page.fill('#username', name);
@@ -50,13 +50,28 @@ async function groupLink(page, title) {
   return href;
 }
 
+// Dana leaves, or withdraws from, the two groups this script joins.
+async function restore(page) {
+  for (const title of ['Garden Volunteers', 'Film Society']) {
+    const href = await groupLink(page, title);
+    await page.goto(`${BASE}${href}`);
+    for (const name of ['Leave this group', 'Withdraw your request']) {
+      const button = page.getByRole('button', { name });
+      if (await button.count()) {
+        await button.click();
+        await page.waitForURL(`${BASE}${href}`);
+      }
+    }
+  }
+}
+
 async function shot(page, name, options = {}) {
   await page.screenshot({ path: `${OUT}/${name}.png`, ...options });
 }
 
 try {
   // The directory, as a visitor with no account would see it.
-  const anon = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
+  const anon = await (await browser.newContext({ viewport: { width: 1280, height: 900 }, javaScriptEnabled: false })).newPage();
   await anon.goto(`${BASE}/groups`);
   check((await anon.textContent('body')).includes('Rust Reading Circle'), 'directory lists a team');
   check(!(await anon.textContent('body')).includes('Finance Board'), 'the private board is not listed');
@@ -64,6 +79,8 @@ try {
 
   // Join an open group, with the button, without JavaScript.
   const dana = await signedIn('dana');
+  // Leave what an earlier run left, so the seed's memberships are the start.
+  await restore(dana);
   const garden = await groupLink(dana, 'Garden Volunteers');
   await dana.goto(`${BASE}${garden}`);
   check((await dana.textContent('body')).includes('4 members'), 'the seed has 4 members');
@@ -119,6 +136,9 @@ try {
   await admin.goto(`${BASE}/admin/structure/group-types/team/roles`);
   check((await admin.textContent('body')).includes('What each role may do'), 'the roles screen');
   await shot(admin, 'roles-admin', { fullPage: true });
+
+  // Put the seed back: dana belongs to neither group.
+  await restore(dana);
 
   console.log('browser run passed');
 } finally {

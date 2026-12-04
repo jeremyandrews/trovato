@@ -23,6 +23,22 @@ use wasmtime::Linker;
 
 use super::trace::TracedLinker;
 use super::{read_string_from_memory, write_string_to_memory};
+
+/// Write `json` whole, or fail with `ERR_SDK_OUTPUT_BUFFER_EXCEEDED`: a reply cut
+/// short would be read as complete, broken JSON.
+fn write_whole(
+    memory: &wasmtime::Memory,
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    out_ptr: i32,
+    out_max: i32,
+    json: &str,
+) -> i32 {
+    if json.len() > usize::try_from(out_max).unwrap_or(0) {
+        return host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED;
+    }
+    write_string_to_memory(memory, caller, out_ptr, out_max, json)
+        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+}
 use crate::group::{ADMINISTER_MEMBERS, GroupError, GroupService, JoinPolicy, MemberState};
 use crate::plugin::{PluginState, WasmtimeExt};
 use crate::tap::{RequestServices, UserContext};
@@ -179,11 +195,7 @@ pub async fn group_members(
 ) -> Result<String, i32> {
     let groups = service(services)?;
     let id = parse_group(group)?;
-    if !groups
-        .can(id, user, "view group")
-        .await
-        .map_err(|e| code_of(&e))?
-    {
+    if !groups.can_view(id, user).await.map_err(|e| code_of(&e))? {
         return Err(host_errors::ERR_GROUP_DENIED);
     }
     let admin = groups
@@ -210,6 +222,11 @@ pub async fn add_relationship(
     group: &str,
     request_json: &str,
 ) -> Result<String, i32> {
+    // A background principal (a plugin running on a notification) holds the
+    // kernel's authority; a plugin may change membership only as a user.
+    if user.is_background() {
+        return Err(host_errors::ERR_GROUP_DENIED);
+    }
     let groups = service(services)?;
     let id = parse_group(group)?;
     let req: Relationship =
@@ -227,7 +244,20 @@ pub async fn add_relationship(
                     .map_err(|e| code_of(&e))?;
                 return out("invite");
             }
+            if req.op.as_deref() == Some("add")
+                && let Some(who) = req.name_or_email.as_deref()
+            {
+                groups
+                    .add_by_name_or_email(id, who, &req.roles, user)
+                    .await
+                    .map_err(|e| code_of(&e))?;
+                return out("add");
+            }
             let target = req.target_id.ok_or(host_errors::ERR_GROUP_INVALID)?;
+            if req.op.as_deref() == Some("accept") {
+                groups.accept(id, user).await.map_err(|e| code_of(&e))?;
+                return out("accept");
+            }
             if target == user.id {
                 let policy = groups
                     .type_of_group(id)
@@ -325,12 +355,37 @@ pub async fn remove_relationship(
     group: &str,
     request_json: &str,
 ) -> Result<bool, i32> {
+    // A background principal (a plugin running on a notification) holds the
+    // kernel's authority; a plugin may change membership only as a user.
+    if user.is_background() {
+        return Err(host_errors::ERR_GROUP_DENIED);
+    }
     let groups = service(services)?;
     let id = parse_group(group)?;
     let req: Relationship =
         serde_json::from_str(request_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
     let target = req.target_id.ok_or(host_errors::ERR_GROUP_INVALID)?;
     match req.kind.as_str() {
+        // An answer to an invitation or a withdrawal names the state it is
+        // for, so a stale form cannot end a membership that changed since.
+        "member" if target == user.id && req.op.as_deref() == Some("decline") => groups
+            .decline(id, user)
+            .await
+            .map(|()| true)
+            .map_err(|e| code_of(&e)),
+        "member"
+            if target == user.id && matches!(req.op.as_deref(), Some("withdraw" | "leave")) =>
+        {
+            let state = if req.op.as_deref() == Some("withdraw") {
+                MemberState::Pending
+            } else {
+                MemberState::Active
+            };
+            match groups.leave_in(id, user, Some(state)).await {
+                Ok(()) => Ok(true),
+                Err(e) => Err(code_of(&e)),
+            }
+        }
         "member" if target == user.id => match groups.leave(id, user).await {
             Ok(()) => Ok(true),
             Err(e)
@@ -439,8 +494,7 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         Ok(j) => j,
                         Err(code) => return code,
                     };
-                    write_string_to_memory(&memory, &mut caller, out_ptr, out_max, &json)
-                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
                 })
             },
         )
@@ -470,8 +524,7 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         Ok(j) => j,
                         Err(code) => return code,
                     };
-                    write_string_to_memory(&memory, &mut caller, out_ptr, out_max, &json)
-                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
                 })
             },
         )
@@ -505,8 +558,7 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         Ok(j) => j,
                         Err(code) => return code,
                     };
-                    write_string_to_memory(&memory, &mut caller, out_ptr, out_max, &json)
-                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
                 })
             },
         )
@@ -536,8 +588,7 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         Ok(j) => j,
                         Err(code) => return code,
                     };
-                    write_string_to_memory(&memory, &mut caller, out_ptr, out_max, &json)
-                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
                 })
             },
         )
@@ -624,8 +675,7 @@ pub fn register_group_type_functions(linker: &mut Linker<PluginState>) -> Result
                         Ok(j) => j,
                         Err(code) => return code,
                     };
-                    write_string_to_memory(&memory, &mut caller, out_ptr, out_max, &json)
-                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
                 })
             },
         )
@@ -666,11 +716,7 @@ pub async fn group_info(
 ) -> Result<String, i32> {
     let groups = service(services)?;
     let id = parse_group(group)?;
-    if !groups
-        .can(id, user, "view group")
-        .await
-        .map_err(|e| code_of(&e))?
-    {
+    if !groups.can_view(id, user).await.map_err(|e| code_of(&e))? {
         return Err(host_errors::ERR_GROUP_DENIED);
     }
     let item = crate::models::Item::find_by_id(&services.db, id)
@@ -751,8 +797,7 @@ pub fn register_group_info(linker: &mut Linker<PluginState>) -> Result<()> {
                         Ok(j) => j,
                         Err(code) => return code,
                     };
-                    write_string_to_memory(&memory, &mut caller, out_ptr, out_max, &json)
-                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT)
+                    write_whole(&memory, &mut caller, out_ptr, out_max, &json)
                 })
             },
         )

@@ -449,7 +449,7 @@ fn an_invitation_expires_and_the_sweep_removes_it() {
         assert_eq!(f.state(g, &late).await, None, "the refusal removed it");
         assert_eq!(f.count(g).await, 1);
 
-        assert!(groups.expire_invitations().await.unwrap() >= 1);
+        assert_eq!(groups.expire_invitations_in(Some(g)).await.unwrap(), 1);
         assert_eq!(f.state(g, &swept).await, None);
     });
 }
@@ -782,5 +782,197 @@ fn host_calls_act_as_the_user() {
                 .await
                 .unwrap()
         );
+    });
+}
+
+#[test]
+fn an_unpublished_group_is_hidden_from_a_viewer_who_may_only_view_published_ones() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "unpub").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Open, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (stranger, _) = f.user("stranger").await;
+        let g = groups
+            .create_group(&f.group_type, &format!("{} draft", f.marker), 0, &manager)
+            .await
+            .unwrap()
+            .id;
+        let gid = g.to_string();
+        let services = app.state.tap_services();
+
+        assert!(
+            host_group::group_info(services, &manager, &gid)
+                .await
+                .is_ok()
+        );
+        for denied in [
+            host_group::group_info(services, &stranger, &gid)
+                .await
+                .unwrap_err(),
+            host_group::group_members(services, &stranger, &gid, 0, 10)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(denied, trovato_sdk::host_errors::ERR_GROUP_DENIED);
+        }
+        // Published, the same viewer sees it.
+        sqlx::query("UPDATE item SET status = 1 WHERE id = $1")
+            .bind(g)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            host_group::group_info(services, &stranger, &gid)
+                .await
+                .is_ok()
+        );
+    });
+}
+
+#[test]
+fn a_stale_answer_cannot_end_a_membership_that_changed() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "stale").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (invitee, _) = f.user("invitee").await;
+        let g = f.group(&manager).await;
+        let gid = g.to_string();
+        let services = app.state.tap_services();
+        groups.invite(g, invitee.id, &manager).await.unwrap();
+
+        // Accept first; the decline form still open in another tab is refused.
+        let accept = serde_json::json!({"kind": "member", "target_id": invitee.id, "op": "accept"})
+            .to_string();
+        host_group::add_relationship(services, &invitee, &gid, &accept)
+            .await
+            .unwrap();
+        let answer = |op: &str| {
+            serde_json::json!({"kind": "member", "target_id": invitee.id, "op": op}).to_string()
+        };
+        for op in ["decline", "withdraw"] {
+            assert!(
+                host_group::remove_relationship(services, &invitee, &gid, &answer(op))
+                    .await
+                    .is_err(),
+                "{op} must not end an active membership"
+            );
+        }
+        assert_eq!(f.state(g, &invitee).await, Some(MemberState::Active));
+        assert_eq!(f.count(g).await, 2);
+        // A real leave still works.
+        assert!(
+            host_group::remove_relationship(services, &invitee, &gid, &answer("leave"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(f.state(g, &invitee).await, None);
+    });
+}
+
+#[test]
+fn a_lapsed_invitation_is_gone_to_the_overview_and_a_request_replaces_it() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "lapse").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (invitee, _) = f.user("invitee").await;
+        let g = f.group(&manager).await;
+        groups.invite(g, invitee.id, &manager).await.unwrap();
+        sqlx::query(
+            "UPDATE group_relationship SET data = '{\"expires\": 1}'::jsonb \
+             WHERE group_id = $1 AND target_id = $2",
+        )
+        .bind(g)
+        .bind(invitee.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let info = host_group::group_info(app.state.tap_services(), &invitee, &g.to_string())
+            .await
+            .unwrap();
+        assert!(info.contains("\"membership\":\"none\""), "{info}");
+
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Request, None))
+            .await
+            .unwrap();
+        groups.request(g, &invitee).await.unwrap();
+        assert_eq!(f.state(g, &invitee).await, Some(MemberState::Pending));
+    });
+}
+
+#[test]
+fn an_unauthorized_invite_cannot_tell_a_known_address_from_an_unknown_one() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "probe").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Invite, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (stranger, _) = f.user("stranger").await;
+        let (_, known_mail) = f.user("known").await;
+        let g = f.group(&manager).await;
+        for probe in [known_mail.as_str(), "nobody-at-all@example.com"] {
+            let e = groups
+                .invite_by_name_or_email(g, probe, &stranger)
+                .await
+                .unwrap_err();
+            assert_eq!(refusal(&e), GroupError::NotAllowed, "{probe}");
+        }
+    });
+}
+
+#[test]
+fn an_administrator_adds_a_member_by_name_and_a_background_caller_may_not() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "addn").await;
+        let groups = app.state.groups();
+        groups
+            .save_type(&group_type(&f, JoinPolicy::Closed, None))
+            .await
+            .unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (newcomer, mail) = f.user("newcomer").await;
+        let g = f.group(&manager).await;
+        let gid = g.to_string();
+        let services = app.state.tap_services();
+        let add =
+            serde_json::json!({"kind": "member", "op": "add", "name_or_email": mail}).to_string();
+        assert_eq!(
+            host_group::add_relationship(services, &newcomer, &gid, &add)
+                .await
+                .unwrap_err(),
+            trovato_sdk::host_errors::ERR_GROUP_DENIED
+        );
+        assert_eq!(
+            host_group::add_relationship(services, &UserContext::background(), &gid, &add)
+                .await
+                .unwrap_err(),
+            trovato_sdk::host_errors::ERR_GROUP_DENIED
+        );
+        host_group::add_relationship(services, &manager, &gid, &add)
+            .await
+            .unwrap();
+        assert_eq!(f.state(g, &newcomer).await, Some(MemberState::Active));
     });
 }

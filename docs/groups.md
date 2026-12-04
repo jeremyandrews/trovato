@@ -353,8 +353,8 @@ membership as the acting user, and the group's rules decide every call:
 | Call | What it does |
 |---|---|
 | `is-member`, `member-roles`, `has-permission` | The user's standing in a group |
-| `my-groups`, `group-members` | Paged lists (at most 100 a page). `group-members` lists active members, and everyone to a user who may administer members |
-| `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join, a request or an acceptance, by the group's policy; for another user an addition, an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create` |
+| `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
+| `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance; for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
 | `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |
 | `group-types`, `save-group-type` | Read and save group types, for a user holding `administer group types` |
 
@@ -372,7 +372,7 @@ Refusals are `-110` invalid, `-111` not found, `-112` denied, `-113` conflict
 - The plugin item host call `query-items` drops a grouped item the viewer may
   not see through `check_access`, after its query, so its pages can come up
   short.
-- The directory and "My groups" are not stored Gather definitions, and the
+- The directory and "My groups" are not stored Gather definitions, My groups pages at 50 memberships, the directory lists the first 100 groups of each type, no group type has its own invitation sweep on a schedule (a lapsed invitation is hidden and replaced on use; `expire_invitations` clears at most 500 a call), and the
   `follow_group` flag is not registered: the site has no flags to register it
   with.
 - A deleted user's cached grants are not retired; nobody can sign in as
