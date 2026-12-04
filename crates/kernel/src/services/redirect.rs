@@ -417,33 +417,6 @@ impl Redirect {
         Ok(redirect)
     }
 
-    /// Whether this blog already has a redirect from `source` (canonicalized as
-    /// a write stores it) in `language`, other than `except`: the write a
-    /// unique `(tenant_id, source, language)` would refuse. `false` for a
-    /// source that does not canonicalize (the write refuses that itself).
-    pub async fn source_taken(
-        pool: &PgPool,
-        source: &str,
-        language: &str,
-        except: Option<Uuid>,
-    ) -> Result<bool> {
-        let Ok(source) = canonicalize_source(source) else {
-            return Ok(false);
-        };
-        let taken = sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM redirect WHERE source = $1 AND language = $2 \
-             AND id IS DISTINCT FROM $3{})",
-            crate::tenant_scope::sql_filter("tenant_id"),
-        )))
-        .bind(&source)
-        .bind(language)
-        .bind(except)
-        .fetch_one(pool)
-        .await
-        .context("failed to check the redirect source")?;
-        Ok(taken)
-    }
-
     /// Find a redirect by id.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
         let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(

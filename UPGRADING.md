@@ -171,19 +171,21 @@ downtime at each release needs to act.
 **What changed.** Hosted tenancy part 3
 ([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) lets two
 blogs each own the same alias, redirect source and menu link path.
-`20261224000104_incompatible_url_alias_unique_per_tenant.sql` replaces the
+`20261225000101_incompatible_url_alias_unique_per_tenant.sql` replaces the
 unique index on `url_alias (alias, language, stage_id)` with one on
 `(tenant_id, alias, language, stage_id)`. The previous release's config import
 names the old key as its `ON CONFLICT` arbiter, so it would fail on aliases
 against the new schema; the migration is therefore named `_incompatible_`, and
-older binaries refuse to start against it. `20261224000106_menu_link_unique_per_tenant.sql`
+older binaries refuse to start against it. `20261225000103_menu_link_unique_per_tenant.sql`
 widens `menu_link`'s unique index the same way (nothing in the previous release
 names that one). The `trovato_redirects` plugin's `004_tenant_id.sql` adds
 `redirect.tenant_id` and a unique constraint on `(tenant_id, source,
 language)`: where several redirects shared one source and language, only the
-newest was ever served, and the older ones are deleted. A redirect saved with
+newest was ever served, and the older ones are deleted (of two created in the
+same second, the one with the highest id is kept, which may not be the one
+that was served). A redirect saved with
 a source and language the blog already has is now refused instead of being
-stored behind the newer one. `20261224000105_file_reference_tenant_id.sql`
+stored behind the newer one. `20261225000102_file_reference_tenant_id.sql`
 adds `file_reference.tenant_id`, filled from each reference's item.
 
 **What to do.** Take the site offline (or drain to maintenance mode) before

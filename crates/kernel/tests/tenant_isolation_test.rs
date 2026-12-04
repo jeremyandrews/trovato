@@ -3372,28 +3372,183 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             ));
         }
 
-        // The admin form's duplicate check sees this blog's sources only.
-        let taken_on_b = tenant_scope::scope(
+        // A non-admin editor on A (the write's file check runs for them,
+        // not for administrators) naming B's file gets exactly what naming a
+        // missing file gets: the item saves with no reference. Their own
+        // upload on A is attached.
+        let (_, tenant_a) = seed_blog(app, "bg4e-out-a", admin).await;
+        let file_b2 = file_on(app, tenant_b, admin, &format!("out-b2-{m}.txt")).await;
+        let file_a = file_on(app, tenant_a, admin, &format!("out-a-{m}.txt")).await;
+        let editor = UserContext::authenticated(
+            admin,
+            vec![
+                "access content".to_string(),
+                "publish content".to_string(),
+                format!("create {ITEM_TYPE} content"),
+                format!("edit own {ITEM_TYPE} content"),
+            ],
+        );
+        let missing_url = format!("/files/2099/01/{}_missing.txt", Uuid::now_v7());
+        for (what, note, want_refs) in [
+            ("B's file", file_b2.url.clone(), 0_i64),
+            ("a missing file", missing_url, 0),
+            ("the editor's own file", file_a.url.clone(), 1),
+        ] {
+            let saved = tenant_scope::scope(
+                scope_of(tenant_a),
+                app.state.items().create(
+                    CreateItem {
+                        item_type: ITEM_TYPE.to_string(),
+                        title: format!("editor-{m}"),
+                        author_id: admin,
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(json!({ "note": note })),
+                        stage_id: Some(LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &editor,
+                ),
+            )
+            .await;
+            match saved {
+                Ok(item) => {
+                    let refs: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM file_reference WHERE item_id = $1",
+                    )
+                    .bind(item.id)
+                    .fetch_one(&app.db)
+                    .await
+                    .expect("count refs");
+                    if refs != want_refs {
+                        failures.push(format!(
+                            "an editor's item naming {what} holds {refs} reference(s), expected {want_refs}"
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("an editor naming {what} was refused: {e:#}")),
+            }
+        }
+
+        // A reference from A's published item to B's file (as one stored
+        // before references named a blog could be) never lists B's file to
+        // someone else on B: only an item of the file's own blog vouches.
+        let vouching = item_on(app, tenant_a, &format!("vouch-{m}"), admin, json!({}))
+            .await
+            .expect("A's vouching item");
+        sqlx::query("INSERT INTO file_reference (file_id, item_id, tenant_id) VALUES ($1, $2, $3)")
+            .bind(file_b2.id)
+            .bind(vouching)
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await
+            .expect("a cross-blog reference");
+        let listed = tenant_scope::scope(
             scope_of(tenant_b),
-            Redirect::source_taken(&app.db, &source, "en", None),
+            app.state.files().list_filtered_media(
+                None,
+                None,
+                None,
+                trovato_kernel::file::MediaScope::VisibleTo(Uuid::now_v7()),
+                "newest",
+                1000,
+                0,
+            ),
         )
         .await
-        .expect("source check on B");
-        let taken_on_network = tenant_scope::scope(
-            network,
-            Redirect::source_taken(&app.db, &source, "en", None),
+        .expect("B's media listing");
+        if listed.iter().any(|f| f.id == file_b2.id) {
+            failures.push("A's item made B's file visible in B's media listing".to_string());
+        }
+
+        // Clearing A's item's aliases on A (an edit on its stage) removes A's
+        // alias and leaves B's alias naming the same item path: B's row.
+        let mut alias_ids = Vec::new();
+        for (tenant, path) in [(tenant_a, format!("/a-clear-{m}")), (tenant_b, format!("/b-clear-{m}"))] {
+            let alias = tenant_scope::scope(
+                scope_of(tenant),
+                UrlAlias::create(
+                    &app.db,
+                    CreateUrlAlias {
+                        source: format!("/item/{vouching}"),
+                        alias: path,
+                        language: Some("en".to_string()),
+                        stage_id: Some(LIVE_STAGE_ID),
+                    },
+                ),
+            )
+            .await
+            .expect("an alias to A's item");
+            alias_ids.push(alias.id);
+        }
+        let item_a = tenant_scope::scope(scope_of(tenant_a), Item::find_by_id(&app.db, vouching))
+            .await
+            .expect("load A's item")
+            .expect("A's item");
+        tenant_scope::scope(
+            scope_of(tenant_a),
+            app.state.aliases().clear_for_item_on_its_stage(&item_a),
         )
         .await
-        .expect("source check on the network host");
-        let taken_by_itself = tenant_scope::scope(
-            network,
-            Redirect::source_taken(&app.db, &source, "en", Some(exported)),
+        .expect("clear A's aliases");
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM url_alias WHERE id = ANY($1) ORDER BY tenant_id = $2",
         )
+        .bind(&alias_ids)
+        .bind(tenant_a)
+        .fetch_all(&app.db)
         .await
-        .expect("source check excluding itself");
-        if taken_on_b || !taken_on_network || taken_by_itself {
+        .expect("aliases left");
+        if left != vec![alias_ids[1]] {
             failures.push(format!(
-                "source_taken: on B {taken_on_b}, on the network host {taken_on_network}, excluding itself {taken_by_itself}"
+                "clearing A's item's aliases left {left:?}, expected only B's {}",
+                alias_ids[1]
+            ));
+        }
+
+        // The admin form refuses a source and language the blog already
+        // redirects as a form error, and stores nothing.
+        let (_, admin_cookies) = admin_on(app, NETWORK_HOST).await;
+        let form_page = app
+            .request_with_cookies(
+                Request::get("/admin/config/redirects/add")
+                    .header(header::HOST, NETWORK_HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+                &admin_cookies,
+            )
+            .await;
+        let form_html = text_of(form_page).await;
+        let body = format!(
+            "{}&source={}&destination=%2Fsecond&status_code=301&language=en",
+            common::form_fields(&form_html, "redirect_form"),
+            urlencoding::encode(&source),
+        );
+        let response = app
+            .request_with_cookies(
+                Request::post("/admin/config/redirects/add")
+                    .header(header::HOST, NETWORK_HOST)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &admin_cookies,
+            )
+            .await;
+        let status = response.status();
+        let text = text_of(response).await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM redirect WHERE source = $1")
+            .bind(&source)
+            .fetch_one(&app.db)
+            .await
+            .expect("count");
+        if status != StatusCode::OK
+            || !text.contains("A redirect from this path in this language already exists.")
+            || count != 1
+        {
+            failures.push(format!(
+                "a duplicate redirect source answered {status} with {count} row(s)"
             ));
         }
 

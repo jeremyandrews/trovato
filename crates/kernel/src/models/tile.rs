@@ -1,5 +1,6 @@
 //! Tile (block) model for placing content in page regions.
 
+use crate::tenant_scope::scoped_sql as scoped;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
@@ -55,12 +56,6 @@ pub struct UpdateTile {
     pub status: Option<i32>,
     pub plugin: Option<String>,
     pub stage_id: Option<Uuid>,
-}
-
-/// Put the request's blog filter where `/*TENANT*/` stands: an
-/// `AND tenant_id = ...` in `host` mode, nothing otherwise.
-fn scoped(sql: &str) -> String {
-    sql.replace("/*TENANT*/", &crate::tenant_scope::sql_filter("tenant_id"))
 }
 
 impl Tile {

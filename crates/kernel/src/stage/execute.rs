@@ -116,7 +116,7 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, alias, language, source FROM url_alias WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, alias, language, source, tenant_id FROM url_alias WHERE stage_id = $1 ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -130,11 +130,12 @@ pub(crate) async fn load_snapshot(
             alias: r.get("alias"),
             language: r.get("language"),
             source: r.get("source"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path, parent_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, path, parent_id, tenant_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -147,6 +148,7 @@ pub(crate) async fn load_snapshot(
             id: r.get("id"),
             path: r.get("path"),
             parent: r.get("parent_id"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
@@ -301,7 +303,7 @@ async fn load_live(
     // Every path form `item_of_path` reads as a deleted item.
     let sources: Vec<String> = deleted.iter().flat_map(|id| item_paths(*id)).collect();
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, alias, source FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
+        "SELECT id, alias, source, tenant_id FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
          ORDER BY id{}",
         for_update(lock)
     )))
@@ -316,6 +318,7 @@ async fn load_live(
             id: r.get("id"),
             alias: r.get("alias"),
             source: r.get("source"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
@@ -329,7 +332,7 @@ async fn load_live(
             .map(|a| a.alias.clone()),
     );
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path FROM menu_link WHERE stage_id = $1 AND path = ANY($2) ORDER BY id{}",
+        "SELECT id, path, tenant_id FROM menu_link WHERE stage_id = $1 AND path = ANY($2) ORDER BY id{}",
         for_update(lock)
     )))
     .bind(target)
@@ -342,6 +345,7 @@ async fn load_live(
         .map(|r| LiveMenuLink {
             id: r.get("id"),
             path: r.get("path"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 

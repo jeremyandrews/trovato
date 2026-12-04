@@ -288,22 +288,23 @@ fn read_redirect(posted: &PostedForm) -> (RedirectValues, Option<i16>, Vec<Valid
     (values, status_code, errors)
 }
 
-/// Add the form error for a source and language this blog already redirects
-/// (other than the redirect being edited).
-async fn check_source_free(
-    state: &AppState,
-    values: &RedirectValues,
-    editing: Option<uuid::Uuid>,
-    errors: &mut Vec<ValidationError>,
-) {
-    match RedirectModel::source_taken(state.db(), &values.source, &values.language, editing).await {
-        Ok(false) => {}
-        Ok(true) => errors.push(ValidationError::field(
-            "source",
-            "A redirect from this path in this language already exists.",
-        )),
-        Err(e) => tracing::error!(error = %e, "failed to check the redirect source"),
-    }
+/// Whether `error` is the write refused because this blog already redirects
+/// the source in that language (the unique `(tenant_id, source, language)`).
+fn is_duplicate_source(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .is_some_and(|db| db.constraint() == Some("uq_redirect_tenant_source_language"))
+    })
+}
+
+/// The form error for a source and language this blog already redirects.
+fn duplicate_source_error() -> Vec<ValidationError> {
+    vec![ValidationError::field(
+        "source",
+        "A redirect from this path in this language already exists.",
+    )]
 }
 
 /// Render the add form, or the edit form of the redirect `editing`.
@@ -392,7 +393,6 @@ async fn add_redirect_submit(
         &mut errors,
     )
     .await;
-    check_source_free(&state, &values, None, &mut errors).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -418,6 +418,17 @@ async fn add_redirect_submit(
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to(BASE).into_response()
+        }
+        Err(e) if is_duplicate_source(&e) => {
+            render_redirect_form(
+                &state,
+                &session,
+                &user,
+                None,
+                &values,
+                &duplicate_source_error(),
+            )
+            .await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to create redirect");
@@ -473,7 +484,6 @@ async fn edit_redirect_submit(
         &mut errors,
     )
     .await;
-    check_source_free(&state, &values, Some(redirect_id), &mut errors).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -510,6 +520,17 @@ async fn edit_redirect_submit(
             Redirect::to(BASE).into_response()
         }
         Ok(None) => render_not_found(),
+        Err(e) if is_duplicate_source(&e) => {
+            render_redirect_form(
+                &state,
+                &session,
+                &user,
+                Some(redirect_id),
+                &values,
+                &duplicate_source_error(),
+            )
+            .await
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to update redirect");
             render_server_error(&format!("Failed to update redirect: {e}"))

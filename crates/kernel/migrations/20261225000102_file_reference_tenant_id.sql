@@ -10,3 +10,12 @@ UPDATE file_reference fr
   FROM item i
  WHERE i.id = fr.item_id
    AND fr.tenant_id IS DISTINCT FROM i.tenant_id;
+
+-- A reference from an item to a file of another blog was never meant to be
+-- stored (a write now skips such a file as one that does not exist); one
+-- written before this release would let that item vouch for the file in the
+-- other blog's media listing, so it goes.
+DELETE FROM file_reference fr
+ USING file_managed f
+ WHERE f.id = fr.file_id
+   AND f.tenant_id <> fr.tenant_id;

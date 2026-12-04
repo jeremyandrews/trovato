@@ -2,9 +2,11 @@
 -- the default tenant (the network's own), so a single site install is
 -- unchanged.
 --
--- A source and language now name one redirect per blog. Lookups already took
--- the newest row of a duplicated pair (`ORDER BY created DESC LIMIT 1`), so
--- only the shadowed older rows go before the constraint is added. A constraint
+-- A source and language now name one redirect per blog. Lookups took the
+-- newest row of a duplicated pair (`ORDER BY created DESC LIMIT 1`), so the
+-- older rows were never served and go before the constraint is added. Two
+-- rows created in the same second had no defined order; of those, the one
+-- with the highest id is kept, which may not be the one that was served. A constraint
 -- rather than a bare index, so config import re-keys a row that collides.
 --
 -- trovato:contract 0.105.0: nothing in the previous release depends on a source being repeatable; a redirect written twice with one source and language is now refused instead of stored behind the newer one

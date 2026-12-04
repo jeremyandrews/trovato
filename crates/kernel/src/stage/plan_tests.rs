@@ -85,12 +85,14 @@ fn a_skipped_alias_keeps_its_steps_and_its_menu_links_out() {
         stage_id: stage(),
         items: vec![staged_item(staged, 5)],
         aliases: vec![StagedAlias {
+            tenant: None,
             id: alias_id,
             alias: "/about".into(),
             language: "en".into(),
             source: format!("/item/{staged}"),
         }],
         menu_links: vec![StagedMenuLink {
+            tenant: None,
             id: link_id,
             path: "/about".into(),
             parent: None,
@@ -166,6 +168,7 @@ fn an_item_in_two_stages_is_cross_stage_and_skip_keeps_it_and_its_alias() {
         stage_id: stage(),
         items: vec![staged_item(page, 10)],
         aliases: vec![StagedAlias {
+            tenant: None,
             id: alias_id,
             alias: "/x".into(),
             language: "en".into(),
@@ -199,6 +202,7 @@ fn deleting_an_item_deletes_what_points_at_it() {
     let snapshot = PublishSnapshot {
         stage_id: stage(),
         aliases: vec![StagedAlias {
+            tenant: None,
             id: staged_alias,
             alias: "/doomed-too".into(),
             language: "en".into(),
@@ -211,20 +215,24 @@ fn deleting_an_item_deletes_what_points_at_it() {
         live: LiveState {
             items: vec![live_item_row(doomed, 10)],
             aliases: vec![LiveAlias {
+                tenant: None,
                 id: live_alias,
                 alias: "/doomed".into(),
                 source: source.clone(),
             }],
             menu_links: vec![
                 LiveMenuLink {
+                    tenant: None,
                     id: link_to_item,
                     path: source.clone(),
                 },
                 LiveMenuLink {
+                    tenant: None,
                     id: link_to_alias,
                     path: "/doomed".into(),
                 },
                 LiveMenuLink {
+                    tenant: None,
                     id: unrelated_link,
                     path: "/contact".into(),
                 },
@@ -246,6 +254,57 @@ fn deleting_an_item_deletes_what_points_at_it() {
     );
 }
 
+/// Hosted tenancy: an alias path is one blog's. Deleting blog A's item takes
+/// A's link to A's `/about` with it, never blog B's link to B's own `/about`.
+#[test]
+fn deleting_an_item_leaves_another_blogs_link_to_the_same_path() {
+    let doomed = item(0);
+    let blog_a = Some(Uuid::from_u128(900));
+    let blog_b = Some(Uuid::from_u128(901));
+    let alias_a = Uuid::from_u128(1000);
+    let link_a = Uuid::from_u128(2000);
+    let link_b = Uuid::from_u128(2001);
+    let snapshot = PublishSnapshot {
+        stage_id: stage(),
+        deletions: vec![Deletion::Item {
+            id: doomed,
+            deleted_at: 50,
+        }],
+        live: LiveState {
+            items: vec![live_item_row(doomed, 10)],
+            aliases: vec![LiveAlias {
+                tenant: blog_a,
+                id: alias_a,
+                alias: "/about".into(),
+                source: format!("/item/{doomed}"),
+            }],
+            menu_links: vec![
+                LiveMenuLink {
+                    tenant: blog_a,
+                    id: link_a,
+                    path: "/about".into(),
+                },
+                LiveMenuLink {
+                    tenant: blog_b,
+                    id: link_b,
+                    path: "/about".into(),
+                },
+            ],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let plan = plan_publish(&snapshot, &ConflictResolution::Cancel);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PublishStep::DeleteItem { id: doomed },
+            PublishStep::DeleteAlias { id: alias_a },
+            PublishStep::DeleteMenuLink { id: link_a },
+        ]
+    );
+}
+
 #[test]
 fn a_reference_to_an_item_not_on_live_is_held_and_reported() {
     let elsewhere = item(3);
@@ -254,12 +313,14 @@ fn a_reference_to_an_item_not_on_live_is_held_and_reported() {
     let snapshot = PublishSnapshot {
         stage_id: stage(),
         aliases: vec![StagedAlias {
+            tenant: None,
             id: alias_id,
             alias: "/held".into(),
             language: "en".into(),
             source: format!("/item/{elsewhere}"),
         }],
         menu_links: vec![StagedMenuLink {
+            tenant: None,
             id: link_id,
             path: "/held".into(),
             parent: None,
@@ -296,6 +357,7 @@ fn an_upper_case_reference_to_an_item_not_on_live_is_held() {
     let snapshot = PublishSnapshot {
         stage_id: stage(),
         aliases: vec![StagedAlias {
+            tenant: None,
             id: Uuid::from_u128(1000),
             alias: "/shouty".into(),
             language: "en".into(),
@@ -316,12 +378,14 @@ fn deleting_an_item_spares_a_staged_alias_to_it_that_is_skipped() {
     let snapshot = PublishSnapshot {
         stage_id: stage(),
         aliases: vec![StagedAlias {
+            tenant: None,
             id: alias_id,
             alias: "/x".into(),
             language: "en".into(),
             source: format!("/item/{doomed}"),
         }],
         menu_links: vec![StagedMenuLink {
+            tenant: None,
             id: link_id,
             path: "/x".into(),
             parent: None,
@@ -369,16 +433,19 @@ fn a_child_menu_link_stays_with_a_parent_held_on_the_stage() {
         stage_id: stage(),
         menu_links: vec![
             StagedMenuLink {
+                tenant: None,
                 id: parent,
                 path: format!("/item/{}", item(5)),
                 parent: None,
             },
             StagedMenuLink {
+                tenant: None,
                 id: child,
                 path: "/contact".into(),
                 parent: Some(parent),
             },
             StagedMenuLink {
+                tenant: None,
                 id: grandchild,
                 path: "/contact".into(),
                 parent: Some(child),
@@ -793,6 +860,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
     for (n, (a, l, source)) in raw.staged_aliases.iter().enumerate() {
         if keys.insert((*a, *l)) {
             snapshot.aliases.push(StagedAlias {
+                tenant: None,
                 id: Uuid::from_u128(1000 + n as u128),
                 alias: ALIAS_TEXTS[*a].to_string(),
                 language: LANGUAGES[*l].to_string(),
@@ -804,6 +872,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
     for (n, (a, l, source)) in raw.live_aliases.iter().enumerate() {
         if keys.insert((*a, *l)) {
             snapshot.live.aliases.push(LiveAlias {
+                tenant: None,
                 id: Uuid::from_u128(1500 + n as u128),
                 alias: ALIAS_TEXTS[*a].to_string(),
                 source: source.clone(),
@@ -816,6 +885,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
             .filter(|p| *p < n)
             .map(|p| Uuid::from_u128(2000 + p as u128));
         snapshot.menu_links.push(StagedMenuLink {
+            tenant: None,
             id: Uuid::from_u128(2000 + n as u128),
             path: path.clone(),
             parent,
@@ -823,6 +893,7 @@ fn build(raw: &Raw) -> PublishSnapshot {
     }
     for (n, path) in raw.live_links.iter().enumerate() {
         snapshot.live.menu_links.push(LiveMenuLink {
+            tenant: None,
             id: Uuid::from_u128(2500 + n as u128),
             path: path.clone(),
         });

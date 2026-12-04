@@ -2,6 +2,7 @@
 //!
 //! Handles file uploads, metadata storage, and cleanup.
 
+use crate::tenant_scope::scoped_sql as tenant_scoped;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -131,7 +132,8 @@ fn media_scope_clause(first: u8) -> String {
     format!(
         " AND (owner_id = ${first} OR EXISTS (\
          SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id \
-         WHERE fr.file_id = file_managed.id AND i.status = 1 AND i.stage_id = ${stage}))"
+         WHERE fr.file_id = file_managed.id AND i.tenant_id = file_managed.tenant_id \
+         AND i.status = 1 AND i.stage_id = ${stage}))"
     )
 }
 
@@ -232,12 +234,6 @@ pub struct StoreFile<'a> {
     pub alt_text: Option<&'a str>,
     /// Tenant scoping for the storage URI.
     pub tenant_id: Option<Uuid>,
-}
-
-/// `sql` with the request's blog filter where `/*TENANT*/` stands: an
-/// `AND tenant_id = ...` in `host` mode, nothing otherwise.
-fn tenant_scoped(sql: &str) -> String {
-    sql.replace("/*TENANT*/", &crate::tenant_scope::sql_filter("tenant_id"))
 }
 
 /// File upload result.
@@ -414,7 +410,7 @@ impl FileService {
                 (uri, changed)
             }
             None => (
-                self.new_storage_uri(file.filename, file.tenant_id).await?,
+                self.new_storage_uri(file.filename, file.tenant_id)?,
                 true,
             ),
         };
@@ -503,7 +499,7 @@ impl FileService {
 
     /// A fresh storage URI for `filename`, under the tenant's prefix if it has
     /// one. The scheme is the storage's own.
-    async fn new_storage_uri(&self, filename: &str, tenant_id: Option<Uuid>) -> Result<String> {
+    fn new_storage_uri(&self, filename: &str, tenant_id: Option<Uuid>) -> Result<String> {
         // Determine tenant prefix for URI. Default tenant uses no prefix
         // (backward compatible with existing files).
         let tenant_prefix = match tenant_id {

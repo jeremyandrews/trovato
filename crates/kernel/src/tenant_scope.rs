@@ -146,6 +146,13 @@ pub fn sql_filter(column: &str) -> String {
     }
 }
 
+/// `sql` with [`sql_filter`] on its `tenant_id` column where the marker
+/// `/*TENANT*/` stands: an `AND tenant_id = ...` in a scope, nothing outside
+/// one. The per blog models write their statements with the marker.
+pub fn scoped_sql(sql: &str) -> String {
+    sql.replace("/*TENANT*/", &sql_filter("tenant_id"))
+}
+
 /// The tags the current request's blog sees, as an `AND` condition on
 /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags, and
 /// the workflow stages (tags of the `stages` vocabulary), which every blog

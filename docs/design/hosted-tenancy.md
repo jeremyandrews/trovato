@@ -764,7 +764,7 @@ Re-verified against `main` first. The recheck matched the design for
 
 **What changed.**
 
-- `url_alias`: migration `20261224000104` makes the unique key
+- `url_alias`: migration `20261225000101` makes the unique key
   `(tenant_id, alias, language, stage_id)`. Every read, update and delete
   in `models/url_alias.rs` carries the request's blog in the statement that
   already ran (no statement added), a create stores it, and `pathauto`'s
@@ -781,7 +781,7 @@ Re-verified against `main` first. The recheck matched the design for
   `RedirectCache` is keyed
   `(tenant_id, source, language)`; the 10,000 entry cap is still one cap
   for every blog.
-- Files: migration `20261224000105` adds `file_reference.tenant_id`
+- Files: migration `20261225000102` adds `file_reference.tenant_id`
   (backfilled from the item). Reads, listings, counts, updates and deletes of
   `file_managed` filter by blog; a file of another blog is never servable,
   not even to an administrator. A write that names one (by path or by a
@@ -791,7 +791,7 @@ Re-verified against `main` first. The recheck matched the design for
   accessibility report and the menu list counts read the blog's own rows
   only.
 - Menu links and tiles: reads and writes filter by blog; migration
-  `20261224000106` makes the menu link key `(tenant_id, path, menu_name,
+  `20261225000103` makes the menu link key `(tenant_id, path, menu_name,
   stage_id)`; the config menu cache is keyed by blog.
 - Writes that run on the network host or outside any blog (stage publish
   and discard, config import, the CLI) keep each row on the blog it is on,
