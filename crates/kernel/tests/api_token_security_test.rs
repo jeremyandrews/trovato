@@ -79,7 +79,7 @@ async fn create(
             .header("x-forwarded-for", ip)
             .header("x-csrf-token", csrf)
             .body(Body::from(
-                serde_json::json!({ "name": name, "expires_in_days": 30 }).to_string(),
+                serde_json::json!({ "name": name, "scopes": ["content:read"], "expires_in_days": 30 }).to_string(),
             ))
             .unwrap(),
         cookies,

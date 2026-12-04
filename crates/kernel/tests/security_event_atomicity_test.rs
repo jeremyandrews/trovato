@@ -320,7 +320,7 @@ fn an_api_token_whose_event_fails_is_not_issued() {
                     .header(header::USER_AGENT, &agent)
                     .header("x-csrf-token", csrf)
                     .body(Body::from(
-                        serde_json::json!({ "name": "b277", "expires_in_days": 30 }).to_string(),
+                        serde_json::json!({ "name": "b277", "scopes": ["content:read"], "expires_in_days": 30 }).to_string(),
                     ))
                     .unwrap(),
                 &cookies,
