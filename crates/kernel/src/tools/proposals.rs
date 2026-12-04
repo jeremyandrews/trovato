@@ -126,7 +126,6 @@ macro_rules! select_proposal {
     };
 }
 
-
 impl Proposal {
     /// Whether the proposal is a destructive one.
     pub fn is_destructive(&self) -> bool {
@@ -237,7 +236,11 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
         user_id: Some(user_id),
         credential_id: new.principal.credential.id(),
         credential_kind: new.principal.credential.kind().to_string(),
-        oauth_client_id: new.principal.credential.oauth_client_id().map(str::to_string),
+        oauth_client_id: new
+            .principal
+            .credential
+            .oauth_client_id()
+            .map(str::to_string),
         input: new.audit_input,
         outcome: "proposal".to_string(),
         proposal_id: Some(new.id),
@@ -257,10 +260,10 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
 /// One proposal by id.
 pub async fn find(pool: &PgPool, id: Uuid) -> Result<Option<Proposal>> {
     sqlx::query_as::<_, Proposal>(select_proposal!("WHERE p.id = $1"))
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .context("failed to load a proposal")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to load a proposal")
 }
 
 /// What the listing filters on.
@@ -459,26 +462,25 @@ pub async fn apply(
         return Err(DecideError::Busy);
     }
 
-    let ran: Result<String, String> = if registry().get(&proposal.tool).is_some()
-        && proposal.conversation_id.is_none()
-    {
-        match invoke_origin(
-            state,
-            &principal,
-            Channel::Form,
-            &proposal.tool,
-            proposal.input.clone(),
-            Mode::Execute,
-            Origin::Apply(proposal.id),
-        )
-        .await
-        {
-            Ok(done) => Ok(cut(&done.into_value().to_string())),
-            Err(error) => Err(refusal_words(&error)),
-        }
-    } else {
-        apply_plugin_tool(state, &user, &proposal).await
-    };
+    let ran: Result<String, String> =
+        if registry().get(&proposal.tool).is_some() && proposal.conversation_id.is_none() {
+            match invoke_origin(
+                state,
+                &principal,
+                Channel::Form,
+                &proposal.tool,
+                proposal.input.clone(),
+                Mode::Execute,
+                Origin::Apply(proposal.id),
+            )
+            .await
+            {
+                Ok(done) => Ok(cut(&done.into_value().to_string())),
+                Err(error) => Err(refusal_words(&error)),
+            }
+        } else {
+            apply_plugin_tool(state, &user, &proposal).await
+        };
 
     let (state_now, text) = match &ran {
         Ok(text) => (APPLIED, text.clone()),

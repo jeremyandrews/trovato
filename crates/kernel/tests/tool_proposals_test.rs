@@ -11,7 +11,7 @@ use common::{TestApp, run_test, shared_app};
 use serde_json::{Value, json};
 use sqlx::Row;
 use trovato_kernel::models::api_token::ApiToken;
-use trovato_kernel::tools::{Channel, Mode, Principal, ToolError, invoke};
+use trovato_kernel::tools::{Channel, Mode, Principal, ToolError, invoke, proposals};
 use uuid::Uuid;
 
 struct Actors {
@@ -154,6 +154,10 @@ async fn press(app: &TestApp, cookies: &str, id: &str, button: &str, extra: &str
     }
     let html = body_text(page).await;
     let form_id = format!("proposal_{button}_form");
+    // A decided proposal offers no buttons: there is nothing to press.
+    if common::form_in(&html, &form_id).is_none() {
+        return StatusCode::CONFLICT;
+    }
     let mut body = common::form_fields(&html, &form_id);
     body.push_str(extra);
     app.request_with_cookies(
@@ -190,16 +194,31 @@ fn the_caller_by_effect_matrix() {
 
         let callers: [(&str, Principal, Channel); 4] = [
             ("session", Principal::session(a.admin), Channel::Api),
-            ("api_token", Principal::api_token(a.admin, Uuid::nil()), Channel::Api),
-            ("mcp", Principal::api_token(a.admin, Uuid::nil()), Channel::Mcp),
+            (
+                "api_token",
+                Principal::api_token(a.admin, Uuid::nil()),
+                Channel::Api,
+            ),
+            (
+                "mcp",
+                Principal::api_token(a.admin, Uuid::nil()),
+                Channel::Mcp,
+            ),
             ("assistant", Principal::session(a.admin), Channel::Assistant),
         ];
         for (name, principal, channel) in callers {
             // read: runs for everyone.
-            let read = invoke(&app.state, &principal, channel, "item_list", json!({}), Mode::Execute)
-                .await
-                .unwrap()
-                .into_value();
+            let read = invoke(
+                &app.state,
+                &principal,
+                channel,
+                "item_list",
+                json!({}),
+                Mode::Execute,
+            )
+            .await
+            .unwrap()
+            .into_value();
             assert!(!is_proposal(&read), "{name} read must run");
             matrix.push(format!("{name:10} read        ran"));
 
@@ -218,21 +237,47 @@ fn the_caller_by_effect_matrix() {
             .into_value();
             let direct = name == "session";
             assert_eq!(is_proposal(&out), !direct, "{name} write: {out}");
-            assert_eq!(item_count(app, &title).await, i64::from(direct), "{name} write changed the database wrongly");
-            matrix.push(format!("{name:10} write       {}", if direct { "ran" } else { "proposal" }));
+            assert_eq!(
+                item_count(app, &title).await,
+                i64::from(direct),
+                "{name} write changed the database wrongly"
+            );
+            matrix.push(format!(
+                "{name:10} write       {}",
+                if direct { "ran" } else { "proposal" }
+            ));
 
             // destructive.
-            let victim = make_item(app, a.admin, &format!("victim-{name}-{}", Uuid::now_v7().simple())).await;
-            let out = invoke(&app.state, &principal, channel, "item_delete", json!({"id": victim}), Mode::Execute)
-                .await
-                .unwrap()
-                .into_value();
+            let victim = make_item(
+                app,
+                a.admin,
+                &format!("victim-{name}-{}", Uuid::now_v7().simple()),
+            )
+            .await;
+            let out = invoke(
+                &app.state,
+                &principal,
+                channel,
+                "item_delete",
+                json!({"id": victim}),
+                Mode::Execute,
+            )
+            .await
+            .unwrap()
+            .into_value();
             assert_eq!(is_proposal(&out), !direct, "{name} destructive: {out}");
-            assert_eq!(item_exists(app, victim).await, !direct, "{name} destructive changed the database wrongly");
+            assert_eq!(
+                item_exists(app, victim).await,
+                !direct,
+                "{name} destructive changed the database wrongly"
+            );
             if !direct {
                 assert_eq!(out["effect"], "destructive");
             }
-            matrix.push(format!("{name:10} destructive {}", if direct { "ran" } else { "proposal" }));
+            matrix.push(format!(
+                "{name:10} destructive {}",
+                if direct { "ran" } else { "proposal" }
+            ));
         }
 
         // On the JSON API a token write is HTTP 202 with the receipt.
@@ -274,11 +319,20 @@ fn applying_runs_the_stored_input_as_the_person_and_is_audited() {
         .into_value();
         let id = out["proposal_id"].as_str().unwrap().to_string();
         assert_eq!(proposal_state(app, &id).await, "proposed");
-        assert_eq!(item_count(app, &title).await, 0, "nothing changes before apply");
+        assert_eq!(
+            item_count(app, &title).await,
+            0,
+            "nothing changes before apply"
+        );
 
         // The list and the page show it.
         let list = app
-            .request_with_cookies(Request::get("/admin/proposals").body(Body::empty()).unwrap(), &a.admin_cookies)
+            .request_with_cookies(
+                Request::get("/admin/proposals")
+                    .body(Body::empty())
+                    .unwrap(),
+                &a.admin_cookies,
+            )
             .await;
         assert_eq!(list.status(), StatusCode::OK);
         assert!(body_text(list).await.contains(&title));
@@ -287,11 +341,12 @@ fn applying_runs_the_stored_input_as_the_person_and_is_audited() {
         assert!(status.is_redirection() || status.is_success(), "{status}");
         assert_eq!(item_count(app, &title).await, 1);
         assert_eq!(proposal_state(app, &id).await, "applied");
-        let decided_by: Uuid = sqlx::query_scalar("SELECT decided_by FROM tool_proposal WHERE id = $1::uuid")
-            .bind(&id)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let decided_by: Uuid =
+            sqlx::query_scalar("SELECT decided_by FROM tool_proposal WHERE id = $1::uuid")
+                .bind(&id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
         assert_eq!(decided_by, a.admin);
 
         // One row for the proposal, one for the apply.
@@ -300,8 +355,17 @@ fn applying_runs_the_stored_input_as_the_person_and_is_audited() {
         assert_eq!(rows[0].0, "proposal");
         assert_eq!(rows[1].0, "ok");
 
-        // A second apply does nothing.
-        press(app, &a.admin_cookies, &id, "apply", "").await;
+        // A second apply does nothing: the page offers no button, and the
+        // apply path itself refuses a closed proposal.
+        assert_eq!(
+            press(app, &a.admin_cookies, &id, "apply", "").await,
+            StatusCode::CONFLICT
+        );
+        let again = proposals::apply(&app.state, a.admin, id.parse().unwrap(), true).await;
+        assert!(
+            matches!(again, Err(proposals::DecideError::Closed(_))),
+            "{again:?}"
+        );
         assert_eq!(item_count(app, &title).await, 1);
     });
 }
@@ -313,7 +377,8 @@ fn a_person_without_the_permission_cannot_apply() {
         let a = actors(app).await;
         // May review proposals, but may not create content.
         let (reviewer, cookies) =
-            common::user_holding(app, "prop_reviewer", &["apply proposals", "access content"]).await;
+            common::user_holding(app, "prop_reviewer", &["apply proposals", "access content"])
+                .await;
         cleanup_for(app, reviewer);
         let title = format!("denied-{}", Uuid::now_v7().simple());
         let out = invoke(
@@ -329,16 +394,24 @@ fn a_person_without_the_permission_cannot_apply() {
         .into_value();
         let id = out["proposal_id"].as_str().unwrap().to_string();
         press(app, &cookies, &id, "apply", "").await;
-        assert_eq!(item_count(app, &title).await, 0, "applied without the permission");
+        assert_eq!(
+            item_count(app, &title).await,
+            0,
+            "applied without the permission"
+        );
         assert_eq!(proposal_state(app, &id).await, "proposed");
         let refused = invocations(app, &id).await;
         assert!(refused.iter().any(|(o, _)| o == "forbidden"), "{refused:?}");
 
         // A user with no right to review at all cannot even open it.
-        let (nobody, nobody_cookies) = common::user_holding(app, "prop_nobody", &["access content"]).await;
+        let (nobody, nobody_cookies) =
+            common::user_holding(app, "prop_nobody", &["access content"]).await;
         cleanup_for(app, nobody);
         let status = press(app, &nobody_cookies, &id, "apply", "").await;
-        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND, "{status}");
+        assert!(
+            status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND,
+            "{status}"
+        );
         assert_eq!(item_count(app, &title).await, 0);
     });
 }
@@ -361,11 +434,19 @@ fn applying_after_the_item_became_inaccessible_is_refused() {
         .unwrap()
         .into_value();
         let id = out["proposal_id"].as_str().unwrap().to_string();
-        sqlx::query("DELETE FROM item WHERE id = $1").bind(item).execute(&app.db).await.unwrap();
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .unwrap();
 
         press(app, &a.admin_cookies, &id, "apply", "").await;
         assert!(!item_exists(app, item).await);
-        assert_eq!(proposal_state(app, &id).await, "proposed", "a refused apply is not an apply");
+        assert_eq!(
+            proposal_state(app, &id).await,
+            "proposed",
+            "a refused apply is not an apply"
+        );
         let rows = invocations(app, &id).await;
         assert!(rows.iter().any(|(o, _)| o == "not_found"), "{rows:?}");
     });
@@ -400,7 +481,10 @@ fn rejecting_and_expiring_change_nothing_and_leave_records() {
         assert_eq!(proposal_state(app, &rejected).await, "rejected");
         assert!(item_exists(app, victim).await);
         let rows = invocations(app, &rejected).await;
-        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["proposal", "rejected"]);
+        assert_eq!(
+            rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["proposal", "rejected"]
+        );
 
         let expired = propose().await;
         sqlx::query("UPDATE tool_proposal SET expires = 1 WHERE id = $1::uuid")
@@ -408,18 +492,28 @@ fn rejecting_and_expiring_change_nothing_and_leave_records() {
             .execute(&app.db)
             .await
             .unwrap();
-        let swept = trovato_kernel::tools::proposals::expire(&app.db).await.unwrap();
+        let swept = trovato_kernel::tools::proposals::expire(&app.db)
+            .await
+            .unwrap();
         assert!(swept >= 1);
         assert_eq!(proposal_state(app, &expired).await, "expired");
         // An expired proposal cannot be applied.
         press(app, &a.admin_cookies, &expired, "apply", "&confirm=1").await;
+        let late = proposals::apply(&app.state, a.admin, expired.parse().unwrap(), true).await;
+        assert!(
+            matches!(late, Err(proposals::DecideError::Closed(_))),
+            "{late:?}"
+        );
         assert!(item_exists(app, victim).await);
         assert_eq!(proposal_state(app, &expired).await, "expired");
 
         // A destructive apply needs the confirmation.
         let pending = propose().await;
         press(app, &a.admin_cookies, &pending, "apply", "").await;
-        assert!(item_exists(app, victim).await, "applied without the confirm");
+        assert!(
+            item_exists(app, victim).await,
+            "applied without the confirm"
+        );
         assert_eq!(proposal_state(app, &pending).await, "proposed");
         press(app, &a.admin_cookies, &pending, "apply", "&confirm=1").await;
         assert!(!item_exists(app, victim).await);
@@ -432,7 +526,8 @@ fn proposal_get_shows_a_requester_only_their_own() {
     run_test(async {
         let app = shared_app().await;
         let a = actors(app).await;
-        let (other, _) = common::user_holding(app, "prop_other", &["access content", "create content"]).await;
+        let (other, _) =
+            common::user_holding(app, "prop_other", &["access content", "create content"]).await;
         cleanup_for(app, other);
         let out = invoke(
             &app.state,
@@ -469,6 +564,9 @@ fn proposal_get_shows_a_requester_only_their_own() {
             Mode::Execute,
         )
         .await;
-        assert!(matches!(theirs, Err(ToolError::NotFound { .. })), "{theirs:?}");
+        assert!(
+            matches!(theirs, Err(ToolError::NotFound { .. })),
+            "{theirs:?}"
+        );
     });
 }

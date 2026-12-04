@@ -58,8 +58,10 @@ async fn apply(
         .execute(state.db())
         .await;
     match result {
-        Ok(done) => Ok(serde_json::from_str(&done.proposal.outcome.unwrap_or_default())
-            .expect("the outcome is the tool's output")),
+        Ok(done) => Ok(
+            serde_json::from_str(&done.proposal.outcome.unwrap_or_default())
+                .expect("the outcome is the tool's output"),
+        ),
         Err(DecideError::Refused(words)) => Err(words),
         Err(other) => panic!("the apply did not run: {other:?}"),
     }
@@ -73,7 +75,9 @@ async fn call_applied(
     name: &str,
     args: serde_json::Value,
 ) -> serde_json::Value {
-    let receipt = call(server, name, args).await.expect("the write is accepted");
+    let receipt = call(server, name, args)
+        .await
+        .expect("the write is accepted");
     apply(state, person, proposal_id(&receipt))
         .await
         .expect("the person may apply it")
@@ -186,7 +190,8 @@ fn create_and_delete_item_via_tools() {
         let ctx = shared_app().await;
         let server = ctx.mcp_server();
 
-        let args = serde_json::json!({"content_type": "page", "title": "MCP Created Item", "status": 1});
+        let args =
+            serde_json::json!({"content_type": "page", "title": "MCP Created Item", "status": 1});
         let receipt = call(&server, "item_create", args)
             .await
             .expect("item_create is accepted");

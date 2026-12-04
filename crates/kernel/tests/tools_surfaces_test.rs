@@ -386,7 +386,11 @@ fn an_unknown_tool_and_a_preview_are_recorded_and_told_apart() {
             Some(serde_json::json!({"id": id})),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "a token's delete is a proposal");
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a token's delete is a proposal"
+        );
         let outcomes: Vec<String> = sqlx::query_scalar(
             "SELECT outcome FROM tool_invocation WHERE user_id = $1 AND tool = 'item_delete' \
              ORDER BY created, id",

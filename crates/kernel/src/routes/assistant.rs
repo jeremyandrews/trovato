@@ -42,7 +42,6 @@ use uuid::Uuid;
 use crate::assistant::RegisteredScope;
 use crate::error::AppError;
 use crate::models::assistant::{Conversation, STATUS_OPEN, TranscriptEntry, now as epoch_now};
-use crate::tools::proposals::{self, DecideError, Proposal};
 use crate::routes::helpers::{get_user_context, html_escape};
 use crate::services::ai_assistant::{
     AssistantConfig, TurnRequest, dispatch_context, run_turn, truncate_snapshot,
@@ -51,6 +50,7 @@ use crate::services::ai_provider::AiOperationType;
 use crate::services::ai_token_budget::BudgetAction;
 use crate::state::AppState;
 use crate::tap::UserContext;
+use crate::tools::proposals::{self, DecideError, Proposal};
 
 /// Longest message a person may send, in characters.
 const MAX_MESSAGE_CHARS: usize = 4096;
@@ -1059,9 +1059,14 @@ async fn run_resolve(
             .await
             .map(|done| (done.proposal.outcome.clone().unwrap_or_default(), true))
     } else {
-        proposals::reject(&state, user.id, proposal.id, crate::tools::Channel::Assistant)
-            .await
-            .map(|_| (String::new(), false))
+        proposals::reject(
+            &state,
+            user.id,
+            proposal.id,
+            crate::tools::Channel::Assistant,
+        )
+        .await
+        .map(|_| (String::new(), false))
     };
     let note = match outcome {
         Ok((result, true)) => format!("Applied: {}. {result}", proposal.summary),

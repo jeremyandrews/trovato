@@ -56,11 +56,11 @@ use uuid::Uuid;
 use crate::assistant::RegisteredScope;
 use crate::models::SiteConfig;
 use crate::models::assistant::{Conversation, TranscriptEntry, now as epoch_now};
-use crate::tools::proposals::{self, PROPOSED as PROPOSAL_PROPOSED};
 use crate::services::ai_provider::{AiCaller, ChatRequest, ResolvedProvider};
 use crate::services::ai_tools::{ChatCompletion, ChatMessage, ToolCall, ToolSpec};
 use crate::state::AppState;
 use crate::tap::{RequestState, UserContext};
+use crate::tools::proposals::{self, PROPOSED as PROPOSAL_PROPOSED};
 
 // =============================================================================
 // Configuration

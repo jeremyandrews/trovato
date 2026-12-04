@@ -122,11 +122,16 @@ fn stage_tools_review_and_publish_for_a_publisher() {
             .expect("publish is accepted as a proposal")
             .structured_content
             .expect("a receipt");
-        let id: Uuid = receipt["proposal_id"].as_str().expect("proposal_id").parse().unwrap();
+        let id: Uuid = receipt["proposal_id"]
+            .as_str()
+            .expect("proposal_id")
+            .parse()
+            .unwrap();
         assert_eq!(receipt["effect"], "write", "{receipt}");
-        let applied = trovato_kernel::tools::proposals::apply(&ctx.state, ctx.admin_user.id, id, true)
-            .await
-            .expect("the person applies the publish");
+        let applied =
+            trovato_kernel::tools::proposals::apply(&ctx.state, ctx.admin_user.id, id, true)
+                .await
+                .expect("the person applies the publish");
         let outcome: serde_json::Value =
             serde_json::from_str(&applied.proposal.outcome.unwrap_or_default()).unwrap();
         sqlx::query("DELETE FROM tool_proposal WHERE id = $1")

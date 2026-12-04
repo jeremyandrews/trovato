@@ -150,8 +150,8 @@ async fn invoke_in_origin(
     let result = run(
         registry, state, principal, channel, name, &input, mode, origin,
     )
-        .instrument(span)
-        .await;
+    .instrument(span)
+    .await;
     let outcome = match &result {
         Ok(_) => "ok",
         Err((_, error)) => error.kind(),
@@ -346,7 +346,10 @@ fn validate_input(tool: &Tool, input: &Value) -> Result<(), ToolError> {
 }
 
 /// The caller's account and permissions, loaded for this call.
-pub(super) async fn resolve_user(state: &AppState, principal: &Principal) -> Result<UserContext, ToolError> {
+pub(super) async fn resolve_user(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<UserContext, ToolError> {
     let Some(user_id) = principal.user_id else {
         return Ok(UserContext::anonymous());
     };

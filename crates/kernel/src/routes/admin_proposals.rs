@@ -220,11 +220,11 @@ async fn show_proposal(
         let reject = crate::form::Form::new(REJECT_FORM_ID)
             .action(format!("{here}/reject"))
             .element("op", FormElement::submit("Reject").weight(10));
-        let apply_html = match admin_form::render_in(&state, &session, &viewer, &text, apply, &[]).await
-        {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
+        let apply_html =
+            match admin_form::render_in(&state, &session, &viewer, &text, apply, &[]).await {
+                Ok(html) => html,
+                Err(response) => return response,
+            };
         let reject_html =
             match admin_form::render_in(&state, &session, &viewer, &text, reject, &[]).await {
                 Ok(html) => html,
@@ -259,12 +259,20 @@ async fn apply_proposal(
         Err(refusal) => return refusal,
     };
     let posted = PostedForm(pairs);
-    let form_state =
-        match admin_form::check(&state, &session, &user, &posted, APPLY_FORM_ID, Vec::new()).await {
-            Ok(form_state) => form_state,
-            Err(Ok(errors)) => return admin_form::refused(&errors),
-            Err(Err(response)) => return response,
-        };
+    let form_state = match admin_form::check(
+        &state,
+        &session,
+        &user,
+        &posted,
+        APPLY_FORM_ID,
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
     let confirmed = posted
         .get("confirm")
         .is_some_and(|v| !v.is_empty() && v != "0");
@@ -272,7 +280,13 @@ async fn apply_proposal(
         Ok(done) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let _ = done;
-            back(&session, id, flash::Level::Status, UiMessage::new("The proposal was applied.")).await
+            back(
+                &session,
+                id,
+                flash::Level::Status,
+                UiMessage::new("The proposal was applied."),
+            )
+            .await
         }
         Err(DecideError::NotFound) => render_not_found(),
         Err(DecideError::Closed(_)) => {
@@ -328,7 +342,8 @@ async fn reject_proposal(
     };
     let posted = PostedForm(pairs);
     let form_state =
-        match admin_form::check(&state, &session, &user, &posted, REJECT_FORM_ID, Vec::new()).await {
+        match admin_form::check(&state, &session, &user, &posted, REJECT_FORM_ID, Vec::new()).await
+        {
             Ok(form_state) => form_state,
             Err(Ok(errors)) => return admin_form::refused(&errors),
             Err(Err(response)) => return response,
@@ -336,7 +351,13 @@ async fn reject_proposal(
     match proposals::reject(&state, user.id, id, Channel::Form).await {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            back(&session, id, flash::Level::Status, UiMessage::new("The proposal was rejected.")).await
+            back(
+                &session,
+                id,
+                flash::Level::Status,
+                UiMessage::new("The proposal was rejected."),
+            )
+            .await
         }
         Err(DecideError::NotFound) => render_not_found(),
         Err(DecideError::Internal | DecideError::ConfirmRequired) => {

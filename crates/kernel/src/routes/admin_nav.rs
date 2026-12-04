@@ -799,7 +799,14 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        synonyms: &["proposals", "approve", "review", "mcp", "agent", "assistant"],
+        synonyms: &[
+            "proposals",
+            "approve",
+            "review",
+            "mcp",
+            "agent",
+            "assistant",
+        ],
         ..page(
             Reports,
             "Proposals",
