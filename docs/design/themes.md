@@ -1,10 +1,10 @@
 # Themes: Six Base Themes, Settings Instead of Templates
 
-**Status:** Design. Part (a), the stock CSS split, and part (b), the settings
-schema, per blog theme choice and `base` inheritance, are built (see "Part
-(a): what this run built" and "Part (b): what this run built" at the end).
-Parts (c) to (l) build against this document in order, one pull request
-each.
+**Status:** Design. Part (a), the stock CSS split, part (b), the settings
+schema, per blog theme choice and `base` inheritance, and part (c), the per
+blog stylesheet, are built (see "Part (a): what this run built", "Part (b):
+what this run built" and "Part (c): what this run built" at the end). Parts
+(d) to (l) build against this document in order, one pull request each.
 
 **Read against:** `origin/main` at `b5356190` (2026-12-02), every fact below
 rechecked on that commit.
@@ -587,7 +587,8 @@ scheduled theme changes, settings import and export (BL candidates later).
   rendering a page reads no row. `_theme` joins the reserved path list
   (`services/reserved_path.rs`).
 - Serving: a memory cache keyed by `(tenant_id, sha256)`, bounded (LRU, 4,096
-  entries, about 10 MB).
+  entries: about 1.6 MB at the 400 bytes of a part (c) sheet, 16 to 24 MB
+  once later parts bring a sheet to 4 to 6 KB).
   - Request hash equals the blog's current stored hash: serve from cache, or
     on a miss recompile from the stored settings. If the recompiled bytes
     hash the same, insert and serve with
@@ -1568,3 +1569,137 @@ default tenant; `CacheKind::Themes` already existed and is the one bumped.
   pass through, so none needed a tenant in its key); no route or screen writes a
   blog's theme keys yet (the customise screen is part (k), blog roles BG4i).
 
+## Part (c): what this run built
+
+**Facts rechecked on `origin/main` at `f9d349a9` (2026-12-04).** As the task
+stated: `theme/settings.rs` holds the closed schema with
+`ThemeSettings::validate` and `ThemeSettings::read`; `theme/choice.rs` holds
+the per tenant map, its whole rebuild on a `Themes` bump and `choice::write`,
+which already refused `theme_css.*`; `asset_version()` appends the kernel
+version; `theme.css` and theme static files were linked with no version;
+`build_asset_manifest` and `register_asset_url_function` in
+`routes/static_files.rs` had no caller outside their tests (still true of
+both; the hashing they share, now `content_hashes`, is what `theme_asset()`
+uses). Nothing had changed since part (b).
+
+- `crates/kernel/src/theme/compile.rs`: the compiler and its `COMPILER`
+  constant (1). The typed value functions: `TextSize::css()`
+  (`--text-scale`, 1 to 1.25), `LineLength::measure()` giving a `Measure`
+  whose `css()` is `45ch`, `62ch` or `75ch` (`--measure`),
+  `Density::spacing()` giving a `Spacing` of body line height and gap
+  multiplier (`--leading` and `--space-scale`: 1.7 and 1.25, 1.6 and 1, 1.55
+  and 0.75), and `FontId::stack()` (`--font-heading`, `--font-body`), a
+  `&'static str` system stack; `--font-code` is the `ui-monospace` stack.
+  `format!` is used on integers only; the font stacks are the only strings,
+  and they are the kernel's.
+- **The extension point part (d) fills.** `compile()` writes one `:root`
+  rule from `root_declarations()`, where part (d) adds the `var()` and
+  `color-mix()` aliases of the palette tokens, then whatever
+  `scheme_blocks()` returns, which is nothing now. `RULE_COUNT` is 1 and a
+  test asserts it, so part (d) raises it on purpose. A part (c) sheet has no
+  colour, no `@media`, no `color-mix()` and no `--on-accent`; another test
+  says so.
+- **Size and speed.** The default sheet is 390 bytes raw, 222 gzip; the
+  largest of all 4,374 combinations of the compiled settings is 397 bytes,
+  and the slowest compile 23 microseconds in a debug build.
+- **Web faces compile to their system fallback** (a serif face to the serif
+  stack, a sans face to the sans stack) until part (e) bundles the files and
+  adds `@font-face`.
+- **No visible change.** `static/css/base.css` declares the seven properties
+  in its `:root` with the values the kernel defaults compile to (a test holds
+  the two together), and no rule in it reads them, so a page with no saved
+  settings, the stock theme included, looks the same; the parts that build
+  themes read them. Body line height in `base.css` stays 1.5 while
+  `--leading` says 1.6 for that reason.
+- `crates/kernel/src/theme/choice.rs`: a `theme_settings.<machine name>`
+  write stores, in the same transaction, `theme_css.<machine name>` =
+  `{ "sha256", "compiler", "settings_rev" }`, the revision one more than the
+  stored one. `store_recompiled` is the compare and swap: it writes only where
+  the stored `settings_rev` is the one compiled and the stored `compiler` is
+  at most its own, and changes nothing when the row already holds the same
+  value. With no row (settings saved before this part) it inserts one at
+  revision 0, which any later save's revision 1 replaces and no recompile at
+  0 can then overwrite. The theme map reads the `theme_css.*` rows in its
+  one query, `theme_css.*` is a theme key (a write through any path rebuilds
+  the map), and each blog's entry carries its `SheetRef`: the hash, the
+  revision, and whether the row needs storing. No per tenant generation was
+  added.
+- **Changed from the design: which hash the map carries.** The design has
+  the map carry the stored hash and repair it when a request finds the
+  recompile hashes differently. The map carries the hash of this binary's
+  own compilation of the settings it holds, always, and takes only the
+  revision from the stored row; a row that does not hold that hash from this
+  compiler (another compiler wrote it, settings were saved with no row, or a
+  config import wrote an old row back beside other settings) is marked and
+  brought up to date by the compare and swap on the first request for the
+  sheet. The stored hash alone could not be trusted: an import that wrote
+  `theme_css.*` back beside different settings left pages linking, and the
+  memory cache serving as `immutable`, the old sheet. It costs one compile,
+  a few microseconds, per blog per map rebuild, and still reads no row per
+  render. So no page links a hash this binary serves only as `private`, and
+  during a hand-over each binary links the hash it serves as `immutable`.
+  The repair is requested on the first request for the current sheet
+  whether or not its bytes are already in the memory cache, once per blog
+  per map (a failed store is tried again by a later request), and a store
+  does not rebuild the map, since the map already links the stored hash. A
+  linked hash that is not what this binary compiles, which the map no
+  longer produces, is served `private` and stores nothing.
+- `crates/kernel/src/theme/sheet.rs`: the memory cache, `(tenant_id,
+  sha256)` to bytes, least recently used out past 4,096 entries. Bytes are
+  inserted only under the hash computed from them and their own blog, so an
+  entry never answers for another blog or other bytes, and a save touches
+  no entry. `answer()` decides the response: the current hash `public,
+  max-age=31536000, immutable`; anything else the blog's current sheet with
+  `private, max-age=300`, cached only under its own hash.
+- `crates/kernel/src/routes/theme_sheet.rs`: `GET /_theme/{name}`, mounted
+  with the static router, so `main.rs` and the test app both have it. The
+  blog is the request's render scope (its `tenant_scope` in `host` mode, the
+  default tenant otherwise), the same one `base.html` links for. A name not
+  matching `^[0-9a-f]{64}\.css$` is 404; `/_theme/` with no name is the
+  trailing slash redirect, never a sheet. The handler never touches the
+  session, and the session index layer skips `/_theme/` as it skips probes,
+  so a session that has just signed in is not registered on a stylesheet
+  request. Should a layer still add `Set-Cookie` (the session layer clearing
+  an unknown session cookie does), the response extension
+  `CacheControlIfSetsCookie` makes the edge cache layer send `private,
+  max-age=300`. `_theme` is in the reserved path list, and `/_theme/` is
+  exempt like `/static/` from redirects, maintenance mode, the installation
+  check, the required action gate and language prefixes (`/_theme` itself
+  and paths under `/_theme/`, not a path such as `/_themes` that only
+  begins with the same letters), and is counted in
+  the rate limiter's static bucket.
+- `templates/base.html`: after `base.css` (and `theme.css` for the stock
+  theme, now with `?v={{ asset_version() }}`), `theme_stylesheets()` links
+  each theme's own `static/css/<machine name>.css` along the `base` chain,
+  farthest base first, where the file exists; then `blog_stylesheet()` links
+  `/_theme/<sha256>.css`. Both are Tera functions the engine registers:
+  `theme_stylesheets()` per theme's template set, computed at start (empty
+  for stock), and `blog_stylesheet()` reading the shared theme map for the
+  render's blog (empty with no blog in scope and on `/admin`). No inline
+  style or script was added. A theme that replaces `base.html` links what it
+  wants, as before.
+- `theme_asset(path=…)`: `/static/themes/<machine name>/<path>?v=<hash>`,
+  the first 16 hex characters of the content hash of the file that URL
+  serves, computed at start along the theme's chain with `content_hashes`
+  (the hashing `build_asset_manifest` now shares, without its renamed file
+  names), so no versioned URL ever 404s. A path the theme's chain does not
+  have (a stock file it falls back to) is versioned by the kernel version; a
+  path with `..` anywhere, an empty or `.` segment, a leading `/` or a
+  character outside letters, digits, `.`, `_`, `-` and `/` is a render
+  error, so `theme_asset` takes only a path the static route serves. The stock template set has no theme
+  static files, so there it is an error too.
+- Tests: the compiler's unit tests (typed values, every combination under
+  5 ms and 8 KB, a pure function of the typed values, the defaults equal to
+  `base.css`'s, one rule and no colour, the file name pattern), the CSS
+  injection property test (4,096 cases of arbitrary JSON with `}`, `;`,
+  `</style>`, `url(`, `@import`, `\`, NUL, newlines and Unicode escapes:
+  refused, or only `[a-z0-9#%.,()\-:;{}\s]` besides the font stacks, one
+  rule, byte for byte the compilation of the validated settings and of the
+  compiled fields alone), the cache and serving decision tests, the map's
+  hash choice, and `crates/kernel/tests/theme_sheet_test.rs` end to end in
+  `host` mode with the `bg27c_themes` fixtures (`mast`, and `keel` based on
+  it).
+- **Not built here:** palettes, accent, contrast and the scheme blocks
+  (part (d)); web fonts (part (e)); uploads and the alt text escaping guard
+  (part (j), where alt text lives on media items); the customise screen and
+  preview (parts (k) and (l)).

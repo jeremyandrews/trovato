@@ -420,7 +420,11 @@ impl AppState {
                 rate_limit_config,
                 config.trusted_proxies.clone(),
             )
-            .with_static_prefixes(&["/static", config.files_url.as_str()]),
+            .with_static_prefixes(&[
+                "/static",
+                crate::routes::theme_sheet::PREFIX,
+                config.files_url.as_str(),
+            ]),
         );
 
         // Test Redis connection
