@@ -34,8 +34,8 @@ pub async fn check_installation(
         return next.run(request).await;
     }
 
-    // Allow static files
-    if path.starts_with("/static") {
+    // Allow static files and the per blog stylesheet.
+    if path.starts_with("/static") || path.starts_with(crate::routes::theme_sheet::PREFIX) {
         return next.run(request).await;
     }
 

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
+use std::collections::HashMap;
 use tera::Tera;
 use tracing::debug;
 
@@ -713,6 +714,73 @@ fn check_templates_parse(files: &[(PathBuf, Option<String>)]) -> Result<(), Temp
     }
 }
 
+/// The per blog theme map, shared by the engine and the Tera functions that
+/// read it.
+type SharedMap = Arc<std::sync::RwLock<Arc<super::choice::ThemeMap>>>;
+
+/// The map in `shared`, a poisoned lock read through.
+fn read_map(shared: &SharedMap) -> Arc<super::choice::ThemeMap> {
+    match shared.read() {
+        Ok(map) => map.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// A theme's static files, each relative path with the content hash of the
+/// file served under it: the theme's own `static/` over its bases', the
+/// precedence `/static/themes/<machine name>/` serves with. Computed once,
+/// when the theme is loaded (themes are read at start).
+fn theme_file_hashes(info: &super::registry::ThemeInfo) -> HashMap<String, String> {
+    crate::routes::static_files::content_hashes(&info.chain_static_dirs())
+}
+
+/// The URL of a theme's static file, versioned by its content hash, or by
+/// the kernel version for a file the theme does not have (a stock static
+/// file it falls back to, which changes only with the kernel). The file's
+/// name never changes, so no versioned URL ever 404s.
+fn theme_asset_url(machine_name: &str, path: &str, hashes: &HashMap<String, String>) -> String {
+    let version = hashes
+        .get(path)
+        .map(|hash| hash[..16].to_string())
+        .unwrap_or_else(|| crate::update_status::running_version().to_string());
+    format!("/static/themes/{machine_name}/{path}?v={version}")
+}
+
+/// The stylesheets `base.html` links for `info` after `base.css`: each
+/// theme's own `static/css/<machine name>.css` along the `base` chain, the
+/// farthest base first and `info` last, where that theme has the file.
+/// Stock adds none.
+fn chain_stylesheets(info: &super::registry::ThemeInfo) -> Vec<String> {
+    info.chain_dirs()
+        .iter()
+        .filter_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            if !super::registry::is_machine_name(name) {
+                return None;
+            }
+            let path = format!("css/{name}.css");
+            let file = dir.join("static").join(&path);
+            let content = std::fs::read(&file).ok()?;
+            let hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&content));
+            Some(format!("/static/themes/{name}/{path}?v={}", &hash[..16]))
+        })
+        .collect()
+}
+
+/// Whether `path` may name a theme static file in `theme_asset()`: a
+/// relative path of letters, digits, `.`, `_`, `-` and `/`, with no `..`
+/// part, so the URL needs no escaping.
+fn is_asset_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != ".." && part != ".")
+}
+
 /// Theme engine for rendering templates.
 pub struct ThemeEngine {
     /// Tera template engine instance: the stock theme.
@@ -727,7 +795,12 @@ pub struct ThemeEngine {
     /// Which theme each blog renders with and its settings, and the admin
     /// theme (`theme::choice`), rebuilt from `site_config` at start and on
     /// every `Themes` generation bump: no query per request.
-    map: std::sync::RwLock<Arc<super::choice::ThemeMap>>,
+    /// Shared with each template set's `blog_stylesheet()` function, which
+    /// links the request's blog's sheet.
+    map: SharedMap,
+    /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
+    /// (themes part (c)).
+    sheets: super::sheet::SheetCache,
     /// Each loaded theme's default settings, the stock theme's included.
     defaults: std::collections::HashMap<String, Arc<super::settings::ThemeSettings>>,
     /// Held while the stored theme choice is read and applied
@@ -824,12 +897,15 @@ impl ThemeEngine {
         locale: Option<Arc<LocaleService>>,
         metrics: Arc<Metrics>,
     ) -> Result<Self> {
-        let tera = Self::build_tera(template_dirs, locale)?;
+        let mut tera = Self::build_tera(template_dirs, locale)?;
+        let map = SharedMap::default();
+        Self::register_blog_stylesheet(&mut tera, map.clone());
         Ok(Self {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
-            map: std::sync::RwLock::new(Arc::default()),
+            map,
+            sheets: Default::default(),
             defaults: Self::stock_defaults(),
             applying: tokio::sync::Mutex::new(()),
             applying_waiters: std::sync::atomic::AtomicUsize::new(0),
@@ -890,7 +966,8 @@ impl ThemeEngine {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
-            map: std::sync::RwLock::new(Arc::default()),
+            map: SharedMap::default(),
+            sheets: Default::default(),
             defaults: Self::stock_defaults(),
             applying: tokio::sync::Mutex::new(()),
             applying_waiters: std::sync::atomic::AtomicUsize::new(0),
@@ -910,6 +987,70 @@ impl ThemeEngine {
         );
     }
 
+    /// Register `blog_stylesheet()` on `tera`: the URL of the per blog sheet
+    /// of the blog the current render is for (`/_theme/{sha256}.css`, themes
+    /// part (c)), read from the theme map, so no row is read. Empty outside
+    /// a blog's render scope (a render with no blog, an `/admin` page),
+    /// which links no per blog sheet.
+    fn register_blog_stylesheet(tera: &mut Tera, map: SharedMap) {
+        tera.register_function(
+            "blog_stylesheet",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                let url = match current_render_scope() {
+                    Some(scope) if !scope.admin => {
+                        let sha256 = read_map(&map).blog(scope.tenant).sheet.sha256.clone();
+                        format!("/_theme/{sha256}.css")
+                    }
+                    _ => String::new(),
+                };
+                Ok(tera::Value::String(url))
+            },
+        );
+    }
+
+    /// Register `theme_stylesheets()` and `theme_asset(path=…)` on a theme's
+    /// template set: the theme sheets `base.html` links along the `base`
+    /// chain, and one of the theme's static files by URL, versioned by its
+    /// content hash. On the stock set (`info` is `None`) the first is empty
+    /// and the second refuses: the stock theme has no theme static files.
+    fn register_theme_assets(tera: &mut Tera, info: Option<&super::registry::ThemeInfo>) {
+        let sheets: Vec<tera::Value> = info
+            .map(chain_stylesheets)
+            .unwrap_or_default()
+            .into_iter()
+            .map(tera::Value::String)
+            .collect();
+        tera.register_function(
+            "theme_stylesheets",
+            move |_: &std::collections::HashMap<String, tera::Value>| {
+                Ok(tera::Value::Array(sheets.clone()))
+            },
+        );
+        let theme = info.map(|info| (info.machine_name.clone(), theme_file_hashes(info)));
+        tera.register_function(
+            "theme_asset",
+            move |args: &std::collections::HashMap<String, tera::Value>| {
+                let Some((machine_name, hashes)) = &theme else {
+                    return Err(tera::Error::msg(
+                        "theme_asset(): the stock theme has no theme static files",
+                    ));
+                };
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if !is_asset_path(path) {
+                    return Err(tera::Error::msg(format!(
+                        "theme_asset(): {path:?} is not a relative path of letters, digits, \
+                         '.', '_', '-' and '/'"
+                    )));
+                }
+                Ok(tera::Value::String(theme_asset_url(
+                    machine_name,
+                    path,
+                    hashes,
+                )))
+            },
+        );
+    }
+
     /// Register custom Tera filters.
     fn register_filters(tera: &mut Tera, locale: Option<Arc<LocaleService>>) {
         // `theme_name()`: the machine name of the theme whose template set is
@@ -918,6 +1059,7 @@ impl ThemeEngine {
         // the stock look (`theme.css`) only for the stock theme
         // (docs/design/themes.md, "Stock CSS split").
         Self::register_theme_name(tera, super::registry::STOCK);
+        Self::register_theme_assets(tera, None);
 
         // `asset_version()`: the string a template appends to a kernel
         // stylesheet's URL (`?v=...`), so a release that changes the file is
@@ -1309,10 +1451,27 @@ impl ThemeEngine {
 
     /// The per blog theme map in use.
     pub fn map(&self) -> Arc<super::choice::ThemeMap> {
-        match self.map.read() {
-            Ok(map) => map.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        read_map(&self.map)
+    }
+
+    /// The compiled per blog stylesheets in memory.
+    pub fn sheets(&self) -> &super::sheet::SheetCache {
+        &self.sheets
+    }
+
+    /// What `/_theme/{requested}.css` answers on `tenant`'s host: the blog's
+    /// own current sheet, whatever was asked (themes part (c)).
+    pub fn serve_sheet(&self, tenant: uuid::Uuid, requested: &str) -> super::sheet::Answer {
+        let map = self.map();
+        let blog = map.blog(tenant);
+        super::sheet::answer(
+            &self.sheets,
+            tenant,
+            &blog.theme,
+            &blog.settings,
+            &blog.sheet,
+            requested,
+        )
     }
 
     /// Replace the per blog theme map.
@@ -1372,17 +1531,11 @@ impl ThemeEngine {
         let mut map = (*self.map()).clone();
         map.admin = known(&active.admin);
         let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
-        let settings = match map.blogs.get(&tenant) {
-            Some(entry) if entry.theme == default => entry.settings.clone(),
-            _ => self.theme_defaults(&default),
+        let entry = match map.blogs.get(&tenant) {
+            Some(entry) if entry.theme == default => entry.clone(),
+            _ => super::choice::BlogTheme::compiled(default.clone(), self.theme_defaults(&default)),
         };
-        map.blogs.insert(
-            tenant,
-            super::choice::BlogTheme {
-                theme: default,
-                settings,
-            },
-        );
+        map.blogs.insert(tenant, entry);
         self.set_map(map);
     }
 
@@ -1411,6 +1564,8 @@ impl ThemeEngine {
             match Self::build_tera(&dirs, locale.clone()) {
                 Ok(mut tera) => {
                     Self::register_theme_name(&mut tera, &info.machine_name);
+                    Self::register_theme_assets(&mut tera, Some(&info));
+                    Self::register_blog_stylesheet(&mut tera, self.map.clone());
                     self.defaults.insert(
                         info.machine_name.clone(),
                         Arc::new(info.schema.defaults.clone()),

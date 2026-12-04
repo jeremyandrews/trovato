@@ -353,6 +353,7 @@ impl LanguageSet {
 /// link is prefixed exactly when the prefixed address is one the site serves.
 pub fn is_served_per_language(path: &str) -> bool {
     !(path.starts_with("/static")
+        || path.starts_with(crate::routes::theme_sheet::PREFIX)
         || path.starts_with("/api")
         || crate::routes::health::is_probe_path(path)
         || path.starts_with("/install"))

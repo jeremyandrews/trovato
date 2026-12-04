@@ -74,7 +74,8 @@ async fn take_turn(app: &'static TestApp) {
     common::hold_until_cleanup(THEMES.lock().await);
     defer_cleanup(move || async move {
         let _ = sqlx::query(
-            "DELETE FROM site_config WHERE key = ANY($1) OR starts_with(key, 'theme_settings.')",
+            "DELETE FROM site_config WHERE key = ANY($1) OR starts_with(key, 'theme_settings.') \
+             OR starts_with(key, 'theme_css.')",
         )
         .bind(THEME_KEYS.iter().map(|k| k.to_string()).collect::<Vec<_>>())
         .execute(&app.db)

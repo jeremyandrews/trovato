@@ -218,6 +218,12 @@ impl TextSize {
     pub fn as_f64(self) -> f64 {
         f64::from(self.0) / 100.0
     }
+
+    /// The multiplier in hundredths (100 to 125), the integer the stylesheet
+    /// compiler formats (`theme::compile`).
+    pub fn hundredths(self) -> u8 {
+        self.0
+    }
 }
 
 impl Serialize for TextSize {

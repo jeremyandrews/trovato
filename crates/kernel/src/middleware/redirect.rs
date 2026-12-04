@@ -51,6 +51,7 @@ fn skips_redirects(path: &str) -> bool {
     path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/static")
+        || path.starts_with(crate::routes::theme_sheet::PREFIX)
         || path.starts_with("/files")
         || path.starts_with("/file")
         || path.starts_with("/install")
