@@ -233,6 +233,56 @@ files = [
 
 **Gather query field references:** Filter and sort field paths (e.g., `"fields.display_name"`) are not validated against content type definitions at registration time. Double-check that field names in your gather query JSON match the `field_name` values in your `tap_item_info` definitions — a typo will silently produce NULL comparisons at query time.
 
+### Lightweight record types
+
+A plugin can expose one of its own tables (or a view over them) to gathers
+without making its rows items, by declaring a record type in its manifest:
+
+```toml
+[[record_types]]
+name = "ng_device_state"
+table = "ng_device_state_view"
+id_column = "id"
+title_column = "hostname"
+created_column = "first_seen"
+changed_column = "last_seen"
+published_column = "visible"   # optional; without it every row is published
+
+[record_types.fields]
+mac = "mac_address"            # a column
+vendor = "fields.vendor"       # a key of a `fields` JSONB column
+```
+
+Only declared fields ever leave the kernel. A row of a record gather holds
+the columns the declaration names (`id_column`, `title_column`,
+`created_column`, `changed_column`, and `author_column` and `published_column`
+when declared) and the targets of the `[record_types.fields]` map, after field
+access (`tap_field_access`) has removed any the viewer may not see. Any other
+column of the table or view, and any key of a `fields` document the map does
+not name, stays inside the kernel: on the gather page, through
+`/api/v1/query/{id}/execute`, to MCP, to a plugin's `query` host call and in
+an export. So a backing table may carry the plugin's private state beside
+what it exposes, and a column added to it later is not published until it is
+added to the map.
+
+A gather over a record type follows the same rule as a gather over items:
+
+- With an empty `fields` list it returns every declared field the viewer may
+  see, as an item gather with no `fields` returns every column of the item and
+  every field the viewer may see.
+- Its `fields` list names declared fields, by their logical name (`mac`), by a
+  structural role (`id`, `title`, `created`, `changed`, `author`, `published`)
+  or by the declared target itself (`mac_address`). A field with a
+  `table_alias` that names none of the gather's relationships reads the record's
+  own table and is held to the same rule. A name the record type does not
+  declare is refused when the gather is saved and when it is imported, with an
+  error naming the field and the record type. A stored gather that already
+  names one, written before this rule, still runs: the field is dropped from it
+  and the kernel logs one warning naming the field and the record type. If
+  every field it lists is dropped, its rows carry the record's id alone rather
+  than widening to every declared field.
+  `trovato config export` writes such a gather without the field, and says so.
+
 ### Gathers that require a permission
 
 A gather is public unless it says otherwise: its page, its route aliases, its
