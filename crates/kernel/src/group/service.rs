@@ -50,6 +50,24 @@ pub enum GroupError {
     AnonymousMember,
     #[error("user {0} does not exist")]
     NoUser(Uuid),
+    #[error("you may not do that in this group")]
+    NotAllowed,
+    #[error("the group's join policy is {policy}, which does not allow that")]
+    JoinPolicy { policy: &'static str },
+    #[error("you are already a member of the group")]
+    AlreadyMember,
+    #[error("a request to join is already waiting")]
+    AlreadyPending,
+    #[error("the user already has an invitation")]
+    AlreadyInvited,
+    #[error("there is no pending request from this user")]
+    NotPending,
+    #[error("there is no invitation to answer")]
+    NotInvited,
+    #[error("the invitation has expired")]
+    InviteExpired,
+    #[error("no user matches '{0}'")]
+    UnknownUserName(String),
     #[error("user {0} is not a member of the group")]
     NotMember(Uuid),
     #[error("'{0}' is not an individual role of this group type")]
@@ -75,6 +93,10 @@ struct RelationshipEvent<'a> {
     event: &'a str,
     /// `member` or `content`.
     kind: &'a str,
+    /// What the user did: `create`, `add`, `remove`, `join`, `leave`, `request`,
+    /// `approve`, `reject`, `invite`, `accept`, `decline`, `role_change`,
+    /// `content_add` or `content_remove`.
+    action: &'a str,
     group_id: Uuid,
     group_type: &'a str,
     target_type: &'a str,
@@ -85,15 +107,16 @@ struct RelationshipEvent<'a> {
     roles: Option<&'a [String]>,
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
 /// Groups: types, groups, their content and their members.
 pub struct GroupService {
-    pool: PgPool,
-    items: Arc<ItemService>,
+    pub(super) pool: PgPool,
+    pub(super) items: Arc<ItemService>,
     content_types: Arc<ContentTypeRegistry>,
+    pub(super) email: std::sync::OnceLock<Arc<crate::services::email::EmailService>>,
 }
 
 impl GroupService {
@@ -107,10 +130,16 @@ impl GroupService {
             pool,
             items,
             content_types,
+            email: std::sync::OnceLock::new(),
         }
     }
 
-    fn rules(&self) -> &GroupRules {
+    /// Give the service the mail queue its flows notify through.
+    pub fn set_email(&self, email: Arc<crate::services::email::EmailService>) {
+        let _ = self.email.set(email);
+    }
+
+    pub(super) fn rules(&self) -> &GroupRules {
         self.items.group_rules()
     }
 
@@ -348,6 +377,7 @@ impl GroupService {
         roles.dedup();
         let seed = GroupSeed {
             member,
+            into_group: None,
             roles: if member.is_some() { roles } else { Vec::new() },
         };
         let item = self
@@ -371,14 +401,21 @@ impl GroupService {
             .await?;
         if let Some(user) = member {
             self.rules().forget_user(user).await;
-            self.member_event("insert", &item, user, Some("active"), Some(&seed.roles))
-                .await;
+            self.member_event(
+                "insert",
+                "create",
+                &item,
+                user,
+                Some("active"),
+                Some(&seed.roles),
+            )
+            .await;
         }
         Ok(item)
     }
 
     /// The group `group_id` and its type, locked for this transaction.
-    async fn lock_group(
+    pub(super) async fn lock_group(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         group_id: Uuid,
@@ -501,7 +538,8 @@ impl GroupService {
         bump_stats(&mut tx, group_id, 0, 1).await?;
         tx.commit().await?;
 
-        self.content_changed("insert", &group, item_id).await;
+        self.content_changed("insert", "content_add", &group, item_id)
+            .await;
         Ok(())
     }
 
@@ -525,7 +563,8 @@ impl GroupService {
         }
         tx.commit().await?;
         if removed {
-            self.content_changed("delete", &group, item_id).await;
+            self.content_changed("delete", "content_remove", &group, item_id)
+                .await;
         }
         Ok(removed)
     }
@@ -542,10 +581,17 @@ impl GroupService {
         .await?)
     }
 
-    async fn content_changed(&self, event: &str, group: &Item, item_id: Uuid) {
+    pub(super) async fn content_changed(
+        &self,
+        event: &str,
+        action: &str,
+        group: &Item,
+        item_id: Uuid,
+    ) {
         let payload = RelationshipEvent {
             event,
             kind: "content",
+            action,
             group_id: group.id,
             group_type: &group.item_type,
             target_type: "item",
@@ -635,7 +681,7 @@ impl GroupService {
         .await?;
         tx.commit().await?;
         self.rules().forget_user(user_id).await;
-        self.member_event(event, &group, user_id, Some(state.as_str()), None)
+        self.member_event(event, "add", &group, user_id, Some(state.as_str()), None)
             .await;
         Ok(())
     }
@@ -663,7 +709,7 @@ impl GroupService {
         tx.commit().await?;
         if removed {
             self.rules().forget_user(user_id).await;
-            self.member_event("delete", &group, user_id, None, None)
+            self.member_event("delete", "remove", &group, user_id, None, None)
                 .await;
         }
         Ok(removed)
@@ -722,7 +768,7 @@ impl GroupService {
             .await?;
         tx.commit().await?;
         self.rules().forget_user(user_id).await;
-        self.member_event("update", &group, user_id, None, Some(roles))
+        self.member_event("update", "role_change", &group, user_id, None, Some(roles))
             .await;
         Ok(())
     }
@@ -759,9 +805,10 @@ impl GroupService {
         }))
     }
 
-    async fn member_event(
+    pub(super) async fn member_event(
         &self,
         event: &str,
+        action: &str,
         group: &Item,
         user_id: Uuid,
         state: Option<&str>,
@@ -770,6 +817,7 @@ impl GroupService {
         let payload = RelationshipEvent {
             event,
             kind: "member",
+            action,
             group_id: group.id,
             group_type: &group.item_type,
             target_type: "user",
@@ -809,8 +857,11 @@ impl GroupService {
 /// counts and, when its type says so, the creator's active membership with
 /// the type's creator roles.
 pub(crate) struct GroupSeed {
-    member: Option<Uuid>,
-    roles: Vec<String>,
+    pub(super) member: Option<Uuid>,
+    pub(super) roles: Vec<String>,
+    /// Set when the new item is not a group but content of this group: the
+    /// item and its relationship are one transaction (B298c).
+    pub(super) into_group: Option<Uuid>,
 }
 
 impl GroupSeed {
@@ -820,6 +871,9 @@ impl GroupSeed {
         tx: &mut Transaction<'_, Postgres>,
         group_id: Uuid,
     ) -> Result<()> {
+        if let Some(group) = self.into_group {
+            return super::flows::write_content(tx, group, group_id).await;
+        }
         sqlx::query(
             "INSERT INTO group_stats (group_id, member_count, content_count, last_activity) \
              VALUES ($1, $2, 0, $3)",
@@ -851,7 +905,10 @@ impl GroupSeed {
 /// Refuse `user_id` as a member unless it is a user, and hold its row until
 /// the transaction commits. Every write of a member relationship calls this
 /// first, in its own transaction.
-async fn lock_member_user(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<()> {
+pub(super) async fn lock_member_user(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<()> {
     // A member is a user: `target_id` has no foreign key, and a membership
     // naming no user would count toward `max_members` with no user deletion
     // ever to remove it. Hold the user's row until this commits, so deleting the user
@@ -868,7 +925,7 @@ async fn lock_member_user(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> 
 }
 
 /// Write a member relationship. The caller has called [`lock_member_user`].
-async fn insert_member(
+pub(super) async fn insert_member(
     tx: &mut Transaction<'_, Postgres>,
     group_id: Uuid,
     user_id: Uuid,
@@ -897,7 +954,7 @@ async fn insert_member(
 /// changed its relationships. An increment, not a recount: it costs the same
 /// in a group of any size, and it composes with the delete triggers, which
 /// decrement the same row, whichever commits first.
-async fn bump_stats(
+pub(super) async fn bump_stats(
     tx: &mut Transaction<'_, Postgres>,
     group_id: Uuid,
     members: i32,

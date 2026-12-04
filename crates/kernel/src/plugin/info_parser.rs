@@ -551,6 +551,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "vocabulary",
     // Set, cancel and read the plugin's own precise timers (added by B278).
     "timer",
+    // Membership as the acting user (added by B298c).
+    "group-api",
 ];
 
 fn default_true() -> bool {
