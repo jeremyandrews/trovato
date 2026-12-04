@@ -821,3 +821,60 @@ done here, by the task's scope: the sitemap's own `url_alias` read, the stage
 publish statements over `url_alias` and `menu_link`, and the nightly
 temporary file cleanup run across every blog's rows by design (it has no
 request).
+
+## What part 4 built (BG4f)
+
+Re-verified against `main` first. The recheck differed from the design in
+these places, and the code was followed:
+
+- Part 2 had already tenant qualified some caches, as strings: the category
+  and tag list caches (`"{tenant}/{category}"`) and the gather distinct
+  values cache (`"{tenant}::{type}::{field}"`), and part 3 keyed the
+  navigation menu cache by `(Option<tenant>, stage, language)`.
+- The item cache is keyed by item id, which is globally unique; part 2 made
+  it store the row's tenant beside the item and answer only where the
+  request admits that tenant. Keying it `(tenant, id)` would only store the
+  same item twice, so it stays as part 2 left it.
+- `config_revision` has no writer in the kernel today; its only readers are
+  the stage publish snapshot's staged config, the Live revisions of the
+  staged entities and the other stages' touches of them.
+- The queue is `plugin_queue`, shared by plugin jobs and the kernel's native
+  embed jobs; `ClaimedJob` is in `cron/mod.rs`. Plugin timers
+  (`scheduled_timer`) are a second job table, unique per `(owner, name)`.
+
+**What changed.**
+
+- In-process caches are keyed `(Option<tenant>, existing key)`, the tenant
+  being `tenant_scope::tenant()` (`None` outside a `host` request, so a
+  single site uses one key per entry as before): the permission cache
+  (`invalidate_user` now drops every blog's entry of the user), the field
+  access cache (a plugin's field rules may read its per blog variables), the
+  category and tag list caches, the gather distinct values cache and the
+  gather outbound alias cache, which part 3 had left keyed by query id
+  alone while the alias it caches is per blog. `CacheKind::bump` stays a
+  whole kind bump, as designed.
+- The plugin cache keys and tags are `plugin:{tenant}:{plugin}:{bin}:{key}`
+  on a blog and today's `plugin:{plugin}:{bin}:{key}` on the default tenant
+  and outside a scope (`host::plugin_cache_key`, unit tested byte for
+  byte). Plugin variables are read with `SiteConfig::get_for_tenant` and
+  written with `set_for_tenant` for `tenant_scope::write_tenant()`, so the
+  default tenant runs the same single statement as before.
+- Jobs: migration `20261225000104` adds `plugin_queue.tenant_id` (nullable,
+  `NULL` network wide, cascading on blog delete) and
+  `config_revision.tenant_id` (existing rows on the default tenant). The
+  one job insert stores `tenant_scope::job_tenant()`: the request's blog,
+  or `NULL` on the network host and outside a scope. `EmbedJobPayload`
+  gains `tenant_id: Option<Uuid>`, left out of the payload when `None`.
+  The claim returns the row's tenant in `ClaimedJob`, and both the plugin
+  worker dispatch and the native embed job run inside
+  `tenant_scope::for_job`, the blog's scope, so every model read and write
+  and every plugin host call the job makes is that blog's.
+- `config_revision` reads in the stage snapshot are limited, inside a
+  `host` request, to revisions of the request's blog; outside one the
+  statements are unchanged.
+
+**Left for later.** Plugin timers stay network wide: making them per blog
+means changing their `(owner, name)` uniqueness, which is a contract
+question for the timer API. `tap_cron` and the kernel's own cron tasks run
+network wide, imports and the CLI still write to the default blog, and the
+search index queue is the search part's.
