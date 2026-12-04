@@ -132,14 +132,19 @@ fn stage_tools_review_and_publish_for_a_publisher() {
             trovato_kernel::tools::proposals::apply(&ctx.state, ctx.admin_user.id, id, true)
                 .await
                 .expect("the person applies the publish");
-        let outcome: serde_json::Value =
-            serde_json::from_str(&applied.proposal.outcome.unwrap_or_default()).unwrap();
+        assert_eq!(applied.state, "applied", "{applied:?}");
         sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
             .bind(id)
             .execute(ctx.state.db())
             .await
             .ok();
-        assert_eq!(outcome["result"]["success"], true, "{outcome}");
+        let published: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stage_publish WHERE stage_id = $1")
+                .bind(stage.id)
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert!(published >= 1, "the publish happened when it was applied");
 
         sqlx::query("DELETE FROM stage_publish WHERE stage_id = $1")
             .bind(stage.id)

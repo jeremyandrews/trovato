@@ -28,7 +28,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -139,12 +139,12 @@ async fn resolve(state: &AppState, session: &Session) -> Result<Resolved, Respon
     Ok(Resolved { user, config })
 }
 
-/// Whether this person may open this scope.
+/// Whether this person may open this scope, and apply its proposals.
 ///
 /// Three permissions, all of them: `use ai` is the site-wide AI gate, `use ai
 /// assistant` is this feature's, and the scope's own permission is the
 /// plugin's. A site administrator holds all three, as they hold everything.
-fn may_open(user: &UserContext, scope: &RegisteredScope) -> bool {
+pub(crate) fn may_open(user: &UserContext, scope: &RegisteredScope) -> bool {
     // `can` carries the administrator bypass, so each of the three answers
     // `true` for an administrator and the separate admin arm is gone. That arm
     // and the plugin-side check disagreeing was BL-33's worked example: an
@@ -951,9 +951,18 @@ async fn apply_proposal(
     State(state): State<AppState>,
     session: Session,
     Path((conversation_id, proposal_id)): Path<(Uuid, Uuid)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    // A high risk proposal needs the person to confirm it: the card's
+    // checkbox, posted with the form as `confirm=<proposal id>`, or
+    // `?confirm=1` from the page's script.
+    let wanted = proposal_id.to_string();
+    let confirmed = query
+        .get("confirm")
+        .is_some_and(|v| v == "1" || v == "true")
+        || url::form_urlencoded::parse(&body).any(|(k, v)| k == "confirm" && v == wanted);
     resolve_proposal(
         state,
         session,
@@ -961,7 +970,7 @@ async fn apply_proposal(
         proposal_id,
         headers,
         body,
-        true,
+        Some(confirmed),
     )
     .await
 }
@@ -980,7 +989,7 @@ async fn discard_proposal(
         proposal_id,
         headers,
         body,
-        false,
+        None,
     )
     .await
 }
@@ -999,7 +1008,7 @@ async fn resolve_proposal(
     proposal_id: Uuid,
     headers: HeaderMap,
     body: axum::body::Bytes,
-    apply: bool,
+    apply: Option<bool>,
 ) -> Response {
     let submission = match accepted(&state, &session, &headers, &body, PROPOSAL_FORM_ID).await {
         Ok(submission) => submission,
@@ -1027,7 +1036,7 @@ async fn run_resolve(
     conversation_id: Uuid,
     proposal_id: Uuid,
     headers: &HeaderMap,
-    apply: bool,
+    apply: Option<bool>,
 ) -> Response {
     let user = get_user_context(session, &state).await;
     if !user.authenticated {
@@ -1052,12 +1061,12 @@ async fn run_resolve(
 
     // Applying runs the invoker's apply as this person; the claim inside it
     // is the concurrency control, so a second apply is told so rather than
-    // executing twice. Clicking Apply on the card is the confirmation a
-    // high risk proposal needs.
-    let outcome = if apply {
-        proposals::apply(&state, user.id, proposal.id, true)
+    // executing twice. `apply` is `Some(confirmed)`, whether the person ticked
+    // the confirmation a high risk proposal needs, or `None` to discard.
+    let outcome = if let Some(confirmed) = apply {
+        proposals::apply(&state, user.id, proposal.id, confirmed)
             .await
-            .map(|done| (done.proposal.outcome.clone().unwrap_or_default(), true))
+            .map(|done| (done.outcome.clone().unwrap_or_default(), true))
     } else {
         proposals::reject(
             &state,
@@ -1080,7 +1089,13 @@ async fn run_resolve(
             return AppError::conflict("This proposal was already resolved.").into_response();
         }
         Err(DecideError::NotFound) => return AppError::not_found("Proposal").into_response(),
-        Err(DecideError::ConfirmRequired | DecideError::Internal) => {
+        Err(DecideError::ConfirmRequired) => {
+            return AppError::bad_request(
+                "This change cannot be undone: tick the confirmation to apply it.",
+            )
+            .into_response();
+        }
+        Err(DecideError::Internal) => {
             return AppError::internal_ctx(
                 anyhow::anyhow!("proposal decision failed"),
                 "resolve proposal",
@@ -1167,7 +1182,7 @@ async fn run_reset(
 
     // A proposal whose conversation is gone can never be applied, so leaving it
     // `proposed` would be a lie the page would keep showing.
-    if let Err(e) = proposals::discard_open(state.db(), conversation.id, user.id).await {
+    if let Err(e) = proposals::discard_open(&state, conversation.id, user.id).await {
         tracing::warn!(error = %e, "failed to discard open proposals on reset");
     }
     if conversation.is_open()

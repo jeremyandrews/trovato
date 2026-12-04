@@ -98,8 +98,8 @@ pub async fn invoke_in(
 pub(super) enum Origin {
     /// A caller's own request: the write policy decides.
     Call,
-    /// A person applying proposal `id` from the review page: their being
-    /// there answers the write policy.
+    /// A person applying proposal `id` from the review page: the write
+    /// policy decides as for any call, and the audit row carries the id.
     Apply(uuid::Uuid),
 }
 
@@ -147,11 +147,9 @@ async fn invoke_in_origin(
     );
     let recorded = span.clone();
     let started = Instant::now();
-    let result = run(
-        registry, state, principal, channel, name, &input, mode, origin,
-    )
-    .instrument(span)
-    .await;
+    let result = run(registry, state, principal, channel, name, &input, mode)
+        .instrument(span)
+        .await;
     let outcome = match &result {
         Ok(_) => "ok",
         Err((_, error)) => error.kind(),
@@ -219,7 +217,6 @@ async fn run<'r>(
     name: &str,
     input: &Value,
     mode: Mode,
-    origin: Origin,
 ) -> Result<(&'r Tool, Invoked), Failed<'r>> {
     // 1. Find the tool.
     let Some(tool) = registry.get(name) else {
@@ -267,19 +264,11 @@ async fn run<'r>(
 
     // 8. Apply the write policy: a read runs; a write or destructive call runs
     // for a person at a browser (or a token with the apply grant) and is a
-    // proposal for everyone else. Applying a stored proposal is the person.
+    // proposal for everyone else. Applying a stored proposal is that person
+    // at a browser, under the same rule.
     let proposes = mode == Mode::Execute
         && tool.effect() != Effect::Read
-        && match origin {
-            Origin::Call => !proposals::runs_directly(principal, channel),
-            Origin::Apply(_) => false,
-        };
-    if let Origin::Apply(_) = origin
-        && (principal.credential != super::principal::Credential::Session
-            || channel != Channel::Form)
-    {
-        return Err(fail(tool, ToolError::ProposalRequired));
-    }
+        && !proposals::runs_directly(principal, channel);
 
     let ctx = ToolContext {
         state: state.clone(),

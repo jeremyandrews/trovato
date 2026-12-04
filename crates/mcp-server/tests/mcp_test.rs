@@ -45,7 +45,8 @@ fn proposal_id(receipt: &serde_json::Value) -> uuid::Uuid {
 }
 
 /// Apply proposal `id` as `person`, as they would at `/admin/proposals`, and
-/// remove the row. `Ok` is what the tool produced, `Err` why it was refused.
+/// remove the row. `Ok` is the outcome a requester may read (the ids the
+/// write produced or touched), `Err` why it was refused.
 async fn apply(
     state: &trovato_kernel::state::AppState,
     person: uuid::Uuid,
@@ -58,10 +59,8 @@ async fn apply(
         .execute(state.db())
         .await;
     match result {
-        Ok(done) => Ok(
-            serde_json::from_str(&done.proposal.outcome.unwrap_or_default())
-                .expect("the outcome is the tool's output"),
-        ),
+        Ok(done) => Ok(serde_json::from_str(&done.outcome.unwrap_or_default())
+            .expect("the outcome names what the write touched")),
         Err(DecideError::Refused(words)) => Err(words),
         Err(other) => panic!("the apply did not run: {other:?}"),
     }
@@ -78,9 +77,19 @@ async fn call_applied(
     let receipt = call(server, name, args)
         .await
         .expect("the write is accepted");
-    apply(state, person, proposal_id(&receipt))
+    let outcome = apply(state, person, proposal_id(&receipt))
         .await
-        .expect("the person may apply it")
+        .expect("the person may apply it");
+    // The item as it is now.
+    let id: uuid::Uuid = serde_json::from_value(outcome["id"].clone()).expect("an item id");
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', id::text, 'title', title, 'status', status) \
+         FROM item WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(state.db())
+    .await
+    .expect("the applied item exists")
 }
 
 // =============================================================================
@@ -226,8 +235,14 @@ fn create_and_delete_item_via_tools() {
         let deleted = apply(&ctx.state, ctx.admin_user.id, proposal_id(&receipt))
             .await
             .expect("the person applies the delete");
-        assert_eq!(deleted["deleted"], true);
         assert_eq!(deleted["id"], item_id);
+        let gone: bool =
+            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM item WHERE id = $1::uuid)")
+                .bind(&item_id)
+                .fetch_one(ctx.state.db())
+                .await
+                .unwrap();
+        assert!(gone, "the delete happened when it was applied");
     });
 }
 

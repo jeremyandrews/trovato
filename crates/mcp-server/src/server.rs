@@ -162,10 +162,12 @@ impl TrovatoMcpServer {
             .into_iter()
             .map(|d| {
                 let input = object_of(d.input_schema);
+                // A write on MCP stores a new proposal on every call, so only a
+                // read keeps the tool's own idempotence.
                 let annotations = ToolAnnotations::new()
                     .read_only(d.effect == Effect::Read)
                     .destructive(d.effect == Effect::Destructive)
-                    .idempotent(d.idempotent);
+                    .idempotent(d.effect == Effect::Read && d.idempotent);
                 // Every write on MCP becomes a proposal, so what a write tool
                 // returns here is the receipt, never the tool's own output.
                 let output = if d.effect == Effect::Read {

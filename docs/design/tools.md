@@ -107,7 +107,13 @@ person applying, in `execute` mode, on the stored input: the permission, the
 rate limit and the service's object level checks all run now, so an item that
 became inaccessible, or a person who lacks the permission, refuses the apply
 and leaves the proposal open with the reason as its outcome. An apply claims the
-row first, so two clicks cannot run one write twice. Applying is possible only
+row first, so two clicks cannot run one write twice, and a claim is never taken
+over: an apply whose process died may already have made its change, so that
+proposal is never run again and closes when it expires. The outcome a requester
+reads is the ids the write produced or touched, never the output, which was read
+with the applier's access. A high risk Assistant proposal needs the same
+confirmation on its card, and applying an Assistant proposal checks the scope's
+permissions again. Applying is possible only
 from the review page (a session and a form token), never from a token or MCP.
 
 **Reviewing** is `/admin/proposals` (the list: state, tool, channel and

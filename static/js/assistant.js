@@ -88,6 +88,18 @@
         card.appendChild(meta);
 
         var actions = el('div', 'assistant-proposal__actions');
+        if (event.risk === 'high') {
+            /* A change that cannot be undone needs the person to say so. */
+            var confirmLabel = el('label', 'assistant-proposal__confirm');
+            var confirmBox = el('input');
+            confirmBox.type = 'checkbox';
+            confirmBox.name = 'confirm';
+            confirmBox.value = event.proposal_id;
+            confirmBox.setAttribute('form', proposalFormId);
+            confirmLabel.appendChild(confirmBox);
+            confirmLabel.appendChild(document.createTextNode(' I understand this cannot be undone'));
+            actions.appendChild(confirmLabel);
+        }
         actions.appendChild(proposalButton(event.proposal_id, 'apply', 'Apply', 'button button--primary'));
         actions.appendChild(proposalButton(event.proposal_id, 'discard', 'Discard', 'button'));
         card.appendChild(actions);
@@ -122,17 +134,30 @@
             var actions = button.closest('.assistant-proposal__actions');
             setBusy(actions, true);
 
-            Trovato.fetchJson(button.formAction, { method: 'POST' })
+            var confirmBox = card && card.querySelector('.assistant-proposal__confirm input');
+            var address = button.formAction;
+            if (confirmBox && confirmBox.checked) {
+                address += '?confirm=1';
+            }
+            Trovato.fetchJson(address, { method: 'POST' })
                 .then(function (body) {
                     syncFormTokens();
                     updateCard(card, body);
                     setBusy(actions, false);
                 })
-                .catch(function () {
-                    /* Let the browser do it the plain way: submit() posts the
-                     * form without a submit event, to this button's address. */
+                .catch(function (error) {
                     syncFormTokens();
                     setBusy(actions, false);
+                    /* The server answered with a refusal (an unconfirmed high
+                     * risk apply, a proposal already decided): say why and
+                     * leave the card as it is. */
+                    if (error && error.status) {
+                        Trovato.showMessage(error.message, 'error');
+                        return;
+                    }
+                    /* Otherwise let the browser do it the plain way: submit()
+                     * posts the form without a submit event, to this button's
+                     * address. */
                     form.action = button.formAction;
                     form.submit();
                 });
@@ -143,21 +168,30 @@
         if (!card || !body || !body.proposal) {
             return;
         }
-        var status = body.proposal.status;
+        /* The server's states, in the words the card has always used: a
+         * rejected proposal reads as discarded. */
+        var state = body.proposal.state === 'rejected' ? 'discarded' : body.proposal.state;
         card.className = card.className
-            .replace(/assistant-proposal--(proposed|applied|discarded|failed)/, '')
-            .trim() + ' assistant-proposal--' + status;
+            .replace(/assistant-proposal--(proposed|applied|discarded|expired|failed)/, '')
+            .trim() + ' assistant-proposal--' + state;
 
         var label = card.querySelector('.assistant-proposal__status');
         if (label) {
-            label.textContent = status;
+            label.textContent = state;
         }
-        var actions = card.querySelector('.assistant-proposal__actions');
-        if (actions) {
-            actions.remove();
+        /* A refused apply leaves the proposal open, so its buttons stay. */
+        if (state !== 'proposed') {
+            var actions = card.querySelector('.assistant-proposal__actions');
+            if (actions) {
+                actions.remove();
+            }
         }
-        if (body.proposal.result) {
-            card.appendChild(el('p', 'assistant-proposal__result', body.proposal.result));
+        var previous = card.querySelector('.assistant-proposal__result');
+        if (previous) {
+            previous.remove();
+        }
+        if (body.proposal.outcome) {
+            card.appendChild(el('p', 'assistant-proposal__result', body.proposal.outcome));
         }
         if (body.note) {
             addNote(body.note);

@@ -82,11 +82,19 @@ async fn list_proposals(
             .find(|a| **a == wanted)
             .map(|a| (*a).to_string())
     };
-    let tool_names: Vec<String> = crate::tools::registry()
+    // The registry's tools, and the Assistant plugin tools the viewer's
+    // proposals name, which the registry does not hold.
+    let mut tool_names: Vec<String> = crate::tools::registry()
         .names()
         .into_iter()
         .map(str::to_string)
         .collect();
+    match proposals::tool_names(state.db(), &viewer).await {
+        Ok(named) => tool_names.extend(named),
+        Err(e) => tracing::warn!(error = %e, "failed to list the proposals' tools"),
+    }
+    tool_names.sort();
+    tool_names.dedup();
     let filter = Filter {
         state: pick("state", STATES),
         tool: params
@@ -240,7 +248,7 @@ async fn show_proposal(
     let mut context = tera::Context::new();
     context.insert("proposal", &proposal);
     context.insert("risk", risk_of(&proposal));
-    context.insert("input", &proposal.display_input());
+    context.insert("input", &proposal.display_input(&state));
     context.insert("apply_form", &forms.0);
     context.insert("reject_form", &forms.1);
     context.insert("path", &here);
@@ -282,9 +290,8 @@ async fn apply_proposal(
         .get("confirm")
         .is_some_and(|v| !v.is_empty() && v != "0");
     match proposals::apply(&state, user.id, id, confirmed).await {
-        Ok(done) => {
+        Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
-            let _ = done;
             back(
                 &session,
                 id,

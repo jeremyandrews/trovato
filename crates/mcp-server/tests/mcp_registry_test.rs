@@ -62,6 +62,9 @@ fn mcp_tools_list_matches_the_api_catalog_for_the_same_user() {
         assert_eq!(annotations("item_delete").destructive_hint, Some(true));
         assert_eq!(annotations("item_delete").read_only_hint, Some(false));
         assert_eq!(annotations("item_update").destructive_hint, Some(false));
+        // A write on MCP stores a new proposal every time it is called.
+        assert_eq!(annotations("item_delete").idempotent_hint, Some(false));
+        assert_eq!(annotations("item_update").idempotent_hint, Some(false));
     });
 }
 

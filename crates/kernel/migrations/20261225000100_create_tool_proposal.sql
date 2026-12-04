@@ -39,6 +39,9 @@ CREATE TABLE tool_proposal (
 
 CREATE INDEX tool_proposal_state_idx ON tool_proposal (state, created DESC);
 CREATE INDEX tool_proposal_user_idx ON tool_proposal (user_id, created DESC);
+-- The expiry sweep reads only open proposals, by when they expire.
+CREATE INDEX tool_proposal_open_expires_idx ON tool_proposal (expires)
+    WHERE state = 'proposed';
 CREATE INDEX tool_proposal_conversation_idx ON tool_proposal (conversation_id)
     WHERE conversation_id IS NOT NULL;
 

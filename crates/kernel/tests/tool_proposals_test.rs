@@ -570,3 +570,214 @@ fn proposal_get_shows_a_requester_only_their_own() {
         );
     });
 }
+
+/// A proposal `requester` makes over MCP, by tool and input.
+async fn mcp_proposal(app: &TestApp, requester: Uuid, tool: &str, input: Value) -> String {
+    invoke(
+        &app.state,
+        &Principal::api_token(requester, Uuid::nil()),
+        Channel::Mcp,
+        tool,
+        input,
+        Mode::Execute,
+    )
+    .await
+    .unwrap()
+    .into_value()["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn a_requester_reads_only_ids_of_what_another_person_applied() {
+    run_test(async {
+        let app = shared_app().await;
+        let a = actors(app).await;
+        let (requester, _) =
+            common::user_holding(app, "prop_asker", &["access content", "create content"]).await;
+        cleanup_for(app, requester);
+        let title = format!("outcome-{}", Uuid::now_v7().simple());
+        let id = mcp_proposal(
+            app,
+            requester,
+            "item_create",
+            json!({"content_type": "page", "title": title, "fields": {}}),
+        )
+        .await;
+        proposals::apply(&app.state, a.admin, id.parse().unwrap(), false)
+            .await
+            .unwrap();
+
+        let seen = invoke(
+            &app.state,
+            &Principal::api_token(requester, Uuid::nil()),
+            Channel::Mcp,
+            "proposal_get",
+            json!({"proposal_id": id}),
+            Mode::Execute,
+        )
+        .await
+        .unwrap()
+        .into_value();
+        assert_eq!(seen["state"], "applied");
+        let outcome: Value = serde_json::from_str(seen["outcome"].as_str().unwrap()).unwrap();
+        let keys: Vec<&String> = outcome.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["id"],
+            "only the id, never the item as the applier read it: {seen}"
+        );
+    });
+}
+
+#[test]
+fn a_stale_claim_is_never_run_again_or_closed_by_hand() {
+    run_test(async {
+        let app = shared_app().await;
+        let a = actors(app).await;
+        let title = format!("claimed-{}", Uuid::now_v7().simple());
+        let id = mcp_proposal(
+            app,
+            a.admin,
+            "item_create",
+            json!({"content_type": "page", "title": title, "fields": {}}),
+        )
+        .await;
+        // An apply whose process died long ago, outcome unknown.
+        sqlx::query("UPDATE tool_proposal SET claimed_at = 1 WHERE id = $1::uuid")
+            .bind(&id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let again = proposals::apply(&app.state, a.admin, id.parse().unwrap(), false).await;
+        assert!(
+            matches!(again, Err(proposals::DecideError::Busy)),
+            "{again:?}"
+        );
+        assert_eq!(
+            item_count(app, &title).await,
+            0,
+            "a claimed proposal ran twice"
+        );
+        let rejected =
+            proposals::reject(&app.state, a.admin, id.parse().unwrap(), Channel::Form).await;
+        assert!(
+            matches!(rejected, Err(proposals::DecideError::Busy)),
+            "{rejected:?}"
+        );
+        assert_eq!(proposal_state(app, &id).await, "proposed");
+    });
+}
+
+#[test]
+fn deciding_an_expired_proposal_expires_only_that_one() {
+    run_test(async {
+        let app = shared_app().await;
+        let a = actors(app).await;
+        let input = || json!({"content_type": "page", "title": format!("late-{}", Uuid::now_v7().simple()), "fields": {}});
+        let mine = mcp_proposal(app, a.admin, "item_create", input()).await;
+        let other = mcp_proposal(app, a.admin, "item_create", input()).await;
+        sqlx::query("UPDATE tool_proposal SET expires = 1 WHERE id IN ($1::uuid, $2::uuid)")
+            .bind(&mine)
+            .bind(&other)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let late = proposals::apply(&app.state, a.admin, mine.parse().unwrap(), false).await;
+        assert!(
+            matches!(late, Err(proposals::DecideError::Closed(_))),
+            "{late:?}"
+        );
+        assert_eq!(proposal_state(app, &mine).await, "expired");
+        assert_eq!(
+            proposal_state(app, &other).await,
+            "proposed",
+            "a request expires the proposal it was about, not the site's"
+        );
+    });
+}
+
+#[test]
+fn applying_as_a_person_without_access_to_the_item_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let a = actors(app).await;
+        let item = make_item(
+            app,
+            a.admin,
+            &format!("kept-title-{}", Uuid::now_v7().simple()),
+        )
+        .await;
+        let before: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let id = mcp_proposal(
+            app,
+            a.admin,
+            "item_update",
+            json!({"id": item, "title": "renamed by a reviewer", "fields": {}}),
+        )
+        .await;
+        // May review and holds the tool's permission, but may not edit this item.
+        let (reviewer, _) =
+            common::user_holding(app, "prop_noedit", &["apply proposals", "access content"]).await;
+        cleanup_for(app, reviewer);
+        let refused = proposals::apply(&app.state, reviewer, id.parse().unwrap(), false).await;
+        assert!(
+            matches!(refused, Err(proposals::DecideError::Refused(_))),
+            "{refused:?}"
+        );
+        let after: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(after, before, "the item changed without edit access");
+        assert_eq!(proposal_state(app, &id).await, "proposed");
+        let rows = invocations(app, &id).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].0, "proposal");
+        assert_ne!(rows[1].0, "ok", "{rows:?}");
+    });
+}
+
+#[test]
+fn the_tool_filter_offers_and_finds_a_plugin_tool() {
+    run_test(async {
+        let app = shared_app().await;
+        let a = actors(app).await;
+        let tool = format!("zz_plugin_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        sqlx::query(
+            "INSERT INTO tool_proposal (id, tool, input, user_id, credential_kind, channel, \
+             summary, effect, created, expires) VALUES ($1, $2, '{}', $3, 'session', 'assistant', \
+             'Paint the plugin widget', 'write', 1, 4102444800)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&tool)
+        .bind(a.admin)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let page = app
+            .request_with_cookies(
+                Request::get(format!("/admin/proposals?tool={tool}"))
+                    .body(Body::empty())
+                    .unwrap(),
+                &a.admin_cookies,
+            )
+            .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body_text(page).await;
+        assert!(
+            html.contains(&format!(r#"value="{tool}""#)),
+            "the filter offers the tool"
+        );
+        assert!(
+            html.contains("Paint the plugin widget"),
+            "the filter finds its proposal"
+        );
+    });
+}

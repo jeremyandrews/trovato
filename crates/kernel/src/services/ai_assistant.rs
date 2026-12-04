@@ -954,7 +954,10 @@ pub fn run_turn(
                                 id: proposal_id,
                                 tool: &call.name,
                                 input: &call.arguments,
-                                audit_input: call.arguments.clone(),
+                                audit_input: crate::tools::audit::redact(
+                                    &declared.parameters,
+                                    &call.arguments,
+                                ),
                                 principal: &principal,
                                 channel: crate::tools::Channel::Assistant,
                                 summary: &description,
@@ -1102,6 +1105,12 @@ pub async fn execute_plugin_proposal(
         .get(&scope_name)
         .cloned()
         .ok_or_else(gone)?;
+    // The scope's own gate, as opening the conversation checks it: a person
+    // who has lost the right to use this Assistant scope since the proposal
+    // was made may not apply it, wherever they press Apply.
+    if !crate::routes::assistant::may_open(user, &scope) {
+        return Err("You may no longer use this assistant.".to_string());
+    }
     scope
         .tool(&proposal.tool)
         .filter(|tool| tool.kind == AssistantToolKind::Write)
