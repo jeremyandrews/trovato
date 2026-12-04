@@ -769,16 +769,17 @@ fn chain_stylesheets(info: &super::registry::ThemeInfo) -> Vec<String> {
 
 /// Whether `path` may name a theme static file in `theme_asset()`: a
 /// relative path of letters, digits, `.`, `_`, `-` and `/`, with no `..`
-/// part, so the URL needs no escaping.
+/// anywhere (the static route refuses any path containing it, so a file
+/// named `logo..old.svg` could never be served) and no empty or `.` part, so
+/// the URL needs no escaping and is always one the route serves.
 fn is_asset_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != ".." && part != ".")
+        && !path.contains("..")
+        && path.split('/').all(|part| !part.is_empty() && part != ".")
 }
 
 /// Theme engine for rendering templates.
@@ -801,6 +802,11 @@ pub struct ThemeEngine {
     /// The compiled per blog stylesheets served at `/_theme/{sha256}.css`
     /// (themes part (c)).
     sheets: super::sheet::SheetCache,
+    /// The `(tenant, sha256)` rows a request has set out to bring up to
+    /// date since the map was last built, so a warm sheet asks for each
+    /// repair once rather than on every request; a failed one is forgotten
+    /// ([`Self::repair_failed`]) and asked for again.
+    repairs: parking_lot::Mutex<std::collections::HashSet<(uuid::Uuid, String)>>,
     /// Each loaded theme's default settings, the stock theme's included.
     defaults: std::collections::HashMap<String, Arc<super::settings::ThemeSettings>>,
     /// Held while the stored theme choice is read and applied
@@ -906,6 +912,7 @@ impl ThemeEngine {
             refused: Vec::new(),
             map,
             sheets: Default::default(),
+            repairs: Default::default(),
             defaults: Self::stock_defaults(),
             applying: tokio::sync::Mutex::new(()),
             applying_waiters: std::sync::atomic::AtomicUsize::new(0),
@@ -968,6 +975,7 @@ impl ThemeEngine {
             refused: Vec::new(),
             map: SharedMap::default(),
             sheets: Default::default(),
+            repairs: Default::default(),
             defaults: Self::stock_defaults(),
             applying: tokio::sync::Mutex::new(()),
             applying_waiters: std::sync::atomic::AtomicUsize::new(0),
@@ -1464,14 +1472,26 @@ impl ThemeEngine {
     pub fn serve_sheet(&self, tenant: uuid::Uuid, requested: &str) -> super::sheet::Answer {
         let map = self.map();
         let blog = map.blog(tenant);
-        super::sheet::answer(
+        let mut answer = super::sheet::answer(
             &self.sheets,
             tenant,
             &blog.theme,
             &blog.settings,
             &blog.sheet,
             requested,
-        )
+        );
+        if let Some(store) = &answer.store
+            && !self.repairs.lock().insert((tenant, store.sha256.clone()))
+        {
+            answer.store = None;
+        }
+        answer
+    }
+
+    /// A repair [`Self::serve_sheet`] asked for did not land: the next
+    /// request for the sheet asks again.
+    pub fn repair_failed(&self, tenant: uuid::Uuid, sha256: &str) {
+        self.repairs.lock().remove(&(tenant, sha256.to_string()));
     }
 
     /// Replace the per blog theme map.
@@ -1482,6 +1502,8 @@ impl ThemeEngine {
             Err(poisoned) => *poisoned.into_inner() = map,
         }
         self.suggestion_cache.clear();
+        // The new map says afresh which rows need repairing.
+        self.repairs.lock().clear();
     }
 
     /// The lock that orders reading or storing the theme choice with applying
@@ -2117,6 +2139,28 @@ pub type SharedThemeEngine = Arc<ThemeEngine>;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// `theme_asset()` takes only a path the static route serves: one with
+    /// `..` anywhere, even inside a file name, it refuses to read.
+    #[test]
+    fn theme_asset_takes_only_a_path_the_static_route_serves() {
+        for good in ["img/logo.svg", "css/keel.css", "a/b-c_d.1.png"] {
+            assert!(is_asset_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/img/logo.svg",
+            "../x.css",
+            "img/../x.css",
+            "img/logo..old.svg",
+            "img//logo.svg",
+            "./img/logo.svg",
+            "img/logo svg",
+            "img/a\"b.css",
+        ] {
+            assert!(!is_asset_path(bad), "{bad}");
+        }
+    }
 
     /// A select, radio set or checkbox set with no default renders, with
     /// nothing chosen: `default_value` is left out of the serialized element

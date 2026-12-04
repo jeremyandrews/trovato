@@ -26,8 +26,9 @@ pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// cookie.
 pub const PRIVATE: &str = "private, max-age=300";
 
-/// The most sheets the memory cache holds (about 10 MB at the design's
-/// 4 to 6 KB each once part (d) adds the palettes).
+/// The most sheets the memory cache holds: about 1.6 MB of sheets at
+/// today's 400 bytes each, 16 to 24 MB at the 4 to 6 KB each the design
+/// expects once part (d) adds the palettes.
 pub const CACHE_CAPACITY: usize = 4096;
 
 /// The sheet a blog's pages link: the hash, and the settings revision it was
@@ -130,8 +131,8 @@ impl SheetCache {
     }
 }
 
-/// A recompile's hash to store, with what it was compiled from
-/// (`choice::store_recompiled`).
+/// A stored `theme_css` row to bring up to date with the hash this binary
+/// serves (`choice::store_recompiled`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recompiled {
     pub tenant: Uuid,
@@ -140,9 +141,6 @@ pub struct Recompiled {
     pub sha256: String,
     /// The `settings_rev` the compiled settings were read at.
     pub settings_rev: i64,
-    /// The pages link another hash, so the theme map must be rebuilt for
-    /// them to link this one.
-    pub relink: bool,
 }
 
 /// What `/_theme/{sha256}.css` answers.
@@ -152,8 +150,8 @@ pub struct Answer {
     pub body: Bytes,
     /// `Cache-Control`: [`IMMUTABLE`] or [`PRIVATE`].
     pub cache_control: &'static str,
-    /// A hash to store, when this binary compiled bytes other than the
-    /// stored hash names, or the stored row is out of date.
+    /// The stored row to bring up to date, when the map marked it so and the
+    /// current sheet was asked for, whether it came from the cache or not.
     pub store: Option<Recompiled>,
 }
 
@@ -168,46 +166,35 @@ pub fn answer(
     requested: &str,
 ) -> Answer {
     let current = requested == entry.sha256;
-    let private = |body| Answer {
-        body,
-        cache_control: PRIVATE,
-        store: None,
-    };
-    if let Some(body) = cache.get(tenant, &entry.sha256) {
-        return if current {
-            Answer {
-                body,
-                cache_control: IMMUTABLE,
-                store: None,
+    let body = match cache.get(tenant, &entry.sha256) {
+        Some(body) => body,
+        None => {
+            let css = compile(settings);
+            let matches = sheet_hash(&css) == entry.sha256;
+            let body = Bytes::from(css);
+            cache.insert(tenant, body.clone());
+            if !matches {
+                // The map computes every hash from the settings it holds, so
+                // this does not happen; should it, these bytes are not the
+                // linked hash's and are never sent as immutable.
+                return Answer {
+                    body,
+                    cache_control: PRIVATE,
+                    store: None,
+                };
             }
-        } else {
-            private(body)
-        };
-    }
-    let css = compile(settings);
-    let sha256 = sheet_hash(&css);
-    let body = Bytes::from(css);
-    cache.insert(tenant, body.clone());
-    let recompiled = |relink| Recompiled {
-        tenant,
-        theme: theme.to_string(),
-        sha256: sha256.clone(),
-        settings_rev: entry.settings_rev,
-        relink,
+            body
+        }
     };
-    if sha256 != entry.sha256 {
-        // The stored hash is not what this binary compiles from these
-        // settings: serve the bytes, never as immutable, and store the new
-        // hash so the next page links it.
-        return Answer {
-            store: Some(recompiled(true)),
-            ..private(body)
-        };
-    }
     Answer {
-        store: entry.needs_store.then(|| recompiled(false)),
-        cache_control: if current { IMMUTABLE } else { PRIVATE },
         body,
+        cache_control: if current { IMMUTABLE } else { PRIVATE },
+        store: (current && entry.needs_store).then(|| Recompiled {
+            tenant,
+            theme: theme.to_string(),
+            sha256: entry.sha256.clone(),
+            settings_rev: entry.settings_rev,
+        }),
     }
 }
 
@@ -253,30 +240,32 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_hash_this_compiler_does_not_produce_is_never_immutable() {
+    fn a_linked_hash_these_settings_do_not_compile_to_is_never_immutable() {
         let cache = SheetCache::default();
         let blog = Uuid::now_v7();
         let s = settings(1.05);
         let stale = SheetRef {
             sha256: "0".repeat(64),
             settings_rev: 7,
-            needs_store: false,
+            needs_store: true,
         };
         for _ in 0..2 {
             let a = answer(&cache, blog, "harbour", &s, &stale, &stale.sha256);
             assert_eq!(a.cache_control, PRIVATE);
-            let store = a.store.expect("the new hash is stored");
-            assert_eq!(store.sha256, SheetRef::compiled(&s).sha256);
-            assert_eq!(store.settings_rev, 7);
-            assert_eq!(store.theme, "harbour");
-            assert!(store.relink);
+            assert!(a.store.is_none(), "never stores a hash it does not serve");
+            assert_eq!(
+                sheet_hash(std::str::from_utf8(&a.body).unwrap()),
+                SheetRef::compiled(&s).sha256
+            );
             assert!(!cache.contains(blog, &stale.sha256));
         }
-        assert!(cache.contains(blog, &SheetRef::compiled(&s).sha256));
     }
 
+    /// A row marked out of date is stored on a request for the current
+    /// sheet, from the cache as well as from a compile, and never on a
+    /// request for another hash.
     #[test]
-    fn an_out_of_date_row_is_stored_without_relinking() {
+    fn an_out_of_date_row_is_stored_whether_the_sheet_is_cached_or_not() {
         let cache = SheetCache::default();
         let blog = Uuid::now_v7();
         let s = settings(1.2);
@@ -285,11 +274,34 @@ mod tests {
             settings_rev: 3,
             ..SheetRef::compiled(&s)
         };
-        let a = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
-        assert_eq!(a.cache_control, IMMUTABLE);
-        let store = a.store.unwrap();
-        assert!(!store.relink);
-        assert_eq!(store.settings_rev, 3);
+        let expected = Recompiled {
+            tenant: blog,
+            theme: "stock".into(),
+            sha256: entry.sha256.clone(),
+            settings_rev: 3,
+        };
+        let cold = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
+        assert_eq!(cold.cache_control, IMMUTABLE);
+        assert_eq!(cold.store.as_ref(), Some(&expected));
+        assert!(cache.contains(blog, &entry.sha256));
+        let warm = answer(&cache, blog, "stock", &s, &entry, &entry.sha256);
+        assert_eq!(warm.cache_control, IMMUTABLE);
+        assert_eq!(
+            warm.store.as_ref(),
+            Some(&expected),
+            "a cached sheet repairs too"
+        );
+        let other = answer(&cache, blog, "stock", &s, &entry, &"a".repeat(64));
+        assert!(other.store.is_none());
+        let current = SheetRef {
+            needs_store: false,
+            ..entry.clone()
+        };
+        assert!(
+            answer(&cache, blog, "stock", &s, &current, &current.sha256)
+                .store
+                .is_none()
+        );
     }
 
     #[test]

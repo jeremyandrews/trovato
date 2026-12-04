@@ -353,7 +353,7 @@ impl LanguageSet {
 /// link is prefixed exactly when the prefixed address is one the site serves.
 pub fn is_served_per_language(path: &str) -> bool {
     !(path.starts_with("/static")
-        || path.starts_with(crate::routes::theme_sheet::PREFIX)
+        || crate::routes::theme_sheet::is_sheet_path(path)
         || path.starts_with("/api")
         || crate::routes::health::is_probe_path(path)
         || path.starts_with("/install"))
@@ -597,6 +597,19 @@ fn rewrite_uri_path(original: &Uri, new_path: &str) -> Result<Uri, axum::http::u
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The stylesheet route is served once, not per language; a sibling
+    /// path such as `/_themes` is an ordinary, per language path.
+    #[test]
+    fn only_the_stylesheet_route_itself_is_not_per_language() {
+        assert!(!is_served_per_language("/_theme"));
+        assert!(!is_served_per_language(&format!(
+            "/_theme/{}.css",
+            "a".repeat(64)
+        )));
+        assert!(is_served_per_language("/_themes"));
+        assert!(is_served_per_language("/_theme-archive/x"));
+    }
 
     // --- UrlPrefixNegotiator tests ---
 

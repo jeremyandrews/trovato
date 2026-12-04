@@ -587,7 +587,8 @@ scheduled theme changes, settings import and export (BL candidates later).
   rendering a page reads no row. `_theme` joins the reserved path list
   (`services/reserved_path.rs`).
 - Serving: a memory cache keyed by `(tenant_id, sha256)`, bounded (LRU, 4,096
-  entries, about 10 MB).
+  entries: about 1.6 MB at the 400 bytes of a part (c) sheet, 16 to 24 MB
+  once later parts bring a sheet to 4 to 6 KB).
   - Request hash equals the blog's current stored hash: serve from cache, or
     on a miss recompile from the stored settings. If the recompiled bytes
     hash the same, insert and serve with
@@ -1637,9 +1638,12 @@ uses). Nothing had changed since part (b).
   a few microseconds, per blog per map rebuild, and still reads no row per
   render. So no page links a hash this binary serves only as `private`, and
   during a hand-over each binary links the hash it serves as `immutable`.
-  The serving path keeps the design's rule for a linked hash that is not
-  what this binary compiles (`private`, store the new hash, rebuild), which
-  the map no longer produces.
+  The repair is requested on the first request for the current sheet
+  whether or not its bytes are already in the memory cache, once per blog
+  per map (a failed store is tried again by a later request), and a store
+  does not rebuild the map, since the map already links the stored hash. A
+  linked hash that is not what this binary compiles, which the map no
+  longer produces, is served `private` and stores nothing.
 - `crates/kernel/src/theme/sheet.rs`: the memory cache, `(tenant_id,
   sha256)` to bytes, least recently used out past 4,096 entries. Bytes are
   inserted only under the hash computed from them and their own blog, so an
@@ -1660,7 +1664,9 @@ uses). Nothing had changed since part (b).
   `CacheControlIfSetsCookie` makes the edge cache layer send `private,
   max-age=300`. `_theme` is in the reserved path list, and `/_theme/` is
   exempt like `/static/` from redirects, maintenance mode, the installation
-  check, the required action gate and language prefixes, and is counted in
+  check, the required action gate and language prefixes (`/_theme` itself
+  and paths under `/_theme/`, not a path such as `/_themes` that only
+  begins with the same letters), and is counted in
   the rate limiter's static bucket.
 - `templates/base.html`: after `base.css` (and `theme.css` for the stock
   theme, now with `?v={{ asset_version() }}`), `theme_stylesheets()` links
@@ -1678,8 +1684,9 @@ uses). Nothing had changed since part (b).
   (the hashing `build_asset_manifest` now shares, without its renamed file
   names), so no versioned URL ever 404s. A path the theme's chain does not
   have (a stock file it falls back to) is versioned by the kernel version; a
-  path with `..`, a leading `/` or a character outside letters, digits, `.`,
-  `_`, `-` and `/` is a render error. The stock template set has no theme
+  path with `..` anywhere, an empty or `.` segment, a leading `/` or a
+  character outside letters, digits, `.`, `_`, `-` and `/` is a render
+  error, so `theme_asset` takes only a path the static route serves. The stock template set has no theme
   static files, so there it is an error too.
 - Tests: the compiler's unit tests (typed values, every combination under
   5 ms and 8 KB, a pure function of the typed values, the defaults equal to

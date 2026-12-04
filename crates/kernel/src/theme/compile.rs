@@ -206,11 +206,7 @@ pub fn sheet_hash(css: &str) -> String {
 /// `^[0-9a-f]{64}\.css$`.
 pub fn hash_of_file_name(name: &str) -> Option<&str> {
     let hash = name.strip_suffix(".css")?;
-    (hash.len() == 64
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(hash)
+    is_sheet_hash(hash).then_some(hash)
 }
 
 /// Whether `value` is a stored hash: 64 lowercase hex characters.
@@ -377,9 +373,16 @@ mod tests {
         let mut slowest = std::time::Duration::ZERO;
         let mut largest = 0;
         for settings in every_compiled_combination() {
-            let start = std::time::Instant::now();
-            let css = compile(&settings);
-            slowest = slowest.max(start.elapsed());
+            // The fastest of three runs: a compile's own time, not a pause
+            // of the test thread that happened to fall inside one run.
+            let mut fastest = std::time::Duration::MAX;
+            let mut css = String::new();
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                css = compile(&settings);
+                fastest = fastest.min(start.elapsed());
+            }
+            slowest = slowest.max(fastest);
             largest = largest.max(css.len());
             check_sheet(&css);
         }
@@ -600,8 +603,45 @@ mod tests {
             2 => json_value(),
             1 => prop::sample::select(&[1.0, 1.05, 1.1, 1.15, 1.2, 1.25][..]).prop_map(|n| json!(n)),
         ];
-        prop::collection::btree_map(prop::sample::select(keys), value, 0..10)
-            .prop_map(|m| Value::Object(m.into_iter().collect()))
+        let arbitrary = prop::collection::btree_map(prop::sample::select(keys), value, 0..10)
+            .prop_map(|m| Value::Object(m.into_iter().collect()));
+        prop_oneof![
+            3 => arbitrary,
+            1 => compiled_values(),
+        ]
+    }
+
+    /// Some of the compiled settings, each a value `rich()` accepts, so a
+    /// share of the cases validates with values of its own in the sheet.
+    fn compiled_values() -> impl Strategy<Value = Value> {
+        fn pick(options: &'static [&'static str]) -> impl Strategy<Value = Option<Value>> {
+            prop::option::of(prop::sample::select(options).prop_map(|s| json!(s)))
+        }
+        const FONTS: &[&str] = &["literata", "source-serif-4", "public-sans"];
+        (
+            prop::option::of(
+                prop::sample::select(&[1.0, 1.05, 1.1, 1.15, 1.2, 1.25][..]).prop_map(|n| json!(n)),
+            ),
+            pick(&["narrow", "medium", "wide"]),
+            pick(&["airy", "regular", "compact"]),
+            pick(FONTS),
+            pick(FONTS),
+        )
+            .prop_map(|(size, line, density, heading, body)| {
+                let fields = [
+                    ("text_size", size),
+                    ("line_length", line),
+                    ("density", density),
+                    ("font_heading", heading),
+                    ("font_body", body),
+                ];
+                Value::Object(
+                    fields
+                        .into_iter()
+                        .filter_map(|(key, value)| Some((key.to_string(), value?)))
+                        .collect(),
+                )
+            })
     }
 
     proptest! {
@@ -647,20 +687,30 @@ mod tests {
         }
     }
 
-    /// The property test's generator reaches the valid path: without that
-    /// it would pass by refusing everything.
+    /// The property test's generator reaches the valid path with values of
+    /// its own in the sheet: without that it would pass by refusing
+    /// everything, or by accepting only inputs that compile to the defaults.
     #[test]
     fn the_generator_makes_settings_that_validate() {
         use proptest::strategy::ValueTree;
         let mut runner = proptest::test_runner::TestRunner::deterministic();
         let strategy = settings_input();
-        let mut valid = 0;
+        let defaults = compile(&rich().defaults);
+        let mut compiled_values = 0;
         for _ in 0..2000 {
             let raw = strategy.new_tree(&mut runner).unwrap().current();
-            if ThemeSettings::validate(&rich(), &raw).is_ok() {
-                valid += 1;
+            // Counted only when the input's own values reached the sheet:
+            // an empty object, or one whose values all equal the defaults,
+            // validates without exercising them.
+            if let Ok(settings) = ThemeSettings::validate(&rich(), &raw)
+                && compile(&settings) != defaults
+            {
+                compiled_values += 1;
             }
         }
-        assert!(valid > 100, "only {valid} of 2000 validate");
+        assert!(
+            compiled_values > 100,
+            "only {compiled_values} of 2000 validate with a compiled value of their own"
+        );
     }
 }

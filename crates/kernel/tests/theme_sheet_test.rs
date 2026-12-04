@@ -226,6 +226,22 @@ async fn wait_for_row(app: &TestApp, tenant: uuid::Uuid, hash: &str) {
     }
 }
 
+/// Wait until `tenant`'s `theme_css.stock` row was written by `compiler`.
+async fn wait_for_row_compiler(app: &TestApp, tenant: uuid::Uuid, compiler: u32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row = css_row(app, tenant, "stock").await;
+        if row.as_ref().and_then(|r| r["compiler"].as_u64()) == Some(u64::from(compiler)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{tenant}'s row was never written by compiler {compiler}: {row:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A single site install with no saved settings: the stock theme links its
 /// sheets as before plus the per blog sheet, whose values are the kernel
 /// defaults (the same as `base.css` declares, checked by the compiler's own
@@ -397,6 +413,7 @@ fn theme_asset_versions_a_theme_file_by_its_content() {
         );
         for bad in [
             "{{ theme_asset(path='../x.css') }}",
+            "{{ theme_asset(path='img/mark..old.txt') }}",
             "{{ theme_asset(path='/etc/passwd') }}",
             "{{ theme_asset(path='a\"b.css') }}",
             "{{ theme_asset(path='') }}",
@@ -643,6 +660,28 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
         let row = css_row(app, blog, "stock").await.unwrap();
         assert_eq!(row["settings_rev"], 1, "at the revision it compiled");
         assert_eq!(row["compiler"], compiler);
+
+        // An older compiler's row for these very bytes, with the sheet
+        // already in the memory cache: the next request for it repairs the
+        // row, with no restart and no save.
+        assert!(engine.sheets().contains(blog, &new));
+        SiteConfig::set_for_tenant(
+            &app.db,
+            "theme_css.stock",
+            serde_json::json!({ "sha256": new, "compiler": 0, "settings_rev": 1 }),
+            blog,
+        )
+        .await
+        .unwrap();
+        registry::load_active(&app.db, engine).await;
+        assert!(engine.blog_theme(blog).sheet.needs_store);
+        let warm = get(app, &host, &format!("/_theme/{new}.css"), None).await;
+        assert_eq!(warm.header(header::CACHE_CONTROL), Some(IMMUTABLE));
+        wait_for_row_compiler(app, blog, compiler).await;
+        assert_eq!(
+            css_row(app, blog, "stock").await.unwrap()["sha256"],
+            new.as_str()
+        );
 
         // A row another compiler wrote: the page links this binary's hash,
         // and the other one is private.
