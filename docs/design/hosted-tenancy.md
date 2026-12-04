@@ -793,6 +793,18 @@ Re-verified against `main` first. The recheck matched the design for
 - Menu links and tiles: reads and writes filter by blog; migration
   `20261224000106` makes the menu link key `(tenant_id, path, menu_name,
   stage_id)`; the config menu cache is keyed by blog.
+- Writes that run on the network host or outside any blog (stage publish
+  and discard, config import, the CLI) keep each row on the blog it is on,
+  never the writer's: a file reference takes its item's blog (and only a
+  file of that blog), a stage's menu link deletes reach any blog's link,
+  as its alias statements always did, a stored file keeps the blog of the
+  row it updates, and config import saves an alias already stored under its
+  id on that alias's blog. A redirect row exported before redirects named a
+  blog re-keys against the default blog's row.
+- The redirect and menu caches are keyed by the request's scope (`None`
+  outside one), so an unfiltered lookup never fills the network host's
+  entry. The redirect admin form refuses a source and language the blog
+  already redirects as a form error.
 
 **Left for the startup router part.** `MenuRegistry` is built once at
 startup from the plugins' menu declarations, with no blog; it holds the
