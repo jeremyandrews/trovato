@@ -592,11 +592,145 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
         )
         .into_anyhow()?;
 
+    // search-items(query_json, out) -> i32 (bytes written or error)  (B257)
+    //
+    // The site search, run for the user the plugin acts for: the same
+    // permissions, the same visibility statement and the same per result
+    // access check `/search` applies, so a plugin never sees through this what
+    // that user could not see on the search page. Totals count after access.
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/item-api",
+            "search-items",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (query_ptr, query_len, out_ptr, out_max_len): (i32, i32, i32, i32)| {
+                Box::new(async move {
+                    let Some(wasmtime::Extern::Memory(memory)) = caller.get_export("memory") else {
+                        return host_errors::ERR_MEMORY_MISSING;
+                    };
+                    let Ok(query_json) =
+                        read_string_from_memory(&memory, &caller, query_ptr, query_len)
+                    else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let Ok(input) = serde_json::from_str::<SearchItemsInput>(&query_json) else {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    };
+                    if input
+                        .item_ids
+                        .as_ref()
+                        .is_some_and(|ids| ids.len() > crate::search::MAX_RESTRICT_IDS)
+                    {
+                        return host_errors::ERR_ITEM_SEARCH_IDS_TOO_MANY;
+                    }
+                    if input.query.len() > crate::search::MAX_QUERY_LENGTH {
+                        return host_errors::ERR_PARAM_DESERIALIZE;
+                    }
+                    if reentry::inside_access_decision() {
+                        return host_errors::ERR_ITEM_ACCESS_DENIED;
+                    }
+                    let acting = acting_for(caller.data());
+                    let user = match &acting {
+                        Acting::BackgroundDenied => return host_errors::ERR_ITEM_BACKGROUND_DENIED,
+                        Acting::Kernel => UserContext::background(),
+                        Acting::As(user) => {
+                            // `/search` refuses a viewer without both
+                            // permissions; so does this.
+                            if !crate::routes::search::may_search(user) {
+                                return host_errors::ERR_ITEM_ACCESS_DENIED;
+                            }
+                            (**user).clone()
+                        }
+                    };
+                    let items = match service_of(caller.data(), "search-items") {
+                        Ok(items) => items,
+                        Err(code) => return code,
+                    };
+                    let Some(services) = caller.data().request.services() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let Some(search) = services.search_service() else {
+                        return host_errors::ERR_ITEM_SERVICE_UNAVAILABLE;
+                    };
+                    let stages = caller.data().request.read_stages().to_vec();
+                    let limit = input.limit.unwrap_or(10).clamp(1, MAX_SEARCH_ITEMS_LIMIT);
+                    let offset = input.offset.unwrap_or(0).max(0);
+                    let types = search.known_types(&input.types.unwrap_or_default()).await;
+                    let filter = crate::search::SearchFilter {
+                        types,
+                        item_ids: input.item_ids,
+                        sort: crate::search::SearchSort::parse(input.sort.as_deref()),
+                    };
+                    let visibility = items.search_visibility(&user, &stages).await;
+                    let mut found = match search
+                        .search_unrecorded_filtered(
+                            &input.query,
+                            &visibility,
+                            &filter,
+                            limit,
+                            offset,
+                        )
+                        .await
+                    {
+                        Ok(found) => found,
+                        Err(e) => {
+                            warn!(error = %e, "search-items host function failed");
+                            return host_errors::ERR_SQL_FAILED;
+                        }
+                    };
+                    found.results = items.filter_search_results(found.results, &user).await;
+                    let out = serde_json::json!({
+                        "items": found.results.iter().map(|r| serde_json::json!({
+                            "id": r.id,
+                            "type": r.item_type,
+                            "title": r.title,
+                            "excerpt": r.snippet,
+                        })).collect::<Vec<_>>(),
+                        "total": found.total,
+                    });
+                    match serde_json::to_string(&out) {
+                        Ok(json) => write_string_to_memory(
+                            &memory,
+                            &mut caller,
+                            out_ptr,
+                            out_max_len,
+                            &json,
+                        )
+                        .unwrap_or(host_errors::ERR_PARAM2_OR_OUTPUT),
+                        Err(_) => host_errors::ERR_SERIALIZE_FAILED,
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
     register_translation_functions(linker)?;
 
     Ok(())
 }
 
+/// Most results one `search-items` call returns.
+pub const MAX_SEARCH_ITEMS_LIMIT: i64 = 50;
+
+/// `search-items`'s input (B257).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchItemsInput {
+    /// The search text, as a visitor would type it.
+    query: String,
+    /// Content types to keep; unknown ones are ignored.
+    #[serde(default)]
+    types: Option<Vec<String>>,
+    /// Only these items (at most 10,000).
+    #[serde(default)]
+    item_ids: Option<Vec<Uuid>>,
+    /// `relevance` (default), `newest`, `oldest` or `title`.
+    #[serde(default)]
+    sort: Option<String>,
+    #[serde(default)]
+    offset: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
 /// Most item ids one `list-translations` call takes.
 pub const MAX_TRANSLATION_ITEMS: usize = 100;
 

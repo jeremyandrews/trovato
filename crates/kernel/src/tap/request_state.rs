@@ -321,6 +321,11 @@ pub struct RequestServices {
     /// gather service holds the item service, which holds a `RequestServices`.
     pub(crate) gather_service: Arc<std::sync::OnceLock<std::sync::Weak<GatherService>>>,
 
+    /// The search service, for the `search-items` host call (B257): weak and
+    /// late-bound like [`Self::item_service`].
+    pub(crate) search_service:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::search::SearchService>>>,
+
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
     /// Carried on **every** dispatch path rather than only the request one,
@@ -363,6 +368,7 @@ impl RequestServices {
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -388,6 +394,7 @@ impl RequestServices {
             rate_limiter: None,
             item_service: Arc::new(std::sync::OnceLock::new()),
             gather_service: Arc::new(std::sync::OnceLock::new()),
+            search_service: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -446,6 +453,16 @@ impl RequestServices {
     /// Same contract as [`Self::set_item_service`]: once, first wins, weak.
     pub fn set_gather_service(&self, gather: &Arc<GatherService>) {
         let _ = self.gather_service.set(Arc::downgrade(gather));
+    }
+
+    /// Late-bind the search service the `search-items` host call runs with.
+    pub fn set_search_service(&self, search: &Arc<crate::search::SearchService>) {
+        let _ = self.search_service.set(Arc::downgrade(search));
+    }
+
+    /// The search service, `None` in a context that never wired one.
+    pub fn search_service(&self) -> Option<Arc<crate::search::SearchService>> {
+        self.search_service.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// The gather service, if one was bound and is still alive.

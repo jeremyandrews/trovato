@@ -482,6 +482,14 @@ pub const ERR_ITEM_SERVICE_UNAVAILABLE: i32 = -64;
 /// Added by B72, after 0.104.0.
 pub const ERR_ITEM_INVALID_FIELDS: i32 = -65;
 
+/// `search-items` was given more than 10,000 ids to restrict the search to.
+/// Nothing was searched: the list is refused, never truncated, because a
+/// silently shortened restriction would answer for a smaller set than the
+/// plugin named.
+///
+/// Added by B257.
+pub const ERR_ITEM_SEARCH_IDS_TOO_MANY: i32 = -66;
+
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
 // =============================================================================
