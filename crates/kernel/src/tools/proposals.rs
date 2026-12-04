@@ -386,12 +386,13 @@ pub async fn for_conversation(pool: &PgPool, conversation_id: Uuid) -> Result<Ve
 /// Most proposals one sweep expires; a later sweep takes the rest.
 const EXPIRE_BATCH: i64 = 1_000;
 
-/// Expire open proposals past their time, at most [`EXPIRE_BATCH`] of them.
+/// Expire open proposals past their time, at most 1,000 of them per sweep.
 /// Returns how many.
 ///
 /// A proposal an apply has claimed is left alone while the claim is fresh. A
 /// stale claim means the apply's process died with the outcome unknown, so the
-/// proposal is never run again (see [`claim`]); expiring closes it.
+/// proposal is never run again (an apply never takes a claim over); expiring
+/// closes it.
 ///
 /// # Errors
 ///
