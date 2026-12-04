@@ -205,7 +205,7 @@ async fn show_proposal(
             weight += 5;
         }
         apply = apply.element(
-            "op",
+            "apply",
             FormElement::submit("Apply")
                 .attribute(
                     "class",
@@ -219,7 +219,12 @@ async fn show_proposal(
         );
         let reject = crate::form::Form::new(REJECT_FORM_ID)
             .action(format!("{here}/reject"))
-            .element("op", FormElement::submit("Reject").weight(10));
+            .element(
+                "reject",
+                FormElement::submit("Reject")
+                    .attribute("class", "button--secondary")
+                    .weight(10),
+            );
         let apply_html =
             match admin_form::render_in(&state, &session, &viewer, &text, apply, &[]).await {
                 Ok(html) => html,

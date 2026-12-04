@@ -37,7 +37,7 @@
                     <td>{{ entry.tool }}</td>
                     <td>{{ entry.requester }}</td>
                     <td>{{ entry.channel }}</td>
-                    <td>{{ t(s=entry.risk) }}</td>
+                    <td class="proposal__risk proposal__risk--{{ entry.risk }}">{{ t(s=entry.risk) }}</td>
                     <td>{{ t(s=entry.state) }}</td>
                 </tr>
                 {% endfor %}
