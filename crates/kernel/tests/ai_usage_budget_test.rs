@@ -326,7 +326,7 @@ async fn a_fresh_second(app: &TestApp) -> i64 {
 /// A published, Live-stage item the search endpoints' server-side context
 /// builder can resolve by `/item/<id>` and read, so a summarize or follow-up
 /// call here has something real to build its prompt from.
-async fn make_context_item(app: &TestApp, title: &str) -> String {
+async fn make_context_item(app: &'static TestApp, title: &str) -> String {
     app.ensure_conference_type().await;
     let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
     let id = app
@@ -352,6 +352,13 @@ async fn make_context_item(app: &TestApp, title: &str) -> String {
         .await
         .unwrap()
         .id;
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+    });
     format!("/item/{id}")
 }
 

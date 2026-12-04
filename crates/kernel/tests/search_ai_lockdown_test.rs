@@ -84,9 +84,10 @@ async fn serve_stub() -> (String, Arc<Stub>) {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
+    common::defer_cleanup(move || async move { server.abort() });
     let base_url = format!("http://{addr}");
     trovato_kernel::services::ai_provider::allow_loopback_provider_for_tests(&base_url);
     (base_url, stub)
@@ -125,6 +126,11 @@ async fn configure(app: &'static TestApp, base_url: &str, settings: SearchSettin
         saved.push((key, SiteConfig::get(&app.db, key).await.unwrap()));
     }
     common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM ai_usage_log WHERE provider_id = $1")
+            .bind(PROVIDER)
+            .execute(&app.db)
+            .await
+            .unwrap();
         for (key, value) in saved {
             match value {
                 Some(v) => SiteConfig::set(&app.db, key, v).await.unwrap(),
@@ -189,9 +195,10 @@ fn admin() -> UserContext {
 
 /// Create a `conference` item (a type already seeded for the test database),
 /// published or not, with a `field_body` value.
-async fn make_conference(app: &TestApp, title: &str, published: bool, body: &str) -> Uuid {
+async fn make_conference(app: &'static TestApp, title: &str, published: bool, body: &str) -> Uuid {
     app.ensure_conference_type().await;
-    app.state
+    let id = app
+        .state
         .items()
         .create(
             CreateItem {
@@ -210,7 +217,15 @@ async fn make_conference(app: &TestApp, title: &str, published: bool, body: &str
         )
         .await
         .expect("create")
-        .id
+        .id;
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+    });
+    id
 }
 
 /// A content type `trovato_field_access_ref`'s default rules govern: `ssn`
@@ -218,6 +233,7 @@ async fn make_conference(app: &TestApp, title: &str, published: bool, body: &str
 const PII_TYPE: &str = "person";
 
 async fn ensure_person_type(app: &TestApp) {
+    app.restore_content_type_on_exit(PII_TYPE).await;
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
          VALUES ($1, 'Person', 'B282 field-access fixture', true, 'Name', 'seam_test', '{\"fields\": []}'::jsonb) \
@@ -239,8 +255,9 @@ async fn ensure_person_type(app: &TestApp) {
         .ok();
 }
 
-async fn make_person(app: &TestApp, name: &str, ssn: &str, bio: &str) -> Uuid {
-    app.state
+async fn make_person(app: &'static TestApp, name: &str, ssn: &str, bio: &str) -> Uuid {
+    let id = app
+        .state
         .items()
         .create(
             CreateItem {
@@ -259,7 +276,15 @@ async fn make_person(app: &TestApp, name: &str, ssn: &str, bio: &str) -> Uuid {
         )
         .await
         .expect("create")
-        .id
+        .id;
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+    });
+    id
 }
 
 fn anon_with_access() -> UserContext {
@@ -295,6 +320,41 @@ fn summarize_refuses_the_old_free_text_shape() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    });
+}
+
+/// Each route requires the JSON media type before it can call a provider.
+#[test]
+fn ai_search_requires_json_content_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let stub = ready(app).await;
+        for (path, body) in [
+            ("expand", serde_json::json!({"query": "q"})),
+            (
+                "summarize",
+                serde_json::json!({"query": "q", "results": []}),
+            ),
+            (
+                "followup",
+                serde_json::json!({"messages": [{"role": "user", "content": "q"}]}),
+            ),
+        ] {
+            let response = app
+                .request(
+                    Request::post(format!("/api/v1/search/{path}"))
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{path}"
+            );
+        }
+        assert!(stub.captured_bodies().is_empty());
     });
 }
 
@@ -433,7 +493,7 @@ fn summarize_resolves_a_result_url_through_its_alias() {
         let title = format!("{tag} aliased conference");
         let id = make_conference(app, &title, true, "aliased body text").await;
         let alias_path = format!("/{tag}");
-        UrlAlias::create(
+        let alias = UrlAlias::create(
             &app.db,
             CreateUrlAlias {
                 source: format!("/item/{id}"),
@@ -444,6 +504,9 @@ fn summarize_resolves_a_result_url_through_its_alias() {
         )
         .await
         .expect("create alias");
+        common::defer_cleanup(move || async move {
+            UrlAlias::delete(&app.db, alias.id).await.unwrap();
+        });
 
         let (status, body) = post_json(
             app,

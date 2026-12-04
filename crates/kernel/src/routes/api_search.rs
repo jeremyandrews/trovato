@@ -4,8 +4,8 @@
 //! `POST /api/v1/search/summarize`: AI summary of search results (plain JSON).
 //! `POST /api/v1/search/followup`: follow-up conversation (plain JSON).
 //!
-//! All endpoints ask for the `use ai` permission, and require the `trovato_ai`
-//! plugin to be enabled and an AI provider configured for Chat operations.
+//! All endpoints ask for the `use ai` permission. Provider calls use the
+//! configured Chat provider.
 //!
 //! Each one first reads its stage switch from the search settings
 //! ([`SearchSettings`]) and answers 404 when the stage is off, before any cache
@@ -27,8 +27,8 @@
 //! [`SearchSettings::ai_summary_max_chars`], and the turn cap on follow-up.
 
 use axum::Json;
-use axum::body::Bytes;
 use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -298,7 +298,11 @@ pub fn expansion_cache_key(query: &str, site_name: &str, site_slogan: &str) -> S
 ///
 /// No CSRF required: read-only search enhancement. Takes result URLs, not
 /// text: see the module documentation.
-async fn summarize(State(state): State<AppState>, session: Session, raw: Bytes) -> Response {
+async fn summarize(
+    State(state): State<AppState>,
+    session: Session,
+    body: Result<Json<SummarizeRequest>, JsonRejection>,
+) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.summarize {
         return stage_off("The search summary");
@@ -307,9 +311,9 @@ async fn summarize(State(state): State<AppState>, session: Session, raw: Bytes) 
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let body: SummarizeRequest = match parse_body(&raw) {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
+    let body = match body {
+        Ok(Json(value)) => value,
+        Err(e) => return json_refusal(e),
     };
 
     if body.query.trim().is_empty() {
@@ -346,7 +350,11 @@ async fn summarize(State(state): State<AppState>, session: Session, raw: Bytes) 
 ///
 /// No CSRF required: read-only search enhancement. Takes result URLs, not
 /// text, exactly as `summarize` does: see the module documentation.
-async fn followup(State(state): State<AppState>, session: Session, raw: Bytes) -> Response {
+async fn followup(
+    State(state): State<AppState>,
+    session: Session,
+    body: Result<Json<FollowupRequest>, JsonRejection>,
+) -> Response {
     let settings = SearchSettings::load(state.db(), state.cache()).await;
     if !settings.followup {
         return stage_off("Follow-up");
@@ -355,9 +363,9 @@ async fn followup(State(state): State<AppState>, session: Session, raw: Bytes) -
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let body: FollowupRequest = match parse_body(&raw) {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
+    let body = match body {
+        Ok(Json(value)) => value,
+        Err(e) => return json_refusal(e),
     };
 
     // A role outside the two the prompt is built from is refused outright,
@@ -451,12 +459,15 @@ fn stage_off(stage: &str) -> Response {
     .into_response()
 }
 
-/// Parse a JSON request body, answering 400 (not the extractor's 422) for
-/// anything that does not fit the strict request shape, so an old client
-/// sending free text the server no longer accepts gets one clear status.
-fn parse_body<T: serde::de::DeserializeOwned>(raw: &Bytes) -> Result<T, AppError> {
-    serde_json::from_slice(raw)
-        .map_err(|e| AppError::bad_request(format!("Invalid request body: {e}")))
+/// A malformed request shape gets 400. Preserve the extractor's status for
+/// unsupported media types and bodies over the route limit.
+fn json_refusal(error: JsonRejection) -> Response {
+    match error {
+        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => {
+            AppError::bad_request(error.body_text()).into_response()
+        }
+        other => other.into_response(),
+    }
 }
 
 /// Cut `s` to at most `max_chars` characters (not bytes, so a non-ASCII
