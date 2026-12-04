@@ -136,7 +136,7 @@ Every reader goes through `SearchSettings::load`, which reads the shared cache u
 
 The three stages are kernel routes under `/api/v1/search`. They are not tied to a plugin gate. Each asks for the `use ai` permission, which a default install grants to every role that may search, so an ordinary visitor gets them. A signed-in person's calls count against their token budget and an anonymous visitor's against the site level anonymous cap. They resolve the site's default Chat provider and send through `AiProviderService::chat_once`, the kernel's one send path ([ai-integration.md](ai-integration.md)).
 
-Each endpoint reads its stage switch first and answers 404 with a short JSON error when the stage is off, before any cache or provider work, so switching a stage off stops the spending. `/followup` answers 400 to a conversation with more user turns than `max_followups` plus one (the opening question), counted on `messages`, or on `history` plus `query`, whichever it received.
+Each endpoint reads its stage switch first and answers 404 with a short JSON error when the stage is off, before any cache or provider work, so switching a stage off stops the spending. `/followup` answers 400 to a conversation with more user turns than `max_followups` plus one (the opening question), counted on `messages`. Each message must have a user or assistant role and the last must be a user question. All three routes enforce a 64 KiB request body limit and reject queries longer than `MAX_QUERY_LENGTH`.
 
 Rate limits apply per client in the `search_expand` (30 a minute), `search_summarize` (10) and `search_followup` (5) buckets. The beacon described below uses the general `search` bucket (20 a minute).
 
@@ -152,11 +152,11 @@ Expansions are cached in the shared cache under a key that hashes the normalized
 
 ### Stage 3: summary
 
-`POST /api/v1/search/summarize` takes the query and the top results' excerpts (`ai_summary_top_n` of them, cut to `ai_summary_max_chars`) and returns one JSON object, `{"summary": "..."}`, up to 500 tokens. The reply is not streamed. The prompt tells the model to answer from the excerpts only, to link only to URLs that appear in them, and to say so when they do not answer the question.
+`POST /api/v1/search/summarize` takes the query and result URLs. The server resolves item paths and aliases, checks item and field access for the caller, and builds excerpts from up to `ai_summary_top_n` visible items within `ai_summary_max_chars`. With visible context it calls the provider and returns one JSON object, `{"summary": "..."}`, up to 500 tokens. The reply is not streamed. The prompt tells the model to answer from the excerpts only, to link only to URLs that appear in them, and to say so when they do not answer the question.
 
 ### Stage 4: follow-up
 
-`POST /api/v1/search/followup` continues the conversation and returns `{"response": "..."}`. The browser runs further Pagefind searches for the follow-up's terms and sends those excerpts with it. When both `sentiment_enabled` and `analytics_enabled` are on, a successful follow-up also queues the visitor's previous exchange for classification (see below).
+`POST /api/v1/search/followup` continues the conversation and returns `{"response": "..."}`. The browser runs further Pagefind searches for the follow-up's terms and sends their URLs. The server applies the same access checks as for a summary. Both routes reject client supplied excerpts and context. The browser renders answer links only for HTTP, HTTPS and local paths. When both `sentiment_enabled` and `analytics_enabled` are on, a successful follow-up also queues the visitor's previous exchange for classification (see below).
 
 ## Search analytics
 

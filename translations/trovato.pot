@@ -5184,7 +5184,7 @@ msgid "Set per-user token limits that override role defaults. Enter 0 for unlimi
 msgstr ""
 
 #: templates/admin/ai-budget-limits.html:6
-msgid "Set the maximum tokens per period for each role. Enter 0 for unlimited. Leave blank for no budget."
+msgid "Set the maximum tokens per period for each role. Enter 0 for unlimited. A blank anonymous limit uses 100,000 tokens per period. Other blank role limits are unlimited."
 msgstr ""
 
 #: crates/kernel/src/routes/admin_content_type.rs:1846
