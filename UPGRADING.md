@@ -142,7 +142,7 @@ applied, so `trovato migrate` finds nothing to do.
 
 ### API tokens carry scopes; existing tokens become read only and expire within a year
 
-What changed: every API token now has a grant, a set of scopes (`content:read`, `content:write`, `full`), an optional tool allowlist, an `apply` bit and an expiry of at most one year. A token reaches only what its user's permissions and its scopes both allow, and a token without `full` is never an administrator and is refused account management (`/api/tokens`, `/user/...`) and `/oauth/authorize`. A token that is revoked, expired or whose owner is blocked is refused on its next request, and the MCP server no longer caches permissions for a session.
+What changed: every API token now has a grant, a set of scopes (`content:read`, `content:write`, `full`), an optional tool allowlist, an `apply` bit and an expiry of at most one year. A token reaches only what its user's permissions and its scopes both allow, and a token without `full` is never an administrator and is refused account management (`/api/tokens`, `/user/...`), every `/admin` page and `/oauth/authorize`; an allowlist holds at most 32 exact names or `<owner>_*` patterns. A token that is revoked, expired or whose owner is blocked is refused on its next request, and the MCP server no longer caches permissions for a session.
 
 Who is affected: every site with API tokens or MCP clients. The migration (`20261226000100_api_token_scopes.sql`) gives each existing token `content:read`, no `apply`, no allowlist, and an expiry one year from the migration (an earlier expiry is kept; a token that never expired now does). A script that wrote, administered or managed tokens through a token breaks: its writes are refused, and `apply` is off.
 
