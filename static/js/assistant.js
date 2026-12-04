@@ -97,7 +97,8 @@
             confirmBox.value = event.proposal_id;
             confirmBox.setAttribute('form', proposalFormId);
             confirmLabel.appendChild(confirmBox);
-            confirmLabel.appendChild(document.createTextNode(' I understand this cannot be undone'));
+            var tr = window.trovatoText || function (word) { return word; };
+            confirmLabel.appendChild(el('span', null, ' ' + tr('I understand this cannot be undone')));
             actions.appendChild(confirmLabel);
         }
         actions.appendChild(proposalButton(event.proposal_id, 'apply', 'Apply', 'button button--primary'));
