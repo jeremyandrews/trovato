@@ -1280,6 +1280,25 @@ impl ThemeEngine {
             },
         );
 
+        // `image_style_url(file=..., style=...)`: the URL of a resolved file
+        // entry (`referenced_files`, or a file of `referenced_items`) in an
+        // image style, `/files/styles/<style>/<path>`, or the file's own URL
+        // when no style is named or the file is not an image. Built from the
+        // entry alone, so it costs no query: the style route checks access
+        // against the original and makes the derivative on first request.
+        tera.register_function(
+            "image_style_url",
+            |args: &std::collections::HashMap<String, tera::Value>| {
+                let Some(file) = args.get("file") else {
+                    return Err(tera::Error::msg("image_style_url(): `file` is required"));
+                };
+                let style = args.get("style").and_then(|v| v.as_str());
+                Ok(tera::Value::String(
+                    crate::services::image_style::style_url_for_entry(file, style),
+                ))
+            },
+        );
+
         // Filter for displaying FieldType enum variants as human-readable labels.
         // FieldType serializes as either a string ("Date", "Boolean", "Blocks") or
         // an object ({"Text": {"max_length": null}}). This filter extracts the

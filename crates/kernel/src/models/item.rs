@@ -288,6 +288,30 @@ impl Item {
         .transpose()
     }
 
+    /// Every item whose id is in `ids`, each with the blog it belongs to,
+    /// whatever blog the current request is on, in one query: the batch form
+    /// of [`Self::find_by_id_with_tenant`], for the item cache. Missing ids
+    /// are simply absent from the result.
+    pub async fn find_by_ids_with_tenant(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<(Self, Uuid)>> {
+        use sqlx::{FromRow, Row};
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, tenant_id FROM item WHERE id = ANY($1)"
+        )
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .context("failed to fetch items by id")?;
+        rows.iter()
+            .map(|row| -> Result<(Self, Uuid)> {
+                let tenant: Uuid = row.try_get("tenant_id").context("item tenant")?;
+                Ok((Self::from_row(row).context("item row")?, tenant))
+            })
+            .collect()
+    }
+
     /// Find every item whose id is in `ids`, in one query. Missing ids are
     /// simply absent from the result.
     pub async fn find_by_ids(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Self>> {

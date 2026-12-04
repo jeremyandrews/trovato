@@ -59,6 +59,39 @@ pub fn derivative_uri(style_name: &str, original_path: &str) -> String {
     format!("local://styles/{style_name}/{original_path}")
 }
 
+/// The address `/files/styles/<style>/<path>` serves `original_path` at in
+/// `style_name`, or `None` when `style_name` cannot be a style's machine name
+/// or `original_path` is empty. The route checks access against the original
+/// on every request, so the address shows nothing its original would not.
+pub fn derivative_url(style_name: &str, original_path: &str) -> Option<String> {
+    (crate::routes::image_style::is_style_name(style_name) && !original_path.is_empty())
+        .then(|| format!("/files/styles/{style_name}/{original_path}"))
+}
+
+/// The URL a template shows the file `file` at in the image style `style`
+/// (`image_style_url(file=..., style=...)`): `file` is a resolved file entry
+/// (`{url, path, mime, ...}`, as `referenced_files` and the files of
+/// `referenced_items` carry). The style's derivative address for an image
+/// with a place in the file store, and the file's own `url` otherwise: no
+/// style named, a style name that cannot be one, or a file that is not an
+/// image. Empty when the entry has no `url`.
+pub fn style_url_for_entry(file: &serde_json::Value, style: Option<&str>) -> String {
+    let url = file.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let is_image = file
+        .get("mime")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.starts_with("image/"));
+    match (
+        style.map(str::trim).filter(|s| !s.is_empty()),
+        file.get("path").and_then(|v| v.as_str()),
+    ) {
+        (Some(style), Some(path)) if is_image => {
+            derivative_url(style, path).unwrap_or_else(|| url.to_string())
+        }
+        _ => url.to_string(),
+    }
+}
+
 /// Image style service.
 #[derive(Clone)]
 pub struct ImageStyleService {
@@ -205,6 +238,55 @@ impl std::fmt::Debug for ImageStyleService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_url_names_the_derivative_of_an_image() {
+        let image = serde_json::json!({
+            "url": "/files/2026/12/photo.jpg",
+            "path": "2026/12/photo.jpg",
+            "mime": "image/jpeg",
+        });
+        assert_eq!(
+            style_url_for_entry(&image, Some("thumbnail")),
+            "/files/styles/thumbnail/2026/12/photo.jpg"
+        );
+        // No style, or an empty one, is the original.
+        assert_eq!(
+            style_url_for_entry(&image, None),
+            "/files/2026/12/photo.jpg"
+        );
+        assert_eq!(
+            style_url_for_entry(&image, Some(" ")),
+            "/files/2026/12/photo.jpg"
+        );
+        // A name that cannot be a style is never put in a path.
+        assert_eq!(
+            style_url_for_entry(&image, Some("w400/../x")),
+            "/files/2026/12/photo.jpg"
+        );
+    }
+
+    #[test]
+    fn style_url_keeps_the_original_of_anything_else() {
+        let pdf = serde_json::json!({
+            "url": "/files/2026/12/a.pdf",
+            "path": "2026/12/a.pdf",
+            "mime": "application/pdf",
+        });
+        assert_eq!(
+            style_url_for_entry(&pdf, Some("thumbnail")),
+            "/files/2026/12/a.pdf"
+        );
+        let no_path = serde_json::json!({"url": "https://cdn.example/a.jpg", "mime": "image/jpeg"});
+        assert_eq!(
+            style_url_for_entry(&no_path, Some("thumbnail")),
+            "https://cdn.example/a.jpg"
+        );
+        assert_eq!(
+            style_url_for_entry(&serde_json::json!({}), Some("thumbnail")),
+            ""
+        );
+    }
 
     #[test]
     fn parse_effects() {

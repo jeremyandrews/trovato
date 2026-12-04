@@ -228,6 +228,11 @@ pub struct PerfSite {
     /// Held for a whole visit: tests in a binary run in parallel, and one
     /// test emptying the caches must not land inside another's request.
     one_at_a_time: tokio::sync::Mutex<()>,
+    /// Held for reading by every visit and write, and for writing by a test
+    /// that changes the site's shape for a while ([`Self::alone`]): adding a
+    /// content type with a reference field changes what every item page
+    /// costs, so no other test may visit until it is gone again.
+    shape: tokio::sync::RwLock<()>,
     /// The session ids of the members tests made with [`Self::member`],
     /// which a cold start must not delete either.
     member_sessions: Mutex<Vec<String>>,
@@ -379,6 +384,7 @@ impl PerfSite {
             user_cookies,
             admin_cookies,
             one_at_a_time: tokio::sync::Mutex::new(()),
+            shape: tokio::sync::RwLock::new(()),
             member_sessions: Mutex::new(Vec::new()),
         }
     }
@@ -418,6 +424,7 @@ impl PerfSite {
     /// not land inside another test's measured request. Its session is kept
     /// by every cold start from now on, as the shared visitors' are.
     pub async fn member(&self, prefix: &str, password: &str) -> (uuid::Uuid, String, String) {
+        let _shape = self.shape.read().await;
         let _turn = self.one_at_a_time.lock().await;
         let name = format!("{prefix}_{}", uuid::Uuid::now_v7().simple());
         self.app
@@ -522,6 +529,7 @@ impl PerfSite {
         path: &str,
         json: serde_json::Value,
     ) -> Visit {
+        let _shape = self.shape.read().await;
         let _turn = self.one_at_a_time.lock().await;
         // From a known cache state, as a cold visit is: tests run in parallel,
         // so whatever ran just before must not decide what this request finds
@@ -595,6 +603,7 @@ impl PerfSite {
         cold: bool,
         post: impl FnOnce(&str) -> Request<Body>,
     ) -> Written {
+        let _shape = self.shape.read().await;
         let _turn = self.one_at_a_time.lock().await;
         if cold {
             // Whatever ran before (a sign in, another test's write) may have
@@ -684,6 +693,32 @@ impl PerfSite {
         path: &str,
         extra_query: bool,
     ) -> Visit {
+        let _shape = self.shape.read().await;
+        self.visit_in_turn(page, visitor, caches, path, extra_query)
+            .await
+    }
+
+    /// The site to one test alone until the guard drops: no other test
+    /// visits, submits or writes meanwhile. For a test that adds content of a
+    /// shape the other pages do not expect (a type with a reference field
+    /// makes every item page look for referrers) and removes it before it
+    /// lets go. It visits through [`Alone::visit`].
+    pub async fn alone(&self) -> Alone<'_> {
+        Alone {
+            site: self,
+            _shape: self.shape.write().await,
+        }
+    }
+
+    /// [`Self::visit_with`] for a caller already holding the site's shape.
+    async fn visit_in_turn(
+        &self,
+        page: &str,
+        visitor: Visitor,
+        caches: Caches,
+        path: &str,
+        extra_query: bool,
+    ) -> Visit {
         let _turn = self.one_at_a_time.lock().await;
         match caches {
             Caches::Cold => self.make_cold().await,
@@ -712,6 +747,21 @@ impl PerfSite {
             key,
             body,
         }
+    }
+}
+
+/// The performance site held by one test alone ([`PerfSite::alone`]).
+pub struct Alone<'a> {
+    site: &'a PerfSite,
+    _shape: tokio::sync::RwLockWriteGuard<'a, ()>,
+}
+
+impl Alone<'_> {
+    /// [`PerfSite::visit`], while this test holds the site alone.
+    pub async fn visit(&self, page: &str, visitor: Visitor, caches: Caches, path: &str) -> Visit {
+        self.site
+            .visit_in_turn(page, visitor, caches, path, false)
+            .await
     }
 }
 

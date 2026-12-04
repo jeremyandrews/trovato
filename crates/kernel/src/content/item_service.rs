@@ -613,12 +613,15 @@ pub struct RowFile {
 }
 
 impl ManagedFileRefs {
-    /// The file as a template reads it: `{id, url, filename, mime, size,
-    /// alt}`, `size` in bytes.
+    /// The file as a template reads it: `{id, url, path, filename, mime,
+    /// size, alt}`, `size` in bytes. `path` is the file's place in the file
+    /// store (its URI after `local://`), what `/files/styles/<style>/<path>`
+    /// and the `image_style_url` template function name a derivative by.
     fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "url": public_url(&self.uri),
+            "path": self.uri.strip_prefix("local://"),
             "filename": self.filename,
             "mime": self.filemime,
             "size": self.filesize,
@@ -1366,6 +1369,43 @@ impl ItemService {
         crate::edge_cache::tags::record_item(id);
 
         Ok(Some(item))
+    }
+
+    /// Load every item `ids` names, in the order of `ids`, a repeated id
+    /// once: [`Self::load`] for a batch. The ones in the item cache cost no
+    /// query and the rest load in one, which fills the cache, so a page
+    /// pointing at many items pays one statement cold and none warm, however
+    /// many it points at. An id naming no item, or another blog's item, is
+    /// left out. Access is the caller's to decide.
+    pub async fn load_many(&self, ids: &[Uuid]) -> Result<Vec<Item>> {
+        let mut unique: Vec<Uuid> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !unique.contains(id) {
+                unique.push(*id);
+            }
+        }
+        let mut found: HashMap<Uuid, Item> = HashMap::new();
+        let mut missing = Vec::new();
+        for id in &unique {
+            match self.cached_item(*id) {
+                Some(Some(item)) => {
+                    found.insert(*id, item);
+                }
+                Some(None) => {}
+                None => missing.push(*id),
+            }
+        }
+        for (item, tenant) in Item::find_by_ids_with_tenant(&self.inner.pool, &missing).await? {
+            self.inner.cache.insert(item.id, (item.clone(), tenant));
+            if crate::tenant_scope::admits(tenant) {
+                found.insert(item.id, item);
+            }
+        }
+        Ok(unique
+            .into_iter()
+            .filter_map(|id| found.remove(&id))
+            .inspect(|item| crate::edge_cache::tags::record_item(item.id))
+            .collect())
     }
 
     /// Put `stage`'s pending revision of `item` (B441) over it: its title,
