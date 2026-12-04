@@ -332,6 +332,19 @@ pub async fn path_alias_fallback(
         );
         // Rewrite the URI
         if let Ok(new_uri) = rewrite_uri(request.uri(), &alias.source) {
+            // An alias may name any system path: a token that may not manage
+            // the account may not reach it through an alias either.
+            if let Some(auth) = request
+                .extensions()
+                .get::<crate::middleware::api_token::ApiTokenAuth>()
+                && let Some(refusal) = crate::middleware::api_token::account_refusal(
+                    request.method(),
+                    new_uri.path(),
+                    &auth.grant,
+                )
+            {
+                return refusal;
+            }
             *request.uri_mut() = new_uri;
             // Forward to the inner router with the rewritten URI
             return router

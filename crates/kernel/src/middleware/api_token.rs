@@ -96,7 +96,14 @@ pub async fn authenticate_api_token(
         }
     };
     let user_id = token.user.id;
-    if let Some(refusal) = account_refusal(request.method(), request.uri().path(), &token.grant) {
+    // Judged on the path with any language prefix removed (`/it/user/password`
+    // is the password form too); an alias rewrite is judged again where it
+    // happens (`path_alias_fallback`), on the path it rewrites to.
+    let (judged, _) = crate::middleware::path_alias::strip_language_prefix(
+        request.uri().path(),
+        &state.known_languages(),
+    );
+    if let Some(refusal) = account_refusal(request.method(), &judged, &token.grant) {
         return refusal;
     }
     let grant = token.grant.clone();
@@ -153,7 +160,7 @@ pub async fn authenticate_api_token(
 /// browser consents. A GET of another user's public page `/user/<id>` is a read
 /// and stays open. Refusing by prefix means a route added under `/user` later
 /// is refused to a narrow token unless it is listed here as open.
-fn account_refusal(
+pub(crate) fn account_refusal(
     method: &axum::http::Method,
     path: &str,
     grant: &crate::auth_scope::TokenGrant,
@@ -174,15 +181,22 @@ fn account_refusal(
         && path
             .strip_prefix("/user/")
             .is_some_and(|id| Uuid::parse_str(id).is_ok());
-    let account = path == "/user"
+    // Every administration page: a token without `full` is never an
+    // administrator, and a role of its owner that happens to hold a content
+    // permission an admin screen asks for does not open the screen.
+    let admin = path == "/admin" || path.starts_with("/admin/");
+    let account = admin
+        || path == "/user"
         || path.starts_with("/user/")
         || path == "/api/tokens"
         || path.starts_with("/api/tokens/")
         || path == "/api/v1/tokens"
         || path.starts_with("/api/v1/tokens/");
     (account && !public_profile).then(|| {
-        AppError::forbidden("Account management needs a token with the `full` scope")
-            .into_response()
+        AppError::forbidden(
+            "Account management and administration need a token with the `full` scope",
+        )
+        .into_response()
     })
 }
 

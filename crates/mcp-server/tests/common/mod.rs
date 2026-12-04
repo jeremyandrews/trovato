@@ -141,17 +141,27 @@ impl TestContext {
     }
 }
 
-/// A `full` token for `user_id`, replacing any an earlier run left (the user rows
-/// outlive a run; the tokens go with them when a test deletes its user).
+/// A `full` token for `user_id`, under a name of its own.
+///
+/// The accounts are shared by every test binary, so a token is never deleted by
+/// the shared name: another binary's live token would go with it. The binary
+/// that minted one cannot delete it when it exits (nothing runs after the last
+/// test), so a day old token of this name is swept at the next start instead;
+/// the user rows outlive a run, and the tokens go with them when a test
+/// deletes its user.
 async fn full_token(state: &AppState, user_id: Uuid) -> String {
-    let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1 AND name = 'mcp test'")
-        .bind(user_id)
-        .execute(state.db())
-        .await;
+    let _ = sqlx::query(
+        "DELETE FROM api_tokens WHERE user_id = $1 AND name LIKE 'mcp test %' \
+         AND created < NOW() - INTERVAL '1 day'",
+    )
+    .bind(user_id)
+    .execute(state.db())
+    .await;
+    let name = format!("mcp test {}", Uuid::now_v7().simple());
     let (_, raw) = trovato_kernel::models::api_token::ApiToken::create(
         state.db(),
         user_id,
-        "mcp test",
+        &name,
         &trovato_kernel::auth_scope::TokenGrant::full(),
     )
     .await

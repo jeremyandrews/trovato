@@ -127,6 +127,30 @@ impl TrovatoMcpServer {
             .collect())
     }
 
+    /// `resources/list`: static metadata, but a revoked or expired token is
+    /// refused here as it is everywhere else.
+    ///
+    /// # Errors
+    ///
+    /// A revoked or expired token, or a user who is gone.
+    pub async fn list_resource_models(&self) -> Result<ListResourcesResult, McpError> {
+        self.principal().await?;
+        resources::list_resources()
+    }
+
+    /// `resources/templates/list`, refused to a dead token as
+    /// [`list_resource_models`](Self::list_resource_models) is.
+    ///
+    /// # Errors
+    ///
+    /// A revoked or expired token, or a user who is gone.
+    pub async fn list_resource_template_models(
+        &self,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        self.principal().await?;
+        resources::list_resource_templates()
+    }
+
     /// `tools/call`: run tool `name` through the kernel's invoker.
     ///
     /// # Errors
@@ -216,7 +240,7 @@ impl ServerHandler for TrovatoMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        resources::list_resources()
+        self.list_resource_models().await
     }
 
     async fn list_resource_templates(
@@ -224,7 +248,7 @@ impl ServerHandler for TrovatoMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        resources::list_resource_templates()
+        self.list_resource_template_models().await
     }
 
     async fn read_resource(
