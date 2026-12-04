@@ -315,6 +315,15 @@
     }
   }
 
+  function summaryRequest(query, results, expandedTerms) {
+    const expanded = expandedTerms.length
+      ? `${query} (also searched: ${expandedTerms.join(', ')})`
+      : query;
+    // Keep a valid visitor query within the server's 1000 byte limit.
+    const fits = new TextEncoder().encode(expanded).length <= 1000;
+    return { query: fits ? expanded : query, results: toResultRefs(results) };
+  }
+
   async function summarizeResults(query, results, expandedTerms = []) {
     const CONFIG = getConfig();
     const endpoints = getEndpoints();
@@ -335,17 +344,13 @@
       </div>`;
 
     const topN = results.slice(0, CONFIG.AI_SUMMARY_TOP_N);
-    const resultRefs = toResultRefs(topN);
+    const request = summaryRequest(query, topN, expandedTerms);
 
     try {
-      const fullQuery = expandedTerms.length > 0
-        ? `${query} (also searched: ${expandedTerms.join(', ')})`
-        : query;
-
       const resp = await fetch(endpoints.summarize, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query, results: resultRefs }),
+        body: JSON.stringify(request),
         signal: abortController?.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -358,7 +363,7 @@
         // conversation this script keeps is the query and the answer only, no
         // client-built excerpt text (see `toResultRefs`).
         conversationMessages = [
-          { role: 'user', content: fullQuery },
+          { role: 'user', content: request.query },
           { role: 'assistant', content: data.summary },
         ];
 
@@ -1543,7 +1548,7 @@
     doSearch,
     showMore,
     // The text and HTML rules, exposed for static/js/test/scolta.test.js.
-    _text: { escapeHtml, htmlToText, highlightText, truncateExcerpt, bestExcerpt, formatInline },
+    _text: { summaryRequest, escapeHtml, htmlToText, highlightText, truncateExcerpt, bestExcerpt, formatInline },
     // The index reload, exposed for static/js/test/scolta.test.js.
     _index: {
       withIndexReload,

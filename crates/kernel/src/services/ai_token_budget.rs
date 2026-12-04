@@ -9,7 +9,7 @@
 //!
 //! 1. Per-user override (`users.data["ai_budget_overrides"][provider_id]`)
 //! 2. Per-role default — highest limit among user's roles wins (most permissive)
-//! 3. No config → unlimited
+//! 3. Without configuration, anonymous callers share [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`] per provider and period. Other callers have unlimited usage.
 
 use std::collections::HashMap;
 
@@ -687,7 +687,7 @@ impl AiTokenBudgetService {
     /// Resolves the effective limit using the budget resolution order:
     /// 1. Per-user override
     /// 2. Per-role default (highest among user's roles)
-    /// 3. No config → unlimited
+    /// 3. Without configuration, anonymous callers share [`DEFAULT_ANONYMOUS_TOKEN_LIMIT`] per provider and period. Other callers have unlimited usage.
     ///
     /// The nil user id is every anonymous visitor at once: its limit is the
     /// `anonymous user` role's, a site-level cap on anonymous spend. Unlike

@@ -690,9 +690,7 @@ endpoints was already under 100,000 tokens a period notices nothing. One
 above it starts seeing search summaries and follow-ups refused with 429 once
 anonymous visitors collectively cross the cap for the period, until the next
 period starts. If the budget settings' **Action When Limit Exceeded** is
-**Allow with warning**, the cap only logs and the calls continue. The
-blank-means-no-budget hint on the budget form does not apply to the anonymous
-role; a blank anonymous cell now means this default cap.
+**Allow with warning**, the cap only logs and the calls continue. A blank anonymous cell on the budget form uses the default cap.
 
 **What to do.** If you want anonymous AI search spend to stay unlimited,
 set it explicitly: open `/admin/system/ai-budgets` and give the `anonymous

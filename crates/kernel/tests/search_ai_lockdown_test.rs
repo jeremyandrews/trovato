@@ -463,9 +463,7 @@ fn context_drops_a_field_the_viewer_may_not_see() {
     });
 }
 
-/// `resolve_result_url` tries `/item/<uuid>` first and falls back to the URL
-/// alias lookup; Pagefind's `meta.url` is usually an alias, not a raw item
-/// path, so this branch is the common case in production, not a corner case.
+/// Pagefind can name a result by its Live alias.
 #[test]
 fn summarize_resolves_a_result_url_through_its_alias() {
     run_test(async {
@@ -508,15 +506,20 @@ fn summarize_resolves_a_result_url_through_its_alias() {
             UrlAlias::delete(&app.db, alias.id).await.unwrap();
         });
 
+        let direct = make_conference(app, "Direct result", true, "Second body").await;
         let (status, body) = post_json(
             app,
             "/api/v1/search/summarize",
-            serde_json::json!({"query": "conference", "results": [{"url": alias_path}]}),
+            serde_json::json!({"query": "conference", "results": [{"url": alias_path}, {"url": format!("/item/{direct}")}, {"url": alias_path}]}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
         let captured = stub.captured_bodies();
+        let prompt = captured[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(prompt.contains(&format!("[1] URL: {alias_path}")));
+        assert!(prompt.contains(&format!("[2] URL: /item/{direct}")));
+        assert_eq!(prompt.matches(&alias_path).count(), 1);
         let sent_the_title = captured.iter().any(|b| b.to_string().contains(&title));
         assert!(
             sent_the_title,
@@ -949,5 +952,66 @@ fn summary_size_counts_characters_not_bytes() {
             captured[0]["messages"].to_string().contains(&text),
             "all 80 characters fit a 100 character allowance: {captured:?}"
         );
+    });
+}
+
+/// The followup prompt contains the public result and excludes the private one.
+#[test]
+fn followup_appends_only_visible_results() {
+    run_test(async {
+        let app = shared_app().await;
+        let stub = ready(app).await;
+        let public = make_conference(app, "Visible title", true, "Visible evidence").await;
+        let private = make_conference(app, "Private title", false, "Private evidence").await;
+        let (status, body) = post_json(
+            app,
+            "/api/v1/search/followup",
+            serde_json::json!({
+                "messages": [{"role":"user","content":"Which conference?"}],
+                "results": [{"url":format!("/item/{private}")},{"url":format!("/item/{public}")}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let requests = stub.captured_bodies();
+        assert_eq!(requests.len(), 1);
+        let prompt = requests[0]["messages"][0]["content"].as_str().unwrap();
+        for visible in [
+            "Which conference?",
+            "Visible title",
+            "Visible evidence",
+            &public.to_string(),
+        ] {
+            assert!(prompt.contains(visible), "{prompt}");
+        }
+        for hidden in ["Private title", "Private evidence", &private.to_string()] {
+            assert!(!prompt.contains(hidden), "{prompt}");
+        }
+    });
+}
+
+/// Retrieval succeeds but access storage is unavailable.
+#[test]
+fn context_propagates_access_storage_failure() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = make_conference(app, "Published conference", true, "Visible evidence").await;
+        let pool = sqlx::PgPool::connect_lazy(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+        let items = common::item_service_with_ref_plugin(pool.clone());
+        // Warm the item itself so item retrieval can use the cache
+        // after the pool closes. Only access storage should fail.
+        assert!(items.load(id).await.unwrap().is_some());
+        pool.close().await;
+        let result = build_results_context(
+            &app.db,
+            &items,
+            &anon_with_access(),
+            &SearchSettings::default(),
+            &[ResultRef {
+                url: format!("/item/{id}"),
+            }],
+        )
+        .await;
+        assert!(result.is_err());
     });
 }

@@ -216,3 +216,13 @@ test('formatInline rejects a path whose dot segments normalize to a host referen
     'a normalizing path that stays a single-slash path still renders',
   );
 });
+
+test('summary requests retain expanded terms and send only result URLs', () => {
+  const results = [{ data: { meta: { url: '/rust' }, excerpt: 'local text' } }];
+  assert.deepEqual(Scolta._text.summaryRequest('rust', results, ['ownership']), {
+    query: 'rust (also searched: ownership)', results: [{ url: '/rust' }],
+  });
+  assert.equal(Scolta._text.summaryRequest('rust', results, []).query, 'rust');
+  const long = 'é'.repeat(500);
+  assert.equal(Scolta._text.summaryRequest(long, results, ['ownership']).query, long);
+});

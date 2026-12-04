@@ -17,14 +17,15 @@
 //! visitor's query and, on follow-up, the conversation so far (earlier assistant
 //! turns cannot be verified, so they are only size bounded). The content of the
 //! search results never comes from it: `summarize` and `followup` take `results: [{ "url": ... }]`,
-//! resolve each URL to an item (`resolve_result_url`) and run it through
-//! [`crate::content::item_service::ItemService::filter_page_for_view`] for the
+//! resolve each URL to an item on the Live stage and check item and field access for the
 //! calling viewer, so a caller gets context built only from what they may see,
 //! not from an item that is unpublished, on a stage they cannot reach, or
 //! carrying a field their role cannot view. Every request is bounded: a 64 KiB
 //! body limit on all three routes, [`crate::search::MAX_QUERY_LENGTH`] on the
 //! query, [`SearchSettings::ai_summary_top_n`] results, each item's text cut to
 //! [`SearchSettings::ai_summary_max_chars`], and the turn cap on follow-up.
+
+use std::collections::{HashMap, hash_map::Entry};
 
 use axum::Json;
 use axum::extract::State;
@@ -538,69 +539,66 @@ fn last_exchange(body: &FollowupRequest) -> Option<(&str, &str)> {
     Some((last.content.as_str(), previous.content.as_str()))
 }
 
-/// The URL a `ResultRef` names, resolved to the item it points at, or `None`
-/// when it names nothing the kernel can find.
-///
-/// `scolta.js` sends Pagefind's `meta.url`, which is either `/item/<uuid>`
-/// directly or an alias `/item/<uuid>` resolves to on the Live stage, never
-/// an item id by itself. Parsing `/item/<uuid>` is tried first, so an alias
-/// lookup is not spent on the common case; an alias that does not exist, or
-/// resolves to something other than `/item/<uuid>` (a plugin-owned source),
-/// answers `None`.
-async fn resolve_result_url(pool: &sqlx::PgPool, url: &str) -> Result<Option<Uuid>, AppError> {
-    if let Some(id) = url
-        .strip_prefix("/item/")
-        .and_then(|id| Uuid::parse_str(id).ok())
-    {
-        return Ok(Some(id));
-    }
-    let Some(alias) = UrlAlias::find_by_alias(pool, url)
-        .await
-        .map_err(AppError::internal)?
-    else {
-        return Ok(None);
-    };
-    Ok(alias
-        .source
-        .strip_prefix("/item/")
-        .and_then(|id| Uuid::parse_str(id).ok()))
+/// Extract the item id from a canonical result path.
+fn item_path_id(path: &str) -> Option<Uuid> {
+    Uuid::parse_str(path.strip_prefix("/item/")?).ok()
 }
 
-/// Every string a field's JSON value carries, structured (`{"value": ...}`,
-/// `{"summary": ...}`) or plain, recursively through arrays.
-fn collect_field_strings(value: &serde_json::Value, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::String(s) => out.push(s.clone()),
-        serde_json::Value::Object(obj) => {
-            for key in ["value", "summary"] {
-                if let Some(serde_json::Value::String(s)) = obj.get(key) {
-                    out.push(s.clone());
+/// Collect a bounded prefix before parsing markup. The extra room lets fields
+/// with markup and character references fill the visible character allowance.
+fn item_context_text(title: &str, fields: &serde_json::Value, max_chars: usize) -> String {
+    fn append(raw: &mut String, text: &str, limit: usize) {
+        if raw.len() == limit {
+            return;
+        }
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        let end = text.floor_char_boundary((limit - raw.len()).min(text.len()));
+        raw.push_str(&text[..end]);
+        if end < text.len() {
+            // Finish this prefix even when its last character did not fit.
+            while raw.len() < limit {
+                raw.push(' ');
+            }
+        }
+    }
+
+    fn collect(raw: &mut String, field: &serde_json::Value, limit: usize) {
+        use serde_json::Value;
+        match field {
+            Value::String(text) => append(raw, text, limit),
+            Value::Object(object) => {
+                for key in ["value", "summary"] {
+                    if let Some(text) = object.get(key).and_then(Value::as_str) {
+                        append(raw, text, limit);
+                    }
                 }
             }
-        }
-        serde_json::Value::Array(values) => {
-            for v in values {
-                collect_field_strings(v, out);
+            Value::Array(values) => {
+                for value in values {
+                    if raw.len() == limit {
+                        break;
+                    }
+                    collect(raw, value, limit);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
-}
 
-/// One item's AI context: its title and the text of the fields the viewer may
-/// see (`item.fields` has already been through
-/// [`crate::content::item_service::ItemService::filter_page_for_view`], so a
-/// field the viewer may not view is not here to read), tags stripped, cut to
-/// `max_chars`.
-fn item_context_text(item: &Item, max_chars: usize) -> String {
-    let mut parts = vec![item.title.clone()];
-    if let Some(obj) = item.fields.as_object() {
-        for value in obj.values() {
-            collect_field_strings(value, &mut parts);
+    let limit = max_chars.saturating_mul(16);
+    let mut raw = String::new();
+    append(&mut raw, title, limit);
+    if let Some(fields) = fields.as_object() {
+        for field in fields.values() {
+            if raw.len() == limit {
+                break;
+            }
+            collect(&mut raw, field, limit);
         }
     }
-    let text = text_of(&parts.join(" "));
-    truncate_chars(&text, max_chars)
+    truncate_chars(&text_of(&raw), max_chars)
 }
 
 /// Resolve a request's result URLs to items the viewer may see, and build the
@@ -628,28 +626,39 @@ pub async fn build_results_context(
     let top_n = settings.ai_summary_top_n as usize;
     let max_chars = settings.ai_summary_max_chars as usize;
 
-    // Item id to the URL the request named it by, so the prompt carries the
-    // address the model is told to cite. A URL naming an item already seen is
-    // not resolved to a second copy. A storage failure is an error, not a
-    // missing result: the caller must not be billed for a half-built summary.
-    let mut urls: std::collections::HashMap<Uuid, &str> = std::collections::HashMap::new();
-    let mut candidates = Vec::new();
-    for result in results.iter().take(top_n) {
-        let Some(id) = resolve_result_url(pool, &result.url).await? else {
-            continue;
-        };
-        if urls.contains_key(&id) {
-            continue;
-        }
-        if let Some(item) = items.load(id).await.map_err(AppError::internal)? {
-            urls.insert(id, result.url.as_str());
-            candidates.push(item);
+    let results = &results[..results.len().min(top_n)];
+    let paths: Vec<_> = results
+        .iter()
+        .map(|r| r.url.as_str())
+        .filter(|path| item_path_id(path).is_none())
+        .collect();
+    let aliases: HashMap<_, _> = UrlAlias::live_sources(pool, &paths)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .collect();
+    let mut urls = HashMap::new();
+    let mut ids = Vec::new();
+    for result in results {
+        let id = item_path_id(&result.url).or_else(|| item_path_id(aliases.get(&result.url)?));
+        if let Some(id) = id
+            && let Entry::Vacant(entry) = urls.entry(id)
+        {
+            entry.insert(result.url.as_str());
+            ids.push(id);
         }
     }
-
+    let mut rows: HashMap<_, _> = Item::find_by_ids(pool, &ids)
+        .await
+        .map_err(AppError::internal)?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
+    let candidates = ids.iter().filter_map(|id| rows.remove(id)).collect();
     let visible = items
-        .filter_page_for_view(candidates, viewer, "view", top_n)
-        .await;
+        .visible_context_items(candidates, viewer)
+        .await
+        .map_err(AppError::internal)?;
 
     Ok(visible
         .iter()
@@ -659,7 +668,7 @@ pub async fn build_results_context(
             format!(
                 "[{}] URL: {url}\n{}",
                 i + 1,
-                item_context_text(item, max_chars)
+                item_context_text(&item.title, &item.fields, max_chars)
             )
         })
         .collect::<Vec<_>>()
@@ -814,6 +823,19 @@ pub(crate) async fn send_prompt(
 mod tests {
     use super::*;
     use crate::services::ai_provider::ProviderProtocol;
+
+    #[test]
+    fn context_parses_only_a_bounded_prefix_of_stored_markup() {
+        let fields =
+            serde_json::json!({"body": {"value": format!("<!--{}-->late", "é".repeat(10_000))}});
+        assert_eq!(item_context_text("Title", &fields, 100).trim(), "Title");
+        let fields =
+            serde_json::json!({"body": [{"value": "<b>café</b>", "summary": "&amp; notes"}]});
+        assert_eq!(
+            item_context_text("Title", &fields, 100),
+            "Title café & notes"
+        );
+    }
 
     fn resolved(protocol: ProviderProtocol) -> crate::services::ai_provider::ResolvedProvider {
         crate::services::ai_provider::ResolvedProvider {
