@@ -1,3 +1,3 @@
-The design documents under `docs/design/` were rewritten to describe Trovato as it is built: the overview, architecture map, content model, Gather query engine, plugin system, plugin SDK, rendering and theming, web layer, infrastructure, search, AI integration and versioning documents each now state what the code does and why, and `Overview.md` was merged into `Design-Overview.md`.
+The design documents under `docs/design/` were rewritten to describe Trovato as it is built, and `Overview.md` was merged into `Design-Overview.md`.
 
-The root cause is that they were planning notes, written before most of Trovato existed and never revised as the code evolved. They kept a planning voice, described tables, caches and interfaces that no longer exist, and `Design-Query-Engine.md` had an unclosed code fence that swallowed the "Filter Groups and Aggregates" heading and broke the link to it from `docs/plugin-development.md`.
+The root cause is that they were planning notes that were never revised as the code evolved.

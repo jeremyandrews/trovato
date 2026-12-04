@@ -32,7 +32,7 @@ use trovato_sdk::prelude::*;
 
 #[plugin_tap]
 pub fn tap_item_access(input: ItemAccessInput) -> AccessResult {
-    if input.user_id == input.author_id {
+    if input.operation == "update" && input.user_id == input.author_id {
         return AccessResult::Grant;
     }
     AccessResult::Neutral
@@ -59,7 +59,7 @@ A plugin built against the SDK also exports an allocator, `__trovato_alloc`, def
 
 Every tap receives its whole input as JSON and returns JSON. There are no item handles. The SDK's `Item` is a plain struct that the kernel's own item type serializes into, so the wire shape and the Rust type match field for field.
 
-The reason is cost. A tap call crosses the boundary once with one copy of the data. A handle design makes one host call per field read, and the Phase 0 benchmarks recorded in the header of `crates/wit/kernel.wit` found the single copy faster, by 1.2 to 1.6 times. Plugins that only need a few fields pay little for the copy, and plugins that restructure an item get all of it in hand.
+The reason is cost. A tap call crosses the boundary once with one copy of the data. A handle design makes one host call per field read, and the Phase 0 benchmarks recorded in the header of `crates/wit/kernel.wit` found the single copy faster, by 1.2 to 1.6 times. Every implementing plugin receives the whole input, so the copy grows with the input size and the number of implementers. Plugins that restructure an item get all of it in hand.
 
 ### The taps and their types
 
@@ -92,7 +92,7 @@ Helpers read and write fields without leaving Rust types: `get_field::<T>`, `set
 
 ### Access results
 
-`AccessResult` is `Grant`, `Deny` or `Neutral`. For items the kernel combines the answers in one place, `decide_item_access`. The site administrator and the background principal bypass the plugins. A published item on a stage that is not internal is viewable with `access content` without asking them. Past that, any plugin `Deny` denies, otherwise any `Grant` allows, and if every plugin is neutral the decision falls to the role permissions. `FieldAccessResult` does the same for single fields, with `Deny` winning.
+`AccessResult` is `Grant`, `Deny` or `Neutral`. For items the kernel combines the answers in one place, `decide_item_access`. The site administrator and the background principal bypass the plugins. A group that governs the item decides it next, so a private group's published item is not public. After that, a published item on a stage that is not internal is viewable with `access content` without asking the plugins. Past that, any plugin `Deny` denies, otherwise any `Grant` allows, and if every plugin is neutral the decision falls to the role permissions. `FieldAccessResult` does the same for single fields, with `Deny` winning.
 
 ### Menus, permissions and other tap shapes
 
@@ -152,7 +152,7 @@ A plugin can call a host function only if its manifest lists the interface in `h
 | `vocabulary` | `create_owned_vocabulary`, `list_owned_vocabularies` |
 | `cache-api`, `request-context` | None. The kernel implements both, and a plugin that wants them declares the imports itself. |
 
-The kernel scopes several of these. Item calls act as the current user, or need `item_background` in a cron or queue context. Structured `db` calls reach only the plugin's own tables. The `query` interface sees what the viewer may see. Request context keys and cache keys are namespaced by plugin name.
+The kernel scopes several of these. Item calls act as the current user, or need `item_background` in a cron or queue context. Structured `db` calls reach the tables the plugin's migrations create and the tables its manifest lists in `db_tables`, which can include shared tables. The `query` interface sees what the viewer may see. Request context keys and cache keys are namespaced by plugin name.
 
 ### The structured select
 
@@ -164,7 +164,7 @@ Most wrappers return `Result<T, i32>`. The error is a code from `host_errors.rs`
 
 ## Failure and isolation
 
-A tap that panics or traps ends that call. The kernel logs it with the plugin and tap names, drops the instance, and goes on to the next implementing plugin. Because the instance was built for that call alone, a failed call leaves no state behind. A failing notification tap does not stop the write. Only that plugin's own contribution is lost.
+A tap that panics or traps ends that call. The kernel logs it with the plugin and tap names, drops the instance, and goes on to the next implementing plugin. Because the instance was built for that call alone, the plugin's own memory is gone after a failure. Work the call already did through host functions, such as a database write or an enqueued job, is not undone. A failing notification tap does not stop the write. Only that plugin's own contribution is lost.
 
 ## Testing a plugin
 

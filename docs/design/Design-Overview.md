@@ -15,7 +15,7 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 | HTTP | Axum on Tokio, with Tower middleware | Routing, sessions, security headers, rate limits |
 | Database | PostgreSQL through SQLx | Items as JSONB, users, configuration, search vectors |
 | Query building | SeaQuery | Parameterized SQL for Gather and the plugin database API |
-| Cache and sessions | Redis, with moka in process | Shared cache with tag invalidation, sessions, locks, queues |
+| Cache and sessions | Redis, with moka in process | Shared cache with tag invalidation, sessions and locks. Plugin job queues are in PostgreSQL |
 | Plugins | Wasmtime | Sandboxed modules loaded at run time, one instance per call from a pooling allocator |
 | Templates | Tera | Renders the render tree, with theme templates layered over the kernel's |
 | Files | Local disk or S3 compatible storage | Chosen by configuration behind one storage trait |
@@ -24,9 +24,9 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 
 ## Design rules
 
-1. The server process holds no persistent state. Everything lives in PostgreSQL or Redis, so instances scale out without session affinity.
-2. Plugins are untrusted. They reach the kernel only through the host interfaces their manifest lists, defined in `crates/wit/kernel.wit`. The database API is structured, so a plugin never builds SQL by hand.
-3. Plugins do not return HTML strings. They return structured render elements as JSON. The kernel lets other plugins alter them, sanitizes them and renders them through Tera templates.
+1. The server process holds no persistent state. Everything lives in PostgreSQL or Redis, so instances scale out without session affinity. The default file storage writes to a local directory, so several servers need a shared volume or S3 compatible storage for uploads.
+2. Plugins are untrusted. They reach the kernel only through the host interfaces their manifest lists, defined in `crates/wit/kernel.wit`. The structured database API builds the SQL in the kernel. Only a plugin that declares `raw_sql` in its manifest sends SQL text, and the kernel parses it first.
+3. Plugins do not return HTML strings. They return structured render elements as JSON. The kernel draws them through Tera templates. A plugin that returns a raw HTML string is trusted to have escaped its own output.
 4. The plugin contract (the WIT surface, `trovato-sdk`, the manifest and the error codes) changes only by addition before 1.0. See [Versioning](Versioning.md).
 
 ## What the kernel does
@@ -34,7 +34,7 @@ Everything is an item. A blog post, a page and a product listing are items. Each
 - Serves HTTP, sessions and authentication, and resolves menu routes to plugin handlers.
 - Loads plugins, checks their manifests and dispatches taps in weight order.
 - Stores items, revisions, item types, categories and users, and applies stages so a set of changes can be reviewed and published together.
-- Builds the render tree, runs the alter taps and renders pages and forms.
+- Builds the render tree, runs the form alter tap and renders pages and forms.
 - Runs cron, queues and timers for plugin work, and serves files from the chosen storage.
 - Indexes content for search, using PostgreSQL full text search and a Pagefind export.
 - Routes AI requests to configured providers under permissions and budgets.

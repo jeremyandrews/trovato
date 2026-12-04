@@ -21,8 +21,6 @@ Plugins are core modules built for `wasm32-wasip1`. The kernel does not use the 
 - **Tap exports.** The kernel looks up an export whose name is the tap name in snake case, such as `tap_item_view`. The WIT file writes the same name in kebab case, `tap-item-view`. A test checks that the WIT export list and the kernel's `KNOWN_TAPS` list agree under that substitution, so the two cannot drift apart.
 - **Async host calls.** Host functions are async on the Wasmtime side. A guest sees a blocking call while the host suspends the guest's stack and awaits the database or network future. No thread is blocked and nothing waits on a separate pool.
 
-The component model stays an option. Moving to it would change the compilation target and the runtime setup, not the WIT file or plugin source.
-
 ## Loading plugins
 
 Plugins live in `plugins/<name>/`, or in any directory on the configured search path. Each holds a manifest and a compiled module.
@@ -92,7 +90,7 @@ The kernel instead compiles each plugin once, which is shareable, and builds a n
 This has consequences plugin authors need to know.
 
 - A plugin's linear memory and globals reset on every call. Nothing carries over from one tap call to the next, even inside one request and even between two taps of the same plugin.
-- Instances of different plugins never share memory. Plugins communicate through the database, through the request context, or through `invoke`.
+- Instances of different plugins never share memory. Plugins communicate through the database or through `invoke`. Request context keys are namespaced by plugin name, so one plugin cannot read another's entries.
 - State that must outlive a call goes to the database, the cache or a host function.
 
 ### The call protocol

@@ -22,7 +22,7 @@ Trovato is a small kernel that owns the things every site needs (content storage
 
 1. The kernel holds no state of its own. Anything that must survive a request or be seen by another server is in Postgres or Redis.
 2. Plugins are untrusted. A plugin runs in its own Wasmtime store, with a memory limit, an epoch deadline and only the host interfaces its manifest declares ([Design-Plugin-System.md](Design-Plugin-System.md)).
-3. Plugins return data, not markup. A tap hands back JSON, including JSON render elements, and the kernel sanitizes and renders it ([Design-Render-Theme.md](Design-Render-Theme.md)).
+3. Plugins return data, not markup. A tap hands back JSON, including JSON render elements, and the kernel renders it ([Design-Render-Theme.md](Design-Render-Theme.md)).
 4. The kernel enables and plugins implement. A feature that only feature routes depend on is a plugin ([CONTRIBUTING.md](../../CONTRIBUTING.md#kernel-minimality)).
 
 ## The crates
@@ -119,13 +119,13 @@ Showing an item is the clearest path through the whole system.
 
 1. The item route asks the item service to load the item for viewing, in the viewer's stage. The service checks access, which includes `tap_item_access`, and reads the item and its current revision.
 2. The service dispatches `tap_item_view`. Each plugin returns JSON render elements for the item.
-3. The route renders the item's own fields, then renders each plugin's output through the render tree consumer, which turns elements into HTML through Tera templates. Text goes through the item's text format filter pipeline, which sanitizes it.
+3. The route renders the item's own fields, then renders each plugin's output through the render tree consumer, which turns elements into HTML through Tera templates. A plugin that returns a raw HTML string is trusted to have escaped it. Text fields go through the text format filters.
 4. The theme engine picks a template by suggestion (most specific name first) and wraps the result in the page template with navigation, tiles and the viewer's flash messages.
 5. The response layers add edge cache headers and tags, security headers and `Server-Timing`.
 
 ### Gathering
 
-A gather query is stored as data in `gather_query`: filters, sorts, relationships, a pager and a display. `GatherService` turns it into SeaQuery SQL, applies item access in the query itself, and caches the result with tags so a change to an item invalidates it. Plugins can extend filters, relationships and sorts through `tap_gather_extend`. See [Design-Query-Engine.md](Design-Query-Engine.md).
+A gather query is stored as data in `gather_query`: filters, sorts, relationships, a pager and a display. `GatherService` turns it into SeaQuery SQL, applies item access in the query itself, and caches its definitions and distinct value lists. Result rows are not cached, because they depend on the viewer. Plugins can extend filters, relationships and sorts through `tap_gather_extend`. See [Design-Query-Engine.md](Design-Query-Engine.md).
 
 ### Forms
 
