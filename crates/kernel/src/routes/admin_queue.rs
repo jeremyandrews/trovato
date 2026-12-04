@@ -64,23 +64,30 @@ async fn list_dlq(
     require_permission_json(&state, &session, PERMISSION).await?;
     let window = paging.window(50, 500);
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_queue WHERE status = 'dead'")
-        .fetch_one(state.db())
-        .await
-        .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "count dead-letter queue"))?;
+    // On a blog's own host, that blog's jobs only (hosted tenancy part 4).
+    let blog = crate::tenant_scope::blog_host_tenant();
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM plugin_queue \
+         WHERE status = 'dead' AND ($1::uuid IS NULL OR tenant_id = $1)",
+    )
+    .bind(blog)
+    .fetch_one(state.db())
+    .await
+    .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "count dead-letter queue"))?;
 
     let rows = sqlx::query(
         r#"
         SELECT id, plugin_name, queue_name, attempts, max_attempts,
                dead_reason, dead_at, last_error, created_at
         FROM plugin_queue
-        WHERE status = 'dead'
+        WHERE status = 'dead' AND ($3::uuid IS NULL OR tenant_id = $3)
         ORDER BY dead_at DESC NULLS LAST, id DESC
         LIMIT $1 OFFSET $2
         "#,
     )
     .bind(window.per_page)
     .bind(window.offset)
+    .bind(blog)
     .fetch_all(state.db())
     .await
     .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "list dead-letter queue"))?;
@@ -127,10 +134,11 @@ async fn requeue_dlq(
         UPDATE plugin_queue
         SET status = 'ready', attempts = 0, next_attempt_at = 0, locked_until = 0,
             dead_reason = NULL, dead_at = NULL, last_error = NULL
-        WHERE id = $1 AND status = 'dead'
+        WHERE id = $1 AND status = 'dead' AND ($2::uuid IS NULL OR tenant_id = $2)
         "#,
     )
     .bind(id)
+    .bind(crate::tenant_scope::blog_host_tenant())
     .execute(state.db())
     .await
     .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "requeue dead-letter job"))?
@@ -155,12 +163,16 @@ async fn delete_dlq(
         .map_err(|_| AppError::forbidden("Invalid or missing CSRF token"))?;
     require_permission_json(&state, &session, PERMISSION).await?;
 
-    let affected = sqlx::query("DELETE FROM plugin_queue WHERE id = $1 AND status = 'dead'")
-        .bind(id)
-        .execute(state.db())
-        .await
-        .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "delete dead-letter job"))?
-        .rows_affected();
+    let affected = sqlx::query(
+        "DELETE FROM plugin_queue \
+         WHERE id = $1 AND status = 'dead' AND ($2::uuid IS NULL OR tenant_id = $2)",
+    )
+    .bind(id)
+    .bind(crate::tenant_scope::blog_host_tenant())
+    .execute(state.db())
+    .await
+    .map_err(|e| AppError::internal_ctx(anyhow::anyhow!(e), "delete dead-letter job"))?
+    .rows_affected();
 
     if affected == 0 {
         return Err(AppError::not_found("No dead-lettered job with that id"));

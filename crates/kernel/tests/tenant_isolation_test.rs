@@ -4193,3 +4193,157 @@ fn a_settings_revision_of_one_blog_is_not_listed_on_another() {
         );
     });
 }
+
+/// A blog's own host lists, requeues and deletes only that blog's
+/// dead-lettered jobs: B's dead job is not listed on A's host and survives
+/// both actions from there, while B's own host lists it.
+#[test]
+fn a_blog_host_sees_and_acts_on_its_own_dead_jobs_only() {
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (host_a, _tenant_a) = seed_blog(app, "bg4f-da", admin).await;
+        let (host_b, tenant_b) = seed_blog(app, "bg4f-db", admin).await;
+        let queue = format!("bg4f_dead_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let job: i64 = sqlx::query_scalar(
+            "INSERT INTO plugin_queue \
+                 (plugin_name, queue_name, payload, created_at, status, dead_at, dead_reason, tenant_id) \
+             VALUES ('bg4f_probe', $1, '{}', 0, 'dead', 4102444800, 'bg4f', $2) RETURNING id",
+        )
+        .bind(&queue)
+        .bind(tenant_b)
+        .fetch_one(&app.db)
+        .await
+        .expect("B's dead job");
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM plugin_queue WHERE id = $1")
+                    .bind(job)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        let listed = |body: &str| {
+            serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|page| page["data"].as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .any(|row| row["id"] == json!(job))
+        };
+        let path = "/api/v1/queue/dlq?per_page=500";
+
+        let (_, cookies_a) = admin_on(app, &host_a).await;
+        let (status, on_a) = send(app, &host_a, &cookies_a, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{on_a}");
+        let requeue = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::POST,
+            &format!("/api/v1/queue/dlq/{job}/requeue"),
+            None,
+        )
+        .await
+        .0;
+        let delete = send(
+            app,
+            &host_a,
+            &cookies_a,
+            Method::POST,
+            &format!("/api/v1/queue/dlq/{job}/delete"),
+            None,
+        )
+        .await
+        .0;
+        let still: Option<String> =
+            sqlx::query_scalar("SELECT status FROM plugin_queue WHERE id = $1")
+                .bind(job)
+                .fetch_optional(&app.db)
+                .await
+                .expect("read B's job");
+        let (_, cookies_b) = admin_on(app, &host_b).await;
+        let (_, on_b) = send(app, &host_b, &cookies_b, Method::GET, path, None).await;
+
+        assert!(!listed(&on_a), "A's host listed B's dead job");
+        assert_eq!(requeue, StatusCode::NOT_FOUND, "A's host requeued B's job");
+        assert_eq!(delete, StatusCode::NOT_FOUND, "A's host deleted B's job");
+        assert_eq!(
+            still.as_deref(),
+            Some("dead"),
+            "B's dead job was changed from A"
+        );
+        assert!(listed(&on_b), "B's own host lists its dead job: {on_b}");
+    });
+}
+
+/// A blog reading a setting it has not set itself (a plugin variable the
+/// network set, say) costs the one statement a single site's read costs.
+#[test]
+fn a_blog_reads_an_inherited_setting_in_one_statement() {
+    use std::sync::Arc;
+    use tracing_subscriber::layer::SubscriberExt;
+    use trovato_kernel::models::SiteConfig;
+    use trovato_kernel::telemetry::RequestProfile;
+    use trovato_kernel::telemetry::profile;
+    use trovato_kernel::telemetry::query_listener::query_listener;
+    // Statements are counted by the query listener, as in production. The
+    // binary's one global subscriber: a scoped one can miss the first
+    // statement of a callsite whose interest was cached before it existed.
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::registry().with(query_listener()),
+        )
+        .expect("the only subscriber in this binary");
+    });
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4f-sa", admin).await;
+        let key = format!(
+            "plugin.bg4f_{}.inherited",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+        {
+            let db = app.db.clone();
+            let key = key.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    .bind(&key)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        SiteConfig::set(&app.db, &key, json!("the network's"))
+            .await
+            .expect("network value");
+
+        let read = |key: String| async move {
+            let profile = Arc::new(RequestProfile::new(None, false));
+            let value = profile::scope(
+                profile.clone(),
+                SiteConfig::get_for_tenant(&app.db, &key, tenant_a),
+            )
+            .await
+            .expect("read on A");
+            (value, profile.snapshot().queries)
+        };
+        let (inherited, inherited_queries) = read(key.clone()).await;
+        let (absent, absent_queries) = read(format!("{key}.absent")).await;
+        SiteConfig::set_for_tenant(&app.db, &key, json!("A's own"), tenant_a)
+            .await
+            .expect("A's value");
+        let (own, own_queries) = read(key.clone()).await;
+
+        assert_eq!(inherited, Some(json!("the network's")));
+        assert_eq!(absent, None);
+        assert_eq!(own, Some(json!("A's own")), "A's own value comes first");
+        assert_eq!(
+            (inherited_queries, absent_queries, own_queries),
+            (1, 1, 1),
+            "statements per read: inherited, absent, own"
+        );
+    });
+}

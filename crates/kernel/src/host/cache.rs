@@ -25,24 +25,29 @@ use crate::plugin::{PluginState, WasmtimeExt};
 /// Default TTL for plugin cache entries (5 minutes).
 const DEFAULT_TTL_SECS: u64 = 300;
 
-/// The plugin cache namespace of `plugin_name` on `tenant`: `plugin:{plugin_name}`
-/// for no tenant and the default tenant (the format every single site key
-/// has always had), `plugin:{tenant}:{plugin_name}` for a blog.
-fn namespace(tenant: Option<Uuid>, plugin_name: &str) -> String {
-    match tenant {
-        Some(tenant) if tenant != DEFAULT_TENANT_ID => format!("plugin:{tenant}:{plugin_name}"),
-        _ => format!("plugin:{plugin_name}"),
+/// The blog part of a plugin cache name: `None` for no tenant and the
+/// default tenant (the format every single site key has always had), the
+/// blog otherwise.
+fn blog(tenant: Option<Uuid>) -> Option<Uuid> {
+    tenant.filter(|tenant| *tenant != DEFAULT_TENANT_ID)
+}
+
+/// The Redis key of a plugin's cache entry `key` in `bin` on `tenant`:
+/// `plugin:{plugin_name}:{bin}:{key}`, or `plugin:{tenant}:{plugin_name}:{bin}:{key}`
+/// on a blog.
+fn plugin_cache_key(tenant: Option<Uuid>, plugin_name: &str, bin: &str, key: &str) -> String {
+    match blog(tenant) {
+        Some(tenant) => format!("plugin:{tenant}:{plugin_name}:{bin}:{key}"),
+        None => format!("plugin:{plugin_name}:{bin}:{key}"),
     }
 }
 
-/// The Redis key of a plugin's cache entry `key` in `bin` on `tenant`.
-pub fn plugin_cache_key(tenant: Option<Uuid>, plugin_name: &str, bin: &str, key: &str) -> String {
-    format!("{}:{bin}:{key}", namespace(tenant, plugin_name))
-}
-
 /// The kernel tag a plugin's cache tag `tag` becomes on `tenant`.
-pub fn plugin_cache_tag(tenant: Option<Uuid>, plugin_name: &str, tag: &str) -> String {
-    format!("{}:{tag}", namespace(tenant, plugin_name))
+fn plugin_cache_tag(tenant: Option<Uuid>, plugin_name: &str, tag: &str) -> String {
+    match blog(tenant) {
+        Some(tenant) => format!("plugin:{tenant}:{plugin_name}:{tag}"),
+        None => format!("plugin:{plugin_name}:{tag}"),
+    }
 }
 
 /// The Redis key `cache-api` uses for `plugin_name`'s `key` in `bin`, on the

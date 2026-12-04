@@ -1864,9 +1864,13 @@ the blog of the request it is serving, with nothing for the plugin to do. A
 while serving another. A variable set while serving a blog is that blog's;
 reading it while serving the blog gives the blog's own value, else the
 network's. A job queued while serving a blog records that blog
-(`plugin_queue.tenant_id`), and its `tap_queue_worker` runs on it: every
-host call the worker makes reads and writes that blog, exactly as the
-request that queued it did. A job queued from `tap_cron`, on the network
+(`plugin_queue.tenant_id`), and its `tap_queue_worker` runs on it: its
+item, query, cache, variable and database calls read and write that blog,
+exactly as the request that queued it did. Timers are the exception: a
+timer is named by plugin and name across the whole install, so two blogs
+setting a timer of the same name set the same timer, and it fires network
+wide, until timers are per blog. The worker is not told its blog in the payload; it does not need to be,
+since every call it makes is already scoped. A job queued from `tap_cron`, on the network
 host or on a single site install names no blog and runs network wide, as
 before. On a single site nothing changes: the keys, rows and payloads are
 the ones every earlier release wrote.

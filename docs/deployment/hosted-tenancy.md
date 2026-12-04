@@ -47,7 +47,11 @@ on the blog that set them, read back from the blog's own value or else the
 network's. A queued job remembers the blog it was enqueued from
 (`plugin_queue.tenant_id`, and `tenant_id` in an embed job's payload) and
 runs on that blog; a job enqueued on `NETWORK_HOST`, from cron or from the
-CLI is network wide, as every job was before. Settings revisions
+CLI is network wide, as every job was before. During a rolling deploy
+(or after rolling back) a server still running the previous release claims
+queued jobs without reading their blog and runs them network wide, so let
+the queue drain before the last old server stops, or keep `host` mode off
+until every server runs this release. Settings revisions
 (`config_revision`) carry the blog they belong to and are listed only on
 it.
 

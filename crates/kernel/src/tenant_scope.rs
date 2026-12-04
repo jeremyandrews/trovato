@@ -145,10 +145,33 @@ pub const PER_BLOG_TABLES: &[&str] = &[
     "redirect",
 ];
 
+/// Kernel tables whose rows name their blog in `tenant_id` but which no
+/// plugin reads by blog: the job queue (`NULL` for a network wide job) and
+/// the settings revisions. A plugin's own SQL over them names no blog, so
+/// on a blog host it is refused, as over [`PER_BLOG_TABLES`]; a plugin
+/// reaches its jobs through the `queue` host interface.
+pub const BLOG_TAGGED_TABLES: &[&str] = &["plugin_queue", "config_revision"];
+
+/// Whether a plugin's own SQL over `table` is refused on a blog host: a
+/// per blog table ([`PER_BLOG_TABLES`]) or one whose rows name their blog
+/// ([`BLOG_TAGGED_TABLES`]).
+pub fn is_refused_on_blog_host(table: &str) -> bool {
+    is_per_blog_table(table) || BLOG_TAGGED_TABLES.contains(&table)
+}
+
 /// Network tables that record every blog's activity but carry no
 /// `tenant_id` yet: in `host` mode nothing over them answers on a blog host,
 /// so a blog's admin cannot read another blog's titles from them.
 pub const NETWORK_ONLY_TABLES: &[&str] = &["audit_log"];
+
+/// The blog of a request on a blog's own host, `None` on the network host
+/// and outside a scope: what a read of rows that name their blog (where
+/// `NULL` is network wide) is limited to.
+pub fn blog_host_tenant() -> Option<Uuid> {
+    current()
+        .filter(|scope| !scope.network_host)
+        .map(|scope| scope.tenant)
+}
 
 /// Whether `table` is network only (see [`NETWORK_ONLY_TABLES`]).
 pub fn is_network_only_table(table: &str) -> bool {
