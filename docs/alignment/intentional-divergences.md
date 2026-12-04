@@ -6,9 +6,9 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ## 1. WASM Sandboxed Plugins
 
-**Trovato approach:** Plugins compile to WASM and run inside Wasmtime with WASI stubs. Filesystem access returns `ENOSYS`. No network access. No shared mutable state. Plugin panics are caught as Wasmtime traps -- the kernel continues serving. Plugins communicate with the kernel exclusively through a structured JSON protocol over the WASM boundary.
+**Trovato approach:** Plugins compile to WASM and run inside Wasmtime with WASI stubs. Filesystem access returns `ENOSYS`. No network access except through the HTTP host interface, which a plugin must list in its manifest. No shared mutable state. Plugin panics are caught as Wasmtime traps -- the kernel continues serving. Plugins communicate with the kernel exclusively through a structured JSON protocol over the WASM boundary.
 
-**Why:** Untrusted third party code is the biggest operational risk of a plugin system. WASM sandboxing eliminates entire classes of vulnerabilities: arbitrary file read/write, network exfiltration, remote code execution via plugin upload. The performance cost (~5 us instantiation via pooled stores) is negligible.
+**Why:** Untrusted third party code is the biggest operational risk of a plugin system. WASM sandboxing eliminates entire classes of vulnerabilities: arbitrary file read/write, unrestricted network access, remote code execution via plugin upload. Outbound requests exist only through the declared HTTP interface, so what a plugin can send out depends on the capabilities granted to it. The performance cost (~5 us instantiation via pooled stores) is negligible.
 
 **Benefits:** Runtime isolation, language flexibility (any WASM-targeting language), safe third-party plugins, no process crashes from plugin bugs.
 
@@ -30,11 +30,11 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ## 3. RenderElement JSON, Not Raw HTML
 
-**Trovato approach:** Plugins never produce HTML. They build `RenderElement` JSON trees using the SDK's fluent builder API. The kernel converts these to HTML via Tera templates. Text values pass through `FilterPipeline` based on the declared `#format`. Raw HTML from plugins is structurally impossible.
+**Trovato approach:** Plugins normally produce no HTML. They build `RenderElement` JSON trees using the SDK's fluent builder API. The kernel converts these to HTML via Tera templates. Text values pass through `FilterPipeline` based on the declared `#format`. A plugin that returns an HTML body from an API route (`tap_api`) is the exception, and that plugin must escape what it prints.
 
-**Why:** XSS is a common vulnerability class. Making it structurally impossible, rather than relying on developer discipline, removes the whole category.
+**Why:** XSS is a common vulnerability class. Render trees pass through the kernel, which escapes text by default, so the usual plugin path does not depend on developer discipline.
 
-**Benefits:** XSS prevention by construction, alterability (plugins can modify render trees before output), testability (JSON trees are easy to assert against), consistent output.
+**Benefits:** XSS prevention for render trees, alterability (plugins can modify render trees before output), testability (JSON trees are easy to assert against), consistent output.
 
 **Decision Log ref:** "Render Elements (JSON, not HTML)" -- prevents XSS and enables alterability. Reversal cost: High.
 
@@ -44,9 +44,9 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 **Trovato approach:** All entity IDs are UUIDv7 (time-sortable, random). No sequential integers anywhere. B-tree index locality is preserved because UUIDv7 is monotonically increasing within a time window.
 
-**Why:** Sequential IDs leak information and allow enumeration (`/item/1`, `/item/2`, and so on). UUIDv7 keeps time-sortability (for index locality and natural ordering) without that risk. Stage merging is conflict-free since IDs never collide.
+**Why:** Sequential IDs leak information and allow enumeration (`/item/1`, `/item/2`, and so on). UUIDv7 keeps time-sortability (for index locality and natural ordering) without that risk. Two stages never create colliding IDs. Two stages that edit the same item can still conflict, and publish detects that (see Section 5).
 
-**Benefits:** No enumeration attacks, safe cross-environment merging, no ID conflicts in stage publish, self-documenting creation time.
+**Benefits:** No enumeration attacks, safe cross-environment ID merging, no ID collisions between stages, self-documenting creation time.
 
 **Decision Log ref:** "UUIDv7 for all entity IDs" -- eliminates enumeration, time-sortable, merge-safe. Reversal cost: High.
 
@@ -154,9 +154,9 @@ Each section documents one deliberate design choice: what Trovato does, why, and
 
 ## 13. Additive Preprocess Taps
 
-**Trovato approach:** Preprocess taps return additions, not mutations. The kernel merges returned variables into the template context. A plugin cannot remove or overwrite variables set by another plugin.
+**Trovato approach:** The design is that preprocess taps return additions, not mutations, and the kernel merges them into the template context without removing or overwriting variables set by another plugin. `tap_preprocess_item` is in the WIT and the kernel does not dispatch it yet. Which context keys a plugin may overwrite is still undecided (see `KNOWN-ISSUES.md`).
 
-**Why:** A plugin that overwrites another plugin's variables causes hard-to-debug theme issues. The additive model guarantees that each plugin's contributions are preserved.
+**Why:** A plugin that overwrites another plugin's variables causes hard-to-debug theme issues. The additive model is meant to preserve each plugin's contributions.
 
 **Benefits:** No clobber bugs, predictable template variables, easier debugging.
 

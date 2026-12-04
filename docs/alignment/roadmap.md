@@ -44,12 +44,12 @@ These gaps have already been resolved:
 
 | Gap | Story | Priority |
 |---|---|---|
-| No Gather admin UI | 23.1 through 23.8 | HIGH |
+| Gather admin builder: advanced queries it cannot show | 23.1 through 23.8 | HIGH |
 | No exposed filter config UI | 23.4 | MEDIUM |
 | Convert hardcoded queries to Gather | 23.9 | MEDIUM |
 | Gather query access control | 23.10 | MEDIUM |
 
-This is the most significant remaining gap. Gather works programmatically but lacks an admin UI that non-developers can use.
+Gather has an admin builder where a site builder creates, edits, clones and deletes queries. The builder cannot show every advanced query, and those are still edited as definitions. The gaps in the table above are the work left.
 
 ### Epic 24: Block Editor (Backlog)
 
@@ -144,7 +144,7 @@ These features are intentionally not being implemented:
 
 ## Success Criteria
 
-Trovato counts as functionally complete when these 14 subsystems are operational.
+This table lists 14 subsystems and the state of each. It is a status list, not a release criterion.
 
 | # | Subsystem | Status | Blocking Gaps |
 |---|---|---|---|

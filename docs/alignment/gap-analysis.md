@@ -127,13 +127,13 @@ Gaps in what Trovato offers, sorted by priority. Each gap includes impact assess
 
 ---
 
-### 12. No Update Status Checking
+### 12. No Plugin Update Checking
 
-**Gap:** No mechanism to check for available updates to the kernel or plugins.
+**Gap:** The kernel checks whether a newer kernel release exists (a cron task, off unless the site setting allows it) and reports it when one does. Nothing checks plugins for updates.
 
-**Impact:** Minimal. Trovato's deployment model (compiled binary + WASM plugins) has no download and unzip update step to check.
+**Impact:** Minimal for plugins. Trovato deploys as a compiled binary plus WASM plugins, so there is no download and unzip step to check.
 
-**Resolution:** Skip. Package management is out of scope for v1.0.
+**Resolution:** Plugin update checks are skipped. Package management is out of scope for v1.0.
 
 ---
 
