@@ -285,9 +285,30 @@ impl MenuLink {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        let parent: Option<(Option<Uuid>,)> = sqlx::query_as(AssertSqlSafe(scoped(
-            "SELECT parent_id FROM menu_link WHERE id = $1 /*TENANT*/ FOR UPDATE",
-        )))
+        Self::delete_filtered_in(tx, id, &crate::tenant_scope::sql_filter("tenant_id")).await
+    }
+
+    /// [`Self::delete_in`] whatever blog the link is on: for stage publish and
+    /// discard, which run on the network host (or the CLI) over every blog's
+    /// staged rows, as their own `url_alias` statements do.
+    pub(crate) async fn delete_any_blog_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<bool> {
+        Self::delete_filtered_in(tx, id, "").await
+    }
+
+    /// [`Self::delete_in`] with `filter` (a `tenant_scope::sql_filter`, or
+    /// nothing) after each statement's `WHERE`.
+    async fn delete_filtered_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        filter: &str,
+    ) -> Result<bool> {
+        let parent: Option<(Option<Uuid>,)> = sqlx::query_as(AssertSqlSafe(
+            "SELECT parent_id FROM menu_link WHERE id = $1 /*TENANT*/ FOR UPDATE"
+                .replace("/*TENANT*/", filter),
+        ))
         .bind(id)
         .fetch_optional(&mut **tx)
         .await
@@ -302,9 +323,9 @@ impl MenuLink {
             .execute(&mut **tx)
             .await
             .context("failed to promote menu link children")?;
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "DELETE FROM menu_link WHERE id = $1 /*TENANT*/",
-        )))
+        let result = sqlx::query(AssertSqlSafe(
+            "DELETE FROM menu_link WHERE id = $1 /*TENANT*/".replace("/*TENANT*/", filter),
+        ))
         .bind(id)
         .execute(&mut **tx)
         .await

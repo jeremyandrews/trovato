@@ -27,11 +27,12 @@ struct CachedEntry {
 /// In-memory redirect cache with TTL and size bounds.
 ///
 /// Caches both hits and misses to avoid repeated DB queries for unknown paths.
-/// Key is `(tenant_id, source, language)`: in `host` mode two blogs may each own
-/// the same source, and a blog never reads another's entry. The 10,000 entry cap
-/// is one cap shared by every blog.
+/// Key is `(tenant, source, language)`, the tenant being the request's blog in
+/// `host` mode (`None` outside one, where lookups are not filtered): two blogs
+/// may each own the same source, and a blog never reads another's entry. The
+/// 10,000 entry cap is one cap shared by every blog.
 pub struct RedirectCache {
-    entries: DashMap<(Uuid, String, String), CachedEntry>,
+    entries: DashMap<(Option<Uuid>, String, String), CachedEntry>,
 }
 
 impl Default for RedirectCache {
@@ -84,7 +85,7 @@ impl RedirectCache {
 
         // Check cache for language-specific entry
         let key = (
-            crate::tenant_scope::write_tenant(),
+            crate::tenant_scope::tenant(),
             source.to_string(),
             language.to_string(),
         );
@@ -142,7 +143,7 @@ impl RedirectCache {
     ///
     /// Call this after creating, updating, or deleting a redirect.
     pub fn invalidate(&self, source: &str, language: &str) {
-        let tenant = crate::tenant_scope::write_tenant();
+        let tenant = crate::tenant_scope::tenant();
         self.entries
             .remove(&(tenant, source.to_string(), language.to_string()));
         // Also invalidate the language-agnostic entry
@@ -416,6 +417,33 @@ impl Redirect {
         Ok(redirect)
     }
 
+    /// Whether this blog already has a redirect from `source` (canonicalized as
+    /// a write stores it) in `language`, other than `except`: the write a
+    /// unique `(tenant_id, source, language)` would refuse. `false` for a
+    /// source that does not canonicalize (the write refuses that itself).
+    pub async fn source_taken(
+        pool: &PgPool,
+        source: &str,
+        language: &str,
+        except: Option<Uuid>,
+    ) -> Result<bool> {
+        let Ok(source) = canonicalize_source(source) else {
+            return Ok(false);
+        };
+        let taken = sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM redirect WHERE source = $1 AND language = $2 \
+             AND id IS DISTINCT FROM $3{})",
+            crate::tenant_scope::sql_filter("tenant_id"),
+        )))
+        .bind(&source)
+        .bind(language)
+        .bind(except)
+        .fetch_one(pool)
+        .await
+        .context("failed to check the redirect source")?;
+        Ok(taken)
+    }
+
     /// Find a redirect by id.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
         let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
@@ -660,7 +688,6 @@ impl RedirectService {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::models::tenant::DEFAULT_TENANT_ID;
 
     // -------------------------------------------------------------------------
     // Query normalization (B164)
@@ -742,7 +769,7 @@ mod tests {
         };
 
         cache.entries.insert(
-            (DEFAULT_TENANT_ID, "/old".to_string(), "en".to_string()),
+            (None, "/old".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: Some(redirect),
                 expires_at: now + 60,
@@ -751,7 +778,7 @@ mod tests {
 
         let entry = cache
             .entries
-            .get(&(DEFAULT_TENANT_ID, "/old".to_string(), "en".to_string()))
+            .get(&(None, "/old".to_string(), "en".to_string()))
             .unwrap();
         assert!(entry.redirect.is_some());
         assert_eq!(entry.redirect.as_ref().unwrap().destination, "/new");
@@ -764,7 +791,7 @@ mod tests {
 
         // Insert expired entry
         cache.entries.insert(
-            (DEFAULT_TENANT_ID, "/expired".to_string(), "en".to_string()),
+            (None, "/expired".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: None,
                 expires_at: now - 10,
@@ -773,7 +800,7 @@ mod tests {
 
         // Insert valid entry
         cache.entries.insert(
-            (DEFAULT_TENANT_ID, "/valid".to_string(), "en".to_string()),
+            (None, "/valid".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: None,
                 expires_at: now + 60,
@@ -786,7 +813,7 @@ mod tests {
         assert!(
             cache
                 .entries
-                .get(&(DEFAULT_TENANT_ID, "/valid".to_string(), "en".to_string()))
+                .get(&(None, "/valid".to_string(), "en".to_string()))
                 .is_some()
         );
     }
@@ -797,14 +824,14 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
 
         cache.entries.insert(
-            (DEFAULT_TENANT_ID, "/path".to_string(), "en".to_string()),
+            (None, "/path".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: None,
                 expires_at: now + 60,
             },
         );
         cache.entries.insert(
-            (DEFAULT_TENANT_ID, "/path".to_string(), String::new()),
+            (None, "/path".to_string(), String::new()),
             CachedEntry {
                 redirect: None,
                 expires_at: now + 60,

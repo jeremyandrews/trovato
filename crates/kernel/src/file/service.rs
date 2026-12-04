@@ -387,13 +387,22 @@ impl FileService {
 
         // Only this blog's own row counts: an id held by another blog's file
         // is neither read nor overwritten.
-        let existing: Option<String> = sqlx::query_scalar(AssertSqlSafe(tenant_scoped(
-            "SELECT uri FROM file_managed WHERE id = $1 /*TENANT*/",
+        // Outside a blog scope (config import) the row is found on whatever
+        // blog holds it, and stays on that blog.
+        let found: Option<(String, Uuid)> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT uri, tenant_id FROM file_managed WHERE id = $1 /*TENANT*/",
         )))
         .bind(file.id)
         .fetch_optional(&self.pool)
         .await
         .context("failed to look up file")?;
+        let tenant = match &found {
+            Some((_, tenant)) => *tenant,
+            None => file
+                .tenant_id
+                .unwrap_or_else(crate::tenant_scope::write_tenant),
+        };
+        let existing = found.map(|(uri, _)| uri);
 
         let is_new = existing.is_none();
         let (uri, bytes_changed) = match existing {
@@ -450,7 +459,7 @@ impl FileService {
         .bind(now)
         .bind(alt_text)
         .bind(bytes_changed)
-        .bind(file.tenant_id.unwrap_or_else(crate::tenant_scope::write_tenant))
+        .bind(tenant)
         .execute(&self.pool)
         .await;
         let written = match written {

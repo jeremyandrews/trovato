@@ -27,7 +27,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::PgConnection;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
@@ -173,16 +173,19 @@ pub(crate) async fn sync_item_file_references(
     if refs.uris.is_empty() && refs.ids.is_empty() {
         return Ok(());
     }
-    sqlx::query(AssertSqlSafe(format!(
+    // The item's own blog, not the request's: a stage published from the
+    // network host, config import and the CLI all write items of any blog.
+    // A file of another blog than the item's is skipped, as a file that does
+    // not exist is.
+    sqlx::query(
         "INSERT INTO file_reference (file_id, item_id, tenant_id) \
-         SELECT id, $1, $4 FROM file_managed WHERE (uri = ANY($2) OR id = ANY($3)){} \
+         SELECT f.id, i.id, i.tenant_id FROM file_managed f JOIN item i ON i.id = $1 \
+         WHERE (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = i.tenant_id \
          ON CONFLICT DO NOTHING",
-        crate::tenant_scope::sql_filter("tenant_id")
-    )))
+    )
     .bind(item_id)
     .bind(&refs.uris)
     .bind(&refs.ids)
-    .bind(crate::tenant_scope::write_tenant())
     .execute(&mut *conn)
     .await
     .context("failed to insert file references")?;

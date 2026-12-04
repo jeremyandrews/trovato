@@ -658,7 +658,7 @@ async fn execute_batch(
         }
         PublishStep::DeleteMenuLink { .. } => {
             for id in &ids {
-                crate::models::MenuLink::delete_in(tx, *id).await?;
+                crate::models::MenuLink::delete_any_blog_in(tx, *id).await?;
             }
             clear_records(tx, source, "menu_link", &ids).await?;
         }

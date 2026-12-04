@@ -288,6 +288,24 @@ fn read_redirect(posted: &PostedForm) -> (RedirectValues, Option<i16>, Vec<Valid
     (values, status_code, errors)
 }
 
+/// Add the form error for a source and language this blog already redirects
+/// (other than the redirect being edited).
+async fn check_source_free(
+    state: &AppState,
+    values: &RedirectValues,
+    editing: Option<uuid::Uuid>,
+    errors: &mut Vec<ValidationError>,
+) {
+    match RedirectModel::source_taken(state.db(), &values.source, &values.language, editing).await {
+        Ok(false) => {}
+        Ok(true) => errors.push(ValidationError::field(
+            "source",
+            "A redirect from this path in this language already exists.",
+        )),
+        Err(e) => tracing::error!(error = %e, "failed to check the redirect source"),
+    }
+}
+
 /// Render the add form, or the edit form of the redirect `editing`.
 async fn render_redirect_form(
     state: &AppState,
@@ -374,6 +392,7 @@ async fn add_redirect_submit(
         &mut errors,
     )
     .await;
+    check_source_free(&state, &values, None, &mut errors).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -454,6 +473,7 @@ async fn edit_redirect_submit(
         &mut errors,
     )
     .await;
+    check_source_free(&state, &values, Some(redirect_id), &mut errors).await;
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, REDIRECT_FORM_ID, errors).await {
             Ok(form_state) => form_state,

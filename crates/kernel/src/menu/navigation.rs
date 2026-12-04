@@ -40,8 +40,10 @@ use crate::tap::UserContext;
 /// its own process); every in-process write invalidates at once.
 const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 
-/// Every config menu of one stage in one language, keyed `(tenant, stage, language)`: a blog never reads another's menus.
-static CONFIG_MENUS: LazyLock<Cache<(Uuid, Uuid, String), Arc<ConfigMenus>>> =
+/// Every config menu of one stage in one language, keyed `(tenant, stage,
+/// language)`: a blog never reads another's menus. The tenant is the request's
+/// blog in `host` mode and `None` outside one, where reads are not filtered.
+static CONFIG_MENUS: LazyLock<Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>> =
     LazyLock::new(|| {
         Cache::builder()
             .max_capacity(64)
@@ -135,11 +137,7 @@ impl ConfigMenus {
 /// A load that fails is served as no menus and not cached, so the next render
 /// tries again.
 pub async fn config_menus(state: &AppState, stage: Uuid, language: &str) -> Arc<ConfigMenus> {
-    let key = (
-        crate::tenant_scope::write_tenant(),
-        stage,
-        language.to_string(),
-    );
+    let key = (crate::tenant_scope::tenant(), stage, language.to_string());
     if let Some(cached) = state
         .metrics()
         .cache_lookup(CacheName::Menu, CONFIG_MENUS.get(&key))

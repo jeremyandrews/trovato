@@ -3193,3 +3193,215 @@ fn a_blog_cannot_reach_another_blogs_rows_by_id() {
         );
     });
 }
+
+/// What writes from outside any blog (config import, the CLI) or from the
+/// network host (where stages publish) do to a blog's rows: they keep each
+/// row on the blog it is on, and a set exported before redirects named a
+/// blog still imports.
+#[test]
+fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
+    use trovato_kernel::config_storage::{PluginRow, entity_types, plugin_config};
+    use trovato_kernel::file::{FileStatus, StoreFile};
+    use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.read().await;
+        ensure_item_type(app).await;
+        enable_redirects(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_, tenant_b) = seed_blog(app, "bg4e-out-b", admin).await;
+        let m = Uuid::now_v7().simple().to_string()[16..].to_string();
+        let network = Scope {
+            tenant: DEFAULT_TENANT_ID,
+            network_host: true,
+        };
+        let mut failures = Vec::new();
+
+        // B's item referencing B's file, re-saved by config import outside a
+        // blog and then on the network host: the reference stays, on B.
+        let file_b = file_on(app, tenant_b, admin, &format!("out-b-{m}.txt")).await;
+        let item_b = item_on(
+            app,
+            tenant_b,
+            &format!("out-item-{m}"),
+            admin,
+            json!({ "note": file_b.url }),
+        )
+        .await
+        .expect("B's item");
+        let storage = app.state.config_storage();
+        let entity = storage
+            .load(entity_types::ITEM, &item_b.to_string())
+            .await
+            .expect("load B's item")
+            .expect("B's item exported");
+        for (label, scope) in [
+            ("outside a blog", None),
+            ("on the network host", Some(network)),
+        ] {
+            let saved = match scope {
+                Some(scope) => tenant_scope::scope(scope, storage.save(&entity)).await,
+                None => storage.save(&entity).await,
+            };
+            if let Err(e) = saved {
+                failures.push(format!("config import of B's item {label}: {e:#}"));
+                continue;
+            }
+            let refs: Vec<Uuid> =
+                sqlx::query_scalar("SELECT tenant_id FROM file_reference WHERE item_id = $1")
+                    .bind(item_b)
+                    .fetch_all(&app.db)
+                    .await
+                    .expect("references");
+            if refs != vec![tenant_b] {
+                failures.push(format!(
+                    "config import of B's item {label} left references on {refs:?}, expected [{tenant_b}]"
+                ));
+            }
+        }
+
+        // B's alias, exported and imported back outside a blog: saved in
+        // place, still on B.
+        let alias_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{item_b}"),
+                    alias: format!("/out-alias-{m}"),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("B's alias");
+        let alias_entity = storage
+            .load(entity_types::URL_ALIAS, &alias_b.id.to_string())
+            .await
+            .expect("load B's alias")
+            .expect("B's alias exported");
+        if let Err(e) = storage.save(&alias_entity).await {
+            failures.push(format!("config import of B's alias: {e:#}"));
+        }
+        let alias_tenant = stored_tenant(
+            app,
+            "SELECT tenant_id FROM url_alias WHERE id = $1",
+            alias_b.id,
+        )
+        .await;
+        if alias_tenant != Some(tenant_b) {
+            failures.push(format!("B's alias re-imported onto {alias_tenant:?}"));
+        }
+
+        // B's file stored again outside a blog (config import): its new
+        // metadata is written, and it stays on B.
+        let stored = app
+            .state
+            .files()
+            .store(StoreFile {
+                id: file_b.id,
+                owner_id: admin,
+                filename: &format!("renamed-{m}.txt"),
+                mime_type: "text/plain",
+                data: b"tenant isolation test",
+                status: FileStatus::Permanent,
+                alt_text: Some("renamed"),
+                tenant_id: None,
+            })
+            .await;
+        let row: (String, Uuid) =
+            sqlx::query_as("SELECT filename, tenant_id FROM file_managed WHERE id = $1")
+                .bind(file_b.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("B's file row");
+        if stored.is_err() || row != (format!("renamed-{m}.txt"), tenant_b) {
+            failures.push(format!(
+                "a store of B's file outside a blog: ok {}, row {row:?}",
+                stored.is_ok()
+            ));
+        }
+
+        // A redirect row exported before redirects named a blog (no
+        // `tenant_id`) takes over the default blog's row with its source and
+        // language, as a row of a newer export does.
+        let source = format!("/out-old-{m}");
+        let seeded = Redirect::create(&app.db, &source, "/seeded", 301, "en")
+            .await
+            .expect("seeded redirect");
+        let exported = Uuid::now_v7();
+        let db = app.db.clone();
+        let cleanup_source = source.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM redirect WHERE source = $1")
+                .bind(cleanup_source)
+                .execute(&db)
+                .await;
+        });
+        let mut old_row = serde_json::Map::new();
+        old_row.insert("id".into(), json!(exported));
+        old_row.insert("source".into(), json!(source));
+        old_row.insert("destination".into(), json!("/exported"));
+        old_row.insert("status_code".into(), json!(301));
+        old_row.insert("language".into(), json!("en"));
+        old_row.insert("created".into(), json!(1_388_534_400));
+        let saved = plugin_config::save_row(
+            &app.db,
+            &PluginRow {
+                table: "redirect".to_string(),
+                id: exported.to_string(),
+                row: old_row,
+            },
+        )
+        .await;
+        let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+            "SELECT id, destination, tenant_id FROM redirect WHERE source = $1 ORDER BY id",
+        )
+        .bind(&source)
+        .fetch_all(&app.db)
+        .await
+        .expect("redirect rows");
+        if let Err(e) = saved {
+            failures.push(format!("an old export's redirect was refused: {e:#}"));
+        } else if rows != vec![(exported, "/exported".to_string(), DEFAULT_TENANT_ID)] {
+            failures.push(format!(
+                "an old export's redirect left {rows:?} (seeded {})",
+                seeded.id
+            ));
+        }
+
+        // The admin form's duplicate check sees this blog's sources only.
+        let taken_on_b = tenant_scope::scope(
+            scope_of(tenant_b),
+            Redirect::source_taken(&app.db, &source, "en", None),
+        )
+        .await
+        .expect("source check on B");
+        let taken_on_network = tenant_scope::scope(
+            network,
+            Redirect::source_taken(&app.db, &source, "en", None),
+        )
+        .await
+        .expect("source check on the network host");
+        let taken_by_itself = tenant_scope::scope(
+            network,
+            Redirect::source_taken(&app.db, &source, "en", Some(exported)),
+        )
+        .await
+        .expect("source check excluding itself");
+        if taken_on_b || !taken_on_network || taken_by_itself {
+            failures.push(format!(
+                "source_taken: on B {taken_on_b}, on the network host {taken_on_network}, excluding itself {taken_by_itself}"
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} row(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}

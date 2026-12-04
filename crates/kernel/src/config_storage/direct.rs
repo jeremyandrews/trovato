@@ -764,12 +764,15 @@ impl DirectConfigStorage {
     /// Save a URL alias. The alias that already holds this path, language and
     /// stage (one a plugin migration seeded under a random id, say) takes the
     /// file's id and timestamp, so an exported alias reads back the same from
-    /// another install.
+    /// another install. An alias already stored under this id stays on its
+    /// own blog (an export lists every blog's aliases); a new one goes to the
+    /// writing blog.
     async fn save_url_alias(&self, alias: &UrlAlias) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7,
+                    COALESCE((SELECT tenant_id FROM url_alias WHERE id = $1), $8))
             ON CONFLICT (tenant_id, alias, language, stage_id) DO UPDATE SET
                 id = EXCLUDED.id,
                 source = EXCLUDED.source,
