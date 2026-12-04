@@ -330,6 +330,19 @@ let gone = host::timer_cancel("close:7")?; // bool
 // Err(-95): bad name or time  Err(-96): payload too large  Err(-97): repeat too short  Err(-98): too many
 ```
 
+### Groups
+Needs `group-api` in `host_interfaces`. Every call is decided as the acting user. See groups.md.
+```rust
+let member = host::group_is_member(&group_id)?;          // bool
+let roles = host::group_member_roles(&group_id)?;        // JSON array of individual roles
+let may = host::group_has_permission(&group_id, "administer members")?;
+let mine = host::group_my_groups(0, 25)?;                // {"total", "groups": [...]}
+let page = host::group_members(&group_id, 0, 25)?;       // {"total", "members": [...]}
+host::group_add_relationship(&group_id, r#"{"kind":"member","target_id":"<me>"}"#)?; // join, request or accept
+host::group_remove_relationship(&group_id, r#"{"kind":"member","target_id":"<me>"}"#)?; // leave
+// Err(-110): invalid  Err(-111): not found  Err(-112): denied  Err(-113): policy or state  Err(-114): full
+```
+
 ### Cache
 The WIT declares `cache-api`, but the SDK has no binding for it yet, so a
 plugin cannot call the cache through `trovato_sdk::host`.

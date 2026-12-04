@@ -49,6 +49,7 @@ members = [
     # Book-style page trees: ordered hierarchy with prev/next/up navigation.
     # Built with --target wasm32-wasip1 like the other plugin cdylibs.
     "plugins/trovato_book",
+    "plugins/trovato_groups",
     # A contact form: the first plugin to use the mail interface, the `_token`
     # form field and themed plugin pages, all added at 0.101.
     "plugins/trovato_contact",

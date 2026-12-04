@@ -206,6 +206,39 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "is-member"]
+    fn __group_is_member(g_ptr: i32, g_len: i32) -> i32;
+    #[link_name = "has-permission"]
+    fn __group_has_permission(g_ptr: i32, g_len: i32, p_ptr: i32, p_len: i32) -> i32;
+    #[link_name = "member-roles"]
+    fn __group_member_roles(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
+    #[link_name = "my-groups"]
+    fn __group_my_groups(offset: i32, limit: i32, out_ptr: i32, out_max: i32) -> i32;
+    #[link_name = "group-members"]
+    fn __group_members(
+        g_ptr: i32,
+        g_len: i32,
+        offset: i32,
+        limit: i32,
+        out_ptr: i32,
+        out_max: i32,
+    ) -> i32;
+    #[link_name = "add-relationship"]
+    fn __group_add_relationship(
+        g_ptr: i32,
+        g_len: i32,
+        r_ptr: i32,
+        r_len: i32,
+        out_ptr: i32,
+        out_max: i32,
+    ) -> i32;
+    #[link_name = "remove-relationship"]
+    fn __group_remove_relationship(g_ptr: i32, g_len: i32, r_ptr: i32, r_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/vocabulary")]
 unsafe extern "C" {
     #[link_name = "create-owned"]
@@ -1290,6 +1323,190 @@ pub fn filter_text(text: &str, format: &str) -> Result<String, i32> {
     }
     buf.truncate(result as usize);
     String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// Whether the acting user is an active member of the group (B298c). Needs
+/// the `group-api` host interface.
+#[cfg(target_arch = "wasm32")]
+pub fn group_is_member(group_id: &str) -> Result<bool, i32> {
+    let r = unsafe { __group_is_member(group_id.as_ptr() as i32, group_id.len() as i32) };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
+/// Whether the acting user holds the group permission in the group (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_has_permission(group_id: &str, permission: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_has_permission(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            permission.as_ptr() as i32,
+            permission.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn group_out(call: impl FnOnce(i32, i32) -> i32) -> Result<String, i32> {
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = call(buf.as_mut_ptr() as i32, buf.len() as i32);
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    String::from_utf8(buf).map_err(|_| crate::host_errors::ERR_SDK_UTF8)
+}
+
+/// The acting user's individual roles in the group, as a JSON array (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_member_roles(group_id: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_member_roles(group_id.as_ptr() as i32, group_id.len() as i32, o, m)
+    })
+}
+
+/// The acting user's groups, paged, as `{"total", "groups": [...]}` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_my_groups(offset: u32, limit: u32) -> Result<String, i32> {
+    group_out(|o, m| unsafe { __group_my_groups(offset as i32, limit as i32, o, m) })
+}
+
+/// A group's members, paged, as `{"total", "members": [...]}` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_members(group_id: &str, offset: u32, limit: u32) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_members(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            offset as i32,
+            limit as i32,
+            o,
+            m,
+        )
+    })
+}
+
+/// Add a relationship as the acting user: `{"kind": "member" | "content",
+/// "target_id": uuid, "roles"?: [...]}`. Returns `{"action": ...}` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_add_relationship(group_id: &str, request_json: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe {
+        __group_add_relationship(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            request_json.as_ptr() as i32,
+            request_json.len() as i32,
+            o,
+            m,
+        )
+    })
+}
+
+/// Remove a relationship as the acting user. Whether there was one (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_remove_relationship(group_id: &str, request_json: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_remove_relationship(
+            group_id.as_ptr() as i32,
+            group_id.len() as i32,
+            request_json.as_ptr() as i32,
+            request_json.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
+/// Native stubs for the group calls: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_is_member(_group_id: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_has_permission(_group_id: &str, _permission: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_member_roles(_group_id: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_my_groups(_offset: u32, _limit: u32) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_members(_group_id: &str, _offset: u32, _limit: u32) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_add_relationship(_group_id: &str, _request_json: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_remove_relationship(_group_id: &str, _request_json: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "group-types"]
+    fn __group_types(out_ptr: i32, out_max: i32) -> i32;
+    #[link_name = "save-group-type"]
+    fn __save_group_type(t_ptr: i32, t_len: i32) -> i32;
+}
+
+/// Every group type's config as a JSON array, for a user holding `administer
+/// group types` (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn group_types() -> Result<String, i32> {
+    group_out(|o, m| unsafe { __group_types(o, m) })
+}
+
+/// Save one group type's config, for a user holding `administer group types`
+/// (B298c).
+#[cfg(target_arch = "wasm32")]
+pub fn save_group_type(type_json: &str) -> Result<(), i32> {
+    let r = unsafe { __save_group_type(type_json.as_ptr() as i32, type_json.len() as i32) };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_types() -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_group_type(_type_json: &str) -> Result<(), i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/group-api")]
+unsafe extern "C" {
+    #[link_name = "group-info"]
+    fn __group_info(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
+}
+
+/// What a group page needs about one group as the acting user: the group, its
+/// join policy, the user's standing and what they may do (B298c). Refused with
+/// `ERR_GROUP_DENIED` for a user who may not view the group.
+#[cfg(target_arch = "wasm32")]
+pub fn group_info(group_id: &str) -> Result<String, i32> {
+    group_out(|o, m| unsafe { __group_info(group_id.as_ptr() as i32, group_id.len() as i32, o, m) })
+}
+
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_info(_group_id: &str) -> Result<String, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
 /// Create a vocabulary owned by one owner of a type this plugin declares
