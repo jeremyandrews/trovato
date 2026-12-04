@@ -154,6 +154,18 @@ See [plugin-timers.md](plugin-timers.md).
 | -97 | `ERR_TIMER_REPEAT_TOO_SHORT` | The repeat interval is under the site's `min_repeat_secs` (default 60) | Repeat less often, or use cron |
 | -98 | `ERR_TIMER_LIMIT` | A new name, and the plugin holds as many timers as the site's `max_per_plugin` (default 10,000); replacing a timer it holds is never refused for this | Cancel timers it no longer needs, or ask the operator to raise the limit |
 
+## Group Errors
+
+Returned by the `trovato:kernel/group-api` host functions (B298c).
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -110 | `ERR_GROUP_INVALID` | The group id is not a uuid, the request is not a valid relationship, or a role or user name is unknown | Fix the request |
+| -111 | `ERR_GROUP_NOT_FOUND` | The group, item or user does not exist, or the id is not a group | Check the id |
+| -112 | `ERR_GROUP_DENIED` | The acting user may not do that in this group | Show the user why, or hide the control |
+| -113 | `ERR_GROUP_CONFLICT` | The join policy or the membership's state does not allow it: a closed group, a request already waiting, an invitation that expired, nothing to answer | Re read the membership and offer the action that fits |
+| -114 | `ERR_GROUP_LIMIT` | The group is at its `max_members` | Tell the user the group is full |
+
 ## User Directory Errors
 
 Returned by `host::load_users`, `host::find_user_by_name` and
