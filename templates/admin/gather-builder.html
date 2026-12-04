@@ -73,7 +73,7 @@
     {{ form::fieldset_start(legend=t(s="Pager")) }}
         {{ form::checkbox(name="", id="pager_enabled", label=t(s="Enable pager"), checked=true, value="") }}
         {{ form::checkbox(name="", id="pager_show_count", label=t(s="Show result count"), value="") }}
-        {{ form::checkbox(name="", id="pager_zero_based", label=t(s="Count {parameter} from 0 (Drupal links)", parameter="?page="), value="") }}
+        {{ form::checkbox(name="", id="pager_zero_based", label=t(s="Count {parameter} from 0 (keeps older links working)", parameter="?page="), value="") }}
     {{ form::fieldset_end() }}
 
     {# Shown only for a gather that has a feed (display.feed). #}

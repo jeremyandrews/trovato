@@ -99,35 +99,53 @@ pub(crate) fn extract_file_references(
     fields: &serde_json::Value,
     definitions: &[FieldDefinition],
 ) -> FileReferences {
-    let ids: BTreeSet<Uuid> = definitions
-        .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
-        .flat_map(|d| file_field_ids(fields.get(&d.field_name)))
-        .collect();
     FileReferences {
         uris: extract_file_uris(fields),
-        ids: ids.into_iter().collect(),
+        ids: file_field_ids_in(fields, definitions),
     }
 }
 
-/// The file ids one File field's value holds, in the field's order: a uuid
-/// string, or an array of them. Anything else names no file.
+/// The file ids one File field's value holds, in the field's order and
+/// without repeats: a uuid string, or an array of them. Anything else names
+/// no file. What the reference index and a file lookup read.
 pub(crate) fn file_field_ids(value: Option<&serde_json::Value>) -> Vec<Uuid> {
-    let values: Vec<&serde_json::Value> = match value {
-        Some(serde_json::Value::Array(values)) => values.iter().collect(),
-        Some(value) => vec![value],
-        None => Vec::new(),
-    };
     let mut ids: Vec<Uuid> = Vec::new();
-    for id in values
-        .into_iter()
-        .filter_map(|v| v.as_str()?.trim().parse::<Uuid>().ok())
-    {
+    for id in file_field_values(value) {
         if !ids.contains(&id) {
             ids.push(id);
         }
     }
     ids
+}
+
+/// The file ids one File field's value holds, one per stored value, in the
+/// field's order, repeats kept: what a page renders, a value at a time.
+pub(crate) fn file_field_values(value: Option<&serde_json::Value>) -> Vec<Uuid> {
+    let values: Vec<&serde_json::Value> = match value {
+        Some(serde_json::Value::Array(values)) => values.iter().collect(),
+        Some(value) => vec![value],
+        None => Vec::new(),
+    };
+    values
+        .into_iter()
+        .filter_map(|v| v.as_str()?.trim().parse::<Uuid>().ok())
+        .collect()
+}
+
+/// Every file id the File fields of `fields` name, sorted and without
+/// repeats, given the item type's field definitions. Only File fields are
+/// read: unlike [`extract_file_references`], no string is scanned for file
+/// URIs, so a type with no File field costs nothing.
+pub(crate) fn file_field_ids_in(
+    fields: &serde_json::Value,
+    definitions: &[FieldDefinition],
+) -> Vec<Uuid> {
+    let ids: BTreeSet<Uuid> = definitions
+        .iter()
+        .filter(|d| matches!(d.field_type, FieldType::File))
+        .flat_map(|d| file_field_values(fields.get(&d.field_name)))
+        .collect();
+    ids.into_iter().collect()
 }
 
 /// The field definitions of `item_type`, read inside the caller's
@@ -173,9 +191,14 @@ pub(crate) async fn sync_item_file_references(
     if refs.uris.is_empty() && refs.ids.is_empty() {
         return Ok(());
     }
+    // The item's own blog, not the request's: a stage published from the
+    // network host, config import and the CLI all write items of any blog.
+    // A file of another blog than the item's is skipped, as a file that does
+    // not exist is.
     sqlx::query(
-        "INSERT INTO file_reference (file_id, item_id) \
-         SELECT id, $1 FROM file_managed WHERE uri = ANY($2) OR id = ANY($3) \
+        "INSERT INTO file_reference (file_id, item_id, tenant_id) \
+         SELECT f.id, i.id, i.tenant_id FROM file_managed f JOIN item i ON i.id = $1 \
+         WHERE (f.uri = ANY($2) OR f.id = ANY($3)) AND f.tenant_id = i.tenant_id \
          ON CONFLICT DO NOTHING",
     )
     .bind(item_id)
@@ -294,6 +317,31 @@ mod tests {
         expected.sort();
         assert_eq!(refs.ids, expected);
         assert!(refs.uris.is_empty());
+    }
+
+    #[test]
+    fn a_page_reads_file_ids_from_file_fields_only() {
+        let a = Uuid::now_v7();
+        let defs = vec![
+            FieldDefinition::new("field_logo", FieldType::File),
+            FieldDefinition::new("field_body", FieldType::TextLong),
+        ];
+        let fields = serde_json::json!({
+            "field_logo": a.to_string(),
+            "field_body": {"value": "<img src=\"/files/2026/01/x.png\"> local://2026/01/y.pdf"},
+        });
+        assert_eq!(file_field_ids_in(&fields, &defs), vec![a]);
+        let text_only = vec![FieldDefinition::new("field_body", FieldType::TextLong)];
+        assert!(file_field_ids_in(&fields, &text_only).is_empty());
+    }
+
+    #[test]
+    fn a_field_value_named_twice_is_kept_twice_for_rendering() {
+        let a = Uuid::now_v7();
+        let b = Uuid::now_v7();
+        let value = serde_json::json!([a.to_string(), b.to_string(), "", a.to_string()]);
+        assert_eq!(file_field_values(Some(&value)), vec![a, b, a]);
+        assert_eq!(file_field_ids(Some(&value)), vec![a, b]);
     }
 
     #[test]

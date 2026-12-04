@@ -18,14 +18,14 @@
 //! Elsewhere it is an
 //! explicit reserved-prefix list: the prefixes below are `check_redirect`'s
 //! own system-path skip list (`crates/kernel/src/middleware/redirect.rs`)
-//! plus `/search`, `/cron` and `/_tenant`, so a write can never create a
+//! plus `/search`, `/cron`, `/_tenant` and `/_theme`, so a write can never create a
 //! redirect or alias `check_redirect` would have ignored anyway.
 
 /// The path prefixes a stored source or alias may never start with, after
 /// stripping a language prefix.
 const RESERVED_PREFIXES: &[&str] = &[
     "/admin", "/api", "/static", "/files", "/file", "/install", "/oauth", "/health", "/search",
-    "/cron", "/_tenant",
+    "/cron", "/_tenant", "/_theme",
 ];
 
 /// Whether `path` itself, taken literally, is a kernel system path.

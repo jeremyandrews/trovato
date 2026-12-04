@@ -1,0 +1,49 @@
+{% extends "page--admin.html" %}
+
+{#- One proposal (routes::admin_proposals): `proposal`, its `risk` (low,
+    normal, high), its `input` as a person may see it (sensitive values
+    replaced), and the Apply and Reject forms (none once it is decided). -#}
+
+{% block page_title %}{{ t(s="Proposal") }}{% endblock page_title %}
+
+{% block content %}
+<div class="admin-card">
+    <p class="proposal__summary">{{ proposal.summary }}</p>
+    <dl class="proposal__facts">
+        <dt>{{ t(s="Risk") }}</dt>
+        <dd class="proposal__risk proposal__risk--{{ risk }}">{{ t(s=risk) }}{% if risk == "high" %} ({{ t(s="cannot be undone from the site") }}){% endif %}</dd>
+        <dt>{{ t(s="State") }}</dt>
+        <dd>{{ t(s=proposal.state) }}</dd>
+        <dt>{{ t(s="Tool") }}</dt>
+        <dd>{{ proposal.tool }} ({{ proposal.effect }})</dd>
+        <dt>{{ t(s="Requested by") }}</dt>
+        <dd>{{ proposal.requester }}, {{ t(s="through") }} {{ proposal.channel }} ({{ proposal.credential_kind }}), {{ admin_time(ts=proposal.created, seconds=true) }}</dd>
+        {% if proposal.decided_at %}
+        <dt>{{ t(s="Decided") }}</dt>
+        <dd>{{ admin_time(ts=proposal.decided_at, seconds=true) }}</dd>
+        {% endif %}
+        <dt>{{ t(s="Expires") }}</dt>
+        <dd>{{ admin_time(ts=proposal.expires, seconds=true) }}</dd>
+        {% if proposal.outcome %}
+        <dt>{{ t(s="Outcome") }}</dt>
+        <dd>{{ proposal.outcome }}</dd>
+        {% endif %}
+    </dl>
+</div>
+
+<div class="admin-card">
+    <h2>{{ t(s="Details") }}</h2>
+    <pre class="proposal__json">{{ proposal.details | json_encode(pretty=true) }}</pre>
+    <h2>{{ t(s="Input") }}</h2>
+    <pre class="proposal__json">{{ input | json_encode(pretty=true) }}</pre>
+</div>
+
+{% if apply_form %}
+<div class="admin-card">
+    <p>{{ t(s="Applying runs this as you, and checks what you may do now.") }}</p>
+    {{ apply_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+    {{ reject_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endif %}
+<p><a href="/admin/proposals">{{ t(s="Back to the proposals") }}</a></p>
+{% endblock content %}

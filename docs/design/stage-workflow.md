@@ -220,7 +220,7 @@ code that only follows it.
 
 - `stage/plan.rs`: `plan_publish(snapshot, resolution) -> PublishPlan`.
   `PublishSnapshot` is plain values: the stage's items (id, item group, when
-  the copy was made), aliases, menu links and staged config, its deletion
+  it was created), aliases, menu links and staged config, its deletion
   records, the Live rows the publish depends on or removes, and what the
   other stages hold of the same entities. `PublishPlan` is `Cancelled {
   conflicts }` or `Writes { conflicts, steps }`, each step a plain enum:
@@ -249,16 +249,14 @@ code that only follows it.
   is newer than the staged one (as before);
 - a staged alias whose path and language another stage also has (as
   before), its entity id being the alias path;
-- a staged item whose logical item (`item_group_id`) another stage also has
-  a copy of or deletes (`CrossStage`), or whose Live copy changed after the
-  stage copy was made (`LiveModified`, from the copy's `created` and the Live
-  copy's `changed`); and an item the stage deletes that another stage also
-  touches or that changed on Live after the deletion was recorded. Times
-  are whole seconds, so a Live change in the same second as the staging
-  counts as after it: a needless report costs one Overwrite, a missed one
-  loses the Live edit. Its
-  entity id is the staged copy's (or deleted item's) id. No migration was
-  needed: `item_group_id`, `created` and `changed` already hold this.
+- a staged item whose logical item (`item_group_id`) another stage also
+  touches (`CrossStage`); and an item the stage deletes that another stage
+  also touches (`CrossStage`) or that changed on Live after the deletion was
+  recorded (`LiveModified`). Times are whole seconds, so a Live change in
+  the same second as the deletion counts as after it: a needless report
+  costs one Overwrite, a missed one loses the Live edit. Its entity id is
+  the item's id. A stage's change to a Live item is a pending revision of it,
+  with its own conflicts (section 11).
 - a staged alias or menu link whose item will not be on Live after the
   publish (`MissingTarget`): an item on another stage, an item that does not
   exist, or a staged item that is skipped. It is never moved, whatever the
@@ -362,7 +360,7 @@ resolution reviewed, the current revision id of every item the snapshot
 names, and each staged menu link's title, menu, weight and hidden flag. The
 snapshot is sorted before it is planned, so the same rows give the same plan
 and the same fingerprint whether they were read locked or not. The revisions
-are there because a staged copy edited again keeps its `created`, which is
+are there because a staged item edited again keeps its `created`, which is
 all the snapshot holds of it; the menu link fields because the snapshot holds
 only a link's path and parent, and the rest reaches Live as it is when the
 link moves.
@@ -381,8 +379,8 @@ a publish with one that changes the plan do not match, while an `overwrite`
 key that names no conflict changes nothing.
 
 `publish_with_resolution` (and `publish`) run the same code without a
-fingerprint to check. The loader holds a `FOR SHARE` lock on the Live copy of
-every staged item until the commit, so a Live edit cannot land between the
+fingerprint to check. The loader holds a `FOR SHARE` lock on every Live item
+the stage has a pending revision of until the commit, so a Live edit cannot land between the
 plan and the commit: one in flight is waited for, then read, and for a
 reviewed publish makes the fingerprint stale. A phase that fails rolls back
 and says which phase failed; the database's own error stays in the server
@@ -446,10 +444,14 @@ the only representation of a staged change to a Live item was a copy: a second
 which a publish then moved to Live beside the original. Live ended up with two
 rows for one page; the copy had its own id, so the alias, menu links, comments
 and files of the original stayed with the original, and the page's address
-showed the old content.
+showed the old content. The 2026-12 migrations converted those rows:
+`20261224000100_set_aside_unconvertible_copies.sql` set aside the ones that
+could not become revisions, and `20261224000102_retire_item_copies.sql` turned
+every other one into a pending revision of its original (its translations kept
+in `stage_retired_copy_translation`).
 
-**Decision.** A stage never holds a copy of an item. An edit in a stage is a
-revision of the same item that only the stage sees.
+**Decision.** An edit in a stage is a revision of the same item that only the
+stage sees.
 
 - `item_revision.stage_id` (nullable) names the stage a revision was written
   in; Live revisions have none.
@@ -547,8 +549,8 @@ pending revision:
 - `LiveModified` when Live's current revision is no longer the base. This is
   decided by revision ids, not timestamps: a Live edit in the same second
   counts, and a touch that writes no revision does not;
-- `CrossStage` when another stage also has a pending revision, a copy, or a
-  deletion of the item;
+- `CrossStage` when another stage also has a pending revision or a deletion
+  of the item;
 - `MissingTarget` when the item is no longer on Live.
 
 Publishes run one at a time (a transaction advisory lock taken before any
@@ -573,38 +575,17 @@ beside the latest edit's author); the fingerprint covers
 the pointers through the snapshot. Discard of `revision:{item id}` deletes the
 pointer and the revision.
 
-**Copies are refused.** A staged item whose logical item has a Live row is a
-copy; so is one of two staged items sharing a logical item no Live row has,
-unless its id names that logical item (it is then the original). `plan_publish` reports it as `StagedCopy` and refuses the whole
-publish, whatever the resolution: a snapshot holding a copy is malformed, and
-nothing in it is published until the copy is discarded. The migration
-`20261224000102_retire_item_copies.sql` converts every existing copy into a
-pending revision of its original through `stage_retire_item_copies(stage)`:
-the copy's content becomes a revision of the original on the copy's stage,
-based on what Live showed when the copy was made (the original's current
-revision when that is no newer than the copy, the same second included, else
-its newest Live revision no newer than the copy); the stage's
-aliases and menu links to the copy's path are repointed to the original's;
-comments move to the original; file references are copied to it; the copy's
-translations are kept in `stage_retired_copy_translation` (translations are
-not revisioned, so they cannot join the pending revision), and its stage
-deletion records go with the copy, which is deleted.
-The migration prints the counts. Before it,
-`20261224000100_set_aside_unconvertible_copies.sql`
-(`stage_set_aside_unconvertible_copies(stage)`) sets aside the copies it must
-not convert: a copy its own stage deletes is removed as that stage's publish
-would have removed it (with the stage's aliases and menu links to it), never
-made a pending revision; a copy whose original belongs to another tenant,
-which only imported data can hold, leaves the group and stays on its stage as
-its own item. A database that converted its copies already applies it
-afterwards and it changes nothing.
+**A stage's item rows are new items.** Every writer of an item row makes the
+item its own logical item (`item_group_id` is its id), and the importers refuse
+an id that already names another item's group (config import gave groups other
+than ids before), so the planner moves a staged item as it is.
 
 **Guarantees, held by property tests** (added to section 9's list):
 
-8. after any plan no item id is on Live twice, and no logical item gains a
+8. after any plan no item id is on Live twice, and no logical item has a
    second Live row;
 9. a pending revision publishes only onto its own item, on Live, not deleted
    by the same plan, and not skipped.
 
-`item_group_id` stays: copy detection reads it, and the column is still
-written for new items.
+`item_group_id` stays: other stages' touches of an item are matched by it,
+and every new item is written as its own group.

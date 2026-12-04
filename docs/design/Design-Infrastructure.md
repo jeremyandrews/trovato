@@ -1,420 +1,133 @@
-# Trovato Design: Infrastructure
-
-*Sections 11-15 of the v2.1 Design Document*
-
----
-
-## 11. File Handling
-
-### Schema
-
-```sql
-CREATE TABLE file_managed (
-    id UUID PRIMARY KEY,
-    owner_id UUID NOT NULL REFERENCES users(id),
-    filename VARCHAR(255) NOT NULL,
-    uri VARCHAR(512) NOT NULL UNIQUE,
-    filemime VARCHAR(255) NOT NULL,
-    filesize BIGINT NOT NULL,
-    status SMALLINT NOT NULL DEFAULT 0,  -- 0=temporary, 1=permanent
-    created BIGINT NOT NULL,
-    changed BIGINT NOT NULL
-);
-```
+# Trovato design: infrastructure
 
-### Storage Backends
+The kernel keeps no state of its own. Files live in a shared store, locks, caches and batch records live in Redis, and everything else lives in PostgreSQL, so any number of servers can run behind one load balancer and any one of them can die without losing work. This page covers files, cron and queues, caching, and the error, logging and health surfaces that operators watch. Search is in [search-architecture.md](search-architecture.md) and AI in [ai-integration.md](ai-integration.md).
 
-Support pluggable storage backends from day one:
+## File handling
 
-```rust
-#[async_trait]
-pub trait FileStorage: Send + Sync {
-    async fn write(&self, uri: &str, data: &[u8]) -> Result<(), FileError>;
-    async fn read(&self, uri: &str) -> Result<Vec<u8>, FileError>;
-    async fn delete(&self, uri: &str) -> Result<(), FileError>;
-    async fn exists(&self, uri: &str) -> Result<bool, FileError>;
-    fn public_url(&self, uri: &str) -> String;
-}
-```
+### What is stored
 
-Implement `LocalFileStorage` and `S3FileStorage` initially.
+A `file_managed` row describes each uploaded file.
 
-### Upload Flow
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | UUID | Primary key |
+| `owner_id` | UUID | The user who uploaded it, a foreign key to `users` |
+| `filename` | VARCHAR(255) | The name the uploader gave |
+| `uri` | VARCHAR(512), unique | Where the bytes are, as `local://<key>` |
+| `filemime` | VARCHAR(255) | The MIME type, checked at upload |
+| `filesize` | BIGINT | Size in bytes |
+| `status` | SMALLINT | 0 is temporary, 1 is permanent |
+| `alt_text` | VARCHAR(1024), nullable | Null means nobody has said what the image shows. An empty string means the image is decorative |
+| `created`, `changed` | BIGINT | Unix timestamps |
 
-1. Receive upload via multipart form data on `/file/upload`.
-2. Validate: file size limits, MIME type whitelist, filename sanitization.
-3. Write to temporary storage with `status=0`. Cleaned up by cron after 6 hours.
-4. On item save, mark referenced files as permanent (`status=1`).
-5. On item delete, check if any other item references the file. If not, delete it.
+A second table, `file_reference`, links a file to each item that uses it. Both foreign keys cascade, so a row disappears when either side is deleted. The serving route reads it to decide who may see a file.
 
-All files, public or private, route through the Kernel for access control. The uploads directory holds every original and every image style derivative in one tree, so it must never be served directly by NGINX, another web server or a CDN origin. A proxy may cache only the responses the Kernel marks `public`, which it does when an anonymous visitor would be allowed the same file.
+### Storage backends
 
----
+The `FileStorage` trait in `crates/kernel/src/file/storage.rs` has two implementations.
 
-## 12. Cron, Queues, and Batch Operations
-
-### Cron Architecture
-
-In a multi-server deployment, cron must run on exactly one server at a time. Use Redis distributed locking with a heartbeat pattern to ensure locks are held only as long as the job runs, but don't expire prematurely if a job is slow:
-
-```rust
-pub async fn run_cron(state: &mut AppState) -> Result<(), CronError> {
-    let lock_key = "cron:lock";
-    let lock_value = uuid::Uuid::new_v4().to_string();
-
-    let acquired: bool = redis::cmd("SET")
-        .arg(lock_key).arg(&lock_value)
-        .arg("NX").arg("EX").arg(300)
-        .query_async(&mut state.redis_conn).await?;
-
-    if !acquired { return Ok(()); }
-
-    // Background task extends lock TTL every 60s while job runs
-    let job_running = Arc::new(AtomicBool::new(true));
-    let heartbeat_running = job_running.clone();
-    let mut heartbeat_conn = state.redis_conn.clone();
-    tokio::spawn(async move {
-        while heartbeat_running.load(Ordering::Relaxed) {
-            let _: Result<(), _> = redis::cmd("EXPIRE")
-                .arg("cron:lock").arg(120)
-                .query_async(&mut heartbeat_conn).await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
-    });
-
-    state.plugin_registry.invoke_all("tap_cron", "");
-    cleanup_temporary_files(state).await?;
-    cleanup_expired_sessions(state).await?;
-
-    job_running.store(false, Ordering::Relaxed);
-    release_lock(&mut state.redis_conn, lock_key, &lock_value).await;
-    Ok(())
-}
-```
-
-Trigger cron via an external scheduler (systemd timer or Kubernetes CronJob), not an internal timer. Keeps the binary stateless.
-
-### Queue API
-
-```rust
-#[async_trait]
-pub trait Queue: Send + Sync {
-    async fn push(&self, item: &str) -> Result<(), QueueError>;
-    async fn pop(&self) -> Result<Option<String>, QueueError>;
-    async fn len(&self) -> Result<u64, QueueError>;
-}
-```
-
-Queue workers run during cron or as a separate long-running process. Plugins export `tap_queue_info` and `tap_queue_worker`.
-
-### Batch API
-
-For long-running admin operations: split into chunks, store progress in Redis, poll `/batch/{id}/status` for progress. This is Phase 5-6 work but the Queue API should be designed in Phase 1.
-
----
-
-## 13. Search
-
-### PostgreSQL Full-Text Search
-
-#### Search Field Configuration
-
-The search index is dynamically configurable per content type. A `search_field_config` table allows plugins and admins to register searchable fields with weight assignments:
-
-```sql
-CREATE TABLE search_field_config (
-    id UUID PRIMARY KEY,
-    bundle VARCHAR(32) NOT NULL REFERENCES item_type(type),
-    field_name VARCHAR(32) NOT NULL,
-    weight CHAR(1) NOT NULL DEFAULT 'C',  -- A, B, C, or D (tsvector weights)
-    UNIQUE (bundle, field_name)
-);
-```
-
-#### Dynamic Search Trigger
-
-The `item_search_update()` trigger reads this configuration and indexes all configured fields. Title is always indexed as weight A:
-
-```sql
-CREATE OR REPLACE FUNCTION item_search_update() RETURNS trigger AS $$
-DECLARE
-    config RECORD;
-    vector tsvector := ''::tsvector;
-    field_value TEXT;
-BEGIN
-    -- Always index title as weight A
-    vector := setweight(to_tsvector('english', COALESCE(NEW.title, '')), 'A');
-
-    -- Index configured fields
-    FOR config IN
-        SELECT field_name, weight FROM search_field_config
-        WHERE bundle = NEW.type
-    LOOP
-        field_value := NEW.fields->config.field_name->>'value';
-        IF field_value IS NOT NULL THEN
-            vector := vector || setweight(
-                to_tsvector('english', field_value),
-                config.weight::char
-            );
-        END IF;
-    END LOOP;
-
-    NEW.search_vector := vector;
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER trg_item_search
-    BEFORE INSERT OR UPDATE ON item
-    FOR EACH ROW EXECUTE FUNCTION item_search_update();
-```
-
-Plugins can register searchable fields via the `tap_item_update_index` tap, or site admins can configure them through the search settings UI.
-
-### Search Query
-
-```rust
-pub async fn search_items(
-    db: &PgPool, query: &str, limit: i64, offset: i64,
-) -> Result<Vec<SearchResult>, SearchError> {
-    let results = sqlx::query_as::<_, SearchResult>(
-        "SELECT id, title,
-         ts_rank(search_vector, plainto_tsquery('english', $1)) AS rank
-        FROM item
-        WHERE search_vector @@ plainto_tsquery('english', $1)
-            AND status = 1
-        ORDER BY rank DESC
-        LIMIT $2 OFFSET $3"
-    )
-    .bind(query).bind(limit).bind(offset)
-    .fetch_all(db).await?;
-    Ok(results)
-}
-```
-
-### MVP Strategy: Live-Only Search
-
-Search only indexes the Live stage for the MVP. The `search_vector` column on the `item` table is updated by the trigger on INSERT/UPDATE, and items with `stage_id != 'live'` are excluded from search results by default.
-
-Supporting search within draft stages requires either a dedicated search engine (Meilisearch) per stage or a stage-aware tsvector approach (maintaining separate search vectors per stage revision). Both are significant engineering efforts deferred to post-MVP.
-
-**Stage preview search:** As a lightweight compromise, stage previews can fall back to Live search results. Items modified in the stage will show stale search snippets until published. This is acceptable for editorial previews where the focus is on layout and content accuracy, not search ranking.
-
-### Search Backend Trait
-
-Plugins contribute to the search index via `tap_item_update_index`. For sites that outgrow Postgres full-text search, define a `SearchBackend` trait and swap in Meilisearch or Typesense:
-
-```rust
-#[async_trait]
-pub trait SearchBackend: Send + Sync {
-    async fn index_item(&self, item: &Item) -> Result<(), SearchError>;
-    async fn search(&self, query: &str, limit: i64, offset: i64) -> Result<Vec<SearchResult>, SearchError>;
-}
-```
-
----
-
-## 14. Caching Strategy
-
-### Two-Tier Cache
-
-```
-┌─────────────────────────┐
-│  L1: In-Process (moka)  │  ◄── Per-instance, short TTL
-└────────────┬────────────┘
-             │ miss
-┌────────────▼────────────┐
-│  L2: Redis              │  ◄── Shared, longer TTL
-└────────────┬────────────┘
-             │ miss
-┌────────────▼────────────┐
-│  PostgreSQL             │  ◄── Source of truth
-└─────────────────────────┘
-```
-
-```rust
-pub struct CacheLayer {
-    pub local: Cache<String, String>,
-    pub redis: redis::Client,
-}
-
-impl CacheLayer {
-    pub fn new(redis_url: &str) -> Self {
-        Self {
-            local: Cache::builder()
-                .max_capacity(10_000)
-                .time_to_live(Duration::from_secs(60))
-                .build(),
-            redis: redis::Client::open(redis_url).unwrap(),
-        }
-    }
-
-    pub async fn get(&self, key: &str) -> Option<String> {
-        if let Some(val) = self.local.get(key).await {
-            return Some(val);
-        }
-        let mut conn = self.redis.get_multiplexed_async_connection().await.ok()?;
-        let val: Option<String> = redis::cmd("GET")
-            .arg(key).query_async(&mut conn).await.ok()?;
-        if let Some(ref v) = val {
-            self.local.insert(key.to_string(), v.clone()).await;
-        }
-        val
-    }
-
-    pub async fn set(&self, key: &str, value: &str, ttl_seconds: u64, tags: &[&str]) {
-        self.local.insert(key.to_string(), value.to_string()).await;
-        if let Ok(mut conn) = self.redis.get_multiplexed_async_connection().await {
-            let _: Result<(), _> = redis::cmd("SETEX")
-                .arg(key).arg(ttl_seconds).arg(value)
-                .query_async(&mut conn).await;
-
-            // Register this key against each tag
-            for tag in tags {
-                let tag_key = format!("tag:{tag}");
-                let _: Result<(), _> = redis::cmd("SADD")
-                    .arg(&tag_key).arg(key)
-                    .query_async(&mut conn).await;
-            }
-        }
-    }
-
-    pub async fn invalidate(&self, key: &str) {
-        self.local.invalidate(key).await;
-        if let Ok(mut conn) = self.redis.get_multiplexed_async_connection().await {
-            let _: Result<(), _> = redis::cmd("DEL")
-                .arg(key).query_async(&mut conn).await;
-        }
-    }
-}
-```
-
-### Tag-Based Invalidation
-
-A cached Gather of articles might be tagged `["item_list", "item:42", "item:43"]`. When Item 42 is saved, we invalidate all cache keys associated with the `item:42` tag.
-
-We use a Lua script in Redis to do this atomically in one round-trip, preventing race conditions:
-
-```rust
-const INVALIDATE_TAG_SCRIPT: &str = r#"
-    local keys = redis.call("SMEMBERS", KEYS[1])
-    if #keys > 0 then redis.call("DEL", unpack(keys)) end
-    redis.call("DEL", KEYS[1])
-"#;
-
-pub async fn invalidate_tag(cache: &CacheLayer, tag: &str) {
-    let tag_key = format!("tag:{tag}");
-    if let Ok(mut conn) = cache.redis.get_multiplexed_async_connection().await {
-        // Also invalidate local cache for all tagged keys
-        let keys: Vec<String> = redis::cmd("SMEMBERS")
-            .arg(&tag_key)
-            .query_async(&mut conn).await
-            .unwrap_or_default();
-        for key in &keys {
-            cache.local.invalidate(key).await;
-        }
-
-        // Atomically remove from Redis
-        let _: Result<(), _> = redis::Script::new(INVALIDATE_TAG_SCRIPT)
-            .key(&tag_key)
-            .invoke_async(&mut conn).await;
-    }
-}
-```
-
-On item save, invalidate tags: `item:{id}`, `item_list:{type}`, `item_list:all`. On categories term save, invalidate `term:{id}`, `term_list:{vocabulary_id}`.
-
-### Stage-Scoped Caching
-
-Cache keys include the stage context to prevent stage previews from polluting the live cache. When a user is viewing in a non-live stage, all cache keys are prefixed with the stage ID:
-
-```rust
-impl CacheLayer {
-    /// Generate a stage-scoped cache key.
-    /// Live stage uses bare keys (no prefix) for maximum cache hit rates.
-    /// Non-live stages use prefixed keys to isolate preview data.
-    pub fn stage_key(key: &str, stage_id: Option<&str>) -> String {
-        match stage_id {
-            None | Some("live") => key.to_string(),
-            Some(st) => format!("st:{st}:{key}"),
-        }
-    }
-}
-```
-
-When a stage is published, all `st:{stage_id}:*` cache keys are invalidated. This is a bulk operation using Redis `SCAN` + `DEL`:
-
-```rust
-pub async fn invalidate_stage_cache(cache: &CacheLayer, stage_id: &str) {
-    if let Ok(mut conn) = cache.redis.get_multiplexed_async_connection().await {
-        let pattern = format!("st:{stage_id}:*");
-        let mut cursor = 0u64;
-        loop {
-            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor).arg("MATCH").arg(&pattern).arg("COUNT").arg(100)
-                .query_async(&mut conn).await.unwrap_or((0, vec![]));
-            if !keys.is_empty() {
-                let _: Result<(), _> = redis::cmd("DEL")
-                    .arg(&keys).query_async(&mut conn).await;
-            }
-            cursor = next_cursor;
-            if cursor == 0 { break; }
-        }
-    }
-}
-```
-
----
-
-## 15. Error Handling and Observability
-
-### Error Strategy
-
-Use `thiserror` for library-level errors and `anyhow` only in the binary crate's main function. Every subsystem defines its own error enum:
-
-```rust
-#[derive(Debug, thiserror::Error)]
-pub enum PluginError {
-    #[error("Plugin '{0}' not found")]
-    NotFound(String),
-    #[error("Circular dependency involving '{0}'")]
-    CircularDependency(String),
-    #[error("Missing dependency '{0}'")]
-    MissingDependency(String),
-    #[error("WASM execution failed: {0}")]
-    WasmExecution(#[from] wasmtime::Error),
-    #[error("Serialization failed: {0}")]
-    Serialization(#[from] serde_json::Error),
-    #[error("Missing export '{0}'")]
-    MissingExport(String),
-    #[error("Missing WASM memory")]
-    MissingMemory,
-    #[error("Invalid UTF-8 in WASM output")]
-    InvalidUtf8,
-}
-```
-
-WASM plugin panics must be caught at the boundary and converted to errors. A plugin crash should never bring down the Kernel.
-
-### Structured Logging
-
-```rust
-tracing::info!(
-    plugin = %plugin_name,
-    tap = %tap_name,
-    duration_us = %elapsed.as_micros(),
-    payload_bytes = %payload.len(),
-    "Tap invocation complete"
-);
-```
+- `LocalFileStorage` writes to a directory (`UPLOADS_DIR`). It is the default, for one server or a shared volume.
+- `S3FileStorage` writes to any S3 compatible store, through the `object_store` crate. `FILE_STORAGE=s3` selects it, and `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX` and `S3_ALLOW_HTTP` configure it.
+
+The trait covers `write`, `read`, `read_stream` (whole files or byte ranges, streamed), `delete`, `exists`, `public_url`, `scheme`, and the startup checks `check_usable` and `check_credentials`. A server proves it can write, read back and delete a file in the store when it starts. A definite failure such as a missing bucket stops the start. An unreachable store is logged and the server starts anyway, so a pod restarted during a store outage does not crash loop.
+
+The URI scheme is `local://` with either backend. It names the site's file store, not the medium, so moving from a directory to a bucket (`trovato files migrate-to-s3`) rewrites nothing in the database.
+
+### Upload flow
+
+1. A multipart request arrives at `POST /file/upload`. The body limit is 10 MiB plus a small allowance for the form framing.
+2. `FileService::validate_file` checks the size, the MIME type against an allowlist, the leading bytes against the declared type, and that the filename extension agrees with the content.
+3. The bytes are written to storage and a `file_managed` row is created with `status = 0`.
+4. When an item is saved, `sync_item_file_references` (in `content/file_refs.rs`) rebuilds that item's `file_reference` rows and promotes every file it references to `status = 1`, in the item's own transaction. It finds files named by a File field (an id) and files named inside any string as `local://` URIs or `/files/` URLs, including inside rich text.
+5. Cron deletes temporary files older than 6 hours.
+
+Deleting an item removes its `file_reference` rows. The file stays until someone deletes it in the media library, which removes the bytes first and the row after, so a row never outlives its access check.
+
+### Serving
+
+Every file goes through the kernel. `GET /files/{*path}` checks access first: a file is served when any item that references it is viewable by the visitor. A file no item references is served only to its uploader and to administrators. A denied file answers 404, so existence does not leak. Image style derivatives come from `GET /files/styles/{style}/{*path}`.
+
+The uploads directory holds every original and every derivative in one tree, so no web server, CDN origin or proxy may serve it directly. A shared cache may keep only the responses the kernel marks `public`, which it does when an anonymous visitor would be allowed the same file. See [production-hosting.md](production-hosting.md) and [../deployment/cdn.md](../deployment/cdn.md).
+
+## Cron, queues and batch records
+
+### Cron
+
+Cron runs on exactly one server at a time. `CronService` takes the Redis key `cron:lock` with `SET NX EX 300`, holding a value unique to the run. A heartbeat extends the lock every 60 seconds with a script that checks ownership first. Renewal stops after 15 minutes, so a stuck run cannot hold the lock forever and the next trigger proceeds. The lock is released with the same ownership check, so a slow run cannot delete a newer run's lock. A caller that finds the lock held gets a "skipped" answer.
+
+Three things start a run, and the lock makes them safe together.
+
+- The built-in scheduler, on by default every 300 seconds. The interval is the `cron_interval_secs` setting on the cron report at `/admin/reports/cron`, and a value of 0 turns the scheduler off. A scheduled run is skipped when any run finished less than an interval ago.
+- `POST /cron/{key}`, where the key is the `CRON_KEY` setting, for an external scheduler.
+- A resident queue runner, covered below, which drains queues but does not run the other tasks.
+
+One run does these things, in order, each bounded to 150 seconds so one stuck task cannot starve the rest:
+
+1. Delete temporary files, expired sessions and stale form state.
+2. Check for updates, and prune verification tokens, password reset tokens and expired content locks.
+3. Purge the mail outbox and prune the audit, system, tool invocation and security audit logs.
+4. Backfill the accessibility scan.
+5. Dispatch `tap_cron` to every plugin that implements it.
+6. Drain the plugin queues and the kernel's embedding jobs, unless a resident runner in its own process has taken that over.
+7. Prune search analytics, once a day across all servers.
+8. Rebuild or update the static search index when the `trovato_search` plugin is enabled.
+
+### The plugin queue
+
+Plugins enqueue work with the `queue` host interface (`push`, and `enqueue` with options) and process it in `tap_queue_worker`, which `tap_queue_info` describes. The queue is the `plugin_queue` table in PostgreSQL. Each row carries the plugin, a queue name, a JSON payload, a priority, an attempt count, a limit of five attempts, the time of the next attempt, a claim lease and a status.
+
+The drain claims rows with `FOR UPDATE SKIP LOCKED`, highest priority first. A claim lasts 300 seconds, so a crashed worker's job becomes claimable again. A failed job is retried with exponential backoff from 60 seconds, capped at one hour. A job that reaches its attempt limit is dead lettered, and an administrator lists, requeues or deletes dead jobs through `/api/v1/queue/dlq`. One plugin gets at most 100 jobs per cycle and at most 4 workers at once, so a plugin that floods its queue cannot starve another. A drain pass starts no new batch after 60 seconds.
+
+A site can switch on a resident queue runner, from the cron report or with `trovato queue-runner enable`. It drains on its own cadence for lower latency, and while it runs, cron leaves draining to it. The contract for plugin authors is in [../plugin-queue.md](../plugin-queue.md).
+
+### Batch records
+
+`BatchService` keeps a record of a long running operation in Redis: its type, parameters, status, progress, result and error. `POST /api/v1/batch` creates one, `GET /api/v1/batch/{id}` reports progress, `POST /api/v1/batch/{id}/cancel` cancels it and `DELETE /api/v1/batch/{id}` removes it. A record belongs to its creator. Another non-administrator gets 404, so identifiers cannot be probed. The kernel runs no batch work of its own. The endpoints hold the record that the code doing the work updates.
+
+## Caching
+
+Two mechanisms work together, and each solves a different problem.
+
+### The shared cache
+
+`CacheLayer` (`crates/kernel/src/cache/mod.rs`) stores values in Redis. There is no in-process tier in front of it, so a value invalidated by one server is gone for all of them at once. A value is written with `SETEX`, a TTL (300 seconds when none is given) and a list of tags. Each tag is a Redis set, `tag:{name}`, holding the keys that carry it.
+
+Invalidating a tag runs one Lua script that reads the set, deletes every key in it and deletes the set, atomically in one round trip. `invalidate` removes one key. If Redis cannot be reached, a read is a miss and a write is skipped, with a log line.
+
+What lives here today: values a plugin stores through the `cache-api` host interface (keys are namespaced `plugin:{name}:{bin}:{key}`, and so are its tags), the search settings, cached query expansions, and group grants.
+
+`CacheLayer::stage_key` and `tenant_stage_key` build keys prefixed `st:{stage}:` or `t:{tenant}:` for content that is not on the live stage of the default tenant, and `invalidate_stage` deletes every `st:{stage}:*` key with `SCAN` and `DEL` when a stage is published or discarded.
+
+### In-process caches and generations
+
+Services that read rarely changing database data keep a copy in memory (items, users, permissions, content types, categories, gather definitions, menus, text formats, themes, redirects, languages and more). A write clears its own server's copy and adds one to that kind's counter in the Redis hash `cache:gen`. Every server polls the hash every 250 milliseconds and clears a kind whose counter changed. The poll also reads an epoch and the Redis run and replication ids, so a Redis that restarted or failed over clears every kind.
+
+The guarantee is that after a write commits every server stops serving the old value within a poll interval while Redis is reachable. The time to live on each cache bounds staleness when Redis is not. `trovato cache clear` bumps every kind from the command line, and every command that writes behind the servers' backs ends with it. [cache-invalidation.md](cache-invalidation.md) states the bounds in full.
+
+### Edge caching
+
+An anonymous HTML response can carry `Cache-Control: public` and the tags it was built from, so a CDN caches it and knows what to drop. A write adds tags to a pending set after it commits, and a background drain sends them in one `tap_cache_purge` dispatch to each enabled purge plugin. A plugin that fails keeps its own backlog and gets it again on the next drain. See [../deployment/cdn.md](../deployment/cdn.md).
+
+## Errors, logging, metrics and health
+
+### Errors
+
+Each subsystem has its own `thiserror` enum, for example `PluginError` for loading and running plugins. HTTP handlers return `AppError`, which maps each variant to a status code and to the themed error page or a JSON body. `anyhow` carries context inside services and in the binary. A plugin trap, a missing export, a memory protocol violation and a timeout come back as errors from the dispatcher, are logged with the plugin and tap that caused them, and never take the kernel down.
+
+### Logging and tracing
+
+The kernel logs through `tracing`. Every request is a span named for its method and route template, with child spans for database statements, Redis cache calls, plugin taps, host calls, gathers and template renders. Queue jobs are root spans of their own. Trace export and the local viewer are described in [../tracing.md](../tracing.md) and [tracing-and-performance-tests.md](tracing-and-performance-tests.md).
 
 ### Metrics
 
-Expose Prometheus metrics on `/metrics` (restricted to internal IPs via NGINX): HTTP request duration histogram, WASM tap invocation duration histogram, database query duration histogram, cache hit/miss counters labelled by cache, active WASM plugin instance count, Redis connection pool utilization.
+`GET /metrics` serves the Prometheus text format. It answers an operator only: a bearer `METRICS_TOKEN`, or a loopback peer that is not a proxy. Anyone else gets 404. The series include request counts and durations by route, tap duration by plugin and tap, database query duration, cache hits, misses and sets by cache name, database pool size, idle, active and maximum connections, active connections, queries per request, file uploads and bytes, permission load failures, and circuit breaker state for AI and mail.
 
-### Health Check
+### Health
 
-`/health` returns 200 only if the Kernel can reach both Postgres and Redis. Returns 503 with a JSON body indicating which dependency is unreachable. Not optional for production.
+| Route | Meaning |
+|---|---|
+| `/health/live` | The process answers. It checks nothing, so a database blip never makes an orchestrator restart a pod |
+| `/health/ready` | PostgreSQL and Redis answer and the server is not draining |
+| `/health` | 200 when PostgreSQL and Redis answer, 503 otherwise |
 
----
-
+The two dependencies are checked at most once a second per process. An anonymous caller gets the status word only. Pool statistics and the services report go to a loopback caller or the holder of `HEALTH_TOKEN`. While a server waits for its schema (`MIGRATE_ON_START=false`), a probe-only router answers `live` and returns 503 for the others. See [upgrades-and-probes.md](upgrades-and-probes.md).

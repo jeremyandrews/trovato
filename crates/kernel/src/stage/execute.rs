@@ -6,9 +6,9 @@
 //! deletion records, the items it deletes and the Live aliases and menu links
 //! those deletions remove) and holds a `FOR KEY SHARE` lock on every Live
 //! item a staged alias or menu link points at, so none of them can be deleted
-//! between the plan and the commit, and a `FOR SHARE` lock on the Live copy of
-//! every staged item and on every Live item the stage has a pending revision
-//! of (B441), so none can be edited in that time either. The stage's pending
+//! between the plan and the commit, and a `FOR SHARE` lock on every Live item
+//! the stage has a pending revision of (B441), so none can be edited in that
+//! time either. The stage's pending
 //! revision pointers (`stage_item_revision`) are locked `FOR UPDATE`.
 //! Conflict detection reads without locks.
 
@@ -116,7 +116,7 @@ pub(crate) async fn load_snapshot(
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, alias, language, source FROM url_alias WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, alias, language, source, tenant_id FROM url_alias WHERE stage_id = $1 ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -130,11 +130,12 @@ pub(crate) async fn load_snapshot(
             alias: r.get("alias"),
             language: r.get("language"),
             source: r.get("source"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path, parent_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, path, parent_id, tenant_id FROM menu_link WHERE stage_id = $1 ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -147,6 +148,7 @@ pub(crate) async fn load_snapshot(
             id: r.get("id"),
             path: r.get("path"),
             parent: r.get("parent_id"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
@@ -235,8 +237,6 @@ async fn load_live(
         .chain(snapshot.menu_links.iter().map(|l| l.path.as_str()))
         .filter_map(item_of_path)
         .collect();
-    let groups: Vec<Uuid> = snapshot.items.iter().map(|i| i.group).collect();
-    let staged: Vec<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
 
     // Deleted items are locked for the delete; on any stage, as the delete
     // is by id, but only those on the target are Live items.
@@ -262,26 +262,11 @@ async fn load_live(
         .await
         .context("failed to load the referenced items")?,
     );
-    // Live copies of the staged items, for the live modified check. Locked
-    // against an edit until the publish commits, so a Live edit cannot land
-    // between the plan (and a reviewed publish's fingerprint) and the commit
-    // unseen: one in flight is waited for and then read.
-    rows.extend(
-        sqlx::query(AssertSqlSafe(format!(
-            "SELECT id, item_group_id, changed, title, stage_id FROM item \
-             WHERE item_group_id = ANY($1) AND stage_id = $2 AND id <> ALL($3) ORDER BY id{}",
-            for_share(lock)
-        )))
-        .bind(&groups)
-        .bind(target)
-        .bind(&staged)
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to load the Live copies of staged items")?,
-    );
     // Live items the stage has pending revisions of: their current revision
     // decides the live modified check, and they are locked against an edit
-    // until the publish commits, as the Live copies above are.
+    // until the publish commits, so a Live edit cannot land between the plan
+    // (and a reviewed publish's fingerprint) and the commit unseen: one in
+    // flight is waited for and then read.
     let revised: Vec<Uuid> = snapshot.revisions.iter().map(|r| r.item).collect();
     let current_rows = sqlx::query(AssertSqlSafe(format!(
         "SELECT id, item_group_id, changed, title, stage_id, current_revision_id FROM item \
@@ -318,7 +303,7 @@ async fn load_live(
     // Every path form `item_of_path` reads as a deleted item.
     let sources: Vec<String> = deleted.iter().flat_map(|id| item_paths(*id)).collect();
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, alias, source FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
+        "SELECT id, alias, source, tenant_id FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \
          ORDER BY id{}",
         for_update(lock)
     )))
@@ -333,6 +318,7 @@ async fn load_live(
             id: r.get("id"),
             alias: r.get("alias"),
             source: r.get("source"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
@@ -346,7 +332,7 @@ async fn load_live(
             .map(|a| a.alias.clone()),
     );
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, path FROM menu_link WHERE stage_id = $1 AND path = ANY($2) ORDER BY id{}",
+        "SELECT id, path, tenant_id FROM menu_link WHERE stage_id = $1 AND path = ANY($2) ORDER BY id{}",
         for_update(lock)
     )))
     .bind(target)
@@ -359,6 +345,7 @@ async fn load_live(
         .map(|r| LiveMenuLink {
             id: r.get("id"),
             path: r.get("path"),
+            tenant: Some(r.get("tenant_id")),
         })
         .collect();
 
@@ -411,10 +398,7 @@ async fn load_other_stages(
     groups.extend(snapshot.revisions.iter().map(|r| r.group));
 
     let rows = sqlx::query(
-        "SELECT DISTINCT stage_id, item_group_id FROM item \
-         WHERE item_group_id = ANY($1) AND stage_id <> ALL($2) \
-         UNION \
-         SELECT DISTINCT p.stage_id, i.item_group_id FROM stage_item_revision p \
+        "SELECT DISTINCT p.stage_id, i.item_group_id FROM stage_item_revision p \
          JOIN item i ON i.id = p.item_id \
          WHERE i.item_group_id = ANY($1) AND p.stage_id <> ALL($2) \
          UNION \
@@ -678,7 +662,7 @@ async fn execute_batch(
         }
         PublishStep::DeleteMenuLink { .. } => {
             for id in &ids {
-                crate::models::MenuLink::delete_in(tx, *id).await?;
+                crate::models::MenuLink::delete_any_blog_in(tx, *id).await?;
             }
             clear_records(tx, source, "menu_link", &ids).await?;
         }

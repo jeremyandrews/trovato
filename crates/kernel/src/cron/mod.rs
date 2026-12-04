@@ -1641,6 +1641,23 @@ impl CronService {
             _ => {}
         }
 
+        // Close the proposals nobody decided in time.
+        match bounded(
+            "expire_tool_proposals",
+            self.task_timeout,
+            &mut tasks_run,
+            self.tasks.expire_tool_proposals(),
+        )
+        .await
+        {
+            Some(Ok(count)) if count > 0 => {
+                info!(count = count, "expired tool proposals");
+                tasks_run.push(format!("expire_tool_proposals: {count}"));
+            }
+            Some(Err(e)) => warn!(error = %e, "failed to expire tool proposals"),
+            _ => {}
+        }
+
         // Prune the kernel-internal security audit stream (one bounded policy)
         match bounded(
             "cleanup_security_audit_log",

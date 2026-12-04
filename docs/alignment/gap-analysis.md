@@ -1,6 +1,6 @@
 # Gap Analysis and Prioritization
 
-Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap includes impact assessment, effort estimate, and recommended resolution. Gaps are identified from the alignment tables in `drupal6-mapping.md`; scheduling is in `roadmap.md`.
+Gaps in what Trovato offers, sorted by priority. Each gap includes impact assessment, effort estimate, and recommended resolution. Scheduling is in `roadmap.md`.
 
 **Priority:** HIGH = blocks common use cases | MEDIUM = noticeable absence | LOW = edge case or intentional omission
 
@@ -71,8 +71,6 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 **Gap:** No tracking of which items reference which files. Files are marked permanent/temporary but there's no `file_usage` equivalent.
 
-**D6 equivalent:** The `file_usage` table tracked references from entities to files, with module and type columns. Files with zero references could be safely deleted. Reference counting prevented orphan files and premature deletion.
-
 **Impact:** Files marked permanent are never automatically cleaned up even if no item references them. Over time, storage accumulates orphan files.
 
 **Effort:** M (2-3 days). Create `file_usage` table, update file references on item save/delete, add cleanup cron task for zero-reference permanent files.
@@ -87,8 +85,6 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 **Gap:** There is no tile/block code in the kernel -- no data model, no templates, no placement UI. The Terminology.md defines "Block -> Tile" and "Region -> Slot" as renamed concepts, but neither has been implemented. Page layout regions exist only in Tera templates as hardcoded sections.
 
-**D6 equivalent:** Block admin page (`/admin/build/block`) allowed drag-and-drop placement of blocks into theme regions with per-page visibility rules and role-based access. Modules registered blocks via `hook_block`.
-
 **Impact:** Site builders cannot add dynamic content to page regions (sidebars, headers, footers) without editing templates. This is a noticeable gap for sites that need configurable layouts.
 
 **Effort:** L (multiple stories). Tile entity model, `tap_tile_info`, region registry, placement table, admin UI, visibility rules.
@@ -101,8 +97,6 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 **Gap:** Themes cannot inherit from a parent theme. Each theme is standalone.
 
-**D6 equivalent:** Sub-themes inherited templates, CSS, and settings from their parent, overriding only what needed to change. This enabled theme families (e.g., Zen sub-themes).
-
 **Impact:** Theme customization requires copying and modifying the entire theme rather than overriding specific templates.
 
 **Effort:** M (2-3 days). Add `base_theme` to theme config, implement template resolution chain that falls back to parent theme.
@@ -113,11 +107,9 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 ## LOW Priority
 
-### 10. No `hook_init` / `hook_exit` Per-Request Hooks
+### 10. No Per-Request Lifecycle Taps
 
 **Gap:** No per-request lifecycle taps before/after routing.
-
-**D6 equivalent:** `hook_init` ran on every page request before the menu system determined the page callback. `hook_exit` ran after the response was sent.
 
 **Impact:** Minimal. Axum middleware handles the same concern more efficiently. Plugins rarely need per-request initialization.
 
@@ -127,9 +119,7 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 ### 11. No Actions/Trigger System
 
-**Gap:** No equivalent of D6's Actions and Triggers modules.
-
-**D6 equivalent:** Actions defined reusable operations (send email, publish node, etc.). Triggers associated actions with events (on node insert, on comment post, etc.).
+**Gap:** No built in way to bind reusable actions (send mail, publish an item) to events (an item is saved, a comment is posted) without writing a plugin.
 
 **Impact:** Low for a single-operator install, where whoever can write a tap already has shell access to add one. Not low for a hosted network of blog owners who are not developers: "write a WASM plugin" is not an answer for that audience at all.
 
@@ -137,23 +127,19 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 ---
 
-### 12. No Update Status Checking
+### 12. No Plugin Update Checking
 
-**Gap:** No mechanism to check for available updates to the kernel or plugins.
+**Gap:** The kernel checks whether a newer kernel release exists (a cron task, off unless the site setting allows it) and reports it when one does. Nothing checks plugins for updates.
 
-**D6 equivalent:** The Update Status module checked drupal.org for available module updates and displayed warnings on the admin dashboard.
+**Impact:** Minimal for plugins. Trovato deploys as a compiled binary plus WASM plugins, so there is no download and unzip step to check.
 
-**Impact:** Minimal. Trovato's deployment model (compiled binary + WASM plugins) doesn't map to D6's download-and-unzip update model.
-
-**Resolution:** Skip. Package management is out of scope for v1.0.
+**Resolution:** Plugin update checks are skipped. Package management is out of scope for v1.0.
 
 ---
 
-### 13. No `hook_requirements` / System Status
+### 13. No Plugin System Requirements Check
 
 **Gap:** No plugin-level system requirements check displayed on an admin status page.
-
-**D6 equivalent:** `hook_requirements` let modules report status (PHP version, missing libraries, configuration issues) on the admin status page.
 
 **Impact:** Low for v1.0 (compiled binary has no runtime dependency discovery). Could be useful as plugins mature.
 
@@ -167,9 +153,7 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 
 **Gap:** Category terms have no synonym support.
 
-**D6 equivalent:** `term_synonym` table allowed alternative names for taxonomy terms.
-
-**Impact:** Minimal. Rarely used in D6 sites.
+**Impact:** Minimal. Rarely needed.
 
 **Resolution:** Skip.
 
@@ -178,8 +162,6 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 ### 15. No Free-Tagging Autocomplete
 
 **Gap:** No autocomplete widget for tag-style category term entry.
-
-**D6 equivalent:** Taxonomy vocabularies could be configured for "free tagging" with an autocomplete text field that created terms on the fly.
 
 **Impact:** Usability gap for sites using tag-style categorization. Terms must be created separately before referencing.
 
@@ -192,8 +174,6 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 ### 16. ~~No Poor Man's Cron~~ RESOLVED (B178)
 
 **Gap:** Cron only ran via external scheduler hitting `/cron/{key}`. No automatic triggering with nothing external configured, so a fresh install silently never published scheduled content, rebuilt its search index or cleaned up after itself.
-
-**D6 equivalent:** `drupal_cron_run()` could be triggered by page requests when enough time had elapsed since the last run.
 
 **Resolution:** A built-in scheduler, not request-triggered cron: the kernel calls `CronService::run` on its own cadence (`cron_interval_secs` in site settings, default 300 seconds), sharing the same Redis lock `/cron/{key}` and the admin "Run now" control use, so an external scheduler may still be configured alongside it with no double-running. See `crates/kernel/src/cron/mod.rs` (`CronSchedulerConfig`, `run_scheduler`).
 
@@ -210,8 +190,6 @@ Gaps between Trovato and Drupal 6 + CCK + Views, sorted by priority. Each gap in
 ### 18. No Primary/Secondary Links
 
 **Gap:** No concept of primary (main navigation) and secondary (user menu) link sets.
-
-**D6 equivalent:** Theme regions for primary and secondary links, populated from menu trees.
 
 **Impact:** Themes must hardcode navigation structure rather than pulling from a configurable menu.
 

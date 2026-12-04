@@ -1,7 +1,8 @@
 # Tools: one definition, one invoker, one audit
 
-Status: points 1, 2, 5 and the first half of 6 are built (B419a). Points 3, 4
-and the later surfaces are **planned** and marked so below.
+Status: points 1, 2, 5 and the first half of 6 are built (B419a), and point 3,
+the write policy and proposals, is built (B419b). Point 4 and the later
+surfaces are **planned** and marked so below.
 
 ## Words
 
@@ -59,7 +60,8 @@ The order, as built:
 5. check the credential grant (a hook that grants everything until B419c);
 6. apply the rate limit for the principal and effect (`RateLimited`);
 7. apply the AI token budget when the channel is an AI one;
-8. apply the write policy (a hook that executes until B419b);
+8. apply the write policy (section 3): a write that is not for this caller to
+   run becomes a stored proposal and the steps after this one are skipped;
 9. run the handler;
 10. in debug builds and tests, validate the output against `output_schema`;
 11. write the audit row;
@@ -77,13 +79,60 @@ Errors are one typed enum: `NotFound`, `InvalidInput { pointer, message }`,
 `trovato-mcp`). `Internal` never carries detail to the caller; the detail goes
 to the log.
 
-## 3. Write policy (planned, B419b)
+## 3. Write policy and proposals (built, B419b)
 
-A `read` runs. A write runs directly only for a person in an interactive
-browser session or an API token holding the `apply` grant on the JSON API; MCP,
-the Assistant and any in site AI always get a stored proposal a person applies
-at `/admin/proposals`, re-checked through the invoker as that person. Until
-then the policy hook executes everything.
+One rule for every surface, in `tools::proposals::runs_directly`:
+
+- A `read` runs.
+- A `write` or `destructive` call runs directly only for **(a)** a person in an
+  interactive browser session (cookie plus CSRF, which the surface checked), or
+  **(b)** an API token holding the `apply` grant, on the JSON API. The grant
+  arrives with B419c; until then no token holds it.
+- Every other caller gets a **proposal**, always: MCP, the Assistant and any in
+  site AI channel, whatever their credential says.
+
+A proposal: the invoker calls `describe` (as the requester, so a call that
+cannot see its target fails here), stores one `tool_proposal` row and returns
+`{ proposal_id, summary, effect, review_url }`, HTTP 202 on the JSON API and
+`structuredContent` on MCP, where `tools/list` advertises this receipt as the
+`outputSchema` of every write and destructive tool, since no write runs there.
+The row holds the tool, the input as given, the
+requester, the credential id and kind, the channel, the summary and details
+`describe` produced, the effect, the state (`proposed`, `applied`, `rejected`,
+`expired`), who decided and when, and when it expires (site config
+`tools.proposal_expiry_days`, default 7, swept by cron).
+
+**Applying** (`tools::proposals::apply`) runs the whole invoker again as the
+person applying, in `execute` mode, on the stored input: the permission, the
+rate limit and the service's object level checks all run now, so an item that
+became inaccessible, or a person who lacks the permission, refuses the apply
+and leaves the proposal open with the reason as its outcome. An apply claims the
+row first, so two clicks cannot run one write twice, and a claim is never taken
+over: an apply whose process died may already have made its change, so that
+proposal is never run again and closes when it expires. The outcome a requester
+reads is the ids the write produced or touched, never the output, which was read
+with the applier's access. A high risk Assistant proposal needs the same
+confirmation on its card, and applying an Assistant proposal checks the scope's
+permissions again. Applying is possible only
+from the review page (a session and a form token), never from a token or MCP.
+
+**Reviewing** is `/admin/proposals` (the list: state, tool, channel and
+requester filters) and `/admin/proposals/{id}` (summary, details, input with
+sensitive values replaced, risk, Apply and Reject). A person sees their own
+proposals, and everyone's with the permission `apply proposals`. `destructive`
+is high risk and its Apply needs a confirmation box. Every proposal and every
+decision is a `tool_invocation` row with the proposal id: `proposal` when it is
+stored, `ok` or the refusal's kind when applied, `rejected` when rejected.
+
+**`proposal_get`** (a read, input `proposal_id`) returns the state and outcome,
+so an agent can see whether a person applied its proposal. A caller sees only
+its own: another's is `NotFound`.
+
+**The Assistant** uses the same table and the same apply path. Its tools are
+still a plugin's (`tap_assistant_tool`), not registry tools, so its rows carry
+the conversation and scope, only the conversation's owner sees them, and apply
+hands them to the plugin dispatch as the person applying instead of the invoker.
+B419e replaces that with registry tools.
 
 ## 4. Credential grants (planned, B419c)
 
@@ -141,3 +190,4 @@ Planned: every kernel JSON route becomes a thin adapter over the invoker
 | `stage_review` | read | `publish stages` |
 | `stage_publish` | write | `publish stages` (a stale review is a conflict carrying the fresh review) |
 | `stage_discard` | destructive | `publish stages` |
+| `proposal_get` | read | `access content` (a caller sees only its own proposals) |

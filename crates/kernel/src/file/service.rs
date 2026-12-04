@@ -2,6 +2,7 @@
 //!
 //! Handles file uploads, metadata storage, and cleanup.
 
+use crate::tenant_scope::scoped_sql as tenant_scoped;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -131,7 +132,8 @@ fn media_scope_clause(first: u8) -> String {
     format!(
         " AND (owner_id = ${first} OR EXISTS (\
          SELECT 1 FROM file_reference fr JOIN item i ON i.id = fr.item_id \
-         WHERE fr.file_id = file_managed.id AND i.status = 1 AND i.stage_id = ${stage}))"
+         WHERE fr.file_id = file_managed.id AND i.tenant_id = file_managed.tenant_id \
+         AND i.status = 1 AND i.stage_id = ${stage}))"
     )
 }
 
@@ -292,8 +294,14 @@ impl FileService {
         mime_type: &str,
         data: &[u8],
     ) -> Result<UploadResult> {
-        self.upload_for_tenant(owner_id, filename, mime_type, data, None)
-            .await
+        self.upload_for_tenant(
+            owner_id,
+            filename,
+            mime_type,
+            data,
+            Some(crate::tenant_scope::write_tenant()),
+        )
+        .await
     }
 
     /// Upload a file with optional tenant scoping.
@@ -373,12 +381,24 @@ impl FileService {
     pub async fn store(&self, file: StoreFile<'_>) -> Result<UploadResult> {
         Self::validate_file(file.filename, file.mime_type, file.data)?;
 
-        let existing: Option<String> =
-            sqlx::query_scalar("SELECT uri FROM file_managed WHERE id = $1")
-                .bind(file.id)
-                .fetch_optional(&self.pool)
-                .await
-                .context("failed to look up file")?;
+        // Only this blog's own row counts: an id held by another blog's file
+        // is neither read nor overwritten.
+        // Outside a blog scope (config import) the row is found on whatever
+        // blog holds it, and stays on that blog.
+        let found: Option<(String, Uuid)> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT uri, tenant_id FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(file.id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to look up file")?;
+        let tenant = match &found {
+            Some((_, tenant)) => *tenant,
+            None => file
+                .tenant_id
+                .unwrap_or_else(crate::tenant_scope::write_tenant),
+        };
+        let existing = found.map(|(uri, _)| uri);
 
         let is_new = existing.is_none();
         let (uri, bytes_changed) = match existing {
@@ -389,10 +409,7 @@ impl FileService {
                 };
                 (uri, changed)
             }
-            None => (
-                self.new_storage_uri(file.filename, file.tenant_id).await?,
-                true,
-            ),
+            None => (self.new_storage_uri(file.filename, file.tenant_id)?, true),
         };
 
         if bytes_changed {
@@ -404,10 +421,12 @@ impl FileService {
 
         let now = chrono::Utc::now().timestamp();
         let alt_text = file.alt_text.map(|t| t.trim().to_string());
+        // An id another blog's file holds updates nothing (the tenant guard in
+        // the upsert), which is a refusal, with the new bytes taken back out.
         let written = sqlx::query(
             r#"
-            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9)
+            INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9, $11)
             ON CONFLICT (id) DO UPDATE SET
                 filename = EXCLUDED.filename,
                 filemime = EXCLUDED.filemime,
@@ -415,11 +434,12 @@ impl FileService {
                 status = EXCLUDED.status,
                 alt_text = EXCLUDED.alt_text,
                 changed = EXCLUDED.changed
-            WHERE $10
+            WHERE file_managed.tenant_id = EXCLUDED.tenant_id
+              AND ($10
                OR file_managed.filename IS DISTINCT FROM EXCLUDED.filename
                OR file_managed.filemime IS DISTINCT FROM EXCLUDED.filemime
                OR file_managed.status IS DISTINCT FROM EXCLUDED.status
-               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text
+               OR file_managed.alt_text IS DISTINCT FROM EXCLUDED.alt_text)
             "#,
         )
         .bind(file.id)
@@ -432,8 +452,18 @@ impl FileService {
         .bind(now)
         .bind(alt_text)
         .bind(bytes_changed)
+        .bind(tenant)
         .execute(&self.pool)
         .await;
+        let written = match written {
+            Ok(done) if done.rows_affected() == 0 && is_new => {
+                if let Err(cleanup) = self.storage.delete(&uri).await {
+                    warn!(error = %format!("{cleanup:#}"), uri = %uri, "failed to remove the bytes of a refused file");
+                }
+                bail!("file id {} is already in use", file.id);
+            }
+            other => other,
+        };
         if let Err(e) = written {
             // New bytes with no row would be served to anyone as an unmanaged
             // file: take them back out. (A failure here leaves an object under
@@ -466,23 +496,14 @@ impl FileService {
 
     /// A fresh storage URI for `filename`, under the tenant's prefix if it has
     /// one. The scheme is the storage's own.
-    async fn new_storage_uri(&self, filename: &str, tenant_id: Option<Uuid>) -> Result<String> {
+    fn new_storage_uri(&self, filename: &str, tenant_id: Option<Uuid>) -> Result<String> {
         // Determine tenant prefix for URI. Default tenant uses no prefix
         // (backward compatible with existing files).
         let tenant_prefix = match tenant_id {
+            // The blog's id, not its name: no lookup per upload, and a blog
+            // named like a reserved route (`styles`) cannot capture the path.
             Some(t) if t != crate::models::tenant::DEFAULT_TENANT_ID => {
-                // Look up tenant machine_name for a human-readable path.
-                // Fall back to UUID if lookup fails (e.g., during initial setup).
-                let machine_name = sqlx::query_scalar::<_, String>(
-                    "SELECT machine_name FROM tenant WHERE id = $1",
-                )
-                .bind(t)
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| t.simple().to_string());
-                format!("{machine_name}/")
+                format!("{}/", t.simple())
             }
             _ => String::new(),
         };
@@ -508,9 +529,9 @@ impl FileService {
 
     /// List all files.
     pub async fn list(&self) -> Result<Vec<FileInfo>> {
-        let rows: Vec<FileRow> = sqlx::query_as(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed ORDER BY created DESC"
-        )
+        let rows: Vec<FileRow> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC"
+        )))
         .fetch_all(&self.pool)
         .await
         .context("failed to list files")?;
@@ -520,9 +541,9 @@ impl FileService {
 
     /// List files with pagination.
     pub async fn list_paginated(&self, limit: i64, offset: i64) -> Result<Vec<FileInfo>> {
-        let rows: Vec<FileRow> = sqlx::query_as(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed ORDER BY created DESC LIMIT $1 OFFSET $2"
-        )
+        let rows: Vec<FileRow> = sqlx::query_as(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -541,9 +562,9 @@ impl FileService {
     ) -> Result<Vec<FileInfo>> {
         let rows: Vec<FileRow> = match status {
             Some(s) => {
-                sqlx::query_as(
-                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE status = $1 ORDER BY created DESC LIMIT $2 OFFSET $3"
-                )
+                sqlx::query_as(AssertSqlSafe(tenant_scoped(
+                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE status = $1 /*TENANT*/ ORDER BY created DESC LIMIT $2 OFFSET $3"
+                )))
                 .bind(s as i16)
                 .bind(limit)
                 .bind(offset)
@@ -552,9 +573,9 @@ impl FileService {
                 .context("failed to list files by status")?
             }
             None => {
-                sqlx::query_as(
-                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed ORDER BY created DESC LIMIT $1 OFFSET $2"
-                )
+                sqlx::query_as(AssertSqlSafe(tenant_scoped(
+                    "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE true /*TENANT*/ ORDER BY created DESC LIMIT $1 OFFSET $2"
+                )))
                 .bind(limit)
                 .bind(offset)
                 .fetch_all(&self.pool)
@@ -580,7 +601,7 @@ impl FileService {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<FileInfo>, i64)> {
-        let mut conditions = String::new();
+        let mut conditions = crate::tenant_scope::sql_filter("tenant_id");
         let mut n = 0;
         if status.is_some() {
             n += 1;
@@ -631,21 +652,25 @@ impl FileService {
 
     /// Count all files.
     pub async fn count(&self) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_managed")
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count files")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(tenant_scoped(
+            "SELECT COUNT(*) FROM file_managed WHERE true /*TENANT*/",
+        )))
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to count files")?;
 
         Ok(count)
     }
 
     /// Count files by status.
     pub async fn count_by_status(&self, status: FileStatus) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_managed WHERE status = $1")
-            .bind(status as i16)
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count files by status")?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(tenant_scoped(
+            "SELECT COUNT(*) FROM file_managed WHERE status = $1 /*TENANT*/",
+        )))
+        .bind(status as i16)
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to count files by status")?;
 
         Ok(count)
     }
@@ -669,9 +694,10 @@ impl FileService {
     ) -> Result<Vec<FileInfo>> {
         // Build the query dynamically based on filters.
         // All user-supplied values are bound as parameters (never interpolated).
-        let mut sql = String::from(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE 1=1",
+        let sql = String::from(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE 1=1/*TENANT*/",
         );
+        let mut sql = tenant_scoped(&sql);
         let mut param_idx: u8 = 1;
 
         if status.is_some() {
@@ -737,7 +763,7 @@ impl FileService {
         search: Option<&str>,
         scope: MediaScope,
     ) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM file_managed WHERE 1=1");
+        let mut sql = tenant_scoped("SELECT COUNT(*) FROM file_managed WHERE 1=1/*TENANT*/");
         let mut param_idx: u8 = 1;
 
         if status.is_some() {
@@ -783,9 +809,9 @@ impl FileService {
 
     /// Get file info by ID.
     pub async fn get(&self, id: Uuid) -> Result<Option<FileInfo>> {
-        let row = sqlx::query_as::<_, FileRow>(
-            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE id = $1"
-        )
+        let row = sqlx::query_as::<_, FileRow>(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed, alt_text FROM file_managed WHERE id = $1 /*TENANT*/"
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await
@@ -808,27 +834,30 @@ impl FileService {
     pub async fn set_alt_text(&self, id: Uuid, alt_text: Option<&str>) -> Result<bool> {
         let stored = alt_text.map(|text| text.trim().to_string());
 
-        let result =
-            sqlx::query("UPDATE file_managed SET alt_text = $1, changed = $2 WHERE id = $3")
-                .bind(stored)
-                .bind(chrono::Utc::now().timestamp())
-                .bind(id)
-                .execute(&self.pool)
-                .await
-                .context("failed to update file alt text")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "UPDATE file_managed SET alt_text = $1, changed = $2 WHERE id = $3 /*TENANT*/",
+        )))
+        .bind(stored)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update file alt text")?;
 
         Ok(result.rows_affected() > 0)
     }
 
     /// Mark a file as permanent (attached to content).
     pub async fn mark_permanent(&self, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("UPDATE file_managed SET status = $1, changed = $2 WHERE id = $3")
-            .bind(FileStatus::Permanent as i16)
-            .bind(chrono::Utc::now().timestamp())
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("failed to update file status")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "UPDATE file_managed SET status = $1, changed = $2 WHERE id = $3 /*TENANT*/",
+        )))
+        .bind(FileStatus::Permanent as i16)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to update file status")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -839,13 +868,13 @@ impl FileService {
             return Ok(0);
         }
 
-        let result = sqlx::query(
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
             r#"
             UPDATE file_managed
             SET status = $1, changed = $2
-            WHERE id = ANY($3)
+            WHERE id = ANY($3) /*TENANT*/
             "#,
-        )
+        )))
         .bind(FileStatus::Permanent as i16)
         .bind(chrono::Utc::now().timestamp())
         .bind(ids)
@@ -873,11 +902,13 @@ impl FileService {
             .with_context(|| format!("failed to delete {} from storage", file.uri))?;
 
         // Delete database record
-        let result = sqlx::query("DELETE FROM file_managed WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete file record")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "DELETE FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .context("failed to delete file record")?;
 
         debug!(id = %id, "file deleted");
         Ok(result.rows_affected() > 0)
@@ -900,11 +931,13 @@ impl FileService {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM file_managed WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to delete file record")?;
+        let result = sqlx::query(AssertSqlSafe(tenant_scoped(
+            "DELETE FROM file_managed WHERE id = $1 /*TENANT*/",
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to delete file record")?;
         Ok(result.rows_affected() > 0)
     }
 

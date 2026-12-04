@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use crate::cache::generation::{CacheKind, bump};
@@ -27,9 +27,12 @@ struct CachedEntry {
 /// In-memory redirect cache with TTL and size bounds.
 ///
 /// Caches both hits and misses to avoid repeated DB queries for unknown paths.
-/// Key is `(source, language)`.
+/// Key is `(tenant, source, language)`, the tenant being the request's blog in
+/// `host` mode (`None` outside one, where lookups are not filtered): two blogs
+/// may each own the same source, and a blog never reads another's entry. The
+/// 10,000 entry cap is one cap shared by every blog.
 pub struct RedirectCache {
-    entries: DashMap<(String, String), CachedEntry>,
+    entries: DashMap<(Option<Uuid>, String, String), CachedEntry>,
 }
 
 impl Default for RedirectCache {
@@ -81,7 +84,11 @@ impl RedirectCache {
         let now = chrono::Utc::now().timestamp();
 
         // Check cache for language-specific entry
-        let key = (source.to_string(), language.to_string());
+        let key = (
+            crate::tenant_scope::tenant(),
+            source.to_string(),
+            language.to_string(),
+        );
         if let Some(entry) = self.entries.get(&key) {
             if entry.expires_at > now {
                 return Ok(entry.redirect.clone());
@@ -132,14 +139,16 @@ impl RedirectCache {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
 
-    /// Invalidate a specific cached redirect entry.
+    /// Invalidate a specific cached redirect entry of the current blog.
     ///
     /// Call this after creating, updating, or deleting a redirect.
     pub fn invalidate(&self, source: &str, language: &str) {
+        let tenant = crate::tenant_scope::tenant();
         self.entries
-            .remove(&(source.to_string(), language.to_string()));
+            .remove(&(tenant, source.to_string(), language.to_string()));
         // Also invalidate the language-agnostic entry
-        self.entries.remove(&(source.to_string(), String::new()));
+        self.entries
+            .remove(&(tenant, source.to_string(), String::new()));
     }
 
     /// Clear the entire cache.
@@ -291,15 +300,16 @@ impl Redirect {
         source: &str,
         language: &str,
     ) -> Result<Option<Self>> {
-        let redirect = sqlx::query_as::<_, Redirect>(
+        let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
             SELECT id, source, destination, status_code, language, created
             FROM redirect
-            WHERE source = $1 AND language = $2
+            WHERE source = $1 AND language = $2{tenant}
             ORDER BY created DESC
             LIMIT 1
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id"),
+        )))
         .bind(source)
         .bind(language)
         .fetch_optional(pool)
@@ -342,8 +352,8 @@ impl Redirect {
 
         let redirect = sqlx::query_as::<_, Redirect>(
             r#"
-            INSERT INTO redirect (id, source, destination, status_code, language, created)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id, source, destination, status_code, language, created
             "#,
         )
@@ -353,6 +363,7 @@ impl Redirect {
         .bind(status_code)
         .bind(language)
         .bind(now)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to create redirect")?;
@@ -385,14 +396,15 @@ impl Redirect {
             );
         }
 
-        let redirect = sqlx::query_as::<_, Redirect>(
+        let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
             UPDATE redirect
             SET source = $2, destination = $3, status_code = $4, language = $5
-            WHERE id = $1
+            WHERE id = $1{tenant}
             RETURNING id, source, destination, status_code, language, created
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id"),
+        )))
         .bind(id)
         .bind(&source)
         .bind(destination)
@@ -407,13 +419,14 @@ impl Redirect {
 
     /// Find a redirect by id.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let redirect = sqlx::query_as::<_, Redirect>(
+        let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
             SELECT id, source, destination, status_code, language, created
             FROM redirect
-            WHERE id = $1
+            WHERE id = $1{tenant}
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id"),
+        )))
         .bind(id)
         .fetch_optional(pool)
         .await
@@ -424,10 +437,13 @@ impl Redirect {
 
     /// Total number of redirects, for pagination.
     pub async fn count_all(pool: &PgPool) -> Result<i64> {
-        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM redirect")
-            .fetch_one(pool)
-            .await
-            .context("failed to count redirects")?;
+        let count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM redirect WHERE true{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .fetch_one(pool)
+        .await
+        .context("failed to count redirects")?;
 
         Ok(count)
     }
@@ -459,9 +475,10 @@ impl Redirect {
 
         while depth < MAX_DEPTH {
             // Check both language-specific and language-agnostic redirects
-            let next = sqlx::query_scalar::<_, String>(
-                "SELECT destination FROM redirect WHERE source = $1 AND (language = $2 OR language = '') ORDER BY language DESC LIMIT 1",
-            )
+            let next = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                "SELECT destination FROM redirect WHERE source = $1 AND (language = $2 OR language = ''){} ORDER BY language DESC LIMIT 1",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
             .bind(&current)
             .bind(language)
             .fetch_optional(pool)
@@ -484,14 +501,16 @@ impl Redirect {
 
     /// List all redirects with pagination.
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
-        let redirects = sqlx::query_as::<_, Redirect>(
+        let redirects = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
             SELECT id, source, destination, status_code, language, created
             FROM redirect
+            WHERE true{tenant}
             ORDER BY created DESC
             LIMIT $1 OFFSET $2
             "#,
-        )
+            tenant = crate::tenant_scope::sql_filter("tenant_id"),
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -503,11 +522,14 @@ impl Redirect {
 
     /// Delete a redirect.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM redirect WHERE id = $1")
-            .bind(id)
-            .execute(pool)
-            .await
-            .context("failed to delete redirect")?;
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM redirect WHERE id = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("failed to delete redirect")?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -720,7 +742,7 @@ mod tests {
         };
 
         cache.entries.insert(
-            ("/old".to_string(), "en".to_string()),
+            (None, "/old".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: Some(redirect),
                 expires_at: now + 60,
@@ -729,7 +751,7 @@ mod tests {
 
         let entry = cache
             .entries
-            .get(&("/old".to_string(), "en".to_string()))
+            .get(&(None, "/old".to_string(), "en".to_string()))
             .unwrap();
         assert!(entry.redirect.is_some());
         assert_eq!(entry.redirect.as_ref().unwrap().destination, "/new");
@@ -742,7 +764,7 @@ mod tests {
 
         // Insert expired entry
         cache.entries.insert(
-            ("/expired".to_string(), "en".to_string()),
+            (None, "/expired".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: None,
                 expires_at: now - 10,
@@ -751,7 +773,7 @@ mod tests {
 
         // Insert valid entry
         cache.entries.insert(
-            ("/valid".to_string(), "en".to_string()),
+            (None, "/valid".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: None,
                 expires_at: now + 60,
@@ -764,7 +786,7 @@ mod tests {
         assert!(
             cache
                 .entries
-                .get(&("/valid".to_string(), "en".to_string()))
+                .get(&(None, "/valid".to_string(), "en".to_string()))
                 .is_some()
         );
     }
@@ -775,14 +797,14 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
 
         cache.entries.insert(
-            ("/path".to_string(), "en".to_string()),
+            (None, "/path".to_string(), "en".to_string()),
             CachedEntry {
                 redirect: None,
                 expires_at: now + 60,
             },
         );
         cache.entries.insert(
-            ("/path".to_string(), String::new()),
+            (None, "/path".to_string(), String::new()),
             CachedEntry {
                 redirect: None,
                 expires_at: now + 60,

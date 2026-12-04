@@ -12,6 +12,7 @@ mod definition;
 mod error;
 mod invoke;
 mod principal;
+pub mod proposals;
 mod registry;
 
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};

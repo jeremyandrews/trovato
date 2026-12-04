@@ -666,12 +666,16 @@ impl Item {
         id: Uuid,
     ) -> Result<bool> {
         let source = format!("/item/{id}");
-        let mut paths: Vec<String> =
-            sqlx::query_scalar("SELECT alias FROM url_alias WHERE source = $1")
-                .bind(&source)
-                .fetch_all(&mut **tx)
-                .await
-                .context("failed to load item aliases")?;
+        // This blog's aliases only: another blog's alias naming this item's
+        // path must not take this blog's menu links at its own path with it.
+        let mut paths: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT alias FROM url_alias WHERE source = $1{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(&source)
+        .fetch_all(&mut **tx)
+        .await
+        .context("failed to load item aliases")?;
         paths.push(source.clone());
 
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;

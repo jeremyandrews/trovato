@@ -1,0 +1,57 @@
+# {{name}}: a guide for coding agents
+
+`{{name}}` is a Trovato plugin. It compiles to WebAssembly and runs inside the
+Trovato kernel, which it reaches only through the host functions it declares
+and the taps it exports. `trovato plugin new` scaffolded it for plugin API
+{{api}}, the kernel's `KERNEL_API_VERSION` at the time.
+
+## First, find the docs that match this plugin's SDK
+
+Run this from this plugin's directory before reading any Trovato
+documentation:
+
+```sh
+sh ../../.agents/skills/writing-trovato-plugins/scripts/docs-path.sh
+```
+
+It prints the `docs/` directory of the Trovato checkout this plugin's
+`trovato-sdk` comes from. Read every API detail there; the docs on Trovato's
+`main` may describe a newer API than the one this plugin builds against.
+Below, `docs/` means that directory.
+
+Once this plugin lives in a repository of its own, depending on `trovato-sdk`
+by git, cargo keeps a whole Trovato checkout at the pinned revision, the
+script included. Find that checkout through this plugin's own metadata, never
+by searching for the script: in the output of `cargo metadata --format-version 1`,
+the `trovato-sdk` package's `manifest_path` names its crate directory, and
+the checkout is two directories above it. Run the script from there.
+
+## What is here
+
+- `Cargo.toml`: the crate, a `cdylib` built with `--target wasm32-wasip1`.
+- `{{name}}.info.toml`: the manifest. The taps it implements, the host
+  interfaces it may call (`[capabilities]`) and its migrations. The kernel
+  gives the plugin nothing the manifest does not declare.
+- `src/lib.rs`: the taps.
+- `migrations/`: SQL migrations, each listed in the manifest.
+
+## Commands
+
+```sh
+cargo test -p {{name}}
+cargo build --target wasm32-wasip1 -p {{name}} --release
+trovato plugin install {{name}}
+trovato plugin enable {{name}}
+```
+
+## Where to read
+
+- The `writing-trovato-plugins` skill, in `.agents/skills/` of the Trovato
+  checkout, for how plugins are written there; `contributing-to-the-kernel`
+  only if the change belongs in the kernel instead.
+- `docs/plugin-development.md` for taps, host functions and testing,
+  `docs/plugin-capabilities.md` before adding a `[capabilities]` key,
+  `docs/plugin-error-codes.md` for what a negative host result means, and
+  `docs/plugin-queue.md` for queued work.
+- `crates/wit/kernel.wit` in the same checkout is the plugin contract: every
+  host function and tap, with its payload.

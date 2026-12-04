@@ -420,7 +420,11 @@ impl AppState {
                 rate_limit_config,
                 config.trusted_proxies.clone(),
             )
-            .with_static_prefixes(&["/static", config.files_url.as_str()]),
+            .with_static_prefixes(&[
+                "/static",
+                crate::routes::theme_sheet::PREFIX,
+                config.files_url.as_str(),
+            ]),
         );
 
         // Test Redis connection
@@ -1056,7 +1060,8 @@ impl AppState {
             .cloned()
             .collect();
         info!(template_dirs = ?template_dirs, "loading templates from search path");
-        let themes = crate::theme::registry::discover(&config.themes_dirs);
+        let (themes, refused_themes) =
+            crate::theme::registry::discover_with_refusals(&config.themes_dirs);
         info!(themes = themes.len(), themes_dirs = ?config.themes_dirs, "discovered themes");
         // A kernel, plugin or app template that does not parse stops startup
         // with an error naming each broken file and Tera's message (B138). It
@@ -1074,7 +1079,8 @@ impl AppState {
             .context("failed to load templates from the search path")?
             .with_components(page_builder_components.clone())
             .context("failed to load page builder components")?
-            .with_themes(themes, &template_dirs, locale.clone());
+            .with_themes(themes, &template_dirs, locale.clone())
+            .with_refused(refused_themes);
         let theme = Arc::new(theme);
 
         // Create form service
@@ -1689,7 +1695,10 @@ impl AppState {
                 self.items().view_counter().clear();
             }
             CacheKind::Themes => {
-                crate::theme::registry::load_active(self.db(), self.theme()).await;
+                // A failed read keeps the map in use; retried next poll.
+                if !crate::theme::registry::load_active(self.db(), self.theme()).await {
+                    return false;
+                }
             }
             CacheKind::TextFormats => {
                 if let Err(e) = crate::content::text_format::reload(self.db()).await {

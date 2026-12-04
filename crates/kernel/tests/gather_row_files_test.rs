@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! A gather row carries its File fields' files (B337 rows 7 and 17).
 //!
-//! The item page resolves a File field to `{id, url, filename, mime, alt}`
-//! (`ItemService::referenced_files`); a gather row gets the same under
+//! The item page resolves a File field to `{id, url, filename, mime, size, alt}`
+//! (`ItemService::servable_files_by_id`); a gather row gets the same under
 //! `files.<field>`, so a teaser list prints an `<img>` with its alt text
 //! without a per-row query or a hand-built path. The whole page is resolved
 //! in one query, and a file is given only for a row whose item references it,

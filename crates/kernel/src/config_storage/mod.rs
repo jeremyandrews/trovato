@@ -93,8 +93,8 @@ use crate::models::{Category, ItemType, Language, MenuLink, Role, Stage, Tag, Ur
 ///
 /// Lighter than the full `Item` model — includes only the fields
 /// that a site builder would define in a YAML file. Database-managed
-/// fields (item_group_id, search_vector) are populated with defaults on
-/// import.
+/// fields are filled on import: `item_group_id` is the item's own id, and
+/// `search_vector` is computed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigItem {
     /// Item UUID. If provided, used as-is; if absent, generated on import.

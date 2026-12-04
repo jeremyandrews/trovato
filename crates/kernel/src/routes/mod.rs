@@ -26,6 +26,7 @@ pub mod admin_menu;
 pub mod admin_nav;
 pub mod admin_pathauto;
 pub mod admin_performance;
+pub mod admin_proposals;
 pub mod admin_queue;
 pub mod admin_record_type;
 pub mod admin_redirect;
@@ -87,6 +88,7 @@ pub mod static_files;
 #[cfg(test)]
 mod template_script_tests;
 pub mod tenant_domain;
+pub mod theme_sheet;
 pub mod tile_admin;
 pub mod user_data_export;
 pub mod user_delete;

@@ -51,6 +51,7 @@ export const EXPECTED_UNSEEDED = new Map([
   ['/admin/reports/timers/{id}/edit', 'no timer is set'],
   ['/admin/reports/timers/{id}/{action}', 'no timer is set'],
   ['/admin/reports/mail/{id}', 'the site has no mail configured, so no message is queued'],
+  ['/admin/proposals/{id}', 'no agent or assistant has proposed a write on the generated site'],
   ['/admin/config/languages/{code}/delete', 'the site has one language, the default, which cannot be deleted'],
 ]);
 

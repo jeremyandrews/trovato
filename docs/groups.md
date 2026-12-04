@@ -288,8 +288,6 @@ stay, as items of their item type.
 
 ## Known limits
 
-- A stage copy of a grouped item (an item on a non Live stage, with its own
-  id) is not in the group: group rules see the Live item.
 - `tap_item_access` is not asked about a governed grouped item: the group
   decides it.
 - The plugin item host call `query-items` drops a grouped item the viewer may

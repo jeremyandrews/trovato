@@ -10,8 +10,10 @@
 # (scripts/ci-check-host-ports.sh), the Markdown inputs check
 # (scripts/ci-check-md-inputs.sh), the gha cache-to check
 # (scripts/ci-check-no-gha-cache-to.sh), the Coverage shard script
-# (scripts/ci-coverage-shard.sh), the Test job's step conditions and the
-# test pyramid census (scripts/test-pyramid-report.sh). Fed
+# (scripts/ci-coverage-shard.sh), the Test job's step conditions, the
+# test pyramid census (scripts/test-pyramid-report.sh) and the agent guide's
+# docs path script (.agents/skills/writing-trovato-plugins/scripts/docs-path.sh)
+# and the import memory script's database handling (scripts/import-memory.sh). Fed
 # made-up cargo output, reports,
 # workflows and Dockerfiles, so it needs no database and builds nothing; it
 # runs in a second.
@@ -1259,6 +1261,176 @@ expect "pyramid: a tree with no tests runs" 0 pyramid0
 has "pyramid: no tests are counted" "$WORK/out" "Test pyramid census: 0 tests"
 if [ "$(wc -l < "$WORK/pyr0.csv")" -eq 1 ]; then pass "pyramid: the CSV of no tests is its header"; else fail "pyramid: the CSV of no tests is its header"; fi
 
+
+# ── .agents/skills/writing-trovato-plugins/scripts/docs-path.sh (B438) ───────
+
+# Run against a cargo whose `pkgid` and `metadata` print files, as cargo
+# prints them: one line. A workspace of three members: two pin trovato-sdk at
+# different checkouts, the third does not depend on it. Each member's own
+# dependency entry names trovato-sdk too, before the package itself.
+DOCS_PATH="$ROOT/.agents/skills/writing-trovato-plugins/scripts/docs-path.sh"
+QUOTED="$WORK/dp/we\"ird"
+for d in one two nodocs; do mkdir -p "$WORK/dp/$d/crates/plugin-sdk"; done
+mkdir -p "$WORK/dp/one/docs" "$WORK/dp/two/docs" "$QUOTED/crates/plugin-sdk" "$QUOTED/docs"
+cat > "$WORK/dp/cargo" <<'EOF'
+#!/bin/sh
+case "$1" in
+  pkgid) [ -n "$FAKE_DP_PKGID" ] || exit 101; printf '%s\n' "$FAKE_DP_PKGID" ;;
+  metadata) [ -n "$FAKE_DP_METADATA" ] || exit 101; cat "$FAKE_DP_METADATA" ;;
+  *) exit 99 ;;
+esac
+EOF
+chmod +x "$WORK/dp/cargo"
+# dp_member <name> <sdk id or empty> <sdk checkout, JSON escaped>: a package
+dp_member() {
+  if [ -n "$2" ]; then
+    printf '{"name":"%s","version":"0.1.0","id":"path+file:///w/%s#0.1.0","dependencies":[{"name":"trovato-sdk","source":"git+https://example.invalid/trovato","req":"*"}],"targets":[{"kind":["cdylib"],"name":"%s","src_path":"/w/%s/src/lib.rs"}],"manifest_path":"/w/%s/Cargo.toml"}' "$1" "$1" "$1" "$1" "$1"
+  else
+    printf '{"name":"%s","version":"0.1.0","id":"path+file:///w/%s#0.1.0","dependencies":[],"targets":[],"manifest_path":"/w/%s/Cargo.toml"}' "$1" "$1" "$1"
+  fi
+}
+dp_sdk() { # dp_sdk <sdk id> <checkout, JSON escaped>
+  printf '{"name":"trovato-sdk","version":"0.106.0","id":"%s","dependencies":[{"name":"serde","source":"registry+https://github.com/rust-lang/crates.io-index","req":"^1"}],"targets":[{"kind":["lib"],"name":"trovato_sdk","src_path":"%s/crates/plugin-sdk/src/lib.rs"}],"manifest_path":"%s/crates/plugin-sdk/Cargo.toml"}' "$1" "$2" "$2"
+}
+dp_node() { # dp_node <member> <dependency ids, JSON>
+  printf '{"id":"path+file:///w/%s#0.1.0","dependencies":[%s],"deps":[]}' "$1" "$2"
+}
+SDK1='git+https://example.invalid/trovato?rev=1111#trovato-sdk@0.106.0'
+SDK2='git+https://example.invalid/trovato?rev=2222#trovato-sdk@0.106.0'
+SDK3='path+file:///elsewhere/trovato-sdk#0.106.0'
+SDK4='git+https://example.invalid/trovato?rev=4444#trovato-sdk@0.106.0'
+QUOTED_JSON="$WORK/dp/we\\\"ird"
+{
+  printf '{"packages":['
+  dp_member a x; printf ','; dp_member b x; printf ','; dp_member c ''; printf ','
+  dp_member d x; printf ','; dp_member e x; printf ','
+  dp_sdk "$SDK1" "$WORK/dp/one"; printf ','; dp_sdk "$SDK2" "$WORK/dp/two"; printf ','
+  dp_sdk "$SDK3" "$WORK/dp/nodocs"; printf ','; dp_sdk "$SDK4" "$QUOTED_JSON"
+  printf '],"workspace_members":[],"resolve":{"nodes":['
+  dp_node a "\"$SDK1\""; printf ','
+  dp_node b "\"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0\",\"$SDK2\""; printf ','
+  dp_node c '"registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0"'; printf ','
+  dp_node d "\"$SDK3\""; printf ','
+  dp_node e "\"$SDK4\""
+  printf ']}}'
+} > "$WORK/dp/workspace.json"
+docs_path() { # docs_path <member> [metadata file]
+  FAKE_DP_PKGID="${1:+path+file:///w/$1#0.1.0}" FAKE_DP_METADATA="${2-$WORK/dp/workspace.json}" \
+    CARGO="$WORK/dp/cargo" sh "$DOCS_PATH"
+}
+
+expect "docs path: a member gets the docs of the SDK it depends on" 0 docs_path a
+has "docs path: the docs two levels above that SDK crate" "$WORK/out" "$WORK/dp/one/docs"
+expect "docs path: a member pinning another revision" 0 docs_path b
+has "docs path: gets that revision's docs" "$WORK/out" "$WORK/dp/two/docs"
+expect "docs path: a member without trovato-sdk fails, in the same workspace" 1 docs_path c
+has "docs path: and says why" "$WORK/out" "docs-path: trovato-sdk is not a dependency of path+file:///w/c#0.1.0, so there are no matching docs to find"
+expect "docs path: a checkout without docs/ fails" 1 docs_path d
+expect "docs path: a checkout path holding a quote" 0 docs_path e
+has "docs path: is decoded from the JSON" "$WORK/out" "$QUOTED/docs"
+expect "docs path: outside a crate it fails" 1 docs_path ""
+expect "docs path: a failing cargo metadata fails" 1 docs_path a ""
+
+# ── import-memory.sh (B451) ────────────────────────────────────────────────
+# Stub PostgreSQL tools, cargo, time and trovato, each logging what it was
+# given, so the script's database handling is checked with no database.
+IM="$WORK/im"
+mkdir -p "$IM/bin" "$IM/target/release"
+cat > "$IM/bin/createdb" <<'STUB'
+#!/usr/bin/env bash
+echo "create ${*: -1} pw=${PGPASSWORD-} args=$*" >> "$IM_LOG"
+STUB
+cat > "$IM/bin/dropdb" <<'STUB'
+#!/usr/bin/env bash
+echo "drop ${*: -1} pw=${PGPASSWORD-} args=$*" >> "$IM_LOG"
+STUB
+cat > "$IM/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+cat > "$IM/time" <<'STUB'
+#!/usr/bin/env bash
+shift
+"$@"; rc=$?
+echo "  1048576  maximum resident set size" >&2
+exit $rc
+STUB
+cat > "$IM/target/release/trovato" <<'STUB'
+#!/usr/bin/env bash
+echo "import url=$DATABASE_URL" >> "$IM_LOG"
+[ -n "${IM_KILL-}" ] && kill -TERM "$PPID" && kill -TERM "$(ps -o ppid= -p "$PPID" | tr -d ' ')"
+exit "${IM_EXIT:-0}"
+STUB
+chmod +x "$IM/bin/"* "$IM/time" "$IM/target/release/trovato"
+im() { # im [env...]: one run at 5 records, logging to $IM_LOG
+  : > "$WORK/im.log"
+  env PATH="$IM/bin:$PATH" CARGO_TARGET_DIR="$IM/target" IMPORT_MEMORY_TIME="$IM/time" \
+    IM_LOG="$WORK/im.log" \
+    DATABASE_URL="postgres://site:s3cret@db.example:5433/tpl?sslmode=require" \
+    "$@" "$ROOT/scripts/import-memory.sh" 5
+}
+im_dropped_only_created() { # every dropped name was created by the run, earlier
+  awk '$1 == "create" { made[$2] = 1 } $1 == "drop" && !made[$2] { bad = 1 } END { exit bad }' "$WORK/im.log"
+}
+
+expect "import memory: a run succeeds" 0 im
+expect "import memory: drops only what it created" 0 im_dropped_only_created
+expect "import memory: drops both copies" 0 test "$(grep -c '^drop ' "$WORK/im.log")" = 2
+expect "import memory: no password in the tools' arguments" 1 grep -q 'args=.*s3cret' "$WORK/im.log"
+expect "import memory: the password reaches them in PGPASSWORD" 0 grep -q '^create .* pw=s3cret args=' "$WORK/im.log"
+expect "import memory: the import keeps host, port and query" 0 \
+  grep -qE '^import url=postgres://site:s3cret@db\.example:5433/import_memory_[0-9]+_5_dry_run\?sslmode=require$' "$WORK/im.log"
+expect "import memory: a failed import fails the run" 1 im IM_EXIT=1
+expect "import memory: and still drops its copy" 0 grep -q '^drop import_memory_[0-9]*_5_dry_run ' "$WORK/im.log"
+expect "import memory: an interrupted run fails" 1 im IM_KILL=1
+expect "import memory: and an interrupted run drops its copy" 0 grep -q '^drop import_memory_[0-9]*_5_dry_run ' "$WORK/im.log"
+expect "import memory: and drops nothing it did not create" 0 im_dropped_only_created
+# A name already taken: createdb refuses it, and the run never drops it.
+cat > "$IM/bin/createdb" <<'STUB'
+#!/usr/bin/env bash
+echo "refuse ${*: -1}" >> "$IM_LOG"
+exit 1
+STUB
+expect "import memory: a taken name fails the run" 1 im
+expect "import memory: and is never dropped" 1 grep -q '^drop ' "$WORK/im.log"
+
+# ── docs-no-drupal-check.sh (B355d) ──────────────────────────────────────────
+
+NDC="$ROOT/scripts/docs-no-drupal-check.sh"
+expect "no drupal: the real tree is clean" 0 "$NDC"
+: > "$WORK/nd-empty.txt"
+printf 'x | ## About Drupal | reason\n' > "$WORK/nd-allow.txt"
+nd_tree() { rm -rf "$WORK/nd"; mkdir -p "$WORK/nd/docs" "$WORK/nd/templates" "$WORK/nd/assets/brand" "$WORK/nd/crates/k/src" "$WORK/nd/plugins/p/migrations"; printf 'Plain text.\n' > "$WORK/nd/docs/a.md"; }
+nd_tree
+expect "no drupal: a clean fixture tree passes" 0 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+printf 'Views came from Drupal.\n' >> "$WORK/nd/docs/a.md"
+expect "no drupal: the same tree with one Drupal line fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+has "no drupal: and names the line" "$WORK/out" "docs/a.md:2:Views came from Drupal."
+nd_tree
+printf '## About Drupal\n' > "$WORK/nd/docs/a.md"
+printf 'docs/a.md | ## About Drupal | an import source\n' > "$WORK/nd-allow.txt"
+expect "no drupal: an allowed line passes" 0 "$NDC" "$WORK/nd" "$WORK/nd-allow.txt"
+printf '## About Drupal, and how Views came from it\n' > "$WORK/nd/docs/a.md"
+expect "no drupal: an allowed line with text appended fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-allow.txt"
+has "no drupal: as an unapproved line" "$WORK/out" "docs/a.md:1:## About Drupal, and how Views came from it"
+has "no drupal: and as a stale entry" "$WORK/out" "docs-no-drupal: allow list entry matches no line any more: docs/a.md | ## About Drupal"
+nd_tree
+printf '// Drupal did it this way\nfn f() { let _ = drupal_q_path(); }\n' > "$WORK/nd/crates/k/src/lib.rs"
+printf 'Drupal in a migration comment\n' > "$WORK/nd/plugins/p/migrations/001.sql"
+printf 'Drupal in a brand sibling\n' > "$WORK/nd/assets/brand/other.md"
+expect "no drupal: a Rust comment, an identifier, a migration and a brand sibling pass" 0 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+printf 'fn m() -> &'"'"'static str { "Imported from Drupal" }\n' >> "$WORK/nd/crates/k/src/lib.rs"
+expect "no drupal: a Rust message naming Drupal fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+has "no drupal: and names it" "$WORK/out" "crates/k/src/lib.rs:3:fn m() -> &'static str { \"Imported from Drupal\" }"
+nd_tree
+printf 'Drupal\n' > "$WORK/nd/assets/brand/BRAND.md"
+expect "no drupal: assets/brand/BRAND.md is checked" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+if [ "$(id -u)" -ne 0 ]; then
+  nd_tree
+  printf 'Plain.\n' > "$WORK/nd/templates/t.html"; chmod 000 "$WORK/nd/templates/t.html"
+  expect "no drupal: an unreadable in scope file fails" 1 "$NDC" "$WORK/nd" "$WORK/nd-empty.txt"
+  chmod 644 "$WORK/nd/templates/t.html"
+fi
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

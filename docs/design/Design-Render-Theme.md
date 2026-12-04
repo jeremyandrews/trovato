@@ -1,112 +1,130 @@
 # Trovato Design: Render Tree & Forms
 
-*Sections 5, 10 of the v2.1 Design Document*
+Plugins describe output as data, and the kernel turns that data into HTML. A
+plugin returns a JSON render element, never a string of markup it expects the
+page to trust, so the kernel decides which tags, attributes and text formats
+reach the reader. The same rule shapes forms: a form is a typed structure that
+the kernel builds, lets plugins alter, validates and renders. The page around
+all of this is a set of Tera templates that a theme can override.
+
+For the theme system itself (choosing a theme, settings, per blog stylesheets)
+see [themes.md](themes.md). This document covers the template engine, the render
+tree, the variables a template receives, and the Form API.
 
 ---
 
-## 5. The Render Tree (Theming Layer)
+## The Render Tree
 
-### Why No Opaque Strings
+### Why no opaque strings
 
-Letting a plugin return arbitrary HTML is risky: storing `field_body` with a `"format"` key but never filtering it means every item body is a stored XSS vector.
+If a plugin could return arbitrary HTML, every body field with a `format` key
+that nobody filtered would be a stored cross site scripting hole. So a plugin
+returns a render element, and the kernel sanitizes it on the way to HTML.
 
-The solution: plugins **must** return Render Elements (JSON), not HTML strings. The Kernel assembles these into a tree, runs `alter` taps, sanitizes based on text format, and then renders to HTML.
+### The render element
 
-### The Render Element
+A render element is a JSON object. Keys that start with `#` are properties, and
+every other key is a named child element (`RenderElement` in
+`crates/plugin-sdk/src/render.rs`).
+
+| Key | Meaning |
+|---|---|
+| `#type` | The element type, such as `container` or `markup`. Selects the template. |
+| `#weight` | Sort order among siblings. Lower comes first. |
+| `#tag` | The HTML tag a `markup` element uses. |
+| `#value` | The text or markup inside the element. |
+| `#format` | The text format `#value` is filtered through. |
+| `#attributes` | HTML attributes, such as `class`. |
 
 ```json
 {
     "#type": "container",
-    "#weight": 0,
     "#attributes": {"class": ["item", "article"]},
-    "title": {
-        "#type": "markup",
-        "#tag": "h2",
-        "#value": "My Article"
-    },
-    "body": {
-        "#type": "markup",
-        "#value": "<p>User content...</p>",
-        "#format": "filtered_html"
-    }
+    "title": {"#type": "markup", "#tag": "h2", "#value": "My Article"},
+    "body": {"#type": "markup", "#value": "<p>User content...</p>", "#format": "filtered_html"}
 }
 ```
 
-### The Render Pipeline
+The SDK's `render` module has builders so a plugin does not write this JSON by
+hand.
 
-1. **Build:** `tap_item_view` returns the JSON Render Element structure.
-2. **Alter:** `tap_item_view_alter` allows other plugins to modify the JSON (e.g., add a class, remove a field, inject new elements). Plugins return additions/modifications, not a replacement of the entire tree — this prevents clobber bugs where one plugin overwrites another's changes.
-3. **Sanitize:** The Kernel checks `#format`. If present (e.g., `filtered_html`), it runs the text through the security pipeline. The `TextFormat` system supports configurable filter chains: strip `<script>` tags, whitelist allowed HTML elements, convert URLs to links, etc. Text without a `#format` key is treated as plain text and HTML-escaped.
-4. **Render:** The Kernel maps `#type` to a Tera template (e.g., `container` → `container.html`, `markup` → inline rendering) and produces final HTML.
+### The pipeline
 
-### Template Resolution
+1. **Build.** When an item page loads, `ItemService::load_for_view` checks
+   access, drops fields the viewer may not see, and dispatches `tap_item_view`
+   to every plugin that exports it. Each plugin's output is collected.
+2. **Draw.** `ThemeEngine::render_plugin_output` takes one plugin's output. A
+   JSON object with a `#type` is parsed as a render element and drawn through
+   `RenderTreeConsumer`. Anything else is returned as the plugin gave it. A tree
+   that fails to render is logged and left out.
+3. **Sanitize, while drawing.** The consumer treats everything a plugin put in
+   the tree as untrusted:
+   - `#value` goes through the text format named by `#format`
+     (`FilterPipeline::for_format`). With no `#format` it is plain text, so
+     HTML is escaped. `filtered_html` keeps an allowlist of tags. `full_html`
+     is cleaned by a permissive fixed allowlist and is never passed through
+     raw. A format name the site does not know falls back to plain text.
+   - `#tag` is clamped to a list of safe tags, and anything else becomes
+     `span`.
+   - Attribute names are checked, `href` and `src` values are checked against
+     allowed URL schemes, and class values are escaped.
+4. **Render.** Children are sorted by `#weight` (equal weights keep key order)
+   and drawn first. The element's own HTML comes from the Tera template
+   `elements/{#type}.html` when one exists. Otherwise the consumer draws it
+   inline: `container` as a `div`, or a `section` when it has a heading child;
+   `markup` as its clamped tag; any other type as `article` (types that start
+   with `item`), `nav`, `section` or `div`, with an `element--{type}` class.
 
-We use Tera (a Jinja2-style Rust template engine) with a layered resolution strategy:
+The kernel then puts the output in the item template as described under
+"Plugin Output on the Item Template" below. No tap alters the tree between
+steps 1 and 2. A plugin that wants to change another plugin's output does it by
+its own output, not by rewriting the other's tree.
 
-```rust
-pub struct ThemeEngine {
-    tera: tera::Tera,
-    suggestion_cache: DashMap<String, String>,
-}
+### Template resolution
 
-impl ThemeEngine {
-    pub fn resolve_template(
-        &self, suggestions: &[String],
-    ) -> String {
-        for suggestion in suggestions {
-            if self.tera.get_template(suggestion).is_ok() {
-                return suggestion.clone();
-            }
-        }
-        suggestions.last().unwrap().clone()
-    }
+The kernel uses Tera. `ThemeEngine` (`crates/kernel/src/theme/engine.rs`) holds
+the compiled templates for the active theme laid over the stock templates in
+`templates/`, which `TEMPLATES_DIR` can extend as a search path. A theme's own
+`templates/` directory overrides stock files of the same name; see
+[themes.md](themes.md).
 
-    pub fn render_item(
-        &self, item: &Item,
-        context: &mut tera::Context,
-    ) -> Result<String, ThemeError> {
-        let suggestions = vec![
-            format!("item--{}--{}.html",
-                    item.r#type, item.id),
-            format!("item--{}.html", item.r#type),
-            "item.html".to_string(),
-        ];
-        let template =
-            self.resolve_template(&suggestions);
-        self.tera.render(&template, context)
-            .map_err(ThemeError::from)
-    }
-}
-```
+A page or an item asks for a list of template names, most specific first, and
+`resolve_template` returns the first one that exists. The answer is cached per
+theme in a concurrent map. A miss is not cached, so a template added during
+development is found.
 
-### Preprocess Taps
+| Kind | Suggestions, most specific first |
+|---|---|
+| Item | `elements/item--{type}--{id}`, `elements/item--{type}`, `elements/item` |
+| Page | `page--{path}` with `/` written as `--`, then `page--admin` for an `/admin` path, then `page` |
+| Tile | `elements/tile--{type}--{machine_name}`, `elements/tile--{type}` |
 
-Plugins can implement `tap_preprocess_item`. This tap receives the context variables (title, content, etc.) and returns a JSON object of additional template variables. It cannot mutate the HTML directly, only the variables passed to the template.
+A form is drawn from `form/{element type}.html`, or from `admin/form/` for a
+form whose action is under `/admin`.
 
-### Render Elements for Small Fragments
+### Template directory
 
-For small reusable output fragments (pagers, tables, status messages), we use Tera macros and a render element system. Each type has a default Tera macro. Themes override by providing their own macro with the same name.
+| Path under `templates/` | What it holds |
+|---|---|
+| `base.html`, `page.html`, `page--admin.html`, `page--front.html` | The page layouts. |
+| `elements/` | Render element templates, the item templates, tiles, comments. |
+| `gather/` | Gather query and row templates, and the pager. |
+| `form/`, `admin/form/` | One template per form element type, for public and admin forms. |
+| `macros/` | Shared Tera macros (`elements.html`, `menu.html`, `pager.html`). |
+| `admin/` | Admin screens. |
+| `pb/` | Page builder components. |
+| `email/` | Mail templates. |
+| `error.html`, `error--404.html`, `maintenance.html`, `search.html` | Single purpose pages. |
 
-### Template Directory Structure
+A text filter is also available inside templates: `{{ value | text_format(format="filtered_html") }}`
+runs a value through the same pipeline a `#format` does, and its result is
+already sanitized, so it needs no `| safe`.
 
-```
-templates/
-  base.html
-  page.html
-  item.html
-  item--article.html
-  views/
-    gather-view.html
-    gather-view--frontpage.html
-    gather-row.html
-  macros/
-    elements.html
-  themes/
-    mytheme/
-      page.html
-      macros/
-        elements.html
-```
+---
+
+## The Render Context
+
+Every template receives variables the kernel builds for it. This part lists them, grouped by what they describe.
 
 ### Language in the Render Context
 
@@ -125,8 +143,8 @@ keep a reader inside it. Six variables, and one rule about who owns two of them.
 `active_language` and `text_direction` belong to the **route**, which is the only
 thing that knows the language the response was actually negotiated in.
 `inject_site_context` supplies the site default only when the context does not
-already carry one. Inserting them unconditionally used to mean the order of two
-lines decided whether a translated page announced itself correctly.
+already carry one. Inserting them unconditionally would let the order of two
+lines decide whether a translated page announced itself correctly.
 
 **A route sets them before calling `inject_site_context`.** The fallback rule
 makes the *value* order-independent, which is not the same as making the *call*
@@ -187,8 +205,8 @@ loaded with the permissions, so `viewer` costs no query on a warm cache. The ite
 route builds it from the viewer it already loaded, so one request loads its
 viewer once.
 
-`user_authenticated`, `user_can_access_admin` and `csrf_token` are still there,
-unchanged, beside one more page template key:
+`user_authenticated`, `user_can_access_admin` and `csrf_token` sit
+beside `viewer`, with one more page template key:
 
 | Key | What it holds |
 |---|---|
@@ -220,7 +238,7 @@ print it:
 | Key | What it holds |
 |---|---|
 | `author.name` | The name shown for the author: their display name when they set one, else their account name (`users.name`). A deleted account's content is reattributed to the kernel's anonymous sentinel account, which has its own row and its own name; an id matching no user row at all gets the kernel's anonymous display name. Never empty. |
-| `author.url` | `/user/{id}`, present only when this viewer holds `access user profiles`. Absent — not an empty string — otherwise, and always absent for the anonymous sentinel: there is no profile to send a visitor to. |
+| `author.url` | `/user/{id}`, present only when this viewer holds `access user profiles`. Absent (not an empty string) otherwise, and always absent for the anonymous sentinel: there is no profile to send a visitor to. |
 
 ```jinja
 {% if author %}
@@ -245,7 +263,7 @@ always the one name to show a reader, never both.
 Every item row a gather returns, and every row `templates/search.html` lists,
 carries `url`: its URL alias when it has one, `/item/{id}` otherwise, already
 prefixed for the page's language. Both are resolved by the same helper,
-[`UrlAlias::canonical_urls_for_ids`], once for the whole page of rows or
+`UrlAlias::canonical_urls_for_ids`, once for the whole page of rows or
 results, never one lookup per row. A theme must link `row.url` or
 `result.url` and never build `/item/{id}` itself: that address works, but it
 throws away the friendly one the site actually wants shown, and it leaves the
@@ -256,7 +274,7 @@ a theme that needs it for something other than the link.
 
 An item row a gather returns carries `files` when one of its `File` fields
 names a file it may show, shaped like the item page's `referenced_files`:
-`{field_name: [{id, url, filename, mime, alt}]}`, so a teaser list prints an
+`{field_name: [{id, url, filename, mime, size, alt}]}`, so a teaser list prints an
 image and its alternative text with nothing but a template. The whole page
 of rows costs one query, however many rows and files it holds. A file is
 given to a row only when that row's item references it, and to an
@@ -304,8 +322,7 @@ last and marks the last `aria-current="page"`.
 An item template gets two strings of rendered HTML:
 
 - `children`: the generic field dump, followed by every plugin's `tap_item_view`
-  output. Unchanged; a template that prints only `children` prints what it always
-  did.
+  output. A template that prints only `children` prints the whole page body.
 - `plugin_output`: the plugin output alone, the same string `children` ends with.
 
 A theme that lays out its own fields prints `plugin_output` and not `children`,
@@ -315,6 +332,13 @@ sanitized, so both are printed with `| safe` and a `{# SAFE: ... #}` comment.
 
 A text field's format, stored beside it as `<name>_format`, is part of that field
 and is not printed as a field of its own when the type declares `<name>` as text.
+
+A `File` field is printed in `children` as the files it holds, never as the
+stored file id: an `image/*` file as `<img loading="lazy">` with the file's
+alternative text, or the item's title when the file has none, and any other
+file as a link to its `/files/{path}` address named by its filename, with its
+size. The files come from the same lookup as `referenced_files`, so a file the
+viewer may not be served, or an id naming no file, is left out of both.
 
 ### The Comment Thread in the Render Context
 
@@ -329,7 +353,7 @@ comment through `comment_for_page`. Each comment in `comments` (and the single
 | `comment.depth` | Thread depth, for indentation; absent on the single-comment pages. |
 | `comment.created` | Unix timestamp. |
 | `comment.author_name` | The name shown for the author: their display name when they set one, else their account name, or absent for one the kernel could not look up. |
-| `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe` — the one field here that is the exception `body_html` already is for the opposite reason. |
+| `comment.subject` | The comment's optional plain text subject, or absent when it has none. It is user input and is never passed through a text format, so it is printed with autoescape on (`{{ comment.subject }}`), never `| safe`. It is the one field here that is printed escaped, where `body_html` is printed with `| safe` for the opposite reason. |
 | `comment.body_html` | The body, already rendered and sanitized by its text format. Printed with `| safe`. |
 | `comment.can_edit` / `comment.can_delete` | Whether an Edit/Delete link should be shown; absent on the single-comment pages. |
 
@@ -346,7 +370,7 @@ Every config menu reaches templates, by name, as a tree:
 | `menus_by_name` | Menu name to the menu's links as a tree. Each link is `{title, path, active, children}`, weight ordered, filtered for the viewer, localized. Every menu the stage has is present, empty when the viewer may follow none of its links. |
 | `menus_by_parent` | Parent path to the plugin entries registered under it that this viewer may see, as trees of the same shape. `menus_by_parent["/user"]` is the account menu. |
 | `menus_tree` | The plugin root entries as a tree of the same shape. |
-| `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Unchanged: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat. |
+| `main_menu`, `footer_menu`, `main_menu_owned`, `menus` | Also present: the `main` and `footer` menus flat, whether a `main` menu exists, and the plugin root entries flat. |
 
 **One active rule.** `active` is computed in Rust (`menu::navigation::is_active`):
 the requested path is the link path, or starts with the link path followed by
@@ -369,8 +393,8 @@ has.
 **Tile visibility** (`Tile::is_visible`) combines `paths`/`paths_exclude`,
 `roles` and `audience` rules in a tile's `visibility` JSON; a tile with none of
 these, or `{}`, is visible to everyone. `audience` (`"anonymous"` or
-`"authenticated"`) is the login-tile case — shown only to a signed-out visitor,
-or only to a signed-in one — decided from the viewer's actual signed-in state,
+`"authenticated"`) is the login tile case: shown only to a signed-out visitor,
+or only to a signed-in one, decided from the viewer's actual signed-in state,
 not from `user_roles`: every viewer, signed in or not, can carry the
 `anonymous user` role there (`routes::helpers::inject_site_context` seeds it
 unconditionally, then adds `authenticated user` and `administrator` as they
@@ -380,7 +404,7 @@ exposes `audience` as a "Show to" field, merged into the tile's stored
 import`, which the form has no control for) survives an edit.
 
 `item_types` (`["article", "recipe"]`) shows a tile only on a page showing an
-item of one of those types (B186). A page showing no item never matches, and an empty list is no rule. The
+item of one of those types. A page showing no item never matches, and an empty list is no rule. The
 tile form exposes it as "Content types", a comma-separated list of machine
 names.
 
@@ -401,7 +425,7 @@ for page 1 with `items` rows. It is not the full gather page. A tile has no
 pager, no exposed filters and no URL arguments; a gather that needs them is
 better linked than placed.
 
-**The item in view** (B186). On an item page the tile also knows which item
+**The item in view**. On an item page the tile also knows which item
 the page shows, so a filter can name it. `"value": "current_item"` is that
 item's id, and `"value": "current_item.fields.tags"` (or
 `{"current_item_field": "tags"}`) is the value of its `tags` field. A list
@@ -433,7 +457,7 @@ the config is invalid or the query fails, with a warning naming the tile.
 
 ### Search Form Tile
 
-**A search form tile** (`tile_type: search_form`, B343) is the site's own
+**A search form tile** (`tile_type: search_form`) is the site's own
 search box, built through the forms pipeline the same way the search page's
 own box is (`routes::search::search_form`, `admin_form::render_as`): a GET
 form that carries no CSRF token and saves nothing, so it needs no stored HTML
@@ -462,10 +486,10 @@ a link.
 
 | Variable | Shape | Filled from |
 |---|---|---|
-| `item` | the item: `id`, `title`, `type`, `fields`, `status`, `created`, … | the row |
+| `item` | the item: `id`, `title`, `type`, `fields`, `status`, `created`, and the rest | the row |
 | `children` | the rendered field HTML and plugin render output | the field pipeline |
 | `referenced_items` | `{field_name: [{id, title, type}]}` | `RecordReference` fields: the items the viewer may view |
-| `referenced_files` | `{field_name: [{id, url, filename, mime, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
+| `referenced_files` | `{field_name: [{id, url, filename, mime, size, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
 | `referenced_tags` | `{field_name: [{id, label, slug, url, ancestors: [{id, label, slug, url}]}]}` | `CategoryReference` fields: the tags, each with its ancestors root first |
 | `reverse_references` | `{type_name: [{id, title}]}` | items whose `RecordReference` fields point at this one |
 
@@ -517,7 +541,7 @@ language gets:
 
 - its path prefixed with `/{lang}`, so the click stays in the language; and
 - its title replaced by the translated item's title **when the link's title is the
-  target's default-language title** — the common case of a menu label mirroring a
+  target's default-language title**, the common case of a menu label mirroring a
   page title. A label somebody wrote by hand is theirs, and is left alone.
 
 A link whose target has no translation is untouched, address and label both. A
@@ -525,7 +549,7 @@ translated label on an untranslated page is a promise the click breaks, and a
 prefixed address for a page that does not exist in that language is a 404 offered
 as navigation.
 
-### The Menu Cache (B62)
+### The Menu Cache
 
 Menus render on every page, so they are cached. On a miss, one query reads every
 `menu_link` row of the stage, one resolves every link path's alias source, and
@@ -542,155 +566,119 @@ save and delete, item update and delete (a label mirrors its target's title),
 and stage publish. `trovato config import` runs as its own process, so a running
 server sees an import when the TTL runs out.
 
-### What This Doesn't Cover
-
-The theme layer is deliberately simple. Omitted: render arrays with `#weight` ordering (elements are sorted by `#weight` in the Render Tree, but the ordering algorithm is not specified), theme registry caching (Tera compiles at load time), theme inheritance chains (use Tera's `extends` directly), CSS/JS aggregation.
 
 ---
 
-## 10. The Form API
+## The Form API
 
-A form built with the Form API is defined as a `Form` struct whose elements are a map of names to `FormElement` values, which can themselves hold child elements, and the Form API handles rendering, validation, submission, CSRF protection, and multi-step state. Not every form goes through it: a few are still written as HTML, such as the chat tile's message form (`chat_widget` in `crates/kernel/src/services/tile.rs`), and a plugin may return its own HTML.
+A form is a `Form` (`crates/kernel/src/form/types.rs`): an id, a unique build
+id, an action, a method, a map of named `FormElement` values, and a CSRF token.
+An element can hold child elements, so fieldsets and containers nest. The
+Form API handles building, plugin alteration, validation, CSRF protection,
+rendering and AJAX. Not every form goes through it: a few are still plain HTML,
+such as the chat tile's message form (`chat_widget` in
+`crates/kernel/src/services/tile.rs`), and a plugin served form is described
+through the plugin's response and built by the kernel.
 
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Form {
-    pub form_id: String,
-    pub action: String,
-    pub method: String,
-    pub elements: BTreeMap<String, FormElement>,
-    pub token: String,
-}
+### Elements
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FormElement {
-    pub element_type: ElementType,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    pub default_value: Option<serde_json::Value>,
-    pub required: bool,
-    pub weight: i32,
-    pub children: BTreeMap<String, FormElement>,
-}
+`FormElement` carries a type, a title, a description, a default value, a
+`required` flag, a weight, extra attributes, children and a disabled flag.
+`ElementType` has these variants: `Textfield`, `Textarea`, `Select`,
+`Checkbox`, `Checkboxes`, `Radio`, `Hidden`, `Password`, `File`, `Submit`,
+`Fieldset`, `Markup`, `Container` (an AJAX target), `Input` (a number, email or
+date input) and `Widget`. A widget is a scripted control, such as the block
+editor, compound sections, file upload, record reference or page builder,
+drawn by `form/widget--{name}.html` with the asset library it needs.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ElementType {
-    Textfield { max_length: Option<usize> },
-    Textarea { rows: u32 },
-    Select { options: Vec<(String, String)>, multiple: bool },
-    Checkbox,
-    Checkboxes { options: Vec<(String, String)> },
-    Radio { options: Vec<(String, String)> },
-    Hidden, Password, File,
-    Submit { value: String },
-    Fieldset { collapsible: bool, collapsed: bool },
-    Markup { value: String },
-}
-```
+### Building a form
 
-### Form State Cache
+`FormService::build` finishes a form:
 
-To support multi-step forms and AJAX (e.g., "Add another item") without keeping state in the stateless WASM plugin, we store form state in Postgres.
+1. A POST form gets a fresh CSRF token. A GET form, such as a search box or a
+   listing filter, gets no token and saves nothing.
+2. `tap_form_alter` runs once for each plugin that exports it, in weight order.
+   Each plugin receives the previous plugin's output, so two plugins altering
+   one form compose. An empty or unparsable answer leaves the form as it was.
+   A plugin cannot change the form's id, build id, token, method or associated
+   inputs.
+3. The form's rendered input list is taken after alteration and stored on the
+   server with the form state. The submission builder writes those inputs and
+   no others, so a posted request cannot widen what is saved.
 
-```sql
-CREATE TABLE form_state_cache (
-    form_build_id VARCHAR(64) PRIMARY KEY,
-    state JSONB NOT NULL,
-    updated BIGINT NOT NULL
-);
-```
+Forms pass between kernel and plugin as full JSON, which is the one place the
+plugin interface sends a whole structure. Form alteration restructures nested
+objects, which handle based access cannot express, and forms are built far less
+often than items are viewed.
 
-### Form Processing Pipeline
+### Form state
 
-> **Note:** The form processing pipeline passes forms as full JSON to plugins (`tap_form_alter`, `tap_form_validate`, `tap_form_submit`). This is an intentional use of **Mode 2 (Full Serialization)** — form structures are complex nested objects that plugins routinely need to restructure (add fields, reorder elements, inject validation). Handle-based access is not practical for form alter taps. This is acceptable because form builds are infrequent compared to item views.
+The state of a built form is a `FormState`: the ids, current values, step,
+extra data (such as how many values a multi value field shows), the user the
+form was built for, the item or type an item form belongs to, and the rendered
+input list. It is stored as JSON in `form_state_cache`:
 
-```rust
-pub async fn process_form_submission(
-    state: &mut AppState, form_id: &str,
-    submitted_values: &HashMap<String, String>,
-    session: &Session,
-) -> Result<FormResult, FormError> {
-    // 1. CSRF check
-    let token = submitted_values.get("form_token")
-        .ok_or(FormError::MissingToken)?;
-    if !verify_csrf_token(session, token) {
-        return Err(FormError::InvalidToken);
-    }
+| Column | Type |
+|---|---|
+| `form_build_id` | `VARCHAR(64)`, primary key |
+| `form_id` | `VARCHAR(128)` |
+| `state` | `JSONB` |
+| `created`, `updated` | `BIGINT` unix times |
 
-    // 2. Rebuild the form definition
-    let form = build_form(state, form_id).await?;
+State is held in the database because the plugins that alter and validate a
+form keep no state between calls, and an AJAX request must find the form as it
+was built. `recall` returns state only to the user it was built for. A cron task
+deletes entries not updated for six hours.
 
-    // 3. tap_form_alter
-    let form_json = serde_json::to_string(&form)?;
-    let mut altered_form = form;
-    for result in state.plugin_registry
-        .invoke_all("tap_form_alter", &form_json)
-    {
-        if let Ok(modified) = result {
-            altered_form = serde_json::from_str(&modified)?;
-        }
-    }
+### Submission
 
-    // 4. Validate
-    let mut errors: Vec<FormError> = Vec::new();
-    for (name, element) in &altered_form.elements {
-        if element.required {
-            let value = submitted_values.get(name)
-                .map(|s| s.as_str()).unwrap_or("");
-            if value.is_empty() {
-                errors.push(FormError::FieldRequired(name.clone()));
-            }
-        }
-    }
+`FormService::process` checks a post:
 
-    if errors.is_empty() {
-        let payload = serde_json::json!({
-            "form_id": form_id,
-            "values": submitted_values
-        });
-        for result in state.plugin_registry.invoke_all(
-            "tap_form_validate",
-            &serde_json::to_string(&payload)?,
-        ) {
-            if let Ok(r) = result {
-                let parsed: serde_json::Value = serde_json::from_str(&r)?;
-                if let Some(errs) = parsed.get("errors").and_then(|e| e.as_array()) {
-                    for err in errs {
-                        if let Some(msg) = err.as_str() {
-                            errors.push(FormError::ValidationError(msg.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-    }
+1. The CSRF token must verify. Tokens are single use, tied to the session and
+   valid for an hour.
+2. The saved state must exist for this user. If it does not, the form is
+   reported as expired.
+3. The caller's own validation runs, which for an item form is the submission
+   builder. Then `tap_form_validate` runs for every plugin. All errors are
+   collected, each either for the whole form or for one field.
+4. If nothing failed, the caller saves. Only after the save does the caller
+   call `FormService::submitted`, which dispatches `tap_form_submit`. A plugin
+   therefore never hears of a submission the save refused.
 
-    if !errors.is_empty() {
-        return Err(FormError::Multiple(errors));
-    }
+### The AJAX flow
 
-    // 5. Submit
-    let payload = serde_json::json!({
-        "form_id": form_id,
-        "values": submitted_values
-    });
-    state.plugin_registry.invoke_all(
-        "tap_form_submit",
-        &serde_json::to_string(&payload)?,
-    );
+`POST /system/ajax` takes a JSON request with the form build id, a trigger and
+the current values.
 
-    Ok(FormResult::Redirect("/".to_string()))
-}
-```
+1. The request must carry the form's AJAX token in `X-CSRF-Token`. That token
+   is separate from the form's own, because tokens are single use and an AJAX
+   call must not spend the one the form submits with. Each response returns the
+   next token in the same header.
+2. The kernel recalls the form state, checks that the user may still open the
+   form (edit access to the item, or the type's create permission), and answers
+   403 otherwise.
+3. A trigger named `add_{field}` builds the next value of a multi value field
+   that the form rendered as editable. Any other trigger goes to
+   `tap_form_ajax`, with database access, so a plugin can read its tables.
+4. The state is saved again and the response is a list of commands, in
+   `AjaxCommand`: replace, append, prepend or remove an element, set or remove
+   a class or attribute, update values, focus, alert, redirect, or invoke a
+   named client callback.
 
-### The AJAX Flow
+### Rendering
 
-1. User clicks "Add Item".
-2. JS sends POST to `/system/ajax`.
-3. Kernel loads form state from DB using `form_build_id`.
-4. Kernel invokes `tap_form_alter` (WASM) to modify the form structure.
-5. Kernel renders only the changed element via the Render Tree.
-6. Returns HTML fragment to client.
+`ThemeEngine::render_form_with_errors` draws a form through the element
+templates. A field level error reaches the element's template as `field_error`,
+so a template can set `aria-describedby` and `aria-invalid`. A form whose
+action is under `/admin` renders through `admin/form/*.html`, which use the
+same macros as the hand written admin forms so the two cannot differ.
 
 ---
 
+## Not Built Yet
+
+The tap contract also declares `tap_theme` and `tap_preprocess_item`, which
+would let a plugin add template variables. The kernel does not dispatch either
+one. ROADMAP.md records them in its plugin served routes entry, and
+KNOWN-ISSUES.md gives the reason. Today a plugin adds to a page through its
+`tap_item_view` output, through tiles, or through a gather.

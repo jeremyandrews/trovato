@@ -65,8 +65,12 @@ pub async fn track_session(
         return next.run(req).await;
     }
 
-    // A probe that carries a cookie must not cost a session load from Redis.
-    if crate::routes::health::is_probe(req.method(), req.uri().path()) {
+    // A probe that carries a cookie must not cost a session load from Redis,
+    // nor a stylesheet (`/_theme/`, themes part (c)), whose response must
+    // never set a cookie.
+    if crate::routes::health::is_probe(req.method(), req.uri().path())
+        || req.uri().path().starts_with("/_theme/")
+    {
         return next.run(req).await;
     }
 

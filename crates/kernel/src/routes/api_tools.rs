@@ -113,6 +113,11 @@ async fn call_tool(
         _ => Mode::Execute,
     };
     match crate::tools::invoke(&state, &principal, Channel::Api, &name, input, mode).await {
+        // A write this caller may not run itself: stored, to be applied by a
+        // person at the receipt's `review_url`.
+        Ok(invoked @ crate::tools::Invoked::Proposal(_)) => {
+            Ok((StatusCode::ACCEPTED, Json(invoked.into_value())).into_response())
+        }
         Ok(invoked) => Ok(Json(invoked.into_value()).into_response()),
         // A conflict that says how to try again answers with it (a stale
         // stage review carries the fresh review).

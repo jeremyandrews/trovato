@@ -114,6 +114,8 @@ pub const PER_BLOG_TABLES: &[&str] = &[
     "menu_link",
     "tile",
     "file_managed",
+    "file_reference",
+    "redirect",
 ];
 
 /// Network tables that record every blog's activity but carry no
@@ -142,6 +144,13 @@ pub fn sql_filter(column: &str) -> String {
         Some(tenant) => format!(" AND {column} = '{tenant}'::uuid"),
         None => String::new(),
     }
+}
+
+/// `sql` with [`sql_filter`] on its `tenant_id` column where the marker
+/// `/*TENANT*/` stands: an `AND tenant_id = ...` in a scope, nothing outside
+/// one. The per blog models write their statements with the marker.
+pub fn scoped_sql(sql: &str) -> String {
+    sql.replace("/*TENANT*/", &sql_filter("tenant_id"))
 }
 
 /// The tags the current request's blog sees, as an `AND` condition on

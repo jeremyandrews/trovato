@@ -93,9 +93,9 @@ pub struct StageReview {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemChange {
-    /// Live has no copy of it.
+    /// Live does not have it yet: an item created on the stage.
     New,
-    /// It replaces a Live copy.
+    /// Its pending revision replaces Live's current revision of it.
     Changed,
     /// The stage deletes it.
     Deleted,
@@ -130,7 +130,8 @@ pub struct ReviewItem {
     /// Who staged it: the author of its current revision, or who recorded
     /// the deletion.
     pub staged_by: Option<String>,
-    /// When: the staged copy's creation, or the deletion's record.
+    /// When: the staged item's creation, the pending revision's, or the
+    /// deletion's record.
     pub staged_at: Option<i64>,
     /// The Live item it replaces or deletes.
     pub live_item_id: Option<Uuid>,
@@ -218,8 +219,6 @@ pub enum ConflictCode {
     LiveModified,
     /// It points at something that will not be on Live.
     MissingTarget,
-    /// A staged copy of a Live item, which no publish moves (B441).
-    StagedCopy,
 }
 
 /// One conflict, in words.
@@ -364,10 +363,10 @@ pub struct PublishedItem {
     pub title: String,
     /// New, changed or deleted.
     pub change: ItemChange,
-    /// Live's current revision of the item before: the replaced Live copy's,
-    /// or the deleted item's. `None` for a new item.
+    /// Live's current revision of the item before: the one the pending
+    /// revision replaced, or the deleted item's. `None` for a new item.
     pub live_revision_before: Option<Uuid>,
-    /// After: the published copy's. `None` for a deletion.
+    /// After: the published revision. `None` for a deletion.
     pub live_revision_after: Option<Uuid>,
 }
 
@@ -886,7 +885,6 @@ struct Lookup<'a> {
     /// Items the stage records a deletion of.
     deleted: BTreeSet<Uuid>,
     live: HashMap<Uuid, &'a LiveItem>,
-    live_by_group: HashMap<Uuid, Vec<&'a LiveItem>>,
     live_aliases_by_item: HashMap<Uuid, Vec<&'a LiveAlias>>,
     live_links_by_path: HashMap<&'a str, Vec<&'a LiveMenuLink>>,
 }
@@ -905,13 +903,9 @@ impl<'a> Lookup<'a> {
                 })
                 .collect(),
             live: snapshot.live.items.iter().map(|l| (l.id, l)).collect(),
-            live_by_group: HashMap::new(),
             live_aliases_by_item: HashMap::new(),
             live_links_by_path: HashMap::new(),
         };
-        for l in &snapshot.live.items {
-            lookup.live_by_group.entry(l.group).or_default().push(l);
-        }
         for a in &snapshot.live.aliases {
             if let Some(item) = item_of_path(&a.source) {
                 lookup.live_aliases_by_item.entry(item).or_default().push(a);
@@ -925,17 +919,6 @@ impl<'a> Lookup<'a> {
                 .push(l);
         }
         lookup
-    }
-
-    /// The Live copy of a staged item of `group`: the newest Live row of the
-    /// group that is not the item itself.
-    fn live_copy(&self, group: Uuid, own: Uuid) -> Option<&'a LiveItem> {
-        self.live_by_group
-            .get(&group)?
-            .iter()
-            .copied()
-            .filter(|l| l.id != own)
-            .max_by_key(|l| (l.changed, l.id))
     }
 }
 
@@ -971,7 +954,6 @@ pub fn build_review(
     let steps = Steps::of(plan);
     let lookup = Lookup::of(snapshot);
     let cancelled = matches!(plan, PublishPlan::Cancelled { .. });
-    let live_copy = |group: Uuid, own: Uuid| lookup.live_copy(group, own);
     let item_detail = |id: Uuid| details.items.get(&id).cloned().unwrap_or_default();
     let outcome = |publishes: bool, removed: bool| {
         if publishes {
@@ -986,21 +968,16 @@ pub fn build_review(
     // Items.
     let mut items: Vec<ReviewItem> = Vec::new();
     for s in &snapshot.items {
-        let live = live_copy(s.group, s.id);
         let own = item_detail(s.id);
         items.push(ReviewItem {
             key: format!("{ITEM}:{}", s.id),
             id: s.id,
-            change: if live.is_some() {
-                ItemChange::Changed
-            } else {
-                ItemChange::New
-            },
+            change: ItemChange::New,
             title: s.title.clone(),
             staged_by: own.author,
             staged_at: Some(s.staged_at),
-            live_item_id: live.map(|l| l.id),
-            live_revision_id: live.and_then(|l| item_detail(l.id).revision),
+            live_item_id: None,
+            live_revision_id: None,
             outcome: outcome(steps.has(&PublishStep::MoveItem { id: s.id }), false),
         });
     }
@@ -1343,11 +1320,9 @@ fn describe_conflict(
                     ),
                 ),
                 ITEM if staged_item.is_some() => (
+                    format!("Skip keeps {quoted} on this stage."),
                     format!(
-                        "Skip leaves {quoted} on Live as it is and keeps this copy on this stage."
-                    ),
-                    format!(
-                        "Overwrite publishes this copy; {other} also has a copy, and if it publishes later, its copy replaces this one."
+                        "Overwrite publishes {quoted}; {other} also changes it, and if it publishes later, its change replaces this one."
                     ),
                 ),
                 ITEM => (
@@ -1378,13 +1353,8 @@ fn describe_conflict(
             conflict.code = ConflictCode::LiveModified;
             conflict.staged_at = Some(*staged_at);
             conflict.live_changed_at = Some(*live_changed);
-            // The Live item that changed: the staged copy's Live copy, or
-            // the deleted item itself.
-            let live = match staged_item {
-                Some(s) => lookup.live_copy(s.group, s.id).map(|l| l.id),
-                None => item_id,
-            };
-            conflict.live_changed_by = live
+            // The Live item that changed: the revised or deleted item itself.
+            conflict.live_changed_by = item_id
                 .and_then(|id| details.items.get(&id))
                 .and_then(|d| d.author.clone());
             let when = spoken_date(*live_changed, now);
@@ -1399,12 +1369,6 @@ fn describe_conflict(
                     ),
                     format!("Overwrite replaces {edit}."),
                 ),
-                ITEM if staged_item.is_some() => (
-                    format!(
-                        "Skip keeps the Live version of {quoted} and leaves the staged copy on this stage."
-                    ),
-                    format!("Overwrite replaces {edit}."),
-                ),
                 ITEM => (
                     format!("Skip keeps {quoted} on Live and the deletion on this stage."),
                     format!("Overwrite deletes {quoted}, losing {edit}."),
@@ -1414,16 +1378,6 @@ fn describe_conflict(
                     format!("Overwrite replaces the Live change made on {when}."),
                 ),
             };
-        }
-        ConflictType::StagedCopy { live_item } => {
-            conflict.code = ConflictCode::StagedCopy;
-            conflict.target = Some(format!("/item/{live_item}"));
-            conflict.skip_keeps = format!(
-                "It stays on this stage either way: {quoted} is a copy of item {live_item}, and a change to an item is a revision of it now."
-            );
-            conflict.overwrite_loses = format!(
-                "Overwrite cannot publish it either: Live would hold two rows of item {live_item}. The B441 migration turns a copy of a Live item into a pending revision."
-            );
         }
         ConflictType::MissingTarget { target } => {
             conflict.code = ConflictCode::MissingTarget;
@@ -1607,16 +1561,11 @@ pub fn published_items(
                 let Some(s) = lookup.staged.get(id) else {
                     continue;
                 };
-                let live = lookup.live_copy(s.group, s.id);
                 out.push(PublishedItem {
                     item_id: *id,
                     title: s.title.clone(),
-                    change: if live.is_some() {
-                        ItemChange::Changed
-                    } else {
-                        ItemChange::New
-                    },
-                    live_revision_before: live.and_then(|l| current_revision(l.id)),
+                    change: ItemChange::New,
+                    live_revision_before: None,
                     live_revision_after: current_revision(*id),
                 });
             }
@@ -1765,7 +1714,6 @@ pub fn render_text(review: &StageReview) -> String {
                 ConflictCode::CrossStage => "cross_stage",
                 ConflictCode::LiveModified => "live_modified",
                 ConflictCode::MissingTarget => "missing_target",
-                ConflictCode::StagedCopy => "staged_copy",
             };
             let choice = match c.choice {
                 Some(Resolution::Skip) => "skip",

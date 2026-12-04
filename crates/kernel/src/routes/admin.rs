@@ -1772,6 +1772,7 @@ pub fn router() -> Router<AppState> {
         .merge(super::admin_search_report::router())
         // The cron report and the site log (B107)
         .merge(super::admin_reports::router())
+        .merge(super::admin_proposals::router())
         .merge(super::admin_timers::router())
         .merge(super::admin_who_can::router())
         .merge(super::admin_mail::router())

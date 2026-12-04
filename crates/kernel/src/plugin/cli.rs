@@ -14,8 +14,9 @@ use super::status;
 
 /// Scaffold a new plugin directory under `{workspace_root}/plugins/{name}/`.
 ///
-/// Creates `Cargo.toml`, `{name}.info.toml`, `src/lib.rs`, and
-/// `migrations/.gitkeep`. Also appends the new crate to the workspace
+/// Creates `Cargo.toml`, `{name}.info.toml`, `src/lib.rs`,
+/// `migrations/.gitkeep` and `AGENTS.md`, the guide a coding agent reads
+/// first (from `plugin_agents.md.tmpl`). Also appends the new crate to the workspace
 /// `Cargo.toml` members list.
 ///
 /// Must be run from the repository root (the directory containing the
@@ -204,10 +205,23 @@ pub fn tap_queue_worker(input: serde_json::Value) -> serde_json::Value {{
     // Write migrations/.gitkeep.
     write_file(&migrations_dir.join(".gitkeep"), "")?;
 
+    // Write AGENTS.md, the guide a coding agent reads first.
+    write_file(&plugin_dir.join("AGENTS.md"), &plugin_agents_md(name))?;
+
     // Append to workspace Cargo.toml members list.
     append_workspace_member(workspace_root, name)?;
 
     Ok(())
+}
+
+/// The scaffolded plugin's `AGENTS.md`: the template compiled into the
+/// binary, filled with the plugin's name and the plugin API it is made for.
+/// `agent_guide_test` checks that every name it uses exists.
+fn plugin_agents_md(name: &str) -> String {
+    let (major, minor) = super::KERNEL_API_VERSION;
+    include_str!("plugin_agents.md.tmpl")
+        .replace("{{name}}", name)
+        .replace("{{api}}", &format!("{major}.{minor}"))
 }
 
 /// Write `content` to `path`, creating the file (error if it already exists).

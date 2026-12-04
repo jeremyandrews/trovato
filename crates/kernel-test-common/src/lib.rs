@@ -17,6 +17,7 @@
 
 #![allow(dead_code)]
 
+pub mod import_fixture;
 pub mod perf;
 pub mod plugin_copy;
 pub mod search_index;
