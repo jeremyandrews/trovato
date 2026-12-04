@@ -1,120 +1,63 @@
-# Trovato: Complete Design Document (v2.1)
+# Trovato design overview
 
-**A content management system in Rust**
+Trovato is a content management system written in Rust. It keeps content in PostgreSQL as JSONB, runs every feature as a sandboxed WebAssembly plugin, and holds no state in the server process, so any number of instances can run behind a load balancer. This page is the entry point to the design records: it says what the parts are and why they are shaped as they are, and it points to the document that goes deeper.
 
-*February 2026 — Tag1 Consulting*
+The code is at https://github.com/jeremyandrews/trovato. The kernel enables and plugins implement, so a feature that only its own routes depend on is a plugin and not a kernel service.
 
----
+## The core model
 
-## What This Is
+Everything is an item. A blog post, a page and a product listing are items. Each item has an item type, and any type can carry extra fields. Gather is the query engine that lists items by filter, sort and relationship, without writing SQL. Plugins extend the system through taps, which are named points where the kernel calls into them. A site is built from item types, gathers, tiles, categories and plugins, mostly without new code.
 
-This document describes how to build Trovato, a content management system in Rust with a simple mental model, flexible content types, and composable plugins, on modern, high-performance foundations (Rust, WASM, Actor-like concurrency).
+## The stack
 
-**Version 2.1** incorporates the Pooled Instantiation Model for WASM concurrency, a strict Render Tree pipeline to prevent XSS, Stage-based content staging from day one, and a structured DB API to prevent SQL injection from untrusted plugins.
+| Layer | Technology | Role |
+|-------|-----------|------|
+| HTTP | Axum on Tokio, with Tower middleware | Routing, sessions, security headers, rate limits |
+| Database | PostgreSQL through SQLx | Items as JSONB, users, configuration, search vectors |
+| Query building | SeaQuery | Parameterized SQL for Gather and the plugin database API |
+| Cache and sessions | Redis, with moka in process | Shared cache with tag invalidation, sessions, locks, queues |
+| Plugins | Wasmtime | Sandboxed modules loaded at run time, one instance per call from a pooling allocator |
+| Templates | Tera | Renders the render tree, with theme templates layered over the kernel's |
+| Files | Local disk or S3 compatible storage | Chosen by configuration behind one storage trait |
+| Identifiers | UUIDv7 | Time ordered primary keys |
+| Observability | Gander request telemetry, Prometheus metrics, tracing | Per request spans, `/metrics`, structured logs |
 
-The target audience is a developer who knows Rust and wants to understand how each piece of Trovato fits together under the hood.
+## Design rules
 
-## The Core Model
+1. The server process holds no persistent state. Everything lives in PostgreSQL or Redis, so instances scale out without session affinity.
+2. Plugins are untrusted. They reach the kernel only through the host interfaces their manifest lists, defined in `crates/wit/kernel.wit`. The database API is structured, so a plugin never builds SQL by hand.
+3. Plugins do not return HTML strings. They return structured render elements as JSON. The kernel lets other plugins alter them, sanitizes them and renders them through Tera templates.
+4. The plugin contract (the WIT surface, `trovato-sdk`, the manifest and the error codes) changes only by addition before 1.0. See [Versioning](Versioning.md).
 
-Everything is an item. A blog post is an item. A page is an item. A product listing is an item. Each item has a type, and you can add extra fields to any type. You can query those items using Gather, a visual SQL query builder for non-developers. Plugins can tap into any part of the system through taps. You can build complex sites without writing code.
+## What the kernel does
 
-## What We're Building
+- Serves HTTP, sessions and authentication, and resolves menu routes to plugin handlers.
+- Loads plugins, checks their manifests and dispatches taps in weight order.
+- Stores items, revisions, item types, categories and users, and applies stages so a set of changes can be reviewed and published together.
+- Builds the render tree, runs the alter taps and renders pages and forms.
+- Runs cron, queues and timers for plugin work, and serves files from the chosen storage.
+- Indexes content for search, using PostgreSQL full text search and a Pagefind export.
+- Routes AI requests to configured providers under permissions and budgets.
 
-A Rust binary (the "Kernel") that:
+## Design documents
 
-- Serves HTTP via **Axum** with **Gander profiling** middleware
-- Stores content in **PostgreSQL** using a hybrid relational/JSONB schema with **UUIDv7** primary keys
-- Loads plugins as **WebAssembly (WASM)** binaries at runtime (no recompilation)
-- Isolates plugin state **per-request** (Pooled Stores) to ensure thread safety
-- Uses a **Render Tree** (JSON) pipeline to ensure alterability and security (no opaque HTML strings from plugins)
-- Supports dynamic content types with custom fields
-- Supports dynamic query building through Gather
-- Supports **Stages** (content staging) natively
-- Manages sessions via **Redis** for multi-server deployments
-- Handles file uploads with pluggable storage backends (local/S3)
-- Provides full-text search via PostgreSQL tsvector
-- Includes categories for content categorization and hierarchical term organization
+| Document | Covers |
+|----------|--------|
+| [Architecture](Architecture.md) | Components, the stack in detail, the database schema |
+| [Content model](Design-Content-Model.md) | Items, fields, revisions, stages, categories |
+| [Gather query engine](Design-Query-Engine.md) | How Gather builds and runs queries |
+| [Plugin and tap system](Design-Plugin-System.md) | Loading, the sandbox, taps, the host boundary |
+| [Plugin SDK](Design-Plugin-SDK.md) | The types, macros and host functions a plugin builds against |
+| [Render tree, forms and themes](Design-Render-Theme.md) | Render elements, the Form API, theming |
+| [Web layer](Design-Web-Layer.md) | Routing, middleware, sessions, authentication |
+| [Infrastructure](Design-Infrastructure.md) | Files, cron, caching, error handling |
+| [Search architecture](search-architecture.md) | Full text search, the Pagefind export, the index pipeline |
+| [AI integration](ai-integration.md) | Providers, budgets, the request tap, assistant features |
+| [Versioning](Versioning.md) | One version for everything, the compatibility rule |
+| [Terminology](Terminology.md) | The glossary of Trovato's words |
 
-## What We're Not Building (Yet)
+Other design records in this folder cover single topics, such as [themes](themes.md), [stage workflow](stage-workflow.md), [mail queue](mail-queue.md) and [upgrades and probes](upgrades-and-probes.md).
 
-- A visual UI for Gather configuration (we build the query engine; the UI is a later project)
-- Multilingual support
-- A migration tool from existing legacy databases (design sketched in Section 17; implementation deferred)
-- Draft/published workflow *logic* (the Stage schema supports it, but complex moderation UIs are deferred)
-- Revision moderation and approval queues
-- Search across *draft* stages (Search is Live-only for MVP)
-- CSS/JS aggregation (handle at reverse proxy or build tool level)
+## Roadmap
 
----
-
-## Architecture Overview
-
-```
-┌─────────────────────────────────────────────┐
-│                  NGINX / HAProxy            │
-│              (Load Balancer)                │
-└──────────────┬──────────────────────────────┘
-               │
-    ┌──────────▼──────────┐
-    │   Rust Binary        │  ◄── The "Kernel"
-    │   (Axum + Tokio)     │
-    │                      │
-    │  ┌────────────────┐  │
-    │  │ Profiler        │  │  ◄── Gander Middleware
-    │  └────────────────┘  │
-    │  ┌────────────────┐  │
-    │  │ Tap Dispatcher │  │  ◄── Manages Pooled WASM Stores
-    │  └────────────────┘  │
-    │  ┌────────────────┐  │
-    │  │ Render Engine   │  │  ◄── JSON Render Tree → Tera Templates
-    │  └────────────────┘  │
-    │  ┌────────────────┐  │
-    │  │ Record System   │  │  ◄── Item/User CRUD + Stages
-    │  └────────────────┘  │
-    │  ┌────────────────┐  │
-    │  │ Query Builder   │  │  ◄── Gather engine (SeaQuery)
-    │  └────────────────┘  │
-    │  ┌────────────────┐  │
-    │  │ Theme Engine    │  │  ◄── Tera templates + suggestions
-    │  └────────────────┘  │
-    │  ┌────────────────┐  │
-    │  │ Router          │  │  ◄── Static + dynamic path resolution
-    │  └────────────────┘  │
-    └──────┬─────────┬─────┘
-           │         │
-    ┌──────▼───┐ ┌───▼──────┐
-    │ Postgres │ │  Redis   │
-    │          │ │          │
-    │ - Users  │ │ - Sessions│
-    │ - Items  │ │ - Cache   │
-    │ - Config │ │ - Locks   │
-    │ - Search │ │ - Queues  │
-    └──────────┘ └──────────┘
-
-    ┌───────────────────┐
-    │  File Storage      │
-    │  (Local / S3)      │
-    └───────────────────┘
-```
-
-**Key Design Rule 1:** The Rust binary holds no persistent state. All state lives in Postgres or Redis. This means you can run multiple instances behind a load balancer without session affinity.
-
-**Key Design Rule 2:** Plugins are untrusted. They interact with the Kernel only through the WASM Interface Type (WIT) boundary.
-
-**Key Design Rule 3:** No opaque HTML strings from plugins. Plugins return structured JSON (Render Elements); the Kernel handles rendering and sanitization.
-
----
-
-## Detailed Design Documents
-
-This design is split into focused documents for easier navigation:
-
-- [Web Layer & Sessions](Design-Web-Layer.md) — HTTP routing, middleware, sessions, authentication (Sections 1-2)
-- [Plugin & Tap System](Design-Plugin-System.md) — WASM plugin loading, tap dispatch, SDK (Sections 3-4)
-- [Render Tree & Forms](Design-Render-Theme.md) — JSON render pipeline, Form API (Sections 5, 10)
-- [Content Model](Design-Content-Model.md): items, fields, stages, revisions, categories (Sections 6-8)
-- [Gather Query Engine](Design-Query-Engine.md) — Dynamic query builder (Section 9)
-- [Infrastructure](Design-Infrastructure.md) — Files, cron, search, caching, error handling (Sections 11-15)
-- [Project Meta](Design-Project-Meta.md) — Benchmarks, migration, project structure, dependencies, roadmap, decisions, gaps (Sections 16-23)
-- [Plugin SDK Spec](Design-Plugin-SDK.md) — Types, macros, host functions, WIT interface, mutation model, complete examples
-- [Terminology](Terminology.md): a glossary of Trovato's terms
+What is planned for 1.0 and after is in [ROADMAP.md](../../ROADMAP.md).
