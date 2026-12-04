@@ -91,7 +91,7 @@ async fn create_token(
         .map_or(Ok(()), |message| Err(AppError::bad_request(message)))?;
 
     let grant = grant_from(&body.scopes, &body.tools, body.apply, body.expires_in_days)
-        .map_err(AppError::bad_request)?;
+        .map_err(|e| AppError::bad_request(e.message))?;
 
     let (token_record, raw_token) =
         crate::services::api_token::create(&state, user_id, name, &grant)
@@ -125,17 +125,36 @@ async fn require_full_json(state: &AppState, session: &Session) -> Result<Uuid, 
     }
 }
 
+/// Why a grant cannot be issued, and which form field it concerns.
+struct GrantError {
+    field: &'static str,
+    message: String,
+}
+
+impl GrantError {
+    fn new(field: &'static str, message: String) -> Self {
+        Self { field, message }
+    }
+}
+
 /// The grant a create request asks for, or why it cannot be given.
+///
+/// Tool entries are kept as given, a blank one included: the grant check
+/// rejects it, so a list that names nothing valid is an error and never the
+/// unrestricted empty list.
 fn grant_from(
     scopes: &[String],
     tools: &[String],
     apply: bool,
     days: u32,
-) -> Result<crate::auth_scope::TokenGrant, String> {
+) -> Result<crate::auth_scope::TokenGrant, GrantError> {
     let mut parsed = Vec::new();
     for name in scopes {
         let scope = crate::auth_scope::Scope::parse(name.trim()).ok_or_else(|| {
-            format!("Unknown scope `{name}`: use content:read, content:write or full.")
+            GrantError::new(
+                "scope",
+                format!("Unknown scope `{name}`: use content:read, content:write or full."),
+            )
         })?;
         if !parsed.contains(&scope) {
             parsed.push(scope);
@@ -143,20 +162,19 @@ fn grant_from(
     }
     let max = u32::try_from(crate::auth_scope::MAX_TOKEN_LIFETIME_DAYS).unwrap_or(365);
     if days == 0 || days > max {
-        return Err(format!("A token expires in 1 to {max} days."));
+        return Err(GrantError::new(
+            "expires_in_days",
+            format!("A token expires in 1 to {max} days."),
+        ));
     }
     let grant = crate::auth_scope::TokenGrant {
         scopes: parsed,
-        tools: tools
-            .iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect(),
+        tools: tools.iter().map(|t| t.trim().to_string()).collect(),
         apply,
         expires_at: Utc::now() + Duration::days(i64::from(days)),
     };
     match grant.problem(Utc::now()) {
-        Some(problem) => Err(problem),
+        Some((field, message)) => Err(GrantError::new(field, message)),
         None => Ok(grant),
     }
 }
@@ -441,28 +459,23 @@ async fn create_token_form(
     let scope = posted.get("scope").unwrap_or_default().trim();
     let tools = posted.get("tools").unwrap_or_default().trim();
     let apply = posted.contains("apply") && posted.get("apply") != Some("0");
-    let tool_list: Vec<String> = tools
-        .split(',')
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .collect();
+    // Nothing typed is no allowlist; anything typed is a list whose entries
+    // must all be names, so `,` or ` , ` is an error, not "every tool".
+    let tool_list: Vec<String> = if tools.is_empty() {
+        Vec::new()
+    } else {
+        tools.split(',').map(|t| t.trim().to_string()).collect()
+    };
     let grant = match days.parse::<u32>() {
         Ok(days) => grant_from(&[scope.to_string()], &tool_list, apply, days),
-        Err(_) => Err("Expires after must be a whole number of days from 1 to 365.".to_string()),
+        Err(_) => Err(GrantError::new(
+            "expires_in_days",
+            "Expires after must be a whole number of days from 1 to 365.".to_string(),
+        )),
     };
     let grant = match grant {
         Ok(grant) => Some(grant),
-        Err(message) => {
-            let field = if message.contains("expires")
-                || message.contains("last at most")
-                || message.contains("future")
-            {
-                "expires_in_days"
-            } else if message.contains("scope") {
-                "scope"
-            } else {
-                "tools"
-            };
+        Err(GrantError { field, message }) => {
             errors.push(crate::form::ValidationError::field(field, message));
             None
         }
@@ -549,4 +562,33 @@ pub fn api() -> super::api::ApiRoutes {
             delete_token,
             doc("Revoke one of the caller's API tokens (`X-CSRF-Token`)").alias(),
         )
+}
+
+#[cfg(test)]
+// Tests are allowed to use unwrap/expect freely.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grant_error_names_its_field_whatever_the_wording() {
+        let tools = |list: &[&str]| {
+            let list: Vec<String> = list.iter().map(|s| (*s).to_string()).collect();
+            grant_from(&["content:read".to_string()], &list, false, 30)
+        };
+        // A tool name that mentions other fields stays a `tools` error.
+        let err = tools(&["scope expires"]).err().unwrap();
+        assert_eq!(err.field, "tools");
+        let err = tools(&["item_get", ""]).err().unwrap();
+        assert_eq!(err.field, "tools");
+        let err = grant_from(&["nope".to_string()], &[], false, 30)
+            .err()
+            .unwrap();
+        assert_eq!(err.field, "scope");
+        let err = grant_from(&["full".to_string()], &[], false, 400)
+            .err()
+            .unwrap();
+        assert_eq!(err.field, "expires_in_days");
+        assert!(tools(&[]).is_ok());
+    }
 }

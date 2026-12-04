@@ -412,21 +412,33 @@ pub(super) async fn rights(
         return Err(ToolError::Unauthenticated);
     };
     let grant = credential_grant_of(state, principal, user_id).await?;
-    let context = state
-        .permissions()
-        .user_context(&user)
-        .await
-        .map_err(ToolError::internal)?;
+    // A credential with a grant is read from the database, not the role cache:
+    // a role removed anywhere takes effect on this very call.
+    let permissions = state.permissions();
+    let context = if grant.is_some() {
+        permissions.user_context_fresh(&user).await
+    } else {
+        permissions.user_context(&user).await
+    }
+    .map_err(ToolError::internal)?;
     Ok((effective_rights(context, grant.as_ref()), grant))
 }
 
-/// The credential grant: a token's tool allowlist must name the tool. The
-/// scopes were applied to the permissions already (`effective_rights`).
+/// The credential grant: a token's tool allowlist must name the tool, and a
+/// tool that changes anything needs a write scope however its permission is
+/// held. The second matters because a tool's access to an item can come from a
+/// group or a plugin rather than a site permission the scope filtered, so the
+/// effect, not only the permission, is checked. The scopes were applied to the
+/// permissions already (`effective_rights`).
 fn credential_grant(tool: &Tool, grant: Option<&TokenGrant>) -> Result<(), ToolError> {
-    match grant {
-        Some(grant) if !grant.allows_tool(tool.name()) => Err(ToolError::OutOfScope),
-        _ => Ok(()),
+    let Some(grant) = grant else {
+        return Ok(());
+    };
+    let writes_allowed = grant.ceiling() >= Some(crate::auth_scope::Scope::ContentWrite);
+    if !grant.allows_tool(tool.name()) || (tool.effect() != Effect::Read && !writes_allowed) {
+        return Err(ToolError::OutOfScope);
     }
+    Ok(())
 }
 
 /// Store the call as a proposal: say what it would do, change nothing.

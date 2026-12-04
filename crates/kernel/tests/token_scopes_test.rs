@@ -331,10 +331,21 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
         let before = catalog(&app.state, &principal).await.unwrap();
         assert!(before.iter().any(|t| t.name == "item_create"));
 
+        // Warm the role cache, then remove the role underneath it without
+        // invalidating: another server removing the role leaves this one's
+        // cache stale until the cross process signal arrives, and a token
+        // call must not depend on that.
+        let record = app.state.users().find_by_id(user).await.unwrap().unwrap();
+        let warm = app.state.permissions().user_access(&record).await.unwrap();
+        assert!(warm.permissions.contains("create content"));
         Role::remove_from_user(&app.db, user, role.id)
             .await
             .unwrap();
-        app.state.permissions().invalidate_user(user);
+        let stale = app.state.permissions().user_access(&record).await.unwrap();
+        assert!(
+            stale.permissions.contains("create content"),
+            "the cache is stale, as on a server that has not heard of the change"
+        );
         let after = catalog(&app.state, &principal).await.unwrap();
         assert!(
             !after.iter().any(|t| t.name == "item_create"),
@@ -456,5 +467,171 @@ fn a_cookie_plus_a_narrow_token_acts_as_the_cookie_user() {
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
+    });
+}
+
+#[test]
+fn a_read_token_lists_and_runs_no_write_tool_whatever_grants_the_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let user = editor(app, "scope_readonly").await;
+        // `apply` on a read token changes nothing: it has no write to apply.
+        let (id, raw) = mint(
+            app,
+            user,
+            TokenGrant::new(&[Scope::ContentRead]).apply(true),
+        )
+        .await;
+        let principal = Principal::api_token(user, id);
+        let tools = catalog(&app.state, &principal).await.unwrap();
+        assert!(!tools.is_empty());
+        for tool in &tools {
+            assert_eq!(
+                tool.effect,
+                trovato_kernel::tools::Effect::Read,
+                "{} is a write in a read token's catalog",
+                tool.name
+            );
+        }
+        let (status, _) = send(
+            app,
+            "POST",
+            "/api/v1/tools/item_delete",
+            &raw,
+            Some(serde_json::json!({"id": Uuid::now_v7().to_string()})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a write tool is out of scope"
+        );
+        assert_eq!(proposal_count(app, user).await, 0);
+    });
+}
+
+#[test]
+fn a_narrow_token_cannot_use_a_full_only_permission_its_roles_grant() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = common::username("scope_ai");
+        app.create_test_user(&name, PASSWORD, &format!("{name}@example.com"))
+            .await;
+        let user = common::user_id_of(app, &name).await;
+        let role = Role::create(&app.db, &format!("scopeai-{}", Uuid::now_v7().simple()))
+            .await
+            .unwrap();
+        common::track_test_role(&app.db, role.id);
+        for p in ["access content", "use ai", "use ai chat"] {
+            Role::add_permission(&app.db, role.id, p).await.unwrap();
+        }
+        Role::assign_to_user(&app.db, user, role.id).await.unwrap();
+        app.state.permissions().invalidate_user(user);
+
+        let mut record = app.state.users().find_by_id(user).await.unwrap().unwrap();
+        let permissions = app.state.permissions();
+        assert!(
+            permissions
+                .user_has_permission(&record, "use ai")
+                .await
+                .unwrap()
+        );
+        record.credential_grant = Some(TokenGrant::new(&[Scope::ContentRead]));
+        assert!(
+            permissions
+                .user_has_permission(&record, "access content")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !permissions
+                .user_has_permission(&record, "use ai")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !permissions
+                .user_has_permission(&record, "use ai chat")
+                .await
+                .unwrap()
+        );
+    });
+}
+
+#[test]
+fn an_administrators_narrow_token_keeps_the_permissions_its_scope_grants() {
+    run_test(async {
+        let app = shared_app().await;
+        let user = admin(app, "scope_adminperm").await;
+        let (_, raw) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
+        // An administrator holds `access content` through the flag alone, so
+        // both the tool invoker and a web helper must still grant it.
+        let (status, _) = send(app, "GET", "/api/v1/tools", &raw, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut record = app.state.users().find_by_id(user).await.unwrap().unwrap();
+        record.underlying_admin = record.is_admin;
+        record.is_admin = false;
+        record.credential_grant = Some(TokenGrant::new(&[Scope::ContentWrite]));
+        let permissions = app.state.permissions();
+        assert!(
+            permissions
+                .user_has_permission(&record, "access content")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !permissions
+                .user_has_permission(&record, "administer site")
+                .await
+                .unwrap()
+        );
+        let context = trovato_kernel::routes::helpers::user_context_for(&app.state, &record).await;
+        assert!(context.can("create content"));
+        assert!(!context.can("administer site"));
+    });
+}
+
+#[test]
+fn a_narrow_token_is_refused_the_admin_content_pages_its_roles_could_open() {
+    run_test(async {
+        let app = shared_app().await;
+        let user = editor(app, "scope_modpage").await;
+        let (_, narrow) = mint(app, user, TokenGrant::new(&[Scope::ContentWrite])).await;
+        for path in ["/admin/content", "/admin/content/moderated"] {
+            let (status, _) = send(app, "GET", path, &narrow, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+    });
+}
+
+#[test]
+fn a_token_inserted_without_an_expiry_by_the_previous_release_still_expires() {
+    run_test(async {
+        let app = shared_app().await;
+        let user = editor(app, "scope_legacy").await;
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, token_hash, name, expires_at) \
+             VALUES ($1, $2, $3, 'legacy', NULL)",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(format!("legacy-{}", id.simple()))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = ApiToken::delete(&pool, id, user).await;
+        });
+        let expires: Option<chrono::DateTime<Utc>> =
+            sqlx::query_scalar("SELECT expires_at FROM api_tokens WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let expires = expires.expect("an expiry was given on insert");
+        assert!(expires > Utc::now() + Duration::days(300));
+        assert!(expires < Utc::now() + Duration::days(366));
     });
 }

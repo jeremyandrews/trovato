@@ -32,6 +32,12 @@ use crate::tap::UserContext;
 /// session never holds it: nothing else writes it.
 pub const SESSION_TOKEN_GRANT: &str = "api_token_grant";
 
+/// Most tool names or patterns one token may list.
+pub const MAX_ALLOWED_TOOLS: usize = 32;
+
+/// Longest tool name or pattern a token may list.
+pub const MAX_TOOL_NAME_LEN: usize = 64;
+
 /// The longest a token may live from the day it is issued.
 pub const MAX_TOKEN_LIFETIME_DAYS: i64 = 365;
 
@@ -101,9 +107,9 @@ pub const WRITE_PERMISSIONS: &[&str] = &[
 
 /// The narrowest scope that grants `permission`.
 ///
-/// Per type permissions (`create <type> content`, `edit any <type> content`,
-/// `delete own <type> content`, `view <type> content`) follow the site wide
-/// ones. Anything not named here, a plugin's permission and every `use ai`
+/// Per type permissions, in the shapes `access::decide::RoleGrant` names
+/// (`create <type> content`, `edit any <type>`, `delete own <type>`,
+/// `view <type> content`), follow the site wide ones. Anything not named here, a plugin's permission and every `use ai`
 /// permission included, needs [`Scope::Full`].
 pub fn required_scope(permission: &str) -> Scope {
     if READ_PERMISSIONS.contains(&permission) {
@@ -112,34 +118,29 @@ pub fn required_scope(permission: &str) -> Scope {
     if WRITE_PERMISSIONS.contains(&permission) {
         return Scope::ContentWrite;
     }
-    // A per content type permission: one word type name between the verb and
-    // `content`. `create API token` and the like have no `content` suffix.
-    let typed = |verbs: &[&str]| {
-        verbs.iter().any(|verb| {
-            permission
-                .strip_prefix(verb)
-                .and_then(|rest| rest.strip_suffix(" content"))
-                .is_some_and(|name| {
-                    !name.is_empty()
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                })
-        })
+    // A per content type permission, in the shapes `access::decide::RoleGrant`
+    // names: `{op} {type} content`, `{op} any {type}`, `{op} own {type}`, with
+    // `{type}` one machine name word. An operation outside the lists below, or
+    // a name of any other shape, needs `full`.
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     };
-    if typed(&[
-        "create ",
-        "edit own ",
-        "edit any ",
-        "delete own ",
-        "delete any ",
-    ]) {
-        return Scope::ContentWrite;
-    }
-    if typed(&["view own ", "view any ", "view "]) {
-        return Scope::ContentRead;
-    }
-    Scope::Full
+    let (op, rest) = permission.split_once(' ').unwrap_or(("", ""));
+    let scope = match op {
+        "view" => Scope::ContentRead,
+        "create" | "edit" | "update" | "delete" => Scope::ContentWrite,
+        _ => return Scope::Full,
+    };
+    let shaped = match rest.split_once(' ') {
+        // `{op} any {type}` and `{op} own {type}`; `create` has neither.
+        Some(("any" | "own", name)) => op != "create" && word(name),
+        // `{op} {type} content`.
+        Some((name, "content")) => word(name),
+        _ => false,
+    };
+    if shaped { scope } else { Scope::Full }
 }
 
 /// Whether holding `ceiling` as the widest scope grants `permission`.
@@ -216,34 +217,55 @@ impl TokenGrant {
             || self
                 .tools
                 .iter()
-                .any(|allowed| match allowed.strip_suffix('*') {
-                    Some(prefix) => name.starts_with(prefix),
+                .any(|allowed| match allowed.strip_suffix("_*") {
+                    // `<owner>_*`: the owner, then the underscore boundary.
+                    Some(owner) => name
+                        .strip_prefix(owner)
+                        .is_some_and(|rest| rest.starts_with('_') && rest.len() > 1),
                     None => allowed == name,
                 })
     }
 
-    /// Why this grant cannot be issued at `now`, if it cannot.
-    pub fn problem(&self, now: DateTime<Utc>) -> Option<String> {
+    /// Why this grant cannot be issued at `now`, if it cannot: the form field it
+    /// concerns (`scope`, `expires_in_days` or `tools`) and the message.
+    pub fn problem(&self, now: DateTime<Utc>) -> Option<(&'static str, String)> {
         if self.scopes.is_empty() {
-            return Some("A token needs at least one scope.".to_string());
+            return Some(("scope", "A token needs at least one scope.".to_string()));
         }
         if self.expires_at <= now {
-            return Some("The expiry must be in the future.".to_string());
+            return Some((
+                "expires_in_days",
+                "The expiry must be in the future.".to_string(),
+            ));
         }
         // A minute of slack for the clock between the form and the check.
         if self.expires_at > now + Duration::days(MAX_TOKEN_LIFETIME_DAYS) + Duration::minutes(1) {
-            return Some("A token may last at most one year.".to_string());
+            return Some((
+                "expires_in_days",
+                "A token may last at most one year.".to_string(),
+            ));
+        }
+        if self.tools.len() > MAX_ALLOWED_TOOLS {
+            return Some((
+                "tools",
+                format!("A token may name at most {MAX_ALLOWED_TOOLS} tools or patterns."),
+            ));
         }
         for tool in &self.tools {
-            let name = tool.strip_suffix('*').unwrap_or(tool);
-            let ok = !tool.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                && (tool.ends_with('*') || !name.is_empty());
+            let word = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= MAX_TOOL_NAME_LEN
+                    && s.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            };
+            let ok = match tool.strip_suffix("_*") {
+                Some(owner) => word(owner),
+                None => word(tool),
+            };
             if !ok {
-                return Some(format!(
-                    "`{tool}` is not a tool name or an `<owner>_*` pattern."
+                return Some((
+                    "tools",
+                    format!("`{tool}` is not a tool name or an `<owner>_*` pattern."),
                 ));
             }
         }
@@ -303,7 +325,8 @@ mod tests {
         for p in [
             "create content",
             "create article content",
-            "edit any page content",
+            "edit any page",
+            "edit page content",
             "delete own content",
             "post comments",
             "use filtered_html",
@@ -426,5 +449,62 @@ mod tests {
                 .problem(now)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn the_per_type_shapes_the_access_layer_names_are_content_permissions() {
+        for p in [
+            "edit own article",
+            "edit any article",
+            "delete own article",
+            "delete any page",
+            "create article content",
+        ] {
+            assert_eq!(required_scope(p), Scope::ContentWrite, "{p}");
+        }
+        for p in ["view any article", "view article content"] {
+            assert_eq!(required_scope(p), Scope::ContentRead, "{p}");
+        }
+        // Names that only resemble a content permission need `full`.
+        for p in [
+            "create any article",
+            "edit own blog mail",
+            "delete revisions",
+            "edit  content",
+            "edit Article content",
+            "view own blog mail",
+            "publish article content now",
+            "administer article content",
+        ] {
+            assert_eq!(required_scope(p), Scope::Full, "{p}");
+        }
+    }
+
+    #[test]
+    fn an_allowlist_takes_exact_names_and_owner_patterns_only() {
+        let now = Utc::now();
+        let tools = |list: &[&str]| TokenGrant::full().tools(list).problem(now);
+        assert!(tools(&["item_get", "search_*"]).is_none());
+        for bad in ["*", "item*", "_*", "", " ", "Item_*", "item_get*", "a b"] {
+            let (field, _) = tools(&[bad]).unwrap_or_else(|| panic!("`{bad}` was accepted"));
+            assert_eq!(field, "tools");
+        }
+        assert!(
+            tools(&["item_get", ""]).is_some(),
+            "a blank entry is an error"
+        );
+        let long = "a".repeat(MAX_TOOL_NAME_LEN + 1);
+        assert!(tools(&[long.as_str()]).is_some());
+        let many: Vec<String> = (0..=MAX_ALLOWED_TOOLS)
+            .map(|i| format!("tool_{i}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(tools(&many).is_some());
+        // A pattern stops at the owner boundary.
+        let g = TokenGrant::full().tools(&["item_*"]);
+        assert!(g.allows_tool("item_get"));
+        assert!(!g.allows_tool("items_get"));
+        assert!(!g.allows_tool("item_"));
+        assert!(!g.allows_tool("item"));
     }
 }

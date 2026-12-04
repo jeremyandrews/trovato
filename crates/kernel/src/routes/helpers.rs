@@ -71,6 +71,7 @@ async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<(
         .await
         .ok()?;
     if let Some(grant) = grant {
+        user.underlying_admin = user.is_admin;
         if !grant.is_full() {
             user.is_admin = false;
         }
@@ -1172,7 +1173,13 @@ pub async fn admin_user_context(state: &AppState, user: &User) -> UserContext {
 /// [`PermissionService::user_context`](crate::permissions::PermissionService::user_context)
 /// and applies the web failure policy from [`permissions_or_deny_all`].
 pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
-    let access = state.permissions().user_access(user).await;
+    // A token request reads its roles from the database, not the process local
+    // cache, so a role removed elsewhere takes effect on the next call.
+    let access = if user.credential_grant.is_some() {
+        state.permissions().user_access_fresh(user).await
+    } else {
+        state.permissions().user_access(user).await
+    };
     // The role names ride on the same load; on a failure they are as empty as
     // the deny-all permission set, never guessed.
     let roles = access

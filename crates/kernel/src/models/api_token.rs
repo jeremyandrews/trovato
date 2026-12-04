@@ -169,9 +169,10 @@ impl ApiToken {
         }
     }
 
-    /// Update the last_used timestamp.
+    /// Update the last_used timestamp, at most once a minute per token, so a
+    /// busy client does not write the same row on every request.
     pub async fn touch_last_used(pool: &PgPool, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE api_tokens SET last_used = NOW() WHERE id = $1")
+        sqlx::query("UPDATE api_tokens SET last_used = NOW() WHERE id = $1 AND (last_used IS NULL OR last_used < NOW() - INTERVAL '1 minute')")
             .bind(id)
             .execute(pool)
             .await

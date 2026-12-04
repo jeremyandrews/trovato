@@ -28,8 +28,9 @@ pub fn permission_denied(perm: &str) -> McpError {
 
 /// Check a permission against the pre-loaded [`UserContext`].
 ///
-/// Uses the in-memory permission set loaded at session start, avoiding
-/// a database round-trip on every tool invocation.
+/// The context is built for the call it guards (the server resolves the token
+/// and its owner's rights again on every request), so this reads it and
+/// asks nothing of the database itself.
 pub fn require_mcp_permission(user_ctx: &UserContext, permission: &str) -> Result<(), McpError> {
     if user_ctx.can(permission) {
         Ok(())
