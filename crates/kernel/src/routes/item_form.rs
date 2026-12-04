@@ -160,6 +160,8 @@ pub(crate) async fn render_preview(
         &Value::Object(fields.clone()),
         &content_type.fields,
         &state.default_language(),
+        title,
+        None,
     )
     .await;
     // The preview's own words in the admin language on an admin page

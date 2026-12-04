@@ -369,3 +369,123 @@ fn a_file_the_visitor_may_not_be_served_is_left_out() {
         assert_no_id(&html, public_id, "public file");
     });
 }
+
+// -------------------------------------------------------------------------
+// Query count: one lookup for the page's files, never one per file
+// -------------------------------------------------------------------------
+
+struct Events(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(event.metadata().target().to_string());
+    }
+}
+
+/// The `sqlx::query` statements an anonymous GET of `path` issues, after one
+/// GET to warm the caches the page reads.
+async fn page_statements(app: &TestApp, path: &str) -> usize {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    let (status, _) = get_anonymous(app, path, "b157c_file_count").await;
+    assert_eq!(status, StatusCode::OK);
+    common::scoped_subscribers_see_every_callsite();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Events(seen.clone()));
+    let (status, _) = get_anonymous(app, path, "b157c_file_count")
+        .with_subscriber(subscriber)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let count = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| *t == "sqlx::query")
+        .count();
+    assert!(
+        count > 0,
+        "setup: the scoped subscriber saw no sqlx::query statement, so it is not capturing"
+    );
+    count
+}
+
+/// An item page with four files costs what one with a single file does, and
+/// one whose File fields are empty costs no more than either: the files are
+/// resolved in one lookup for the page, and not at all when there are none.
+#[test]
+fn an_item_pages_files_are_one_lookup_however_many() {
+    run_test(async {
+        let app = shared_app().await;
+        let type_name = format!("b157c_count_{}", suffix());
+        let image = FieldDefinition::new("field_cover_image", FieldType::File).label("Cover image");
+        let mut documents =
+            FieldDefinition::new("field_documents", FieldType::File).label("Documents");
+        documents.cardinality = -1;
+        cleanup_type(app, &type_name);
+        put_type(app, &type_name, &[image, documents]).await;
+
+        let tag = suffix();
+        let (png_id, _) = upload(app, &format!("one-{tag}.png"), "image/png", &small_png()).await;
+        let mut pdf_ids = Vec::new();
+        for n in 0..3 {
+            let (id, _) = upload(
+                app,
+                &format!("doc-{n}-{tag}.pdf"),
+                "application/pdf",
+                &small_pdf(),
+            )
+            .await;
+            pdf_ids.push(id.to_string());
+        }
+        let (png2_id, _) = upload(app, &format!("two-{tag}.png"), "image/png", &small_png()).await;
+
+        let one = create_item(
+            app,
+            &type_name,
+            &format!("One file {tag}"),
+            1,
+            serde_json::json!({ "field_cover_image": png_id.to_string() }),
+        )
+        .await;
+        let four = create_item(
+            app,
+            &type_name,
+            &format!("Four files {tag}"),
+            1,
+            serde_json::json!({
+                "field_cover_image": png2_id.to_string(),
+                "field_documents": pdf_ids,
+            }),
+        )
+        .await;
+        let none = create_item(
+            app,
+            &type_name,
+            &format!("No files {tag}"),
+            1,
+            serde_json::json!({}),
+        )
+        .await;
+
+        let one_count = page_statements(app, &format!("/item/{one}")).await;
+        let four_count = page_statements(app, &format!("/item/{four}")).await;
+        let none_count = page_statements(app, &format!("/item/{none}")).await;
+        assert_eq!(
+            one_count, four_count,
+            "an item page's queries must not grow with its files: {one_count} for one \
+             file, {four_count} for four"
+        );
+        assert!(
+            none_count < one_count,
+            "a page with no file values resolves no files: {none_count} statements, \
+             {one_count} with one file"
+        );
+    });
+}
