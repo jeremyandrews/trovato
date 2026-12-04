@@ -1770,7 +1770,7 @@ impl GatherService {
     }
 
     /// Give each row its File fields' files under `files.<field>`, each
-    /// `{id, url, filename, mime, alt}`: what the item page gives a template as
+    /// `{id, url, filename, mime, size, alt}`: what the item page gives a template as
     /// `referenced_files`, so a teaser list prints an image and its alt text.
     ///
     /// **One query for the whole result set**, for every file every row names.

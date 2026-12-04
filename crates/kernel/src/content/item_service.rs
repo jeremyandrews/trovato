@@ -594,6 +594,7 @@ struct ManagedFileRefs {
     uri: String,
     filename: String,
     filemime: String,
+    filesize: i64,
     alt_text: Option<String>,
     /// The blog the file belongs to: a file of another blog is never served,
     /// listed or attached, and answers as a missing file does.
@@ -606,19 +607,21 @@ struct ManagedFileRefs {
 pub struct RowFile {
     /// The items that reference the file.
     pub referenced_by: Vec<Uuid>,
-    /// The file as [`ItemService::referenced_files`] gives it to a template:
-    /// `{id, url, filename, mime, alt}`.
+    /// The file as [`ItemService::servable_files_by_id`] gives it to a
+    /// template: `{id, url, filename, mime, size, alt}`.
     pub entry: serde_json::Value,
 }
 
 impl ManagedFileRefs {
-    /// The file as a template reads it: `{id, url, filename, mime, alt}`.
+    /// The file as a template reads it: `{id, url, filename, mime, size,
+    /// alt}`, `size` in bytes.
     fn entry(&self, public_url: impl Fn(&str) -> String) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
             "url": public_url(&self.uri),
             "filename": self.filename,
             "mime": self.filemime,
+            "size": self.filesize,
             "alt": self.alt_text,
         })
     }
@@ -626,7 +629,7 @@ impl ManagedFileRefs {
 
 /// The [`ManagedFileRefs`] of every managed file whose URI is in `$1` or whose
 /// id is in `$2`.
-const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.alt_text, f.tenant_id, \
+const MANAGED_FILE_REFS_SQL: &str = "SELECT f.id, f.owner_id, f.uri, f.filename, f.filemime, f.filesize, f.alt_text, f.tenant_id, \
      COALESCE(array_agg(fr.item_id) FILTER (WHERE fr.item_id IS NOT NULL), '{}') AS item_ids \
      FROM file_managed f LEFT JOIN file_reference fr ON fr.file_id = f.id \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) GROUP BY f.id";
@@ -2631,53 +2634,29 @@ impl ItemService {
         ))
     }
 
-    /// The File field values of `item`, resolved to the files `viewer` may be
-    /// served, keyed by field name: `{id, url, filename, mime, alt}` each, in
-    /// the field's order. One query for every file the item names, and one for
-    /// the items referencing them (the access rule of [`Self::can_serve_file`]).
-    /// A uuid naming no file, or a file the viewer may not fetch, is left out.
-    pub async fn referenced_files(
+    /// The managed files `ids` name that `viewer` may be served, keyed by
+    /// file id, each `{id, url, filename, mime, size, alt}` as a template reads
+    /// it. One query for the files and one for the items referencing them (the
+    /// access rule of [`Self::can_serve_file`]); none at all when `ids` is
+    /// empty. A uuid naming no file, or a file the viewer may not fetch, is
+    /// left out. The item page resolves every File field it shows through
+    /// this, once, and both its `referenced_files` and its rendered fields
+    /// read the result.
+    pub async fn servable_files_by_id(
         &self,
-        item: &Item,
-        definitions: &[trovato_sdk::types::FieldDefinition],
+        ids: &[Uuid],
         public_url: impl Fn(&str) -> String,
         viewer: &UserContext,
-    ) -> Result<HashMap<String, Vec<serde_json::Value>>> {
-        let file_fields: Vec<(&str, Vec<Uuid>)> = definitions
-            .iter()
-            .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
-            .map(|d| {
-                (
-                    d.field_name.as_str(),
-                    file_refs::file_field_ids(item.fields.get(&d.field_name)),
-                )
-            })
-            .filter(|(_, ids)| !ids.is_empty())
-            .collect();
-        let ids: Vec<Uuid> = file_fields
-            .iter()
-            .flat_map(|(_, ids)| ids.clone())
-            .collect();
+    ) -> Result<HashMap<Uuid, serde_json::Value>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_file_refs(&[], &ids).await?;
+        let files = self.managed_file_refs(&[], ids).await?;
         let servable = self.servable_files(&files, viewer).await?;
-        let by_id: HashMap<Uuid, &ManagedFileRefs> = files
+        Ok(files
             .iter()
             .filter(|f| servable.contains(&f.id))
-            .map(|f| (f.id, f))
-            .collect();
-        Ok(file_fields
-            .into_iter()
-            .filter_map(|(name, ids)| {
-                let entries: Vec<serde_json::Value> = ids
-                    .iter()
-                    .filter_map(|id| by_id.get(id))
-                    .map(|f| f.entry(&public_url))
-                    .collect();
-                (!entries.is_empty()).then(|| (name.to_string(), entries))
-            })
+            .map(|f| (f.id, f.entry(&public_url)))
             .collect())
     }
 

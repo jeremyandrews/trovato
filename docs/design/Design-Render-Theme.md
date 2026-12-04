@@ -274,7 +274,7 @@ a theme that needs it for something other than the link.
 
 An item row a gather returns carries `files` when one of its `File` fields
 names a file it may show, shaped like the item page's `referenced_files`:
-`{field_name: [{id, url, filename, mime, alt}]}`, so a teaser list prints an
+`{field_name: [{id, url, filename, mime, size, alt}]}`, so a teaser list prints an
 image and its alternative text with nothing but a template. The whole page
 of rows costs one query, however many rows and files it holds. A file is
 given to a row only when that row's item references it, and to an
@@ -332,6 +332,13 @@ sanitized, so both are printed with `| safe` and a `{# SAFE: ... #}` comment.
 
 A text field's format, stored beside it as `<name>_format`, is part of that field
 and is not printed as a field of its own when the type declares `<name>` as text.
+
+A `File` field is printed in `children` as the files it holds, never as the
+stored file id: an `image/*` file as `<img loading="lazy">` with the file's
+alternative text, or the item's title when the file has none, and any other
+file as a link to its `/files/{path}` address named by its filename, with its
+size. The files come from the same lookup as `referenced_files`, so a file the
+viewer may not be served, or an id naming no file, is left out of both.
 
 ### The Comment Thread in the Render Context
 
@@ -482,7 +489,7 @@ a link.
 | `item` | the item: `id`, `title`, `type`, `fields`, `status`, `created`, and the rest | the row |
 | `children` | the rendered field HTML and plugin render output | the field pipeline |
 | `referenced_items` | `{field_name: [{id, title, type}]}` | `RecordReference` fields: the items the viewer may view |
-| `referenced_files` | `{field_name: [{id, url, filename, mime, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
+| `referenced_files` | `{field_name: [{id, url, filename, mime, size, alt}]}` | `File` fields: the files the viewer may be served. `url` is the file's `/files/{path}` address; there is no download route by id |
 | `referenced_tags` | `{field_name: [{id, label, slug, url, ancestors: [{id, label, slug, url}]}]}` | `CategoryReference` fields: the tags, each with its ancestors root first |
 | `reverse_references` | `{type_name: [{id, title}]}` | items whose `RecordReference` fields point at this one |
 
