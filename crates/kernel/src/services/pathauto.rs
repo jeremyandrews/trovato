@@ -120,12 +120,14 @@ pub async fn generate_unique_alias(pool: &PgPool, base_alias: &str) -> Result<St
         .replace('_', "\\_");
     let like_pattern = format!("{escaped_base}%");
     // Rust '\\' → SQL literal '\' → PostgreSQL ESCAPE character is backslash.
-    let existing: Vec<(String,)> =
-        sqlx::query_as("SELECT alias FROM url_alias WHERE alias LIKE $1 ESCAPE '\\' LIMIT 200")
-            .bind(&like_pattern)
-            .fetch_all(pool)
-            .await
-            .context("failed to check alias uniqueness")?;
+    let existing: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT alias FROM url_alias WHERE alias LIKE $1 ESCAPE '\\'{} LIMIT 200",
+        crate::tenant_scope::sql_filter("tenant_id")
+    )))
+    .bind(&like_pattern)
+    .fetch_all(pool)
+    .await
+    .context("failed to check alias uniqueness")?;
 
     let existing_set: std::collections::HashSet<&str> =
         existing.iter().map(|(a,)| a.as_str()).collect();

@@ -7,7 +7,7 @@
 //! Every `menu_link` row of a stage is read in one query, every path's alias
 //! source in one more, and, for a language other than the site default, every
 //! translated target title in a third. The result is held in one `moka` cache
-//! with a TTL, keyed by stage and language, so a warm render costs no menu,
+//! with a TTL, keyed by blog (in `host` mode), stage and language, so a warm render costs no menu,
 //! alias or translation query at all. What varies per viewer (which links they
 //! may follow, and which one is active) is decided in memory on every render.
 //!
@@ -40,13 +40,16 @@ use crate::tap::UserContext;
 /// its own process); every in-process write invalidates at once.
 const CONFIG_MENUS_TTL: Duration = Duration::from_secs(300);
 
-/// Every config menu of one stage in one language, keyed `(stage, language)`.
-static CONFIG_MENUS: LazyLock<Cache<(Uuid, String), Arc<ConfigMenus>>> = LazyLock::new(|| {
-    Cache::builder()
-        .max_capacity(64)
-        .time_to_live(CONFIG_MENUS_TTL)
-        .build()
-});
+/// Every config menu of one stage in one language, keyed `(tenant, stage,
+/// language)`: a blog never reads another's menus. The tenant is the request's
+/// blog in `host` mode and `None` outside one, where reads are not filtered.
+static CONFIG_MENUS: LazyLock<Cache<(Option<Uuid>, Uuid, String), Arc<ConfigMenus>>> =
+    LazyLock::new(|| {
+        Cache::builder()
+            .max_capacity(64)
+            .time_to_live(CONFIG_MENUS_TTL)
+            .build()
+    });
 
 /// Drop every cached config menu.
 ///
@@ -134,7 +137,7 @@ impl ConfigMenus {
 /// A load that fails is served as no menus and not cached, so the next render
 /// tries again.
 pub async fn config_menus(state: &AppState, stage: Uuid, language: &str) -> Arc<ConfigMenus> {
-    let key = (stage, language.to_string());
+    let key = (crate::tenant_scope::tenant(), stage, language.to_string());
     if let Some(cached) = state
         .metrics()
         .cache_lookup(CacheName::Menu, CONFIG_MENUS.get(&key))

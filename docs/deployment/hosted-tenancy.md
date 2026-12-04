@@ -17,9 +17,24 @@ and changing the workflow stages are on `NETWORK_HOST` only. Plugins that
 read or write content through their own SQL (the in-tree series navigation
 and book listings, say) name no blog, so on a blog's host their queries over
 content tables are refused and those features show nothing there until
-plugin storage is scoped per blog. Still shared between blogs until
-later parts land: URL aliases, redirects, files, menus and tiles; in-process
-and Redis caches, plugin storage and queued jobs (cron, imports and the CLI
+plugin storage is scoped per blog.
+
+Part 3 isolates the address and asset tables: two blogs may each own the
+same URL alias (`/about`), the same redirect source and the same menu link
+path, and a request on one blog never resolves, redirects through, lists,
+serves or attaches the other's. Aliases, redirects, uploaded files (and the
+references from items to them), menu links and tiles are stored with the
+writing blog's id. A file of another blog answers `404` by URL, by id and as
+an image derivative, exactly as a missing file does, and an item that
+names it saves as if it named a file that does not exist: it holds no
+reference to it. The redirect lookup cache and the navigation menu cache are
+keyed by blog (the redirect cache keeps its one shared 10,000 entry cap).
+Existing rows stay on the default blog. The menus plugins declare at startup
+(the registry of built in and plugin menu routes) are the network's own and
+are not per blog until the startup routers are built.
+
+Still shared between blogs until later parts land: in-process and Redis
+caches other than those two, plugin storage and queued jobs (cron, imports and the CLI
 still write to the default blog); site address, feeds and the sitemap;
 search; blog roles; and the admin screen for blog creation (the CLI is the
 only way to create a blog today). Do not point real traffic from several

@@ -654,21 +654,22 @@ async fn accessibility_report(State(state): State<AppState>, session: Session) -
     };
     let viewer = super::helpers::user_context_for(&state, &user).await;
 
-    let missing_total: i64 = sqlx::query_scalar(
+    let blog = crate::tenant_scope::sql_filter("tenant_id");
+    let missing_total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = '')",
-    )
+         AND (alt_text IS NULL OR btrim(alt_text) = ''){blog}"
+    )))
     .fetch_one(state.db())
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(error = %e, "accessibility report: count images");
         0
     });
-    let missing: Vec<MissingAlt> = sqlx::query_as(
+    let missing: Vec<MissingAlt> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, filename, created FROM file_managed WHERE filemime LIKE 'image/%' \
-         AND (alt_text IS NULL OR btrim(alt_text) = '') \
-         ORDER BY created DESC, id DESC LIMIT $1",
-    )
+         AND (alt_text IS NULL OR btrim(alt_text) = ''){blog} \
+         ORDER BY created DESC, id DESC LIMIT $1"
+    )))
     .bind(MISSING_ALT_ROWS)
     .fetch_all(state.db())
     .await
