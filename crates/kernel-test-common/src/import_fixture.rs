@@ -76,7 +76,7 @@ impl Rng {
             "page",
             "cache",
             "interrupt",
-            "module",
+            "subsystem",
             "filesystem",
             "network",
             "latency",
@@ -211,7 +211,7 @@ pub fn write(records: usize, seed: u64, mut out: impl Write) -> io::Result<Writt
                 &mut out,
                 json!({
                     "type": "redirect", "id": redirect,
-                    "source": format!("/b451-{seed:x}/node/{n}"),
+                    "source": format!("/b451-{seed:x}/old/{n}"),
                     "destination": format!("/b451-{seed:x}/story/{n}"),
                     "created": created,
                 }),

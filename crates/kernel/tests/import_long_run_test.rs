@@ -8,7 +8,7 @@
 //! and an import that asked only the cache failed a valid line there: a
 //! 50,000 record import of a synthetic site failed at line 12,887, exactly 60
 //! seconds in, with "content type 'page' does not exist". Expiry is what
-//! [`ContentTypeRegistry::invalidate`] does to one entry, so the test expires
+//! `ContentTypeRegistry::invalidate` does to one entry, so the test expires
 //! its own type that way instead of waiting a minute.
 
 mod common;
@@ -37,11 +37,6 @@ fn an_item_of_a_stored_type_imports_after_the_registrys_copy_expired() {
         .await
         .expect("seed type");
         app.cleanup_content_type_on_exit(&name);
-        app.state
-            .content_types()
-            .replace(&name, &name, None, json!({ "fields": [] }))
-            .await
-            .expect("register type");
 
         let writer_name = common::username("b451");
         app.create_test_user(
@@ -72,17 +67,15 @@ fn an_item_of_a_stored_type_imports_after_the_registrys_copy_expired() {
                 .await;
         });
 
-        // What the time to live does to the entry, a minute early.
-        app.state.content_types().invalidate(&name);
-        assert!(
-            app.state.content_types().get(&name).is_none(),
-            "the registry's copy is gone, as it is once it expires"
-        );
-
         let line = json!({
             "type": "item", "id": item, "item_type": name, "title": "B451 story",
             "author_id": writer, "created": Y2014, "changed": Y2014,
         });
+        // What the time to live does to the entry, a minute early. Last before
+        // the import: a reload of every type (another binary's cache bump)
+        // puts it back, so the registry is never written through
+        // `replace`, which bumps this process's own generation.
+        app.state.content_types().invalidate(&name);
         let report = import(&app.state, format!("{line}\n").as_bytes(), false)
             .await
             .expect("a stored type is found whatever the cache holds");

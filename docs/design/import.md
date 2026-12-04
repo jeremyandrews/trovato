@@ -401,7 +401,7 @@ once its line is written. What it keeps for the whole run is:
 
 | What | Per record | Why |
 |---|---|---|
-| `touched` and `deleted`: the kind and id of every line | about 40 bytes (a 32 byte key in a hash set) | A delete and a create of the same id in one file are refused, in either order. |
+| `touched` and `deleted`: the kind and id of every line | 40 to 75 bytes (a 32 byte key in a hash set whose buckets double as it grows) | A delete and a create of the same id in one file are refused, in either order. |
 | The report's counts | nothing: one counter per record type | The summary the command prints. |
 | `security_events`, `role_grants` | one small entry per imported or changed account | Written in the run's transaction just before it commits. |
 | `file_bytes_to_remove`, `users_to_revoke_sessions` | one uri or id per deleted file or account | Acted on after the commit, never before. |
@@ -424,8 +424,11 @@ process alone:
 | 5,006 records (586 items, 2,930 comments; 5 MB) | 166.6 MiB | 160.7 MiB |
 | 50,005 records (5,880 items, 29,400 comments; 52 MB) | 167.0 MiB | 163.4 MiB |
 
-Ten times the file is within half a MiB of the smaller one, and both are
-within five of an empty file. A heap snapshot of the 50,000 record dry run
+Ten times the file peaks within three MiB of the smaller one, and every run
+within five of an empty file: inside the noise between two runs of the same
+file, which is about six. The id set is the one term that grows with the
+file, and it stays under the startup peak until a file of a few million
+records. A heap snapshot of the 50,000 record dry run
 (`heap` with `MallocStackLogging`) held about 86,200 live allocations and 19
 to 22 MB throughout, from the first minute to the tenth; the largest sites
 were the parsed templates and the registries filled at startup, and the only
