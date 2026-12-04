@@ -8,8 +8,8 @@
 //! names an author. Everything is derived from the seed, so the same seed and
 //! size give the same bytes, and two seeds give disjoint ids.
 //!
-//! The ids are recorded in [`Written`], so a test that imports the file can
-//! remove exactly what it wrote.
+//! The generator keeps only the authors' ids while it writes, so writing a
+//! large file costs no more memory than a small one.
 
 use std::io::{self, Write};
 
@@ -23,21 +23,13 @@ const USERS: usize = 25;
 /// for half the items, a redirect.
 const RECORDS_PER_ITEM: f64 = 8.5;
 
-/// What [`write`] wrote: the record count and the ids, for cleanup.
-#[derive(Debug, Default, Clone)]
+/// What [`write`] wrote: how many records, and of them how many items.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Written {
     /// Lines written, every one a record.
     pub records: usize,
-    /// The users' ids.
-    pub users: Vec<Uuid>,
-    /// The users' names, for a cleanup that finds them by name.
-    pub user_names: Vec<String>,
-    /// The items' ids (revisions and comments go with them).
-    pub items: Vec<Uuid>,
-    /// The aliases' ids.
-    pub aliases: Vec<Uuid>,
-    /// The redirects' ids.
-    pub redirects: Vec<Uuid>,
+    /// The `item` records among them.
+    pub items: usize,
 }
 
 /// A small deterministic generator (SplitMix64): no dependency, and the same
@@ -118,6 +110,7 @@ impl Rng {
 pub fn write(records: usize, seed: u64, mut out: impl Write) -> io::Result<Written> {
     let mut rng = Rng(seed);
     let mut written = Written::default();
+    let mut users: Vec<Uuid> = Vec::with_capacity(USERS);
     let line = |out: &mut dyn Write, value: serde_json::Value| -> io::Result<()> {
         serde_json::to_writer(&mut *out, &value)?;
         out.write_all(b"\n")
@@ -136,15 +129,14 @@ pub fn write(records: usize, seed: u64, mut out: impl Write) -> io::Result<Writt
                 "mail": format!("{name}@example.com"), "created": start,
             }),
         )?;
-        written.users.push(id);
-        written.user_names.push(name);
+        users.push(id);
     }
     written.records = USERS;
 
     let items = ((records.saturating_sub(USERS)) as f64 / RECORDS_PER_ITEM).ceil() as usize;
     for n in 0..items {
         let id = rng.uuid();
-        let author = written.users[rng.below(USERS as u64) as usize];
+        let author = users[rng.below(USERS as u64) as usize];
         let created = start + n as i64 * day / 4;
         let changed = created + day;
         let title = format!("Item {n}: {}", rng.prose(6));
@@ -183,7 +175,7 @@ pub fn write(records: usize, seed: u64, mut out: impl Write) -> io::Result<Writt
                 &mut out,
                 json!({
                     "type": "comment", "id": comment, "item_id": id, "parent_id": parent,
-                    "author_id": written.users[rng.below(USERS as u64) as usize],
+                    "author_id": users[rng.below(USERS as u64) as usize],
                     "subject": rng.prose(5),
                     "body": format!("<p>{}</p>", rng.prose(80)),
                     "created": when, "changed": when,
@@ -202,7 +194,6 @@ pub fn write(records: usize, seed: u64, mut out: impl Write) -> io::Result<Writt
                 "created": created, "changed": created,
             }),
         )?;
-        written.aliases.push(alias);
         written.records += 1;
 
         if n % 2 == 0 {
@@ -216,10 +207,9 @@ pub fn write(records: usize, seed: u64, mut out: impl Write) -> io::Result<Writt
                     "created": created,
                 }),
             )?;
-            written.redirects.push(redirect);
             written.records += 1;
         }
-        written.items.push(id);
+        written.items += 1;
     }
     out.flush()?;
     Ok(written)

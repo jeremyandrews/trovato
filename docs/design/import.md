@@ -403,7 +403,7 @@ once its line is written. What it keeps for the whole run is:
 |---|---|---|
 | `touched` and `deleted`: the kind and id of every line | 40 to 75 bytes (a 32 byte key in a hash set whose buckets double as it grows) | A delete and a create of the same id in one file are refused, in either order. |
 | The report's counts | nothing: one counter per record type | The summary the command prints. |
-| `security_events`, `role_grants` | one small entry per imported or changed account | Written in the run's transaction just before it commits. |
+| `security_events`, `role_grants` | per `user` record that creates or changes an account, one security event of a few hundred bytes (a small JSON object of details), and 32 bytes per role it grants | Written in the run's transaction just before it commits. A file of 10,000 new accounts holds a few MiB of them; the measurements below have 25 accounts. |
 | `file_bytes_to_remove`, `users_to_revoke_sessions` | one uri or id per deleted file or account | Acted on after the commit, never before. |
 
 The ids for a 50,000 record file come to about 2 MiB. Everything else the
@@ -424,6 +424,13 @@ process alone:
 | 5,006 records (586 items, 2,930 comments; 5 MB) | 166.6 MiB | 160.7 MiB |
 | 50,005 records (5,880 items, 29,400 comments; 52 MB) | 167.0 MiB | 163.4 MiB |
 
+The empty and 5,006 record runs are of the binary before B451 read content
+types past the registry's expiry; both finish in under a minute, before any
+entry expires, so the change does not reach them. The same binary could not
+finish the 50,005 record file: both modes failed at line 12,887, 60 seconds
+in, having peaked at 161.7 MiB (dry run) and 160.6 MiB (import). The 50,005
+record row is the binary with the fallback, the one change between the two.
+
 Ten times the file peaks within three MiB of the smaller one, and every run
 within five of an empty file: inside the noise between two runs of the same
 file, which is about six. The id set is the one term that grows with the
@@ -434,9 +441,13 @@ to 22 MB throughout, from the first minute to the tenth; the largest sites
 were the parsed templates and the registries filled at startup, and the only
 site that grew was the hash set above.
 
-So no site needs a higher memory limit to import than to start any `trovato`
-command. What a container must hold is that floor, once per process: an import
-run beside a server in the same container needs room for both.
+So within what was measured, and as far as the id set lets the arithmetic
+go past it, an import needs no more memory than starting any `trovato`
+command: a file of half a million records adds about 25 MiB of ids, and a
+few million records approach the startup floor itself. Accounts add their
+security events on top (above). These are the import process's own numbers:
+a container that runs an import beside a server needs room for both floors
+and for the server's own working set, which was not measured here.
 
 The import's speed is another matter: a comment insert does more work as the
 transaction grows, and the 50,000 record file took eleven minutes against

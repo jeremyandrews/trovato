@@ -19,7 +19,12 @@
 # `trovato install`) with the `page` content type and the `trovato_redirects`
 # plugin, which the default plugins give. That database is the template: each
 # run copies it (`createdb -T`) and drops the copy afterwards, so it is never
-# written. REDIS_URL and the rest of the environment are the site's own.
+# written. Each copy is named for the run (its process id) and is dropped
+# however the run ends, Ctrl-C included; a name already taken is refused, never
+# dropped. Any password in DATABASE_URL reaches the PostgreSQL tools through
+# PGPASSWORD (percent encoding is not undone), not their arguments. REDIS_URL
+# and the rest of the environment are the site's own: a real import bumps the
+# cache generations of any server on that Redis.
 #
 # The numbers this printed when the import's memory was last examined are in
 # docs/design/import.md, "Memory".
@@ -35,16 +40,37 @@ binary="$target/release/trovato"
 sizes=("$@")
 [ ${#sizes[@]} -gt 0 ] || sizes=(5000 50000)
 
+# IMPORT_MEMORY_TIME names another `time` (scripts/ci-scripts-test.sh uses it).
+time_cmd="${IMPORT_MEMORY_TIME:-/usr/bin/time}"
 case "$(uname)" in
     Darwin) time_flag=-l ;;
     *) time_flag=-v ;;
 esac
 
-template="${DATABASE_URL##*/}"
-template="${template%%\?*}"
-server="${DATABASE_URL%/*}"
+# The URL split around its database name, so each copy keeps every other
+# connection parameter (host, port, `?sslmode=...`) the template's URL gives.
+base="${DATABASE_URL%%\?*}"
+query="${DATABASE_URL#"$base"}"
+template="${base##*/}"
+server="${base%/*}"
+# The PostgreSQL tools below get the URL without its password, which goes in
+# PGPASSWORD instead: an argument is visible to every user of the machine.
+admin_url="$DATABASE_URL"
+if [[ $server =~ ^([a-z]+://[^:/@]+):([^@]*)@(.*)$ ]]; then
+    admin_url="${BASH_REMATCH[1]}@${BASH_REMATCH[3]}/$template$query"
+    export PGPASSWORD="${BASH_REMATCH[2]}"
+fi
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+# The copy this run is measuring, if any: dropped however the script ends.
+copy=""
+cleanup() {
+    if [ -n "$copy" ]; then
+        dropdb --if-exists --maintenance-db="$admin_url" "$copy" || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 # Peak resident memory in MiB, from either platform's `time` output.
 peak_mib() {
@@ -59,20 +85,22 @@ for size in "${sizes[@]}"; do
     file="$work/import-$size.ndjson"
     cargo run -q --release -p trovato-kernel --example import_fixture -- "$size" 1 "$file" >/dev/null
     for mode in dry-run real; do
-        copy="import_memory_${size}_${mode//-/_}"
-        dropdb --if-exists --maintenance-db="$DATABASE_URL" "$copy" 2>/dev/null
-        createdb --maintenance-db="$DATABASE_URL" -T "$template" "$copy"
+        # Named for this run (its process id), and never dropped unless this
+        # run created it: `createdb` refuses a name that is already taken.
+        name="import_memory_$$_${size}_${mode//-/_}"
+        createdb --maintenance-db="$admin_url" -T "$template" "$name"
+        copy="$name"
         args=(import "$file")
         [ "$mode" = dry-run ] && args+=(--dry-run)
         start=$(date +%s)
-        if ! DATABASE_URL="$server/$copy" /usr/bin/time "$time_flag" "$binary" "${args[@]}" \
+        if ! DATABASE_URL="$server/$copy$query" "$time_cmd" "$time_flag" "$binary" "${args[@]}" \
             >"$work/out" 2>"$work/time"; then
             tail -5 "$work/out" "$work/time" >&2
-            dropdb --maintenance-db="$DATABASE_URL" "$copy"
             exit 1
         fi
         printf '%-10s %-8s %12s %10s\n' "$size" "$mode" "$(peak_mib "$work/time")" \
             "$(($(date +%s) - start))"
-        dropdb --maintenance-db="$DATABASE_URL" "$copy"
+        dropdb --maintenance-db="$admin_url" "$copy"
+        copy=""
     done
 done

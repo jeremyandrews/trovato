@@ -24,8 +24,7 @@ fn main() -> Result<()> {
     )?;
     println!(
         "{path}: {} records, {} items",
-        written.records,
-        written.items.len()
+        written.records, written.items
     );
     Ok(())
 }
