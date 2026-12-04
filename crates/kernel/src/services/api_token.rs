@@ -104,9 +104,7 @@ pub async fn create(
         .detail("apply", grant.apply)
         .detail("tools", grant.tools.len());
     match state.audit_trail().event_row(event) {
-        Some(row) => {
-            ApiToken::create_recording(state.db(), id, user_id, name, grant, &row).await
-        }
+        Some(row) => ApiToken::create_recording(state.db(), id, user_id, name, grant, &row).await,
         None => ApiToken::create(state.db(), user_id, name, grant).await,
     }
 }

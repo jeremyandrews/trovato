@@ -240,7 +240,11 @@ impl ApiToken {
 
 /// The grant's scopes as the strings a token row stores.
 fn scope_names(grant: &TokenGrant) -> Vec<String> {
-    grant.scopes.iter().map(|s| s.as_str().to_string()).collect()
+    grant
+        .scopes
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect()
 }
 
 /// Generate a 32-byte random hex token.

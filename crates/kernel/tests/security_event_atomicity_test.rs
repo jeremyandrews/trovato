@@ -432,9 +432,14 @@ fn an_admin_block_whose_token_event_fails_blocks_nothing() {
         let _ = get_page(app, &signed_in, "/user/profile").await;
         let sessions = app.state.session_registry().list(id).await.unwrap().len();
         assert_eq!(sessions, 1, "the account's session is indexed");
-        trovato_kernel::services::api_token::create(&app.state, id, "b277", &trovato_kernel::auth_scope::TokenGrant::full())
-            .await
-            .unwrap();
+        trovato_kernel::services::api_token::create(
+            &app.state,
+            id,
+            "b277",
+            &trovato_kernel::auth_scope::TokenGrant::full(),
+        )
+        .await
+        .unwrap();
         let admin = admin(app, "b277_block_admin").await;
 
         refuse_events_where(

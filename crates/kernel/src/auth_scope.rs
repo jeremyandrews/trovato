@@ -127,7 +127,13 @@ pub fn required_scope(permission: &str) -> Scope {
                 })
         })
     };
-    if typed(&["create ", "edit own ", "edit any ", "delete own ", "delete any "]) {
+    if typed(&[
+        "create ",
+        "edit own ",
+        "edit any ",
+        "delete own ",
+        "delete any ",
+    ]) {
         return Scope::ContentWrite;
     }
     if typed(&["view own ", "view any ", "view "]) {
@@ -207,10 +213,13 @@ impl TokenGrant {
     /// Whether the allowlist admits tool `name`.
     pub fn allows_tool(&self, name: &str) -> bool {
         self.tools.is_empty()
-            || self.tools.iter().any(|allowed| match allowed.strip_suffix('*') {
-                Some(prefix) => name.starts_with(prefix),
-                None => allowed == name,
-            })
+            || self
+                .tools
+                .iter()
+                .any(|allowed| match allowed.strip_suffix('*') {
+                    Some(prefix) => name.starts_with(prefix),
+                    None => allowed == name,
+                })
     }
 
     /// Why this grant cannot be issued at `now`, if it cannot.
@@ -233,7 +242,9 @@ impl TokenGrant {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
                 && (tool.ends_with('*') || !name.is_empty());
             if !ok {
-                return Some(format!("`{tool}` is not a tool name or an `<owner>_*` pattern."));
+                return Some(format!(
+                    "`{tool}` is not a tool name or an `<owner>_*` pattern."
+                ));
             }
         }
         None
@@ -269,10 +280,20 @@ mod tests {
 
     #[test]
     fn the_read_scope_is_content_viewing_only() {
-        for p in ["access content", "access files", "search content", "view revisions"] {
+        for p in [
+            "access content",
+            "access files",
+            "search content",
+            "view revisions",
+        ] {
             assert_eq!(required_scope(p), Scope::ContentRead, "{p}");
         }
-        for p in ["access administration pages", "access metrics", "view audit log", "view pii"] {
+        for p in [
+            "access administration pages",
+            "access metrics",
+            "view audit log",
+            "view pii",
+        ] {
             assert_eq!(required_scope(p), Scope::Full, "{p}");
         }
     }
@@ -315,9 +336,14 @@ mod tests {
     }
 
     fn user(admin: bool) -> UserContext {
-        let perms = ["access content", "create content", "administer site", "use ai"]
-            .map(String::from)
-            .to_vec();
+        let perms = [
+            "access content",
+            "create content",
+            "administer site",
+            "use ai",
+        ]
+        .map(String::from)
+        .to_vec();
         if admin {
             UserContext::administrator(Uuid::now_v7(), perms)
         } else {
@@ -343,12 +369,21 @@ mod tests {
     fn a_narrow_token_never_carries_the_administrator_flag() {
         let write = effective_rights(user(true), Some(&TokenGrant::new(&[Scope::ContentWrite])));
         assert!(!write.is_admin());
-        assert!(write.can("create article content"), "an administrator writes content");
+        assert!(
+            write.can("create article content"),
+            "an administrator writes content"
+        );
         assert!(!write.can("administer site"));
         assert!(!write.can("access administration pages"));
         let full = effective_rights(user(true), Some(&TokenGrant::full()));
         assert!(full.is_admin());
-        let none = effective_rights(user(true), Some(&TokenGrant { scopes: vec![], ..TokenGrant::full() }));
+        let none = effective_rights(
+            user(true),
+            Some(&TokenGrant {
+                scopes: vec![],
+                ..TokenGrant::full()
+            }),
+        );
         assert!(!none.can("access content"));
     }
 
@@ -365,9 +400,31 @@ mod tests {
     fn a_grant_needs_a_scope_and_a_bounded_expiry() {
         let now = Utc::now();
         assert!(TokenGrant::full().problem(now).is_none());
-        assert!(TokenGrant { scopes: vec![], ..TokenGrant::full() }.problem(now).is_some());
-        assert!(TokenGrant::full().expires_at(now - Duration::days(1)).problem(now).is_some());
-        assert!(TokenGrant::full().expires_at(now + Duration::days(400)).problem(now).is_some());
-        assert!(TokenGrant::full().tools(&["Bad Name"]).problem(now).is_some());
+        assert!(
+            TokenGrant {
+                scopes: vec![],
+                ..TokenGrant::full()
+            }
+            .problem(now)
+            .is_some()
+        );
+        assert!(
+            TokenGrant::full()
+                .expires_at(now - Duration::days(1))
+                .problem(now)
+                .is_some()
+        );
+        assert!(
+            TokenGrant::full()
+                .expires_at(now + Duration::days(400))
+                .problem(now)
+                .is_some()
+        );
+        assert!(
+            TokenGrant::full()
+                .tools(&["Bad Name"])
+                .problem(now)
+                .is_some()
+        );
     }
 }

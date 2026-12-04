@@ -771,9 +771,14 @@ fn the_api_write_gate_is_the_permission_not_the_csrf_check() {
         let token = |user: Uuid| {
             let pool = app.db.clone();
             async move {
-                let (token, raw) = ApiToken::create(&pool, user, "b429 edge", &trovato_kernel::auth_scope::TokenGrant::full())
-                    .await
-                    .expect("mint token");
+                let (token, raw) = ApiToken::create(
+                    &pool,
+                    user,
+                    "b429 edge",
+                    &trovato_kernel::auth_scope::TokenGrant::full(),
+                )
+                .await
+                .expect("mint token");
                 let id = token.id;
                 defer_cleanup(move || async move {
                     let _ = ApiToken::delete(&pool, id, user).await;
