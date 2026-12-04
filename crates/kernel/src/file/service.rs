@@ -409,10 +409,7 @@ impl FileService {
                 };
                 (uri, changed)
             }
-            None => (
-                self.new_storage_uri(file.filename, file.tenant_id)?,
-                true,
-            ),
+            None => (self.new_storage_uri(file.filename, file.tenant_id)?, true),
         };
 
         if bytes_changed {

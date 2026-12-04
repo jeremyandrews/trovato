@@ -3466,7 +3466,10 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
         // Clearing A's item's aliases on A (an edit on its stage) removes A's
         // alias and leaves B's alias naming the same item path: B's row.
         let mut alias_ids = Vec::new();
-        for (tenant, path) in [(tenant_a, format!("/a-clear-{m}")), (tenant_b, format!("/b-clear-{m}"))] {
+        for (tenant, path) in [
+            (tenant_a, format!("/a-clear-{m}")),
+            (tenant_b, format!("/b-clear-{m}")),
+        ] {
             let alias = tenant_scope::scope(
                 scope_of(tenant),
                 UrlAlias::create(
