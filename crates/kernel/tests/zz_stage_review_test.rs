@@ -97,7 +97,6 @@ async fn insert_item(
     stage: Uuid,
     author: Uuid,
     title: &str,
-    group: Option<Uuid>,
     at: i64,
 ) -> (Uuid, Uuid) {
     let id = Uuid::now_v7();
@@ -111,7 +110,7 @@ async fn insert_item(
     .bind(author)
     .bind(at)
     .bind(stage)
-    .bind(group.unwrap_or(id))
+    .bind(id)
     .execute(pool)
     .await
     .expect("create item");
@@ -265,7 +264,7 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     let mut revisions = HashMap::new();
 
     // A new item, with a staged alias and menu link.
-    let (new_item, r) = insert_item(pool, stage.id, author, "B429 new", None, now - 500).await;
+    let (new_item, r) = insert_item(pool, stage.id, author, "B429 new", now - 500).await;
     revisions.insert(new_item, r);
     let new_alias = insert_alias(
         pool,
@@ -277,15 +276,7 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     let new_link = insert_link(pool, stage.id, &format!("/item/{new_item}")).await;
 
     // Live modified: staged at now - 500, edited on Live at now - 100.
-    let (live1, _) = insert_item(
-        pool,
-        LIVE_STAGE_ID,
-        author,
-        "B429 live one",
-        None,
-        now - 1000,
-    )
-    .await;
+    let (live1, _) = insert_item(pool, LIVE_STAGE_ID, author, "B429 live one", now - 1000).await;
     let pending1 = add_pending(
         pool,
         stage.id,
@@ -299,15 +290,7 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     revisions.insert(live1, r);
 
     // Cross stage: another stage has a revision of the same item.
-    let (live2, r) = insert_item(
-        pool,
-        LIVE_STAGE_ID,
-        author,
-        "B429 live two",
-        None,
-        now - 1000,
-    )
-    .await;
+    let (live2, r) = insert_item(pool, LIVE_STAGE_ID, author, "B429 live two", now - 1000).await;
     revisions.insert(live2, r);
     let pending2 = add_pending(
         pool,
@@ -329,8 +312,7 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     .await;
 
     // Missing target: a staged alias to an item on the other stage.
-    let (other_item, r) =
-        insert_item(pool, other.id, author, "B429 elsewhere", None, now - 500).await;
+    let (other_item, r) = insert_item(pool, other.id, author, "B429 elsewhere", now - 500).await;
     revisions.insert(other_item, r);
     let held_alias_path = format!("/b429-held-{tag}");
     let held_alias = insert_alias(
@@ -342,8 +324,7 @@ async fn seed(pool: &PgPool, prefix: &str) -> Seed {
     .await;
 
     // A deletion of a Live item that has a Live alias and menu link.
-    let (doomed, r) =
-        insert_item(pool, LIVE_STAGE_ID, author, "B429 doomed", None, now - 1000).await;
+    let (doomed, r) = insert_item(pool, LIVE_STAGE_ID, author, "B429 doomed", now - 1000).await;
     revisions.insert(doomed, r);
     let doomed_path = format!("/b429-doomed-{tag}");
     let doomed_alias = insert_alias(

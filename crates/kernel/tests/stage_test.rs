@@ -792,7 +792,6 @@ async fn insert_plan_item(
     stage: Uuid,
     author: Uuid,
     title: &str,
-    group: Option<Uuid>,
     created: i64,
     changed: i64,
 ) -> Uuid {
@@ -809,7 +808,7 @@ async fn insert_plan_item(
     .bind(created)
     .bind(changed)
     .bind(stage)
-    .bind(group.unwrap_or(id))
+    .bind(id)
     .execute(&app.db)
     .await
     .expect("failed to create plan test item");
@@ -908,11 +907,9 @@ fn publish_skip_on_a_conflicted_alias_leaves_live_alias_unchanged() {
         let author = create_test_author(app).await;
         let now = chrono::Utc::now().timestamp();
 
-        let live_item =
-            insert_plan_item(app, LIVE_STAGE_ID, author, "Skip live", None, now, now).await;
-        let staged_item =
-            insert_plan_item(app, stage_a, author, "Skip staged", None, now, now).await;
-        let other_item = insert_plan_item(app, stage_b, author, "Skip other", None, now, now).await;
+        let live_item = insert_plan_item(app, LIVE_STAGE_ID, author, "Skip live", now, now).await;
+        let staged_item = insert_plan_item(app, stage_a, author, "Skip staged", now, now).await;
+        let other_item = insert_plan_item(app, stage_b, author, "Skip other", now, now).await;
 
         let path = format!("/b400e-skip-{}", Uuid::now_v7().simple());
         insert_plan_alias(app, LIVE_STAGE_ID, &format!("/item/{live_item}"), &path).await;
@@ -989,8 +986,21 @@ fn publish_skip_on_a_conflicted_alias_leaves_live_alias_unchanged() {
     });
 }
 
-/// An item edited on Live after its copy was staged is a `LiveModified`
-/// conflict on the staged copy, and Cancel then writes nothing.
+/// Record that `stage` deletes item `id`, at `deleted_at`.
+async fn insert_plan_deletion(app: &common::TestApp, stage: Uuid, id: Uuid, deleted_at: i64) {
+    sqlx::query(
+        "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) VALUES ($1, 'item', $2, $3)",
+    )
+    .bind(stage)
+    .bind(id.to_string())
+    .bind(deleted_at)
+    .execute(&app.db)
+    .await
+    .expect("record the deletion");
+}
+
+/// An item edited on Live after a stage recorded its deletion is a
+/// `LiveModified` conflict on the item, and Cancel then writes nothing.
 #[test]
 fn an_item_edited_on_live_after_staging_is_a_live_modified_conflict() {
     run_test(async {
@@ -1000,10 +1010,9 @@ fn an_item_edited_on_live_after_staging_is_a_live_modified_conflict() {
         let now = chrono::Utc::now().timestamp();
         let (t0, t1, t2) = (now - 1000, now - 500, now - 100);
 
-        let live_item = insert_plan_item(app, LIVE_STAGE_ID, author, "LM live", None, t0, t0).await;
-        let staged_copy =
-            insert_plan_item(app, stage, author, "LM staged", Some(live_item), t1, t1).await;
-        // The Live copy is edited after the stage copy was made.
+        let live_item = insert_plan_item(app, LIVE_STAGE_ID, author, "LM live", t0, t0).await;
+        insert_plan_deletion(app, stage, live_item, t1).await;
+        // The Live item is edited after the stage recorded its deletion.
         sqlx::query("UPDATE item SET changed = $1 WHERE id = $2")
             .bind(t2)
             .bind(live_item)
@@ -1018,7 +1027,7 @@ fn an_item_edited_on_live_after_staging_is_a_live_modified_conflict() {
             .expect("detect should work");
         let conflict = conflicts
             .iter()
-            .find(|c| c.entity_type == "item" && c.entity_id == staged_copy.to_string())
+            .find(|c| c.entity_type == "item" && c.entity_id == live_item.to_string())
             .unwrap_or_else(|| panic!("no item conflict reported: {conflicts:?}"));
         assert_eq!(
             conflict.conflict_type,
@@ -1034,29 +1043,21 @@ fn an_item_edited_on_live_after_staging_is_a_live_modified_conflict() {
             .await
             .expect("publish should return a result");
         assert!(!result.success, "Cancel with a conflict should not publish");
-        let copy_stage: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
-            .bind(staged_copy)
+        let item_stage: Uuid = sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
+            .bind(live_item)
             .fetch_one(&app.db)
             .await
-            .expect("read the staged copy");
+            .expect("Cancel should leave the item in place");
         assert_eq!(
-            copy_stage, stage,
-            "Cancel should leave the copy on its stage"
+            item_stage, LIVE_STAGE_ID,
+            "Cancel should leave the item on Live"
         );
 
-        cleanup_plan_test(
-            app,
-            &[live_item, staged_copy],
-            &[],
-            &[],
-            &[author],
-            &[stage],
-        )
-        .await;
+        cleanup_plan_test(app, &[live_item], &[], &[], &[author], &[stage]).await;
     });
 }
 
-/// The same logical item (one `item_group_id`) staged in two stages is a
+/// The same item changed by two stages (here, both delete it) is a
 /// `CrossStage` conflict naming the other stage.
 #[test]
 fn an_item_staged_in_two_stages_is_a_cross_stage_conflict() {
@@ -1067,8 +1068,9 @@ fn an_item_staged_in_two_stages_is_a_cross_stage_conflict() {
         let author = create_test_author(app).await;
         let now = chrono::Utc::now().timestamp();
 
-        let copy_a = insert_plan_item(app, stage_a, author, "X a", None, now, now).await;
-        let copy_b = insert_plan_item(app, stage_b, author, "X b", Some(copy_a), now, now).await;
+        let live_item = insert_plan_item(app, LIVE_STAGE_ID, author, "X", now - 10, now - 10).await;
+        insert_plan_deletion(app, stage_a, live_item, now).await;
+        insert_plan_deletion(app, stage_b, live_item, now).await;
 
         let conflicts = app
             .stage()
@@ -1077,7 +1079,7 @@ fn an_item_staged_in_two_stages_is_a_cross_stage_conflict() {
             .expect("detect should work");
         let conflict = conflicts
             .iter()
-            .find(|c| c.entity_type == "item" && c.entity_id == copy_a.to_string())
+            .find(|c| c.entity_type == "item" && c.entity_id == live_item.to_string())
             .unwrap_or_else(|| panic!("no item conflict reported: {conflicts:?}"));
         match &conflict.conflict_type {
             ConflictType::CrossStage { other_stages } => assert_eq!(
@@ -1088,15 +1090,7 @@ fn an_item_staged_in_two_stages_is_a_cross_stage_conflict() {
             other => panic!("expected CrossStage, got {other:?}"),
         }
 
-        cleanup_plan_test(
-            app,
-            &[copy_a, copy_b],
-            &[],
-            &[],
-            &[author],
-            &[stage_a, stage_b],
-        )
-        .await;
+        cleanup_plan_test(app, &[live_item], &[], &[], &[author], &[stage_a, stage_b]).await;
     });
 }
 
@@ -1112,7 +1106,7 @@ fn publishing_an_item_deletion_removes_live_references_to_it() {
         let now = chrono::Utc::now().timestamp();
         let menu = format!("b400e_{}", &Uuid::now_v7().simple().to_string()[20..]);
 
-        let doomed = insert_plan_item(app, LIVE_STAGE_ID, author, "Doomed", None, now, now).await;
+        let doomed = insert_plan_item(app, LIVE_STAGE_ID, author, "Doomed", now, now).await;
         let source = format!("/item/{doomed}");
         let path = format!("/b400e-doomed-{}", Uuid::now_v7().simple());
         insert_plan_alias(app, LIVE_STAGE_ID, &source, &path).await;
@@ -1178,7 +1172,7 @@ fn a_staged_alias_to_an_item_on_another_stage_is_held_back() {
         let author = create_test_author(app).await;
         let now = chrono::Utc::now().timestamp();
 
-        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", None, now, now).await;
+        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", now, now).await;
         let path = format!("/b400e-held-{}", Uuid::now_v7().simple());
         insert_plan_alias(app, stage_a, &format!("/item/{elsewhere}"), &path).await;
 
@@ -1311,17 +1305,9 @@ fn a_skipped_alias_to_a_deleted_item_stays_on_its_stage() {
         let stage_b = common::create_test_stage(app, "skdel_b").await;
         let author = create_test_author(app).await;
         let now = chrono::Utc::now().timestamp();
-        let doomed = insert_plan_item(
-            app,
-            LIVE_STAGE_ID,
-            author,
-            "Doomed",
-            None,
-            now - 10,
-            now - 10,
-        )
-        .await;
-        let other = insert_plan_item(app, stage_b, author, "Other", None, now, now).await;
+        let doomed =
+            insert_plan_item(app, LIVE_STAGE_ID, author, "Doomed", now - 10, now - 10).await;
+        let other = insert_plan_item(app, stage_b, author, "Other", now, now).await;
         let path = format!("/b400e-skdel-{}", Uuid::now_v7().simple());
         insert_plan_alias(app, stage_a, &format!("/item/{doomed}"), &path).await;
         insert_plan_alias(app, stage_b, &format!("/item/{other}"), &path).await;
@@ -1377,7 +1363,7 @@ fn a_child_menu_link_stays_on_the_stage_with_its_held_parent() {
         let author = create_test_author(app).await;
         let now = chrono::Utc::now().timestamp();
         let menu = format!("b400e_{}", &Uuid::now_v7().simple().to_string()[20..]);
-        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", None, now, now).await;
+        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", now, now).await;
         let parent =
             insert_plan_menu_link(app, stage_a, &menu, &format!("/item/{elsewhere}")).await;
         let child = insert_plan_menu_link(app, stage_a, &menu, "/contact").await;
@@ -1436,7 +1422,7 @@ fn an_upper_case_alias_to_an_item_on_another_stage_is_held_back() {
         let stage_b = common::create_test_stage(app, "upper_b").await;
         let author = create_test_author(app).await;
         let now = chrono::Utc::now().timestamp();
-        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", None, now, now).await;
+        let elsewhere = insert_plan_item(app, stage_b, author, "Elsewhere", now, now).await;
         let path = format!("/b400e-upper-{}", Uuid::now_v7().simple());
         let source = format!("/item/{}", elsewhere.to_string().to_uppercase());
         insert_plan_alias(app, stage_a, &source, &path).await;
