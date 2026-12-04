@@ -32,14 +32,18 @@ use trovato_sdk::host_errors;
 use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
 
-/// A second content type, so a filter has something to tell apart.
-const BLOG: &str = "b257blog";
+/// The second content type of the test that owns `term`, so a filter has
+/// something to tell apart. Each test has its own, so one test's cleanup
+/// never removes the type another is still using.
+fn blog_of(term: &str) -> String {
+    format!("b257b{}", &term[term.len() - 12..])
+}
 
-async fn ensure_blog_type(app: &TestApp) {
-    app.cleanup_content_type_on_exit(BLOG);
+async fn ensure_type(app: &TestApp, name: &str) {
+    app.cleanup_content_type_on_exit(name);
     app.state
         .content_types()
-        .replace(BLOG, "Field Notes", None, json!({"fields": []}))
+        .replace(name, "Field Notes", None, json!({"fields": []}))
         .await
         .expect("create the second content type");
 }
@@ -55,7 +59,9 @@ fn unique_term(prefix: &str) -> String {
 
 /// An item of `item_type` titled `"{term} {suffix}"`, deleted at the end.
 async fn item(app: &TestApp, item_type: &str, term: &str, suffix: &str, status: i16) -> Uuid {
-    ensure_blog_type(app).await;
+    if item_type != "page" {
+        ensure_type(app, item_type).await;
+    }
     let id = app
         .state
         .items()
@@ -91,9 +97,9 @@ async fn fixture(app: &TestApp, term: &str) -> (Vec<Uuid>, Vec<Uuid>) {
     let mut blogs = Vec::new();
     pages.push(item(app, "page", term, "b", 1).await);
     pages.push(item(app, "page", term, "d", 1).await);
-    blogs.push(item(app, BLOG, term, "a", 1).await);
-    blogs.push(item(app, BLOG, term, "c", 1).await);
-    blogs.push(item(app, BLOG, term, "e", 1).await);
+    blogs.push(item(app, &blog_of(term), term, "a", 1).await);
+    blogs.push(item(app, &blog_of(term), term, "c", 1).await);
+    blogs.push(item(app, &blog_of(term), term, "e", 1).await);
     (pages, blogs)
 }
 
@@ -175,7 +181,7 @@ fn backend_type_filter_and_sorts_change_the_answer() {
         assert_eq!(backend(app, &term, &all, 50, 0).await.0, 5);
 
         let only_blogs = SearchFilter {
-            types: vec![BLOG.to_string()],
+            types: vec![blog_of(&term)],
             ..Default::default()
         };
         let (total, ids) = backend(app, &term, &only_blogs, 50, 0).await;
@@ -183,7 +189,7 @@ fn backend_type_filter_and_sorts_change_the_answer() {
         assert!(ids.iter().all(|id| blogs.contains(id)));
 
         let both = SearchFilter {
-            types: vec![BLOG.to_string(), "page".to_string()],
+            types: vec![blog_of(&term), "page".to_string()],
             ..Default::default()
         };
         assert_eq!(backend(app, &term, &both, 50, 0).await.0, 5);
@@ -234,7 +240,7 @@ fn backend_id_restriction_narrows_and_empty_matches_nothing() {
         assert!(ids.contains(&pages[0]) && ids.contains(&blogs[1]));
 
         let with_type = SearchFilter {
-            types: vec![BLOG.to_string()],
+            types: vec![blog_of(&term)],
             item_ids: Some(vec![pages[0], blogs[1]]),
             ..Default::default()
         };
@@ -258,8 +264,8 @@ fn backend_filter_cannot_widen_access() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257acc");
-        let draft = item(app, BLOG, &term, "draft", 0).await;
-        let live = item(app, BLOG, &term, "live", 1).await;
+        let draft = item(app, &blog_of(&term), &term, "draft", 0).await;
+        let live = item(app, &blog_of(&term), &term, "live", 1).await;
         let visibility = app
             .state
             .items()
@@ -269,7 +275,7 @@ fn backend_filter_cannot_widen_access() {
             )
             .await;
         let filter = SearchFilter {
-            types: vec![BLOG.to_string()],
+            types: vec![blog_of(&term)],
             item_ids: Some(vec![draft, live]),
             ..Default::default()
         };
@@ -284,6 +290,74 @@ fn backend_filter_cannot_widen_access() {
     });
 }
 
+/// A valid type is found wherever it stands in a long list of unknown names,
+/// and the types a form offers are the ones the viewer finds items of.
+#[test]
+fn backend_type_list_and_offered_types() {
+    run_test(async {
+        let app = shared_app().await;
+        let term = unique_term("zqb257typ");
+        let blog = blog_of(&term);
+        fixture(app, &term).await;
+
+        let mut asked: Vec<String> = (0..80).map(|n| format!("nosuchtype{n}")).collect();
+        asked.push("page".to_string());
+        asked.push("page".to_string());
+        asked.push(blog.clone());
+        let known = app.state.search().known_types(&asked).await.unwrap();
+        assert_eq!(known, vec!["page".to_string(), blog.clone()]);
+
+        // A type with only an unpublished item is offered to the one who may
+        // see it and not to a visitor who may not.
+        let drafts = format!("{}d", blog_of(&term));
+        let draft_term = unique_term("zqb257drf");
+        item(app, &drafts, &draft_term, "mine", 0).await;
+        let visitor = app
+            .state
+            .items()
+            .search_visibility(
+                &viewer(&["search content", "access content"]),
+                &[LIVE_STAGE_ID],
+            )
+            .await;
+        let offered = app
+            .state
+            .search()
+            .filterable_types(&draft_term, &visitor)
+            .await
+            .unwrap();
+        assert!(offered.is_empty(), "{offered:?}");
+        let admin_visibility = app
+            .state
+            .items()
+            .search_visibility(&admin(), &[LIVE_STAGE_ID])
+            .await;
+        let offered = app
+            .state
+            .search()
+            .filterable_types(&draft_term, &admin_visibility)
+            .await
+            .unwrap();
+        assert_eq!(offered, vec![drafts]);
+        // Only the types of the matches, and none for an empty query.
+        let offered = app
+            .state
+            .search()
+            .filterable_types(&term, &admin_visibility)
+            .await
+            .unwrap();
+        assert_eq!(offered, vec![blog, "page".to_string()]);
+        assert!(
+            app.state
+                .search()
+                .filterable_types("  ", &admin_visibility)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
 // =============================================================================
 // Routes
 // =============================================================================
@@ -293,23 +367,24 @@ fn json_type_and_sort_parameters() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257json");
+        let blog = blog_of(&term);
         let (pages, blogs) = fixture(app, &term).await;
         let cookies = searcher(app, "b257json").await;
 
         let (total, _) = api(app, &format!("q={term}"), &cookies).await;
         assert_eq!(total, 5);
-        let (total, ids) = api(app, &format!("q={term}&type=b257blog"), &cookies).await;
+        let (total, ids) = api(app, &format!("q={term}&type={blog}"), &cookies).await;
         assert_eq!(total, 3, "a type filter changes the count");
         assert!(ids.iter().all(|id| strings(&blogs).contains(id)));
 
         // Repeated, comma list, and both.
-        let (total, _) = api(app, &format!("q={term}&type=b257blog&type=page"), &cookies).await;
+        let (total, _) = api(app, &format!("q={term}&type={blog}&type=page"), &cookies).await;
         assert_eq!(total, 5);
-        let (total, _) = api(app, &format!("q={term}&type=b257blog,page"), &cookies).await;
+        let (total, _) = api(app, &format!("q={term}&type={blog},page"), &cookies).await;
         assert_eq!(total, 5);
         let (total, _) = api(
             app,
-            &format!("q={term}&type=page&type=b257blog,page"),
+            &format!("q={term}&type=page&type={blog},page"),
             &cookies,
         )
         .await;
@@ -318,7 +393,7 @@ fn json_type_and_sort_parameters() {
         // An unknown type is ignored, not an error and not an empty page.
         let (total, _) = api(app, &format!("q={term}&type=nosuchtype"), &cookies).await;
         assert_eq!(total, 5);
-        let (total, _) = api(app, &format!("q={term}&type=b257blog,nosuchtype"), &cookies).await;
+        let (total, _) = api(app, &format!("q={term}&type={blog},nosuchtype"), &cookies).await;
         assert_eq!(total, 3);
 
         let (_, newest) = api(app, &format!("q={term}&sort=newest&per_page=50"), &cookies).await;
@@ -358,12 +433,13 @@ fn html_form_and_pager_keep_parameters() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257html");
+        let blog = blog_of(&term);
         fixture(app, &term).await;
         let cookies = searcher(app, "b257html").await;
 
         let (status, html) = get(
             app,
-            &format!("/search?q={term}&type=b257blog&sort=title&limit=2"),
+            &format!("/search?q={term}&type={blog}&sort=title&limit=2"),
             &cookies,
         )
         .await;
@@ -380,7 +456,7 @@ fn html_form_and_pager_keep_parameters() {
             "<input type=\"hidden\" name=\"q\" value=\"{term}\">"
         )));
         // Every checkbox has its label.
-        for name in [BLOG, "page"] {
+        for name in [blog_of(&term).as_str(), "page"] {
             assert!(
                 html.contains(&format!("id=\"search-type-{name}\"")),
                 "{name} is offered"
@@ -388,7 +464,9 @@ fn html_form_and_pager_keep_parameters() {
             assert!(html.contains(&format!("<label for=\"search-type-{name}\">")));
         }
         // Current values are kept.
-        let blog_box = html.find("id=\"search-type-b257blog\"").unwrap();
+        let blog_box = html
+            .find(&format!("id=\"search-type-{}\"", blog_of(&term)))
+            .unwrap();
         assert!(html[blog_box..blog_box + 120].contains("checked"));
         let page_box = html.find("id=\"search-type-page\"").unwrap();
         assert!(!html[page_box..page_box + 120].contains("checked"));
@@ -399,7 +477,33 @@ fn html_form_and_pager_keep_parameters() {
         // The pager keeps q, type, sort and limit.
         assert!(
             html.contains(&format!(
-                "/search?q={term}&amp;type=b257blog&amp;sort=title&amp;limit=2&amp;page=2"
+                "/search?q={term}&amp;type={blog}&amp;sort=title&amp;limit=2&amp;page=2"
+            )),
+            "{html}"
+        );
+
+        // Editing the query keeps the filter, the sort and the page size: the
+        // search box carries them as hidden fields.
+        for (name, value) in [("type", blog.as_str()), ("sort", "title"), ("limit", "2")] {
+            let tag = html
+                .match_indices("<input")
+                .map(|(i, _)| &html[i..i + html[i..].find('>').unwrap()])
+                .find(|t| t.contains("hidden") && t.contains(&format!("name=\"{name}\"")));
+            let tag = tag.unwrap_or_else(|| panic!("no hidden {name} in the search form"));
+            assert!(tag.contains(&format!("value=\"{value}\"")), "{tag}");
+        }
+
+        // Every pair of the request but `page` rides along, an explicit
+        // default sort and a parameter the kernel does not know included.
+        let (_, html) = get(
+            app,
+            &format!("/search?q={term}&sort=relevance&limit=2&utm=x&page=1"),
+            &cookies,
+        )
+        .await;
+        assert!(
+            html.contains(&format!(
+                "/search?q={term}&amp;sort=relevance&amp;limit=2&amp;utm=x&amp;page=2"
             )),
             "{html}"
         );
@@ -537,7 +641,7 @@ fn host_search_filters_sorts_and_restricts() {
 
         let blogs_only = search_items(
             app,
-            &json!({"query": term, "types": [BLOG, "nosuchtype"], "sort": "title"}),
+            &json!({"query": term, "types": [blog_of(&term), "nosuchtype"], "sort": "title"}),
             user(),
             false,
         )
@@ -576,8 +680,8 @@ fn host_search_never_shows_what_the_search_page_hides() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257priv");
-        let live = item(app, BLOG, &term, "live", 1).await;
-        let draft = item(app, BLOG, &term, "draft", 0).await;
+        let live = item(app, &blog_of(&term), &term, "live", 1).await;
+        let draft = item(app, &blog_of(&term), &term, "draft", 0).await;
         let user = viewer(&["search content", "access content"]);
 
         let answer = search_items(
@@ -614,7 +718,7 @@ fn host_search_needs_the_search_permissions() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257perm");
-        item(app, BLOG, &term, "live", 1).await;
+        item(app, &blog_of(&term), &term, "live", 1).await;
         for perms in [&[][..], &["search content"][..], &["access content"][..]] {
             let answer = search_items(app, &json!({"query": term}), viewer(perms), false).await;
             assert_eq!(
@@ -667,9 +771,14 @@ fn host_search_refuses_too_many_ids_and_caps_the_limit() {
         let malformed = search_items(app, &json!({"nope": 1}), user(), false).await;
         assert_eq!(malformed.code, host_errors::ERR_PARAM_DESERIALIZE);
 
-        // A limit above 50 is cut to 50, not refused.
+        // A limit above 50 is cut to 50, not refused: with more than 50
+        // matches, exactly 50 come back and the total still counts them all.
+        for n in 0..51 {
+            item(app, "page", &term, &format!("extra{n}"), 1).await;
+        }
         let big = search_items(app, &json!({"query": term, "limit": 5000}), user(), false).await;
-        assert!(big.json()["items"].as_array().unwrap().len() <= 50);
+        assert_eq!(big.json()["items"].as_array().unwrap().len(), 50);
+        assert_eq!(big.json()["total"], 56);
     });
 }
 
@@ -679,7 +788,7 @@ fn host_search_background_needs_the_capability() {
     run_test(async {
         let app = shared_app().await;
         let term = unique_term("zqb257bg");
-        item(app, BLOG, &term, "live", 1).await;
+        item(app, &blog_of(&term), &term, "live", 1).await;
         let denied = search_items(
             app,
             &json!({"query": term}),

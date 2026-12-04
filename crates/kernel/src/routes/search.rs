@@ -160,12 +160,13 @@ impl FilterParams {
     /// Parse the raw query string.
     pub fn parse(raw: Option<&str>) -> Self {
         let mut types: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut sort = None;
         for (key, value) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
             match key.as_ref() {
                 "type" | "type[]" => {
                     for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                        if !types.iter().any(|t| t == name) {
+                        if seen.insert(name.to_string()) {
                             types.push(name.to_string());
                         }
                     }
@@ -182,12 +183,17 @@ impl FilterParams {
 
     /// The backend filter: the types the site has (an unknown name is
     /// ignored, never an error), and the sort.
-    pub async fn to_filter(&self, state: &AppState) -> crate::search::SearchFilter {
-        crate::search::SearchFilter {
-            types: state.search().known_types(&self.types).await,
+    ///
+    /// # Errors
+    ///
+    /// When the site's types cannot be listed: a filtered search never
+    /// widens to every type because a lookup failed.
+    pub async fn to_filter(&self, state: &AppState) -> anyhow::Result<crate::search::SearchFilter> {
+        Ok(crate::search::SearchFilter {
+            types: state.search().known_types(&self.types).await?,
             item_ids: None,
             sort: self.sort,
-        }
+        })
     }
 }
 
@@ -267,7 +273,6 @@ async fn search_html(
     let limit = params.limit.clamp(1, 50);
     let offset = (page - 1) * limit;
     let filter_params = FilterParams::parse(raw.as_deref());
-    let filter = filter_params.to_filter(&state).await;
 
     // Live, or the session's stage with Live beneath it for a holder of
     // `use stages`: the one resolver every read path uses.
@@ -275,6 +280,18 @@ async fn search_html(
     if !may_search(&viewer) {
         return super::helpers::render_forbidden("You are not allowed to search this site.");
     }
+    // Resolved after the permission check: a refused viewer costs no lookup.
+    let filter = match filter_params.to_filter(&state).await {
+        Ok(filter) => filter,
+        Err(e) => {
+            tracing::error!(error = %e, "search type filter could not be resolved");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("Search error".to_string()),
+            )
+                .into_response();
+        }
+    };
     let stage_ids = read_stages(&state, &viewer, session_stage(&session).await).await;
     // The one statement of what this viewer may be shown (B248): the count
     // and the page below are both built from it, so they agree by
@@ -347,6 +364,35 @@ async fn search_html(
             .attribute("aria-label", "Search"),
     )
     .attribute("class", "search-form");
+    // Editing the query keeps the filter, the sort and the page size.
+    let form = {
+        let mut form = form;
+        if !filter.types.is_empty() {
+            form = form.element(
+                "type",
+                crate::form::FormElement::hidden()
+                    .default_value(filter.types.join(","))
+                    .weight(2),
+            );
+        }
+        if filter.sort != crate::search::SearchSort::Relevance {
+            form = form.element(
+                "sort",
+                crate::form::FormElement::hidden()
+                    .default_value(filter.sort.as_str())
+                    .weight(3),
+            );
+        }
+        if params.limit != default_limit() {
+            form = form.element(
+                "limit",
+                crate::form::FormElement::hidden()
+                    .default_value(limit.to_string())
+                    .weight(4),
+            );
+        }
+        form
+    };
     let search_form = match super::admin_form::render_as(&state, &session, &viewer, form, &[]).await
     {
         Ok(html) => html,
@@ -356,7 +402,7 @@ async fn search_html(
     // The filter controls (B257): the types this viewer may find, each
     // checked when the request asked for it, and the sorts. Both are plain
     // data for the template's GET form, which works without JavaScript.
-    let offered = match state.search().filterable_types(&visibility).await {
+    let offered = match state.search().filterable_types(&query, &visibility).await {
         Ok(types) => types,
         Err(e) => {
             tracing::warn!(error = %e, "search type filter could not be listed");
@@ -384,21 +430,24 @@ async fn search_html(
             selected: *s == filter.sort,
         })
         .collect();
-    // The query string every pager link keeps, without `page`.
+    // The query string every pager link keeps: every pair of the request
+    // as it was sent, except `page`.
     let pager_query = {
         let mut pager = url::form_urlencoded::Serializer::new(String::new());
-        pager.append_pair("q", &query);
-        for t in &filter.types {
-            pager.append_pair("type", t);
+        let mut has_q = false;
+        for (key, value) in url::form_urlencoded::parse(raw.as_deref().unwrap_or("").as_bytes()) {
+            if key == "page" {
+                continue;
+            }
+            has_q |= key == "q";
+            pager.append_pair(&key, &value);
         }
-        if filter.sort != crate::search::SearchSort::Relevance {
-            pager.append_pair("sort", filter.sort.as_str());
-        }
-        if params.limit != default_limit() {
-            pager.append_pair("limit", &limit.to_string());
+        if !has_q {
+            pager.append_pair("q", &query);
         }
         pager.finish()
     };
+    let limit_param = (params.limit != default_limit()).then_some(limit);
     // Build template context
     let mut context = Context::new();
     context.insert("search_form", &search_form);
@@ -406,6 +455,7 @@ async fn search_html(
     context.insert("type_options", &type_options);
     context.insert("sort_options", &sort_options);
     context.insert("pager_query", &pager_query);
+    context.insert("limit_param", &limit_param);
     context.insert(
         "filters_active",
         &(!filter.types.is_empty() || filter.sort != crate::search::SearchSort::Relevance),
@@ -462,7 +512,7 @@ async fn search_json(
     RawQuery(raw): RawQuery,
 ) -> Response {
     let window = paging.window(SEARCH_PER_PAGE, SEARCH_MAX_PER_PAGE);
-    let filter = FilterParams::parse(raw.as_deref()).to_filter(&state).await;
+    let filter_params = FilterParams::parse(raw.as_deref());
     let query = params.q.unwrap_or_default();
     if query.len() > crate::search::MAX_QUERY_LENGTH {
         return crate::error::AppError::bad_request(format!(
@@ -485,6 +535,18 @@ async fn search_json(
         )
         .into_response();
     }
+    // Resolved after the permission check: a refused viewer costs no lookup.
+    let filter = match filter_params.to_filter(&state).await {
+        Ok(filter) => filter,
+        Err(e) => {
+            tracing::error!(error = %e, "search type filter could not be resolved");
+            return crate::error::AppError::with_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Search failed",
+            )
+            .into_response();
+        }
+    };
     let stage_ids = read_stages(&state, &viewer, session_stage(&session).await).await;
     // The one statement of what this viewer may be shown (B248): the count
     // and the page below are both built from it, so they agree by

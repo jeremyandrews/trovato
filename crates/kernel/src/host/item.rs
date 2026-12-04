@@ -655,7 +655,13 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let stages = caller.data().request.read_stages().to_vec();
                     let limit = input.limit.unwrap_or(10).clamp(1, MAX_SEARCH_ITEMS_LIMIT);
                     let offset = input.offset.unwrap_or(0).max(0);
-                    let types = search.known_types(&input.types.unwrap_or_default()).await;
+                    let types = match search.known_types(&input.types.unwrap_or_default()).await {
+                        Ok(types) => types,
+                        Err(e) => {
+                            warn!(error = %e, "search-items host function failed");
+                            return host_errors::ERR_SQL_FAILED;
+                        }
+                    };
                     let filter = crate::search::SearchFilter {
                         types,
                         item_ids: input.item_ids,

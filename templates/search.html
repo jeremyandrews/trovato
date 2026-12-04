@@ -22,6 +22,7 @@
            narrows a search without retyping it. #}
         <form class="search-filters" method="get" action="{{ language_prefix | default(value="") }}/search">
             <input type="hidden" name="q" value="{{ query }}">
+            {% if limit_param %}<input type="hidden" name="limit" value="{{ limit_param }}">{% endif %}
             {% if type_options | length > 0 %}
             <fieldset class="search-filter-types">
                 <legend>{{ t(s="Content type") }}</legend>

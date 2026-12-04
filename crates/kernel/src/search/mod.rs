@@ -199,13 +199,16 @@ pub struct SearchFilter {
 /// caller (the host call answers an error), never truncated.
 pub const MAX_RESTRICT_IDS: usize = 10_000;
 
-/// The filter's `WHERE` terms for the count statement (`$4` types, `$5` ids).
-const FILTER_SQL_COUNT: &str = "(cardinality($4::text[]) = 0 OR item.type = ANY($4::text[])) \
-     AND ($5::uuid[] IS NULL OR item.id = ANY($5::uuid[]))";
-
-/// The same terms for the page statement (`$8` types, `$9` ids).
-const FILTER_SQL_PAGE: &str = "(cardinality($8::text[]) = 0 OR item.type = ANY($8::text[])) \
-     AND ($9::uuid[] IS NULL OR item.id = ANY($9::uuid[]))";
+/// The filter's `WHERE` terms: the types bound at `$types` and the id
+/// restriction bound at `$ids`. Every statement of a search (the plugin
+/// region, the count, the page) takes its restriction from here, so they
+/// cannot disagree about which rows are in.
+fn filter_sql(types: usize, ids: usize) -> String {
+    format!(
+        "(cardinality(${types}::text[]) = 0 OR item.type = ANY(${types}::text[])) \
+         AND (${ids}::uuid[] IS NULL OR item.id = ANY(${ids}::uuid[]))"
+    )
+}
 
 /// What a search may return to a viewer: the single statement the count query
 /// and the page query are both built from, so they agree by construction and
@@ -390,7 +393,12 @@ impl SearchVisibility {
     /// (`$1` the query text, `$2` the stage list): nothing when no plugin
     /// answers `tap_item_access`, or when more rows than
     /// [`PLUGIN_REGION_LIMIT`] match.
-    async fn plugin_correction(&self, pool: &PgPool, ts_query: &str) -> Result<PluginCorrection> {
+    async fn plugin_correction(
+        &self,
+        pool: &PgPool,
+        ts_query: &str,
+        filter: &SearchFilter,
+    ) -> Result<PluginCorrection> {
         let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
             return Ok(PluginCorrection::default());
         };
@@ -408,13 +416,16 @@ impl SearchVisibility {
                 "SELECT id, type, author_id, status, stage_id FROM item \
                  WHERE search_vector @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2) AND ({region}){ungoverned} \
-                 LIMIT $3",
+                 AND {restriction} LIMIT $3",
                 region = plugins.region,
+                restriction = filter_sql(4, 5),
             )),
         )
         .bind(ts_query)
         .bind(&self.stage_ids)
         .bind(PLUGIN_REGION_LIMIT + 1)
+        .bind(&filter.types)
+        .bind(filter.item_ids.as_deref())
         .fetch_all(pool)
         .await
         .context("failed to find the rows plugins decide")?;
@@ -790,44 +801,67 @@ impl SearchService {
     /// The names in `types` that are content types of this site, in the order
     /// given and without repeats (B257). A name the site does not have is
     /// dropped here, so a filter never turns an unknown type into an error or
-    /// an empty page. At most 50 names are considered.
-    pub async fn known_types(&self, types: &[String]) -> Vec<String> {
-        let asked: Vec<String> = types.iter().take(50).cloned().collect();
-        if asked.is_empty() {
-            return Vec::new();
+    /// an empty page, wherever in the list it stands. A failed lookup is an
+    /// error, never an empty answer: an empty list means "every type" to the
+    /// search statements.
+    pub async fn known_types(&self, types: &[String]) -> Result<Vec<String>> {
+        if types.is_empty() {
+            return Ok(Vec::new());
         }
-        let known: Vec<String> =
-            sqlx::query_scalar("SELECT type FROM item_type WHERE type = ANY($1)")
-                .bind(&asked)
+        // The site's own types are few; intersecting in memory keeps the
+        // statement independent of how long the request's list is.
+        let site: std::collections::HashSet<String> =
+            sqlx::query_scalar("SELECT type FROM item_type")
                 .fetch_all(&self.pool)
                 .await
-                .unwrap_or_default();
-        let mut kept: Vec<String> = Vec::new();
-        for name in asked {
-            if known.contains(&name) && !kept.contains(&name) {
-                kept.push(name);
-            }
-        }
-        kept
+                .context("failed to list content types")?
+                .into_iter()
+                .collect();
+        let mut seen = std::collections::HashSet::new();
+        Ok(types
+            .iter()
+            .filter(|name| site.contains(*name) && seen.insert(name.as_str()))
+            .cloned()
+            .collect())
     }
 
-    /// The content types the search form offers a viewer (B257): types with
-    /// at least one indexed item on the viewer's stages that is published (any
-    /// status for an administrator). A type filter only narrows, so naming a
-    /// type here never shows an item the access predicate hides.
-    pub async fn filterable_types(&self, visibility: &SearchVisibility) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT type FROM item \
-             WHERE search_vector IS NOT NULL AND stage_id = ANY($1) \
-               AND (status = 1 OR $2) \
-             ORDER BY type",
+    /// The content types the search form offers a viewer (B257): the types of
+    /// the items this query finds for them, under the same predicate the count
+    /// and the page use (stage, status, group, site and plugin rules), so a
+    /// type with nothing the viewer may see is never named. No statement runs
+    /// for an empty query.
+    pub async fn filterable_types(
+        &self,
+        query: &str,
+        visibility: &SearchVisibility,
+    ) -> Result<Vec<String>> {
+        let query_clean = query.trim();
+        if query_clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let built_query = build_prefix_tsquery(&crate::content::page_meta::text_of(query_clean));
+        let ts_query = built_query.as_str();
+        let correction = visibility
+            .plugin_correction(&self.pool, ts_query, &SearchFilter::default())
+            .await?;
+        let predicate = visibility.predicate_with(&correction, 4, 5);
+        let mut types = sqlx::query_scalar::<_, String>(
+            // Built from the access predicate, whose names and ids the query
+            // builder escaped: no raw input.
+            AssertSqlSafe(format!(
+                "SELECT DISTINCT type FROM item WHERE ({predicate}) ORDER BY type"
+            )),
         )
+        .bind(ts_query)
         .bind(visibility.stage_ids.as_slice())
-        .bind(visibility.admin_bypass)
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list searchable types")?;
-        Ok(rows.into_iter().map(|(t,)| t).collect())
+        .bind(visibility.own_unpublished_author);
+        if !correction.is_empty() {
+            types = types.bind(&correction.denied).bind(&correction.granted);
+        }
+        types
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list searchable types")
     }
 
     /// Search for items matching the query.
@@ -898,14 +932,17 @@ impl SearchService {
         // The plugins' answers on the rows they may decide go into both
         // statements alike, so the total still counts exactly the rows the
         // pages show.
-        let correction = visibility.plugin_correction(&self.pool, ts_query).await?;
+        let correction = visibility
+            .plugin_correction(&self.pool, ts_query, filter)
+            .await?;
         let corrected = !correction.is_empty();
         // The filter binds sit before the plugins' lists, so each statement
         // keeps one fixed numbering. The restriction is outside the access
         // predicate and outside a plugin's grant, so it can only narrow.
         let predicate = format!(
-            "({}) AND {FILTER_SQL_COUNT}",
-            visibility.predicate_with(&correction, 6, 7)
+            "({}) AND {}",
+            visibility.predicate_with(&correction, 6, 7),
+            filter_sql(4, 5)
         );
         let predicate = predicate.as_str();
 
@@ -933,8 +970,9 @@ impl SearchService {
             .await
             .context("failed to count search results")?;
         let predicate = format!(
-            "({}) AND {FILTER_SQL_PAGE}",
-            visibility.predicate_with(&correction, 10, 11)
+            "({}) AND {}",
+            visibility.predicate_with(&correction, 10, 11),
+            filter_sql(8, 9)
         );
         let predicate = predicate.as_str();
 

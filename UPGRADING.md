@@ -109,8 +109,9 @@ paging URLs behave as before. Nothing to migrate.
   `pager_query`. A site template that is not updated keeps working, but shows no
   controls and its pager links drop `type` and `sort`. To offer them, render the
   new context values: `type_options` (`name`, `label`, `checked`),
-  `sort_options` (`value`, `label`, `selected`), `filters_active` and
-  `pager_query` (the encoded query string without `page`; print it as
+  `sort_options` (`value`, `label`, `selected`), `filters_active`, `limit_param`
+  (the page size when it is not the default, kept as a hidden field) and
+  `pager_query` (every pair of the request except `page`; print it as
   `/search?{{ pager_query }}&page={{ next_page }}`). Copy the form from the
   kernel's `templates/search.html`; it is a GET form with a fieldset and
   legend, labelled controls and no script.
