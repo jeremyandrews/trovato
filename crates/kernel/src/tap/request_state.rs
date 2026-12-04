@@ -30,7 +30,7 @@ use crate::services::crypto_keys::CryptoKeyRegistry;
 /// (`variables::set`) can flush the *same* cache the read paths consult
 /// (design amendment α — config-driven field-rule changes take effect on the
 /// next request instead of riding the ≤5-minute TTL).
-pub fn new_field_access_cache() -> Cache<String, bool> {
+pub fn new_field_access_cache() -> Cache<(Option<Uuid>, String), bool> {
     Cache::builder()
         .max_capacity(10_000)
         .time_to_live(Duration::from_secs(300))
@@ -282,7 +282,7 @@ pub struct RequestServices {
     /// have the next request reflect the change. Each constructor defaults to a
     /// fresh cache; production overrides it with the one shared instance via
     /// [`RequestServices::with_field_access_cache`] on the `AppState` template.
-    pub field_access_cache: Arc<Cache<String, bool>>,
+    pub field_access_cache: Arc<Cache<(Option<Uuid>, String), bool>>,
     /// Email delivery, for the `mail` host interface.
     ///
     /// `None` when the site has no `SMTP_HOST` configured, which is the same
@@ -406,7 +406,10 @@ impl RequestServices {
     /// production tap dispatch — and the `variables::set` flush — operate on the
     /// same cache `ItemService` reads.
     #[must_use]
-    pub fn with_field_access_cache(mut self, cache: Arc<Cache<String, bool>>) -> Self {
+    pub fn with_field_access_cache(
+        mut self,
+        cache: Arc<Cache<(Option<Uuid>, String), bool>>,
+    ) -> Self {
         self.field_access_cache = cache;
         self
     }
@@ -521,7 +524,7 @@ impl std::fmt::Debug for RequestServices {
                 "plugin_runtime",
                 &self.plugin_runtime.as_ref().map(|_| "PluginRuntime"),
             )
-            .field("field_access_cache", &"Cache<String, bool>")
+            .field("field_access_cache", &"Cache<(Option<Uuid>, String), bool>")
             .field("email", &self.email.as_ref().map(|_| "EmailService"))
             .field(
                 "crypto_keys",

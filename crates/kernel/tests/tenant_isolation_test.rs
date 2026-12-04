@@ -166,6 +166,12 @@ async fn seed_blog(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
         // Children before parents: the content tables reference `tenant`
         // without a cascade.
         for sql in [
+            "DELETE FROM plugin_queue WHERE tenant_id = $1",
+            "DELETE FROM config_stage_association WHERE target_revision_id IN \
+             (SELECT id FROM config_revision WHERE tenant_id = $1)",
+            "DELETE FROM config_revision WHERE tenant_id = $1",
+            "DELETE FROM site_config WHERE tenant_id = $1",
+            "DELETE FROM item_embed_status WHERE item_id IN (SELECT id FROM item WHERE tenant_id = $1)",
             "DELETE FROM file_reference WHERE tenant_id = $1",
             "DELETE FROM file_managed WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
@@ -3560,6 +3566,572 @@ fn a_write_from_outside_a_blog_keeps_each_row_on_its_blog() {
             "{} row(s) failed:\n{}",
             failures.len(),
             failures.join("\n")
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Part 4 (BG4f): caches, plugin storage, jobs and settings revisions per blog.
+// ---------------------------------------------------------------------------
+
+/// A signed in user who is no administrator, removed when the test ends.
+async fn plain_user(app: &TestApp) -> trovato_kernel::models::User {
+    let id = Uuid::now_v7();
+    let name = format!("bg4f_{}", &id.simple().to_string()[16..]);
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status, is_admin) \
+         VALUES ($1, $2, 'not a hash', $3, 1, false)",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(format!("{name}@tenant-isolation-test.invalid"))
+    .execute(&app.db)
+    .await
+    .expect("create a plain user");
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    trovato_kernel::models::User::find_by_id(&app.db, id)
+        .await
+        .expect("load the plain user")
+        .expect("the plain user exists")
+}
+
+/// What a user's roles were found to grant on blog A is never answered on
+/// blog B: the grant is withdrawn behind the cache's back (no invalidation),
+/// so only a fresh load on B can see that it is gone.
+#[test]
+fn a_permission_cached_on_one_blog_is_not_held_on_another() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.write().await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4f-pa", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4f-pb", admin).await;
+        let user = plain_user(app).await;
+        let permission = format!("bg4f test permission {}", Uuid::now_v7().simple());
+        common::grant_via_role(app, user.id, &[permission.as_str()]).await;
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+
+        let permissions = app.state.permissions();
+        let on_a = tenant_scope::scope(scope_of(tenant_a), permissions.user_permissions(&user))
+            .await
+            .expect("permissions on A");
+        // A direct statement: no invalidation, no generation bump.
+        sqlx::query("DELETE FROM role_permissions WHERE permission = $1")
+            .bind(&permission)
+            .execute(&app.db)
+            .await
+            .expect("withdraw the grant");
+        let on_b = tenant_scope::scope(scope_of(tenant_b), permissions.user_permissions(&user))
+            .await
+            .expect("permissions on B");
+        permissions.invalidate_user(user.id);
+
+        assert!(on_a.contains(&permission), "the grant was held on A");
+        assert!(
+            !on_b.contains(&permission),
+            "B answered the permission A had cached"
+        );
+    });
+}
+
+/// Every in process cache warmed on blog B answers B's entry only: the item,
+/// a shared category's tag list and a gather's outbound alias, read again on
+/// A, are A's own. (The navigation's menus are
+/// `menu_links_and_tiles_render_per_blog`'s row.)
+#[test]
+fn an_in_process_cache_warmed_on_one_blog_never_serves_another() {
+    run_test(async {
+        let app = host_app();
+        let _turn = CACHE_TURN.write().await;
+        ensure_item_type(app).await;
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4f-ca", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4f-cb", admin).await;
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let mut leaks = Vec::new();
+
+        // The item: loaded on B, then asked for on A.
+        let item_b = item_on(
+            app,
+            tenant_b,
+            &format!("bg4f item {suffix}"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("B's item");
+
+        // A network category, so both blogs see it, with a tag on B only.
+        let category = format!("bg4f_shared_{suffix}");
+        app.state
+            .categories()
+            .create_category(CreateCategory {
+                id: category.clone(),
+                label: category.clone(),
+                description: None,
+                hierarchy: Some(1),
+                weight: None,
+            })
+            .await
+            .expect("network category");
+        {
+            let db = app.db.clone();
+            let category = category.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+                    .bind(&category)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM category WHERE id = $1")
+                    .bind(&category)
+                    .execute(&db)
+                    .await;
+            });
+        }
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            app.state.categories().create_tag(CreateTag {
+                category_id: category.clone(),
+                label: format!("bg4f tag {suffix}"),
+                description: None,
+                slug: None,
+                weight: None,
+                parent_ids: None,
+            }),
+        )
+        .await
+        .expect("B's tag");
+
+        // B's alias of a gather's default path.
+        let query_id = format!("bg4f_gather_{suffix}");
+        tenant_scope::scope(
+            scope_of(tenant_b),
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/gather/{query_id}"),
+                    alias: format!("/bg4f-b-{suffix}"),
+                    language: None,
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            ),
+        )
+        .await
+        .expect("B's gather alias");
+
+        tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
+
+        // Warm every cache on B.
+        let on_b = tenant_scope::scope(scope_of(tenant_b), async {
+            (
+                app.state
+                    .items()
+                    .load(item_b)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                app.state
+                    .categories()
+                    .list_tags(&category)
+                    .await
+                    .expect("B's tags")
+                    .len(),
+                app.state
+                    .gather()
+                    .outbound_alias_for_gather(&query_id)
+                    .await,
+            )
+        })
+        .await;
+        assert!(on_b.0, "B's item loads on B");
+        assert_eq!(on_b.1, 1, "B's tag is listed on B");
+        assert!(on_b.2.is_some(), "B's gather alias resolves on B");
+
+        // Read again on A: nothing of B's.
+        let on_a = tenant_scope::scope(scope_of(tenant_a), async {
+            (
+                app.state
+                    .items()
+                    .load(item_b)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                app.state
+                    .categories()
+                    .list_tags(&category)
+                    .await
+                    .expect("A's tags")
+                    .len(),
+                app.state
+                    .gather()
+                    .outbound_alias_for_gather(&query_id)
+                    .await,
+            )
+        })
+        .await;
+        if on_a.0 {
+            leaks.push("the item cache served B's item on A".to_string());
+        }
+        if on_a.1 != 0 {
+            leaks.push("the tag cache served B's tag list on A".to_string());
+        }
+        if on_a.2.is_some() {
+            leaks.push(format!(
+                "the gather alias cache served B's alias on A: {:?}",
+                on_a.2
+            ));
+        }
+        app.state.items().invalidate(item_b);
+        app.state.gather().clear_outbound_alias_cache();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    });
+}
+
+/// A plugin's cache value and its variable, set while serving blog B, are
+/// not what the same plugin reads while serving blog A, and the network's
+/// own (default tenant) key is today's format.
+#[test]
+fn a_plugin_cache_value_and_variable_set_on_one_blog_are_invisible_on_another() {
+    use trovato_kernel::host::{plugin_cache_key, plugin_cache_tag};
+    use trovato_kernel::models::SiteConfig;
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4f-va", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4f-vb", admin).await;
+
+        // The cache: the key a blog's host call builds is the blog's own.
+        let key_on = |tenant: Uuid| plugin_cache_key(Some(tenant), "bg4f", "bin", "front");
+        assert_ne!(key_on(tenant_a), key_on(tenant_b));
+        assert_eq!(
+            plugin_cache_key(None, "bg4f", "bin", "front"),
+            "plugin:bg4f:bin:front"
+        );
+        assert_eq!(
+            plugin_cache_key(
+                Some(trovato_kernel::models::tenant::DEFAULT_TENANT_ID),
+                "bg4f",
+                "bin",
+                "front"
+            ),
+            "plugin:bg4f:bin:front"
+        );
+        let cache = app.state.cache();
+        let tag_b = plugin_cache_tag(Some(tenant_b), "bg4f", "items");
+        cache
+            .set(&key_on(tenant_b), "b's value", 60, &[&tag_b])
+            .await;
+        let seen_on_a = cache.get(&key_on(tenant_a)).await;
+        // A's tag clear leaves B's entry.
+        cache
+            .invalidate_tag(&plugin_cache_tag(Some(tenant_a), "bg4f", "items"))
+            .await;
+        let b_after_a_clear = cache.get(&key_on(tenant_b)).await;
+        cache.invalidate(&key_on(tenant_b)).await;
+        cache.invalidate_tag(&tag_b).await;
+        assert_eq!(seen_on_a, None, "A read B's plugin cache value");
+        assert_eq!(b_after_a_clear.as_deref(), Some("b's value"));
+
+        // The variable, through the host's own storage call.
+        let key = format!(
+            "plugin.bg4f_{}.setting",
+            &Uuid::now_v7().simple().to_string()[20..]
+        );
+        SiteConfig::set_for_tenant(&app.db, &key, json!("b's setting"), tenant_b)
+            .await
+            .expect("set B's variable");
+        let on_a = SiteConfig::get_for_tenant(&app.db, &key, tenant_a)
+            .await
+            .expect("read on A");
+        let on_network = SiteConfig::get(&app.db, &key)
+            .await
+            .expect("read on network");
+        assert_eq!(on_a, None, "A read B's plugin variable");
+        assert_eq!(on_network, None, "the network read B's plugin variable");
+    });
+}
+
+/// The queue fixture, renamed so no other suite's steps or answers share its
+/// variables, loaded into an app of its own (a disabled plugin is not loaded
+/// at all, and the shared `host_app` is built once for the whole file).
+const JOB_FIXTURE: &str = "test_item_background";
+const JOB_PLUGIN: &str = "test_item_background_bg4f";
+
+static JOB_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+fn job_app() -> &'static TestApp {
+    JOB_APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let source = common::project_root().join("plugins").join(JOB_FIXTURE);
+                let parent =
+                    std::env::temp_dir().join(format!("trovato-bg4f-{}", Uuid::now_v7().simple()));
+                let target = parent.join(JOB_PLUGIN);
+                std::fs::create_dir_all(&target).expect("create the fixture directory");
+                std::fs::copy(
+                    source.join(format!("{JOB_FIXTURE}.wasm")),
+                    target.join(format!("{JOB_PLUGIN}.wasm")),
+                )
+                .expect("copy the fixture module (build the plugins first)");
+                let manifest =
+                    std::fs::read_to_string(source.join(format!("{JOB_FIXTURE}.info.toml")))
+                        .expect("read the fixture manifest")
+                        .replace(
+                            &format!("name = \"{JOB_FIXTURE}\""),
+                            &format!("name = \"{JOB_PLUGIN}\""),
+                        );
+                std::fs::write(target.join(format!("{JOB_PLUGIN}.info.toml")), manifest)
+                    .expect("write the fixture manifest");
+
+                trovato_test_utils::env::load_dotenv();
+                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                common::ensure_database_migrated(&url).await;
+                let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
+                    .await
+                    .expect("enable the fixture");
+                let plugins = parent.clone();
+                let app = TestApp::with_config(move |config| {
+                    config.plugins_dirs = vec![plugins];
+                    config.database_max_connections = 8;
+                })
+                .await;
+                // Its name is this file's alone: nothing else had a row.
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(JOB_PLUGIN)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the fixture status");
+                pool.close().await;
+                std::fs::remove_dir_all(&parent).ok();
+                app
+            })
+        })
+        .join()
+        .expect("job test app init thread panicked")
+    })
+}
+
+/// A job enqueued while serving blog A stores A's tenant (row and payload),
+/// and its worker runs on A: it reads A's item, not B's, and what it writes
+/// (its answer variable) is stored on A.
+#[test]
+fn a_job_enqueued_on_a_blog_stores_it_and_runs_on_it() {
+    run_test(async {
+        let host = host_app();
+        ensure_item_type(host).await;
+        let (admin, _) = admin_on(host, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(host, "bg4f-ja", admin).await;
+        let (_host_b, tenant_b) = seed_blog(host, "bg4f-jb", admin).await;
+        let suffix = &Uuid::now_v7().simple().to_string()[20..];
+        let title_a = format!("bg4f job a {suffix}");
+        let item_a = item_on(host, tenant_a, &title_a, admin, json!({}))
+            .await
+            .expect("A's item");
+        let item_b = item_on(
+            host,
+            tenant_b,
+            &format!("bg4f job b {suffix}"),
+            admin,
+            json!({}),
+        )
+        .await
+        .expect("B's item");
+
+        // Enqueued from A: the kernel's own enqueue (the one insert every
+        // job goes through) stores A's tenant on the row and in the payload.
+        let queued = tenant_scope::scope(
+            scope_of(tenant_a),
+            trovato_kernel::services::embed_index::enqueue_embed_job(&host.db, item_a, "bg4f"),
+        )
+        .await
+        .expect("enqueue on A");
+        assert!(queued, "the job was queued");
+        let (row_tenant, payload_tenant): (Option<Uuid>, Option<String>) = sqlx::query_as(
+            "SELECT tenant_id, payload->>'tenant_id' FROM plugin_queue \
+             WHERE plugin_name = $1 AND payload->>'item_id' = $2",
+        )
+        .bind(trovato_kernel::services::embed_index::KERNEL_EMBED_PLUGIN)
+        .bind(item_a.to_string())
+        .fetch_one(&host.db)
+        .await
+        .expect("the queued row");
+        sqlx::query("DELETE FROM plugin_queue WHERE plugin_name = $1 AND payload->>'item_id' = $2")
+            .bind(trovato_kernel::services::embed_index::KERNEL_EMBED_PLUGIN)
+            .bind(item_a.to_string())
+            .execute(&host.db)
+            .await
+            .expect("remove the queued row");
+        assert_eq!(row_tenant, Some(tenant_a), "the row stores A");
+        assert_eq!(
+            payload_tenant,
+            Some(tenant_a.to_string()),
+            "the payload carries A"
+        );
+
+        // Run on A: a worker on A finds A's item and not B's, and stores its
+        // answer on A.
+        let app = job_app();
+        let queue = format!("bg4f_{suffix}");
+        {
+            let db = app.db.clone();
+            let queue = queue.clone();
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM plugin_queue WHERE queue_name = $1")
+                    .bind(&queue)
+                    .execute(&db)
+                    .await;
+                let _ = sqlx::query("DELETE FROM site_config WHERE key LIKE $1")
+                    .bind(format!("plugin.{JOB_PLUGIN}.%"))
+                    .execute(&db)
+                    .await;
+            });
+        }
+        let answer_key = format!("plugin.{JOB_PLUGIN}.queue_result");
+        let mut answers = Vec::new();
+        for item in [item_a, item_b] {
+            let nonce = Uuid::now_v7().simple().to_string();
+            let step = json!({ "nonce": nonce, "op": "get", "id": item.to_string() });
+            sqlx::query(
+                "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at, tenant_id) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(JOB_PLUGIN)
+            .bind(&queue)
+            .bind(&step)
+            .bind(chrono::Utc::now().timestamp())
+            .bind(tenant_a)
+            .execute(&app.db)
+            .await
+            .expect("queue the step on A");
+            let mut answer = None;
+            for _ in 0..240 {
+                app.state
+                    .cron()
+                    .drain_plugin_queues()
+                    .await
+                    .expect("drain the plugin queue");
+                let stored: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2",
+                )
+                .bind(&answer_key)
+                .bind(tenant_a)
+                .fetch_optional(&app.db)
+                .await
+                .expect("read A's answer");
+                let parsed: Option<serde_json::Value> =
+                    stored.and_then(|v| v.as_str().and_then(|t| serde_json::from_str(t).ok()));
+                if let Some(found) = parsed.filter(|a| a["nonce"] == json!(nonce)) {
+                    answer = Some(found);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            answers.push(
+                answer.unwrap_or_else(|| {
+                    panic!("the worker never stored its answer for {item} on A")
+                }),
+            );
+        }
+        let on_network: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT value FROM site_config WHERE key = $1 AND tenant_id = $2")
+                .bind(&answer_key)
+                .bind(trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+                .fetch_optional(&app.db)
+                .await
+                .expect("read the network's answer");
+
+        assert_eq!(answers[0]["title"], json!(title_a), "A's item, read on A");
+        assert_eq!(
+            answers[1]["title"],
+            json!(""),
+            "B's item, read on A: {}",
+            answers[1]
+        );
+        assert_eq!(on_network, None, "the worker wrote on the network");
+    });
+}
+
+/// A settings revision of blog B is not listed while serving blog A: not as
+/// another stage's touch of the entity A's stage holds.
+#[test]
+fn a_settings_revision_of_one_blog_is_not_listed_on_another() {
+    run_test(async {
+        let app = host_app();
+        let (admin, _) = admin_on(app, NETWORK_HOST).await;
+        let (_host_a, tenant_a) = seed_blog(app, "bg4f-ra", admin).await;
+        let (_host_b, tenant_b) = seed_blog(app, "bg4f-rb", admin).await;
+        let stage_a = common::create_test_stage(app, "bg4f_ra").await;
+        let stage_b = common::create_test_stage(app, "bg4f_rb").await;
+        {
+            let db = app.db.clone();
+            defer_cleanup(move || async move {
+                for stage in [stage_a, stage_b] {
+                    let _ = sqlx::query("DELETE FROM config_stage_association WHERE stage_id = $1")
+                        .bind(stage)
+                        .execute(&db)
+                        .await;
+                    let _ = sqlx::query(
+                        "DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'",
+                    )
+                    .bind(stage)
+                    .execute(&db)
+                    .await;
+                }
+            });
+        }
+        let entity = format!("bg4f_type_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let now = chrono::Utc::now().timestamp();
+        for (tenant, stage) in [(tenant_a, stage_a), (tenant_b, stage_b)] {
+            let revision = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO config_revision (id, entity_type, entity_id, data, created, tenant_id) \
+                 VALUES ($1, 'item_type', $2, '{}', $3, $4)",
+            )
+            .bind(revision)
+            .bind(&entity)
+            .bind(now)
+            .bind(tenant)
+            .execute(&app.db)
+            .await
+            .expect("a settings revision");
+            sqlx::query(
+                "INSERT INTO config_stage_association (stage_id, entity_type, entity_id, target_revision_id) \
+                 VALUES ($1, 'item_type', $2, $3)",
+            )
+            .bind(stage)
+            .bind(&entity)
+            .bind(revision)
+            .execute(&app.db)
+            .await
+            .expect("stage the revision");
+        }
+
+        let on_a = tenant_scope::scope(scope_of(tenant_a), app.stage().detect_conflicts(stage_a))
+            .await
+            .expect("conflicts on A");
+        let outside = app
+            .stage()
+            .detect_conflicts(stage_a)
+            .await
+            .expect("conflicts");
+
+        assert!(
+            on_a.iter().all(|c| c.entity_id != entity),
+            "B's settings revision was listed on A: {on_a:?}"
+        );
+        assert!(
+            outside.iter().any(|c| c.entity_id == entity),
+            "outside a blog both revisions are listed (the positive control)"
         );
     });
 }

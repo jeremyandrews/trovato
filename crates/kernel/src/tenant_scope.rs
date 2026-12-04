@@ -56,6 +56,33 @@ pub fn write_tenant() -> Uuid {
     tenant().unwrap_or(DEFAULT_TENANT_ID)
 }
 
+/// The tenant a background job enqueued now carries (hosted tenancy part 4):
+/// the request's blog, or `None` (network wide) outside a scope and on the
+/// network host, which is what every job carried before.
+pub fn job_tenant() -> Option<Uuid> {
+    tenant().filter(|tenant| *tenant != DEFAULT_TENANT_ID)
+}
+
+/// Run a background job's `future` on the blog it was enqueued from: inside
+/// that blog's scope, as a request on the blog's own host runs, so every read
+/// and write the job makes is the blog's. A network wide job (`None`) runs
+/// with no scope, as every job ran before.
+pub async fn for_job<F: Future>(tenant: Option<Uuid>, future: F) -> F::Output {
+    match tenant {
+        Some(tenant) => {
+            scope(
+                Scope {
+                    tenant,
+                    network_host: false,
+                },
+                future,
+            )
+            .await
+        }
+        None => future.await,
+    }
+}
+
 /// Whether a row stored for `row_tenant` is visible in the current scope.
 pub fn admits(row_tenant: Uuid) -> bool {
     tenant().is_none_or(|tenant| tenant == row_tenant)
@@ -242,6 +269,33 @@ mod tests {
         let seen: Vec<_> = stream.collect().await;
         assert_eq!(seen, vec![Some(blog)]);
         assert_eq!(tenant(), None);
+    }
+
+    #[tokio::test]
+    async fn a_job_carries_its_blog_and_runs_on_it() {
+        assert_eq!(job_tenant(), None);
+        let blog = Uuid::now_v7();
+        let carried = scope(
+            Scope {
+                tenant: blog,
+                network_host: false,
+            },
+            async { job_tenant() },
+        )
+        .await;
+        assert_eq!(carried, Some(blog));
+        let on_network = scope(
+            Scope {
+                tenant: DEFAULT_TENANT_ID,
+                network_host: true,
+            },
+            async { job_tenant() },
+        )
+        .await;
+        assert_eq!(on_network, None, "a network host job is network wide");
+        assert_eq!(for_job(carried, async { tenant() }).await, Some(blog));
+        assert!(for_job(carried, async { on_blog_host() }).await);
+        assert_eq!(for_job(None, async { tenant() }).await, None);
     }
 
     #[tokio::test]

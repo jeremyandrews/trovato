@@ -39,6 +39,20 @@ fn for_share(lock: bool) -> &'static str {
     if lock { " FOR SHARE" } else { "" }
 }
 
+/// `sql` with its `/*REVISION*/` marker made a condition that the settings
+/// revision `column` names is the current blog's (hosted tenancy part 4), or
+/// nothing outside a `host` mode request, so a single site runs the same
+/// statement it always ran.
+fn revision_scoped(sql: &str, column: &str) -> String {
+    let filter = crate::tenant_scope::sql_filter("tenant_id");
+    let condition = if filter.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {column} IN (SELECT id FROM config_revision WHERE TRUE{filter})")
+    };
+    sql.replace("/*REVISION*/", &condition)
+}
+
 /// ` FOR KEY SHARE` when `lock`, else nothing.
 fn for_key_share(lock: bool) -> &'static str {
     if lock { " FOR KEY SHARE" } else { "" }
@@ -190,11 +204,12 @@ pub(crate) async fn load_snapshot(
         })
         .collect::<Result<_>>()?;
 
-    let rows = sqlx::query(
+    let rows = sqlx::query(AssertSqlSafe(revision_scoped(
         "SELECT s.entity_type, s.entity_id, r.created FROM config_stage_association s \
          LEFT JOIN config_revision r ON r.id = s.target_revision_id \
-         WHERE s.stage_id = $1 ORDER BY s.entity_type, s.entity_id",
-    )
+         WHERE s.stage_id = $1/*REVISION*/ ORDER BY s.entity_type, s.entity_id",
+        "s.target_revision_id",
+    )))
     .bind(source)
     .fetch_all(&mut **tx)
     .await
@@ -359,15 +374,16 @@ async fn load_live(
         .iter()
         .map(|c| c.entity_id.clone())
         .collect();
-    let rows = sqlx::query(
+    let rows = sqlx::query(AssertSqlSafe(revision_scoped(
         "SELECT cr.entity_type, cr.entity_id, MAX(cr.created) AS changed \
          FROM config_revision cr \
          JOIN config_stage_association live ON live.target_revision_id = cr.id \
-              AND live.stage_id = $1 \
+              AND live.stage_id = $1/*REVISION*/ \
          JOIN unnest($2::text[], $3::text[]) AS staged(entity_type, entity_id) \
               ON staged.entity_type = cr.entity_type AND staged.entity_id = cr.entity_id \
          GROUP BY cr.entity_type, cr.entity_id ORDER BY cr.entity_type, cr.entity_id",
-    )
+        "cr.id",
+    )))
     .bind(target)
     .bind(&types)
     .bind(&ids)
@@ -440,13 +456,14 @@ async fn load_other_stages(
         },
     }));
 
-    let rows = sqlx::query(
+    let rows = sqlx::query(AssertSqlSafe(revision_scoped(
         "SELECT DISTINCT b.stage_id, b.entity_type, b.entity_id \
          FROM config_stage_association a \
          JOIN config_stage_association b \
               ON a.entity_type = b.entity_type AND a.entity_id = b.entity_id \
-         WHERE a.stage_id = $1 AND b.stage_id <> ALL($2) ORDER BY 1, 2, 3",
-    )
+         WHERE a.stage_id = $1 AND b.stage_id <> ALL($2)/*REVISION*/ ORDER BY 1, 2, 3",
+        "b.target_revision_id",
+    )))
     .bind(snapshot.stage_id)
     .bind(&excluded)
     .fetch_all(&mut **tx)

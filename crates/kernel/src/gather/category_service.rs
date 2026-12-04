@@ -18,13 +18,17 @@ use uuid::Uuid;
 /// Maximum entries in each category cache.
 const MAX_CAPACITY: u64 = 1_000;
 
+/// A category cache key: the request's blog ([`crate::tenant_scope::tenant`],
+/// `None` outside a `host` mode request) and the category id.
+type CacheKey = (Option<Uuid>, String);
+
 /// Service for managing categories and tags with caching.
 pub struct CategoryService {
     pool: PgPool,
-    /// Cache: category id -> tags in that category
-    tag_cache: Cache<String, Vec<Tag>>,
-    /// Cache: category id -> category
-    category_cache: Cache<String, Category>,
+    /// Cache: (blog, category id) -> tags in that category
+    tag_cache: Cache<CacheKey, Vec<Tag>>,
+    /// Cache: (blog, category id) -> category
+    category_cache: Cache<CacheKey, Category>,
     /// Counts hits and misses in both caches.
     metrics: Arc<Metrics>,
     /// Set once by `AppState`; a service built without it records nothing.
@@ -102,7 +106,7 @@ impl CategoryService {
     pub async fn create_category(&self, input: CreateCategory) -> Result<Category> {
         let category = Category::create(&self.pool, input).await?;
         self.category_cache
-            .insert(category.id.clone(), category.clone());
+            .insert(Self::tag_cache_key(&category.id), category.clone());
         bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.audit(
@@ -150,8 +154,8 @@ impl CategoryService {
                 self.category_cache.invalidate_all();
                 self.tag_cache.invalidate_all();
             } else {
-                self.category_cache.invalidate(id);
-                self.tag_cache.invalidate(id);
+                self.category_cache.invalidate(&Self::tag_cache_key(id));
+                self.tag_cache.invalidate(&Self::tag_cache_key(id));
             }
             bump(CacheKind::Categories);
             crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
@@ -401,7 +405,7 @@ impl CategoryService {
             // Each blog holds its own copy of a shared vocabulary's list.
             self.tag_cache.invalidate_all();
         } else {
-            self.tag_cache.invalidate(category_id);
+            self.tag_cache.invalidate(&Self::tag_cache_key(category_id));
         }
         bump(CacheKind::Categories);
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
@@ -412,11 +416,8 @@ impl CategoryService {
     /// it inside one, since each blog sees only its own and the network's
     /// vocabularies, and only its own tags of a shared one (hosted tenancy
     /// part 2).
-    fn tag_cache_key(category_id: &str) -> String {
-        match crate::tenant_scope::tenant() {
-            Some(tenant) => format!("{tenant}/{category_id}"),
-            None => category_id.to_string(),
-        }
+    fn tag_cache_key(category_id: &str) -> CacheKey {
+        (crate::tenant_scope::tenant(), category_id.to_string())
     }
 
     /// Clear all caches, here and on every other server.
@@ -455,7 +456,7 @@ mod tests {
     #[test]
     fn category_service_cache_types() {
         // Just verify the Moka cache types compile correctly
-        let _cache: Cache<String, Vec<Tag>> = Cache::builder().max_capacity(10).build();
-        let _category_cache: Cache<String, Category> = Cache::builder().max_capacity(10).build();
+        let _cache: Cache<CacheKey, Vec<Tag>> = Cache::builder().max_capacity(10).build();
+        let _category_cache: Cache<CacheKey, Category> = Cache::builder().max_capacity(10).build();
     }
 }
