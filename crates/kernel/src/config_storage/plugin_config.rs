@@ -79,6 +79,23 @@ impl PluginConfigSet {
         Self { plugins }
     }
 
+    /// The record type `name` as a plugin on disk declares it, if one does.
+    pub fn record_type(&self, name: &str) -> Option<crate::content::RecordTypeDef> {
+        let mut plugins: Vec<(&String, &PluginInfo)> = self
+            .plugins
+            .iter()
+            .map(|(plugin, (info, _))| (plugin, info))
+            .collect();
+        // First wins in name order, as the registry resolves a duplicate.
+        plugins.sort_by(|a, b| a.0.cmp(b.0));
+        plugins.into_iter().find_map(|(plugin, info)| {
+            info.record_types
+                .iter()
+                .find(|decl| decl.name == name)
+                .map(|decl| crate::content::RecordTypeDef::from_decl(plugin, decl))
+        })
+    }
+
     /// The manifest of `name`, when it is on disk.
     pub fn info(&self, name: &str) -> Option<&PluginInfo> {
         self.plugins.get(name).map(|(info, _)| info)

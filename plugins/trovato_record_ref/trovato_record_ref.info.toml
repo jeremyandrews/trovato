@@ -12,13 +12,15 @@ implements = [
 ]
 weight = 0
 
-# The plugin owns the `record_event` and `record_legacy` tables through its own
-# migrations, so both are inside the plugin's effective DB allowlist
+# The plugin owns the `record_event`, `record_legacy` and `record_leak` tables
+# through its own migrations, so all three are inside the plugin's effective DB
+# allowlist
 # (migration-owned) and the record-type registry admits the declarations.
 [migrations]
 files = [
     "migrations/001_create_event_record.sql",
     "migrations/002_create_legacy_record.sql",
+    "migrations/003_create_leak_record.sql",
 ]
 
 # The lightweight-record declaration (P11g / D-53) — the manifest surface that
@@ -54,6 +56,21 @@ id_column = "id"
 title_column = "title"
 created_column = "created"
 changed_column = "changed"
+
+# A record type over a table that holds more than it declares: `secret_column`
+# and the `secret_key` of the `fields` document are the plugin's private state.
+# A gather over `leak_record` returns `shown` and `note` and never the rest.
+[[record_types]]
+name = "leak_record"
+table = "record_leak"
+id_column = "id"
+title_column = "title"
+created_column = "created"
+changed_column = "changed"
+
+[record_types.fields]
+shown = "shown"
+note = "fields.note"
 
 # Declared capabilities (WASM-1, deny-unless-declared). tap_field_access reads
 # its rules from the `variables` host function (falling back to baked-in

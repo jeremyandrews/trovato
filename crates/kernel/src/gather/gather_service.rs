@@ -174,6 +174,10 @@ pub struct GatherService {
     site_page_size: parking_lot::RwLock<Option<(u32, std::time::Instant)>>,
     /// Counts hits and misses in `queries` and `distinct_values_cache`.
     metrics: Arc<Metrics>,
+    /// The `(record type, field)` pairs a stored gather named without the
+    /// record type declaring them, already warned about: the field is dropped
+    /// on every run, and logged on the first.
+    undeclared_warned: parking_lot::Mutex<HashSet<(String, String)>>,
 }
 
 /// Resolved context for a lightweight-record gather (P11g / D-54, D-55): the
@@ -184,6 +188,16 @@ struct RecordContext {
     name: String,
     published_column: Option<String>,
     field_targets: HashMap<String, String>,
+    /// The SELECT list that projects a page onto the declared columns, over
+    /// the page aliased `t`, when the gather lists no fields and so selects
+    /// every column of the table. `None` when it lists fields: each one was
+    /// checked as declared, so the builder's own SELECT list is the projection.
+    projection: Option<String>,
+    /// For a gather that lists fields, `(logical field, result key)` for each
+    /// listed field-map entry, so a denied field is removed under the key its
+    /// row carries (a listed `fields.` path is a top-level key, not a nested
+    /// one).
+    listed_keys: Vec<(String, String)>,
 }
 
 /// The statement timeout a plugin's definition runs under: the raw path's
@@ -319,6 +333,7 @@ impl GatherService {
             content_types: OnceLock::new(),
             served: std::sync::RwLock::new(HashMap::new()),
             metrics,
+            undeclared_warned: parking_lot::Mutex::new(HashSet::new()),
         })
     }
 
@@ -492,7 +507,12 @@ impl GatherService {
         // Execution refuses an invalid definition wherever it came from; this
         // refuses it earlier, with the rule that failed, instead of storing a
         // gather that can never run.
-        let errors = Self::validate_definition(&query.definition);
+        let mut errors = Self::validate_definition(&query.definition);
+        if let Some(registry) = self.record_types.get() {
+            errors.extend(Self::undeclared_record_fields(&query.definition, &|name| {
+                registry.get(name).cloned()
+            }));
+        }
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{query_id}' is invalid: {}",
@@ -2279,17 +2299,96 @@ impl GatherService {
                 sort.field = target.to_string();
             }
         }
-        for field in &mut definition.fields {
+        // A field the record type does not declare is never selected. Saving
+        // and importing refuse one (`undeclared_record_fields`); a gather
+        // stored before that rule, or a definition that never passed a save,
+        // runs without it.
+        let mut undeclared = Vec::new();
+        definition.fields.retain(|field| {
+            let keep = field.table_alias.is_some() || def.declares(&field.field_name);
+            if !keep {
+                undeclared.push(field.field_name.clone());
+            }
+            keep
+        });
+        for field in undeclared {
+            self.warn_undeclared_once(&record_name, &field);
+        }
+
+        let mut listed_keys = Vec::new();
+        for field in definition
+            .fields
+            .iter_mut()
+            .filter(|f| f.table_alias.is_none())
+        {
+            let logical = def.logical_field(&field.field_name).map(str::to_string);
             if let Some(target) = def.resolve_field(&field.field_name) {
                 field.field_name = target.to_string();
             }
+            if let Some(logical) = logical {
+                listed_keys.push((logical, field.result_key().to_string()));
+            }
         }
+
+        // No fields listed selects the whole row (`SELECT table.*`), so the
+        // page is projected onto what the record type declares.
+        let projection = definition.fields.is_empty().then(|| record_projection(def));
 
         Ok(Some(RecordContext {
             name: record_name,
             published_column: def.published_column.clone(),
             field_targets: def.field_map.clone(),
+            projection,
+            listed_keys,
         }))
+    }
+
+    /// Log, once per process, that a gather over `record_type` named `field`,
+    /// which the record type does not declare, and that it was dropped.
+    fn warn_undeclared_once(&self, record_type: &str, field: &str) {
+        let first = self
+            .undeclared_warned
+            .lock()
+            .insert((record_type.to_string(), field.to_string()));
+        if first {
+            tracing::warn!(
+                record_type,
+                field,
+                "a gather names a field its record type does not declare; the field is dropped"
+            );
+        }
+    }
+
+    /// Errors for every field a record gather (or any of its includes) names
+    /// that its record type does not declare, for the save and import checks.
+    /// A definition over an unknown record type yields none here: execution
+    /// refuses it.
+    pub fn undeclared_record_fields(
+        definition: &QueryDefinition,
+        record_type: &dyn Fn(&str) -> Option<crate::content::RecordTypeDef>,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(name) = definition.record_type.as_deref()
+            && let Some(def) = record_type(name)
+        {
+            for field in definition
+                .fields
+                .iter()
+                .filter(|f| f.table_alias.is_none() && !def.declares(&f.field_name))
+            {
+                errors.push(format!(
+                    "field '{}' is not declared by record type '{name}'",
+                    field.field_name
+                ));
+            }
+        }
+        for include in definition.includes.values() {
+            errors.extend(Self::undeclared_record_fields(
+                &include.definition,
+                record_type,
+            ));
+        }
+        errors
     }
 
     /// Fetch one page of a lightweight-record gather (P11g / D-54, D-55).
@@ -2310,12 +2409,19 @@ impl GatherService {
     ) -> Result<(Vec<serde_json::Value>, bool)> {
         let offset = (page.saturating_sub(1) as u64) * u64::from(per_page);
         let main_sql = builder.build_window(offset, u64::from(per_page.max(1)));
-        let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT row_to_json(t) FROM ({main_sql}) t"
-        )))
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to execute record query window")?;
+        // Only declared columns leave: a gather listing no fields selects the
+        // whole row, which may hold columns the plugin never declared, so the
+        // page is projected onto the declared ones before it becomes JSON.
+        let sql = match &record_ctx.projection {
+            Some(projection) => {
+                format!("SELECT row_to_json(p) FROM ({projection} FROM ({main_sql}) t) p")
+            }
+            None => format!("SELECT row_to_json(t) FROM ({main_sql}) t"),
+        };
+        let mut rows: Vec<serde_json::Value> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to execute record query window")?;
 
         if let Some(items) = self.item_access.get() {
             Self::apply_record_field_filtering(items, viewer, &mut rows, record_ctx).await;
@@ -2350,11 +2456,7 @@ impl GatherService {
             .await;
 
         for row in rows.iter_mut() {
-            for (logical_name, target) in &record_ctx.field_targets {
-                if !decisions.get(logical_name).copied().unwrap_or(true) {
-                    remove_record_field(row, target);
-                }
-            }
+            remove_denied_record_fields(row, record_ctx, &decisions);
         }
     }
 
@@ -3964,6 +4066,128 @@ fn is_valid_field_name(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }
 
+/// The SELECT list (over a page aliased `t`) that keeps only what `def`
+/// declares: its structural columns, its field map's column targets, and, for
+/// each JSONB column the map reaches into, an object holding only the mapped
+/// paths. A path the row lacks comes back as JSON `null`.
+fn record_projection(def: &crate::content::RecordTypeDef) -> String {
+    use sea_query::{Alias, Expr, Func, PostgresQueryBuilder, Query, SimpleExpr};
+    use std::collections::BTreeMap;
+
+    /// The declared paths under one JSONB column: a key the map names whole,
+    /// or one it reaches into.
+    enum Node {
+        Whole,
+        Inner(BTreeMap<String, Node>),
+    }
+
+    fn insert(tree: &mut BTreeMap<String, Node>, path: &[&str]) {
+        let Some((first, rest)) = path.split_first() else {
+            return;
+        };
+        if rest.is_empty() {
+            tree.insert((*first).to_string(), Node::Whole);
+            return;
+        }
+        let node = tree
+            .entry((*first).to_string())
+            .or_insert_with(|| Node::Inner(BTreeMap::new()));
+        if let Node::Inner(inner) = node {
+            insert(inner, rest);
+        }
+    }
+
+    /// `jsonb_build_object` over `tree`, reading each path from `source`. A
+    /// call takes at most 100 arguments, so a wider level is built in parts
+    /// joined with `||`.
+    fn object(source: &SimpleExpr, tree: &BTreeMap<String, Node>) -> SimpleExpr {
+        use sea_query::extension::postgres::PgExpr;
+        let pairs: Vec<(String, SimpleExpr)> = tree
+            .iter()
+            .map(|(key, node)| {
+                let at = source.clone().get_json_field(key.as_str());
+                let value = match node {
+                    Node::Whole => at,
+                    Node::Inner(inner) => object(&at, inner),
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        let mut parts = pairs.chunks(50).map(|chunk| {
+            let mut args: Vec<SimpleExpr> = Vec::with_capacity(chunk.len() * 2);
+            for (key, value) in chunk {
+                args.push(Expr::val(key.as_str()).into());
+                args.push(value.clone());
+            }
+            SimpleExpr::from(Func::cust(Alias::new("jsonb_build_object")).args(args))
+        });
+        let first = parts
+            .next()
+            .unwrap_or_else(|| Func::cust(Alias::new("jsonb_build_object")).into());
+        parts.fold(first, |acc, part| acc.concatenate(part))
+    }
+
+    let mut columns: Vec<&str> = Vec::new();
+    let mut documents: BTreeMap<&str, BTreeMap<String, Node>> = BTreeMap::new();
+    let mut targets: Vec<&str> = def.field_map.values().map(String::as_str).collect();
+    targets.sort_unstable();
+    for column in def.structural_columns().into_iter().chain(
+        targets
+            .iter()
+            .copied()
+            .filter(|target| !target.contains('.')),
+    ) {
+        if !columns.contains(&column) {
+            columns.push(column);
+        }
+    }
+    for target in targets {
+        let mut segments = target.split('.');
+        let Some(root) = segments.next() else {
+            continue;
+        };
+        let path: Vec<&str> = segments.collect();
+        if path.is_empty() || columns.contains(&root) {
+            // A plain column, or a document the map also exposes whole.
+            continue;
+        }
+        insert(documents.entry(root).or_default(), &path);
+    }
+
+    let page = Alias::new("t");
+    let mut query = Query::select();
+    for column in columns {
+        query.column((page.clone(), Alias::new(column)));
+    }
+    for (root, tree) in &documents {
+        let source = Expr::col((page.clone(), Alias::new(*root))).into();
+        query.expr_as(object(&source, tree), Alias::new(*root));
+    }
+    query.to_string(PostgresQueryBuilder)
+}
+
+/// Remove from `row` every field of the record field access denied: its
+/// physical target, and the key a listed field of it was returned under.
+fn remove_denied_record_fields(
+    row: &mut serde_json::Value,
+    record_ctx: &RecordContext,
+    decisions: &HashMap<String, bool>,
+) {
+    let denied = |logical: &str| !decisions.get(logical).copied().unwrap_or(true);
+    for (logical_name, target) in &record_ctx.field_targets {
+        if denied(logical_name) {
+            remove_record_field(row, target);
+        }
+    }
+    for (logical_name, key) in &record_ctx.listed_keys {
+        if denied(logical_name)
+            && let Some(object) = row.as_object_mut()
+        {
+            object.remove(key);
+        }
+    }
+}
+
 /// Remove a lightweight-record field's physical target from a `row_to_json`
 /// result row (P11g / D-55), used when the FR-8 field seam denies the field.
 ///
@@ -4201,6 +4425,86 @@ mod tests {
         let mut scalar = serde_json::json!("not-an-object");
         remove_record_field(&mut scalar, "location");
         assert_eq!(scalar, serde_json::json!("not-an-object"));
+    }
+
+    fn record_def(fields: &[(&str, &str)]) -> crate::content::RecordTypeDef {
+        crate::content::RecordTypeDef {
+            name: "device".to_string(),
+            plugin: "netgrasp".to_string(),
+            table: "device_view".to_string(),
+            id_column: "id".to_string(),
+            title_column: "hostname".to_string(),
+            created_column: "first_seen".to_string(),
+            changed_column: "last_seen".to_string(),
+            author_column: None,
+            published_column: Some("visible".to_string()),
+            field_map: fields
+                .iter()
+                .map(|(l, t)| ((*l).to_string(), (*t).to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn record_projection_selects_only_declared_columns_and_paths() {
+        let def = record_def(&[
+            ("mac", "mac_address"),
+            ("vendor", "fields.vendor"),
+            ("port", "fields.net.port"),
+        ]);
+        let sql = record_projection(&def);
+        assert_eq!(
+            sql,
+            "SELECT \"t\".\"id\", \"t\".\"hostname\", \"t\".\"first_seen\", \
+             \"t\".\"last_seen\", \"t\".\"visible\", \"t\".\"mac_address\", \
+             jsonb_build_object('net', jsonb_build_object('port', (\"t\".\"fields\" -> 'net') -> 'port'), \
+             'vendor', \"t\".\"fields\" -> 'vendor') AS \"fields\""
+        );
+    }
+
+    #[test]
+    fn record_projection_exposes_a_document_whole_only_when_mapped_whole() {
+        let def = record_def(&[("doc", "fields"), ("vendor", "fields.vendor")]);
+        let sql = record_projection(&def);
+        assert!(sql.ends_with("\"t\".\"fields\""), "{sql}");
+        assert!(!sql.contains("jsonb_build_object"), "{sql}");
+    }
+
+    #[test]
+    fn record_projection_builds_a_wide_document_in_parts() {
+        let names: Vec<(String, String)> = (0..60)
+            .map(|i| (format!("f{i:02}"), format!("fields.k{i:02}")))
+            .collect();
+        let pairs: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(l, t)| (l.as_str(), t.as_str()))
+            .collect();
+        let sql = record_projection(&record_def(&pairs));
+        assert_eq!(sql.matches("jsonb_build_object(").count(), 2, "{sql}");
+        assert!(sql.contains(") || jsonb_build_object("), "{sql}");
+    }
+
+    #[test]
+    fn a_denied_listed_record_field_is_removed_under_its_result_key() {
+        let ctx = RecordContext {
+            name: "device".to_string(),
+            published_column: None,
+            field_targets: [("vendor".to_string(), "fields.vendor".to_string())]
+                .into_iter()
+                .collect(),
+            projection: None,
+            listed_keys: vec![("vendor".to_string(), "vendor".to_string())],
+        };
+        let decisions: HashMap<String, bool> =
+            [("vendor".to_string(), false)].into_iter().collect();
+        let mut row = serde_json::json!({"id": "x", "vendor": "Acme"});
+        remove_denied_record_fields(&mut row, &ctx, &decisions);
+        assert_eq!(row, serde_json::json!({"id": "x"}));
+
+        let allowed: HashMap<String, bool> = HashMap::new();
+        let mut row = serde_json::json!({"id": "x", "vendor": "Acme"});
+        remove_denied_record_fields(&mut row, &ctx, &allowed);
+        assert_eq!(row, serde_json::json!({"id": "x", "vendor": "Acme"}));
     }
 
     #[test]

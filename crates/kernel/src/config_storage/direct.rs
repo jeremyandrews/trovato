@@ -646,7 +646,15 @@ impl DirectConfigStorage {
     async fn save_gather_query(&self, query: &GatherQuery) -> Result<()> {
         // An imported gather is written straight to the table, past
         // `register_query`, so it is checked here. Execution checks it again.
-        let errors = crate::gather::GatherService::validate_definition(&query.definition);
+        let mut errors = crate::gather::GatherService::validate_definition(&query.definition);
+        // A record gather may name only the fields its record type declares,
+        // read from the manifests on disk when this storage has them.
+        if let Some(plugins) = &self.plugins {
+            errors.extend(crate::gather::GatherService::undeclared_record_fields(
+                &query.definition,
+                &|name| plugins.record_type(name),
+            ));
+        }
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{}' is invalid: {}",
