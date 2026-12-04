@@ -1,4 +1,4 @@
-The tool invoker now decides, by one rule for every surface, whether a write
+One write policy and proposals ([#456](https://github.com/jeremyandrews/trovato/pull/456)). The tool invoker now decides, by one rule for every surface, whether a write
 runs or becomes a proposal. A read runs. A `write` or `destructive` tool runs at
 once only for a person at a browser (a session with its CSRF token) or an API
 token holding the `apply` grant on the JSON API, which no token holds yet.
