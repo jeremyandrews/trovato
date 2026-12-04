@@ -388,6 +388,71 @@ At commit, if anything changed, every cache kind is bumped once
 running server drops its copies and serves the imported content on its next
 request, with no restart. One audit row (`import`) records the counts.
 
+A large file takes minutes, longer than the content type registry keeps its
+copy of a type (`CACHE_TTL_CONTENT_TYPES`, 60 seconds by default). An item's
+type is therefore read from the database when the registry's copy has
+expired, never taken as absent: before B451 a 50,000 record file failed at
+the line it reached at 60 seconds with "content type 'page' does not exist".
+
+## Memory
+
+An import reads the file one line at a time and keeps nothing of a record
+once its line is written. What it keeps for the whole run is:
+
+| What | Per record | Why |
+|---|---|---|
+| `touched` and `deleted`: the kind and id of every line | 40 to 75 bytes (a 32 byte key in a hash set whose buckets double as it grows) | A delete and a create of the same id in one file are refused, in either order. |
+| The report's counts | nothing: one counter per record type | The summary the command prints. |
+| `security_events`, `role_grants` | per `user` record that creates or changes an account, one security event of a few hundred bytes (a small JSON object of details), and 32 bytes per role it grants | Written in the run's transaction just before it commits. A file of 10,000 new accounts holds a few MiB of them; the measurements below have 25 accounts. |
+| `file_bytes_to_remove`, `users_to_revoke_sessions` | one uri or id per deleted file or account | Acted on after the commit, never before. |
+
+The ids for a 50,000 record file come to about 2 MiB. Everything else the
+process holds is what any `trovato` command loads before it reads a line: the
+plugins, compiled, and the templates, parsed. That is the import's floor, and
+it does not move with the file.
+
+Measured on 2026-12-04 (B451) on macOS, release build, against a fresh
+database each run, with `scripts/import-memory.sh`. The files are written by
+`crates/kernel/examples/import_fixture.rs` in the mix of a real migrated site:
+users, then items each with a past revision, five threaded comments, an alias
+and, for every other item, a redirect. Peak resident memory of the import
+process alone:
+
+| File | `--dry-run` | Import |
+|---|---|---|
+| Empty | 162.5 MiB | |
+| 5,006 records (586 items, 2,930 comments; 5 MB) | 166.6 MiB | 160.7 MiB |
+| 50,005 records (5,880 items, 29,400 comments; 52 MB) | 167.0 MiB | 163.4 MiB |
+
+The empty and 5,006 record runs are of the binary before B451 read content
+types past the registry's expiry; both finish in under a minute, before any
+entry expires, so the change does not reach them. The same binary could not
+finish the 50,005 record file: both modes failed at line 12,887, 60 seconds
+in, having peaked at 161.7 MiB (dry run) and 160.6 MiB (import). The 50,005
+record row is the binary with the fallback, the one change between the two.
+
+Ten times the file peaks within three MiB of the smaller one, and every run
+within five of an empty file: inside the noise between two runs of the same
+file, which is about six. The id set is the one term that grows with the
+file, and it stays under the startup peak until a file of a few million
+records. A heap snapshot of the 50,000 record dry run
+(`heap` with `MallocStackLogging`) held about 86,200 live allocations and 19
+to 22 MB throughout, from the first minute to the tenth; the largest sites
+were the parsed templates and the registries filled at startup, and the only
+site that grew was the hash set above.
+
+So within what was measured, and as far as the id set lets the arithmetic
+go past it, an import needs no more memory than starting any `trovato`
+command: a file of half a million records adds about 25 MiB of ids, and a
+few million records approach the startup floor itself. Accounts add their
+security events on top (above). These are the import process's own numbers:
+a container that runs an import beside a server needs room for both floors
+and for the server's own working set, which was not measured here.
+
+The import's speed is another matter: a comment insert does more work as the
+transaction grows, and the 50,000 record file took eleven minutes against
+fifteen seconds for the 5,000 record one.
+
 ## What the import does not do, on purpose
 
 - **No plugin taps** (`tap_item_presave`, `tap_item_insert`, `tap_item_update`,
