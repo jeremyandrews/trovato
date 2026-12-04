@@ -13,7 +13,6 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-DROP TRIGGER IF EXISTS api_tokens_default_expiry ON api_tokens;
-CREATE TRIGGER api_tokens_default_expiry
+CREATE OR REPLACE TRIGGER api_tokens_default_expiry
     BEFORE INSERT ON api_tokens
     FOR EACH ROW EXECUTE FUNCTION api_tokens_default_expiry();
