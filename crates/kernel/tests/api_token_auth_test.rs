@@ -67,7 +67,7 @@ async fn fresh_user(app: &TestApp, prefix: &str) -> (Uuid, String) {
 /// Mint a token the way the token admin surface does, and delete it again when
 /// the test ends.
 async fn mint(app: &TestApp, user_id: Uuid, name: &str) -> (Uuid, String) {
-    let (token, raw) = ApiToken::create(&app.db, user_id, name, None)
+    let (token, raw) = ApiToken::create(&app.db, user_id, name, &trovato_kernel::auth_scope::TokenGrant::full())
         .await
         .expect("mint api token");
     let pool = app.db.clone();
