@@ -1272,7 +1272,8 @@ pub(crate) async fn render_item_fields(
 pub(crate) type PageFiles = std::collections::HashMap<Uuid, serde_json::Value>;
 
 /// Resolve every file the File fields of `fields` name to the ones `viewer`
-/// may be served ([`PageFiles`]): no query when no File field has a value,
+/// may be served ([`PageFiles`]): only File fields are read, never the rest of
+/// the payload, and no query is made when no File field has a value,
 /// else one for the files and one for the items referencing them, the rule
 /// `/files/{path}` applies. A failed lookup is logged and resolves nothing, so
 /// the page renders without its files rather than failing.
@@ -1282,7 +1283,7 @@ pub(crate) async fn resolve_page_files(
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
 ) -> PageFiles {
-    let ids = crate::content::file_refs::extract_file_references(fields, content_type_fields).ids;
+    let ids = crate::content::file_refs::file_field_ids_in(fields, content_type_fields);
     if ids.is_empty() {
         return PageFiles::new();
     }
@@ -1319,8 +1320,9 @@ fn files_by_field(
         .collect()
 }
 
-/// The HTML a File field renders as: its label, then each file it names that
-/// is in `files` ([`render_file_value`]), in the field's order. A file id with
+/// The HTML a File field renders as: its label, then each value it stores
+/// whose file is in `files` ([`render_file_value`]), in the field's order, a
+/// file named twice shown twice. A file id with
 /// no record, or one the viewer may not be served, is left out with one
 /// `debug` line; a field left with no file renders nothing.
 fn render_file_field(
@@ -1330,7 +1332,7 @@ fn render_file_field(
     files: &PageFiles,
     title: &str,
 ) -> String {
-    let items: Vec<String> = crate::content::file_refs::file_field_ids(Some(value))
+    let items: Vec<String> = crate::content::file_refs::file_field_values(Some(value))
         .into_iter()
         .filter_map(|id| {
             let file = files.get(&id);
@@ -3423,7 +3425,7 @@ mod api_gate_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_size, render_file_value, render_telephone_value};
+    use super::{human_size, render_file_field, render_file_value, render_telephone_value};
     use serde_json::json;
 
     #[test]
@@ -3495,5 +3497,42 @@ mod tests {
         assert_eq!(human_size(4300), "4.2 KB");
         assert_eq!(human_size(5 * 1024 * 1024 * 1024), "5.0 GB");
         assert_eq!(human_size(3 * 1024 * 1024 * 1024 * 1024), "3072.0 GB");
+    }
+
+    #[test]
+    fn a_file_named_twice_renders_twice_in_the_fields_order() {
+        let a = uuid::Uuid::now_v7();
+        let b = uuid::Uuid::now_v7();
+        let missing = uuid::Uuid::now_v7();
+        let defs = vec![
+            trovato_sdk::types::FieldDefinition::new(
+                "field_docs",
+                trovato_sdk::types::FieldType::File,
+            )
+            .label("Docs"),
+        ];
+        let files: super::PageFiles = [
+            (a, json!({"url": "/files/a.pdf", "filename": "a.pdf", "mime": "application/pdf", "size": 1})),
+            (b, json!({"url": "/files/b.pdf", "filename": "b.pdf", "mime": "application/pdf", "size": 1})),
+        ]
+        .into_iter()
+        .collect();
+        let value = json!([
+            a.to_string(),
+            b.to_string(),
+            missing.to_string(),
+            a.to_string()
+        ]);
+        let html = render_file_field("field_docs", &defs, &value, &files, "Title");
+        let order: Vec<&str> = html
+            .match_indices("href=\"")
+            .map(|(i, _)| &html[i + 6..i + 18])
+            .collect();
+        assert_eq!(
+            order,
+            vec!["/files/a.pdf", "/files/b.pdf", "/files/a.pdf"],
+            "{html}"
+        );
+        assert!(!html.contains(&missing.to_string()), "{html}");
     }
 }

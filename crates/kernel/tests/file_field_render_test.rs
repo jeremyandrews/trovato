@@ -78,7 +78,7 @@ fn cleanup_type(app: &TestApp, name: &str) {
 }
 
 /// Upload a file owned by `Uuid::nil()`, removed (row and stored bytes) when
-/// the test ends. Returns the file id, its stored URI and its filename.
+/// the test ends. Returns the file id and its stored URI.
 async fn upload(app: &TestApp, filename: &str, mime: &str, data: &[u8]) -> (Uuid, String) {
     let up = app
         .state
@@ -374,18 +374,18 @@ fn a_file_the_visitor_may_not_be_served_is_left_out() {
 // Query count: one lookup for the page's files, never one per file
 // -------------------------------------------------------------------------
 
-struct Events(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+/// Counts the `sqlx::query` statements logged while it is the subscriber.
+struct StatementCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StatementCounter {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        self.0
-            .lock()
-            .unwrap()
-            .push(event.metadata().target().to_string());
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -397,18 +397,13 @@ async fn page_statements(app: &TestApp, path: &str) -> usize {
     let (status, _) = get_anonymous(app, path, "b157c_file_count").await;
     assert_eq!(status, StatusCode::OK);
     common::scoped_subscribers_see_every_callsite();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::registry().with(Events(seen.clone()));
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(StatementCounter(count.clone()));
     let (status, _) = get_anonymous(app, path, "b157c_file_count")
         .with_subscriber(subscriber)
         .await;
     assert_eq!(status, StatusCode::OK);
-    let count = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|t| *t == "sqlx::query")
-        .count();
+    let count = count.load(std::sync::atomic::Ordering::Relaxed);
     assert!(
         count > 0,
         "setup: the scoped subscriber saw no sqlx::query statement, so it is not capturing"
@@ -416,9 +411,13 @@ async fn page_statements(app: &TestApp, path: &str) -> usize {
     count
 }
 
-/// An item page with four files costs what one with a single file does, and
-/// one whose File fields are empty costs no more than either: the files are
-/// resolved in one lookup for the page, and not at all when there are none.
+/// What resolving a page's files costs: the `file_managed` read and the read
+/// of the items referencing those files, whose access decides what is shown.
+const FILE_LOOKUP_STATEMENTS: usize = 2;
+
+/// An item page with File values costs exactly one file lookup more than one
+/// without, however many files it shows (one or four), and a page whose File
+/// fields are empty costs what a page of a type with no File field does.
 #[test]
 fn an_item_pages_files_are_one_lookup_however_many() {
     run_test(async {
@@ -430,6 +429,17 @@ fn an_item_pages_files_are_one_lookup_however_many() {
         documents.cardinality = -1;
         cleanup_type(app, &type_name);
         put_type(app, &type_name, &[image, documents]).await;
+        let plain_type = format!("b157c_plain_{}", suffix());
+        cleanup_type(app, &plain_type);
+        put_type(
+            app,
+            &plain_type,
+            &[
+                FieldDefinition::new("field_subtitle", FieldType::Text { max_length: None })
+                    .label("Subtitle"),
+            ],
+        )
+        .await;
 
         let tag = suffix();
         let (png_id, _) = upload(app, &format!("one-{tag}.png"), "image/png", &small_png()).await;
@@ -473,19 +483,33 @@ fn an_item_pages_files_are_one_lookup_however_many() {
             serde_json::json!({}),
         )
         .await;
+        let plain = create_item(
+            app,
+            &plain_type,
+            &format!("No File field {tag}"),
+            1,
+            serde_json::json!({ "field_subtitle": "Plain" }),
+        )
+        .await;
 
         let one_count = page_statements(app, &format!("/item/{one}")).await;
         let four_count = page_statements(app, &format!("/item/{four}")).await;
         let none_count = page_statements(app, &format!("/item/{none}")).await;
+        let plain_count = page_statements(app, &format!("/item/{plain}")).await;
         assert_eq!(
-            one_count, four_count,
-            "an item page's queries must not grow with its files: {one_count} for one \
-             file, {four_count} for four"
+            none_count, plain_count,
+            "empty File fields cost nothing: {none_count} statements, {plain_count} for a \
+             type with no File field"
         );
-        assert!(
-            none_count < one_count,
-            "a page with no file values resolves no files: {none_count} statements, \
-             {one_count} with one file"
+        assert_eq!(
+            one_count,
+            none_count + FILE_LOOKUP_STATEMENTS,
+            "one file costs one lookup: {one_count} statements, {none_count} with none"
+        );
+        assert_eq!(
+            four_count,
+            none_count + FILE_LOOKUP_STATEMENTS,
+            "four files cost one lookup: {four_count} statements, {none_count} with none"
         );
     });
 }
