@@ -31,6 +31,35 @@ const AUTH: &str = "authenticated user";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// The plugin's status row before this file installed it: `None` when there
+/// was none. The shared database must come back as it was, or every other
+/// target would see the plugin enabled.
+static PRIOR_STATUS: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
+
+/// Put the plugin's status row back as it was found.
+async fn restore_plugin_status(db: &sqlx::PgPool) {
+    let Some(prior) = PRIOR_STATUS.get() else {
+        return;
+    };
+    match prior {
+        Some(status) => {
+            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                .bind(status)
+                .bind(PLUGIN)
+                .execute(db)
+                .await
+                .ok();
+        }
+        None => {
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(db)
+                .await
+                .ok();
+        }
+    }
+}
+
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
@@ -49,6 +78,12 @@ async fn build_app() -> TestApp {
         .connect(&database_url)
         .await
         .expect("connect for fixture setup");
+    let prior: Option<i16> = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+        .bind(PLUGIN)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the plugin status");
+    let _ = PRIOR_STATUS.set(prior);
     trovato_kernel::plugin::status::install_plugin(&pool, PLUGIN, "0.106.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{PLUGIN}': {e:#}"));
@@ -135,6 +170,7 @@ async fn world(tag: &str, policy: JoinPolicy, visibility: GroupVisibility) -> Wo
             .await
             .ok();
         let _ = ItemType::delete(&db, &gt).await;
+        restore_plugin_status(&db).await;
         let users: Vec<Uuid> = users.lock().unwrap().clone();
         sqlx::query("DELETE FROM users WHERE id = ANY($1)")
             .bind(&users)
