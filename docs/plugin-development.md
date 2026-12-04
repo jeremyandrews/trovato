@@ -272,11 +272,14 @@ A gather over a record type follows the same rule as a gather over items:
   every field the viewer may see.
 - Its `fields` list names declared fields, by their logical name (`mac`), by a
   structural role (`id`, `title`, `created`, `changed`, `author`, `published`)
-  or by the declared target itself (`mac_address`). A name the record type does
-  not declare is refused when the gather is saved and when it is imported, with
-  an error naming the field and the record type. A stored gather that already
+  or by the declared target itself (`mac_address`). A field with a
+  `table_alias` that names none of the gather's relationships reads the record's
+  own table and is held to the same rule. A name the record type does not
+  declare is refused when the gather is saved and when it is imported, with an
+  error naming the field and the record type. A stored gather that already
   names one, written before this rule, still runs: the field is dropped from it
   and the kernel logs one warning naming the field and the record type.
+  `trovato config export` writes such a gather without the field, and says so.
 
 ### Gathers that require a permission
 

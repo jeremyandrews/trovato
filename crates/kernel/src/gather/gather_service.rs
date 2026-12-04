@@ -508,11 +508,7 @@ impl GatherService {
         // refuses it earlier, with the rule that failed, instead of storing a
         // gather that can never run.
         let mut errors = Self::validate_definition(&query.definition);
-        if let Some(registry) = self.record_types.get() {
-            errors.extend(Self::undeclared_record_fields(&query.definition, &|name| {
-                registry.get(name).cloned()
-            }));
-        }
+        errors.extend(self.record_field_errors(&query.definition));
         if !errors.is_empty() {
             anyhow::bail!(
                 "gather query '{query_id}' is invalid: {}",
@@ -2303,15 +2299,7 @@ impl GatherService {
         // and importing refuse one (`undeclared_record_fields`); a gather
         // stored before that rule, or a definition that never passed a save,
         // runs without it.
-        let mut undeclared = Vec::new();
-        definition.fields.retain(|field| {
-            let keep = field.table_alias.is_some() || def.declares(&field.field_name);
-            if !keep {
-                undeclared.push(field.field_name.clone());
-            }
-            keep
-        });
-        for field in undeclared {
+        for field in drop_undeclared_record_fields(definition, def) {
             self.warn_undeclared_once(&record_name, &field);
         }
 
@@ -2359,6 +2347,45 @@ impl GatherService {
         }
     }
 
+    /// [`Self::undeclared_record_fields`] against the record types this
+    /// service has registered: the save check of the admin form and of
+    /// [`Self::register_query`]. Empty before the registry is bound.
+    pub fn record_field_errors(&self, definition: &QueryDefinition) -> Vec<String> {
+        match self.record_types.get() {
+            Some(registry) => {
+                Self::undeclared_record_fields(definition, &|name| registry.get(name).cloned())
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Remove from `definition` and its includes every field a record gather
+    /// names that its record type does not declare, as execution drops them,
+    /// returning one description per field removed. For an export, which
+    /// writes a stored gather as it runs.
+    pub fn strip_undeclared_record_fields(
+        definition: &mut QueryDefinition,
+        record_type: &dyn Fn(&str) -> Option<crate::content::RecordTypeDef>,
+    ) -> Vec<String> {
+        let mut removed = Vec::new();
+        if let Some(name) = definition.record_type.clone()
+            && let Some(def) = record_type(&name)
+        {
+            for field in drop_undeclared_record_fields(definition, &def) {
+                removed.push(format!(
+                    "field '{field}' is not declared by record type '{name}'"
+                ));
+            }
+        }
+        for include in definition.includes.values_mut() {
+            removed.extend(Self::strip_undeclared_record_fields(
+                &mut include.definition,
+                record_type,
+            ));
+        }
+        removed
+    }
+
     /// Errors for every field a record gather (or any of its includes) names
     /// that its record type does not declare, for the save and import checks.
     /// A definition over an unknown record type yields none here: execution
@@ -2374,7 +2401,7 @@ impl GatherService {
             for field in definition
                 .fields
                 .iter()
-                .filter(|f| f.table_alias.is_none() && !def.declares(&f.field_name))
+                .filter(|f| !reads_a_join(definition, f) && !def.declares(&f.field_name))
             {
                 errors.push(format!(
                     "field '{}' is not declared by record type '{name}'",
@@ -4064,6 +4091,49 @@ fn is_valid_field_name(name: &str) -> bool {
     }
     name.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Whether `field` of `definition` reads a joined table: its `table_alias`
+/// names one of the definition's relationships. Any other alias, the record's
+/// own table name included, reads the base table.
+fn reads_a_join(definition: &QueryDefinition, field: &super::types::QueryField) -> bool {
+    field
+        .table_alias
+        .as_deref()
+        .is_some_and(|alias| definition.relationships.iter().any(|r| r.name == alias))
+}
+
+/// Remove from a record gather's `fields` every field of the base table that
+/// `def` does not declare, returning their names. A field whose alias names no
+/// relationship reads the base table, so it loses the alias and is held to the
+/// declaration like any other. Includes are not touched: each is resolved
+/// against its own record type when it runs.
+fn drop_undeclared_record_fields(
+    definition: &mut QueryDefinition,
+    def: &crate::content::RecordTypeDef,
+) -> Vec<String> {
+    let relationships: HashSet<String> = definition
+        .relationships
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    let mut dropped = Vec::new();
+    definition.fields.retain_mut(|field| {
+        if field
+            .table_alias
+            .as_ref()
+            .is_some_and(|alias| relationships.contains(alias))
+        {
+            return true;
+        }
+        field.table_alias = None;
+        let keep = def.declares(&field.field_name);
+        if !keep {
+            dropped.push(field.field_name.clone());
+        }
+        keep
+    });
+    dropped
 }
 
 /// The SELECT list (over a page aliased `t`) that keeps only what `def`

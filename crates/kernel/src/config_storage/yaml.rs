@@ -534,6 +534,21 @@ pub async fn export_config(
                 continue;
             }
 
+            // A record gather is written as it runs: a field its record type
+            // does not declare, stored before saving refused one, is dropped,
+            // since an import would refuse it.
+            if let (ConfigEntity::GatherQuery(q), Some(plugins)) = (&mut entity, storage.plugins())
+            {
+                for removed in crate::gather::GatherService::strip_undeclared_record_fields(
+                    &mut q.definition,
+                    &|name| plugins.record_type(name),
+                ) {
+                    result.warnings.push(format!(
+                        "gather query '{id}' exported without a field: {removed}"
+                    ));
+                }
+            }
+
             // A gather no import would accept (a plugin migration can seed one
             // over a table gathers may not read) would only make the set fail.
             if let ConfigEntity::GatherQuery(q) = &entity {
@@ -820,6 +835,7 @@ pub async fn import_config_with_env(
     // Phase 2: resolve every reference the set makes, before writing anything.
     validate_references(storage, pool, &mut parsed, &mut failures).await;
     validate_gather_feeds(storage, &parsed, &mut failures).await;
+    validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     resolve_secrets(storage, pool, &mut parsed, env, &mut failures).await;
 
@@ -1016,6 +1032,36 @@ async fn validate_gather_feeds(
         ) {
             failures.push(ConfigImportFailure {
                 filename: (*filename).to_string(),
+                error,
+            });
+        }
+    }
+}
+
+/// Refuse a record gather whose `fields` names something its record type does
+/// not declare, before anything is written. The record types are read from the
+/// manifests on disk; without them the check is left to the save.
+fn validate_record_gather_fields(
+    storage: &dyn ConfigStorage,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let (Some(incoming), Some(plugins)) =
+        (parsed.get(entity_types::GATHER_QUERY), storage.plugins())
+    else {
+        return;
+    };
+    for pe in incoming {
+        let Some(query) = pe.entity.as_gather_query() else {
+            continue;
+        };
+        for error in
+            crate::gather::GatherService::undeclared_record_fields(&query.definition, &|name| {
+                plugins.record_type(name)
+            })
+        {
+            failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
                 error,
             });
         }

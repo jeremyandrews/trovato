@@ -410,6 +410,32 @@ fn importing_a_record_gather_naming_an_undeclared_field_is_refused() {
         let storage = DirectConfigStorage::new(app.db.clone()).with_plugins(
             PluginConfigSet::discover(&[common::project_root().join("plugins")]).await,
         );
+
+        // `trovato config import` refuses it while validating, before any
+        // write, so a dry run already reports it.
+        let dir = std::env::temp_dir().join(format!("{query_id}_config"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cleanup_dir = dir.clone();
+        defer_cleanup(move || async move {
+            let _ = std::fs::remove_dir_all(&cleanup_dir);
+        });
+        std::fs::write(
+            dir.join(format!("gather_query.{query_id}.yml")),
+            serde_yml::to_string(&query).unwrap(),
+        )
+        .unwrap();
+        let error =
+            trovato_kernel::config_storage::yaml::import_config(&storage, &app.db, &dir, true)
+                .await
+                .expect_err("an undeclared field is refused by an import dry run");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(SECRET_COLUMN) && message.contains(RECORD_TYPE),
+            "the import error names the field and the record type: {message}"
+        );
+
+        // And the storage refuses it on its own, for a caller that saves
+        // without the import's validation pass.
         let error = storage
             .save(&ConfigEntity::GatherQuery(Box::new(query)))
             .await
@@ -419,6 +445,77 @@ fn importing_a_record_gather_naming_an_undeclared_field_is_refused() {
             message.contains(SECRET_COLUMN) && message.contains(RECORD_TYPE),
             "the error names the field and the record type: {message}"
         );
+    });
+}
+
+/// A `table_alias` that names no relationship reads the base table, so it is
+/// held to the declaration like a field without one: naming the record's own
+/// table does not reach an undeclared column, at save or when a stored gather
+/// carrying it runs.
+#[test]
+fn a_table_alias_naming_the_record_table_does_not_reach_an_undeclared_column() {
+    common::run_test(async {
+        let app = app();
+        disable_plugin_on_exit(app);
+        let id = seed(app).await;
+        let fields = serde_json::json!([
+            { "field_name": "id" },
+            { "field_name": "shown" },
+            { "field_name": SECRET_COLUMN, "table_alias": "record_leak" },
+            { "field_name": format!("fields.{SECRET_KEY}"), "table_alias": "record_leak" }
+        ]);
+
+        let query_id = format!("recproj_alias_{}", Uuid::now_v7().simple());
+        let stored = query_id.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                .bind(&stored)
+                .execute(&app.db)
+                .await;
+        });
+        let query: GatherQuery = serde_json::from_value(serde_json::json!({
+            "query_id": query_id,
+            "label": "Record projection",
+            "definition": { "base_table": "item", "record_type": RECORD_TYPE, "fields": fields },
+            "display": { "format": "table", "items_per_page": 50 },
+            "plugin": "core"
+        }))
+        .unwrap();
+        let error = app
+            .state
+            .gather()
+            .register_query(query.clone())
+            .await
+            .expect_err("an aliased undeclared field is refused at save");
+        assert!(
+            format!("{error:#}").contains(SECRET_COLUMN),
+            "the error names the field: {error:#}"
+        );
+
+        // Stored anyway, as an older kernel would have let it be.
+        sqlx::query(
+            "INSERT INTO gather_query \
+             (query_id, label, description, definition, display, plugin, created, changed) \
+             VALUES ($1, 'Record projection', NULL, $2, $3, 'core', 0, 0)",
+        )
+        .bind(&query_id)
+        .bind(serde_json::to_value(&query.definition).unwrap())
+        .bind(serde_json::json!({ "format": "table", "items_per_page": 50 }))
+        .execute(&app.db)
+        .await
+        .expect("store the aliased gather");
+        app.state.gather().load_queries().await.unwrap();
+
+        for (who, viewer) in viewers() {
+            let rows = service_rows(app, &query.definition, viewer).await;
+            let text = serde_json::to_string(&rows).unwrap();
+            assert_no_leak(&text, &format!("the gather service ({who}, aliased)"));
+            let row = row(&rows, id, who);
+            assert_eq!(row.get("shown").and_then(|v| v.as_str()), Some("visible"));
+        }
+        let body = execute(app, &query_id, "").await;
+        assert_no_leak(&body, "the execute API (anonymous, aliased)");
+        assert!(body.contains("visible"), "anonymous gets the row: {body}");
     });
 }
 
