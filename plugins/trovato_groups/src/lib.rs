@@ -192,8 +192,28 @@ fn esc(s: &str) -> String {
     escape_html(s)
 }
 
+/// The few rules the group pages need: tabs in a row, facts in a grid, tables
+/// with room. Inline, so the pages need no asset and no JavaScript.
+const STYLE: &str = "<style>\
+.group-tabs{list-style:none;display:flex;flex-wrap:wrap;gap:.25rem 1rem;padding:0;margin:0 0 1rem;border-bottom:1px solid #cbd5e1}\
+.group-tabs a{display:block;padding:.5rem .75rem;text-decoration:none;border-bottom:3px solid transparent}\
+.group-tabs a[aria-current=page]{border-bottom-color:#6366f1;font-weight:600}\
+.group-summary,.group-meta{color:#475569}\
+.group-facts{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1.5rem;margin:1rem 0}\
+.group-facts dt{font-weight:600}.group-facts dd{margin:0}\
+table.group-members,table.group-directory,.group-page table{border-collapse:collapse;width:100%;margin:1rem 0}\
+.group-members th,.group-members td,.group-directory th,.group-directory td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid #e2e8f0;vertical-align:top}\
+.group-action,.group-roles{display:inline-block;margin:0 .5rem .25rem 0}\
+.my-groups,.group-content,.group-types{list-style:none;padding:0}\
+.my-groups li,.group-content li{padding:.5rem 0;border-bottom:1px solid #e2e8f0}\
+.group-types{display:flex;flex-wrap:wrap;gap:.5rem 1rem}\
+</style>";
+
 fn page(title: &str, body: String) -> ApiResponse {
-    ApiResponse::themed(title, body)
+    ApiResponse::themed(
+        title,
+        format!("{STYLE}<div class=\"group-page\">{body}</div>"),
+    )
 }
 
 fn not_found() -> ApiResponse {
@@ -1129,8 +1149,8 @@ const GROUP_PERMISSIONS: &[&str] = &[
     "create content",
 ];
 
-fn permission_key(role: &str, index: usize) -> String {
-    format!("p__{role}__{index}")
+fn permission_key(role_index: usize, index: usize) -> String {
+    format!("r{role_index:02}__p{index:02}")
 }
 
 fn roles(request: &ApiRequest) -> ApiResponse {
@@ -1145,8 +1165,13 @@ fn roles(request: &ApiRequest) -> ApiResponse {
          <th scope=\"col\">Role</th><th scope=\"col\">Scope</th>\
          <th scope=\"col\">Site roles it applies to</th></tr></thead><tbody>",
     );
-    let mut weight = 0;
-    for r in t["roles"].as_array().cloned().unwrap_or_default() {
+    for (ri, r) in t["roles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+    {
         let rname = text(&r, "name");
         let admin = r["admin"].as_bool() == Some(true);
         let held: Vec<String> = r["permissions"]
@@ -1173,26 +1198,24 @@ fn roles(request: &ApiRequest) -> ApiResponse {
             esc(&sites.join(", "))
         ));
         elements.insert(
-            format!("admin__{rname}"),
-            json!({"type": "checkbox", "weight": weight,
+            format!("r{ri:02}__admin"),
+            json!({"type": "checkbox",
                    "title": format!("{}: holds every permission in its scope", text(&r, "label")),
                    "default_value": admin}),
         );
-        weight += 1;
         for (i, perm) in GROUP_PERMISSIONS.iter().enumerate() {
             elements.insert(
-                permission_key(&rname, i),
-                json!({"type": "checkbox", "weight": weight,
+                permission_key(ri, i),
+                json!({"type": "checkbox",
                        "title": format!("{}: {perm}", text(&r, "label")),
                        "default_value": held.iter().any(|h| h == perm)}),
             );
-            weight += 1;
         }
     }
     summary.push_str("</tbody></table>");
     elements.insert(
         "save".into(),
-        json!({"type": "submit", "value": "Save roles", "weight": 1000}),
+        json!({"type": "submit", "value": "Save roles", "weight": 10}),
     );
     page(
         &format!("Roles of {}", text(&t, "label")),
@@ -1221,13 +1244,12 @@ fn roles_save(request: &ApiRequest) -> ApiResponse {
     let name = text(&t, "machine_name");
     let checked = |key: &str| matches!(values.get(key).and_then(Value::as_str), Some("1" | "on"));
     if let Some(list) = t["roles"].as_array_mut() {
-        for r in list.iter_mut() {
-            let rname = text(r, "name");
-            r["admin"] = json!(checked(&format!("admin__{rname}")));
+        for (ri, r) in list.iter_mut().enumerate() {
+            r["admin"] = json!(checked(&format!("r{ri:02}__admin")));
             let held: Vec<&str> = GROUP_PERMISSIONS
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| checked(&permission_key(&rname, *i)))
+                .filter(|(i, _)| checked(&permission_key(ri, *i)))
                 .map(|(_, p)| *p)
                 .collect();
             r["permissions"] = json!(held);

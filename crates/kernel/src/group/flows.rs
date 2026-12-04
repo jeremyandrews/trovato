@@ -194,9 +194,8 @@ impl GroupService {
         if super::rules::bypasses(user) {
             return Ok(true);
         }
-        let (_, t) = match self.group_and_type(group_id).await {
-            Ok(v) => v,
-            Err(_) => return Ok(false),
+        let Ok((_, t)) = self.group_and_type(group_id).await else {
+            return Ok(false);
         };
         let standing = self.standing(group_id, user.id).await?;
         Ok(rule::scope_has(
