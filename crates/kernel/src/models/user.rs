@@ -42,6 +42,13 @@ pub struct User {
     pub language: Option<String>,
     pub data: serde_json::Value,
 
+    /// The grant of the API token this request came in by, set by
+    /// `routes::helpers::session_user` and never stored: `None` for a person at a
+    /// browser. [`crate::routes::helpers::user_context_for`] applies it.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub credential_grant: Option<crate::auth_scope::TokenGrant>,
+
     /// Whether the user has given consent (GDPR).
     #[serde(default)]
     pub consent_given: Option<bool>,

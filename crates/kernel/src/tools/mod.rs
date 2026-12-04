@@ -17,6 +17,8 @@ mod registry;
 
 pub use definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 pub use error::ToolError;
-pub use invoke::{Invoked, catalog, catalog_in, describe_tool, invoke, invoke_in};
+pub use invoke::{
+    Invoked, catalog, catalog_in, describe_tool, invoke, invoke_in, user_context,
+};
 pub use principal::{Channel, Credential, Mode, Principal};
 pub use registry::{Registry, RegistryError, is_valid_tool_name, registry};

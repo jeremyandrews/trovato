@@ -52,7 +52,31 @@ pub async fn session_user(state: &AppState, session: &Session) -> Option<User> {
         end_blocked_session(state, session, id).await;
         return None;
     }
+    let mut user = user;
+    attach_credential_grant(session, &mut user).await?;
     Some(user)
+}
+
+/// Put the request's token grant, if it came in by an API token, on `user`.
+///
+/// The token middleware leaves the grant it resolved for this request in the
+/// request's ephemeral session; a cookie session never holds one. A user acting
+/// through a grant without `full` is not an administrator here, so the
+/// handlers that read `user.is_admin` refuse them too, and
+/// [`user_context_for`] intersects their permissions with it. `None` when the
+/// stored grant cannot be read: refused, never widened.
+async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<()> {
+    let grant = session
+        .get::<crate::auth_scope::TokenGrant>(crate::auth_scope::SESSION_TOKEN_GRANT)
+        .await
+        .ok()?;
+    if let Some(grant) = grant {
+        if !grant.is_full() {
+            user.is_admin = false;
+        }
+        user.credential_grant = Some(grant);
+    }
+    Some(())
 }
 
 /// End the session of a blocked account: flush it, drop its device from the
@@ -100,6 +124,10 @@ async fn end_blocked_session(state: &AppState, session: &Session, user_id: Uuid)
 
 /// Whether `user` holds `permission`; an administrator holds every permission.
 async fn holds(state: &AppState, user: &User, permission: &str) -> bool {
+    // Through a token, the one intersection decides.
+    if user.credential_grant.is_some() {
+        return user_context_for(state, user).await.can(permission);
+    }
     user.is_admin
         || state
             .permissions()
@@ -1156,7 +1184,10 @@ pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
         state.metrics(),
         user.id,
     );
-    crate::permissions::context_from_permissions(user, permissions).with_roles(roles)
+    let context = crate::permissions::context_from_permissions(user, permissions).with_roles(roles);
+    // What a token may do is the user's permissions intersected with its grant;
+    // a person at a browser has no grant and is the user as they are.
+    crate::auth_scope::effective_rights(context, user.credential_grant.as_ref())
 }
 
 /// Get the current viewer's context from the session, with **real** permissions
@@ -1193,7 +1224,12 @@ pub async fn get_user_context(session: &Session, state: &AppState) -> UserContex
             end_blocked_session(state, session, id).await;
             anonymous_user_context(state).await
         }
-        Some(user) => user_context_for(state, &user).await,
+        Some(mut user) => {
+            if attach_credential_grant(session, &mut user).await.is_none() {
+                return anonymous_user_context(state).await;
+            }
+            user_context_for(state, &user).await
+        }
         // A deleted user is nobody, and nobody has the anonymous role.
         None => anonymous_user_context(state).await,
     }

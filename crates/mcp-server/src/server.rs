@@ -11,42 +11,27 @@ use std::sync::Arc;
 use rmcp::ErrorData as McpError;
 use rmcp::model::*;
 use rmcp::{RoleServer, ServerHandler};
-use uuid::Uuid;
 
 use trovato_kernel::state::AppState;
-use trovato_kernel::tap::UserContext;
 use trovato_kernel::tools::{Channel, Effect, Invoked, Mode, Principal, ToolError};
 
 use crate::resources;
-
-/// How often to re-validate the API token and user status (in seconds).
-///
-/// During a long-running STDIO session, the API token may be revoked or the
-/// user account deactivated. This interval controls how often the server
-/// re-checks against the database.
-const SESSION_REVALIDATION_SECS: u64 = 300;
 
 /// Trovato MCP server exposing CMS content and schema to AI tools.
 #[derive(Clone)]
 pub struct TrovatoMcpServer {
     /// Kernel application state (DB, services, etc.).
     state: AppState,
-    /// Raw API token for periodic session revalidation.
+    /// The raw API token. Nothing about it is remembered: every call resolves
+    /// it again (revoked, expired, owner blocked) and the invoker loads the
+    /// token's grant and the user's roles again, so a change takes effect on
+    /// the next call.
     raw_token: Arc<String>,
-    /// The user the token acts as. Only the id is used: the invoker loads the
-    /// user's permissions fresh on every call, so a role change takes effect
-    /// on the next call, not at the next session.
-    user_ctx: Arc<UserContext>,
-    /// The token's row id, for the audit.
-    token_id: Option<Uuid>,
-    /// When the session was last validated against the database.
-    validated_at: Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
 impl std::fmt::Debug for TrovatoMcpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrovatoMcpServer")
-            .field("user_id", &self.user_ctx.id)
             .finish_non_exhaustive()
     }
 }
@@ -83,72 +68,32 @@ pub fn to_mcp_error(error: &ToolError) -> McpError {
 }
 
 impl TrovatoMcpServer {
-    /// Create a new MCP server instance.
-    ///
-    /// `user_ctx` must be built from the same `user` via
-    /// [`crate::auth::build_user_context`].
-    ///
-    /// `raw_token` is stored for periodic session revalidation: the server
-    /// re-checks that the token is still valid and the user is still active
-    /// every `SESSION_REVALIDATION_SECS` seconds.
-    pub fn new(state: AppState, raw_token: String, user_ctx: UserContext) -> Self {
+    /// Create a new MCP server instance acting through the API token `raw_token`.
+    pub fn new(state: AppState, raw_token: String) -> Self {
         Self {
             state,
             raw_token: Arc::new(raw_token),
-            user_ctx: Arc::new(user_ctx),
-            token_id: None,
-            validated_at: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
         }
     }
 
-    /// Name the token's row id, so the audit records which credential called.
-    #[must_use]
-    pub fn with_token_id(mut self, token_id: Uuid) -> Self {
-        self.token_id = Some(token_id);
-        self
-    }
-
-    fn principal(&self) -> Principal {
-        match self.token_id {
-            Some(token_id) => Principal::api_token(self.user_ctx.id, token_id),
-            None => Principal::api_token_unidentified(self.user_ctx.id),
-        }
-    }
-
-    /// Re-validate the API token and user status if the revalidation
-    /// interval has elapsed.
-    ///
-    /// This catches token revocation and user deactivation during
-    /// long-running STDIO sessions.
-    async fn revalidate_session(&self) -> Result<(), McpError> {
+    /// Who is calling, resolved from the database now: a token that was revoked,
+    /// has expired or whose owner is blocked is refused.
+    async fn principal(&self) -> Result<Principal, McpError> {
         self.state
             .ai_providers()
             .ai_allowed(trovato_kernel::services::ai_switch::AiFeature::ExternalAgents)
             .await
             .map_err(|e| McpError::invalid_request(e.to_string(), None))?;
-        let needs_check = self.validated_at.lock().ok().is_none_or(|v| {
-            v.elapsed() >= std::time::Duration::from_secs(SESSION_REVALIDATION_SECS)
-        });
-
-        if !needs_check {
-            return Ok(());
-        }
-
-        crate::auth::resolve_token(&self.state, &self.raw_token)
+        let holder = crate::auth::resolve_holder(&self.state, &self.raw_token)
             .await
             .map_err(|e| {
-                tracing::warn!(error = %e, "session revalidation failed");
+                tracing::warn!(error = %e, "MCP token resolution failed");
                 McpError::invalid_request(
                     "session expired: token invalid or user inactive".to_string(),
                     None,
                 )
             })?;
-
-        if let Ok(mut validated) = self.validated_at.lock() {
-            *validated = std::time::Instant::now();
-        }
-
-        Ok(())
+        Ok(Principal::api_token(holder.user.id, holder.token_id))
     }
 
     /// `tools/list`: the registry's tools this user may call, as MCP tools,
@@ -159,8 +104,8 @@ impl TrovatoMcpServer {
     ///
     /// A revoked token or a user who is gone.
     pub async fn list_tool_models(&self) -> Result<Vec<Tool>, McpError> {
-        self.revalidate_session().await?;
-        let descriptors = trovato_kernel::tools::catalog(&self.state, &self.principal())
+        let principal = self.principal().await?;
+        let descriptors = trovato_kernel::tools::catalog(&self.state, &principal)
             .await
             .map_err(|e| to_mcp_error(&e))?;
         Ok(descriptors
@@ -199,10 +144,10 @@ impl TrovatoMcpServer {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<CallToolResult, McpError> {
-        self.revalidate_session().await?;
+        let principal = self.principal().await?;
         let invoked = trovato_kernel::tools::invoke(
             &self.state,
-            &self.principal(),
+            &principal,
             Channel::Mcp,
             name,
             arguments,
@@ -303,7 +248,11 @@ impl ServerHandler for TrovatoMcpServer {
         request: ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        resources::read_resource(&self.state, &self.user_ctx, request)
+        let principal = self.principal().await?;
+        let user_ctx = trovato_kernel::tools::user_context(&self.state, &principal)
+            .await
+            .map_err(|e| to_mcp_error(&e))?;
+        resources::read_resource(&self.state, &user_ctx, request)
             .await
             .map(Into::into)
     }
@@ -313,11 +262,6 @@ impl ServerHandler for TrovatoMcpServer {
 mod tests {
     use super::*;
     use rmcp::model::ErrorCode;
-
-    #[test]
-    fn session_revalidation_interval_is_five_minutes() {
-        assert_eq!(SESSION_REVALIDATION_SECS, 300);
-    }
 
     #[test]
     fn internal_errors_carry_no_detail() {

@@ -31,7 +31,7 @@ pub fn permission_denied(perm: &str) -> McpError {
 /// Uses the in-memory permission set loaded at session start, avoiding
 /// a database round-trip on every tool invocation.
 pub fn require_mcp_permission(user_ctx: &UserContext, permission: &str) -> Result<(), McpError> {
-    if user_ctx.is_admin() || user_ctx.has_permission(permission) {
+    if user_ctx.can(permission) {
         Ok(())
     } else {
         Err(permission_denied(permission))

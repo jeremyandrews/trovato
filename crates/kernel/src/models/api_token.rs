@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::auth_scope::{Scope, TokenGrant};
+
 // No lookup cache, deliberately. A process-local cache of token lookups kept a
 // revoked token working until its entry expired, kept an expired token working
 // past `expires_at`, and could never be invalidated from another process (the
@@ -27,6 +29,12 @@ pub struct ApiToken {
     pub created: DateTime<Utc>,
     pub last_used: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// The scopes the token carries (`content:read`, `content:write`, `full`).
+    pub scopes: Vec<String>,
+    /// The tool allowlist; empty means every tool.
+    pub tools: Vec<String>,
+    /// Whether a write runs directly on the JSON API.
+    pub apply: bool,
 }
 
 impl ApiToken {
@@ -37,7 +45,7 @@ impl ApiToken {
         pool: E,
         user_id: Uuid,
         name: &str,
-        expires_at: Option<DateTime<Utc>>,
+        grant: &TokenGrant,
     ) -> Result<(Self, String)> {
         let raw_token = generate_token();
         let token_hash = hash_token(&raw_token);
@@ -45,8 +53,8 @@ impl ApiToken {
 
         let record = sqlx::query_as::<_, ApiToken>(
             r#"
-            INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at, scopes, tools, apply)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING *
             "#,
         )
@@ -54,7 +62,10 @@ impl ApiToken {
         .bind(user_id)
         .bind(name)
         .bind(&token_hash)
-        .bind(expires_at)
+        .bind(grant.expires_at)
+        .bind(scope_names(grant))
+        .bind(&grant.tools)
+        .bind(grant.apply)
         .fetch_one(pool)
         .await
         .context("failed to create API token")?;
@@ -71,7 +82,7 @@ impl ApiToken {
         id: Uuid,
         user_id: Uuid,
         name: &str,
-        expires_at: Option<DateTime<Utc>>,
+        grant: &TokenGrant,
         event: &crate::audit::EventRow,
     ) -> Result<(Self, String)> {
         let raw_token = generate_token();
@@ -79,15 +90,18 @@ impl ApiToken {
         let columns = crate::audit::EVENT_COLUMNS;
         let query = sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!(
             "WITH event AS (INSERT INTO security_audit_log ({columns}) \
-                 VALUES ($6, $7, $8, $9, $10, $11, $12, $13, $14)) \
-             INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING *"
+                 VALUES ($9, $10, $11, $12, $13, $14, $15, $16, $17)) \
+             INSERT INTO api_tokens (id, user_id, name, token_hash, expires_at, scopes, tools, apply) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *"
         )))
         .bind(id)
         .bind(user_id)
         .bind(name)
         .bind(&token_hash)
-        .bind(expires_at);
+        .bind(grant.expires_at)
+        .bind(scope_names(grant))
+        .bind(&grant.tools)
+        .bind(grant.apply);
         let record = event
             .bind_to(query)
             .fetch_one(executor)
@@ -113,7 +127,7 @@ impl ApiToken {
             SELECT t.* FROM api_tokens t
             JOIN users u ON u.id = t.user_id
             WHERE t.token_hash = $1
-              AND (t.expires_at IS NULL OR t.expires_at > NOW())
+              AND t.expires_at > NOW()
               AND u.status = 1
             "#,
         )
@@ -123,6 +137,36 @@ impl ApiToken {
         .context("failed to find API token")?;
 
         Ok(token)
+    }
+
+    /// The live token `id` of `user_id`: it exists, has not expired and its
+    /// owner is active. Asked on every call by the invoker, so a token revoked or
+    /// expired a moment ago is refused now, with no cache to age out.
+    pub async fn find_live(pool: &PgPool, id: Uuid, user_id: Uuid) -> Result<Option<Self>> {
+        sqlx::query_as::<_, ApiToken>(
+            r#"
+            SELECT t.* FROM api_tokens t
+            JOIN users u ON u.id = t.user_id
+            WHERE t.id = $1 AND t.user_id = $2
+              AND t.expires_at > NOW()
+              AND u.status = 1
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to find API token")
+    }
+
+    /// What this token is allowed.
+    pub fn grant(&self) -> TokenGrant {
+        TokenGrant {
+            scopes: self.scopes.iter().filter_map(|s| Scope::parse(s)).collect(),
+            tools: self.tools.clone(),
+            apply: self.apply,
+            expires_at: self.expires_at.unwrap_or_else(Utc::now),
+        }
     }
 
     /// Update the last_used timestamp.
@@ -194,6 +238,11 @@ impl ApiToken {
     }
 }
 
+/// The grant's scopes as the strings a token row stores.
+fn scope_names(grant: &TokenGrant) -> Vec<String> {
+    grant.scopes.iter().map(|s| s.as_str().to_string()).collect()
+}
+
 /// Generate a 32-byte random hex token.
 fn generate_token() -> String {
     let bytes: [u8; 32] = rand::random();
@@ -257,7 +306,7 @@ mod tests {
             .await
             .expect("create the token owner");
 
-        let (token, raw) = ApiToken::create(&pool, user_id, "unit", None)
+        let (token, raw) = ApiToken::create(&pool, user_id, "unit", &TokenGrant::full())
             .await
             .expect("mint");
         let first = ApiToken::find_by_token(&pool, &raw).await.expect("lookup");
