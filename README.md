@@ -7,7 +7,7 @@
 
 <p align="center">A content management system written in Rust.</p>
 
-I have worked with Drupal since 2002. Drupal 6 got the mental model right: everything is a node, you add fields to any content type, you query it through Views without writing SQL, and you extend it by implementing a few named functions. It ran on PHP and MySQL, and loading a node with twenty fields meant twenty joins, because CCK gave every field its own table. Trovato keeps the model and replaces the implementation.
+Trovato stores every item as one row. The fields an item type adds go in a JSONB column on that row, so loading an item with twenty fields is one indexed query, and adding a field needs no schema change. Everything is an item, you add fields to any item type, you list content with Gather without writing SQL, and you extend it by implementing a few named taps.
 
 Plugins are WebAssembly modules. Each one runs in its own sandbox for a single request, and it reaches nothing it has not declared: the manifest lists the host interfaces the plugin may import, and the kernel builds a linker that exposes those and no others. A plugin that declares nothing gets nothing. There is no filesystem at all: the runtime hand-writes five WASI stubs and opens no directories, so a plugin that asks to write a file gets `ENOSYS`. There is no path from one plugin's memory into another's.
 
@@ -44,7 +44,7 @@ To build from source, see [INSTALL.md](INSTALL.md).
 
 ## Documentation
 
-Start with [Building Your First Site](docs/building-your-first-site.md), then the [Plugin Development Guide](docs/plugin-development.md). The [docs/design](docs/design/) directory covers how each part works, and [Terminology](docs/design/Terminology.md) maps the Drupal words onto the Trovato ones.
+Start with [Building Your First Site](docs/building-your-first-site.md), then the [Plugin Development Guide](docs/plugin-development.md). The [docs/design](docs/design/) directory covers how each part works, and [Terminology](docs/design/Terminology.md) defines the words Trovato uses.
 
 ## License
 
