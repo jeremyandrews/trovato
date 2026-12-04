@@ -1394,6 +1394,14 @@ STUB
 expect "import memory: a taken name fails the run" 1 im
 expect "import memory: and is never dropped" 1 grep -q '^drop ' "$WORK/im.log"
 
+# ── docs-no-drupal-check.sh (B355d) ──────────────────────────────────────────
+
+expect "no drupal: the real tree is clean" 0 "$ROOT/scripts/docs-no-drupal-check.sh"
+mkdir -p "$WORK/nd/docs" "$WORK/nd/templates"
+printf 'Views came from Drupal.\n' > "$WORK/nd/docs/a.md"
+expect "no drupal: a fixture tree with a Drupal line fails" 1 "$ROOT/scripts/docs-no-drupal-check.sh" "$WORK/nd"
+has "no drupal: and names the line" "$WORK/out" "docs/a.md:1:Views came from Drupal."
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"
