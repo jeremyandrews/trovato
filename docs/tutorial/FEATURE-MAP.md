@@ -383,7 +383,7 @@ it.
 | URL aliases admin and resolution (case and percent tolerant) | admin/user | `crates/kernel/src/routes/admin_alias.rs` | yes: demo/config/url_alias.*.yml | P1.4 |
 | Redirects admin, API, loops refused, query matches | admin | `crates/kernel/src/routes/admin_redirect.rs` | no | P8.6 |
 | Redirects listing on the shared pager | admin | `crates/kernel/src/routes/admin_redirect.rs` | no | not taught: the redirects list in P8.6 fits on one page |
-| Legacy `?q=` redirects | user/operator | `crates/kernel/src/middleware/redirect.rs` | no | not taught: legacy Drupal URLs, no story step |
+| Legacy `?q=` redirects | user/operator | `crates/kernel/src/middleware/redirect.rs` | no | not taught: old style URLs from a previous site, no story step |
 | `trovato import` (NDJSON content migration, ids kept) | operator | `crates/kernel/src/import/mod.rs` | no | not taught: migrating another site's content, no story step |
 | Tutorial config set (kernel fixture) | developer | `crates/kernel/tests/fixtures/config-set` | n/a (Ritrovo ships its own demo/config) | not taught: a kernel test fixture; the tutorial imports Ritrovo's set (P2.4) |
 
