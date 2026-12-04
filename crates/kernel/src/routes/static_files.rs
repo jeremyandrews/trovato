@@ -42,9 +42,15 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
         // from there, so a server never mixes its files with a stale copy.
         resolve_static_file(std::slice::from_ref(&runtime.pagefind_output_dir), rest).await
     } else if let Some((theme, rest)) = theme_path(path) {
-        // A theme's own files, from its `static/` directory (B108).
-        match state.theme().theme(theme).and_then(|t| t.static_dir()) {
-            Some(dir) => resolve_static_file(std::slice::from_ref(&dir), rest).await,
+        // A theme's own files, from its `static/` directory (B108), falling
+        // back along its `base` chain to the stock static files (themes
+        // part (b)).
+        match state.theme().theme_static_dirs(theme) {
+            Some(chain) => {
+                let dirs: Vec<std::path::PathBuf> =
+                    runtime.static_dirs.iter().cloned().chain(chain).collect();
+                resolve_static_file(&dirs, rest).await
+            }
             None => None,
         }
     } else if let Some((plugin, rest)) = plugin_path(path) {

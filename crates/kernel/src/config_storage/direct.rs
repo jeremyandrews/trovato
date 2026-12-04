@@ -544,8 +544,9 @@ impl DirectConfigStorage {
         .execute(&self.pool)
         .await
         .context("failed to save variable")?;
-        // Every server drops its in-memory site config (the front page path).
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        // Every server drops its in-memory site config (the front page path)
+        // and, for a theme key, rebuilds its theme map.
+        crate::models::site_config::bump_for_key(key);
 
         Ok(())
     }
@@ -557,7 +558,7 @@ impl DirectConfigStorage {
             .execute(&self.pool)
             .await
             .context("failed to delete variable")?;
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::SiteConfig);
+        crate::models::site_config::bump_for_key(key);
 
         Ok(result.rows_affected() > 0)
     }

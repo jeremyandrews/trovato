@@ -43,25 +43,77 @@ impl tera::Filter for TextFormatFilter {
     }
 }
 
+/// What a render is for: an `/admin` page or not, and which blog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderScope {
+    /// An `/admin` page, drawn by the network's admin theme.
+    pub admin: bool,
+    /// The blog whose theme draws every other page.
+    pub tenant: uuid::Uuid,
+}
+
 tokio::task_local! {
-    /// Whether the request being handled is for an `/admin` path, set by
-    /// [`scope_request`]; outside a request (a background task) it is unset,
-    /// and the default theme renders.
-    static ADMIN_REQUEST: bool;
+    /// The render scope of the request being handled, set by
+    /// [`scope_request`]; outside a request (a background task) it is
+    /// unset, and the stock theme renders with its own defaults, never the
+    /// default tenant's theme (themes part (b), "No default tenant
+    /// fallback").
+    static RENDER_SCOPE: RenderScope;
 }
 
 /// Run `f`, a request for `path`, with the theme chosen for that path: the
-/// admin theme for `/admin`, the default theme otherwise.
+/// admin theme for `/admin`, the blog's theme otherwise. The blog is the
+/// request's hosted tenancy scope (`crate::tenant_scope`), or the default
+/// tenant outside one, which is every request on a single site install.
 pub async fn scope_request<F: std::future::Future>(path: &str, f: F) -> F::Output {
-    ADMIN_REQUEST
-        .scope(ThemeEngine::is_admin_path(path), f)
-        .await
+    let tenant = crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+    scope_request_for(path, tenant, f).await
+}
+
+/// [`scope_request`] for a request resolved to `tenant`.
+pub async fn scope_request_for<F: std::future::Future>(
+    path: &str,
+    tenant: uuid::Uuid,
+    f: F,
+) -> F::Output {
+    let scope = RenderScope {
+        admin: ThemeEngine::is_admin_path(path),
+        tenant,
+    };
+    RENDER_SCOPE.scope(scope, f).await
+}
+
+/// The render scope `f` runs in, when one is current.
+pub fn current_render_scope() -> Option<RenderScope> {
+    RENDER_SCOPE.try_with(|scope| *scope).ok()
+}
+
+/// The current render scope's blog, as a front end (not `/admin`) scope:
+/// what a mail a request sends after its answer renders in.
+pub fn current_blog_scope() -> Option<RenderScope> {
+    current_render_scope().map(|scope| RenderScope {
+        admin: false,
+        ..scope
+    })
+}
+
+/// Run `f` in `scope`, or in no render scope for `None`: how a task spawned
+/// off a request (a mail sent after the response) names the blog it
+/// renders for, since a spawned task does not inherit the request's.
+pub async fn in_render_scope<F: std::future::Future>(
+    scope: Option<RenderScope>,
+    f: F,
+) -> F::Output {
+    match scope {
+        Some(scope) => RENDER_SCOPE.scope(scope, f).await,
+        None => f.await,
+    }
 }
 
 /// The themes in use: their machine names, `stock` for the stock theme.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ActiveThemes {
-    /// Every page outside `/admin`.
+    /// Every page outside `/admin` on the default tenant.
     pub default: String,
     /// `/admin` pages.
     pub admin: String,
@@ -672,8 +724,12 @@ pub struct ThemeEngine {
     /// reason, paths relative to the theme directory (B138). Listed on the
     /// appearance screen as unusable; never active.
     refused: Vec<(super::registry::ThemeInfo, String)>,
-    /// The default and admin themes in use.
-    active: std::sync::RwLock<ActiveThemes>,
+    /// Which theme each blog renders with and its settings, and the admin
+    /// theme (`theme::choice`), rebuilt from `site_config` at start and on
+    /// every `Themes` generation bump: no query per request.
+    map: std::sync::RwLock<Arc<super::choice::ThemeMap>>,
+    /// Each loaded theme's default settings, the stock theme's included.
+    defaults: std::collections::HashMap<String, Arc<super::settings::ThemeSettings>>,
     /// Held while the stored theme choice is read and applied
     /// (`registry::load_active`) and while it is stored and applied
     /// (`registry::save_active`). Without it a reload started by a `Themes`
@@ -773,7 +829,8 @@ impl ThemeEngine {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
-            active: std::sync::RwLock::new(ActiveThemes::default()),
+            map: std::sync::RwLock::new(Arc::default()),
+            defaults: Self::stock_defaults(),
             applying: tokio::sync::Mutex::new(()),
             applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
@@ -833,7 +890,8 @@ impl ThemeEngine {
             tera,
             themes: Vec::new(),
             refused: Vec::new(),
-            active: std::sync::RwLock::new(ActiveThemes::default()),
+            map: std::sync::RwLock::new(Arc::default()),
+            defaults: Self::stock_defaults(),
             applying: tokio::sync::Mutex::new(()),
             applying_waiters: std::sync::atomic::AtomicUsize::new(0),
             suggestion_cache: DashMap::new(),
@@ -1145,8 +1203,9 @@ impl ThemeEngine {
     }
 
     /// The Tera instance of the theme this request renders with: the admin
-    /// theme inside [`scope_request`] for an `/admin` path, the default theme
-    /// otherwise, and the stock theme when the active one is not loaded.
+    /// theme inside [`scope_request`] for an `/admin` path, the blog's
+    /// theme otherwise, the stock theme outside any render scope, and the
+    /// stock theme when the chosen one is not loaded.
     pub fn tera(&self) -> &Tera {
         let name = self.current_theme_name();
         self.themes
@@ -1163,9 +1222,44 @@ impl ThemeEngine {
 
     /// The machine name of the theme this request renders with.
     pub fn current_theme_name(&self) -> String {
-        let admin = ADMIN_REQUEST.try_with(|admin| *admin).unwrap_or(false);
-        let active = self.active();
-        if admin { active.admin } else { active.default }
+        match current_render_scope() {
+            None => super::registry::STOCK.to_string(),
+            Some(scope) if scope.admin => self.map().admin.clone(),
+            Some(scope) => self.map().blog(scope.tenant).theme.clone(),
+        }
+    }
+
+    /// The settings this request renders with: the blog's for its theme,
+    /// the admin theme's defaults on `/admin`, and the stock theme's
+    /// defaults outside any render scope, never the default tenant's.
+    pub fn current_settings(&self) -> Arc<super::settings::ThemeSettings> {
+        match current_render_scope() {
+            None => self.theme_defaults(super::registry::STOCK),
+            Some(scope) if scope.admin => {
+                let admin = self.map().admin.clone();
+                self.theme_defaults(&admin)
+            }
+            Some(scope) => self.map().blog(scope.tenant).settings.clone(),
+        }
+    }
+
+    /// The theme `tenant` renders with, and its settings for it.
+    pub fn blog_theme(&self, tenant: uuid::Uuid) -> super::choice::BlogTheme {
+        self.map().blog(tenant).clone()
+    }
+
+    /// A theme's default settings; the stock theme's for a name not loaded.
+    pub fn theme_defaults(&self, machine_name: &str) -> Arc<super::settings::ThemeSettings> {
+        self.defaults
+            .get(machine_name)
+            .or_else(|| self.defaults.get(super::registry::STOCK))
+            .cloned()
+            .unwrap_or_else(|| Arc::new(super::settings::ThemeSettings::kernel_defaults()))
+    }
+
+    fn stock_defaults() -> std::collections::HashMap<String, Arc<super::settings::ThemeSettings>> {
+        let stock = super::registry::ThemeInfo::stock();
+        std::collections::HashMap::from([(stock.machine_name, Arc::new(stock.schema.defaults))])
     }
 
     /// Every theme: the stock theme first, then the deployment's.
@@ -1177,17 +1271,58 @@ impl ThemeEngine {
 
     /// One theme by machine name.
     pub fn theme(&self, machine_name: &str) -> Option<super::registry::ThemeInfo> {
-        self.themes()
-            .into_iter()
-            .find(|t| t.machine_name == machine_name)
+        if machine_name == super::registry::STOCK {
+            return Some(super::registry::ThemeInfo::stock());
+        }
+        self.loaded(machine_name).cloned()
     }
 
-    /// The default and admin themes in use.
+    /// A deployment theme by machine name, borrowed.
+    fn loaded(&self, machine_name: &str) -> Option<&super::registry::ThemeInfo> {
+        self.themes
+            .iter()
+            .map(|(info, _)| info)
+            .find(|info| info.machine_name == machine_name)
+    }
+
+    /// The `static/` directories a deployment theme's files are served from,
+    /// along its `base` chain, lowest precedence first; `None` for the stock
+    /// theme and for a theme that is not loaded. Looked up without copying
+    /// any theme, as every theme static file request asks.
+    pub fn theme_static_dirs(&self, machine_name: &str) -> Option<Vec<std::path::PathBuf>> {
+        self.loaded(machine_name)
+            .filter(|info| info.dir.is_some())
+            .map(super::registry::ThemeInfo::chain_static_dirs)
+    }
+
+    /// The default tenant's theme and the admin theme in use.
     pub fn active(&self) -> ActiveThemes {
-        match self.active.read() {
-            Ok(active) => active.clone(),
+        let map = self.map();
+        ActiveThemes {
+            default: map
+                .blog(crate::models::tenant::DEFAULT_TENANT_ID)
+                .theme
+                .clone(),
+            admin: map.admin.clone(),
+        }
+    }
+
+    /// The per blog theme map in use.
+    pub fn map(&self) -> Arc<super::choice::ThemeMap> {
+        match self.map.read() {
+            Ok(map) => map.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Replace the per blog theme map.
+    pub(crate) fn set_map(&self, map: super::choice::ThemeMap) {
+        let map = Arc::new(map);
+        match self.map.write() {
+            Ok(mut guard) => *guard = map,
+            Err(poisoned) => *poisoned.into_inner() = map,
+        }
+        self.suggestion_cache.clear();
     }
 
     /// The lock that orders reading or storing the theme choice with applying
@@ -1218,7 +1353,9 @@ impl ThemeEngine {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Switch themes. A name that is not a loaded theme is the stock theme.
+    /// Switch the default tenant's theme and the admin theme. A name that is
+    /// not a loaded theme is the stock theme. Every other blog keeps its
+    /// entry.
     pub fn set_active(&self, active: ActiveThemes) {
         let known = |name: &str| {
             if self
@@ -1231,15 +1368,22 @@ impl ThemeEngine {
                 super::registry::STOCK.to_string()
             }
         };
-        let active = ActiveThemes {
-            default: known(&active.default),
-            admin: known(&active.admin),
+        let default = known(&active.default);
+        let mut map = (*self.map()).clone();
+        map.admin = known(&active.admin);
+        let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
+        let settings = match map.blogs.get(&tenant) {
+            Some(entry) if entry.theme == default => entry.settings.clone(),
+            _ => self.theme_defaults(&default),
         };
-        match self.active.write() {
-            Ok(mut guard) => *guard = active,
-            Err(poisoned) => *poisoned.into_inner() = active,
-        }
-        self.suggestion_cache.clear();
+        map.blogs.insert(
+            tenant,
+            super::choice::BlogTheme {
+                theme: default,
+                settings,
+            },
+        );
+        self.set_map(map);
     }
 
     /// Load each of `themes` (the stock theme is skipped) as `base_dirs`
@@ -1258,14 +1402,19 @@ impl ThemeEngine {
         locale: Option<Arc<LocaleService>>,
     ) -> Self {
         for info in themes {
-            let Some(templates) = info.templates_dir() else {
+            if info.templates_dir().is_none() {
                 continue;
-            };
+            }
+            // The theme's templates over its bases', over stock.
             let mut dirs = base_dirs.to_vec();
-            dirs.push(templates);
+            dirs.extend(info.chain_templates_dirs());
             match Self::build_tera(&dirs, locale.clone()) {
                 Ok(mut tera) => {
                     Self::register_theme_name(&mut tera, &info.machine_name);
+                    self.defaults.insert(
+                        info.machine_name.clone(),
+                        Arc::new(info.schema.defaults.clone()),
+                    );
                     self.themes.push((info, tera));
                 }
                 Err(e) => {
@@ -1285,8 +1434,15 @@ impl ThemeEngine {
         self
     }
 
-    /// The deployment's themes that were refused because their templates do
-    /// not load, each with the reason.
+    /// Add themes refused at discovery (`registry::discover_with_refusals`):
+    /// listed with the reason, never active.
+    pub fn with_refused(mut self, refused: Vec<(super::registry::ThemeInfo, String)>) -> Self {
+        self.refused.extend(refused);
+        self
+    }
+
+    /// The deployment's themes that were refused, because their templates
+    /// do not load or at discovery, each with the reason.
     pub fn refused_themes(&self) -> &[(super::registry::ThemeInfo, String)] {
         &self.refused
     }
@@ -2711,6 +2867,7 @@ mod tests {
             description: String::new(),
             screenshot: None,
             dir: Some(dir.clone()),
+            ..Default::default()
         };
         let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
             .expect("the stock theme builds")
@@ -3177,6 +3334,7 @@ mod tests {
             description: String::new(),
             screenshot: None,
             dir: Some(dir.clone()),
+            ..Default::default()
         };
         let stock = stock_templates();
         let engine = ThemeEngine::new(std::slice::from_ref(&stock), None, Default::default())
@@ -3186,7 +3344,16 @@ mod tests {
         let mut ctx = tera::Context::new();
         ctx.insert("messages", &Vec::<String>::new());
         ctx.insert("content", "");
-        let render = |engine: &ThemeEngine| engine.tera().render("base.html", &ctx).unwrap();
+        // Inside a request's render scope: outside one every render is
+        // stock (themes part (b)).
+        let render = |engine: &ThemeEngine| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(scope_request("/", async {
+                    engine.tera().render("base.html", &ctx).unwrap()
+                }))
+        };
 
         let stock_html = render(&engine);
         assert!(

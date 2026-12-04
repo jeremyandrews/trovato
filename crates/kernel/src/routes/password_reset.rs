@@ -285,7 +285,12 @@ async fn queue_reset_mail(state: &AppState, client_id: String, email: String) {
         return;
     }
 
-    tokio::spawn(send_reset_mail(state.clone(), email, client_id));
+    // The mail renders in the request's blog's theme: a spawned task does
+    // not inherit the request's render scope.
+    tokio::spawn(crate::theme::in_render_scope(
+        crate::theme::current_blog_scope(),
+        send_reset_mail(state.clone(), email, client_id),
+    ));
 }
 
 /// Look `email` up and, if it belongs to an account, queue the reset mail with
