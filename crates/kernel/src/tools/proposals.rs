@@ -80,20 +80,18 @@ pub fn receipt_schema() -> Value {
 ///
 /// The one rule for every surface: a person in an interactive browser session
 /// (cookie plus CSRF, which the surface checked), or an API token holding the
-/// `apply` grant on the JSON API (the grant arrives in B419c; until then no
-/// token holds it). MCP, the Assistant and any in site AI channel never, whatever
+/// `apply` grant on the JSON API (`TokenGrant::apply`, read for this call). MCP, the Assistant and any in site AI channel never, whatever
 /// their credential says.
-pub fn runs_directly(principal: &Principal, channel: Channel) -> bool {
+pub fn runs_directly(
+    principal: &Principal,
+    channel: Channel,
+    grant: Option<&crate::auth_scope::TokenGrant>,
+) -> bool {
     match (&principal.credential, channel) {
         (Credential::Session, Channel::Api | Channel::Form) => true,
-        (Credential::ApiToken { .. }, Channel::Api) => token_holds_apply(principal),
+        (Credential::ApiToken { .. }, Channel::Api) => grant.is_some_and(|g| g.apply),
         _ => false,
     }
-}
-
-/// The `apply` grant (B419c). No token holds it yet.
-fn token_holds_apply(_principal: &Principal) -> bool {
-    false
 }
 
 /// A row of `tool_proposal`.

@@ -25,6 +25,8 @@ pub struct TokenHolder {
     pub token_id: Uuid,
     /// The active account the token acts as.
     pub user: User,
+    /// What the token may do, as the database holds it now.
+    pub grant: crate::auth_scope::TokenGrant,
 }
 
 /// The account `raw_token` acts as, or `None` when it does not authenticate
@@ -58,13 +60,18 @@ pub async fn resolve(state: &AppState, raw_token: &str) -> Result<Option<TokenHo
 
     let pool = state.db().clone();
     let token_id = token.id;
+    let grant = token.grant();
     tokio::spawn(async move {
         if let Err(e) = ApiToken::touch_last_used(&pool, token_id).await {
             tracing::warn!(error = %e, "failed to update API token last_used");
         }
     });
 
-    Ok(Some(TokenHolder { token_id, user }))
+    Ok(Some(TokenHolder {
+        token_id,
+        user,
+        grant,
+    }))
 }
 
 /// Issue `user_id` a token named `name`, and record `api_token.created`.
@@ -84,7 +91,7 @@ pub async fn create(
     state: &AppState,
     user_id: Uuid,
     name: &str,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    grant: &crate::auth_scope::TokenGrant,
 ) -> Result<(ApiToken, String)> {
     // The id is drawn here, so the event naming it can be part of the insert.
     let id = Uuid::now_v7();
@@ -93,12 +100,14 @@ pub async fn create(
         .subject(&id.to_string())
         // Not the label: it is free text its holder typed, and may hold
         // anything, an address or a secret included.
-        .detail("expires", expires_at.is_some());
+        .detail("scopes", grant.scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","))
+        .detail("apply", grant.apply)
+        .detail("tools", grant.tools.len());
     match state.audit_trail().event_row(event) {
         Some(row) => {
-            ApiToken::create_recording(state.db(), id, user_id, name, expires_at, &row).await
+            ApiToken::create_recording(state.db(), id, user_id, name, grant, &row).await
         }
-        None => ApiToken::create(state.db(), user_id, name, expires_at).await,
+        None => ApiToken::create(state.db(), user_id, name, grant).await,
     }
 }
 

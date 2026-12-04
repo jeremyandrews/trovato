@@ -10,6 +10,7 @@
 mod access;
 mod assistant;
 mod audit;
+mod auth_scope;
 mod batch;
 mod cache;
 mod circuit_breaker;
