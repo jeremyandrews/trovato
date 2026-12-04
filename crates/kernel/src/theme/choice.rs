@@ -337,24 +337,24 @@ pub fn stored_sheet(value: &Value) -> Option<(String, u64, i64)> {
     is_sheet_hash(sha256).then(|| (sha256.to_string(), compiler, rev))
 }
 
-/// The sheet a blog's pages link: the stored hash when this binary's
-/// compiler wrote it, otherwise the hash of this binary's own compilation
-/// of `settings` (so after a release no page links a hash this binary would
-/// serve only as `private`), marked to be stored on first serve when the
-/// blog has saved settings.
+/// The sheet a blog's pages link: always the hash of this binary's own
+/// compilation of `settings`, so a page never links a hash whose bytes this
+/// binary does not serve as those very bytes (a row another compiler wrote,
+/// or one a config import wrote back beside other settings). The stored row
+/// supplies the settings revision, and is marked to be brought up to date
+/// on first serve when it does not hold this hash from this compiler and the
+/// blog has saved settings. One compile per blog per map rebuild, a few
+/// microseconds each.
 fn blog_sheet(settings: &ThemeSettings, saved: bool, css: Option<&Value>) -> SheetRef {
+    let compiled = SheetRef::compiled(settings);
     let stored = css.and_then(stored_sheet);
-    match stored {
-        Some((sha256, compiler, settings_rev)) if compiler == u64::from(COMPILER) => SheetRef {
-            sha256,
-            settings_rev,
-            needs_store: false,
-        },
-        _ => SheetRef {
-            settings_rev: stored.map_or(0, |(_, _, rev)| rev),
-            needs_store: saved,
-            ..SheetRef::compiled(settings)
-        },
+    let current = stored.as_ref().is_some_and(|(sha256, compiler, _)| {
+        *sha256 == compiled.sha256 && *compiler == u64::from(COMPILER)
+    });
+    SheetRef {
+        settings_rev: stored.map_or(0, |(_, _, rev)| rev),
+        needs_store: saved && !current,
+        ..compiled
     }
 }
 
@@ -861,11 +861,12 @@ mod tests {
         );
     }
 
-    /// The map carries the stored hash when this binary's compiler wrote
-    /// it, and otherwise this binary's own compilation, marked to be stored
-    /// when the blog has saved settings; a malformed row is ignored.
+    /// The map links this binary's compilation of the settings it holds,
+    /// whatever hash is stored; a stored row that is not that hash from this
+    /// compiler is marked to be stored when the blog has saved settings; a
+    /// malformed row is ignored.
     #[test]
-    fn the_map_carries_the_stored_sheet_hash_of_the_current_compiler() {
+    fn the_map_links_only_the_hash_of_the_settings_it_holds() {
         use super::super::compile::{COMPILER, compile, sheet_hash};
         let themes = vec![ThemeInfo::stock()];
         let a = Uuid::now_v7();
@@ -884,11 +885,23 @@ mod tests {
                 ],
             )
         };
-        let map = with_css(json!({ "sha256": stored, "compiler": COMPILER, "settings_rev": 4 }));
+        // The row this compiler wrote for these settings: linked, current.
+        let map = with_css(json!({ "sha256": compiled, "compiler": COMPILER, "settings_rev": 4 }));
         let sheet = &map.blog(a).sheet;
-        assert_eq!(sheet.sha256, stored);
+        assert_eq!(sheet.sha256, compiled);
         assert_eq!(sheet.settings_rev, 4);
         assert!(!sheet.needs_store);
+
+        // A row at this compiler whose hash is not these settings' (a config
+        // import wrote it back beside other settings): never linked.
+        let map = with_css(json!({ "sha256": stored, "compiler": COMPILER, "settings_rev": 4 }));
+        let sheet = &map.blog(a).sheet;
+        assert_eq!(
+            sheet.sha256, compiled,
+            "a hash of other settings is not linked"
+        );
+        assert_eq!(sheet.settings_rev, 4);
+        assert!(sheet.needs_store);
 
         let map =
             with_css(json!({ "sha256": stored, "compiler": COMPILER + 1, "settings_rev": 4 }));

@@ -1625,17 +1625,21 @@ uses). Nothing had changed since part (b).
   added.
 - **Changed from the design: which hash the map carries.** The design has
   the map carry the stored hash and repair it when a request finds the
-  recompile hashes differently. The map carries the stored hash only when
-  this binary's compiler wrote it; for a row another compiler wrote, or
-  settings saved with no row, it carries this binary's own compilation's
-  hash and marks the row to be stored on the first request for it. So after a
-  release no page links a hash this binary can only serve as `private`, and
-  an old and a new binary during a hand-over each link the hash they serve
-  as `immutable`. The design's repair still runs when a stored hash at this
-  binary's compiler is not what it compiles (a settings value a theme no
-  longer offers, read as the default): that request is `private`, the new
-  hash is stored by the compare and swap, the map rebuilt here and the
-  `Themes` generation bumped, and the next page links it.
+  recompile hashes differently. The map carries the hash of this binary's
+  own compilation of the settings it holds, always, and takes only the
+  revision from the stored row; a row that does not hold that hash from this
+  compiler (another compiler wrote it, settings were saved with no row, or a
+  config import wrote an old row back beside other settings) is marked and
+  brought up to date by the compare and swap on the first request for the
+  sheet. The stored hash alone could not be trusted: an import that wrote
+  `theme_css.*` back beside different settings left pages linking, and the
+  memory cache serving as `immutable`, the old sheet. It costs one compile,
+  a few microseconds, per blog per map rebuild, and still reads no row per
+  render. So no page links a hash this binary serves only as `private`, and
+  during a hand-over each binary links the hash it serves as `immutable`.
+  The serving path keeps the design's rule for a linked hash that is not
+  what this binary compiles (`private`, store the new hash, rebuild), which
+  the map no longer produces.
 - `crates/kernel/src/theme/sheet.rs`: the memory cache, `(tenant_id,
   sha256)` to bytes, least recently used out past 4,096 entries. Bytes are
   inserted only under the hash computed from them and their own blog, so an

@@ -14,7 +14,7 @@
 //! Part (c) compiles every setting part (b) defines that already has a CSS
 //! meaning: text size, line length, density and the fonts (system stacks
 //! only; part (e) adds the web fonts). Palettes, the accent and the light
-//! and dark blocks are part (d)'s: [`scheme_blocks`] is where it emits them,
+//! and dark blocks are part (d)'s: `scheme_blocks` is where it emits them,
 //! and it returns none here.
 
 use std::borrow::Cow;

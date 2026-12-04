@@ -210,13 +210,17 @@ async fn css_row(app: &TestApp, tenant: uuid::Uuid, theme: &str) -> Option<serde
         .unwrap()
 }
 
-/// Wait until `tenant`'s pages link `hash`.
-async fn wait_for_link(app: &TestApp, tenant: uuid::Uuid, hash: &str) {
+/// Wait until `tenant`'s `theme_css.stock` row holds `hash`.
+async fn wait_for_row(app: &TestApp, tenant: uuid::Uuid, hash: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.state.theme().blog_theme(tenant).sheet.sha256 != hash {
+    loop {
+        let row = css_row(app, tenant, "stock").await;
+        if row.as_ref().and_then(|r| r["sha256"].as_str()) == Some(hash) {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "{tenant} never linked {hash}"
+            "{tenant}'s row never held {hash}: {row:?}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -575,11 +579,12 @@ fn another_blogs_hash_gets_this_blogs_sheet_privately() {
     });
 }
 
-/// A stored hash this binary's compiler does not produce (a compiler change
-/// simulated by a row whose hash is not the compilation of the settings) is
-/// served as `private`, never `immutable`; the recompile's hash is stored
-/// and the next page links it, served as immutable. A row an older compiler
-/// wrote is not linked at all: the page links this binary's own hash.
+/// A stored hash the settings beside it do not compile to is never linked
+/// nor served as `immutable`: neither one a config import wrote back beside
+/// other settings, while the old sheet is still in the memory cache, nor
+/// one another compiler wrote. The page links this binary's compilation of
+/// the settings, the old hash gets that sheet as `private`, and the row is
+/// brought up to date on the first serve.
 #[test]
 fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
     run_test(async {
@@ -597,57 +602,64 @@ fn a_stale_hash_after_a_compiler_change_is_never_immutable() {
         )
         .await
         .unwrap();
-        let compiled = linked_sheet(&get(app, &host, "/user/login", None).await.body);
+        let old = linked_sheet(&get(app, &host, "/user/login", None).await.body);
+        let got = get(app, &host, &format!("/_theme/{old}.css"), None).await;
+        assert_eq!(got.header(header::CACHE_CONTROL), Some(IMMUTABLE));
+        assert!(
+            engine.sheets().contains(blog, &old),
+            "the old sheet is cached"
+        );
 
-        // What another compiler stored, at this binary's compiler number.
-        let stale = "b".repeat(64);
+        // A config import: other settings, and the old row written back.
         let compiler = trovato_kernel::theme::compile::COMPILER;
         SiteConfig::set_for_tenant(
             &app.db,
-            "theme_css.stock",
-            serde_json::json!({ "sha256": stale, "compiler": compiler, "settings_rev": 1 }),
+            "theme_settings.stock",
+            serde_json::json!({ "v": 1, "values": { "density": "airy" } }),
             blog,
         )
         .await
         .unwrap();
-        registry::load_active(&app.db, engine).await;
-        assert_eq!(
-            linked_sheet(&get(app, &host, "/user/login", None).await.body),
-            stale
-        );
-        let got = get(app, &host, &format!("/_theme/{stale}.css"), None).await;
-        assert_eq!(got.status, StatusCode::OK);
-        assert_eq!(got.header(header::CACHE_CONTROL), Some(PRIVATE));
-        assert_eq!(sha256(&got.body), compiled);
-        assert!(!engine.sheets().contains(blog, &stale));
-        wait_for_link(app, blog, &compiled).await;
-        let row = css_row(app, blog, "stock").await.unwrap();
-        assert_eq!(
-            row["sha256"],
-            compiled.as_str(),
-            "the recompile's hash stored"
-        );
-        assert_eq!(row["settings_rev"], 1, "at the revision it compiled");
-        assert_eq!(
-            linked_sheet(&get(app, &host, "/user/login", None).await.body),
-            compiled
-        );
-        let now = get(app, &host, &format!("/_theme/{compiled}.css"), None).await;
-        assert_eq!(now.header(header::CACHE_CONTROL), Some(IMMUTABLE));
-
-        // A row an older compiler wrote: the page links this binary's hash.
         SiteConfig::set_for_tenant(
             &app.db,
             "theme_css.stock",
-            serde_json::json!({ "sha256": stale, "compiler": 0, "settings_rev": 1 }),
+            serde_json::json!({ "sha256": old, "compiler": compiler, "settings_rev": 1 }),
             blog,
         )
         .await
         .unwrap();
         registry::load_active(&app.db, engine).await;
-        assert_eq!(engine.blog_theme(blog).sheet.sha256, compiled);
-        let old = get(app, &host, &format!("/_theme/{stale}.css"), None).await;
-        assert_eq!(old.header(header::CACHE_CONTROL), Some(PRIVATE));
+        let new = linked_sheet(&get(app, &host, "/user/login", None).await.body);
+        assert_ne!(new, old, "the stored hash of other settings is not linked");
+        let stale = get(app, &host, &format!("/_theme/{old}.css"), None).await;
+        assert_eq!(stale.status, StatusCode::OK);
+        assert_eq!(stale.header(header::CACHE_CONTROL), Some(PRIVATE));
+        assert_eq!(sha256(&stale.body), new, "the current sheet");
+        assert!(stale.body.contains("--leading: 1.7;"), "{}", stale.body);
+        let now = get(app, &host, &format!("/_theme/{new}.css"), None).await;
+        assert_eq!(now.header(header::CACHE_CONTROL), Some(IMMUTABLE));
+        assert_eq!(sha256(&now.body), new);
+        wait_for_row(app, blog, &new).await;
+        let row = css_row(app, blog, "stock").await.unwrap();
+        assert_eq!(row["settings_rev"], 1, "at the revision it compiled");
+        assert_eq!(row["compiler"], compiler);
+
+        // A row another compiler wrote: the page links this binary's hash,
+        // and the other one is private.
+        let other = "b".repeat(64);
+        SiteConfig::set_for_tenant(
+            &app.db,
+            "theme_css.stock",
+            serde_json::json!({ "sha256": other, "compiler": compiler + 1, "settings_rev": 1 }),
+            blog,
+        )
+        .await
+        .unwrap();
+        registry::load_active(&app.db, engine).await;
+        assert_eq!(engine.blog_theme(blog).sheet.sha256, new);
+        let got = get(app, &host, &format!("/_theme/{other}.css"), None).await;
+        assert_eq!(got.header(header::CACHE_CONTROL), Some(PRIVATE));
+        assert!(!engine.sheets().contains(blog, &other));
     });
 }
 
