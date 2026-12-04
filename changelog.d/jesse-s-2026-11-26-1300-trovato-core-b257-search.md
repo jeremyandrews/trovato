@@ -7,11 +7,13 @@ or `title`; anything else is `relevance`, and a type the site does not have is
 ignored rather than an error). The filter and the order are part of the one SQL
 statement that counts and the one that fetches the page, after the access
 predicate and after a plugin's grant, so a filter can only narrow what the
-viewer may see, totals and pagers stay exact, and every order ends on the item id
-so a page boundary never repeats or skips a result. The search page shows the
-filter as a labelled fieldset of checkboxes (the types the visitor can find) and
-the sort as a select, in a plain GET form that works without JavaScript, keeps
-its values, and keeps every parameter in its pager links.
+viewer may see, totals and pagers count exactly what the pages list, and every
+order ends on the item id so the order is total. The search page shows the
+filter as a labelled fieldset of checkboxes (the types the viewer can find among
+the matches, under the same access rules as the results) and the sort as a
+select, in a plain GET form that works without JavaScript, keeps its values
+when the query is edited, and keeps every parameter of the request in its pager
+links.
 
 A plugin can now search too. The new `search-items` host call (SDK:
 `trovato_sdk::host::search_items`, in the `item-api` interface) takes
@@ -26,4 +28,6 @@ posts of one group; more than 10,000 ids is refused with the new
 `ERR_ITEM_SEARCH_IDS_TOO_MANY` (-66), never truncated. `limit` is at most 50.
 The excerpt is HTML, text escaped and matches in `<mark>`. From cron or a queue
 worker the call needs `item_background`, as the other item calls do. The Pagefind
-browser search is a static index and takes no parameters; it is unchanged.
+browser search is a static index and takes no parameters; a request with `type`
+or `sort` keeps the server results on the page instead of handing it to the
+browser search.
