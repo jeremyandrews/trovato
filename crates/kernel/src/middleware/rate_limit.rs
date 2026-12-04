@@ -987,6 +987,9 @@ fn presents_bearer(headers: &axum::http::HeaderMap) -> bool {
 }
 
 /// The user a session names, if any.
+///
+/// Identity alone is correct here (B419c): the rate limit buckets by user and
+/// grants nothing.
 async fn session_user(session: Option<tower_sessions::Session>) -> Option<uuid::Uuid> {
     session?
         .get::<uuid::Uuid>(crate::routes::auth::SESSION_USER_ID)

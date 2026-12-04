@@ -74,6 +74,22 @@ impl PermissionService {
     /// - Anonymous users check only the anonymous role.
     /// - Authenticated users check their assigned roles + authenticated role.
     pub async fn user_has_permission(&self, user: &User, permission: &str) -> Result<bool> {
+        // A user acting through an API token without `full` has what the
+        // grant's scope allows of their own rights, never more (an
+        // administrator's flag is not carried: `is_admin` is clear).
+        if let Some(grant) = user.credential_grant.as_ref().filter(|g| !g.is_full()) {
+            let in_scope = grant
+                .ceiling()
+                .is_some_and(|c| crate::auth_scope::scope_grants(c, permission));
+            return Ok(in_scope
+                && (user.underlying_admin
+                    || self
+                        .user_access_fresh(user)
+                        .await?
+                        .permissions
+                        .contains(permission)));
+        }
+
         // Admins have all permissions
         if user.is_admin {
             return Ok(true);
@@ -118,6 +134,18 @@ impl PermissionService {
             return Ok(cached);
         }
 
+        self.load_access(user_id, anonymous).await
+    }
+
+    /// A user's access read from the database now, bypassing the cache and
+    /// refreshing it. A token request uses this, so a role removed in another
+    /// process takes effect on the very next call, not when the cache entry
+    /// or the cross process invalidation catches up.
+    pub async fn user_access_fresh(&self, user: &User) -> Result<UserAccess> {
+        self.load_access(user.id, user.is_anonymous()).await
+    }
+
+    async fn load_access(&self, user_id: Uuid, anonymous: bool) -> Result<UserAccess> {
         let permissions = self.load_permissions(user_id, anonymous).await?;
         let roles = if anonymous {
             vec![well_known::ANONYMOUS_ROLE_NAME.to_string()]
@@ -205,6 +233,14 @@ impl PermissionService {
     /// into an empty set. Callers that cannot propagate an error must choose a
     /// policy explicitly and say so — see
     /// [`routes::helpers::permissions_or_deny_all`](crate::routes::helpers::permissions_or_deny_all).
+    /// [`user_context`](Self::user_context) read from the database, not the
+    /// cache: for a credential whose rights must be current on every call.
+    pub async fn user_context_fresh(&self, user: &User) -> Result<crate::tap::UserContext> {
+        let access = self.user_access_fresh(user).await?;
+        Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
+    }
+
+    /// A user's permissions as the cache holds them.
     pub async fn user_context(&self, user: &User) -> Result<crate::tap::UserContext> {
         let access = self.user_access(user).await?;
         Ok(context_from_permissions(user, access.permissions).with_roles(access.roles.to_vec()))
@@ -275,7 +311,7 @@ pub fn context_from_permissions(
     // travels as itself, so `has_permission` keeps answering what the roles
     // grant while `can()` answers what the user may do.
     let permissions: Vec<String> = permissions.into_iter().collect();
-    let ctx = if user.is_admin {
+    let ctx = if user.is_admin || user.underlying_admin {
         UserContext::administrator(user.id, permissions)
     } else {
         UserContext::authenticated(user.id, permissions)
@@ -312,6 +348,8 @@ mod tests {
             consent_date: None,
             consent_version: None,
             data_retention_days: None,
+            credential_grant: None,
+            underlying_admin: false,
             pass_changed: None,
         }
     }

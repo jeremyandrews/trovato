@@ -21,6 +21,8 @@ pub async fn scope_audit_actor(session: Session, req: Request, next: Next) -> Re
         .extensions()
         .get::<crate::middleware::api_token::ApiTokenAuth>()
         .map(|t| t.user_id);
+    // Identity alone is correct here (B419c): this names who did a thing for the
+    // audit trail and decides no access.
     let user_id = match token_user {
         Some(id) => Some(id),
         None => session.get::<Uuid>(SESSION_USER_ID).await.ok().flatten(),

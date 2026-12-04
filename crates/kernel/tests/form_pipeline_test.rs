@@ -1624,7 +1624,11 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
             &ip,
             &html,
             "user_api_token_create",
-            &[("name", "b83b key"), ("expires_in_days", "")],
+            &[
+                ("name", "b83b key"),
+                ("scope", "content:read"),
+                ("expires_in_days", ""),
+            ],
         )
         .await;
         assert_refused(status, &text, "user_api_token_create");
@@ -1639,7 +1643,11 @@ fn b83b_the_api_token_form_is_altered_and_a_refusal_creates_no_token() {
             &ip,
             &html,
             "user_api_token_create",
-            &[("name", "b83b key"), ("expires_in_days", "30")],
+            &[
+                ("name", "b83b key"),
+                ("scope", "content:read"),
+                ("expires_in_days", "30"),
+            ],
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");

@@ -102,6 +102,12 @@ pub struct UserContext {
     /// signed in (`user_name`) without loading the user a second time; never
     /// consulted for an access decision.
     name: Option<String>,
+
+    /// The scope ceiling of an administrator acting through a credential that
+    /// does not carry `full` (B419c): `Some(scope)` means the user is an
+    /// administrator by the column but may do only what `scope` grants. Set only
+    /// by [`crate::auth_scope::effective_rights`]; `is_admin` is then `false`.
+    admin_ceiling: Option<crate::auth_scope::Scope>,
 }
 
 impl UserContext {
@@ -115,6 +121,7 @@ impl UserContext {
             is_admin: false,
             roles: vec![crate::models::role::well_known::ANONYMOUS_ROLE_NAME.to_string()],
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -132,6 +139,7 @@ impl UserContext {
             is_admin: false,
             roles: Vec::new(),
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -151,6 +159,7 @@ impl UserContext {
             is_admin: true,
             roles: Vec::new(),
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -171,6 +180,7 @@ impl UserContext {
             is_admin: false,
             roles: Vec::new(),
             name: None,
+            admin_ceiling: None,
         }
     }
 
@@ -197,6 +207,18 @@ impl UserContext {
         self
     }
 
+    /// This administrator, limited to what `ceiling` grants: the administrator
+    /// flag is dropped, so no bypass built on it opens, and [`can`](Self::can)
+    /// answers only for the scope (`None`: for nothing). A context that is not
+    /// an administrator is returned unchanged.
+    pub(crate) fn limited_to(mut self, ceiling: Option<crate::auth_scope::Scope>) -> Self {
+        if self.is_admin {
+            self.is_admin = false;
+            self.admin_ceiling = ceiling;
+        }
+        self
+    }
+
     /// The signed-in user's account name. See [`with_name`](Self::with_name).
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
@@ -220,7 +242,11 @@ impl UserContext {
     /// cannot forget it or spell it differently, which is how the two notions
     /// of administrator drifted apart (BL-33).
     pub fn can(&self, permission: &str) -> bool {
-        self.is_admin || self.has_permission(permission)
+        self.is_admin
+            || self.has_permission(permission)
+            || self
+                .admin_ceiling
+                .is_some_and(|ceiling| crate::auth_scope::scope_grants(ceiling, permission))
     }
 
     /// Whether this user carries the `users.is_admin` column.

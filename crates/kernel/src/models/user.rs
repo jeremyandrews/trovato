@@ -42,6 +42,21 @@ pub struct User {
     pub language: Option<String>,
     pub data: serde_json::Value,
 
+    /// The grant of the API token this request came in by, set by
+    /// `routes::helpers::session_user` and never stored: `None` for a person at a
+    /// browser. [`crate::routes::helpers::user_context_for`] applies it.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub credential_grant: Option<crate::auth_scope::TokenGrant>,
+
+    /// Whether the account is an administrator, kept when a token without
+    /// `full` clears [`User::is_admin`] for the request, so the rights the
+    /// grant does allow are still computed for an administrator (an
+    /// administrator holds `access content` without a role granting it).
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub underlying_admin: bool,
+
     /// Whether the user has given consent (GDPR).
     #[serde(default)]
     pub consent_given: Option<bool>,

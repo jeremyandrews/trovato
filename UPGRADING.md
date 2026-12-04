@@ -98,6 +98,14 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### API tokens carry scopes; existing tokens become read only and expire within a year
+
+What changed: every API token now has a grant, a set of scopes (`content:read`, `content:write`, `full`), an optional tool allowlist, an `apply` bit and an expiry of at most one year. A token reaches only what its user's permissions and its scopes both allow, and a token without `full` is never an administrator and is refused account management (`/api/tokens`, `/user/...`), every `/admin` page and `/oauth/authorize`; an allowlist holds at most 32 exact names or `<owner>_*` patterns. A token that is revoked, expired or whose owner is blocked is refused on its next request, and the MCP server no longer caches permissions for a session.
+
+Who is affected: every site with API tokens or MCP clients. The migration (`20261226000100_api_token_scopes.sql`) gives each existing token `content:read`, no `apply`, no allowlist, and an expiry one year from the migration (an earlier expiry is kept; a token that never expired now does). A script that wrote, administered or managed tokens through a token breaks: its writes are refused, and `apply` is off.
+
+How to find out: `SELECT name, user_id FROM api_tokens;` lists them. After the upgrade, issue a replacement at `/user/tokens` (or `POST /api/v1/tokens` from a `full` token or a browser session) with `{"name": "...", "scopes": ["content:write"], "apply": true, "expires_in_days": 90}`; use `full` only for a client that must administer the site or manage tokens. Rolling back to the previous release ignores the new columns, so a rolled back token acts as its whole user again.
+
 ### MCP and API token writes now return a proposal a person applies
 
 **Affects** anyone whose agent or script writes through MCP (`item_create`,

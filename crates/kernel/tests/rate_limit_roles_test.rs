@@ -251,9 +251,14 @@ fn a_token_request_gets_its_users_role_count() {
     run_test(async {
         let app = app();
         let (user_id, _) = user_with_roles(app, &["token"]).await;
-        let (_, raw) = ApiToken::create(&app.db, user_id, "b69 rate limit", None)
-            .await
-            .expect("create token");
+        let (_, raw) = ApiToken::create(
+            &app.db,
+            user_id,
+            "b69 rate limit",
+            &trovato_kernel::auth_scope::TokenGrant::full(),
+        )
+        .await
+        .expect("create token");
         let bearer = format!("Bearer {raw}");
 
         let (answered, statuses) =

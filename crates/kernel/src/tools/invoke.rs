@@ -15,9 +15,10 @@ use tracing::Instrument;
 use super::audit;
 use super::definition::{Description, Effect, Tool, ToolContext, ToolDescriptor};
 use super::error::ToolError;
-use super::principal::{Channel, Mode, Principal};
+use super::principal::{Channel, Credential, Mode, Principal};
 use super::proposals::{self, Receipt};
 use super::registry::{Registry, registry};
+use crate::auth_scope::{TokenGrant, effective_rights};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
@@ -229,9 +230,10 @@ async fn run<'r>(
         return Err(fail(tool, error));
     }
 
-    // 3. Resolve the principal: the account and its permissions, now.
-    let user = match resolve_user(state, principal).await {
-        Ok(user) => user,
+    // 3. Resolve the principal: the account, its permissions and the
+    // credential's grant, now, intersected by `effective_rights`.
+    let (user, grant) = match rights(state, principal).await {
+        Ok(rights) => rights,
         Err(error) => return Err(fail(tool, error)),
     };
 
@@ -246,7 +248,7 @@ async fn run<'r>(
     }
 
     // 5. Check the credential grant.
-    if let Err(error) = credential_grant(tool, principal, &user) {
+    if let Err(error) = credential_grant(tool, grant.as_ref()) {
         return Err(fail(tool, error));
     }
 
@@ -268,7 +270,7 @@ async fn run<'r>(
     // at a browser, under the same rule.
     let proposes = mode == Mode::Execute
         && tool.effect() != Effect::Read
-        && !proposals::runs_directly(principal, channel);
+        && !proposals::runs_directly(principal, channel, grant.as_ref());
 
     let ctx = ToolContext {
         state: state.clone(),
@@ -334,13 +336,72 @@ fn validate_input(tool: &Tool, input: &Value) -> Result<(), ToolError> {
     }
 }
 
-/// The caller's account and permissions, loaded for this call.
+/// The caller's account and permissions, loaded for this call, with the
+/// credential's grant applied.
 pub(super) async fn resolve_user(
     state: &AppState,
     principal: &Principal,
 ) -> Result<UserContext, ToolError> {
+    rights(state, principal).await.map(|(user, _)| user)
+}
+
+/// What `principal` may do on this call: the account's permissions loaded now,
+/// intersected with the credential's grant by
+/// [`crate::auth_scope::effective_rights`]. For a surface that serves more than
+/// tools (the MCP resources) and must not act as the whole user.
+///
+/// # Errors
+///
+/// `Unauthenticated` for a user who is gone or blocked, or a token that is
+/// revoked or expired; `Internal` otherwise.
+pub async fn user_context(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<UserContext, ToolError> {
+    resolve_user(state, principal).await
+}
+
+/// The grant of `principal`'s credential, read from the database now.
+///
+/// `None` for a credential with no grant of its own (a browser session, nobody
+/// signed in). An API token is looked up by its id every call: a token that is
+/// revoked, expired, or whose owner is blocked, or a principal that does not
+/// name its token, is `Unauthenticated`. An OAuth token has no grant until
+/// B419g maps its scopes onto one; until then it holds none, which grants
+/// nothing.
+async fn credential_grant_of(
+    state: &AppState,
+    principal: &Principal,
+    user_id: uuid::Uuid,
+) -> Result<Option<TokenGrant>, ToolError> {
+    match &principal.credential {
+        Credential::Session | Credential::Anonymous => Ok(None),
+        Credential::ApiToken { id: Some(id) } => {
+            let token = crate::models::api_token::ApiToken::find_live(state.db(), *id, user_id)
+                .await
+                .map_err(ToolError::internal)?;
+            token
+                .map(|t| Some(t.grant()))
+                .ok_or(ToolError::Unauthenticated)
+        }
+        Credential::ApiToken { id: None } => Err(ToolError::Unauthenticated),
+        // The seam for B419g: an OAuth token's scopes become a `TokenGrant` here.
+        Credential::OAuth { .. } => Ok(Some(TokenGrant {
+            scopes: Vec::new(),
+            tools: Vec::new(),
+            apply: false,
+            expires_at: chrono::Utc::now(),
+        })),
+    }
+}
+
+/// The user and the grant, as [`resolve_user`] and the invoker use them.
+pub(super) async fn rights(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<(UserContext, Option<TokenGrant>), ToolError> {
     let Some(user_id) = principal.user_id else {
-        return Ok(UserContext::anonymous());
+        return Ok((UserContext::anonymous(), None));
     };
     let user = state
         .users()
@@ -350,20 +411,33 @@ pub(super) async fn resolve_user(
     let Some(user) = user.filter(|u| u.is_active()) else {
         return Err(ToolError::Unauthenticated);
     };
-    state
-        .permissions()
-        .user_context(&user)
-        .await
-        .map_err(ToolError::internal)
+    let grant = credential_grant_of(state, principal, user_id).await?;
+    // A credential with a grant is read from the database, not the role cache:
+    // a role removed anywhere takes effect on this very call.
+    let permissions = state.permissions();
+    let context = if grant.is_some() {
+        permissions.user_context_fresh(&user).await
+    } else {
+        permissions.user_context(&user).await
+    }
+    .map_err(ToolError::internal)?;
+    Ok((effective_rights(context, grant.as_ref()), grant))
 }
 
-/// The credential grant (B419c). Until then every credential grants everything
-/// its user may do.
-fn credential_grant(
-    _tool: &Tool,
-    _principal: &Principal,
-    _user: &UserContext,
-) -> Result<(), ToolError> {
+/// The credential grant: a token's tool allowlist must name the tool, and a
+/// tool that changes anything needs a write scope however its permission is
+/// held. The second matters because a tool's access to an item can come from a
+/// group or a plugin rather than a site permission the scope filtered, so the
+/// effect, not only the permission, is checked. The scopes were applied to the
+/// permissions already (`effective_rights`).
+fn credential_grant(tool: &Tool, grant: Option<&TokenGrant>) -> Result<(), ToolError> {
+    let Some(grant) = grant else {
+        return Ok(());
+    };
+    let writes_allowed = grant.ceiling() >= Some(crate::auth_scope::Scope::ContentWrite);
+    if !grant.allows_tool(tool.name()) || (tool.effect() != Effect::Read && !writes_allowed) {
+        return Err(ToolError::OutOfScope);
+    }
     Ok(())
 }
 
@@ -471,10 +545,11 @@ pub async fn catalog_in(
     state: &AppState,
     principal: &Principal,
 ) -> Result<Vec<ToolDescriptor>, ToolError> {
-    let user = resolve_user(state, principal).await?;
+    let (user, grant) = rights(state, principal).await?;
     Ok(registry
         .iter()
         .filter(|tool| user.can(tool.permission()))
+        .filter(|tool| credential_grant(tool, grant.as_ref()).is_ok())
         .map(Tool::descriptor)
         .collect())
 }
@@ -492,8 +567,8 @@ pub async fn describe_tool(
 ) -> Result<ToolDescriptor, ToolError> {
     let hidden = || ToolError::not_found(format!("unknown tool: {name}"));
     let tool = registry().get(name).ok_or_else(hidden)?;
-    let user = resolve_user(state, principal).await?;
-    if user.can(tool.permission()) {
+    let (user, grant) = rights(state, principal).await?;
+    if user.can(tool.permission()) && credential_grant(tool, grant.as_ref()).is_ok() {
         Ok(tool.descriptor())
     } else {
         Err(hidden())
