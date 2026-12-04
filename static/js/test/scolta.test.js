@@ -16,7 +16,7 @@ const path = require('node:path');
 // scolta.js attaches `Scolta` to `window`, or to `this` outside a browser,
 // which for a CommonJS module is its exports.
 const { Scolta } = require(path.join(__dirname, '..', 'scolta.js'));
-const { escapeHtml, htmlToText, highlightText, bestExcerpt } = Scolta._text;
+const { escapeHtml, htmlToText, highlightText, bestExcerpt, formatInline } = Scolta._text;
 
 test('a Pagefind excerpt is read as HTML and written escaped once', () => {
   const excerpt = 'Tom &amp; Jerry &lt;3 &quot;café&quot; <mark>noank</mark> &#39;s';
@@ -140,4 +140,89 @@ test('a search that works does not reload', async () => {
   assert.equal(await withIndexReload(async () => 1), 1);
   assert.deepEqual(pf.calls, []);
   setPagefind(null);
+});
+
+// B282: an AI summary can carry a planted `[text](url)` link (prompt
+// injection), so the renderer, not the model, decides what is clickable.
+// Only http(s) and same-site paths may become an <a href>; everything else,
+// a scheme that runs script or loads data, or a protocol-relative URL to
+// another origin, renders as plain text.
+test('formatInline renders only http(s) and same-site links', () => {
+  const link = (text) => `<a href="${text.url}" target="_blank" rel="noopener">${text.label}</a>`;
+
+  assert.equal(
+    // No parens in the payload: the link regex itself stops at the first
+    // `)`, which is a separate, pre-existing limitation this test does not
+    // exercise.
+    formatInline("[click here](javascript:location='https://evil.example/')"),
+    'click here',
+    'a javascript: URL must never become an href',
+  );
+  assert.equal(
+    formatInline('[click here](data:text/html;base64,PHNjcmlwdD4=)'),
+    'click here',
+    'a data: URL must never become an href',
+  );
+  assert.equal(
+    formatInline('[click here](//evil.example/phish)'),
+    'click here',
+    'a protocol-relative URL is another origin, not a path',
+  );
+  assert.equal(
+    formatInline('[the item](/item/x)'),
+    link({ url: '/item/x', label: 'the item' }),
+    'a single leading slash is a same-site path',
+  );
+  assert.equal(
+    formatInline('[RustConf](https://rustconf.example/schedule)'),
+    link({ url: 'https://rustconf.example/schedule', label: 'RustConf' }),
+    'an https URL renders normally',
+  );
+});
+
+test('formatInline rejects a same-site-looking path that a browser would resolve off-site', () => {
+  // A browser's URL parser treats a backslash the same as a forward slash
+  // for http(s) URLs, so "/\evil.example" resolves exactly like
+  // "//evil.example" does: another origin, not a path on this site, even
+  // though the literal text never contains "//".
+  assert.equal(
+    formatInline('[click here](/\\evil.example/phish)'),
+    'click here',
+    'a backslash after the leading slash must not become a protocol-relative host',
+  );
+  assert.equal(
+    formatInline('[click here](/\\/evil.example)'),
+    'click here',
+    'two backslashes after the leading slash must not become a protocol-relative host',
+  );
+  // A tab between the two characters a URL parser strips it, so the literal
+  // text "/\t/evil.example" is not "//evil.example" but resolves to it.
+  assert.equal(
+    formatInline('[click here](/\t/evil.example)'),
+    'click here',
+    'a stripped control character must not turn one slash into two',
+  );
+});
+
+test('formatInline rejects a path whose dot segments normalize to a host reference', () => {
+  assert.equal(
+    formatInline('[click here](/a/..//evil.example/phish)'),
+    'click here',
+    'a path that normalizes to a leading // is a host reference, not a path',
+  );
+  assert.equal(
+    formatInline('[the item](/a/../item/x)'),
+    '<a href="/item/x" target="_blank" rel="noopener">the item</a>',
+    'a normalizing path that stays a single-slash path still renders',
+  );
+});
+
+test('summary requests retain expanded terms and send only result URLs', () => {
+  const results = [{ data: { meta: { url: '/rust' }, excerpt: 'local text' } }];
+  assert.deepEqual(Scolta._text.summaryRequest('rust', results, ['ownership']), {
+    query: 'rust (also searched: ownership)', results: [{ url: '/rust' }],
+  });
+  assert.equal(Scolta._text.summaryRequest('rust', results, []).query, 'rust');
+  const long = 'é'.repeat(500);
+  assert.equal(Scolta._text.summaryRequest(long, results, ['ownership']).query, long);
 });

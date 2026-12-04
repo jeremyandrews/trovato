@@ -164,6 +164,26 @@ impl UrlAlias {
         Ok(alias)
     }
 
+    /// Resolve exact Live aliases together, preferring English as in `find_by_alias`.
+    pub(crate) async fn live_sources(
+        pool: &PgPool,
+        paths: &[&str],
+    ) -> Result<Vec<(String, String)>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as(AssertSqlSafe(scoped(
+            "SELECT DISTINCT ON (alias) alias, source FROM url_alias
+             WHERE alias = ANY($1) AND stage_id = $2 /*TENANT*/
+             ORDER BY alias, (language = 'en') DESC, created DESC, id DESC",
+        )))
+        .bind(paths)
+        .bind(LIVE_STAGE_ID)
+        .fetch_all(pool)
+        .await
+        .context("failed to resolve Live aliases")
+    }
+
     /// Resolve a requested path to an alias, in one indexed query (B161).
     ///
     /// `candidates` are the forms the path may be stored in, each matched

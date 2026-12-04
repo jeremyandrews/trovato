@@ -68,7 +68,7 @@ The kernel declares these permissions: `use ai` (the base permission for any AI 
 `AiTokenBudgetService` meters usage from `ai_usage_log` against limits stored in `site_config` under `ai_token_budgets`:
 
 - A period: daily, weekly or monthly, resetting at 00:00 UTC (weekly on Monday, monthly on the first).
-- Per provider and per role token limits, with 0 meaning unlimited. A person's limit is the highest among their roles, and a per user override stored in the user's `data` replaces it. Anonymous visitors share one site level cap, the limit of the anonymous role.
+- Per provider and per role token limits, with 0 meaning unlimited. A person's limit is the highest among their roles, and a per user override stored in the user's `data` replaces it. Anonymous visitors share one site level cap, the limit of the anonymous role. Without a configured limit they share 100,000 tokens per budget period.
 - Per provider and per plugin token limits for background calls, and optional per plugin currency limits.
 - An action when a limit is reached: `deny` (the default) refuses with `ERR_AI_BUDGET_EXCEEDED`, and `warn` allows the call and logs a warning. `queue` is accepted but treated as `deny`.
 
