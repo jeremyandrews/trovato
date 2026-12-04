@@ -60,16 +60,6 @@ fn cleanup_for(app: &TestApp, user: Uuid) {
     });
 }
 
-fn token_for(app: &TestApp, user: Uuid) -> (Uuid, String) {
-    let pool = app.db.clone();
-    let (token, raw) = common::SHARED_RT_BLOCK(async move {
-        ApiToken::create(&pool, user, "proposals test", None)
-            .await
-            .unwrap()
-    });
-    (token.id, raw)
-}
-
 async fn mint(app: &TestApp, user: Uuid) -> (Uuid, String) {
     let (token, raw) = ApiToken::create(&app.db, user, "proposals test", None)
         .await
