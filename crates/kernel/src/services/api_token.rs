@@ -100,6 +100,7 @@ pub async fn create(
         .subject(&id.to_string())
         // Not the label: it is free text its holder typed, and may hold
         // anything, an address or a secret included.
+        .detail("expires", true)
         .detail("scopes", grant.scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","))
         .detail("apply", grant.apply)
         .detail("tools", grant.tools.len());

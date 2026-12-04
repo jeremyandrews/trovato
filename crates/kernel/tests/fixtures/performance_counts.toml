@@ -723,9 +723,9 @@ sql = "select count(*) from api_tokens where user_id = $?"
 count = 1
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["api_token_create.user.post".statements."with:security_audit_log:9360be9d"]
+["api_token_create.user.post".statements."with:security_audit_log:3a406865"]
 count = 1
-sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at) values ($?) returning *"
+sql = "with event as (insert into security_audit_log (kind, user_id, actor_id, subject_hash, outcome, ip_address, user_agent, details, id) values ($?)) insert into api_tokens (id, user_id, name, token_hash, expires_at, scopes, tools, apply) values ($?) returning *"
 
 ["category.anonymous.cold"]
 queries = 20
