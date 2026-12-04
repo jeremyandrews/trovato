@@ -72,7 +72,7 @@ pub enum TranscriptEntry {
     /// means reconstructing the model's own tool call from this entry: without
     /// them the assistant turn that produced the proposal could not be replayed.
     Proposal {
-        /// The `ai_proposal` row's id.
+        /// The `tool_proposal` row's id.
         proposal_id: String,
         /// The model's call id for the tool call this stands in for.
         call_id: String,

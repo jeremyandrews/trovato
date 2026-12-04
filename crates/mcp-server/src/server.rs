@@ -166,9 +166,16 @@ impl TrovatoMcpServer {
                     .read_only(d.effect == Effect::Read)
                     .destructive(d.effect == Effect::Destructive)
                     .idempotent(d.idempotent);
+                // Every write on MCP becomes a proposal, so what a write tool
+                // returns here is the receipt, never the tool's own output.
+                let output = if d.effect == Effect::Read {
+                    d.output_schema
+                } else {
+                    trovato_kernel::tools::proposals::receipt_schema()
+                };
                 Tool::new(d.name, d.description, input)
                     .with_title(d.title)
-                    .with_raw_output_schema(Arc::new(object_of(d.output_schema)))
+                    .with_raw_output_schema(Arc::new(object_of(output)))
                     .with_annotations(annotations)
             })
             .collect())

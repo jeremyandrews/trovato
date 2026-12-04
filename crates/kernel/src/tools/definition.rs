@@ -89,7 +89,7 @@ impl std::fmt::Debug for Tool {
 }
 
 /// The JSON Schema 2020-12 of `T`, as a JSON value.
-fn schema_of<T: JsonSchema>() -> Value {
+pub(super) fn schema_of<T: JsonSchema>() -> Value {
     let settings = schemars::generate::SchemaSettings::draft2020_12();
     let schema = settings.into_generator().into_root_schema_for::<T>();
     serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({"type": "object"}))

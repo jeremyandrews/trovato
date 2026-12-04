@@ -66,6 +66,12 @@ pub struct Receipt {
     pub review_url: String,
 }
 
+/// The JSON Schema of a [`Receipt`]: what a surface on which every write
+/// becomes a proposal (MCP) advertises as a write tool's output.
+pub fn receipt_schema() -> Value {
+    super::definition::schema_of::<Receipt>()
+}
+
 /// Whether a call runs at once (`true`) or becomes a proposal.
 ///
 /// The one rule for every surface: a person in an interactive browser session

@@ -275,7 +275,7 @@ fn the_api_list_is_the_catalog() {
         let expected = catalog(&app.state, &principal).await.unwrap();
         let expected = serde_json::to_value(&expected).unwrap();
         assert_eq!(body["data"], expected);
-        assert_eq!(body["data"].as_array().unwrap().len(), 14);
+        assert_eq!(body["data"].as_array().unwrap().len(), 15);
         for tool in body["data"].as_array().unwrap() {
             assert!(tool["input_schema"].is_object());
             assert!(tool["output_schema"].is_object());

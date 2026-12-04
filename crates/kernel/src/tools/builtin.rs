@@ -483,7 +483,7 @@ fn item_update() -> Tool {
         let item = ctx
             .state
             .items()
-            .load_for_view_filtered(input.id, &ctx.user, "update")
+            .load_for_view_filtered(input.id, &ctx.user, "edit")
             .await
             .map_err(internal)?
             .ok_or_else(|| ToolError::not_found(format!("item not found: {}", input.id)))?;
