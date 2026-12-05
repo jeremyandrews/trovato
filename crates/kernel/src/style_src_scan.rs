@@ -78,6 +78,16 @@ pub fn blocked_style(content: &str, context: &NonceContext<'_>) -> Vec<String> {
     findings
 }
 
+/// `source` with its Tera expressions and statements removed: a function
+/// argument named `style=` (`image_style_url(file=f, style=s)`) is template
+/// code, not an attribute. Markup between statements is kept.
+pub fn without_tera_code(source: &str) -> String {
+    #[allow(clippy::expect_used)]
+    static TERA_CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)\{\{.*?\}\}|\{%.*?%\}").expect("TERA_CODE"));
+    TERA_CODE.replace_all(source, "").into_owned()
+}
+
 /// The `style-src` directive's `'nonce-...'` source, if the CSP header
 /// carries one, as the bare value a `<style nonce="...">` attribute would
 /// carry (without the `'nonce-` prefix or trailing `'`).
@@ -114,6 +124,18 @@ mod tests {
                 "missed: {html}"
             );
         }
+    }
+
+    #[test]
+    fn a_tera_function_argument_named_style_is_not_an_attribute() {
+        let html =
+            r#"<img src="{{ image_style_url(file=f, style=s) }}" alt="">{% if x %}<b>{% endif %}"#;
+        assert!(blocked_style(&without_tera_code(html), &NonceContext::StaticSource).is_empty());
+        let bad = r#"{% if x %}<b style="a">{% endif %}"#;
+        assert_eq!(
+            blocked_style(&without_tera_code(bad), &NonceContext::StaticSource).len(),
+            1
+        );
     }
 
     #[test]

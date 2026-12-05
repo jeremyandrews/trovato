@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::style_src_scan::{NonceContext, blocked_style};
+use crate::style_src_scan::{NonceContext, blocked_style, without_tera_code};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -101,7 +101,12 @@ fn scan_dir(dir: &Path, root: &Path, extensions: &[&str], allow: &[String], scan
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 scan.files += 1;
-                for finding in blocked_style(&content, &NonceContext::StaticSource) {
+                let source = if relative.ends_with(".html") {
+                    without_tera_code(&content)
+                } else {
+                    content
+                };
+                for finding in blocked_style(&source, &NonceContext::StaticSource) {
                     scan.failures.push(format!("{relative}: {finding}"));
                 }
             }
