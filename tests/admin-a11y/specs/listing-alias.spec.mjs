@@ -9,16 +9,16 @@ const ALIAS = '/b377-listing-alias-check';
 
 for (const listing of ['/', '/blog']) {
   test(`the listing at ${listing} links an aliased item by its alias`, async ({ page }, info) => {
-    await withAliasedItem(page, ALIAS, async ({ id, title, alias }) => {
-      await page.goto(listing);
-      const link = page.locator('main a', { hasText: title }).first();
+    await withAliasedItem(page, ALIAS, async ({ id, title, alias, visitor }) => {
+      await visitor.goto(listing);
+      const link = visitor.locator('main a', { hasText: title }).first();
       await expect(link).toBeVisible();
       await expect(link).toHaveAttribute('href', alias);
       // No link in the rendered listing names this item by its id.
-      await expect(page.locator(`main a[href*="${id}"]`)).toHaveCount(0);
+      await expect(visitor.locator(`main a[href*="${id}"]`)).toHaveCount(0);
       await link.hover();
       if (SHOTS && info.project.name === 'light') {
-        await page.screenshot({ path: `${SHOTS}/listing${listing === '/' ? '-front' : '-blog'}.png`, fullPage: true });
+        await visitor.screenshot({ path: `${SHOTS}/listing${listing === '/' ? '-front' : '-blog'}.png`, fullPage: true });
       }
     });
   });
