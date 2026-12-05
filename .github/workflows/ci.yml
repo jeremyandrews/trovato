@@ -44,7 +44,7 @@ env:
   # `channel` (see the bump-protocol comment there). dtolnay/rust-toolchain
   # requires an explicit toolchain and does NOT read rust-toolchain.toml, so CI
   # pins the version here; centralizing it in one env var keeps every job in sync.
-  RUST_TOOLCHAIN: "1.96.0"
+  RUST_TOOLCHAIN: "1.97.0"
   # Incremental artifacts are pure bloat in CI (no edit-rebuild loop) and add to
   # the target/ size that exhausts the runner disk during linking — see the Test
   # and Coverage jobs' free-disk-space steps. Turn them off everywhere.

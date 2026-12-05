@@ -11,7 +11,7 @@ Trovato is a small kernel that owns the things every site needs (content storage
 | Query building | SeaQuery | Parameterized SQL for gather queries and most services |
 | Shared cache and state | Redis | Sessions, cache values and tags, cron locks, cache generations |
 | In-process caches | moka | Copies of rarely changing database data inside one server, cleared through cache generations |
-| Plugins | Wasmtime 49 with a pooling allocator | Sandboxed plugin code, one fresh instance per call |
+| Plugins | Wasmtime 51 with a pooling allocator | Sandboxed plugin code, one fresh instance per call |
 | Templates | Tera | Themes, with suggestion based template lookup |
 | Passwords and sign in | Argon2id, WebAuthn | Password hashing and passkeys |
 | Files | Local directory or S3 compatible store | Both behind one `FileStorage` trait |
