@@ -365,9 +365,9 @@
                 previewDiv.insertBefore(img, previewDiv.firstChild);
               }
 
-              previewDiv.style.display = '';
+              previewDiv.hidden = false;
             }
-            if (inputDiv) inputDiv.style.display = 'none';
+            if (inputDiv) inputDiv.hidden = true;
           },
         });
       });
