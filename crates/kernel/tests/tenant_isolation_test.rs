@@ -5617,6 +5617,15 @@ fn search_statistics_and_assistant_conversations_stay_on_their_blog() {
             analytics.count(&settings, trovato_kernel::search::analytics::Counter::Unmet);
         })
         .await;
+        // And one on a blog deleted before the flush: left out, never
+        // failing the batch that holds B's.
+        tenant_scope::scope(scope_of(Uuid::now_v7()), async {
+            app.state
+                .search()
+                .analytics()
+                .record(&settings, &format!("{marker} gone"), 1)
+        })
+        .await;
         app.state
             .search()
             .analytics()

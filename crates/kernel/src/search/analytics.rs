@@ -268,6 +268,9 @@ fn today() -> NaiveDate {
     chrono::Utc::now().date_naive()
 }
 
+/// Write `batch`, adding to the rows already there. The counts of a blog
+/// deleted since they were recorded are left out rather than failing the
+/// whole batch on the foreign key, which would drop every other blog's.
 async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
     if !batch.queries.is_empty() {
         let mut tenants = Vec::with_capacity(batch.queries.len());
@@ -286,6 +289,8 @@ async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
             r#"
             INSERT INTO search_query_daily (tenant_id, day, query, searches, zero_results)
             SELECT * FROM unnest($5::uuid[], $1::date[], $2::text[], $3::int[], $4::int[])
+                AS u(tenant_id, day, query, searches, zero_results)
+            WHERE EXISTS (SELECT 1 FROM tenant t WHERE t.id = u.tenant_id)
             ON CONFLICT (tenant_id, day, query) DO UPDATE SET
                 searches = search_query_daily.searches + EXCLUDED.searches,
                 zero_results = search_query_daily.zero_results + EXCLUDED.zero_results
@@ -319,7 +324,8 @@ async fn write_batch(pool: &PgPool, batch: Pending) -> Result<()> {
                 (tenant_id, day, expansion_hits, expansion_misses, satisfied, confused, unmet)
             SELECT * FROM unnest(
                 $7::uuid[], $1::date[], $2::int[], $3::int[], $4::int[], $5::int[], $6::int[]
-            )
+            ) AS u(tenant_id, day, expansion_hits, expansion_misses, satisfied, confused, unmet)
+            WHERE EXISTS (SELECT 1 FROM tenant t WHERE t.id = u.tenant_id)
             ON CONFLICT (tenant_id, day) DO UPDATE SET
                 expansion_hits = search_daily.expansion_hits + EXCLUDED.expansion_hits,
                 expansion_misses = search_daily.expansion_misses + EXCLUDED.expansion_misses,
