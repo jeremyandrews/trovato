@@ -18,3 +18,6 @@ pub use decide::{
     GroupStanding, GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts,
     StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
 };
+
+#[cfg(test)]
+mod lean_schema_test;
