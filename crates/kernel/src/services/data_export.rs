@@ -252,7 +252,7 @@ impl ArchiveWorker {
         for part in parts {
             let mut bytes = vec![0; usize::try_from(part.size)?];
             file.read_exact(&mut bytes).await?;
-            self.storage.write(&part.uri, &bytes).await?;
+            self.storage.write_bytes(&part.uri, bytes.into()).await?;
         }
         Ok(())
     }
@@ -333,16 +333,7 @@ impl ArchiveWorker {
         let mut missing = 0;
         while let Some(row) = rows.next().await {
             let (id, name, uri, mime, size) = row?;
-            let safe: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
+            let safe = crate::file::service::sanitize_filename(&name);
             let safe = safe.trim_matches('.');
             let path = format!("files/{id}/{}", if safe.is_empty() { "file" } else { safe });
             let mut entry = json!({"id":id,"original_name":name,"mime_type":mime,"size":size,"path":null,"part":null,"sha256":null});
@@ -375,41 +366,55 @@ impl ArchiveWorker {
             serde_json::to_writer(&mut manifest, &entry)?;
             manifest.write_all(b"\n")?;
         }
-        let mut files = zip.finish_into_readable()?;
         let cap = self.part_max.max(1) as u64;
-        let document_size = document.central_directory_start();
-        let probe = manifest_archive(&mut manifest, &mut files, document_size, cap)?;
-        let mut file_offset = document_size + probe.central_directory_start();
-        drop(probe);
-
-        // Manifest compression depends on the volume numbers it contains.
-        // Reserve its measured size, then grow that reservation if encoding
-        // the final numbers needs more space. ZIP directory offsets allow
-        // unused bytes between local entries.
-        let index = loop {
-            let index = manifest_archive(&mut manifest, &mut files, file_offset, cap)?;
-            let end = document_size + index.central_directory_start();
-            if end <= file_offset {
-                break index;
-            }
-            file_offset = end.checked_add(1024).context("archive offset overflow")?;
-        };
-        let mut zip = ZipWriter::new_append(document.into_inner())?;
-        zip.merge_archive(index)?;
-        let prefix = zip.finish_into_readable()?;
-        let prefix_end = prefix.central_directory_start();
-        let file = prefix.into_inner();
-        let mut cursor = file.try_clone()?;
-        let mut zip = ZipWriter::new_append(file)?;
-        // Both handles share their position. Discard the temporary directory
-        // and start the payload exactly where the manifest says it starts.
-        cursor.set_len(prefix_end)?;
-        cursor.seek(std::io::SeekFrom::Start(file_offset))?;
-        zip.merge_archive(files)?;
-        let mut file = zip.finish()?;
-        file.rewind()?;
+        // Final assembly copies every stored upload. Run that disk I/O off
+        // the async executor so serving requests continues during a large job.
+        let file = tokio::task::spawn_blocking(move || {
+            assemble(document, zip.finish_into_readable()?, manifest, cap)
+        })
+        .await??;
         Ok((file, missing))
     }
+}
+
+fn assemble(
+    document: zip::ZipArchive<std::fs::File>,
+    mut files: zip::ZipArchive<std::fs::File>,
+    mut manifest: std::fs::File,
+    cap: u64,
+) -> Result<std::fs::File> {
+    let document_size = document.central_directory_start();
+    let probe = manifest_archive(&mut manifest, &mut files, document_size, cap)?;
+    let mut file_offset = document_size + probe.central_directory_start();
+    drop(probe);
+
+    // Manifest compression depends on the volume numbers it contains.
+    // Reserve its measured size, then grow that reservation if encoding
+    // the final numbers needs more space. ZIP directory offsets allow
+    // unused bytes between local entries.
+    let index = loop {
+        let index = manifest_archive(&mut manifest, &mut files, file_offset, cap)?;
+        let end = document_size + index.central_directory_start();
+        if end <= file_offset {
+            break index;
+        }
+        file_offset = end.checked_add(1024).context("archive offset overflow")?;
+    };
+    let mut zip = ZipWriter::new_append(document.into_inner())?;
+    zip.merge_archive(index)?;
+    let prefix = zip.finish_into_readable()?;
+    let prefix_end = prefix.central_directory_start();
+    let file = prefix.into_inner();
+    let mut cursor = file.try_clone()?;
+    let mut zip = ZipWriter::new_append(file)?;
+    // Both handles share their position. Discard the temporary directory
+    // and start the payload exactly where the manifest says it starts.
+    cursor.set_len(prefix_end)?;
+    cursor.seek(std::io::SeekFrom::Start(file_offset))?;
+    zip.merge_archive(files)?;
+    let mut file = zip.finish()?;
+    file.rewind()?;
+    Ok(file)
 }
 
 // Keep manifest records on disk while calculating each upload's volume.
