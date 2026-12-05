@@ -206,7 +206,7 @@ fn rows_older_than_the_retention_window_are_deleted() {
         // A daily counter row past the window, on a day no other test writes.
         sqlx::query(
             "INSERT INTO search_daily (day, expansion_hits) \
-             VALUES ((now() AT TIME ZONE 'UTC')::date - 400, 1) ON CONFLICT (day) DO NOTHING",
+             VALUES ((now() AT TIME ZONE 'UTC')::date - 400, 1) ON CONFLICT DO NOTHING",
         )
         .execute(&app.db)
         .await
