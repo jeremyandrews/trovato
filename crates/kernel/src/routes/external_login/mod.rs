@@ -494,11 +494,35 @@ pub(super) async fn clear_pending(session: &Session) {
     let _ = session.remove::<Pending>(PENDING).await;
 }
 
-pub(super) async fn complete_local(
+pub(super) async fn after_local_login(
     state: &AppState,
     session: &Session,
     id: Uuid,
-) -> Result<Option<String>> {
+) -> Option<String> {
+    match complete_local(state, session, id).await {
+        Ok(destination) => destination,
+        Err(_) => {
+            state
+                .security_audit()
+                .emit(
+                    SecurityEvent::failure(SecurityEventKind::LoginFailed)
+                        .user(id)
+                        .detail("method", "external")
+                        .detail("phase", "link_after_local_login"),
+                )
+                .await;
+            super::flash::set(
+                session,
+                super::flash::Level::Warning,
+                "Signed in. The external account could not be linked.",
+            )
+            .await;
+            None
+        }
+    }
+}
+
+async fn complete_local(state: &AppState, session: &Session, id: Uuid) -> Result<Option<String>> {
     let Some(p) = session.remove::<Pending>(PENDING).await? else {
         return Ok(None);
     };

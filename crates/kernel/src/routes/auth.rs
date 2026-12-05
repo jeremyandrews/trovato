@@ -244,7 +244,7 @@ async fn login_form_submit(
 
     // Perform login
     match do_login(&state, &session, &request, &client_id, user_agent(&headers)).await {
-        Ok(_) => {
+        Ok(linked) => {
             state
                 .forms()
                 .submitted(
@@ -260,18 +260,6 @@ async fn login_form_submit(
             if crate::middleware::password_change_required(&session).await {
                 return Redirect::to("/user/profile").into_response();
             }
-            let linked = if let Ok(Some(id)) = session.get::<uuid::Uuid>(SESSION_USER_ID).await {
-                match super::external_login::complete_local(&state, &session, id).await {
-                    Ok(path) => path,
-                    Err(_) => {
-                        return super::helpers::render_error(
-                            "Signed in. The external account could not be linked.",
-                        );
-                    }
-                }
-            } else {
-                None
-            };
             Redirect::to(linked.as_deref().or(destination.as_deref()).unwrap_or("/"))
                 .into_response()
         }
@@ -415,7 +403,7 @@ async fn do_login(
     request: &LoginRequest,
     client_ip: &str,
     user_agent: &str,
-) -> Result<(), LoginError> {
+) -> Result<Option<String>, LoginError> {
     let result = attempt_login(state, session, request, client_ip).await;
     audit_password_login(state, session, request, client_ip, user_agent, &result).await;
     match &result {
@@ -441,7 +429,14 @@ async fn do_login(
         ),
         Err(LoginError::Internal(_)) => {}
     }
-    result
+    result?;
+    if state.is_plugin_enabled("trovato_oidc_login")
+        && !crate::middleware::password_change_required(session).await
+        && let Ok(Some(id)) = session.get::<uuid::Uuid>(SESSION_USER_ID).await
+    {
+        return Ok(super::external_login::after_local_login(state, session, id).await);
+    }
+    Ok(None)
 }
 
 /// The request's `User-Agent`, or empty.
@@ -718,7 +713,7 @@ async fn login(
     let client_id = client_ip.0;
 
     match do_login(&state, &session, &request, &client_id, user_agent(&headers)).await {
-        Ok(()) => Ok(Json(JsonSuccess {
+        Ok(_) => Ok(Json(JsonSuccess {
             success: true,
             message: "Login successful".to_string(),
         })),
