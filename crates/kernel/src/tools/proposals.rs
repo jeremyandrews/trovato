@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use super::audit;
@@ -136,6 +136,17 @@ macro_rules! select_proposal {
     };
 }
 
+/// `sql` with the current request's blog filter on `p.tenant_id` where the
+/// marker `/*TENANT*/` stands (hosted tenancy part 6): a proposal is read,
+/// listed and decided on the blog it was made on only. Nothing outside a
+/// `host` scope, so a single site's statements are unchanged.
+fn scoped(sql: &str) -> String {
+    sql.replace(
+        "/*TENANT*/",
+        &crate::tenant_scope::sql_filter("p.tenant_id"),
+    )
+}
+
 impl Proposal {
     /// Whether the proposal is a destructive one.
     pub fn is_destructive(&self) -> bool {
@@ -232,8 +243,8 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     sqlx::query(
         "INSERT INTO tool_proposal (id, tool, input, user_id, credential_id, credential_kind, \
          channel, summary, details, effect, state, created, expires, conversation_id, scope, \
-         scope_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'proposed', $11, $12, $13, \
-         $14, $15)",
+         scope_id, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'proposed', $11, \
+         $12, $13, $14, $15, $16)",
     )
     .bind(new.id)
     .bind(new.tool)
@@ -250,6 +261,7 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     .bind(conversation_id)
     .bind(scope)
     .bind(scope_id)
+    .bind(crate::tenant_scope::write_tenant())
     .execute(pool)
     .await
     .context("failed to store the proposal")?;
@@ -281,13 +293,15 @@ pub async fn create(pool: &PgPool, new: NewProposal<'_>) -> Result<Receipt> {
     })
 }
 
-/// One proposal by id.
+/// One proposal by id, if it was made on the current request's blog.
 pub async fn find(pool: &PgPool, id: Uuid) -> Result<Option<Proposal>> {
-    sqlx::query_as::<_, Proposal>(select_proposal!("WHERE p.id = $1"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to load a proposal")
+    sqlx::query_as::<_, Proposal>(AssertSqlSafe(scoped(select_proposal!(
+        "WHERE p.id = $1/*TENANT*/"
+    ))))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .context("failed to load a proposal")
 }
 
 /// What the listing filters on.
@@ -307,7 +321,7 @@ macro_rules! proposal_filter {
          AND ($2::text IS NULL OR p.tool = $2) \
          AND ($3::text IS NULL OR p.channel = $3) \
          AND ($4::text IS NULL OR u.name ILIKE '%' || $4 || '%') \
-         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL))"
+         AND (p.user_id = $5 OR ($6 AND p.conversation_id IS NULL))/*TENANT*/"
     };
 }
 
@@ -322,10 +336,10 @@ pub async fn list(
     offset: i64,
 ) -> Result<(Vec<Proposal>, i64)> {
     let all = viewer.can(REVIEW_PERMISSION);
-    let total: i64 = sqlx::query_scalar(concat!(
+    let total: i64 = sqlx::query_scalar(AssertSqlSafe(scoped(concat!(
         "SELECT COUNT(*) FROM tool_proposal p JOIN users u ON u.id = p.user_id ",
         proposal_filter!()
-    ))
+    ))))
     .bind(&filter.state)
     .bind(&filter.tool)
     .bind(&filter.channel)
@@ -335,11 +349,11 @@ pub async fn list(
     .fetch_one(pool)
     .await
     .context("failed to count proposals")?;
-    let rows = sqlx::query_as::<_, Proposal>(concat!(
+    let rows = sqlx::query_as::<_, Proposal>(AssertSqlSafe(scoped(concat!(
         select_proposal!(""),
         proposal_filter!(),
         " ORDER BY p.created DESC, p.id DESC LIMIT $7 OFFSET $8"
-    ))
+    ))))
     .bind(&filter.state)
     .bind(&filter.tool)
     .bind(&filter.channel)
@@ -361,10 +375,11 @@ pub async fn list(
 ///
 /// A database failure.
 pub async fn tool_names(pool: &PgPool, viewer: &UserContext) -> Result<Vec<String>> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(AssertSqlSafe(scoped(
         "SELECT DISTINCT p.tool FROM tool_proposal p \
-         WHERE p.user_id = $1 OR ($2 AND p.conversation_id IS NULL) ORDER BY p.tool LIMIT 500",
-    )
+         WHERE (p.user_id = $1 OR ($2 AND p.conversation_id IS NULL))/*TENANT*/ \
+         ORDER BY p.tool LIMIT 500",
+    )))
     .bind(viewer.id)
     .bind(viewer.can(REVIEW_PERMISSION))
     .fetch_all(pool)
@@ -374,9 +389,9 @@ pub async fn tool_names(pool: &PgPool, viewer: &UserContext) -> Result<Vec<Strin
 
 /// Every proposal of an Assistant conversation, oldest first.
 pub async fn for_conversation(pool: &PgPool, conversation_id: Uuid) -> Result<Vec<Proposal>> {
-    sqlx::query_as::<_, Proposal>(select_proposal!(
-        "WHERE p.conversation_id = $1 ORDER BY p.created, p.id"
-    ))
+    sqlx::query_as::<_, Proposal>(AssertSqlSafe(scoped(select_proposal!(
+        "WHERE p.conversation_id = $1/*TENANT*/ ORDER BY p.created, p.id"
+    ))))
     .bind(conversation_id)
     .fetch_all(pool)
     .await
@@ -529,11 +544,11 @@ async fn load_reviewable(
 /// `ai_proposal` row, during a mixed version upgrade) is not open either.
 async fn claim(pool: &PgPool, id: Uuid) -> Result<Option<i64>, DecideError> {
     let t = now();
-    let result = sqlx::query(
-        "UPDATE tool_proposal SET claimed_at = $2 WHERE id = $1 AND state = 'proposed' \
+    let result = sqlx::query(AssertSqlSafe(crate::tenant_scope::scoped_sql(
+        "UPDATE tool_proposal SET claimed_at = $2 WHERE id = $1/*TENANT*/ AND state = 'proposed' \
          AND expires > $2 AND claimed_at IS NULL \
          AND NOT EXISTS (SELECT 1 FROM ai_proposal a WHERE a.id = $1 AND a.status <> 'proposed')",
-    )
+    )))
     .bind(id)
     .bind(t)
     .execute(pool)
@@ -679,11 +694,11 @@ pub async fn reject(
         .map_err(|_| DecideError::NotFound)?;
     let proposal = load_reviewable(state, &user, id, None).await?;
     let t = now();
-    let updated = sqlx::query(
+    let updated = sqlx::query(AssertSqlSafe(crate::tenant_scope::scoped_sql(
         "UPDATE tool_proposal SET state = 'rejected', decided_by = $2, decided_at = $3 \
-         WHERE id = $1 AND state = 'proposed' AND claimed_at IS NULL \
+         WHERE id = $1/*TENANT*/ AND state = 'proposed' AND claimed_at IS NULL \
          AND NOT EXISTS (SELECT 1 FROM ai_proposal a WHERE a.id = $1 AND a.status <> 'proposed')",
-    )
+    )))
     .bind(id)
     .bind(person)
     .bind(t)

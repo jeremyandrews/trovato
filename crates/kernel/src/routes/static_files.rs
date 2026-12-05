@@ -34,6 +34,12 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let runtime = state.runtime();
     let mut cache_control = "public, max-age=86400"; // 1 day cache
     let found = if let Some(rest) = pagefind_path(path) {
+        // In `host` tenancy mode there is no static index (hosted tenancy
+        // part 6): one built before the switch would hold every blog's
+        // items, so nothing of it is served on any host.
+        if crate::cron::static_index_off(runtime.tenant_resolution) {
+            return not_found();
+        }
         // The index's content addressed files never change under their names.
         // The fixed-name ones (`pagefind.js`, the UI files, the WASM and
         // `pagefind-entry.json`) are revalidated on every use, so a browser
@@ -69,6 +75,15 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     let Some((file_path, content)) = found else {
         return not_found();
     };
+    // The same index reached by another spelling (`/static/./pagefind/...`,
+    // or a theme's fallback onto the stock directory that holds it) is
+    // refused too: in `host` mode nothing under the index directory is
+    // served, whatever path found it.
+    if crate::cron::static_index_off(runtime.tenant_resolution)
+        && in_an_index_dir(&file_path, &index_dirs(runtime)).await
+    {
+        return not_found();
+    }
 
     // Determine content type
     let content_type = mime_from_path(&file_path);
@@ -102,6 +117,37 @@ fn plugin_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("plugins/")?;
     let (plugin, file) = rest.split_once('/')?;
     (!plugin.is_empty() && !file.is_empty()).then_some((plugin, file))
+}
+
+/// Every directory a static index may be in: `PAGEFIND_OUTPUT_DIR`, and the
+/// default spot (`pagefind/`) under each static root, where a bundle built
+/// before `PAGEFIND_OUTPUT_DIR` moved may still be.
+fn index_dirs(runtime: &crate::config::RuntimeConfig) -> Vec<PathBuf> {
+    std::iter::once(runtime.pagefind_output_dir.clone())
+        .chain(runtime.static_dirs.iter().map(|dir| dir.join("pagefind")))
+        .collect()
+}
+
+/// Whether `file` is inside any of `dirs` (see [`is_inside`]).
+async fn in_an_index_dir(file: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    for dir in dirs {
+        if is_inside(file, dir).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `file` is inside `dir`, comparing their canonical paths (so `.`
+/// segments and symbolic links cannot hide it). A `file` that cannot be
+/// resolved counts as inside, so the caller refuses it; a `dir` that does
+/// not exist holds nothing.
+async fn is_inside(file: &std::path::Path, dir: &std::path::Path) -> bool {
+    match (fs::canonicalize(file).await, fs::canonicalize(dir).await) {
+        (Ok(file), Ok(dir)) => file.starts_with(dir),
+        (Ok(_), Err(_)) => false,
+        (Err(_), _) => true,
+    }
 }
 
 /// Find the highest-precedence readable file for `path` across the search path.
@@ -307,6 +353,37 @@ mod tests {
             std::fs::create_dir_all(parent).expect("create asset subdir");
         }
         std::fs::write(path, body).expect("write asset");
+    }
+
+    /// The index directory guard (hosted tenancy part 6): a file of the
+    /// static root that is the index, found by the generic branch under any
+    /// spelling, is inside it; a file beside it is not.
+    #[tokio::test]
+    async fn a_file_of_the_index_is_inside_it_under_any_spelling() {
+        let root = scratch_root("pagefind_guard");
+        write_asset(&root, "pagefind/pagefind-entry.json", "{}");
+        write_asset(&root, "css/site.css", "body{}");
+        let index = root.join("pagefind");
+        let (found, _) = resolve_static_file(
+            std::slice::from_ref(&root),
+            "./pagefind/pagefind-entry.json",
+        )
+        .await
+        .expect("the generic branch reads it");
+        assert!(is_inside(&found, &index).await);
+        assert!(is_inside(&root.join("pagefind/pagefind-entry.json"), &index).await);
+        assert!(!is_inside(&root.join("css/site.css"), &index).await);
+        // A bundle left in a static root's `pagefind/` after the index moved
+        // elsewhere is still an index directory.
+        let moved = root.join("elsewhere");
+        assert!(
+            in_an_index_dir(&found, &[moved.clone(), root.join("pagefind")]).await,
+            "the stale bundle beside a moved index"
+        );
+        assert!(!in_an_index_dir(&root.join("css/site.css"), &[moved, index.clone()]).await);
+        // An index directory that does not exist holds nothing.
+        assert!(!is_inside(&root.join("css/site.css"), &root.join("absent")).await);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn short_hash(body: &str) -> String {

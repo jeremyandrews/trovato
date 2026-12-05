@@ -308,6 +308,13 @@ async fn search_html(
         .to_string();
     let settings = crate::search::SearchSettings::load(state.db(), state.cache()).await;
     context.insert("scolta_config", &settings.scolta_config(&site_name));
+    // In `host` tenancy mode there is no static index to load (hosted
+    // tenancy part 6): the page is the server's results, filtered to the
+    // request's blog, and the browser search is not started.
+    context.insert(
+        "static_index",
+        &!crate::cron::static_index_off(state.runtime().tenant_resolution),
+    );
 
     // Render template
     match state.theme().tera().render("search.html", &context) {

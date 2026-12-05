@@ -98,6 +98,40 @@ applied, so `trovato migrate` finds nothing to do.
 
 ## Unreleased
 
+### No write grants to a visitor with no session (behavior change)
+
+**Behavior change.** **Who is affected:** a site whose plugin answers
+`tap_item_access` with `Grant` for `edit`, `delete` or another operation that
+is not `view` to a visitor who is not signed in, or whose anonymous role holds
+an "own" permission such as `edit own content` or `delete own {type}`.
+
+**What changed.** The anonymous visitor's id is the nil UUID, and every item
+written by config import carries the nil UUID as its author. A plugin rule of
+the natural form "an author may edit their own item" therefore matched every
+anonymous visitor on every imported item, and the kernel honoured it: an
+anonymous `POST /item/{id}/edit` saved. Now a plugin's `Grant` of any operation
+but `view` to a user who is not signed in counts as `Neutral`, and the kernel
+logs a warning naming the plugin, once per plugin and operation. The "own"
+permissions (`{op} own content`, `{op} own {type}`) apply to a signed in user
+only: the anonymous visitor is nobody's author. A plugin's `Grant` of `view`,
+its `Deny`, and every grant to a signed in user are unchanged. Of the stock
+plugins, `trovato_blog` grants its author rule for every operation, so an
+anonymous visitor no longer edits or deletes a nil authored blog post through
+it.
+
+**If you do want anonymous editing,** grant the `anonymous user` role a
+permission for any author's items, such as `edit {type} content` (the
+per-type permission a plugin declares with `crud_for_type`, `edit blog
+content` for the blog) or `edit any content`; those still work, and they are
+visible on the permissions page where a plugin's grant was not. The same
+goes for `delete {type} content` and `delete any content` through the item
+API (`POST /item/{id}/delete` with the `X-CSRF-Token` header); the delete
+confirmation page asks a visitor to sign in first, as it did before.
+
+**How to find out.** Look for `tap_item_access granted an operation other than
+view to a visitor who is not signed in` in the log after the upgrade, and for
+"own" permissions on the `anonymous user` role at `/admin/people/permissions`.
+
 ### MCP and API token writes now return a proposal a person applies
 
 **Affects** anyone whose agent or script writes through MCP (`item_create`,
@@ -160,6 +194,52 @@ What a requester reads as a proposal's outcome (`proposal_get`, the review
 page) is the ids the write produced or touched, such as `{"id": "..."}`, not
 the tool's output: that output was read with the access of the person who
 applied it. Read the item yourself with `item_get`.
+
+### Search statistics are counted per blog: planned downtime
+
+**Who is affected:** anyone who upgrades by rolling image replacement rather
+than planned downtime, anyone running `TENANT_RESOLUTION_METHOD=host`, and
+anyone with their own SQL that writes `search_query_daily` or `search_daily`
+with `ON CONFLICT`. Nobody running a single server with brief downtime at each
+release needs to act.
+
+**What changed.** Hosted tenancy part 6
+([docs/design/hosted-tenancy.md](docs/design/hosted-tenancy.md)) makes search
+per blog.
+`20261228000100_incompatible_search_analytics_per_tenant.sql` adds `tenant_id`
+to `search_query_daily` and `search_daily` (existing rows on the default
+tenant) and widens their primary keys to `(tenant_id, day, query)` and
+`(tenant_id, day)`. The previous release's analytics flush names the old keys
+as its `ON CONFLICT` arbiters, so it would fail against the new schema; the
+migration is therefore named `_incompatible_`, and older binaries refuse to
+start against it. `20261228000101_ai_conversation_tenant.sql`,
+`20261228000102_item_embeddings_tenant.sql` (only where pgvector is installed;
+existing embeddings take their item's blog) and
+`20261228000103_tool_proposal_tenant.sql` add `tenant_id` to
+`ai_conversation`, `item_embeddings` and `tool_proposal`, all compatible with
+the previous release. `20261228000104_tool_proposal_tenant_index.sql` builds
+an index on `tool_proposal (tenant_id, created)` concurrently, and
+`20261228000105_search_daily_day_index.sql` one on `search_daily (day)`. On a
+single site every row stays on the default tenant and search behaves as
+before.
+
+In `host` mode the static search index (the Pagefind bundle) is off: it is one
+bundle for the whole install, so cron no longer builds it, `/static/pagefind/`
+answers `404` on every host, and the search page shows the server's results,
+filtered to the blog, without the browser search (and so without its facet
+filters). No file under `PAGEFIND_OUTPUT_DIR`, nor under `pagefind/` in any
+static directory, is served in `host` mode by any path. Cron empties the
+index's change queue instead of draining it, and requests a full rebuild for
+the day the install leaves `host` mode. A warning at startup says so. A
+bundle built before the switch is left on disk, unserved; remove it by hand
+if you want the space back.
+
+**What to do.** Take the site offline (or drain to maintenance mode) before
+running `trovato migrate`, replace every server with this release's binary,
+then bring it back. Rolling back after the migration means restoring from
+backup, as with any `_incompatible_` migration. Change your own SQL that writes
+the two statistics tables with `ON CONFLICT (day, query)` or `ON CONFLICT
+(day)` to name `(tenant_id, day, query)` and `(tenant_id, day)`.
 
 ### URL aliases, redirects and menu links are unique per blog: planned downtime
 

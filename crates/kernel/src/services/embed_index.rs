@@ -301,14 +301,21 @@ pub struct EmbedStatusCounts {
     pub failed: i64,
 }
 
-/// Aggregate `item_embed_status` by state.
+/// Aggregate `item_embed_status` by state: the request's blog's items only in
+/// a `host` scope (hosted tenancy part 6), every item on a single site.
 pub async fn status_counts(pool: &PgPool) -> Result<EmbedStatusCounts> {
-    let rows = sqlx::query_as::<_, (String, i64)>(
-        "SELECT state, COUNT(*) FROM item_embed_status GROUP BY state",
-    )
-    .fetch_all(pool)
-    .await
-    .context("aggregate embed status")?;
+    let sql = match crate::tenant_scope::tenant() {
+        None => "SELECT state, COUNT(*) FROM item_embed_status GROUP BY state".to_string(),
+        Some(_) => format!(
+            "SELECT s.state, COUNT(*) FROM item_embed_status s \
+             JOIN item i ON i.id = s.item_id{} GROUP BY s.state",
+            crate::tenant_scope::sql_filter("i.tenant_id")
+        ),
+    };
+    let rows = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await
+        .context("aggregate embed status")?;
 
     let mut counts = EmbedStatusCounts::default();
     for (state, n) in rows {
@@ -328,29 +335,32 @@ pub async fn status_counts(pool: &PgPool) -> Result<EmbedStatusCounts> {
 /// An item is a gap if it has no `item_embed_status` row, or its row is not
 /// `indexed`, or it is `indexed` under a *different* model (the model-change
 /// case). Keyed on `item_embed_status` rather than `item_embeddings` so the
-/// query works even where pgvector is absent.
+/// query works even where pgvector is absent. In a `host` scope only the
+/// request's blog's items are gaps (hosted tenancy part 6).
 pub async fn find_backfill_gaps(
     pool: &PgPool,
     active_model: &str,
     limit: i64,
 ) -> Result<Vec<Uuid>> {
-    let ids = sqlx::query_scalar::<_, Uuid>(
+    let sql = format!(
         r#"
         SELECT i.id
         FROM item i
         LEFT JOIN item_embed_status s ON s.item_id = i.id
-        WHERE s.item_id IS NULL
+        WHERE (s.item_id IS NULL
            OR s.state <> 'indexed'
-           OR s.model IS DISTINCT FROM $1
+           OR s.model IS DISTINCT FROM $1){}
         ORDER BY i.changed DESC
         LIMIT $2
         "#,
-    )
-    .bind(active_model)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .context("query embed backfill gaps")?;
+        crate::tenant_scope::sql_filter("i.tenant_id")
+    );
+    let ids = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(sql))
+        .bind(active_model)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("query embed backfill gaps")?;
     Ok(ids)
 }
 
