@@ -84,6 +84,13 @@ fn list<T: Clone + Into<Value>>(values: &[T]) -> String {
     render(&template, values.iter().cloned().map(Into::into).collect())
 }
 
+/// A parenthesized `IN` list of item ids, each inlined and escaped by the
+/// query builder, for a caller that adds the plugins' answers on named rows
+/// to a rule (B437). `ids` must not be empty.
+pub(crate) fn id_list(ids: &[Uuid]) -> String {
+    list(ids)
+}
+
 /// One expression as SQL text, its values inlined and escaped.
 fn render(template: &str, values: Vec<Value>) -> String {
     let rendered = Query::select()

@@ -3015,9 +3015,10 @@ impl ItemService {
     ///
     /// The item part is search's rule ([`Self::search_visibility`]): the
     /// same stage list, site rule and group predicate, built once here and
-    /// carried by [`crate::file::MediaScope::VisibleTo`]. The plugins' part
-    /// is not: a file whose only visible item a plugin's `tap_item_access`
-    /// grants is left out of the listing (see [`crate::file::MediaScope`]).
+    /// carried by [`crate::file::MediaScope::VisibleTo`]. When a plugin
+    /// answers `tap_item_access`, the plugins are asked once about the rows
+    /// they may decide among items that reference a file, as search asks
+    /// them ([`crate::search::SearchVisibility::item_rule_with_plugins`]).
     pub async fn media_viewer(
         &self,
         viewer: &UserContext,
@@ -3028,7 +3029,13 @@ impl ItemService {
         let visibility = self
             .item_visibility(viewer, requested_stage_ids, "$1")
             .await;
-        crate::file::MediaViewer::new(viewer.id, &visibility)
+        let item_rule = visibility
+            .item_rule_with_plugins(
+                &self.inner.pool,
+                "EXISTS (SELECT 1 FROM file_reference fr WHERE fr.item_id = item.id)",
+            )
+            .await;
+        crate::file::MediaViewer::new(viewer.id, visibility.stage_ids, item_rule)
     }
 
     /// [`Self::search_visibility`] with the viewer's id bound at

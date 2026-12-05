@@ -15,7 +15,8 @@
 //! someone else's). Six viewers: an outsider, a group member, the author, a
 //! viewer without `access content`, a holder of `access files`, and an
 //! administrator. Each viewer's listing, its total and the download answer
-//! for every file are asserted.
+//! for every file are asserted, and a viewer who may use stages sees the
+//! Internal stage's file only while their session reads that stage.
 //!
 //! Requires Postgres + Redis (the shared `TestApp`).
 
@@ -30,7 +31,7 @@ use common::{TestApp, defer_cleanup, run_test, shared_app, test_ip_for};
 use trovato_kernel::file::{FileStatus, MediaScope};
 use trovato_kernel::group::{GroupRole, GroupType, GroupVisibility, MemberState, RoleScope};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType, User};
+use trovato_kernel::models::{CreateItem, ItemType};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -258,14 +259,6 @@ impl Fixture {
     }
 }
 
-async fn context_of(app: &TestApp, id: Uuid) -> UserContext {
-    let user = User::find_by_id(&app.db, id)
-        .await
-        .expect("load user")
-        .expect("user exists");
-    trovato_kernel::routes::helpers::user_context_for(&app.state, &user).await
-}
-
 /// The marker's files `viewer` lists through the service, and the total, the
 /// way the browse route asks: every file for a file administrator, the
 /// viewer's own scope on Live otherwise.
@@ -315,6 +308,35 @@ async fn browsed(app: &TestApp, cookies: &str, who: Uuid, marker: &str) -> (BTre
         .map(|i| i["filename"].as_str().unwrap().to_string())
         .collect();
     (names, json["total"].as_i64().unwrap())
+}
+
+/// Switch the session to `stage` through the real route, CSRF token included.
+async fn switch_stage(app: &TestApp, cookies: &str, stage: Uuid) {
+    let resp = app
+        .request_with_cookies(
+            Request::get("/user/profile").body(Body::empty()).unwrap(),
+            cookies,
+        )
+        .await;
+    let html = String::from_utf8_lossy(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+        .into_owned();
+    let pos = html.find("csrf-token").expect("csrf-token meta tag");
+    let start = html[pos..].find("content=\"").map(|p| pos + p + 9).unwrap();
+    let end = html[start..].find('"').map(|p| start + p).unwrap();
+    let resp = app
+        .request_with_cookies(
+            Request::post("/admin/stage/switch")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", test_ip_for(cookies))
+                .header("x-csrf-token", &html[start..end])
+                .body(Body::from(
+                    serde_json::json!({ "stage_id": stage.to_string() }).to_string(),
+                ))
+                .unwrap(),
+            cookies,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK, "stage switch");
 }
 
 /// Whether `GET /files/{path}` streams the file to `cookies`.
@@ -412,7 +434,7 @@ fn the_media_listing_and_download_follow_the_item_access_rule() {
             ("theirs", &theirs_path),
         ];
 
-        // Signed in viewers, over HTTP and through the service.
+        // Signed in viewers, over HTTP.
         let http_viewers: [(&str, Uuid, &str, &[&str]); 5] = [
             ("outsider", outsider, &outsider_cookies, &["public", "mine"]),
             ("member", member, &member_cookies, &["public", "group"]),
@@ -429,19 +451,38 @@ fn the_media_listing_and_download_follow_the_item_access_rule() {
                     "{who} browse: {names:?} total {total}, expected {expected:?}"
                 ));
             }
-            let ctx = context_of(app, id).await;
-            let (names, total) = listed(app, &ctx, &fx.marker).await;
-            if names != expected || total != expected.len() as i64 {
-                failures.push(format!(
-                    "{who} listing: {names:?} total {total}, expected {expected:?}"
-                ));
-            }
             for (label, path) in &paths {
                 let served = downloads(app, cookies, id, path).await;
                 if served != expected.contains(&name(label)) {
                     failures.push(format!("{who} download of {label}: served {served}"));
                 }
             }
+        }
+
+        // The stages the request reads: a viewer who may open every doc item
+        // and may use stages sees the Internal stage's file only while their
+        // session reads that stage.
+        let view_docs = format!("view any {}", fx.doc);
+        let (stager, stager_cookies) = fx.person("b437stage", &["use stages", &view_docs]).await;
+        let on_live = set(&["public", "draft"]);
+        let on_internal = set(&["public", "draft", "internal"]);
+        for (stage, expected) in [
+            (None, &on_live),
+            (Some(internal_stage), &on_internal),
+            (Some(LIVE_STAGE_ID), &on_live),
+        ] {
+            if let Some(stage) = stage {
+                switch_stage(app, &stager_cookies, stage).await;
+            }
+            let (names, total) = browsed(app, &stager_cookies, stager, &fx.marker).await;
+            if &names != expected || total != expected.len() as i64 {
+                failures.push(format!(
+                    "stage reader on {stage:?}: {names:?} total {total}, expected {expected:?}"
+                ));
+            }
+        }
+        if !downloads(app, &stager_cookies, stager, &internal_path).await {
+            failures.push("stage reader download of internal: refused".to_string());
         }
 
         // A signed in viewer without `access content`: every signed in user

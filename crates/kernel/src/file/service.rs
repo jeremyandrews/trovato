@@ -130,14 +130,16 @@ pub enum MediaScope {
     All,
     /// What one viewer may see (B437): the files they uploaded, and the files
     /// at least one item they may view references, decided by the rule the
-    /// item check and search use ([`crate::access::sql::site_rule_sql`] and
-    /// the group predicate) over the request's stages.
+    /// item check and search use ([`crate::access::sql::site_rule_sql`], the
+    /// group predicate, and the plugins' `tap_item_access` answers on the
+    /// rows they may decide) over the request's stages.
     ///
-    /// A file whose only item the viewer may view is one a plugin's
-    /// `tap_item_access` grants is left out: a plugin's answer cannot be
-    /// written in SQL, and the listing does not ask the plugins about every
-    /// file. Such a file is still served to the viewer
-    /// ([`crate::content::ItemService::file_access`] asks the plugins).
+    /// The plugins are asked about at most
+    /// [`crate::search::PLUGIN_REGION_LIMIT`] rows per request. Past that, a
+    /// file whose only visible item is one a plugin decides is left out of
+    /// the listing, though it is still served
+    /// ([`crate::content::ItemService::file_access`] asks the plugins per
+    /// file).
     VisibleTo(MediaViewer),
 }
 
@@ -155,19 +157,14 @@ pub struct MediaViewer {
 }
 
 impl MediaViewer {
-    /// The media rule for `viewer_id`, from the item rule search would use
-    /// for them. `visibility`'s site rule must read the viewer's id at `$1`.
-    pub(crate) fn new(viewer_id: Uuid, visibility: &crate::search::SearchVisibility) -> Self {
+    /// The media rule for `viewer_id` on `stage_ids`, given the item rule
+    /// search would use for them, which must read the viewer's id at `$1`.
+    pub(crate) fn new(viewer_id: Uuid, stage_ids: Vec<Uuid>, item_rule: String) -> Self {
         Self {
             viewer_id,
-            stage_ids: visibility.stage_ids.clone(),
-            item_rule: visibility.item_rule_sql(),
+            stage_ids,
+            item_rule,
         }
-    }
-
-    /// The viewer.
-    pub fn viewer_id(&self) -> Uuid {
-        self.viewer_id
     }
 
     /// The predicate over `file_managed`, binding the viewer's id at `$1` and
@@ -797,7 +794,7 @@ impl FileService {
         let mut query = sqlx::query_as::<_, FileRow>(AssertSqlSafe(sql));
 
         if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(viewer.stage_ids.clone());
+            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
         }
         if let Some(s) = status {
             query = query.bind(s as i16);
@@ -842,7 +839,7 @@ impl FileService {
         let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql));
 
         if let MediaScope::VisibleTo(viewer) = scope {
-            query = query.bind(viewer.viewer_id).bind(viewer.stage_ids.clone());
+            query = query.bind(viewer.viewer_id).bind(&viewer.stage_ids);
         }
         if let Some(s) = status {
             query = query.bind(s as i16);
