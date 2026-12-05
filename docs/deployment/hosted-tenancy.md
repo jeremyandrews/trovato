@@ -76,6 +76,33 @@ does not know which blog owns a gather and serves every gather on every blog
 back, do not save gathers on a blog's host until every server runs this
 release, or keep `host` mode off until then.
 
+Part 6 makes search per blog. A search on a blog (the `/search` page, the
+JSON search at `/api/v1/search`, the search the AI chat and the search tool
+run, and a gather's similarity filter) finds and counts only that blog's
+items, by keyword, prefix or similarity, so its totals and pages count only
+what that blog shows. Item embeddings (`item_embeddings.tenant_id`, from the
+item) are ranked per blog; the embedding status counts and backfill at
+`/admin/embed` cover the blog's own items. Search statistics
+(`search_query_daily`, `search_daily`) are counted on the blog the search
+was made on and reported at `/admin/reports/search` on that blog only; the
+network host reports its own searches. An AI assistant conversation belongs
+to the blog it was started on and is read and continued there only, and so
+are the proposals it or a tool call made (`/admin/proposals` lists a blog's
+own); the chat's history in a session is kept per blog. The
+static search index (the Pagefind bundle the browser search loads) is **off
+in `host` mode**: it is one bundle for the whole install and would show every
+blog's items on every other, so cron does not build it, nothing under
+`/static/pagefind/` is served on any host, and the search page shows the
+server's results without starting the browser search, which also means the
+browser's AI overview and its facet filters (counts by type and date) are
+not offered on the search page in `host` mode. The
+server logs a warning saying so at startup, and cron empties the index's
+change queue instead of draining it (requesting a full rebuild, for an
+install that later leaves `host` mode). The search settings stay the
+network's. The migration that makes the statistics per blog is
+`_incompatible_` (see `UPGRADING.md`): stop every server of the previous
+release before it runs.
+
 What each cache, Redis key family, plugin storage call and job is:
 
 | Thing | Scope |
@@ -93,20 +120,26 @@ What each cache, Redis key family, plugin storage call and job is:
 | Redis plugin cache (`plugin:...`) | per blog on a blog, today's key on the network |
 | Redis cache generations (`cache:gen`) | network wide: a write clears a kind for every blog |
 | Redis sessions, rate limits, login lockout, OAuth codes, batches, mail webhook tokens, cron lock | network wide (accounts and abuse limits are the network's) |
-| Search settings and expansion cache | network wide until the search part |
+| Search settings | network wide (the network's settings apply to every blog) |
+| AI query expansion cache | per blog, keyed `(query, site name, slogan, blog)` on a blog (part 6) |
+| Search results, totals and pagers (`search::SearchService`) | per blog (part 6) |
+| Item embeddings and similarity search (`item_embeddings`) | per blog (part 6) |
+| Search statistics (`search_query_daily`, `search_daily`) | per blog; the network host's are its own (part 6) |
+| AI assistant conversations (`ai_conversation`) | per blog (part 6) |
+| Static search index (Pagefind bundle) | off in `host` mode: not built, not served (part 6) |
 | Plugin `variables` | per blog, falling back to the network's value |
 | Plugin `cache-api` | per blog |
-| Plugin `db` tables | refused on a blog's host over content tables (part 2) and over `plugin_queue` and `config_revision` |
+| Plugin `db` tables | refused on a blog's host over content tables (part 2), over `plugin_queue` and `config_revision`, and over the search tables (part 6) |
 | Plugin `queue` jobs and kernel embed jobs (`plugin_queue`) | per blog: the enqueuing blog, `NULL` for network wide |
 | Dead-letter queue endpoints (`/api/v1/queue/dlq`) | per blog on a blog's host; every job on `NETWORK_HOST` |
 | Plugin `timer` timers (`scheduled_timer`) | network wide: unique per plugin and name, not yet per blog |
 | `tap_cron` and the kernel's own cron tasks | network wide |
 | Mail outbox (`mail_outbox`) | per blog (its own `tenant_id`) |
-| Search index queue | network wide until the search part |
+| Search index queue (`search_index_queue`) | network wide; emptied by cron in `host` mode, where the static index is off |
 
 Still shared between blogs until later parts land: plugin timers, the cron
 cycle itself, imports and the CLI (which write to the default blog);
-search; blog roles; and the admin screen
+blog roles; and the admin screen
 for blog creation (the CLI is the only way to create a blog today). Do not point real traffic from several
 owners at one install in `host` mode until those parts land, even though
 resolution itself refuses an unrecognised host cleanly.

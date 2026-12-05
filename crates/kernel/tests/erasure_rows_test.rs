@@ -37,7 +37,7 @@ fn registered_account_rows_are_erased_and_bystander_rows_survive() {
         let bystander = Uuid::parse_str("beb00000-0000-4000-8000-000000000002").unwrap();
         let before = snapshot(&app.db, subject).await;
         let other = snapshot(&app.db, bystander).await;
-        assert_eq!(before.len(), 26, "every fixture must exist before deletion");
+        assert_eq!(before.len(), 27, "every fixture must exist before deletion");
         assert_eq!(
             before.keys().collect::<Vec<_>>(),
             other.keys().collect::<Vec<_>>()

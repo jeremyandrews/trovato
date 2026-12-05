@@ -325,6 +325,10 @@ mod tests {
 /// and `AppState` is handed to every request handler in the process.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Maximum size of one downloadable archive volume.
+    pub data_export_part_max_bytes: usize,
+    /// Hours a completed archive remains available.
+    pub data_export_retention_hours: u32,
     /// Static-asset search path. A later directory wins a collision.
     pub static_dirs: Vec<PathBuf>,
 
@@ -561,6 +565,10 @@ pub struct Config {
 
     /// From address for outgoing email.
     pub smtp_from_email: String,
+
+    /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
+    /// Every slot on its built in provider unless the operator says otherwise.
+    pub slots: crate::slots::SlotChoices,
 
     /// Public site URL for constructing links in emails.
     pub site_url: String,
@@ -926,6 +934,12 @@ impl Config {
         let smtp_from_email =
             get("SMTP_FROM_EMAIL").unwrap_or_else(|| "noreply@localhost".to_string());
 
+        // Provider slots: one setting each. A bad value is a hard error, like
+        // `COOKIE_SECURE`: a dropped entry would quietly leave mail on a
+        // transport the operator did not choose.
+        let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
         let site_url = get("SITE_URL").unwrap_or_else(|| format!("http://localhost:{port}"));
 
         let gather_max_page_size = parse_or(get, "GATHER_MAX_PAGE_SIZE", 100);
@@ -1027,6 +1041,14 @@ impl Config {
             server_timing: crate::middleware::ServerTimingDetail::from_setting(
                 get("SERVER_TIMING").as_deref(),
             ),
+            data_export_part_max_bytes: parse_or(
+                get,
+                "DATA_EXPORT_PART_MAX_BYTES",
+                256 * 1024 * 1024_usize,
+            )
+            .max(1),
+            data_export_retention_hours: parse_or(get, "DATA_EXPORT_RETENTION_HOURS", 168_u32)
+                .max(1),
             profile_fingerprints: false,
             metrics_token,
             security_audit_retention_days: crate::audit::retention_days_from(
@@ -1087,6 +1109,7 @@ impl Config {
             smtp_password,
             smtp_encryption,
             smtp_from_email,
+            slots,
             site_url,
             gather_max_page_size,
             language_negotiation_methods,

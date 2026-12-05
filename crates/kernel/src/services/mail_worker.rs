@@ -567,20 +567,21 @@ impl MailWorker {
         }
 
         let result = match self.outgoing(&row).await {
-            Ok(mail) => self.transport.send(&mail).await,
+            Ok(mail) => self.transport.deliver(&mail).await,
             Err(e) => Err(e),
         };
 
         match result {
-            Ok(()) => {
+            Ok(sender) => {
                 let done = sqlx::query(
                     "UPDATE mail_outbox
                      SET status = 'sent', sent_at = now(), finished_at = now(),
-                         locked_until = NULL, last_error = NULL
+                         locked_until = NULL, last_error = NULL, sent_via = $3
                      WHERE id = $1 AND locked_by = $2 AND status = 'sending'",
                 )
                 .bind(row.id)
                 .bind(&self.name)
+                .bind(&sender)
                 .execute(&self.pool)
                 .await
                 .context("failed to mark mail sent")?;

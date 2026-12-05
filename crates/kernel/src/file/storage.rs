@@ -364,6 +364,11 @@ pub trait FileStorage: Send + Sync {
     /// reader sees the old bytes or the new ones, never a mix.
     async fn write(&self, uri: &str, data: &[u8]) -> Result<()>;
 
+    /// Store owned bytes without copying a complete volume into the S3 request.
+    async fn write_bytes(&self, uri: &str, data: Bytes) -> Result<()> {
+        self.write(uri, &data).await
+    }
+
     /// Read data from storage at the given URI. A URI with nothing stored is
     /// a [`StorageNotFound`] error (see [`is_not_found`]).
     async fn read(&self, uri: &str) -> Result<Vec<u8>>;
@@ -602,13 +607,18 @@ impl S3FileStorage {
 #[async_trait]
 impl FileStorage for S3FileStorage {
     async fn write(&self, uri: &str, data: &[u8]) -> Result<()> {
+        self.write_bytes(uri, Bytes::copy_from_slice(data)).await
+    }
+
+    async fn write_bytes(&self, uri: &str, data: Bytes) -> Result<()> {
+        let size = data.len();
         use object_store::ObjectStoreExt;
         let path = self.object_path(uri)?;
         self.store
-            .put(&path, object_store::PutPayload::from(data.to_vec()))
+            .put(&path, object_store::PutPayload::from(data))
             .await
             .map_err(|e| Self::map_err(uri, e, "write"))?;
-        debug!(uri = %uri, size = data.len(), "file written to S3");
+        debug!(uri = %uri, size, "file written to S3");
         Ok(())
     }
 

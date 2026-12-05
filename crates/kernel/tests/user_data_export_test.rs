@@ -43,13 +43,18 @@ async fn seed_author(app: &TestApp, label: &str) -> Author {
         &format!("{username}@example.com"),
     )
     .await;
-    let cookies = app.login(&username, "test-password-123").await;
+
     let id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE name = $1")
         .bind(&username)
         .fetch_one(&app.db)
         .await
         .expect("the account must exist");
 
+    let state = app.state.clone();
+    common::defer_cleanup(move || async move {
+        cleanup_owner(&state, id).await;
+    });
+    let cookies = app.login(&username, "test-password-123").await;
     app.ensure_conference_type().await;
 
     let item_title = format!("Item by {username}");
@@ -112,23 +117,27 @@ async fn seed_author(app: &TestApp, label: &str) -> Author {
 }
 
 async fn cleanup(app: &TestApp, author: &Author) {
-    let _ = app
-        .state
+    cleanup_owner(&app.state, author.id).await;
+}
+
+async fn cleanup_owner(state: &trovato_kernel::state::AppState, id: Uuid) {
+    state
         .session_registry()
-        .revoke_all_except(author.id, None)
-        .await;
-    let _ = sqlx::query("DELETE FROM comment WHERE author_id = $1")
-        .bind(author.id)
-        .execute(&app.db)
-        .await;
-    let _ = sqlx::query("DELETE FROM item WHERE author_id = $1")
-        .bind(author.id)
-        .execute(&app.db)
-        .await;
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(author.id)
-        .execute(&app.db)
-        .await;
+        .revoke_all_except(id, None)
+        .await
+        .unwrap();
+    for query in [
+        "DELETE FROM file_managed WHERE owner_id=$1",
+        "DELETE FROM comment WHERE author_id=$1",
+        "DELETE FROM item WHERE author_id=$1",
+        "DELETE FROM users WHERE id=$1",
+    ] {
+        sqlx::query(query)
+            .bind(id)
+            .execute(state.db())
+            .await
+            .unwrap();
+    }
 }
 
 /// Reset the account's export bucket, so a test is never limited by an earlier one.
@@ -143,7 +152,7 @@ async fn allow_export(app: &TestApp, user_id: Uuid) {
 async fn fetch_export(app: &TestApp, author: &Author) -> axum::response::Response {
     allow_export(app, author.id).await;
     app.request_with_cookies(
-        Request::get("/user/data-export")
+        Request::get("/user/data-export.json")
             .body(Body::empty())
             .unwrap(),
         &author.cookies,
@@ -310,7 +319,7 @@ fn a_second_export_inside_the_hour_is_refused() {
         // Deliberately not resetting the bucket this time.
         let second = app
             .request_with_cookies(
-                Request::get("/user/data-export")
+                Request::get("/user/data-export.json")
                     .body(Body::empty())
                     .unwrap(),
                 &author.cookies,
@@ -338,7 +347,7 @@ fn an_anonymous_visitor_cannot_download_an_export() {
 
         let response = app
             .request(
-                Request::get("/user/data-export")
+                Request::get("/user/data-export.json")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -376,10 +385,414 @@ fn the_profile_page_offers_the_download_and_states_the_exclusions() {
             "the page must say what is not in the export, got: {html}"
         );
         assert!(
-            html.contains("One download per hour"),
+            html.contains("One archive request per hour"),
             "the page must say the limit before someone hits it"
         );
 
         cleanup(app, &author).await;
     });
+}
+
+/// The page is safe to refresh and the request needs its signed form.
+#[test]
+fn export_page_offers_a_request_without_creating_a_job() {
+    run_test(async {
+        let app = shared_app().await;
+        let author = seed_author(app, "exppage").await;
+        let page = app
+            .request_with_cookies(
+                Request::get("/user/data-export")
+                    .body(Body::empty())
+                    .unwrap(),
+                &author.cookies,
+            )
+            .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = body_text(page).await;
+        assert!(html.contains("Request archive"));
+        assert!(html.contains("_form_build_id"));
+        let refused = app
+            .request_with_cookies(
+                Request::post("/user/data-export")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::empty())
+                    .unwrap(),
+                &author.cookies,
+            )
+            .await;
+        assert!(!refused.status().is_success() && !refused.status().is_redirection());
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM data_export_job WHERE user_id = $1")
+                .bind(author.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        cleanup(app, &author).await;
+    });
+}
+
+#[path = "common/fake_s3.rs"]
+mod fake_s3;
+
+async fn post_request(app: &TestApp, author: &Author) -> axum::response::Response {
+    let get = Request::get("/user/data-export")
+        .body(Body::empty())
+        .unwrap();
+    let html = body_text(app.request_with_cookies(get, &author.cookies).await).await;
+    let fields = common::form_fields(&html, "data_export");
+    app.request_with_cookies(
+        Request::post("/user/data-export")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(fields))
+            .unwrap(),
+        &author.cookies,
+    )
+    .await
+}
+
+async fn archive_round_trip(s3: bool) {
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Read};
+    use trovato_kernel::file::{S3Config, StorageConfig};
+    use trovato_kernel::services::data_export::ArchiveWorker;
+
+    trovato_test_utils::env::load_dotenv();
+    // Initialize the shared fixture's once-only migration on its own database.
+    common::ensure_database_migrated(&trovato_test_utils::env::database_url()).await;
+    let db = trovato_test_utils::ScratchDb::create("export").await;
+    trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let app = TestApp::with_config(|config| {
+        config.database_url = db.url();
+        config.uploads_dir = tmp.path().into();
+        config.smtp_host = Some("localhost".into());
+        config.runtime.data_export_part_max_bytes = 8192;
+        if s3 {
+            let (endpoint, bucket) = std::env::var("TROVATO_TEST_S3_ENDPOINT")
+                .ok()
+                .zip(std::env::var("TROVATO_TEST_S3_BUCKET").ok())
+                .unwrap_or_else(|| fake_s3::ensure("export-test"));
+            config.file_storage = StorageConfig::S3(S3Config {
+                bucket,
+                allow_http: endpoint.starts_with("http://"),
+                endpoint: Some(endpoint),
+                region: Some("us-east-1".into()),
+                prefix: Some(format!("export-{}", Uuid::now_v7())),
+            });
+        }
+    })
+    .await;
+    common::defer_cleanup(move || async move {
+        drop((db, tmp));
+    });
+    let owner = seed_author(&app, "archive").await;
+    let other = seed_author(&app, "other").await;
+    if s3 {
+        sqlx::query("UPDATE users SET mail='' WHERE id=$1")
+            .bind(owner.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+    }
+    let bytes = vec![0xBC; 17_000];
+    let storage = app.state.files().storage().clone();
+    let file = Uuid::now_v7();
+    let uri = format!("local://uploads/{file}.jpg");
+    let missing = Uuid::now_v7();
+    storage.write(&uri, &bytes).await.unwrap();
+    let cleanup_storage = storage.clone();
+    let cleanup_uri = uri.clone();
+    common::defer_cleanup(move || async move {
+        if cleanup_storage.exists(&cleanup_uri).await.unwrap() {
+            cleanup_storage.delete(&cleanup_uri).await.unwrap();
+        }
+    });
+    for (id, path) in [
+        (file, uri.clone()),
+        (missing, format!("local://uploads/{missing}.jpg")),
+    ] {
+        sqlx::query(
+            "INSERT INTO
+             file_managed(id,owner_id,filename,uri,filemime,filesize,status,created,changed)
+             VALUES($1,$2,'photo.jpg',$3,'image/jpeg',$4,1,1,1)",
+        )
+        .bind(id)
+        .bind(owner.id)
+        .bind(path)
+        .bind(bytes.len() as i64)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    }
+    assert!(post_request(&app, &owner).await.status().is_redirection());
+    let refused = post_request(&app, &owner).await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.headers().contains_key("retry-after"));
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM data_export_job WHERE user_id=$1 AND status='queued'")
+            .bind(owner.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    let cleanup_pool = app.db.clone();
+    let cleanup_store = storage.clone();
+    common::defer_cleanup(move || async move {
+        let parts = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT parts FROM data_export_job WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&cleanup_pool)
+        .await
+        .unwrap();
+        if let Some(parts) = parts {
+            for part in parts.as_array().unwrap() {
+                let uri = part["uri"].as_str().unwrap();
+                if cleanup_store.exists(uri).await.unwrap() {
+                    cleanup_store.delete(uri).await.unwrap();
+                }
+            }
+        }
+        sqlx::query("DELETE FROM mail_outbox WHERE dedupe_key=$1")
+            .bind(format!("data-export-{id}"))
+            .execute(&cleanup_pool)
+            .await
+            .unwrap();
+    });
+    let worker = ArchiveWorker {
+        pool: app.db.clone(),
+        storage: storage.clone(),
+        sessions: app.state.session_registry().clone(),
+        mail: Some(app.state.email().unwrap().clone()),
+        site_url: "http://example.test".into(),
+        domains: app.state.tenant_domains().clone(),
+        part_max: 8192,
+        retention_hours: 168,
+    };
+    worker.run().await.unwrap();
+    let parts: serde_json::Value = sqlx::query_scalar(
+        "SELECT parts FROM data_export_job WHERE id=$1 AND status='ready' AND missing=1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let parts = parts.as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    let mut joined = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let uri = part["uri"].as_str().unwrap();
+        let path = format!("/user/data-export/{id}/part/{}", index + 1);
+        let req = || Request::get(&path).body(Body::empty()).unwrap();
+        let response = app.request_with_cookies(req(), &owner.cookies).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store, private");
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(body.len() as u64, part["size"].as_u64().unwrap());
+        joined.extend_from_slice(&body);
+        assert_eq!(
+            app.request_with_cookies(req(), &other.cookies)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.request(req()).await.headers()["location"],
+            "/user/login"
+        );
+        assert_eq!(
+            app.request(
+                Request::get(storage.public_url(uri))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(joined)).unwrap();
+    let export: serde_json::Value =
+        serde_json::from_reader(archive.by_name("export.json").unwrap()).unwrap();
+    assert_eq!(export["items"][0]["title"], owner.item_title);
+    let manifest: Vec<serde_json::Value> =
+        serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(manifest.len(), 2);
+    let photo = manifest
+        .iter()
+        .find(|f| f["id"] == file.to_string())
+        .unwrap();
+    let mut entry = archive.by_name(photo["path"].as_str().unwrap()).unwrap();
+    assert_eq!(photo["part"], entry.header_start() / 8192 + 1);
+    let mut actual = Vec::new();
+    entry.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual, bytes);
+    assert_eq!(photo["sha256"], hex::encode(Sha256::digest(&actual)));
+    assert_eq!(
+        manifest
+            .iter()
+            .find(|f| f["id"] == missing.to_string())
+            .unwrap()["missing"],
+        true
+    );
+    let key = format!("data-export-{id}");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_outbox WHERE dedupe_key=$1")
+        .bind(&key)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(count, if s3 { 0 } else { 1 });
+    sqlx::query("UPDATE data_export_job SET expires_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    worker.run().await.unwrap();
+    for p in parts {
+        assert!(!storage.exists(p["uri"].as_str().unwrap()).await.unwrap());
+    }
+    let status: String = sqlx::query_scalar("SELECT status FROM data_export_job WHERE id=$1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(status, "expired");
+    storage.delete(&uri).await.unwrap();
+    sqlx::query("DELETE FROM file_managed WHERE owner_id=$1")
+        .bind(owner.id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM mail_outbox WHERE dedupe_key=$1")
+        .bind(&key)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    cleanup(&app, &owner).await;
+    cleanup(&app, &other).await;
+    if !s3 {
+        failure_and_deletion_cleanup(&app, &worker).await;
+    }
+    let remaining:i64=sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM users WHERE id IN ($1,$2))+(SELECT count(*) FROM
+             data_export_job WHERE id=$3)+(SELECT count(*) FROM file_managed WHERE owner_id=$1)+(SELECT
+             count(*) FROM item WHERE author_id IN ($1,$2))+(SELECT count(*) FROM comment WHERE
+             author_id IN ($1,$2))+(SELECT count(*) FROM mail_outbox WHERE dedupe_key=$4)",
+        )
+        .bind(owner.id).bind(other.id).bind(id).bind(key).fetch_one(&app.db).await.unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn local_archive_preserves_files_and_expires() {
+    run_test(archive_round_trip(false));
+}
+
+#[test]
+fn s3_archive_preserves_files_for_a_member_without_email() {
+    run_test(archive_round_trip(true));
+}
+
+/// Report a storage failure, then clean up a later successful export when
+/// the member deletes their account.
+async fn failure_and_deletion_cleanup(
+    app: &TestApp,
+    worker: &trovato_kernel::services::data_export::ArchiveWorker,
+) {
+    use std::sync::Arc;
+    use trovato_kernel::file::LocalFileStorage;
+    use trovato_kernel::tap::UserContext;
+    let username = format!("expfail_{}", Uuid::now_v7().simple());
+    app.create_test_user(
+        &username,
+        "test-password-123",
+        &format!("{username}@example.com"),
+    )
+    .await;
+    let owner = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE name=$1")
+        .bind(username)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let state = app.state.clone();
+    common::defer_cleanup(move || async move {
+        cleanup_owner(&state, owner).await;
+    });
+    let broken = tempfile::tempdir().unwrap();
+    std::fs::write(broken.path().join("data-export"), "not a directory").unwrap();
+    let mut broken_worker = worker.clone();
+    broken_worker.storage = Arc::new(LocalFileStorage::new(broken.path(), "/files"));
+    for (driver, status) in [(&broken_worker, "failed"), (worker, "ready")] {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO data_export_job(id,user_id) VALUES($1,$2)")
+            .bind(id)
+            .bind(owner)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let key = format!("data-export-{id}");
+        let pool = app.db.clone();
+        let cleanup_key = key.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM mail_outbox WHERE dedupe_key=$1")
+                .bind(cleanup_key)
+                .execute(&pool)
+                .await
+                .unwrap();
+        });
+        driver.run().await.unwrap();
+        let (actual, error, parts) =
+            sqlx::query_as::<_, (String, Option<String>, serde_json::Value)>(
+                "SELECT status,error,parts FROM data_export_job WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(actual, status);
+        let text: String =
+            sqlx::query_scalar("SELECT text_body FROM mail_outbox WHERE dedupe_key=$1")
+                .bind(&key)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(text.contains("http://example.test/user/data-export"));
+        assert!(!text.contains("/part/"));
+        if status == "failed" {
+            assert!(error.is_some_and(|e| !e.is_empty()));
+            assert!(text.contains("could not be prepared"));
+            driver.run().await.unwrap();
+        } else {
+            assert!(
+                app.state
+                    .users()
+                    .delete(
+                        owner,
+                        &UserContext::anonymous(),
+                        app.state.session_registry()
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(!parts.as_array().unwrap().is_empty());
+            for part in parts.as_array().unwrap() {
+                assert!(
+                    !worker
+                        .storage
+                        .exists(part["uri"].as_str().unwrap())
+                        .await
+                        .unwrap()
+                );
+            }
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM data_export_job WHERE user_id=$1")
+                    .bind(owner)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(rows, 0);
+        }
+    }
 }

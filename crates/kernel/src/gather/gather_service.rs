@@ -3105,13 +3105,17 @@ impl GatherService {
         // arbitrary interleave. Carried to the query builder so unsorted
         // semantic gathers return most-similar-first.
         let mut relevance_order: Option<Vec<Uuid>> = None;
+        let definition_network_wide = definition.network_wide;
         for filter in definition.filters {
             if filter.operator != FilterOperator::SemanticSimilarity {
                 resolved_filters.push(filter);
                 continue;
             }
 
-            match self.semantic_candidate_ids(&filter).await {
+            match self
+                .semantic_candidate_ids(&filter, definition_network_wide)
+                .await
+            {
                 Some(ids) if !ids.is_empty() => {
                     if relevance_order.is_none() {
                         relevance_order = Some(ids.clone());
@@ -3148,7 +3152,15 @@ impl GatherService {
     /// `Some(vec)` (possibly empty) means the search ran; `None` means the
     /// search could not run (no wiring, unavailable, no provider, empty text,
     /// or an error) and the caller must fall back to no-match.
-    async fn semantic_candidate_ids(&self, filter: &QueryFilter) -> Option<Vec<Uuid>> {
+    ///
+    /// The candidates are the request's blog's items in a `host` scope, and
+    /// every blog's for a `network_wide` gather on the network host (hosted
+    /// tenancy part 6), the rows the gather itself may show.
+    async fn semantic_candidate_ids(
+        &self,
+        filter: &QueryFilter,
+        network_wide: bool,
+    ) -> Option<Vec<Uuid>> {
         let (Some(ai), Some(store)) = (&self.ai_providers, &self.vector_store) else {
             return None;
         };
@@ -3180,11 +3192,15 @@ impl GatherService {
         // Over-fetch the candidate pool (Story 3.4 / D-26): access filtering runs
         // after this cap, so a restricted viewer needs a deeper pool than the
         // historical top-100 to avoid starvation. Bounded by `semantic_search_max`.
+        let tenant = crate::tenant_scope::current()
+            .filter(|scope| !(network_wide && scope.network_host))
+            .map(|scope| scope.tenant);
         match store
-            .similarity_search(
+            .similarity_search_for(
                 &embedding.vector,
                 &embedding.model,
                 self.access.semantic_search_max,
+                tenant,
             )
             .await
         {

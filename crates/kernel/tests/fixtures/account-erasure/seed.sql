@@ -13,6 +13,7 @@ BEGIN
     INSERT INTO item(id,type,title,author_id,created,changed)
     VALUES (shared_item,'erasure_test','Shared','beb00000-0000-4000-8000-000000000002',1,1);
     FOR u IN SELECT id FROM users WHERE mail LIKE '%@example.test' LOOP
+        INSERT INTO data_export_job(id,user_id) VALUES(u,u);
         INSERT INTO password_reset_tokens (id,user_id,token_hash,expires_at)
         VALUES (u,u,u::text,now()) ON CONFLICT DO NOTHING;
         INSERT INTO api_tokens (id,user_id,name,token_hash)

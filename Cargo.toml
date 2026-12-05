@@ -33,6 +33,7 @@ members = [
 "plugins/trovato_seo",
     "plugins/trovato_page_builder",
     "plugins/trovato_captcha",
+    "plugins/trovato_mail_postmark",
     # Edge caching CDN purge (B303): one tap_cache_purge plugin per CDN. The
     # plain HTTP POST plugin and the Cloudflare-specific one.
     "plugins/trovato_cdn_purge_http",
@@ -72,6 +73,7 @@ members = [
     # item-api SDK bindings; built with --target wasm32-wasip1.
     "plugins/test_item_writer",
     "plugins/test_item_deny",
+    "plugins/test_item_grant",
     # U40 background item-api fixture: save-item and delete-item from tap_cron
     # and tap_queue_worker under item_background; built with --target wasm32-wasip1.
     "plugins/test_item_background",
@@ -114,6 +116,7 @@ members = [
     # B278 precise-timer fixture: tap_timer and the `timer` host interface,
     # confined to its own timers; built with --target wasm32-wasip1.
     "plugins/test_timer",
+    "plugins/test_mail_slot_faulty",
 ]
 # B216 dev tool: decodes Pagefind indexes and proves per page tokenizing
 # matches a full CLI build. Its own workspace and lockfile, not a member: the

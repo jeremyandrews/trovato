@@ -32,6 +32,11 @@ pub struct Entry {
 /// Account identifiers covered by the live schema guard.
 pub const REGISTRY: &[Entry] = &[
     Entry {
+        column: "data_export_job.user_id",
+        action: Action::Cascade,
+        reason: "Queue archive parts for storage erasure before the account removes its jobs.",
+    },
+    Entry {
         column: "category.owner_id",
         action: Action::Keep,
         reason: "A vocabulary owner is identified inside the owning plugin's namespace.",
@@ -442,6 +447,7 @@ pub(crate) async fn erase(
 ) -> anyhow::Result<Impact> {
     anyhow::ensure!(!id.is_nil(), "cannot delete anonymous user");
     let impact = impact(tx, id).await?;
+    super::data_export::queue_account_parts(tx, id).await?;
     loop {
         let items: Vec<crate::models::Item> = sqlx::query_as(
             "SELECT * FROM item WHERE author_id=$1 ORDER BY id LIMIT 128 FOR UPDATE",

@@ -17,6 +17,7 @@ For the signatures on one page (taps, host calls, field types, builders), see
 9. [Database Operations](#database-operations)
 10. [Caching](#caching)
 11. [Inter-Plugin Communication](#inter-plugin-communication)
+11b. [Providing a backend: provider slots](#providing-a-backend-provider-slots)
 12. [Letting an assistant configure your plugin](#letting-an-assistant-configure-your-plugin)
 13. [Owned vocabularies](#owned-vocabularies)
 14. [Page builder components](#page-builder-components)
@@ -1383,8 +1384,10 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
         return AccessResult::Neutral;
     }
 
-    // Example: author can always access their own items
-    if input.user_id == input.author_id {
+    // Example: a signed in author can always access their own items. Check
+    // `user_authenticated`: the anonymous visitor's id is the nil UUID, which
+    // is also the author of every config imported item.
+    if input.user_authenticated && input.user_id == input.author_id {
         return AccessResult::Grant;
     }
 
@@ -1399,11 +1402,13 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
 
 | Value | Meaning |
 |-------|---------|
-| `Grant` | Explicitly allow access |
+| `Grant` | Explicitly allow access (for a user who is not signed in, `view` only) |
 | `Deny` | Explicitly deny (wins over Grant) |
 | `Neutral` | No opinion (let other plugins decide) |
 
-**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
+**Aggregation rule:** Deny > Grant > Neutral. If all plugins return Neutral, the kernel falls back to role permissions: `"{operation} any content"`, `"{operation} any {type}"` and `"{operation} {type} content"`, then for the item's signed in author `"{operation} own content"` and `"{operation} own {type}"`, and for an author viewing their own unpublished item, `"view own unpublished content"`.
+
+**A visitor with no session cannot be granted a write.** A `Grant` of any operation but `view` to a user whose `user_authenticated` is false is ignored: the kernel counts it as Neutral and logs a warning naming the plugin, once per plugin and operation. The anonymous user is never an item's author either: its id is the nil UUID, which is also the author of every item written by config import, so the "own" permissions never reach it. A site that does want anonymous visitors to edit grants the anonymous role a permission for any author's items, such as `edit {type} content` (declared by `crud_for_type`) or `edit any content`, which still works. A `Grant` of `view` to the anonymous visitor works as before.
 
 ---
 
@@ -1943,6 +1948,44 @@ if host::plugin_exists("other_plugin") {
     )?;
 }
 ```
+
+---
+
+## Providing a backend: provider slots
+
+A plugin can stand in for a named kernel backend, a **slot**, when the operator
+chooses it. The kernel fixes the slot's contract; the plugin offers to fill it
+and implements the slot's tap; only the operator's environment setting puts it in
+the slot. The first slot is `mail.transport`:
+
+```toml
+# my_mailer.info.toml
+[taps]
+implements = ["tap_slot_mail_transport"]
+
+[slots]
+provides = ["mail.transport"]
+
+[capabilities]
+host_interfaces = ["http", "logging", "variables"]   # never "mail"
+```
+
+```rust
+#[plugin_tap]
+pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportResponse {
+    // Send it, then answer:
+    //   Accepted, Temporary { message } (NOT accepted, may be tried elsewhere),
+    //   or Permanent { message } (never going to work).
+    // If you cannot tell whether the far end took it, do not answer Temporary:
+    // fail (trap), and the kernel retries without trying another provider.
+    MailTransportResponse::Accepted
+}
+```
+
+`plugins/trovato_mail_postmark` is the worked example. A slot's tap is named
+`tap_slot_` plus the slot id with dots as underscores. The rules, the modes and
+how to add a slot are in [design/slots.md](design/slots.md); how an operator
+chooses the mail provider is in [deployment/mail-slot.md](deployment/mail-slot.md).
 
 ---
 
@@ -2802,8 +2845,8 @@ fn tap_item_access(input: ItemAccessInput) -> AccessResult {
         return AccessResult::Neutral;
     }
 
-    // Author can always access their own posts
-    if input.user_id == input.author_id {
+    // A signed in author can always access their own posts
+    if input.user_authenticated && input.user_id == input.author_id {
         return AccessResult::Grant;
     }
 

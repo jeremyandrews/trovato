@@ -46,6 +46,7 @@ PLUGINS=(
   test_item_writer
   test_site_queries
   test_item_deny
+  test_item_grant
   test_item_background
   test_search_enqueue
   trovato_scheduled_publishing
@@ -69,6 +70,8 @@ PLUGINS=(
   trovato_cdn_purge_cloudflare
   test_timer
   trovato_groups
+  trovato_mail_postmark
+  test_mail_slot_faulty
 )
 
 if [ "${1:-}" = "--list" ]; then

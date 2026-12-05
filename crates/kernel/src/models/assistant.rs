@@ -12,8 +12,10 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
+
+use crate::tenant_scope;
 
 // =============================================================================
 // Transcript
@@ -194,14 +196,15 @@ impl Conversation {
         self.status == STATUS_OPEN
     }
 
-    /// Insert a new conversation.
+    /// Insert a new conversation, on the current request's blog
+    /// ([`tenant_scope::write_tenant`]: the default tenant on a single site).
     pub async fn create(pool: &PgPool, conversation: &Conversation) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO ai_conversation
                 (id, user_id, plugin, scope, scope_id, title, status, snapshot, links,
-                 transcript, message_count, tokens_used, created, changed)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 transcript, message_count, tokens_used, created, changed, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             "#,
         )
         .bind(conversation.id)
@@ -218,26 +221,28 @@ impl Conversation {
         .bind(conversation.tokens_used)
         .bind(conversation.created)
         .bind(conversation.changed)
+        .bind(tenant_scope::write_tenant())
         .execute(pool)
         .await
         .context("failed to create conversation")?;
         Ok(())
     }
 
-    /// The caller's open conversation for this scope and id, if there is one.
+    /// The caller's open conversation for this scope and id on the current
+    /// request's blog, if there is one.
     pub async fn find_open(
         pool: &PgPool,
         user_id: Uuid,
         scope: &str,
         scope_id: Option<&str>,
     ) -> Result<Option<Self>> {
-        sqlx::query_as::<_, Self>(
+        sqlx::query_as::<_, Self>(AssertSqlSafe(tenant_scope::scoped_sql(
             r#"
             SELECT * FROM ai_conversation
             WHERE user_id = $1 AND scope = $2 AND COALESCE(scope_id, '') = COALESCE($3, '')
-              AND status = 'open'
+              AND status = 'open'/*TENANT*/
             "#,
-        )
+        )))
         .bind(user_id)
         .bind(scope)
         .bind(scope_id)
@@ -246,13 +251,16 @@ impl Conversation {
         .context("failed to look up an open conversation")
     }
 
-    /// One conversation by id, whoever owns it.
+    /// One conversation by id, whoever owns it, if it is on the current
+    /// request's blog (any blog outside a `host` scope).
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        sqlx::query_as::<_, Self>("SELECT * FROM ai_conversation WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .context("failed to load conversation")
+        sqlx::query_as::<_, Self>(AssertSqlSafe(tenant_scope::scoped_sql(
+            "SELECT * FROM ai_conversation WHERE id = $1/*TENANT*/",
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to load conversation")
     }
 
     /// Write the transcript and the counters back.
@@ -267,13 +275,13 @@ impl Conversation {
         tokens_used: i64,
     ) -> Result<()> {
         let transcript = serde_json::to_value(entries).context("failed to encode transcript")?;
-        sqlx::query(
+        sqlx::query(AssertSqlSafe(tenant_scope::scoped_sql(
             r#"
             UPDATE ai_conversation
             SET transcript = $2, message_count = $3, tokens_used = $4, changed = $5
-            WHERE id = $1
+            WHERE id = $1/*TENANT*/
             "#,
-        )
+        )))
         .bind(id)
         .bind(transcript)
         .bind(message_count)
@@ -287,12 +295,14 @@ impl Conversation {
 
     /// Close a conversation. Start over is the only thing that does this.
     pub async fn close(pool: &PgPool, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE ai_conversation SET status = 'closed', changed = $2 WHERE id = $1")
-            .bind(id)
-            .bind(now())
-            .execute(pool)
-            .await
-            .context("failed to close conversation")?;
+        sqlx::query(AssertSqlSafe(tenant_scope::scoped_sql(
+            "UPDATE ai_conversation SET status = 'closed', changed = $2 WHERE id = $1/*TENANT*/",
+        )))
+        .bind(id)
+        .bind(now())
+        .execute(pool)
+        .await
+        .context("failed to close conversation")?;
         Ok(())
     }
 }

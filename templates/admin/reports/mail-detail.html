@@ -30,6 +30,7 @@
             {% endif %}
             {% if message.locked_by %}<tr><th scope="row">{{ t(s="Claimed by") }}</th><td>{{ message.locked_by }}{% if message.locked_until %} {{ t(s="until {at} UTC", at=message.locked_until) }}{% endif %}</td></tr>{% endif %}
             {% if message.sent_at %}<tr><th scope="row">{{ t(s="Sent") }}</th><td>{{ t(s="{at} UTC", at=message.sent_at) }}</td></tr>{% endif %}
+            {% if message.sent_via %}<tr><th scope="row">{{ t(s="Sent through") }}</th><td>{{ message.sent_via }}</td></tr>{% endif %}
             {% if message.finished_at %}<tr><th scope="row">{{ t(s="Finished") }}</th><td>{{ t(s="{at} UTC", at=message.finished_at) }}</td></tr>{% endif %}
         </tbody>
     </table>

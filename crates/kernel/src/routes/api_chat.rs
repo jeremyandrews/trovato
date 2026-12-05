@@ -80,6 +80,17 @@ const CHAT_USAGE_SOURCE: &str = "kernel_chat";
 /// Session key for conversation history.
 const CHAT_HISTORY_KEY: &str = "chat_history";
 
+/// The session key the chat history is kept under: [`CHAT_HISTORY_KEY`],
+/// with the blog appended in a `host` mode scope (hosted tenancy part 6), so
+/// a session that reaches two blogs never carries one blog's turns into the
+/// other's model request. Unchanged outside a scope.
+fn chat_history_key() -> String {
+    match crate::tenant_scope::tenant() {
+        Some(tenant) => format!("{CHAT_HISTORY_KEY}:{tenant}"),
+        None => CHAT_HISTORY_KEY.to_string(),
+    }
+}
+
 /// Maximum length for assistant messages stored in session history.
 const MAX_ASSISTANT_MESSAGE_LEN: usize = 32_768;
 
@@ -171,8 +182,9 @@ async fn chat_handler(
     let provider_id = resolved.config.id.clone();
 
     // Load conversation history from session
+    let history_key = chat_history_key();
     let history: Vec<ChatTurn> = session
-        .get(CHAT_HISTORY_KEY)
+        .get(&history_key)
         .await
         .ok()
         .flatten()
@@ -214,7 +226,7 @@ async fn chat_handler(
         content: message.clone(),
         timestamp: chrono::Utc::now().timestamp(),
     });
-    if let Err(e) = session.insert(CHAT_HISTORY_KEY, &updated_history).await {
+    if let Err(e) = session.insert(&history_key, &updated_history).await {
         tracing::warn!(error = %e, "failed to save user message to session history");
     }
 
@@ -249,6 +261,7 @@ async fn chat_handler(
     // stream → reqwest response. The TCP connection to the provider is closed,
     // stopping further token generation. No explicit abort logic is needed.
     let session_for_stream = session.clone();
+    let history_key_for_stream = history_key.clone();
     let max_history_turns = config.max_history_turns;
 
     let sse_stream = async_stream::stream! {
@@ -281,7 +294,7 @@ async fn chat_handler(
                             msg.truncate(end);
                         }
                         let mut history: Vec<ChatTurn> = session_for_stream
-                            .get(CHAT_HISTORY_KEY)
+                            .get(&history_key_for_stream)
                             .await
                             .ok()
                             .flatten()
@@ -295,7 +308,7 @@ async fn chat_handler(
                         if history.len() > max_entries {
                             history = history[history.len() - max_entries..].to_vec();
                         }
-                        if let Err(e) = session_for_stream.insert(CHAT_HISTORY_KEY, &history).await {
+                        if let Err(e) = session_for_stream.insert(&history_key_for_stream, &history).await {
                             tracing::warn!(error = %e, "failed to save assistant message to session");
                         }
                     }
@@ -360,4 +373,29 @@ pub fn api() -> super::api::ApiRoutes {
         chat_route,
         super::api::doc("AI chatbot with SSE streaming response").stream(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blog's chat history is kept apart from another blog's in one
+    /// session; outside a scope the key is the one it always was.
+    #[tokio::test]
+    async fn the_chat_history_key_names_the_blog() {
+        assert_eq!(chat_history_key(), CHAT_HISTORY_KEY);
+        let on = |tenant| {
+            crate::tenant_scope::scope(
+                crate::tenant_scope::Scope {
+                    tenant,
+                    network_host: false,
+                },
+                async { chat_history_key() },
+            )
+        };
+        let key_a = on(uuid::Uuid::now_v7()).await;
+        let key_b = on(uuid::Uuid::now_v7()).await;
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_a, CHAT_HISTORY_KEY);
+    }
 }

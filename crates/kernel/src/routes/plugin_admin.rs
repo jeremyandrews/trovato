@@ -236,6 +236,19 @@ async fn toggle_plugin(
         _ => return render_plugin_error(&state, &session, "Invalid action.").await,
     };
 
+    // A plugin the operator put in a slot cannot be disabled out from under it.
+    if new_status == STATUS_DISABLED
+        && let Some(refusal) = state.slots().disable_refusal(&plugin_name)
+    {
+        flash::set(
+            &session,
+            flash::Level::Error,
+            crate::i18n::UiMessage::new("{reason}").arg("reason", refusal),
+        )
+        .await;
+        return Redirect::to("/admin/plugins").into_response();
+    }
+
     // Check dependencies before enabling: every declared dependency must be
     // enabled in the stored statuses (mirrors the CLI's install-time check).
     if new_status == STATUS_ENABLED {

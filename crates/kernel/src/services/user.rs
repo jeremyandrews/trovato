@@ -933,9 +933,7 @@ impl UserService {
             bump(CacheKind::Gather);
             crate::menu::invalidate_config_menus();
             crate::edge_cache::purge([crate::edge_cache::tags::ITEMS.to_owned()]);
-            if counts.files != 0
-                && let Err(error) = self.inner.files.erase_pending_files().await
-            {
+            if let Err(error) = self.inner.files.erase_pending_files().await {
                 tracing::error!(%error, "account files remain queued for erasure");
             }
             info!(user_id = %id, "user deleted");

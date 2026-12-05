@@ -437,6 +437,13 @@ impl FieldDefinition {
 /// Sent by the kernel when checking item access permissions. Contains the item
 /// metadata, user context, and stage information needed for access decisions.
 ///
+/// The anonymous user is never an item's author. Its `user_id` is the nil
+/// UUID, which is also the `author_id` of every item written by config import,
+/// so a rule such as "an author may edit their own item" should check
+/// `user_authenticated` as well as `author_id == user_id`. The kernel enforces
+/// it anyway: a [`AccessResult::Grant`] of any operation but `view` to a user
+/// whose `user_authenticated` is false is ignored.
+///
 /// SYNC: An identical struct exists in `crates/kernel/src/content/item_service.rs`.
 /// The kernel serializes its copy; plugins deserialize this one. Both must have
 /// the same fields and serde attributes.
@@ -466,9 +473,16 @@ pub struct ItemAccessInput {
 }
 
 /// Access control result from `tap_item_access`.
+///
+/// Deny from any plugin wins; otherwise a Grant allows; all Neutral falls
+/// through to the role permissions. A Grant of anything but `view` to an
+/// unauthenticated user (`user_authenticated == false`) is ignored: the
+/// kernel counts it as Neutral and logs a warning naming the plugin. The
+/// anonymous user is never an item's author.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AccessResult {
-    /// Explicitly grant access.
+    /// Explicitly grant access. To a user who is not signed in, only a
+    /// Grant of `view` counts.
     Grant,
     /// Explicitly deny access.
     Deny,
@@ -738,6 +752,84 @@ pub enum RecoveryTapResult {
     Verdict {
         /// The verdict for the (flow, account, method) the kernel dispatched.
         verdict: Verdict,
+    },
+}
+
+// ---- Provider slot `mail.transport` (`tap_slot_mail_transport`, B315) --------
+//
+// A plugin the operator chose for the `mail.transport` slot receives one
+// message per call and answers with whether the far end took it.
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_mail_transport(request: MailTransportRequest) -> MailTransportResponse { … }
+//
+// The built in SMTP provider is held to the same contract.
+
+/// Wire version of the `mail.transport` request.
+pub const MAIL_TRANSPORT_REQUEST_VERSION: u32 = 1;
+
+/// One attachment of a [`MailTransportRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTransportAttachment {
+    /// File name shown to the recipient.
+    pub filename: String,
+    /// MIME type.
+    pub content_type: String,
+    /// The file's bytes, base64 (standard alphabet, padded).
+    pub data: String,
+}
+
+/// Input to `tap_slot_mail_transport`: one fully resolved message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTransportRequest {
+    /// Wire version, `1`.
+    pub v: u32,
+    /// `Message-ID` without angle brackets, stable across retries. Send it as
+    /// the message's `Message-ID` so a bounce report can name the queued row.
+    pub message_id: String,
+    /// Display name for `From`.
+    pub from_name: Option<String>,
+    /// `From` address.
+    pub from_address: String,
+    /// `Reply-To`, when there is one.
+    pub reply_to: Option<String>,
+    /// The one recipient.
+    pub to: String,
+    /// Subject line.
+    pub subject: String,
+    /// Plain text body.
+    pub text: String,
+    /// HTML alternative, when there is one.
+    pub html: Option<String>,
+    /// Files attached.
+    pub attachments: Vec<MailTransportAttachment>,
+    /// `List-Unsubscribe` target; set on bulk mail only.
+    pub unsubscribe_url: Option<String>,
+}
+
+/// Output of `tap_slot_mail_transport`, discriminated by `result`.
+///
+/// `temporary` means **the message was not accepted**: the kernel may offer it
+/// to the next provider of a chain and will retry it later. A provider that
+/// cannot be sure whether the far end took the message must not answer
+/// `temporary`; it should fail (trap or return unreadable output), which the
+/// kernel retries without trying another provider, so one attempt never reaches two
+/// providers (delivery is at least once: a lost answer can mean a later retry
+/// delivers the message again).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum MailTransportResponse {
+    /// The far end accepted the message for delivery.
+    Accepted,
+    /// Not accepted, and trying again later may work.
+    Temporary {
+        /// What went wrong, kept on the queued row.
+        message: String,
+    },
+    /// Not accepted, and trying again cannot help; the message is dropped.
+    Permanent {
+        /// What went wrong, kept on the queued row.
+        message: String,
     },
 }
 

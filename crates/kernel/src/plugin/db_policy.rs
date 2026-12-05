@@ -444,6 +444,7 @@ mod tests {
                 public_functions: vec![],
             }),
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
         };
@@ -580,6 +581,7 @@ mod tests {
                 public_functions: vec![],
             }),
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
         };
@@ -613,6 +615,7 @@ mod tests {
             migrations: MigrationConfig::default(),
             capabilities: None,
             record_types: vec![],
+            slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
         };
