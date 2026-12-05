@@ -121,6 +121,11 @@ pub struct SlotError(pub String);
 /// list for a slot whose mode is [`Mode::One`].
 pub fn parse_selection(slot_id: &str, raw: &str) -> Result<Vec<Provider>, SlotError> {
     let def = slot(slot_id).ok_or_else(|| SlotError(format!("unknown slot '{slot_id}'")))?;
+    parse_for(def, raw)
+}
+
+/// [`parse_selection`] for a definition already in hand.
+fn parse_for(def: &SlotDef, raw: &str) -> Result<Vec<Provider>, SlotError> {
     let setting = def.setting();
     let fail = |why: String| SlotError(format!("{setting}: {why}"));
     let mut out: Vec<Provider> = Vec::new();
@@ -391,6 +396,38 @@ mod tests {
         assert_eq!(
             parse_selection(MAIL_TRANSPORT, " plugin:a_b , builtin ").unwrap(),
             vec![plugin("a_b"), Provider::Builtin]
+        );
+    }
+
+    /// Stand in slots for the modes no real slot uses yet.
+    const STAND_IN_ONE: SlotDef = SlotDef {
+        id: "test.one",
+        tap: "tap_slot_test_one",
+        builtin: "builtin",
+        mode: Mode::One,
+        forbidden_interfaces: &[],
+        default_from: None,
+    };
+    const STAND_IN_ALL: SlotDef = SlotDef {
+        mode: Mode::All,
+        id: "test.all",
+        tap: "tap_slot_test_all",
+        ..STAND_IN_ONE
+    };
+
+    #[test]
+    fn a_list_is_refused_for_a_one_slot_and_taken_for_an_all_slot() {
+        assert_eq!(
+            parse_for(&STAND_IN_ONE, "plugin:a").unwrap(),
+            vec![plugin("a")]
+        );
+        let e = parse_for(&STAND_IN_ONE, "plugin:a,builtin").unwrap_err();
+        assert!(e.0.contains("exactly one provider"), "{e}");
+        assert_eq!(
+            parse_for(&STAND_IN_ALL, "plugin:a,plugin:b,builtin")
+                .unwrap()
+                .len(),
+            3
         );
     }
 

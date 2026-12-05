@@ -207,7 +207,9 @@ impl MailTransport for ChainMailTransport {
             Some(Ok(sender)) => Ok(sender),
             Some(Err(mut e)) => {
                 let skipped = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
-                if skipped.len() > 1 {
+                // Only when the last word was also a fall over: a permanent or
+                // ambiguous answer is the real reason and stays as it is.
+                if e.not_accepted && skipped.len() > 1 {
                     e.message = skipped.join("; ");
                 }
                 Err(e)
@@ -226,6 +228,18 @@ impl MailTransport for ChainMailTransport {
         self.providers
             .first()
             .map_or_else(|| "builtin".to_string(), |p| p.sender_name())
+    }
+}
+
+/// A slot whose chosen providers are all unavailable. Every message is a
+/// temporary failure, not a certain refusal, so it is retried and nothing is
+/// lost or sent elsewhere.
+struct UnavailableMailTransport(&'static str);
+
+#[async_trait]
+impl MailTransport for UnavailableMailTransport {
+    async fn send(&self, _: &OutgoingMail) -> Result<(), TransportError> {
+        Err(TransportError::temporary(self.0))
     }
 }
 
@@ -321,7 +335,14 @@ pub fn build_transport(
     if choices.providers(slots::MAIL_TRANSPORT) == choices.providers(slots::MAIL_TRANSPORT_BULK) {
         return Some(main);
     }
-    let bulk = chain_for(slots::MAIL_TRANSPORT_BULK).unwrap_or_else(|| Arc::clone(&main));
+    // A bulk chain the operator set but that has no provider (`builtin` with
+    // no `SMTP_HOST`) must not quietly send bulk mail through the main chain
+    // they chose for other mail: it holds the mail, retried, and says why.
+    let bulk = chain_for(slots::MAIL_TRANSPORT_BULK).unwrap_or_else(|| {
+        Arc::new(UnavailableMailTransport(
+            "no provider is available for mail.transport.bulk (the built in provider needs SMTP_HOST)",
+        ))
+    });
     Some(Arc::new(RoutedMailTransport::new(main, bulk)))
 }
 

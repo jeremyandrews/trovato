@@ -97,7 +97,11 @@ pub fn build_body(request: &MailTransportRequest, stream: &str) -> Value {
 /// and any 5xx are temporary, like SMTP authentication failures: a wrong token
 /// must not discard queued mail. A 422 whose `ErrorCode` refuses the recipient
 /// or the message is permanent; any other answer is temporary.
-pub fn map_response(status: u16, body: &str) -> MailTransportResponse {
+///
+/// A 200 whose body is not a Postmark answer (a proxy's page, a cut off body)
+/// is the one case that is not certain: the message may have been taken, so it
+/// is an error, and the kernel retries without trying another provider.
+pub fn map_response(status: u16, body: &str) -> Result<MailTransportResponse, String> {
     let answer: Option<PostmarkAnswer> = serde_json::from_str(body).ok();
     let code = answer.as_ref().map_or(-1, |a| a.error_code);
     let text = answer
@@ -105,15 +109,18 @@ pub fn map_response(status: u16, body: &str) -> MailTransportResponse {
         .map(|a| a.message.clone())
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| "no message".to_string());
-    match status {
-        200 if answer.is_some() && code == 0 => MailTransportResponse::Accepted,
+    if status == 200 && answer.is_none() {
+        return Err("HTTP 200 with a body that is not a Postmark answer".to_string());
+    }
+    Ok(match status {
+        200 if code == 0 => MailTransportResponse::Accepted,
         422 if PERMANENT_CODES.contains(&code) => MailTransportResponse::Permanent {
             message: format!("Postmark error {code}: {text}"),
         },
         _ => MailTransportResponse::Temporary {
             message: format!("Postmark HTTP {status}, error {code}: {text}"),
         },
-    }
+    })
 }
 
 /// Send one message. Errors are a plain description: the caller reports them
@@ -141,7 +148,7 @@ fn send(request: &MailTransportRequest) -> Result<MailTransportResponse, String>
         .header("X-Postmark-Server-Token", &token)
         .timeout(20_000);
     match host::http_request(&http) {
-        Ok(response) => Ok(map_response(response.status, &response.body)),
+        Ok(response) => map_response(response.status, &response.body),
         // The request may have reached Postmark before the failure, so the
         // message may have been taken: not a certain refusal.
         Err(code) => Err(format!("HTTP request failed with code {code}")),
@@ -243,7 +250,7 @@ mod tests {
     #[test]
     fn success_is_200_with_error_code_zero() {
         assert_eq!(
-            map_response(200, r#"{"ErrorCode":0,"Message":"OK"}"#),
+            map_response(200, r#"{"ErrorCode":0,"Message":"OK"}"#).unwrap(),
             MailTransportResponse::Accepted
         );
     }
@@ -251,13 +258,13 @@ mod tests {
     #[test]
     fn a_200_that_is_not_a_clean_success_is_not_accepted() {
         assert!(matches!(
-            map_response(200, r#"{"ErrorCode":300,"Message":"x"}"#),
+            map_response(200, r#"{"ErrorCode":300,"Message":"x"}"#).unwrap(),
             MailTransportResponse::Temporary { .. }
         ));
-        assert!(matches!(
-            map_response(200, "not json"),
-            MailTransportResponse::Temporary { .. }
-        ));
+        // Not a Postmark answer: the message may have been taken, so not a
+        // certain refusal.
+        assert!(map_response(200, "not json").is_err());
+        assert!(map_response(200, "<html>proxy</html>").is_err());
     }
 
     #[test]
@@ -268,7 +275,8 @@ mod tests {
                     map_response(
                         status,
                         r#"{"ErrorCode":10,"Message":"Bad or missing token"}"#
-                    ),
+                    )
+                    .unwrap(),
                     MailTransportResponse::Temporary { .. }
                 ),
                 "{status}"
@@ -282,7 +290,7 @@ mod tests {
             let body = format!(r#"{{"ErrorCode":{code},"Message":"refused"}}"#);
             assert!(
                 matches!(
-                    map_response(422, &body),
+                    map_response(422, &body).unwrap(),
                     MailTransportResponse::Permanent { .. }
                 ),
                 "{code}"
@@ -296,7 +304,7 @@ mod tests {
             let body = format!(r#"{{"ErrorCode":{code},"Message":"signature"}}"#);
             assert!(
                 matches!(
-                    map_response(422, &body),
+                    map_response(422, &body).unwrap(),
                     MailTransportResponse::Temporary { .. }
                 ),
                 "{code}"

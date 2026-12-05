@@ -110,22 +110,36 @@ them would put untrusted code on the security path or on every request.
 
 ## Adding a slot
 
-1. Add a `SlotDef` to `SLOTS` in `slots/mod.rs`: id, tap, built in name, mode,
-   the forbidden host interfaces, and what it follows if unset.
+1. Add a `SlotDef` to `SLOTS` in `slots/mod.rs`: `id`, `tap`, `builtin`, `mode`,
+   `forbidden_interfaces`, and `default_from` (the slot whose choice this one
+   follows when its own setting is unset). The setting is read for every slot in
+   `SLOTS` by `SlotChoices::from_settings`, the startup check (`check_providers`,
+   called from `AppState::new`) and the guard against disabling a provider
+   (`SlotChoices::disable_refusal`, used by the admin and the CLI) are generic
+   over `SLOTS`, and the parser refuses a list for a `one` slot. Add parse tests
+   for the new mode in `slots/mod.rs`, using a stand in `SlotDef` as they do.
 2. Add the tap to the WIT (`crates/wit/kernel.wit`, additive), to `KNOWN_TAPS` in
    `plugin/info_parser.rs`, and the request and response types to
-   `crates/plugin-sdk/src/types.rs`, with a `v` field on the request.
+   `crates/plugin-sdk/src/types.rs`, with a `v` field on the request. Then run
+   `UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test` to
+   refresh the generated list in `AGENTS.md`.
 3. Put the built in provider behind the same contract, so the kernel code that
-   uses the slot sees one interface for the built in and plugin providers.
+   uses the slot sees one interface for the built in and plugin providers. For a
+   plugin provider, dispatch the tap to exactly the plugin named, with
+   `TapDispatcher::dispatch_to_plugin_outcome`, never `dispatch` (which calls every
+   implementer). `services/mail_slot.rs` is the model, and `build_transport` is
+   where `state.rs` turns the operator's choice into the providers.
 4. Write the shared contract test suite once and run it against the built in
-   provider and against the example plugin (`crates/kernel/tests/mail_slot_test.rs`
-   is the model).
-5. Write the failure rule: which failures fall over, which stop, which retry. State
-   it in the WIT comment and the SDK docs.
+   provider and against the example plugin (`crates/kernel/tests/mail_slot_test.rs`,
+   `contract_suite`, is the model). `slots_test.rs` is the model for the startup
+   refusal and the disable guard.
+5. Write the failure rule: which failures fall over, which stop, which retry, with
+   `slots::run_chain` (or `ask_all` for an `all` slot) as the helper. State it in
+   the WIT comment and the SDK docs, and test each branch.
 6. Name the host interfaces a provider must not declare.
-7. The setting is read by `SlotChoices::from_settings` for every slot in `SLOTS`;
-   document it in `.env.example`, `INSTALL.md` and the deployment page.
-8. Ship one example plugin and a page for it.
+7. Document the setting in `.env.example`, `INSTALL.md` and the deployment page.
+8. Ship one example plugin and a page for it, and add it to
+   `scripts/ci-build-plugins.sh`.
 
 ## The mail slot, as the worked example
 

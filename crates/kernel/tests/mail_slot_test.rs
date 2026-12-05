@@ -261,9 +261,8 @@ impl Switchable {
 
 struct SmtpBackend {
     port: u16,
-    sink: tokio::sync::Mutex<Option<SmtpSink>>,
+    sink: tokio::sync::OnceCell<SmtpSink>,
     transport: Arc<Switchable>,
-    all: Mutex<Vec<common::smtp_sink::Envelope>>,
 }
 
 impl SmtpBackend {
@@ -271,7 +270,7 @@ impl SmtpBackend {
         let port = SmtpSink::free_port().await;
         Self {
             port,
-            sink: tokio::sync::Mutex::new(None),
+            sink: tokio::sync::OnceCell::new(),
             transport: Arc::new(Switchable {
                 live: SmtpTransport::new("127.0.0.1", port, None, None, "none").unwrap(),
                 dead: SmtpTransport::new(
@@ -284,7 +283,6 @@ impl SmtpBackend {
                 .unwrap(),
                 down: std::sync::atomic::AtomicBool::new(false),
             }),
-            all: Mutex::default(),
         }
     }
 }
@@ -301,14 +299,13 @@ impl Backend for SmtpBackend {
         self.transport.clone()
     }
     async fn arrange(&self, outcome: Outcome) -> String {
-        let mut sink = self.sink.lock().await;
         self.transport.down.store(
             outcome == Outcome::Temporary,
             std::sync::atomic::Ordering::SeqCst,
         );
-        if sink.is_none() {
-            *sink = Some(SmtpSink::start_on(self.port).await);
-        }
+        self.sink
+            .get_or_init(|| SmtpSink::start_on(self.port))
+            .await;
         let tag = Uuid::now_v7().simple();
         match outcome {
             Outcome::Permanent => format!("bounce-{tag}@b315.example.test"),
@@ -316,13 +313,10 @@ impl Backend for SmtpBackend {
         }
     }
     fn seen(&self, recipient: &str) -> Vec<Seen> {
-        let mut messages = self.all.lock().unwrap().clone();
-        if let Ok(guard) = self.sink.try_lock()
-            && let Some(s) = guard.as_ref()
-        {
-            messages.extend(s.messages());
-        }
-        messages
+        self.sink
+            .get()
+            .map(SmtpSink::messages)
+            .unwrap_or_default()
             .into_iter()
             .filter(|m| m.recipients.iter().any(|r| r == recipient))
             .map(|m| Seen {
@@ -642,9 +636,11 @@ fn a_misbehaving_plugin_is_a_temporary_failure_and_trips_its_breaker() {
             );
         }
         assert_eq!(transport.breaker_state(), Some("closed"));
-        for _ in 0..3 {
-            transport.deliver(&outgoing("trap")).await.unwrap_err();
-        }
+        // Three failures so far, as SMTP outages would count them. A fourth
+        // leaves it closed; the fifth, the default threshold, opens it.
+        transport.deliver(&outgoing("trap")).await.unwrap_err();
+        assert_eq!(transport.breaker_state(), Some("closed"), "four failures");
+        transport.deliver(&outgoing("trap")).await.unwrap_err();
         assert_eq!(
             transport.breaker_state(),
             Some("open"),
@@ -986,5 +982,81 @@ fn the_bulk_setting_routes_bulk_mail_and_unset_follows_the_main_chain() {
                 assert!(smtp.seen(&list).is_empty());
             }
         }
+    });
+}
+
+/// A bulk chain the operator set to `builtin`, with no `SMTP_HOST`, holds bulk
+/// mail for retry: it does not go out through the plugin chosen for the main
+/// chain. Other mail still uses the main chain.
+#[test]
+fn a_bulk_chain_with_no_provider_holds_bulk_mail_and_does_not_borrow_the_main_chain() {
+    run_test(async {
+        let app = shared_app().await;
+        let postmark = PostmarkBackend::new(&app.db).await;
+        postmark.arrange(Outcome::Accepted).await;
+        let dispatcher = dispatcher();
+        let services =
+            RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new())
+                .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
+        let transport = trovato_kernel::services::mail_slot::build_transport(
+            &choices(&[
+                ("SLOT_MAIL_TRANSPORT", "plugin:trovato_mail_postmark"),
+                ("SLOT_MAIL_TRANSPORT_BULK", "builtin"),
+            ]),
+            None,
+            &dispatcher,
+            &services,
+        )
+        .expect("the main chain has a provider");
+        let tenant = blog(&app.db).await;
+        let mail = service(&app.db, transport, 5);
+        let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
+        let plain = format!("plain-{}@b315.example.test", Uuid::now_v7().simple());
+        let list = format!("list-{}@b315.example.test", Uuid::now_v7().simple());
+        mail.queue_now(full_mail(&plain, false).tenant(tenant))
+            .await
+            .unwrap();
+        let bulk_id = mail
+            .queue_now(full_mail(&list, true).tenant(tenant))
+            .await
+            .unwrap()
+            .unwrap();
+        let stats = worker.drain().await.unwrap();
+        assert_eq!((stats.sent, stats.retried), (1, 1), "{stats:?}");
+        assert_eq!(postmark.seen(&plain).len(), 1);
+        assert!(
+            postmark.seen(&list).is_empty(),
+            "bulk never borrowed the main chain"
+        );
+        let (status, _, error, _, _) = row(&app.db, bulk_id).await;
+        assert_eq!(status, "queued");
+        assert!(error.unwrap().contains("mail.transport.bulk"));
+    });
+}
+
+/// Postmark answering HTTP 200 with a body that is not a Postmark answer may
+/// have taken the message: the chain does not fall over, so SMTP never sends it.
+#[test]
+fn an_unreadable_200_from_postmark_is_not_a_certain_refusal() {
+    run_test(async {
+        let app = shared_app().await;
+        let smtp = SmtpBackend::new().await;
+        smtp.arrange(Outcome::Accepted).await;
+        let postmark = PostmarkBackend::new(&app.db).await;
+        postmark.mock.answer_with(200, "<html>a proxy page</html>");
+        let chain: Arc<dyn MailTransport> = Arc::new(ChainMailTransport::new(vec![
+            postmark.transport(),
+            smtp.transport(),
+        ]));
+        let tenant = blog(&app.db).await;
+        let mail = service(&app.db, chain, 5);
+        let worker = MailWorker::new(&mail, Lane::Any, DrainScope::Tenant(tenant));
+        let to = format!("reader-{}@b315.example.test", Uuid::now_v7().simple());
+        mail.queue_now(full_mail(&to, false).tenant(tenant))
+            .await
+            .unwrap();
+        let stats = worker.drain().await.unwrap();
+        assert_eq!(stats.retried, 1, "{stats:?}");
+        assert!(smtp.seen(&to).is_empty(), "not sent twice");
     });
 }

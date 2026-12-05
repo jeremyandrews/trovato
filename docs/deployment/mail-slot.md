@@ -53,8 +53,17 @@ disabled by default. To use it:
    `builtin` after it) and restart.
 
 Postmark's answers map as: HTTP 200 with `ErrorCode` 0 is accepted; a bad or
-missing token, 429, any 5xx and a transport error are temporary (a wrong token
-does not discard queued mail); a 422 that refuses the recipient or the message
+missing token, 429 and any 5xx are temporary (a wrong token
+does not discard queued mail); a transport failure, or a 200 whose body is not a
+Postmark answer, may have reached Postmark, so it is retried without trying the
+next provider; a 422 that refuses the recipient or the message
 (error codes 300, 402, 403, 406, 411) is permanent. The plugin declares the `http`,
 `logging` and `variables` host interfaces and nothing else. Outbound HTTP is the
 kernel's usual fenced client.
+
+## When the bulk chain has no provider
+
+If `SLOT_MAIL_TRANSPORT_BULK` names only `builtin` and `SMTP_HOST` is not set,
+bulk mail is held and retried with the reason `no provider is available for
+mail.transport.bulk`. It is never sent through the plugin chosen for the main
+chain, because the operator did not choose that for bulk.
