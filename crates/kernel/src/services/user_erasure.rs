@@ -454,9 +454,9 @@ pub(crate) async fn erase(
         }
         let ids: Vec<_> = items.iter().map(|item| item.id).collect();
         if let Some((service, actor)) = service {
-            for item in &items {
-                service.notify_account_item_delete(item, actor).await?;
-            }
+            service
+                .notify_account_item_deletes(tx, &items, actor)
+                .await?;
         }
         // Promote surviving links through every deleted ancestor. The nearest
         // surviving parent is the one repeated single link deletes would leave.

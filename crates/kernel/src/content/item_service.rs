@@ -2475,13 +2475,55 @@ impl ItemService {
         }
     }
 
-    pub(crate) async fn notify_account_item_delete(
+    pub(crate) async fn notify_account_item_deletes(
         &self,
-        item: &Item,
-        user: &UserContext,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        items: &[Item],
+        actor: &UserContext,
     ) -> Result<()> {
-        self.dispatch_write_tap("tap_item_delete", &serde_json::to_string(item)?, user)
-            .await;
+        let handlers = self
+            .inner
+            .dispatcher
+            .registry()
+            .get_handlers("tap_item_delete");
+        if handlers.is_empty() {
+            return Ok(());
+        }
+        let mut owners = Vec::new();
+        let mut names = Vec::new();
+        for item in items {
+            let mut input = serde_json::to_value(item)?;
+            input["account_erasure"] = serde_json::Value::Bool(true);
+            for result in self
+                .dispatch_write_tap("tap_item_delete", &input.to_string(), actor)
+                .await
+            {
+                let authorized = handlers.iter().any(|handler| {
+                    let info = &handler.plugin.info;
+                    info.name == result.plugin_name
+                        && info.capabilities.as_ref().is_some_and(|caps| {
+                            caps.host_interfaces
+                                .iter()
+                                .any(|interface| interface == "timer")
+                        })
+                });
+                if authorized
+                    && let Ok(output) = serde_json::from_str::<serde_json::Value>(&result.output)
+                    && let Some(timers) = output["cancel_timers"].as_array()
+                {
+                    for name in timers.iter().filter_map(|value| value.as_str()) {
+                        owners.push(result.plugin_name.clone());
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        if !names.is_empty() {
+            sqlx::query("WITH gone AS (DELETE FROM scheduled_timer t USING unnest($1::text[],$2::text[]) r(owner,name)
+                WHERE t.owner=r.owner AND t.name=r.name RETURNING t.run_at)
+                SELECT pg_notify($3,(extract(epoch FROM min(run_at))*1000)::bigint::text) FROM gone HAVING count(*)>0")
+                .bind(&owners).bind(&names).bind(crate::timer::NOTIFY_CHANNEL).execute(&mut **tx).await?;
+        }
         Ok(())
     }
 
